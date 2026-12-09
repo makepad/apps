@@ -859,6 +859,50 @@ impl LibraryPanel {
             self.shortcuts_changed(cx);
         }
     }
+
+    /// Focuses the library search input and selects any existing query (triggered by Cmd/Ctrl+F).
+    pub fn focus_search(&mut self, cx: &mut Cx) {
+        let search = self.view.text_input(cx, ids!(search));
+        search.set_key_focus(cx);
+        if !search.text().is_empty() {
+            if let Some(mut field) = search.borrow_mut() {
+                field.select_all(cx);
+            }
+        }
+    }
+
+    /// Whether a typed filter is currently waiting for the search input to finish taking focus.
+    pub fn is_taking_search_focus(&self, cx: &Cx) -> bool {
+        let search = self.view.text_input(cx, ids!(search));
+        search.area().is_valid(cx) && cx.keyboard.next_key_focus() == search.area()
+    }
+
+    /// Focuses the library search input, puts `text` into it (continuing if focus is still
+    /// settling from a previous keystroke), moves the caret to the end, and filters the list.
+    pub fn type_into_search(&mut self, cx: &mut Cx, text: &str) {
+        let search = self.view.text_input(cx, ids!(search));
+        let next = if self.is_taking_search_focus(cx) {
+            format!("{}{text}", search.text())
+        } else {
+            text.to_owned()
+        };
+        search.set_text(cx, &next);
+        search.set_cursor(
+            cx,
+            makepad_widgets_core::makepad_draw::text::selection::Cursor {
+                index: next.len(),
+                prefer_next_row: false,
+            },
+            false,
+        );
+        search.set_key_focus(cx);
+        if self.query != next {
+            self.query = next;
+            self.hovered = None;
+            self.view.portal_list(cx, ids!(entries)).set_first_id_and_scroll(0, 0.0);
+            self.rebuild(cx);
+        }
+    }
 }
 
 impl Widget for LibraryPanel {

@@ -335,18 +335,24 @@ impl FabToolOverlay {
         // `pick_bar` (`stage.rs`) and right-click marking menu.
         let at = |p: [f64; 3]| proj.project(vec3(p[0] as f32 * 0.001, p[1] as f32 * 0.001, p[2] as f32 * 0.001));
         let halo = vec4(0.04, 0.04, 0.04, 0.85);
-        // what a click would take on a crease: a tick along it at the pointer's point
+        // what a click would take on a crease (a tick along it) or a corner vertex (a snapped point dot)
         if let (Some(under), None, None) = (&picks.under, &picks.other, &picks.menu) {
-            if let Some((p, d)) = under.tick.filter(|_| under.view == (*state.view.camera(self.pane), rect)) {
-                let ends = [0.0, 0.5].map(|k| on_plate(state, &under.object, [p[0] + d[0] * k, p[1] + d[1] * k, p[2] + d[2] * k]).and_then(at));
-                if let [Some(a), Some(b)] = ends {
-                    let way = b - a;
-                    let l = way.length();
-                    if l > 1e-6 {
-                        let half = way * (TICK_PX * 0.5 / l);
-                        self.seg(cx, a - half, a + half, halo, 4.4, false);
-                        self.seg(cx, a - half, a + half, self.color_measure, 2.2, false);
+            if under.view == (*state.view.camera(self.pane), rect) {
+                if let Some((p, d)) = under.tick {
+                    let ends = [0.0, 0.5].map(|k| on_plate(state, &under.object, [p[0] + d[0] * k, p[1] + d[1] * k, p[2] + d[2] * k]).and_then(at));
+                    if let [Some(a), Some(b)] = ends {
+                        let way = b - a;
+                        let l = way.length();
+                        if l > 1e-6 {
+                            let half = way * (TICK_PX * 0.5 / l);
+                            self.seg(cx, a - half, a + half, halo, 4.4, false);
+                            self.seg(cx, a - half, a + half, self.color_measure, 2.2, false);
+                        }
                     }
+                }
+                if let Some(vp) = under.point.and_then(|p| on_plate(state, &under.object, p)).and_then(at) {
+                    self.marker(cx, vp, 7.2, halo, DISC, true);
+                    self.marker(cx, vp, 5.4, self.color_accent, DISC, false);
                 }
             }
         }
@@ -362,9 +368,10 @@ impl FabToolOverlay {
             let color = if lit { vec4(1.0, 1.0, 1.0, 1.0) } else { self.color_accent };
             let words = format!("{} {}", pick.kind, pick.label);
             if let Some(p) = pick.at.and_then(|(p, _)| on_plate_for(state, &pick.object, Some(pick.label.as_str()), p)).and_then(at) {
-                let r = if lit { 8.0 } else if quiet { 3.5 } else { 6.0 };
+                let is_vertex = pick.kind == "vertex";
+                let r = if lit { 8.0 } else if quiet { if is_vertex { 4.8 } else { 3.5 } } else { 6.0 };
                 self.marker(cx, p, r + 1.5, halo, DISC, true);
-                self.marker(cx, p, r, color, DISC, !lit && !quiet);
+                self.marker(cx, p, r, color, DISC, !lit && !quiet && !is_vertex);
                 if !quiet {
                     self.halo_text(cx, p + dvec2(r + 5.0, -8.0), &words, color);
                 }
@@ -934,6 +941,39 @@ impl FabToolOverlay {
         if let Some(s) = pt([reticle_at[0], reticle_at[1], z0]) {
             self.marker(cx, s, 4.0, accent, DISC, !spec.dragging);
         }
+        // Draw active object/sketch snap indicator for 3D primitive placement.
+        if let Some(sn) = super::primitive::draft().snapped.as_ref() {
+            let halo = vec4(0.05, 0.06, 0.08, 0.92);
+            let snap_col = match sn.kind {
+                super::sketch::SnapKind::FaceCenter
+                | super::sketch::SnapKind::CircleCenter
+                | super::sketch::SnapKind::ObjVertex
+                | super::sketch::SnapKind::ObjMidpoint
+                | super::sketch::SnapKind::ObjEdge => vec4(0.24, 0.88, 0.98, 1.0),
+                _ => vec4(0.98, 0.66, 0.24, 1.0),
+            };
+            let plate = match sn.plane {
+                Some(pl) => pl.to_plate(sn.at, sn.z),
+                None => [sn.at[0], sn.at[1], sn.z],
+            };
+            if let Some(at) = super::sketch::screen_3d(state, rect, pane, plate) {
+                let (shape, r) = match sn.kind {
+                    super::sketch::SnapKind::FaceCenter | super::sketch::SnapKind::CircleCenter => (DISC, 8.2),
+                    super::sketch::SnapKind::ObjVertex | super::sketch::SnapKind::Origin => (SQUARE, 7.2),
+                    super::sketch::SnapKind::ObjMidpoint | super::sketch::SnapKind::Endpoint => (DIAMOND, 7.2),
+                    _ => (DISC, 6.4),
+                };
+                self.marker(cx, at, r + 1.4, halo, shape, true);
+                self.marker(cx, at, r, snap_col, shape, true);
+                if matches!(sn.kind, super::sketch::SnapKind::FaceCenter | super::sketch::SnapKind::CircleCenter) {
+                    self.marker(cx, at, 2.8, snap_col, DISC, false);
+                    let tick = 5.5;
+                    self.seg(cx, at - dvec2(tick, 0.0), at + dvec2(tick, 0.0), snap_col, 1.3, false);
+                    self.seg(cx, at - dvec2(0.0, tick), at + dvec2(0.0, tick), snap_col, 1.3, false);
+                }
+                self.halo_text(cx, at + dvec2(10.0, -18.0), sn.what, snap_col);
+            }
+        }
         let cross_r = 4.0;
         for (a, b) in [
             ([reticle_at[0] - cross_r, reticle_at[1], z0], [reticle_at[0] + cross_r, reticle_at[1], z0]),
@@ -947,6 +987,29 @@ impl FabToolOverlay {
             if let (Some(pa), Some(pb)) = (pt([a[0], a[1], z0]), pt([b[0], b[1], z0])) {
                 self.seg(cx, pa, pb, vec4(accent_hot.x, accent_hot.y, accent_hot.z, 0.88), 1.25, true);
                 self.marker(cx, pb, 3.5, accent_hot, DISC, false);
+            }
+        }
+        // Highlight placed intermediate points for 2-Point / 3-Point primitive creation workflows.
+        let mut prev_bp: Option<DVec2> = None;
+        for bp in spec.base_pts.into_iter().flatten() {
+            if let Some(sp) = pt([bp[0], bp[1], z0]) {
+                self.marker(cx, sp, 5.2, vec4(0.05, 0.06, 0.08, 0.92), DISC, false);
+                self.marker(cx, sp, 3.8, accent_hot, DISC, false);
+                if let Some(prev) = prev_bp {
+                    self.seg(cx, prev, sp, vec4(accent_hot.x, accent_hot.y, accent_hot.z, 0.90), 1.6, false);
+                }
+                prev_bp = Some(sp);
+            }
+        }
+        // Height-pull vertical spine cue during 2-step Height placement.
+        if spec.picking_height {
+            let h = match spec.size {
+                PrimitiveSize::Box { height, .. } => height,
+                PrimitiveSize::Radial { height, .. } => height.unwrap_or(0.0),
+            };
+            if let (Some(p0), Some(p1)) = (pt([cx0, cy0, z0]), pt([cx0, cy0, z0 + h])) {
+                self.seg(cx, p0, p1, accent_hot, 2.0, false);
+                self.marker(cx, p1, 5.5, accent_hot, DIAMOND, false);
             }
         }
 
@@ -1365,6 +1428,11 @@ impl FabToolOverlay {
             let show_shape_grips = (selected && d.selected.len() == 1) || (d.selected.is_empty() && d.selected_end.is_none() && part_base);
             if let (Some(shape), true) = (s.shape, show_shape_grips) {
                 has_shape_grip = true;
+                if shape.kind == ShapeKind::Spiral {
+                    if let Some(cs) = on_pl(s.plane, shape.center, s.z) {
+                        self.marker(cx, cs, 3.2, widget_col, DISC, true);
+                    }
+                }
                 if shape.kind == ShapeKind::Arc {
                     let r = shape.size[0].abs().max(0.5);
                     let a0 = shape.turn.to_radians();
@@ -1409,6 +1477,85 @@ impl FabToolOverlay {
                 self.marker(cx, at, r + 1.3, halo, DISC, !hot && !hov);
                 self.marker(cx, at, r, col, DISC, !hot && !hov);
             }
+        }
+        // Live Ctrl-hover preview for inserting a new control vertex onto a spline segment.
+        if let Some(ins) = d.hover_insert.as_ref() {
+            if let Some(at) = on_pl(ins.plane, ins.point_2d, ins.z) {
+                let ins_col = vec4(0.32, 0.94, 0.56, 1.0);
+                self.marker(cx, at, 8.2, halo, DISC, false);
+                self.marker(cx, at, 6.8, ins_col, DISC, true);
+                let arm = 3.8;
+                self.seg(cx, at - dvec2(arm, 0.0), at + dvec2(arm, 0.0), ins_col, 1.6, false);
+                self.seg(cx, at - dvec2(0.0, arm), at + dvec2(0.0, arm), ins_col, 1.6, false);
+                self.halo_text(cx, at + dvec2(10.0, -16.0), "Insert vertex", ins_col);
+            }
+        }
+        // Interactive Offset Curve preview & perpendicular distance drag gizmo.
+        if let Some(og) = super::sketch::offset_gizmo_screen(state, rect, pane, &d) {
+            let off_col = vec4(0.24, 0.92, 0.72, 1.0);
+            let off_hot = vec4(0.62, 1.0, 0.88, 1.0);
+            for sec in &og.previews {
+                let pts = curve_with_handles(&sec.points, &sec.handles, sec.smooth, sec.closed, 12);
+                let screen_pts: Vec<DVec2> = pts.into_iter().filter_map(|p| on_pl(sec.plane, p, sec.z)).collect();
+                if screen_pts.len() >= 2 {
+                    self.polyline(cx, &screen_pts, false, halo, 4.4, false);
+                    self.polyline(cx, &screen_pts, false, off_col, 2.4, false);
+                }
+            }
+            self.seg_dash(cx, og.anchor, og.knob, vec4(off_col.x, off_col.y, off_col.z, 0.78), 1.4, 4.0);
+            self.marker(cx, og.anchor, 3.6, off_col, DISC, false);
+            let knob_col = if og.dragging { off_hot } else { off_col };
+            let r = if og.dragging { 7.8 } else { 6.6 };
+            self.marker(cx, og.knob, r + 1.6, halo, DIAMOND, false);
+            self.marker(cx, og.knob, r, knob_col, DIAMOND, false);
+            let label = format!("Offset {:+.1} mm · Enter: apply", og.distance);
+            self.halo_text(cx, og.knob + dvec2(12.0, -14.0), &label, knob_col);
+        }
+        // Interactive Bridge Splines preview & smoothness control gizmo.
+        if let Some(bg) = super::sketch::bridge_gizmo_screen(state, rect, pane, &d) {
+            let br_col = vec4(0.24, 0.88, 1.0, 1.0);
+            let br_hot = vec4(0.68, 0.96, 1.0, 1.0);
+            let tang_col = vec4(0.98, 0.76, 0.28, 0.90);
+            let curve_sc: Vec<DVec2> = bg
+                .preview
+                .curve
+                .iter()
+                .filter_map(|p| on_pl(bg.preview.plane, *p, bg.preview.z))
+                .collect();
+            if curve_sc.len() >= 2 {
+                self.polyline(cx, &curve_sc, false, halo, 4.8, false);
+                self.polyline(cx, &curve_sc, false, br_col, 2.6, false);
+            }
+            // Endpoint connection rings.
+            for ep in [bg.a_sc, bg.b_sc] {
+                self.marker(cx, ep, 6.2, halo, DISC, false);
+                self.marker(cx, ep, 4.8, br_col, DISC, true);
+            }
+            // Tangent control whisker arms (scale live with smoothness).
+            if bg.smoothness >= 0.04 {
+                self.seg_dash(cx, bg.a_sc, bg.c1_sc, tang_col, 1.25, 4.0);
+                self.seg_dash(cx, bg.b_sc, bg.c2_sc, tang_col, 1.25, 4.0);
+                let h1 = bg.dragging_handle == Some(1);
+                let h2 = bg.dragging_handle == Some(2);
+                self.marker(cx, bg.c1_sc, if h1 { 6.2 } else { 4.8 } + 1.3, halo, DISC, false);
+                self.marker(cx, bg.c1_sc, if h1 { 6.2 } else { 4.8 }, if h1 { br_hot } else { tang_col }, DISC, !h1);
+                self.marker(cx, bg.c2_sc, if h2 { 6.2 } else { 4.8 } + 1.3, halo, DISC, false);
+                self.marker(cx, bg.c2_sc, if h2 { 6.2 } else { 4.8 }, if h2 { br_hot } else { tang_col }, DISC, !h2);
+            }
+            // Smoothness slider track & draggable diamond gizmo standing off bridge midpoint.
+            self.seg_dash(cx, bg.mid_sc, bg.track_end, vec4(br_col.x, br_col.y, br_col.z, 0.55), 1.3, 4.0);
+            self.marker(cx, bg.mid_sc, 3.4, br_col, DISC, false);
+            self.marker(cx, bg.track_start, 2.6, vec4(br_col.x, br_col.y, br_col.z, 0.7), DISC, false);
+            let k_hot = bg.dragging_handle == Some(0);
+            let kr = if k_hot { 8.0 } else { 6.8 };
+            self.marker(cx, bg.knob_sc, kr + 1.6, halo, DIAMOND, false);
+            self.marker(cx, bg.knob_sc, kr, if k_hot { br_hot } else { br_col }, DIAMOND, false);
+            let label = if bg.smoothness < 0.02 {
+                "Smoothness 0.00 (Straight) · Enter: apply".to_string()
+            } else {
+                format!("Smoothness {:.2} · Enter: apply", bg.smoothness)
+            };
+            self.halo_text(cx, bg.knob_sc + dvec2(12.0, -14.0), &label, if k_hot { br_hot } else { br_col });
         }
         // Overlapping clusters: draw individual elementary fill regions and split line/arc segments
         // with hover highlights, additive selection composition, and open-endpoint markers.
@@ -1600,10 +1747,16 @@ impl FabToolOverlay {
                 super::sketch::Axis::Z => vec4(0.38, 0.70, 1.0, 0.96),
             };
             let amber = vec4(0.98, 0.66, 0.24, 1.0);
+            let obj_cyan = vec4(0.24, 0.88, 0.98, 1.0);
             let snap_col = match sn.guide {
                 Some(super::sketch::SnapGuide::Segment { axis: Some(ax), .. }) => axis_col(ax),
                 _ => match sn.kind {
                     super::sketch::SnapKind::AxisZ => axis_col(super::sketch::Axis::Z),
+                    super::sketch::SnapKind::FaceCenter
+                    | super::sketch::SnapKind::CircleCenter
+                    | super::sketch::SnapKind::ObjVertex
+                    | super::sketch::SnapKind::ObjMidpoint
+                    | super::sketch::SnapKind::ObjEdge => obj_cyan,
                     _ => amber,
                 },
             };
@@ -1626,12 +1779,23 @@ impl FabToolOverlay {
                 let (shape, r) = match sn.kind {
                     super::sketch::SnapKind::Endpoint => (DIAMOND, 7.6),
                     super::sketch::SnapKind::Origin => (SQUARE, 7.4),
+                    super::sketch::SnapKind::FaceCenter | super::sketch::SnapKind::CircleCenter => (DISC, 8.2),
+                    super::sketch::SnapKind::ObjVertex => (SQUARE, 7.2),
+                    super::sketch::SnapKind::ObjMidpoint => (DIAMOND, 7.2),
+                    super::sketch::SnapKind::ObjEdge => (DISC, 6.2),
                     super::sketch::SnapKind::AxisU | super::sketch::SnapKind::AxisV | super::sketch::SnapKind::AxisZ => (DIAMOND, 7.0),
                     super::sketch::SnapKind::AlignU | super::sketch::SnapKind::AlignV => (DISC, 6.2),
                     _ => (DISC, 7.0),
                 };
                 self.marker(cx, at, r + 1.4, halo, shape, true);
                 self.marker(cx, at, r, snap_col, shape, true);
+                if matches!(sn.kind, super::sketch::SnapKind::FaceCenter | super::sketch::SnapKind::CircleCenter) {
+                    // Crisp inner center dot + crosshair ticks for face/circle center snaps.
+                    self.marker(cx, at, 2.8, snap_col, DISC, false);
+                    let tick = 5.5;
+                    self.seg(cx, at - dvec2(tick, 0.0), at + dvec2(tick, 0.0), snap_col, 1.3, false);
+                    self.seg(cx, at - dvec2(0.0, tick), at + dvec2(0.0, tick), snap_col, 1.3, false);
+                }
                 self.halo_text(cx, at + dvec2(10.0, -18.0), sn.what, snap_col);
             }
         }
@@ -2258,6 +2422,23 @@ impl FabToolOverlay {
                 }
             }
         }
+        // Interactive slice target preview: glow the cutting spline(s) and label the hovered 3D object.
+        if d.slice_pick {
+            if let Some((ref target_obj, _, hit_mm)) = d.slice_hover {
+                for s in super::sketch::selected(state) {
+                    let ring = super::sketch::curve_with_handles(&s.points, &s.handles, s.smooth, s.closed, 12);
+                    let screen_pts: Vec<DVec2> = ring.iter().filter_map(|p| on_pl(s.plane, *p, s.z)).collect();
+                    if screen_pts.len() >= 2 {
+                        self.polyline(cx, &screen_pts, s.closed, halo, 5.2, false);
+                        self.polyline(cx, &screen_pts, s.closed, proj_sel, 2.8, false);
+                    }
+                }
+                if let Some(at) = screen_3d(state, rect, pane, hit_mm) {
+                    let short = target_obj.rsplit('/').next().unwrap_or(target_obj);
+                    self.tooltip_box(cx, rect, at, &format!("Slice {short}"), "Click to slice · Esc to cancel", proj_sel);
+                }
+            }
+        }
         if state.tool != Tool::Sketch {
             return;
         }
@@ -2554,7 +2735,7 @@ impl FabToolOverlay {
 
             if let Some(entry) = d.dim_entry.as_ref() {
                 if let Some(sh) = live.as_ref() {
-                    if matches!(sh.kind, ShapeKind::Circle | ShapeKind::Polygon | ShapeKind::Star) {
+                    if matches!(sh.kind, ShapeKind::Circle | ShapeKind::Polygon | ShapeKind::Star | ShapeKind::Spiral) {
                         let dir = match &entry.mode {
                             super::sketch::SketchDimMode::Circle { dir, .. } => *dir,
                             _ => [1.0, 0.0],
@@ -3825,8 +4006,10 @@ impl Widget for FabToolOverlay {
                         self.draw_section(cx, state, &proj);
                     }
                     if state.ui.in_mode(PlateMode::Design) {
-                        self.draw_sketch(cx, state, rect);
-                        self.draw_primitive(cx, state, rect);
+                        if state.modeling() {
+                            self.draw_sketch(cx, state, rect);
+                            self.draw_primitive(cx, state, rect);
+                        }
                         self.draw_merged_seams(cx, state, rect);
                         self.draw_overlap_pick(cx, state, rect);
                         self.draw_array(cx, state, &proj, rect);

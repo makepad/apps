@@ -1915,6 +1915,9 @@ mod tests {
             rev: 1,
             passive: false,
             prefer_chamfer: false,
+            bevel_style: crate::params::BevelStyle::Round,
+            can_bevel_modes: false,
+            bevel_tension: 0.50,
         });
         let cmd_keys: Vec<&str> = desktop_shown_params(&state, &pp).into_iter().map(|p| p.key.as_str()).collect();
         assert_eq!(cmd_keys, vec!["cmd:round"]);

@@ -402,6 +402,33 @@ pub struct ParamState {
     pub command: Option<CommandView>,
 }
 
+/// Active bevel profile style for an edge/vertex bevel command.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BevelStyle {
+    #[default]
+    Round,
+    Chordal,
+    G2,
+    G3,
+    Chamfer,
+}
+
+impl BevelStyle {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Round => "Fillet",
+            Self::Chordal => "Chordal",
+            Self::G2 => "G2 Fillet",
+            Self::G3 => "G3 Fillet",
+            Self::Chamfer => "Chamfer",
+        }
+    }
+
+    pub fn supports_tension(self) -> bool {
+        matches!(self, Self::G2 | Self::G3)
+    }
+}
+
 /// A command's one number at a pick (Round, Chamfer): dragged at a handle there or typed in its
 /// box, shown as a parameter of the part it is on while the command lasts. Its key
 /// (`<instance>/@round`) is no site of the script: the app writes each value through the
@@ -421,6 +448,12 @@ pub struct CommandView {
     /// For bidirectional edge bevels at `0 mm`, whether the Chamfer side is currently selected
     /// in the contextual bar so typed unsigned values apply as chamfer (`-v`).
     pub prefer_chamfer: bool,
+    /// Active bevel profile style when this command is an edge/vertex bevel.
+    pub bevel_style: BevelStyle,
+    /// True when exact B-rep edge fillet modes (`Chordal`, `G2`, `G3`, `tension`) are supported.
+    pub can_bevel_modes: bool,
+    /// Profile tension (`0.05..=0.95`, `0.50` = equal-area circular) for `G2`/`G3` fillets.
+    pub bevel_tension: f64,
 }
 
 /// The centre-of-mass marker the view shows: the AI's read, or the panel's while its Mass and
@@ -694,6 +727,11 @@ pub enum ParamAction {
     Cancel { object: String },
     /// The command at a pick ends (Esc): its handle goes, its value as committed.
     EndCommand,
+    /// Switch the active edge bevel command's profile style (`Round`, `Chordal`, `G2`, `G3`, `Chamfer`).
+    SetBevelStyle(BevelStyle),
+    /// Adjust the active `G2`/`G3` edge bevel's profile tension (`0.05..=0.95`); `commit: false`
+    /// previews live while scrubbing.
+    SetBevelTension { tension: f64, commit: bool },
     /// A feature of part `object` (`feature`, its `instance/solid`) moved, turned, tilted, or scaled
     /// by the view's gizmo about `pivot` (plate mm; `None` uses the feature's own origin), from where
     /// the drag began: its placement in its script, shown live while `done` is false, one undo step

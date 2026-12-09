@@ -537,11 +537,12 @@ script_mod! {
         height: Fit
         flow: Right
         align: Align{y: 0.5}
-        padding: Inset{left: 1 right: 1 top: 1 bottom: 1}
+        spacing: 1
+        padding: Inset{left: 2 right: 2 top: 2 bottom: 2}
         show_bg: true
         draw_bg +: {
             outline_color: uniform(fab.color_group_border)
-            radius: uniform(fab.radius)
+            radius: uniform(fab.radius_lg)
             pixel: fn() {
                 let dpi = self.draw_pass.dpi_factor
                 let lo = floor(self.rect_pos * dpi + 0.5) / dpi - self.rect_pos + vec2(0.5)
@@ -2337,13 +2338,20 @@ pub(crate) fn section_headers<'a>(cx: &mut Cx, event: &Event, sections: impl Int
     heads.sort_by(|a, b| a.1.pos.y.total_cmp(&b.1.pos.y));
     let under = at.and_then(|p| heads.iter().position(|(_, r)| r.contains(p)));
     match (event, under) {
-        // a press starts a drag from this header: the section toggles itself on the press, after
-        // this, so the drag's state is the one it is leaving, turned
+        // a press starts a drag from this header (unless over a header trail button): the section
+        // toggles itself on the press, after this, so the drag's state is the one it is leaving, turned
         (Event::MouseDown(e), Some(h)) if e.handled.get().is_empty() => {
             let (section, _) = &heads[h];
-            let open = !section.as_prop_section().is_open(cx);
-            let uid = section.widget_uid();
-            cx.global::<Headers>().drag = Some(FoldDrag { open, done: vec![uid], last: uid });
+            let hdr = section.as_prop_section().header();
+            let over_action = [ids!(hdr.trail.use_row), ids!(hdr.trail.pop_tip)].into_iter().any(|p| {
+                let w = hdr.widget(cx, p);
+                w.visible() && w.area().is_valid(cx) && w.area().rect(cx).contains(e.abs)
+            });
+            if !over_action {
+                let open = !section.as_prop_section().is_open(cx);
+                let uid = section.widget_uid();
+                cx.global::<Headers>().drag = Some(FoldDrag { open, done: vec![uid], last: uid });
+            }
         }
         // dragged onto a header: it and every header between it and the last one set take the
         // drag's state (the last one may be another panel's: then this one alone)
@@ -2580,6 +2588,47 @@ impl FabSearch {
         self.view.redraw(cx);
     }
 
+    /// Opens the search field, gives it keyboard focus, and selects any existing query so the user
+    /// can immediately type or replace the filter (triggered by Cmd/Ctrl+F on a focused tab).
+    pub fn focus_search(&mut self, cx: &mut Cx) {
+        self.open_search(cx);
+        let input = self.input(cx);
+        if input.area().is_valid(cx) && !input.text().is_empty() {
+            if let Some(mut field) = input.borrow_mut() {
+                field.select_all(cx);
+            }
+        }
+    }
+
+    /// Whether a typed filter is currently waiting for its field to finish taking focus.
+    pub(crate) fn is_taking_focus(&self, cx: &Cx) -> bool {
+        let input = self.input(cx);
+        self.focus_on_draw || (input.area().is_valid(cx) && cx.keyboard.next_key_focus() == input.area())
+    }
+
+    /// Opens the search field, puts `text` into it (appending if focus is still settling from a
+    /// preceding character, otherwise starting a fresh query), places the caret at the end, and
+    /// notifies listeners.
+    pub fn type_into(&mut self, cx: &mut Cx, text: &str) {
+        let input = self.input(cx);
+        let next = if self.is_taking_focus(cx) {
+            format!("{}{text}", input.text())
+        } else {
+            text.to_owned()
+        };
+        self.open_search(cx);
+        input.set_text(cx, &next);
+        input.set_cursor(
+            cx,
+            makepad_widgets_core::makepad_draw::text::selection::Cursor {
+                index: next.len(),
+                prefer_next_row: false,
+            },
+            false,
+        );
+        cx.widget_action(input.widget_uid(), TextInputAction::Changed(next));
+    }
+
     fn go(&mut self, cx: &mut Cx, to: f64) {
         if self.to != to {
             self.to = to;
@@ -2657,6 +2706,9 @@ impl Widget for FabSearch {
             if input.escaped(actions) {
                 input.set_text(cx, "");
                 cx.widget_action(input.widget_uid(), TextInputAction::Changed(String::new()));
+                if cx.has_key_focus(input.area()) {
+                    cx.set_key_focus(Area::Empty);
+                }
                 self.go(cx, 0.0);
             } else if input.key_focus_lost(actions) && input.text().trim().is_empty() {
                 self.go(cx, 0.0);
@@ -2707,6 +2759,15 @@ impl Widget for FabSearch {
         if self.focus_on_draw && !step.is_step() {
             self.focus_on_draw = false;
             if self.to > 0.5 {
+                let len = input.text().len();
+                input.set_cursor(
+                    cx,
+                    makepad_widgets_core::makepad_draw::text::selection::Cursor {
+                        index: len,
+                        prefer_next_row: false,
+                    },
+                    false,
+                );
                 input.set_key_focus(cx);
             }
         }

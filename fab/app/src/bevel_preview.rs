@@ -498,7 +498,7 @@ fn extract_base_loop(spline: &SketchSpline) -> Option<Vec<BasePt>> {
             ShapeKind::Polygon | ShapeKind::Star => {
                 spline.points.iter().map(|&p| BasePt { p, sharp: true }).collect()
             }
-            ShapeKind::Arc => {
+            ShapeKind::Arc | ShapeKind::Spiral => {
                 return None;
             }
         }

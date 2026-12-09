@@ -56,6 +56,7 @@ pub mod solder;
 mod pool;
 pub mod board_scene;
 pub mod glass;
+pub mod xray;
 pub mod board_geom;
 mod casters;
 mod dsl;
@@ -185,6 +186,7 @@ pub fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
     board::script_mod(vm);
     casters::script_mod(vm);
     glass::script_mod(vm);
+    xray::script_mod(vm);
     picture::script_mod(vm);
     dsl::script_mod(vm)
 }
@@ -872,7 +874,7 @@ pub fn tile_light(renderer: &Renderer, world: &makepad_scene::World, hdr: bool) 
 /// Whether the screen AO runs: in Realtime, as the renderer's lit scenes have it. Solid stays
 /// clean clay with its own cavity.
 fn wants_ssao(vs: &ViewportState) -> bool {
-    vs.shading == Shading::Realtime
+    vs.shading == Shading::Realtime && !vs.xray
 }
 
 /// Combine the section state into at most six world half-spaces to KEEP,
@@ -1107,6 +1109,8 @@ pub struct FabViewport {
     draw_board_aux: board::DrawFabBoardAux,
     #[live]
     draw_glass: glass::DrawFabGlass,
+    #[live]
+    draw_xray: xray::DrawFabXray,
     /// The component bodies on the boards (`bodies.rs`), lit and aux.
     #[live]
     draw_body: bodies::DrawFabBody,
@@ -2992,6 +2996,7 @@ impl FabViewport {
         self.sdf_tile_lit.draw_vars.set_uniform(cx, live_id!(clip_cut), &render);
         self.draw_board_aux.draw_vars.set_uniform(cx, live_id!(clip_cut), &fab);
         self.draw_glass.draw_vars.set_uniform(cx, live_id!(clip_cut), &fab);
+        self.draw_xray.draw_vars.set_uniform(cx, live_id!(clip_cut), &fab);
         self.draw_board.draw_vars.set_uniform(cx, live_id!(clip_cut), &render);
         self.draw_body_aux.draw_vars.set_uniform(cx, live_id!(clip_cut), &fab);
         self.draw_body.draw_vars.set_uniform(cx, live_id!(clip_cut), &render);
@@ -3016,6 +3021,7 @@ impl FabViewport {
         self.sdf_tile_lit.draw_vars.set_uniform_on_draw_list(cx, list(&self.print_list), live_id!(clip_cut), &render);
         self.draw_board_aux.draw_vars.set_uniform_on_draw_list(cx, list(&self.aux_list), live_id!(clip_cut), &fab);
         self.draw_glass.draw_vars.set_uniform_on_draw_list(cx, list(&self.comp_list), live_id!(clip_cut), &fab);
+        self.draw_xray.draw_vars.set_uniform_on_draw_list(cx, list(&self.comp_list), live_id!(clip_cut), &fab);
         self.draw_board.draw_vars.set_uniform_on_draw_list(cx, list(&self.print_list), live_id!(clip_cut), &render);
         self.draw_body_aux.draw_vars.set_uniform_on_draw_list(cx, list(&self.aux_list), live_id!(clip_cut), &fab);
         self.draw_body.draw_vars.set_uniform_on_draw_list(cx, list(&self.print_list), live_id!(clip_cut), &render);
@@ -3357,7 +3363,7 @@ impl FabViewport {
         let scene = scene_handle.borrow();
         let calls = scene.sdf.borrow_mut().draw(cx, self.pane, sdf::SdfPass::TileLit { draw: &mut self.sdf_tile_lit, light: &light, accent: self.color_pick }, &render_state.view, &fab_state.projection, rect.size, render_from_fab(), &planes, state, &scene.clay_layer);
         self.draw_calls += calls;
-        self.parts_drawn = calls as usize + scene.glass_layer.shown_under(state, poses) + state.plate.parts.iter().filter_map(|p| p.element).filter(|e| !sdf_drawn.contains(e) && state.is_drawn_in(*e, self.pane)).count();
+        self.parts_drawn = calls as usize + scene.glass_layer.shown_under(state, poses) + scene.xray_layer.shown_under(state, poses) + state.plate.parts.iter().filter_map(|p| p.element).filter(|e| !sdf_drawn.contains(e) && state.is_drawn_in(*e, self.pane)).count();
         self.sdf_gpu_prof(cx);
         cx.end_pass_sized_turtle();
         self.print_list.end(cx);
@@ -3430,6 +3436,19 @@ impl FabViewport {
                 cx3d.begin_scene_3d(fab_state);
                 let previous = cx3d.set_scene_world_transform_3d(Mat4f::identity());
                 self.draw_calls += scene.glass_layer.draw(cx3d, &mut self.draw_glass, &self.aux_texture, light, renderer, planes);
+                if let Some(previous) = previous { let _ = cx3d.set_scene_world_transform_3d(previous); }
+                cx3d.end_scene_3d();
+            }
+            if scene.xray_layer.shown_under(state, poses) > 0 {
+                let (cut, _) = cut_planes(layer_cut(state));
+                self.draw_xray.draw_vars.set_uniform(cx.cx, live_id!(clip_cut), &cut);
+                let camera = state.view.camera(self.pane);
+                let hovered = self.comp_key.and_then(|(element, _, _, _, _)| element);
+                scene.xray_layer.order(camera.eye, camera.forward(), state, poses, self.pane, hovered);
+                let cx3d = &mut Cx3d::new(cx.cx);
+                cx3d.begin_scene_3d(fab_state);
+                let previous = cx3d.set_scene_world_transform_3d(Mat4f::identity());
+                self.draw_calls += scene.xray_layer.draw(cx3d, &mut self.draw_xray, &self.aux_texture, planes);
                 if let Some(previous) = previous { let _ = cx3d.set_scene_world_transform_3d(previous); }
                 cx3d.end_scene_3d();
             }
@@ -5111,12 +5130,15 @@ impl Widget for FabViewport {
         if let Some(board) = scene.board_layer.bounds(&self.board_moves) {
             bounds = aabb_union(&bounds, &Aabb { min: board.min * 0.001, max: board.max * 0.001 });
         }
-        // the sketch's splines too: the overlay draws them through this camera (a sketch of
-        // nothing but splines, seen square from above, else falls outside its planes)
-        for sp in &state.plate.sketches {
-            for p in &sp.points {
-                let q = vec3((p[0] * 1e-3) as f32, (p[1] * 1e-3) as f32, (sp.z * 1e-3) as f32);
-                bounds = if aabb_is_empty(&bounds) { Aabb { min: q, max: q } } else { aabb_union(&bounds, &Aabb { min: q, max: q }) };
+        // the sketch's splines too (in Design modeling view, where sketches are drawn): the
+        // overlay draws them through this camera (a sketch of nothing but splines, seen square
+        // from above, else falls outside its planes)
+        if state.modeling() {
+            for sp in &state.plate.sketches {
+                for p in &sp.points {
+                    let q = vec3((p[0] * 1e-3) as f32, (p[1] * 1e-3) as f32, (sp.z * 1e-3) as f32);
+                    bounds = if aabb_is_empty(&bounds) { Aabb { min: q, max: q } } else { aabb_union(&bounds, &Aabb { min: q, max: q }) };
+                }
             }
         }
         state.view.camera_mut(self.pane).fit_clip_planes(&bounds, (rect.size.x / rect.size.y.max(1.0)) as f32);
@@ -6103,6 +6125,7 @@ mod pick_overlay_key_tests {
             object: "merge1/merged_done".into(),
             tint: Vec::new(),
             tick: None,
+            point: None,
         });
         let k_hover1 = pick_overlay_key(&state, pane);
         assert_ne!(k_hover1, k_empty, "hover outline invalidates composite cache");

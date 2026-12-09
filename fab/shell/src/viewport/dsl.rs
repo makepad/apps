@@ -1171,7 +1171,9 @@ script_mod! {
             edge = max(edge, step(0.5, 1.0 - step(0.5, abs(gd.w))))
 
             // ---- x-ray ------------------------------------------------
-            if self.u_mode.y > 0.5 && !bead {
+            // Plate parts render through DrawFabXray (true back+front translucency); keep
+            // the build plate crisp while lightly softening any non-plate opaque fallback.
+            if self.u_mode.y > 0.5 && !bead && !(self.u_plate.x >= 0.0 && abs(id - self.u_plate.x) < 0.5) {
                 col = bg.mix(col, 0.38)
                 col = col + vec3(edge, edge, edge) * 0.10
             }
@@ -2050,6 +2052,10 @@ script_mod! {
         draw_board: mod.draw.DrawFabBoard{}
         draw_board_aux: mod.draw.DrawFabBoardAux{}
         draw_glass: mod.draw.DrawFabGlass{}
+        draw_xray: mod.draw.DrawFabXray{
+            select_color: fab.color_vp_select
+            hover_color: fab.color_vp_hover
+        }
         draw_body: mod.draw.DrawFabBody{}
         draw_body_aux: mod.draw.DrawFabBodyAux{}
         draw_body_glow: mod.draw.DrawFabBodyGlow{}

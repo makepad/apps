@@ -1076,13 +1076,13 @@ mod tests {
             0.3,
         ).numbered();
         let parts_area = split.showing(Editor::Parts).unwrap();
-        let extra = [(Editor::Parts, Editor::Slice, false)];
+        let extra = [(Editor::Parts, Editor::Analysis, false)];
         let map = Present { extra: &extra, ..Present::default() }
             .with_area_extra(&split, Some((parts_area, Editor::Part, false)));
         for editor in [Editor::Plates, Editor::Parts, Editor::Viewport] {
             assert_eq!(template_of(&map, editor.tab()), live_id!(CloseableTab), "{editor:?} should be closable");
         }
-        assert_eq!(template_of(&map, Editor::Slice.tab()), live_id!(PermanentTab), "transient Slice stays permanent");
+        assert_eq!(template_of(&map, Editor::Analysis.tab()), live_id!(PermanentTab), "transient Analysis stays permanent");
         assert_eq!(template_of(&map, Editor::Part.tab()), live_id!(PermanentTab), "transient Part stays permanent");
 
         // Maximized single-tab area in a multi-area workspace stays closable (closing it restores the other area).

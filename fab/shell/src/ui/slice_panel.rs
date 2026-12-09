@@ -86,11 +86,27 @@ script_mod! {
                                 hang := mod.widgets.FabCheckBox{ text: "On top" a11y: {label: "Plate on top"} }
                             }
                         }
-                        checks := mod.widgets.FabFieldRow{
-                            name +: {text: "Overlays"}
-                            overhangs := mod.widgets.FabCheckBox{ text: "Overhang shading" }
-                            thin_walls := mod.widgets.FabCheckBox{ text: "Thin walls" }
-                            markers := mod.widgets.FabCheckBox{ text: "Markers" }
+                        shading_row := mod.widgets.FabFieldRow{
+                            height: Fit
+                            name +: {text: "Shading"}
+                            shading := mod.widgets.FabButtonGroup{
+                                a11y: {role: "radio_group" label: "Surface shading overlay"}
+                                mod.widgets.FabTip{ text: "No surface shading overlay"
+                                    ov_none := mod.widgets.FabSegmentTab{ text: "Off" a11y: {label: "No shading overlay"} }
+                                }
+                                mod.widgets.FabTip{ text: "Shade overhanging faces on the part"
+                                    ov_overhangs := mod.widgets.FabSegmentTab{ text: "Overhangs" a11y: {label: "Overhang shading"} }
+                                }
+                                mod.widgets.FabTip{ text: "Shade walls thinner than the extrusion width"
+                                    ov_thin_walls := mod.widgets.FabSegmentTab{ text: "Thin walls" a11y: {label: "Thin walls shading"} }
+                                }
+                            }
+                        }
+                        markers_row := mod.widgets.FabFieldRow{
+                            name +: {text: "Markers"}
+                            mod.widgets.FabTip{ text: "Show printability issue markers on the plate"
+                                markers := mod.widgets.FabCheckBox{ text: "Show issue markers" a11y: {label: "Show issue markers"} }
+                            }
                         }
                     }
                 }
@@ -166,7 +182,7 @@ script_mod! {
 }
 
 /// The imported part the report can repair in one click, if any.
-fn fixable_object(state: &AppState) -> Option<String> {
+pub(crate) fn fixable_object(state: &AppState) -> Option<String> {
     state.print.report().issues.iter().filter(|i| i.fix == Some("make_printable")).find_map(|i| {
         let object = i.object.as_ref()?;
         state.plate.parts.iter().any(|p| p.object == *object && p.imported_mesh).then(|| object.clone())
@@ -261,13 +277,18 @@ impl Widget for FabSlicePanel {
         if let Some(on) = b.check_box(cx, ids!(resin.hang)).changed(actions) {
             cx.action(PrintAction::ResinUpright(!on));
         }
-        // one shading at a time: ticking one unticks the other
-        for (path, overlay) in [(ids!(checks.overhangs), SurfaceOverlay::Overhangs), (ids!(checks.thin_walls), SurfaceOverlay::ThinWalls)] {
-            if let Some(on) = b.check_box(cx, path).changed(actions) {
-                cx.action(PrintAction::SurfaceOverlay(if on { overlay } else { SurfaceOverlay::None }));
+        // Surface shading is a mutually exclusive 3-way choice; issue markers toggle independently.
+        let shading = b.view(cx, ids!(shading_row.shading));
+        for (path, overlay) in [
+            (ids!(ov_none), SurfaceOverlay::None),
+            (ids!(ov_overhangs), SurfaceOverlay::Overhangs),
+            (ids!(ov_thin_walls), SurfaceOverlay::ThinWalls),
+        ] {
+            if shading.radio_button(cx, path).clicked(actions) {
+                cx.action(PrintAction::SurfaceOverlay(overlay));
             }
         }
-        if let Some(on) = b.check_box(cx, ids!(checks.markers)).changed(actions) {
+        if let Some(on) = b.check_box(cx, ids!(markers_row.markers)).changed(actions) {
             cx.action(PrintAction::Markers(on));
         }
         if b.button(cx, ids!(fix)).clicked(actions) {
@@ -313,9 +334,11 @@ impl Widget for FabSlicePanel {
             b.view(cx, ids!(colors)).set_visible(cx, !p.finish && !resin);
             b.view(cx, ids!(resin)).set_visible(cx, resin);
             b.check_box(cx, ids!(resin.hang)).set_active(cx, !p.upright, Animate::No);
-            b.check_box(cx, ids!(checks.overhangs)).set_active(cx, p.overlay == SurfaceOverlay::Overhangs, Animate::No);
-            b.check_box(cx, ids!(checks.thin_walls)).set_active(cx, p.overlay == SurfaceOverlay::ThinWalls, Animate::No);
-            b.check_box(cx, ids!(checks.markers)).set_active(cx, !p.hide_markers, Animate::No);
+            let shading = b.view(cx, ids!(shading_row.shading));
+            shading.radio_button(cx, ids!(ov_none)).set_active(cx, p.overlay == SurfaceOverlay::None, Animate::No);
+            shading.radio_button(cx, ids!(ov_overhangs)).set_active(cx, p.overlay == SurfaceOverlay::Overhangs, Animate::No);
+            shading.radio_button(cx, ids!(ov_thin_walls)).set_active(cx, p.overlay == SurfaceOverlay::ThinWalls, Animate::No);
+            b.check_box(cx, ids!(markers_row.markers)).set_active(cx, !p.hide_markers, Animate::No);
             let fixable = fixable_object(state).is_some();
             b.button(cx, ids!(fix)).set_visible(cx, fixable);
             // a section with nothing to show hides: the legend and the overhangs come with a
@@ -377,6 +400,45 @@ mod tests {
             assert_eq!(export_failure(&p).as_deref(), failure);
             assert_eq!(stage_failure(&p).as_deref(), failure);
             assert_eq!(p.status, done);
+        }
+    }
+
+    #[test]
+    fn shading_button_group_is_exclusive_and_markers_are_independent() {
+        use crate::ui::shell::tests::PartTest;
+
+        let mut test = PartTest::new(|vm| {
+            makepad_widgets_core::script_mod_with(vm, WindowFamilies::default(), &[
+                makepad_widgets_fab::fab_mod, makepad_widgets_pickers::pickers_mod,
+                makepad_widgets_data::dock_mod, makepad_widgets_data::data_mod,
+                makepad_widgets_extras::glass_mod, makepad_widgets_extras::color_mod,
+                makepad_widgets_extras::charts_mod, makepad_widgets_rich_text::rich_text_mod,
+            ]);
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabSlicePanel{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let size = dvec2(380.0, 600.0);
+        for (overlay, hide_markers, expected) in [
+            (SurfaceOverlay::None, false, [true, false, false, true]),
+            (SurfaceOverlay::Overhangs, false, [false, true, false, true]),
+            (SurfaceOverlay::ThinWalls, true, [false, false, true, false]),
+        ] {
+            {
+                let mut s = test.state.borrow_mut();
+                s.print.overlay = overlay;
+                s.print.hide_markers = hide_markers;
+            }
+            test.draw_sized(size);
+            test.draw_incremental(size);
+            let shading = test.root.view(&test.cx, ids!(body.display.shading_row.shading));
+            let actual = [
+                shading.radio_button(&test.cx, ids!(ov_none)).active(&test.cx),
+                shading.radio_button(&test.cx, ids!(ov_overhangs)).active(&test.cx),
+                shading.radio_button(&test.cx, ids!(ov_thin_walls)).active(&test.cx),
+                test.root.check_box(&test.cx, ids!(body.display.markers_row.markers)).active(&test.cx),
+            ];
+            assert_eq!(actual, expected, "overlay={overlay:?} hide_markers={hide_markers}");
         }
     }
 }

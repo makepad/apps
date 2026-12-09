@@ -563,6 +563,40 @@ pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction) -> Result<Vec<Ch
             }
             out
         }
+        // Pin every currently auto-arranged (`at: None`) object at its current bed origin so
+        // auto-arrange turns off without moving any part.
+        PartAction::PinArranged => {
+            let round = |v: f64| {
+                let r = (v * 1000.0).round() / 1000.0;
+                if r.abs() < 1e-9 { 0.0 } else { r }
+            };
+            let mut seen = std::collections::HashSet::new();
+            let mut out = Vec::new();
+            for i in &c.instances {
+                for placed in &i.placed {
+                    if !placed.show || placed.at.is_some() {
+                        continue;
+                    }
+                    if !seen.insert((i.name.as_str(), placed.object.as_str())) {
+                        continue;
+                    }
+                    let id = fab_model::program::part_id(&i.name, &i.script.program.solids[placed.solid].id);
+                    let at = ev
+                        .plate
+                        .placed_parts()
+                        .position(|p| p.object == id)
+                        .and_then(|idx| origin(ev, idx))
+                        .map(|o| [round(o[0]), round(o[1])])
+                        .unwrap_or([0.0, 0.0]);
+                    out.push(Change::Place {
+                        instance: i.name.clone(),
+                        object: placed.object.clone(),
+                        arg: PlaceArg::At(Some(at)),
+                    });
+                }
+            }
+            out
+        }
         // One linked placement or an independent script, with its source overrides.
         PartAction::DuplicateLinked { object } | PartAction::DuplicateCopy { object } => {
             let Some((inst, _)) = c.object(object) else { return Ok(Vec::new()) };
@@ -1046,6 +1080,79 @@ fn sketch_edits(c: &Compiled, action: &PartAction) -> Option<Result<Vec<Change>,
             }
             Ok(out)
         }
+        PartAction::SketchSweep { profile, path } => {
+            let (p_inst, p_name) = profile;
+            let (w_inst, w_name) = path;
+            let Some((p_file, mut p_sketch, p_renew)) = sketch_of(c, p_inst) else {
+                return Some(gone());
+            };
+            if p_sketch.spline(p_name).is_none() {
+                return Some(gone());
+            }
+            let p_old = p_sketch.clone();
+            let mut secondary: Option<(String, String, Sketch, bool, Sketch)> = None;
+            let path_name = if w_inst == p_inst {
+                if p_sketch.spline(w_name).is_none() {
+                    return Some(gone());
+                }
+                w_name.clone()
+            } else {
+                let Some((s_file, s_sk, s_renew)) = sketch_of(c, w_inst) else {
+                    return Some(gone());
+                };
+                let Some(sp) = s_sk.spline(w_name).cloned() else {
+                    return Some(gone());
+                };
+                let dest_name = if p_sketch.spline(w_name).is_none()
+                    && !p_sketch.solids.iter().any(|s| s.name == *w_name)
+                {
+                    w_name.clone()
+                } else {
+                    p_sketch.free_name("spline")
+                };
+                p_sketch.splines.push(Spline { name: dest_name.clone(), ..sp });
+                secondary = Some((w_inst.clone(), s_file, s_sk.clone(), s_renew, s_sk));
+                dest_name
+            };
+            let make = fab::api::SketchMake::Sweep {
+                profile: p_name.clone(),
+                path: path_name,
+            };
+            if let Err(why) = push_sketch_make(&mut p_sketch, &make) {
+                return Some(Err(why));
+            }
+            let mut out = changes_preserving_paint(
+                &c.strokes,
+                p_inst,
+                &p_file,
+                false,
+                p_renew,
+                Some(&p_old),
+                &p_sketch,
+            );
+            if let Some((s_inst, s_file, mut s_sketch, s_renew, s_old)) = secondary {
+                let used: std::collections::HashSet<String> = s_sketch
+                    .solids
+                    .iter()
+                    .flat_map(|s| s.make.splines().into_iter().map(str::to_string))
+                    .collect();
+                s_sketch.splines.retain(|sp| sp.name != *w_name || used.contains(&sp.name));
+                if s_sketch.splines.is_empty() && s_sketch.solids.is_empty() {
+                    out.push(Change::RemoveInstance { instance: s_inst });
+                } else if s_sketch.splines.len() != s_old.splines.len() {
+                    out.extend(changes_preserving_paint(
+                        &c.strokes,
+                        &s_inst,
+                        &s_file,
+                        false,
+                        s_renew,
+                        Some(&s_old),
+                        &s_sketch,
+                    ));
+                }
+            }
+            Ok(out)
+        }
         PartAction::SketchArray { instance, splines, pivot, copies } => {
             if splines.is_empty() || copies.is_empty() {
                 return Some(Ok(Vec::new()));
@@ -1217,6 +1324,34 @@ pub fn sketch_make_created(c: &Compiled, action: &PartAction) -> Vec<(String, St
             push_sketch_make(&mut sketch, &make)
                 .ok()
                 .map(|name| vec![(primary_inst.clone(), name)])
+                .unwrap_or_default()
+        }
+        PartAction::SketchSweep { profile, path } => {
+            let (p_inst, p_name) = profile;
+            let (w_inst, w_name) = path;
+            let Some((_, mut sketch, _)) = sketch_of(c, p_inst) else { return Vec::new() };
+            if sketch.spline(p_name).is_none() { return Vec::new(); }
+            let path_name = if w_inst == p_inst {
+                if sketch.spline(w_name).is_none() { return Vec::new(); }
+                w_name.clone()
+            } else {
+                let Some((_, s_sk, _)) = sketch_of(c, w_inst) else { return Vec::new() };
+                let Some(sp) = s_sk.spline(w_name).cloned() else { return Vec::new() };
+                let dest_name = if sketch.spline(w_name).is_none() && !sketch.solids.iter().any(|s| s.name == *w_name) {
+                    w_name.clone()
+                } else {
+                    sketch.free_name("spline")
+                };
+                sketch.splines.push(fab_model::sketch::Spline { name: dest_name.clone(), ..sp });
+                dest_name
+            };
+            let make = fab::api::SketchMake::Sweep {
+                profile: p_name.clone(),
+                path: path_name,
+            };
+            push_sketch_make(&mut sketch, &make)
+                .ok()
+                .map(|name| vec![(p_inst.clone(), name)])
                 .unwrap_or_default()
         }
         _ => Vec::new(),
@@ -1535,12 +1670,22 @@ pub fn plate_info(c: Option<&Compiled>, ev: &Evaluated, revision: u64) -> PlateI
         fab_model::sketch::Sketch::parse(i.script.source()).into_iter().flat_map(|s| s.solids).map(|s| (i.name.clone(), s.name, from_make(&s.make)))
     }).collect();
     let merged_seams = crate::merge::merged_seams(c, ev);
+    let mut auto_groups = std::collections::HashSet::new();
+    for (i, p) in ev.plate.placed_parts().enumerate() {
+        if let Some(h) = ev.placed_handles(i) {
+            if h.at.is_none() {
+                auto_groups.insert(h.place.as_deref().unwrap_or(p.object.as_str()));
+            }
+        }
+    }
+    let auto_arranged = auto_groups.len();
     PlateInfo {
         parts,
         sketches,
         sketch_solids,
         merged_seams,
         arrange_gap: ev.arrange_gap,
+        auto_arranged,
         settings: ev.plate.settings.clone(),
         nozzles: ev.machine.nozzles.iter().map(|z| z.name.clone()).collect(),
         colors: ev.colors.clone(),
@@ -2252,6 +2397,53 @@ mod tests {
         let loft_p = ev.plate.placed_parts().find(|p| p.name == "loft1").expect("loft1 emitted");
         assert!((loft_p.bounds().max[2] - 18.0).abs() < 0.25);
 
+        // 1b. Cross-sketch Sweep imports open path spline from sk4 into sk3, builds solid, cleans up empty sk4.
+        let prof_sk = fab_model::sketch::Sketch {
+            splines: vec![fab_model::sketch::Spline {
+                name: "spline1".into(),
+                points: vec![[0.0, 0.0], [6.0, 0.0], [6.0, 6.0], [0.0, 6.0]],
+                z: 0.0,
+                smooth: false,
+                closed: true,
+                handles: Vec::new(),
+                shape: None,
+                plane: None,
+                project: None,
+            }],
+            solids: Vec::new(),
+            tail: Vec::new(),
+        };
+        let path_sk = fab_model::sketch::Sketch {
+            splines: vec![fab_model::sketch::Spline {
+                name: "spline1".into(),
+                points: vec![[80.0, 0.0], [95.0, 10.0], [110.0, 0.0]],
+                z: 4.0,
+                smooth: true,
+                closed: false,
+                handles: Vec::new(),
+                shape: None,
+                plane: None,
+                project: None,
+            }],
+            solids: Vec::new(),
+            tail: Vec::new(),
+        };
+        let mut sw_init = fab_model::sketch::changes("sk3", "sk3.cad.splash", true, false, &prof_sk);
+        sw_init.extend(fab_model::sketch::changes("sk4", "sk4.cad.splash", true, false, &path_sk));
+        let (_, upd) = model_.apply(&mut eval, "two-sweep-sketches", model_.head(), &sw_init, None).unwrap();
+        let (c_sw, ev_sw) = upd.unwrap();
+        let sweep_act = PartAction::SketchSweep {
+            profile: ("sk3".into(), "spline1".into()),
+            path: ("sk4".into(), "spline1".into()),
+        };
+        assert_eq!(sketch_make_created(&c_sw, &sweep_act), vec![("sk3".into(), "sweep1".into())]);
+        let sweep_batch = edits(&c_sw, &ev_sw, &sweep_act).expect("cross-sketch sweep edits");
+        let (_, upd) = model_.apply(&mut eval, "cross-sweep", model_.head(), &sweep_batch, None).unwrap();
+        let (c, ev) = upd.unwrap();
+        assert!(ev.warnings.is_empty(), "cross-sketch sweep warnings: {:?}", ev.warnings);
+        assert!(c.instance("sk4").is_none(), "empty secondary sweep sketch cleaned up");
+        assert!(ev.plate.placed_parts().any(|p| p.object == "sk3/sweep1"), "sweep1 emitted");
+
         // 2. 2D SketchArray (2x2 grid + circular rotated copy) in one undoable batch.
         let arr2d = PartAction::SketchArray {
             instance: "sk1".into(),
@@ -2366,6 +2558,7 @@ mod tests {
         let (c_arr, ev_arr) = upd.unwrap();
         let info = plate_info(Some(&c_arr), &ev_arr, 3);
         assert_eq!(info.parts.len(), 3);
+        assert_eq!(info.auto_arranged, 3, "Arrange marks all 3 objects as auto-arranged");
         let bed = ev_arr.machine.bed;
         for (i, p) in info.parts.iter().enumerate() {
             assert!(p.dropped, "arranged part {} must be dropped onto plate", p.object);
@@ -2384,9 +2577,27 @@ mod tests {
         let tall_size = [tall_p.max_mm[0] - tall_p.min_mm[0], tall_p.max_mm[1] - tall_p.min_mm[1], tall_p.max_mm[2] - tall_p.min_mm[2]];
         assert!((tall_size[0] - 30.0).abs() < 1e-3 && (tall_size[1] - 120.0).abs() < 1e-3 && (tall_size[2] - 30.0).abs() < 1e-3, "tall keeps transformed dimensions: {tall_size:?}");
 
-        // Undo restores the previous vertical and horizontal positions atomically.
+        // PinArranged pins every auto-arranged part in place and clears `auto_arranged` to 0.
+        let pin_batch = edits(&c_arr, &ev_arr, &PartAction::PinArranged).expect("pin arranged edits");
+        let (_, upd_pin) = model_.apply(&mut eval, "pin-arranged", model_.head(), &pin_batch, None).unwrap();
+        let (c_pin, ev_pin) = upd_pin.unwrap();
+        let pin_info = plate_info(Some(&c_pin), &ev_pin, 4);
+        assert_eq!(pin_info.auto_arranged, 0, "PinArranged clears auto_arranged count to 0");
+        for (before_p, after_p) in info.parts.iter().zip(&pin_info.parts) {
+            assert!(
+                (before_p.origin[0] - after_p.origin[0]).abs() < 1e-2 && (before_p.origin[1] - after_p.origin[1]).abs() < 1e-2,
+                "PinArranged must preserve {} position: {:?} -> {:?}",
+                before_p.object,
+                before_p.origin,
+                after_p.origin,
+            );
+        }
+
+        // Undo PinArranged restores auto_arranged == 3, and second Undo restores off-plate placement.
+        let (_, c_u1, ev_u1) = model_.history(&mut eval, model_.head(), fab_model::HistoryAction::Undo, None).unwrap();
+        assert_eq!(plate_info(Some(&c_u1), &ev_u1, 5).auto_arranged, 3);
         let (_, c_undo, ev_undo) = model_.history(&mut eval, model_.head(), fab_model::HistoryAction::Undo, None).unwrap();
-        let undo_info = plate_info(Some(&c_undo), &ev_undo, 4);
+        let undo_info = plate_info(Some(&c_undo), &ev_undo, 6);
         assert!(undo_info.parts.iter().any(|p| p.min_mm[2] < -5.0 && !p.dropped), "undo restores below-bed placement");
     }
 

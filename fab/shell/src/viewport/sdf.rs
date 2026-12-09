@@ -602,7 +602,7 @@ impl SdfLayer {
     /// finished builds.
     pub fn sync(&mut self, cx: &mut Cx, state: &AppState) -> SdfSync {
         let mut changed = false;
-        let as_mesh = state.view.look == crate::api::PartLook::Mesh;
+        let as_mesh = state.view.look == crate::api::PartLook::Mesh || state.view.xray;
         if as_mesh != self.as_mesh {
             self.as_mesh = as_mesh;
             log!("fab vp sdf look: {}", if as_mesh { "mesh" } else { "field" });

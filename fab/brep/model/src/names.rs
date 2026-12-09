@@ -561,6 +561,13 @@ pub struct Picked {
     pub sides: [Names; 2],
 }
 
+/// A corner vertex a vertex bevel took: its position, and the names of the faces meeting at it.
+#[derive(Clone, Debug)]
+pub struct PickedVertex {
+    pub at: [f64; 3],
+    pub faces: Vec<Names>,
+}
+
 /// The edges `ids` of a body with names `names`, as a blend step records them.
 pub fn picked(k: &Kernel, b: &mut Body, names: &[Names], ids: &[EdgeId]) -> Result<Vec<Picked>, BrepError> {
     crate::guard::check_entry(k, "picked")?;
@@ -588,6 +595,8 @@ pub struct Step<'a> {
     pub shell: f64,
     /// A fillet's or chamfer's edges and size; `fillet` tells which.
     pub blend: Option<(&'a [Picked], f64, bool)>,
+    /// A vertex bevel's picked corners, so every fresh corner face gets `Role::Corner(...)`.
+    pub vertex_bevel: Option<&'a [PickedVertex]>,
     /// Multi-operand boolean step: tag each output face with `Role::Operand(j)` for every
     /// contributing input operand `j` so intersection seam edges are exact.
     pub boolean: bool,
@@ -678,6 +687,32 @@ pub fn carry(k: &Kernel, out: &mut Body, inputs: &mut [Body], in_names: &[Vec<Na
             names[i].insert(FaceName { origin: step.key, role: Role::Inner(None) });
         }
         new_face[i] = from.is_empty();
+    }
+    if let Some(verts) = step.vertex_bevel {
+        for i in 0..faces.len() {
+            if !new_face[i] {
+                continue;
+            }
+            let sample = pts[i].first().copied().unwrap_or([0.0; 3]);
+            if let Some(pv) = verts.iter().min_by(|a, b| {
+                let da = dot(sub(sample, a.at), sub(sample, a.at));
+                let db = dot(sub(sample, b.at), sub(sample, b.at));
+                da.total_cmp(&db)
+            }) {
+                let mut round: BTreeSet<FaceName> = BTreeSet::new();
+                for fnames in &pv.faces {
+                    for n in fnames {
+                        if !matches!(n.role, Role::Operand(_)) {
+                            round.insert(n.clone());
+                        }
+                    }
+                }
+                if !round.is_empty() {
+                    names[i].insert(FaceName { origin: step.key, role: Role::Corner(round.into_iter().collect()) });
+                }
+            }
+        }
+        return Ok(names);
     }
     let Some((edges, size, fillet)) = step.blend else { return Ok(names) };
     // The result's adjacency, with the edges each pair of faces shares.

@@ -174,6 +174,8 @@ pub struct FabNavGizmo {
     area: Area,
     #[rust]
     ball_rect: Rect,
+    /// Axis ball centres relative to `self.area.rect(cx).pos` (immune to deferred
+    /// parent alignment/Filler shifts in `end_turtle()`).
     #[rust]
     balls: Vec<(PresetView, DVec2, f64)>,
     #[rust]
@@ -214,18 +216,31 @@ impl FabNavGizmo {
         base * (0.78 + 0.22 * (depth * 0.5 + 0.5))
     }
 
-    fn nearest_ball(&self, pos: DVec2) -> Option<usize> {
-        let mut best = None;
-        let mut best_d = f64::MAX;
-        for (i, (_, p, depth)) in self.balls.iter().enumerate() {
-            let d = (pos - *p).length();
+    fn nearest_ball(&self, cx: &Cx, abs: DVec2) -> Option<usize> {
+        let origin = self.area.rect(cx).pos;
+        let local = abs - origin;
+        // Iterate front-to-back (balls are sorted back-to-front by depth) so the
+        // frontmost overlapping ball wins over a ghost behind it.
+        for (i, (_, p, depth)) in self.balls.iter().enumerate().rev() {
+            let d = (local - *p).length();
             let r = self.ball_radius(*depth, false) + 2.0;
-            if d < r && d < best_d {
-                best_d = d;
-                best = Some(i);
+            if d < r {
+                return Some(i);
             }
         }
-        best
+        None
+    }
+
+    fn opposite_preset(preset: PresetView) -> PresetView {
+        match preset {
+            PresetView::Right => PresetView::Left,
+            PresetView::Left => PresetView::Right,
+            PresetView::Back => PresetView::Front,
+            PresetView::Front => PresetView::Back,
+            PresetView::Top => PresetView::Bottom,
+            PresetView::Bottom => PresetView::Top,
+            PresetView::Isometric => PresetView::Isometric,
+        }
     }
 
 
@@ -282,8 +297,14 @@ impl Widget for FabNavGizmo {
                 if !self.dragged && !fe.cancelled {
                     if self.double {
                         cx.action(ShellAction::FrameAll);
-                    } else if let Some(i) = self.nearest_ball(fe.abs) {
-                        cx.action(ShellAction::PresetView(self.balls[i].0));
+                    } else if let Some(i) = self.nearest_ball(cx, fe.abs) {
+                        let mut preset = self.balls[i].0;
+                        if let Some(state) = scope.data.get::<AppState>() {
+                            if state.view.pane(self.pane).preset == Some(preset) {
+                                preset = Self::opposite_preset(preset);
+                            }
+                        }
+                        cx.action(ShellAction::PresetView(preset));
                     } else {
                         cx.action(ShellAction::PresetView(PresetView::Isometric));
                     }
@@ -296,10 +317,10 @@ impl Widget for FabNavGizmo {
                 self.area.redraw(cx);
             }
             Hit::FingerHoverIn(fh) | Hit::FingerHoverOver(fh) => {
-                let ball = self.nearest_ball(fh.abs);
+                let ball = self.nearest_ball(cx, fh.abs);
                 if ball != self.hover_ball || !self.hovered {
                     if !self.hovered {
-                        let r = self.ball_rect;
+                        let r = self.area.rect(cx);
                         cx.widget_action(self.uid, TipAction::HoverIn("Click an axis to look along it, the middle for three-quarter; double-click to frame the plate (Home); drag to orbit".to_string(), r));
                     }
                     self.hover_ball = ball;
@@ -415,9 +436,104 @@ impl Widget for FabNavGizmo {
                 self.draw_text
                     .draw_abs(cx, *pos + dvec2(-r * 0.38, -r * 0.75), label);
             }
-            self.balls.push((*preset, *pos, *depth));
+            self.balls.push((*preset, *pos - self.ball_rect.pos, *depth));
         }
 
         DrawStep::done()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::shell::tests::PartTest;
+
+    #[test]
+    fn bottom_left_nav_gizmo_axis_clicks_emit_matching_presets_after_filler_shift() {
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.apply_core(&ShellAction::SetTool(Tool::Select));
+        }
+        test.root.borrow_mut::<crate::ui::stage::FabStage>().unwrap().bind(
+            &mut test.cx,
+            &mut *test.state.borrow_mut(),
+            PaneId::PLATE_ZERO,
+            crate::ui::areas::Instance::first(crate::ui::editors::Editor::Viewport),
+        );
+        test.draw_sized(dvec2(1100.0, 720.0));
+
+        let gizmo_w = test.root.widget(&test.cx, ids!(primary.nav.nav_col.gizmo));
+        let gizmo_rect = gizmo_w.area().rect(&test.cx);
+        assert!(gizmo_rect.pos.y > 500.0, "nav gizmo must sit in the bottom-left after Filler shift: {gizmo_rect:?}");
+        assert!(gizmo_rect.pos.x < 40.0, "nav gizmo must sit near the left edge: {gizmo_rect:?}");
+
+        let ball_abs = |test: &PartTest, wanted: PresetView| -> DVec2 {
+            let g = test.root.widget(&test.cx, ids!(primary.nav.nav_col.gizmo));
+            let origin = g.area().rect(&test.cx).pos;
+            let local = g.borrow::<FabNavGizmo>().unwrap().balls.iter()
+                .find(|(p, _, _)| *p == wanted)
+                .map(|(_, pos, _)| *pos)
+                .expect("axis ball recorded");
+            origin + local
+        };
+
+        let mut t = 1.0;
+        let mut click = |test: &mut PartTest, abs: DVec2| -> Vec<PresetView> {
+            t += 0.05;
+            let down = Event::MouseDown(MouseDownEvent {
+                abs,
+                button: MouseButton::PRIMARY,
+                window_id: WindowId(1, 1),
+                modifiers: Default::default(),
+                handled: Default::default(),
+                time: t,
+            });
+            let up = Event::MouseUp(MouseUpEvent {
+                abs,
+                button: MouseButton::PRIMARY,
+                window_id: WindowId(1, 1),
+                modifiers: Default::default(),
+                time: t + 0.01,
+            });
+            let mut presets = Vec::new();
+            for ev in [down, up] {
+                if let Event::MouseDown(e) = &ev {
+                    test.cx.fingers.first_mouse_button = Some((e.button, e.window_id));
+                }
+                let actions = test.cx.capture_actions(|cx| {
+                    test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                });
+                for a in actions.iter() {
+                    if let Some(ShellAction::PresetView(p)) = a.downcast_ref::<ShellAction>() {
+                        presets.push(*p);
+                    }
+                }
+                if !actions.is_empty() {
+                    let aev = Event::Actions(actions);
+                    test.root.handle_event(&mut test.cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                }
+            }
+            presets
+        };
+
+        for wanted in [PresetView::Top, PresetView::Right, PresetView::Back, PresetView::Front] {
+            let pos = ball_abs(&test, wanted);
+            assert!(gizmo_rect.contains(pos), "{wanted:?} ball position {pos:?} must lie inside post-shift gizmo rect {gizmo_rect:?}");
+            let got = click(&mut test, pos);
+            assert_eq!(got, vec![wanted], "clicking {wanted:?} axis ball must emit PresetView::{wanted:?}");
+            test.draw_sized(dvec2(1100.0, 720.0));
+        }
+
+        // Clicking Front again while already in Front view flips to Back (opposite axis).
+        let front_pos = ball_abs(&test, PresetView::Front);
+        let flip = click(&mut test, front_pos);
+        assert_eq!(flip, vec![PresetView::Back], "re-clicking active axis flips to its opposite");
     }
 }

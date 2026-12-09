@@ -50,11 +50,10 @@ script_mod! {
         Group := PropSection{
             // a grip to move it among its part's groups (never out of them)
             grip: true
-            // out over the enclosing section's right inset, so its fields end where the Part's
-            // other fields do; its rows start where theirs do (inside the left inset, so a long
-            // name's start is never cut at the panel's edge); the sections' gap above it, none
-            // below: every bar stands that gap from the next, the Part's next section's too
-            margin: Inset{right: 0.0 - theme.prop_pad top: theme.prop_section_gap * 2.0}
+            // the sections' gap above it, none below: every bar stands that gap from the next,
+            // the Part's next section's too (its enclosing section's body already carries
+            // `prop_pad` on both sides, so its bar, grip and fields align with top-level sections)
+            margin: Inset{top: theme.prop_section_gap * 2.0}
             // its bar indented a short level (10 in from the section's rows' start), its rows with it
             header +: {hdr +: {margin: Inset{left: 10.0} padding: Inset{left: theme.prop_label_gap right: theme.prop_pad}}}
             body: View{
@@ -1477,5 +1476,198 @@ mod tests {
         assert!(!is_open(&open, "Fins"), "it opens once");
         open_declared(true, ["Cords"].into_iter(), &mut seen, &mut open);
         assert!(is_open(&open, "Cords") && !is_open(&open, "Bell") && is_open(&open, "Parameters"), "a new part starts over: {open:?}");
+    }
+
+    #[test]
+    fn indented_section_headers_and_grips_align_with_top_level_sections() {
+        use crate::print::calibrate::CalStepRow;
+        use crate::print::PrinterChoice;
+        use crate::ui::shell::tests::PartTest;
+        use fab_printer_link::Snapshot;
+        let size = dvec2(320.0, 900.0);
+        let init_vm = |vm: &mut ScriptVm| {
+            makepad_widgets_core::script_mod_with(vm, WindowFamilies::default(), &[
+                makepad_widgets_fab::fab_mod,
+                makepad_widgets_pickers::pickers_mod,
+                makepad_widgets_data::dock_mod,
+                makepad_widgets_data::data_mod,
+                makepad_widgets_extras::glass_mod,
+                makepad_widgets_extras::color_mod,
+                makepad_widgets_extras::charts_mod,
+                makepad_widgets_rich_text::rich_text_mod,
+            ]);
+            crate::script_mod(vm);
+        };
+
+        // 1. Part panel: top-level Transform/Parameters/Colours vs nested parameter Groups & Mass.
+        let mut part = PartTest::new(|vm| {
+            init_vm(vm);
+            let value = vm.eval(script! { mod.widgets.FabPartPanel{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let el = ElementId(11);
+        {
+            let mut s = part.state.borrow_mut();
+            s.plate.revision = 1;
+            s.plate.parts.push(PlatePart {
+                object: "p1/body".into(),
+                script: "p1".into(),
+                name: "body".into(),
+                element: Some(el),
+                ..Default::default()
+            });
+            s.params.parts = vec![Arc::new(PartParamsView {
+                object: "p1/body".into(),
+                params: vec![ParamView {
+                    key: "p1/base_h".into(),
+                    label: "Height".into(),
+                    group: "Base".into(),
+                    kind: ParamKind::Length,
+                    unit: "mm".into(),
+                    value: ParamValue::Num(20.0),
+                    min: 1.0,
+                    max: 100.0,
+                    limits: [Some(1.0), Some(100.0)],
+                    step: 0.5,
+                    declared: true,
+                    objects: vec!["p1/body".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })];
+            s.scene_state.select_only(el);
+        }
+        part.draw_sized(size);
+        part.draw_incremental(size);
+
+        let rect_of = |cx: &Cx, w: &WidgetRef| w.area().rect(cx);
+        let top_hdr = rect_of(&part.cx, &part.root.widget(&part.cx, ids!(body.rest.params_slot.params.hdr)));
+        let top_grip = rect_of(&part.cx, &part.root.widget(&part.cx, ids!(body.rest.params_slot.params.hdr.grip)));
+        let transform_hdr = rect_of(&part.cx, &part.root.widget(&part.cx, ids!(body.rest.transform_slot.transform.hdr)));
+        let transform_grip = rect_of(&part.cx, &part.root.widget(&part.cx, ids!(body.rest.transform_slot.transform.hdr.grip)));
+        let transform_row = rect_of(&part.cx, &part.root.widget(&part.cx, ids!(body.rest.transform_slot.transform.anchor_row)));
+
+        let panel = part.root.widget(&part.cx, ids!(body.rest.params_slot.params.panel));
+        let base_id = row_id(&RowKind::Group("Base".into()));
+        let mass_id = row_id(&RowKind::Mass);
+        let base_hdr = rect_of(&part.cx, &panel.widget(&part.cx, &[base_id, live_id!(hdr)]));
+        let base_grip = rect_of(&part.cx, &panel.widget(&part.cx, &[base_id, live_id!(hdr), live_id!(grip)]));
+        let base_row = rect_of(&part.cx, &panel.widget(&part.cx, &[row_id(&RowKind::Param("p1/base_h".into()))]));
+        let mass_hdr = rect_of(&part.cx, &panel.widget(&part.cx, &[mass_id, live_id!(hdr)]));
+        let mass_grip = rect_of(&part.cx, &panel.widget(&part.cx, &[mass_id, live_id!(hdr), live_id!(grip)]));
+
+        // 2. Slice panel: top-level Legend vs nested LegendPart (key_box).
+        let mut slice = PartTest::new(|vm| {
+            init_vm(vm);
+            let value = vm.eval(script! { mod.widgets.FabSlicePanel{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        slice.root = slice.root.widget(&slice.cx, ids!(body));
+        slice.draw_sized(size);
+        slice.draw_incremental(size);
+        let slice_top_hdr = rect_of(&slice.cx, &slice.root.widget(&slice.cx, ids!(legend_box_slot.legend_box.hdr)));
+        let slice_top_grip = rect_of(&slice.cx, &slice.root.widget(&slice.cx, ids!(legend_box_slot.legend_box.hdr.grip)));
+        let slice_sub_hdr = rect_of(&slice.cx, &slice.root.widget(&slice.cx, ids!(legend_box_slot.legend_box.legend_parts.key_box_slot.key_box.hdr)));
+        let slice_sub_grip = rect_of(&slice.cx, &slice.root.widget(&slice.cx, ids!(legend_box_slot.legend_box.legend_parts.key_box_slot.key_box.hdr.grip)));
+
+        // 3. Printer panel: PrinterSection (`active`) vs nested Sub (`settings_box`, `calibrate_part`) vs Calibration Step.
+        let mut printer = PartTest::new(|vm| {
+            init_vm(vm);
+            let value = vm.eval(script! { mod.widgets.FabPrinterPanel{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        {
+            let mut s = printer.state.borrow_mut();
+            let a = PrinterChoice::Real("A".into());
+            s.print.links.picked = a.clone();
+            s.print.links.choices.push((a.clone(), "Printer A".into()));
+            s.print.printers.set(&a, 1, Arc::new(Snapshot { name: "Printer A".into(), ..Default::default() }));
+            s.print.calibrate.steps.push(CalStepRow {
+                title: "Clearance".into(),
+                feeds: "Mechanics".into(),
+                ..Default::default()
+            });
+        }
+        printer.draw_sized(size);
+        printer.draw_incremental(size);
+        let pr_top_hdr = rect_of(&printer.cx, &printer.root.widget(&printer.cx, ids!(body.active.hdr)));
+        let pr_top_grip = rect_of(&printer.cx, &printer.root.widget(&printer.cx, ids!(body.active.hdr.grip)));
+        let pr_sub_hdr = rect_of(&printer.cx, &printer.root.widget(&printer.cx, ids!(body.active.settings_box.hdr)));
+        let pr_sub_grip = rect_of(&printer.cx, &printer.root.widget(&printer.cx, ids!(body.active.settings_box.hdr.grip)));
+        let pr_cal_hdr = rect_of(&printer.cx, &printer.root.widget(&printer.cx, ids!(body.active.calibrate_part.hdr)));
+        let pr_cal_grip = rect_of(&printer.cx, &printer.root.widget(&printer.cx, ids!(body.active.calibrate_part.hdr.grip)));
+        let steps_w = printer.root.widget(&printer.cx, ids!(body.active.calibrate_part.steps));
+        let pr_step_hdr = rect_of(&printer.cx, &steps_w.widget(&printer.cx, &[LiveId(1), live_id!(hdr)]));
+        let pr_step_grip = rect_of(&printer.cx, &steps_w.widget(&printer.cx, &[LiveId(1), live_id!(hdr), live_id!(grip)]));
+
+        assert!(top_hdr.size.x > 0.0 && slice_top_hdr.size.x > 0.0 && pr_top_hdr.size.x > 0.0, "all three panels must draw");
+        assert!((transform_hdr.pos.x + transform_hdr.size.x - (top_hdr.pos.x + top_hdr.size.x)).abs() < 0.5);
+        assert!((transform_grip.pos.x - top_grip.pos.x).abs() < 0.5);
+        assert!(
+            (base_hdr.pos.x + base_hdr.size.x - (top_hdr.pos.x + top_hdr.size.x)).abs() < 0.5,
+            "indented Base header right edge must match top-level section header"
+        );
+        assert!(
+            (base_grip.pos.x - top_grip.pos.x).abs() < 0.5,
+            "indented Base grip x ({}) must match top-level section grip x ({})",
+            base_grip.pos.x,
+            top_grip.pos.x
+        );
+        assert!(
+            (base_row.pos.x + base_row.size.x - (transform_row.pos.x + transform_row.size.x)).abs() < 0.5,
+            "indented Base row right edge ({}) must match top-level Transform row right edge ({})",
+            base_row.pos.x + base_row.size.x,
+            transform_row.pos.x + transform_row.size.x
+        );
+        assert!(
+            (mass_hdr.pos.x + mass_hdr.size.x - (top_hdr.pos.x + top_hdr.size.x)).abs() < 0.5,
+            "indented Mass and balance header right edge must match top-level section header"
+        );
+        assert!(
+            (mass_grip.pos.x - top_grip.pos.x).abs() < 0.5,
+            "indented Mass and balance grip x ({}) must match top-level section grip x ({})",
+            mass_grip.pos.x,
+            top_grip.pos.x
+        );
+        assert!(
+            (slice_sub_hdr.pos.x + slice_sub_hdr.size.x - (slice_top_hdr.pos.x + slice_top_hdr.size.x)).abs() < 0.5,
+            "indented LegendPart header right edge must match Legend header"
+        );
+        assert!(
+            (slice_sub_grip.pos.x - slice_top_grip.pos.x).abs() < 0.5,
+            "indented LegendPart grip x ({}) must match Legend grip x ({})",
+            slice_sub_grip.pos.x,
+            slice_top_grip.pos.x
+        );
+        assert!(
+            (pr_sub_hdr.pos.x + pr_sub_hdr.size.x - (pr_top_hdr.pos.x + pr_top_hdr.size.x)).abs() < 0.5,
+            "indented Printer Sub header right edge must match PrinterSection header"
+        );
+        assert!(
+            (pr_sub_grip.pos.x - pr_top_grip.pos.x).abs() < 0.5,
+            "indented Printer Sub grip x ({}) must match PrinterSection grip x ({})",
+            pr_sub_grip.pos.x,
+            pr_top_grip.pos.x
+        );
+        assert!(
+            (pr_cal_hdr.pos.x + pr_cal_hdr.size.x - (pr_top_hdr.pos.x + pr_top_hdr.size.x)).abs() < 0.5,
+            "indented Calibration Sub header right edge must match PrinterSection header"
+        );
+        assert!(
+            (pr_cal_grip.pos.x - pr_top_grip.pos.x).abs() < 0.5,
+            "indented Calibration Sub grip x ({}) must match PrinterSection grip x ({})",
+            pr_cal_grip.pos.x,
+            pr_top_grip.pos.x
+        );
+        assert!(
+            (pr_step_hdr.pos.x + pr_step_hdr.size.x - (pr_top_hdr.pos.x + pr_top_hdr.size.x)).abs() < 0.5,
+            "indented Calibration Step header right edge must match PrinterSection header"
+        );
+        assert!(
+            (pr_step_grip.pos.x - pr_top_grip.pos.x).abs() < 0.5,
+            "indented Calibration Step grip x ({}) must match PrinterSection grip x ({})",
+            pr_step_grip.pos.x,
+            pr_top_grip.pos.x
+        );
     }
 }

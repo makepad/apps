@@ -629,6 +629,75 @@ fn install(vm: &mut ScriptVm, module: ScriptObject, ext: ScriptObject, ctx: Shar
         }
         made_here(vm, edge.into())
     });
+    // `m.vertex(b.top, b.front, b.right, {near: [..]})` or `m.vertex([f1 f2 f3 f4], {near: [..]})`:
+    // an exact corner vertex by the faces meeting at it.
+    vm.add_method(module, id_lut!(vertex), script_args!(a = NIL, b = NIL, c = NIL, d = NIL, opts = NIL), |vm, args| {
+        let raw = [
+            arg(vm, args, id_lut!(a)),
+            arg(vm, args, id_lut!(b)),
+            arg(vm, args, id_lut!(c)),
+            arg(vm, args, id_lut!(d)),
+            arg(vm, args, id_lut!(opts)),
+        ];
+        let heap = vm.bx.heap_ref();
+        let mut faces: Vec<ScriptValue> = Vec::new();
+        let mut opt_val: Option<ScriptValue> = None;
+        if let Some(arr) = raw[0].as_array() {
+            for i in 0..heap.array_len(arr) {
+                let v = heap.array_index(arr, i, NoTrap);
+                if !is_a(heap, v, id_lut!(Face)) {
+                    return script_err_invalid_args!(vm.trap(), "m.vertex takes faces meeting at a corner: m.vertex(b.top, b.front, b.right)");
+                }
+                faces.push(v);
+            }
+            if !raw[1].is_nil() {
+                opt_val = Some(raw[1]);
+            }
+        } else {
+            for v in raw {
+                if v.is_nil() {
+                    continue;
+                }
+                if is_a(heap, v, id_lut!(Face)) {
+                    faces.push(v);
+                } else if opt_val.is_none() && v.as_object().is_some() {
+                    opt_val = Some(v);
+                } else {
+                    return script_err_invalid_args!(vm.trap(), "m.vertex takes the faces meeting at a corner: m.vertex(b.top, b.front, b.right), or with {{near: [x y z]}}");
+                }
+            }
+        }
+        if faces.len() < 3 {
+            return script_err_invalid_args!(vm.trap(), "m.vertex takes at least three faces meeting at a corner: m.vertex(b.top, b.front, b.right)");
+        }
+        let mut extra = Vec::new();
+        if let Some(o) = opt_val.and_then(|v| v.as_object()) {
+            let mut entries: Vec<(ScriptValue, ScriptValue)> = heap.map_entries(o).iter().map(|e| (e.key, e.value)).collect();
+            for i in 0..heap.vec_len(o) {
+                let e = heap.vec_key_value(o, i, NoTrap);
+                entries.push((e.key, e.value));
+            }
+            for (key, value) in entries {
+                match key.as_id() {
+                    Some(k) if k == id_lut!(near) => extra.push((k, value)),
+                    Some(k) if k == id_lut!(__proto) => {}
+                    _ => return script_err_invalid_args!(vm.trap(), "m.vertex's option is near: [x y z] (disambiguates when those faces meet at more than one corner)"),
+                }
+            }
+        }
+        let heap = vm.bx.heap_mut();
+        let list = heap.new_array();
+        for f in faces {
+            heap.array_push_unchecked(list, f);
+        }
+        let vertex = heap.new_object();
+        heap.set_value_def(vertex, id_lut!(__proto).into(), ScriptValue::from_id(id_lut!(Vertex)));
+        heap.set_value_def(vertex, id_lut!(faces).into(), list.into());
+        for (k, v) in extra {
+            heap.set_value_def(vertex, k.into(), v);
+        }
+        made_here(vm, vertex.into())
+    });
     // `m.constrained_sketch({points: {..} constraints: [..]})`: the record as a ConstrainedSketch,
     // its fields and where it was written kept.
     vm.add_method(module, id_lut!(constrained_sketch), script_args!(spec = NIL), |vm, args| {

@@ -68,7 +68,7 @@ pub use vm::{Obj, ParamCall, Reader, V};
 pub use makepad_csg_sdf as csg_sdf;
 pub use makepad_csg_graph as csg_graph;
 
-use makepad_csg_graph::edges::{EdgeFilter, EdgeKind, EdgeName, EdgeSel, Face as FaceRole, FaceName, Role};
+use makepad_csg_graph::edges::{EdgeFilter, EdgeKind, EdgeName, EdgeSel, Face as FaceRole, FaceName, Role, VertexName, VertexSel};
 use makepad_csg_graph::{Align, BoolMode, BrepOp, SplitPiece, SplitPins, Font, SdfKernel, SdfNode, SdfShape, GearSpec, Graph, HoleKind, LoftFrame, LoftSection, MirrorPlane, NodeId, Op, Open, Path3, Plane, Ring, Seg, Shape, Sketch, P3};
 use makepad_csg_mech::weave::{self, Frame, SquareLink, Weave, WeaveProfile};
 use makepad_csg_cad::constrain as solve;
@@ -2273,8 +2273,25 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                 }
                 if bypassed {
                     brep_bypass(source)
+                } else if f.get("vertices").is_some() {
+                    if f.get("edges").is_some() {
+                        return f.err("pass either 'edges' or 'vertices', not both");
+                    }
+                    let op = BrepOp::BevelVertex { size: f.len("radius")?, round: true, vertices: self.vertices(&f, source)? };
+                    self.skipped(id, op, source)
                 } else {
-                    let op = BrepOp::Fillet { radius: f.len("radius")?, edges: self.edges(&f, source)? };
+                    let mode = match f.choice("mode", "round")? {
+                        "chordal" => makepad_csg_graph::FilletMode::Chordal,
+                        "g2" => makepad_csg_graph::FilletMode::G2,
+                        "g3" => makepad_csg_graph::FilletMode::G3,
+                        _ => makepad_csg_graph::FilletMode::Round,
+                    };
+                    let tension = match f.opt_num("tension")? {
+                        Some(t) if t.is_finite() && (0.05..=0.95).contains(&t) => Some(t),
+                        Some(t) => return f.err(format!("'tension' must be between 0.05 and 0.95, not {t}")),
+                        None => None,
+                    };
+                    let op = BrepOp::Fillet { radius: f.len("radius")?, edges: self.edges(&f, source)?, mode, tension };
                     self.skipped(id, op, source)
                 }
             }
@@ -2285,6 +2302,12 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                 }
                 if bypassed {
                     brep_bypass(source)
+                } else if f.get("vertices").is_some() {
+                    if f.get("edges").is_some() {
+                        return f.err("pass either 'edges' or 'vertices', not both");
+                    }
+                    let op = BrepOp::BevelVertex { size: f.len("size")?, round: false, vertices: self.vertices(&f, source)? };
+                    self.skipped(id, op, source)
                 } else {
                     let op = BrepOp::Chamfer { size: f.len("size")?, edges: self.edges(&f, source)? };
                     self.skipped(id, op, source)
@@ -4021,6 +4044,54 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                 }
                 v => sel.any.push(one(v)?),
             }
+        }
+        Ok(sel)
+    }
+
+    fn vertices(&mut self, f: &Fields, input: NodeId) -> Res<VertexSel> {
+        let items: Vec<V> = match f.get("vertices") {
+            None => return Ok(VertexSel::default()),
+            Some(V::Arr(list)) => list.clone(),
+            Some(v) => vec![v.clone()],
+        };
+        let mut sel = VertexSel::default();
+        for v in &items {
+            match v {
+                V::Obj(o) if o.proto.as_deref() == Some("Vertex") => {
+                    let Some(V::Arr(face_vals)) = o.get("faces") else {
+                        return f.err("m.vertex needs at least three faces");
+                    };
+                    let mut faces = Vec::with_capacity(face_vals.len());
+                    for fv in face_vals {
+                        faces.push(self.face_name(f, "vertices", fv, input)?);
+                    }
+                    let near = match o.get("near") {
+                        Some(p) => Some(f.p3_of("m.vertex near", p)?),
+                        None => None,
+                    };
+                    sel.named.push(VertexName { faces, near });
+                    self.selector_at(o.loc);
+                }
+                V::Obj(o) => {
+                    let mut saw_near = false;
+                    for (k, x) in &o.fields {
+                        match k.as_str() {
+                            "near" => {
+                                sel.near.push(f.p3_of("vertices.near", x)?);
+                                saw_near = true;
+                            }
+                            other => return f.err(format!("vertices has no condition '{other}' (use m.vertex(f1, f2, f3) or {{near: [x y z]}})")),
+                        }
+                    }
+                    if !saw_near {
+                        return f.err("a vertex selector is m.vertex(f1, f2, f3) or {near: [x y z]}");
+                    }
+                }
+                other => return f.err(format!("a vertex selector is m.vertex(f1, f2, f3) or {{near: [x y z]}}, not {}", other.describe())),
+            }
+        }
+        if sel.is_empty() {
+            return f.err("'vertices' needs at least one vertex selector");
         }
         Ok(sel)
     }

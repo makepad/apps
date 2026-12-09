@@ -2926,6 +2926,393 @@ pub fn extrude_brep_expr(sp: &Spline, z_start: f64, height: f64) -> Option<Strin
     })
 }
 
+/// Proper 2D segment-segment intersection test (`(a, b)` vs `(c, d)`), returning true when they
+/// cross or touch within `eps`.
+fn segs_touch_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], eps: f64) -> bool {
+    seg_seg_dist_sq_2d(a, b, c, d) <= eps * eps
+}
+
+/// Ray `orig + t * dir` (`t > 0`) intersection with axis-aligned box `[u0, u1] x [v0, v1]`
+/// (assuming `orig` lies strictly inside the box). Returns `(hit_point, perimeter_s)` where
+/// `perimeter_s` runs CCW in `[0, 4)`: bottom `[0,1)`, right `[1,2)`, top `[2,3)`, left `[3,4)`.
+fn ray_hit_box_2d(orig: [f64; 2], dir: [f64; 2], u0: f64, v0: f64, u1: f64, v1: f64) -> Option<([f64; 2], f64)> {
+    let w = (u1 - u0).max(1e-9);
+    let h = (v1 - v0).max(1e-9);
+    let mut best_t = f64::INFINITY;
+    let mut best_hit = [0.0; 2];
+    let mut best_s = 0.0;
+    // Right edge u = u1
+    if dir[0] > 1e-12 {
+        let t = (u1 - orig[0]) / dir[0];
+        let v = orig[1] + t * dir[1];
+        if t > 0.0 && t < best_t && v >= v0 - 1e-6 && v <= v1 + 1e-6 {
+            let vc = v.clamp(v0, v1);
+            best_t = t;
+            best_hit = [u1, vc];
+            best_s = 1.0 + (vc - v0) / h;
+        }
+    }
+    // Left edge u = u0
+    if dir[0] < -1e-12 {
+        let t = (u0 - orig[0]) / dir[0];
+        let v = orig[1] + t * dir[1];
+        if t > 0.0 && t < best_t && v >= v0 - 1e-6 && v <= v1 + 1e-6 {
+            let vc = v.clamp(v0, v1);
+            best_t = t;
+            best_hit = [u0, vc];
+            best_s = 3.0 + (v1 - vc) / h;
+        }
+    }
+    // Top edge v = v1
+    if dir[1] > 1e-12 {
+        let t = (v1 - orig[1]) / dir[1];
+        let u = orig[0] + t * dir[0];
+        if t > 0.0 && t < best_t && u >= u0 - 1e-6 && u <= u1 + 1e-6 {
+            let uc = u.clamp(u0, u1);
+            best_t = t;
+            best_hit = [uc, v1];
+            best_s = 2.0 + (u1 - uc) / w;
+        }
+    }
+    // Bottom edge v = v0
+    if dir[1] < -1e-12 {
+        let t = (v0 - orig[1]) / dir[1];
+        let u = orig[0] + t * dir[0];
+        if t > 0.0 && t < best_t && u >= u0 - 1e-6 && u <= u1 + 1e-6 {
+            let uc = u.clamp(u0, u1);
+            best_t = t;
+            best_hit = [uc, v0];
+            best_s = (uc - u0) / w;
+        }
+    }
+    best_t.is_finite().then_some((best_hit, best_s.rem_euclid(4.0)))
+}
+
+fn unit_2d(v: [f64; 2]) -> Option<[f64; 2]> {
+    let l = v[0].hypot(v[1]);
+    (l > 1e-9 && l.is_finite()).then(|| [v[0] / l, v[1] / l])
+}
+
+fn rot_2d(v: [f64; 2], deg: f64) -> [f64; 2] {
+    let (s, c) = deg.to_radians().sin_cos();
+    [v[0] * c - v[1] * s, v[0] * s + v[1] * c]
+}
+
+fn signed_area_2d(poly: &[[f64; 2]]) -> f64 {
+    let n = poly.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut a = 0.0;
+    for i in 0..n {
+        let p = poly[i];
+        let q = poly[(i + 1) % n];
+        a += p[0] * q[1] - q[0] * p[1];
+    }
+    0.5 * a
+}
+
+/// Build a closed 2D CCW Splash sketch expression (`Polygon{...}` or `Path{...}`) for the
+/// half-space cutter bounded by open drawing object `sp` and closed around outer rectangle
+/// `target_uv = ([tu0, tv0], [tu1, tv1])` in `sp`'s plane.
+///
+/// Returns `(splash_sketch_expr, closed_polygon_2d)` where `closed_polygon_2d` is a dense CCW
+/// 2D polygon approximation of the exact half-space region.
+pub fn open_slice_half_space(
+    sp: &Spline,
+    target_uv: ([f64; 2], [f64; 2]),
+) -> Result<(String, Vec<[f64; 2]>), String> {
+    if sp.closed {
+        return Err("Expected an open curve for half-space slicing.".into());
+    }
+    let has_h = sp.handles.len() == sp.points.len();
+    let mut raw: Vec<[f64; 2]> = Vec::with_capacity(sp.points.len());
+    let mut handles: Vec<[f64; 2]> = Vec::with_capacity(sp.handles.len());
+    for (i, &p) in sp.points.iter().enumerate() {
+        if raw.last().is_none_or(|prev| (p[0] - prev[0]).hypot(p[1] - prev[1]) > 1e-4) {
+            raw.push(p);
+            if has_h {
+                handles.push(sp.handles[i]);
+            }
+        }
+    }
+    if raw.len() < 2 {
+        return Err("The selected curve needs at least two distinct points to slice.".into());
+    }
+
+    // Exact circular arc shape (`arc cx cy r sweep 0 0 turn`) when non-degenerate.
+    let arc_exact = sp.shape.as_deref().and_then(|s| {
+        let mut it = s.split_whitespace();
+        if it.next()? != "arc" {
+            return None;
+        }
+        let w: Vec<f64> = it.map(|v| v.parse().ok()).collect::<Option<_>>()?;
+        let [cx, cy, r, sweep, _, _, turn] = w[..] else { return None };
+        if r <= 1e-3 || sweep.abs() < 1.0 || sweep.abs() > 350.0 {
+            return None;
+        }
+        let a0 = turn.to_radians();
+        let am = (turn + sweep * 0.5).to_radians();
+        let a1 = (turn + sweep).to_radians();
+        let p0 = [cx + r * a0.cos(), cy + r * a0.sin()];
+        let pm = [cx + r * am.cos(), cy + r * am.sin()];
+        let p1 = [cx + r * a1.cos(), cy + r * a1.sin()];
+        let sgn = sweep.signum();
+        let tan_end = [-a1.sin() * sgn, a1.cos() * sgn];
+        let tan_start_back = [a0.sin() * sgn, -a0.cos() * sgn];
+        let steps = ((sweep.abs() / 6.0).ceil() as usize).clamp(8, 72);
+        let mut pts_arc = Vec::with_capacity(steps + 1);
+        for k in 0..=steps {
+            let a = (turn + sweep * (k as f64 / steps as f64)).to_radians();
+            pts_arc.push([cx + r * a.cos(), cy + r * a.sin()]);
+        }
+        Some((p0, pm, p1, tan_start_back, tan_end, pts_arc))
+    });
+
+    let sampled: Vec<[f64; 2]> = if let Some((_, _, _, _, _, ref arc_pts)) = arc_exact {
+        arc_pts.clone()
+    } else {
+        let dense = curve_with_handles(&raw, &handles, sp.smooth, false, 16);
+        let mut out = Vec::with_capacity(dense.len());
+        for p in dense {
+            if out.last().is_none_or(|prev: &[f64; 2]| (p[0] - prev[0]).hypot(p[1] - prev[1]) > 1e-4) {
+                out.push(p);
+            }
+        }
+        out
+    };
+    if sampled.len() < 2 {
+        return Err("The selected curve is too short to slice.".into());
+    }
+    let total_len: f64 = sampled.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum();
+    if total_len < 0.1 {
+        return Err("The selected curve is too short to slice.".into());
+    }
+    for i in 0..sampled.len().saturating_sub(1) {
+        for j in (i + 2)..sampled.len().saturating_sub(1) {
+            if segs_touch_2d(sampled[i], sampled[i + 1], sampled[j], sampled[j + 1], 1e-3) {
+                return Err("Cannot slice with a self-intersecting curve — adjust the spline so it does not cross itself.".into());
+            }
+        }
+    }
+
+    // Outer rectangle strictly enclosing both the target's 2D footprint and the curve.
+    let (mut u0, mut v0) = (target_uv.0[0], target_uv.0[1]);
+    let (mut u1, mut v1) = (target_uv.1[0], target_uv.1[1]);
+    for &p in &sampled {
+        u0 = u0.min(p[0]);
+        v0 = v0.min(p[1]);
+        u1 = u1.max(p[0]);
+        v1 = v1.max(p[1]);
+    }
+    let diag = (u1 - u0).hypot(v1 - v0);
+    let pad = (diag * 0.75 + 25.0).max(30.0);
+    let (bu0, bv0, bu1, bv1) = (u0 - pad, v0 - pad, u1 + pad, v1 + pad);
+
+    let p_start = sampled[0];
+    let p_end = *sampled.last().unwrap();
+    let mid = [
+        sampled.iter().map(|p| p[0]).sum::<f64>() / sampled.len() as f64,
+        sampled.iter().map(|p| p[1]).sum::<f64>() / sampled.len() as f64,
+    ];
+    let chord = unit_2d([p_end[0] - p_start[0], p_end[1] - p_start[1]]).unwrap_or([1.0, 0.0]);
+    let (tan_start_back, tan_end) = if let Some((_, _, _, ts, te, _)) = &arc_exact {
+        (*ts, *te)
+    } else {
+        let te = unit_2d([p_end[0] - sampled[sampled.len() - 2][0], p_end[1] - sampled[sampled.len() - 2][1]]).unwrap_or(chord);
+        let ts = unit_2d([p_start[0] - sampled[1][0], p_start[1] - sampled[1][1]]).unwrap_or([-chord[0], -chord[1]]);
+        (ts, te)
+    };
+
+    // Check ray (origin -> hit) avoids intersecting the sampled curve and doesn't fold back onto
+    // its adjacent endpoint segment.
+    let ray_clear = |origin: [f64; 2], hit: [f64; 2], dir: [f64; 2], is_end: bool| -> bool {
+        let adj_away = if is_end {
+            unit_2d([sampled[sampled.len() - 2][0] - p_end[0], sampled[sampled.len() - 2][1] - p_end[1]])
+        } else {
+            unit_2d([sampled[1][0] - p_start[0], sampled[1][1] - p_start[1]])
+        };
+        if let Some(a) = adj_away {
+            // Never fold back within ~10 deg of the curve itself.
+            if dir[0] * a[0] + dir[1] * a[1] > 0.985 {
+                return false;
+            }
+        }
+        let skip = if is_end { sampled.len() - 2 } else { 0 };
+        for i in 0..sampled.len() - 1 {
+            if i == skip {
+                continue;
+            }
+            if segs_touch_2d(origin, hit, sampled[i], sampled[i + 1], 1e-2) {
+                return false;
+            }
+        }
+        true
+    };
+
+    let build_candidates = |primary: [f64; 2], fallback: [f64; 2], radial: Option<[f64; 2]>| -> Vec<[f64; 2]> {
+        let mut dirs = vec![primary, fallback];
+        if let Some(r) = radial {
+            dirs.push(r);
+        }
+        for deg in [15.0, -15.0, 30.0, -30.0, 45.0, -45.0, 60.0, -60.0, 90.0, -90.0, 120.0, -120.0, 150.0, -150.0] {
+            dirs.push(rot_2d(primary, deg));
+            dirs.push(rot_2d(fallback, deg));
+        }
+        dirs
+    };
+
+    let end_dirs = build_candidates(tan_end, chord, unit_2d([p_end[0] - mid[0], p_end[1] - mid[1]]));
+    let start_dirs = build_candidates(tan_start_back, [-chord[0], -chord[1]], unit_2d([p_start[0] - mid[0], p_start[1] - mid[1]]));
+
+    let mut chosen: Option<([f64; 2], f64, [f64; 2], f64)> = None;
+    'search: for &de in &end_dirs {
+        let Some((exit_e, s_e)) = ray_hit_box_2d(p_end, de, bu0, bv0, bu1, bv1) else { continue };
+        if !ray_clear(p_end, exit_e, de, true) {
+            continue;
+        }
+        for &ds in &start_dirs {
+            let Some((exit_s, s_s)) = ray_hit_box_2d(p_start, ds, bu0, bv0, bu1, bv1) else { continue };
+            if !ray_clear(p_start, exit_s, ds, false) {
+                continue;
+            }
+            if (exit_e[0] - exit_s[0]).hypot(exit_e[1] - exit_s[1]) < 1.0 {
+                continue;
+            }
+            if segs_touch_2d(p_end, exit_e, p_start, exit_s, 1e-2) {
+                continue;
+            }
+            chosen = Some((exit_e, s_e, exit_s, s_s));
+            break 'search;
+        }
+    }
+    let Some((exit_end, s_end, exit_start, s_start)) = chosen else {
+        return Err("Could not extend the open curve cleanly across the object — try simplifying or straightening its ends.".into());
+    };
+
+    // Walk CCW around B's boundary from s_end to s_start.
+    let box_corners = [[bu0, bv0], [bu1, bv0], [bu1, bv1], [bu0, bv1]];
+    let delta_s = (s_start - s_end).rem_euclid(4.0);
+    let mut corners_ccw: Vec<[f64; 2]> = Vec::new();
+    let first_k = (s_end.floor() as i32) + 1;
+    for step in 0..4 {
+        let k = first_k + step;
+        let advance = (k as f64) - s_end;
+        if advance > 1e-6 && advance < delta_s - 1e-6 {
+            let corner = box_corners[(k.rem_euclid(4)) as usize];
+            if (corner[0] - exit_end[0]).hypot(corner[1] - exit_end[1]) > 1e-3
+                && (corner[0] - exit_start[0]).hypot(corner[1] - exit_start[1]) > 1e-3
+            {
+                corners_ccw.push(corner);
+            }
+        }
+    }
+
+    // Build dense 2D polygon approximation and verify positive CCW area.
+    let mut poly = sampled.clone();
+    let push_pt = |list: &mut Vec<[f64; 2]>, p: [f64; 2]| {
+        if list.last().is_none_or(|prev| (p[0] - prev[0]).hypot(p[1] - prev[1]) > 1e-4) {
+            list.push(p);
+        }
+    };
+    push_pt(&mut poly, exit_end);
+    for &c in &corners_ccw {
+        push_pt(&mut poly, c);
+    }
+    push_pt(&mut poly, exit_start);
+    if poly.len() > 2 && (poly[0][0] - poly.last().unwrap()[0]).hypot(poly[0][1] - poly.last().unwrap()[1]) < 1e-4 {
+        poly.pop();
+    }
+    if signed_area_2d(&poly) <= 1e-3 {
+        return Err("Could not construct a valid half-space from this curve.".into());
+    }
+
+    // Pure 2-point straight line: collinear exit_start -> raw[0] -> raw[1] -> exit_end collapses
+    // into one crisp straight edge on the cutting plane (zero extra seam vertices).
+    if arc_exact.is_none() && raw.len() == 2 {
+        let v01 = [raw[1][0] - raw[0][0], raw[1][1] - raw[0][1]];
+        let l01 = v01[0].hypot(v01[1]).max(1e-9);
+        let c1 = ((exit_end[0] - raw[0][0]) * v01[1] - (exit_end[1] - raw[0][1]) * v01[0]).abs() / l01;
+        let c2 = ((exit_start[0] - raw[0][0]) * v01[1] - (exit_start[1] - raw[0][1]) * v01[0]).abs() / l01;
+        if c1 < 1e-3 && c2 < 1e-3 {
+            let mut quad = Vec::with_capacity(2 + corners_ccw.len());
+            quad.push(exit_start);
+            quad.push(exit_end);
+            quad.extend_from_slice(&corners_ccw);
+            return Ok((format!("Polygon{{points: [{}]}}", pts(&quad)), poly));
+        }
+    }
+
+    let mut segs: Vec<String> = Vec::new();
+    let start_pt = if let Some((p0, pm, p1, _, _, _)) = arc_exact {
+        segs.push(format!(
+            "ArcTo{{through: [{}, {}] to: [{}, {}]}}",
+            mm4(pm[0]), mm4(pm[1]), mm4(p1[0]), mm4(p1[1])
+        ));
+        p0
+    } else {
+        let custom = has_custom_handles(&handles, sp.smooth);
+        push_open_curve_segs(&mut segs, &raw, &handles, sp.smooth, custom, false);
+        raw[0]
+    };
+    if (exit_end[0] - p_end[0]).hypot(exit_end[1] - p_end[1]) > 1e-3 {
+        segs.push(format!("LineTo{{to: [{}, {}]}}", mm4(exit_end[0]), mm4(exit_end[1])));
+    }
+    for &c in &corners_ccw {
+        segs.push(format!("LineTo{{to: [{}, {}]}}", mm4(c[0]), mm4(c[1])));
+    }
+    segs.push(format!("LineTo{{to: [{}, {}]}}", mm4(exit_start[0]), mm4(exit_start[1])));
+    if (exit_start[0] - start_pt[0]).hypot(exit_start[1] - start_pt[1]) > 1e-3 {
+        segs.push(format!("LineTo{{to: [{}, {}]}}", mm4(start_pt[0]), mm4(start_pt[1])));
+    }
+    let expr = format!("Path{{from: [{}, {}] segs: [{}]}}", mm4(start_pt[0]), mm4(start_pt[1]), segs.join(" "));
+    Ok((expr, poly))
+}
+
+/// Build a closed 2D CCW Splash sketch expression (or `None` sketch with `Some(text_expr)` for
+/// text shapes) plus a dense 2D polygon approximation of closed drawing object `sp` in `sp`'s plane.
+pub fn closed_slice_sketch(sp: &Spline) -> Result<(String, Vec<[f64; 2]>), String> {
+    if !sp.closed || sp.points.len() < 3 {
+        return Err("Expected a closed drawing shape with at least three points.".into());
+    }
+    let mut sp2 = sp.clone();
+    let mut pts_norm = sp2.points.clone();
+    let mut h_norm = sp2.handles.clone();
+    normalize_closed_ccw(&mut pts_norm, &mut h_norm);
+    sp2.points = pts_norm;
+    sp2.handles = h_norm;
+    let sk = exact_outline(&sp2, 1.0, 0.0, 0.0)
+        .unwrap_or_else(|| spline_sketch_text(&sp2.points, &sp2.handles, sp2.smooth));
+    let poly = curve_with_handles(&sp2.points, &sp2.handles, sp2.smooth, true, 16);
+    if poly.len() < 3 || signed_area_2d(&poly).abs() < 1e-4 {
+        return Err("The selected closed shape has zero area.".into());
+    }
+    Ok((sk, poly))
+}
+
+/// Emit `m.text(...)` for a text spline shifted relative to `origin_plate` from `w_lo` by positive
+/// `height` mm along `sp`'s plane normal. Returns `None` if `sp` is not a text shape.
+pub fn text_slice_body_expr(sp: &Spline, origin_plate: [f64; 3], w_lo: f64, height: f64) -> Option<String> {
+    let mut sp2 = sp.clone();
+    sp2.z = w_lo;
+    if let Some(mut pl) = sp2.plane {
+        pl.origin = [
+            pl.origin[0] - origin_plate[0],
+            pl.origin[1] - origin_plate[1],
+            pl.origin[2] - origin_plate[2],
+        ];
+        sp2.plane = Some(pl);
+    } else {
+        sp2.plane = Some(SketchPlane {
+            origin: [-origin_plate[0], -origin_plate[1], -origin_plate[2]],
+            u: [1.0, 0.0, 0.0],
+            v: [0.0, 1.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+        });
+    }
+    text_extrude_expr(&sp2, height, &mm(height))
+}
+
 fn exact_outline(sp: &Spline, k: f64, grow: f64, twist_deg: f64) -> Option<String> {
     let w: Vec<f64> = sp.shape.as_ref()?.split_whitespace().skip(1).map(|v| v.parse().ok()).collect::<Option<_>>()?;
     let kind = sp.shape.as_ref()?.split_whitespace().next()?;
@@ -3757,7 +4144,13 @@ impl Sketch {
                 } else {
                     path.edges()
                 };
-                let way: Vec<String> = along.iter().map(|q| format!("[{}, {}, {}]", mm(q[0]), mm(path.z), mm(-q[1]))).collect();
+                let way: Vec<String> = along
+                    .iter()
+                    .map(|q| {
+                        let w = path.point_3d(*q, 0.0);
+                        format!("[{}, {}, {}]", mm(w[0]), mm(w[2]), mm(-w[1]))
+                    })
+                    .collect();
                 format!("m.brep.sweep({{sketch: {sketch} path: [{}]}})", way.join(" "))
             }
         }

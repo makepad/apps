@@ -68,6 +68,8 @@ pub enum Job {
     /// Mesh the field parts too (Mesh shading) or not: the plate built again.
     MeshFields(bool),
     Modelling(fab_model::Modelling),
+    /// Enable (Print mode) or freeze (Design mode) dynamic auto-arrangement of unplaced objects.
+    AutoArrange(bool),
     ExactDetail(f64),
     /// A `fab.*` tool call (`tool` is the short name).
     Call { id: u64, tool: String, args: Value },
@@ -1122,6 +1124,7 @@ fn job_words(job: &Job) -> String {
     match job {
         Job::MakeCalibration { .. } => "the test part".to_string(),
         Job::Modelling(mode) => format!("rebuilding in {mode:?} mode"),
+        Job::AutoArrange(on) => if *on { "updating plate arrangement" } else { "freezing design positions" }.to_string(),
         Job::MeshFields(false) => "meshing the field parts".to_string(),
         Job::Thumbnail(_) => "a thumbnail".to_string(),
         Job::Painted(_) => "the plates' pictures".to_string(),
@@ -1196,7 +1199,7 @@ fn job_title(job: &Job) -> Option<String> {
         Job::Modelling(mode) => format!("Rebuilding in {mode:?} mode"),
         Job::MeshFields(true) => "Meshing the field parts".to_string(),
         Job::ExactDetail(_) => "Refining the exact parts".to_string(),
-        Job::MakeCalibration { .. } | Job::MeshFields(false) | Job::Thumbnail(_) | Job::Painted(_) | Job::PrintSetup { .. } | Job::ColourMode(..) | Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::Overlay(_) | Job::TestMode(_) | Job::OverhangList { .. } | Job::EncodeSheets { .. } | Job::ServeXr | Job::Preview { .. } | Job::SubobjectSplit { .. } | Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::ClayTier3Ready { .. } | Job::ClayPitchPlan { .. } | Job::RoundPlan { .. } | Job::EdgeBevelPlan { .. } => return None,
+        Job::MakeCalibration { .. } | Job::MeshFields(false) | Job::AutoArrange(_) | Job::Thumbnail(_) | Job::Painted(_) | Job::PrintSetup { .. } | Job::ColourMode(..) | Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::Overlay(_) | Job::TestMode(_) | Job::OverhangList { .. } | Job::EncodeSheets { .. } | Job::ServeXr | Job::Preview { .. } | Job::SubobjectSplit { .. } | Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::ClayTier3Ready { .. } | Job::ClayPitchPlan { .. } | Job::RoundPlan { .. } | Job::EdgeBevelPlan { .. } => return None,
     })
 }
 
@@ -2120,6 +2123,8 @@ struct HostState {
     /// count stops), and the (part, field key) pairs the running ones were started for.
     clay_tier3_gen: Arc<AtomicU64>,
     clay_tier3_asked: Vec<(String, [u8; 32])>,
+    /// Initial `Evaluator::auto_arrange` flag (false in Design mode, true in Print mode & tests).
+    initial_auto_arrange: bool,
     /// The job [`HostState::init`] builds what an earlier run left on the bed under (no strip or
     /// card of its own): a plate opened from the list meanwhile cancels it ([`ModelHost::recovery`]).
     recovery: Option<JobHandle>,
@@ -2163,6 +2168,7 @@ impl HostState {
     fn init(&mut self) {
         let machine = crate::print::CheckSetup::fab_defaults().machine().expect("Fab defaults have a valid machine");
         let mut session = Session::new(machine, self.documents.clone(), crate::modelling_of(fab::view_prefs::load_modelling()));
+        session.eval.set_auto_arrange(self.initial_auto_arrange);
         session.holds_bodies = true;
         session.model.set_steps(self.steps.clone(), self.logged.clone());
         // The scripts' standard env: a case script reads its board whether or not the
@@ -2919,7 +2925,7 @@ fn commit_param_preserving_paint(
                 return;
             }
             Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::OverhangList { .. }
-            | Job::TestMode(_) | Job::Overlay(_) | Job::Modelling(_) | Job::MeshFields(_)
+            | Job::TestMode(_) | Job::Overlay(_) | Job::Modelling(_) | Job::AutoArrange(_) | Job::MeshFields(_)
             | Job::ExactDetail(_) | Job::Call { .. } | Job::ViewPick { .. } | Job::ServeXr
             | Job::Preview { .. } => Self::handle_preview_and_call(&mut ctx, job, &ticket),
             Job::History { .. } | Job::Source { .. } | Job::Param { .. } | Job::Link { .. }
@@ -3243,6 +3249,28 @@ fn commit_param_preserving_paint(
                         Cx::post_action(HostAction::Shown(Shown::Rebuilt(Box::new(done))));
                     }
                     Some(Err(e)) => log!("fab: rebuilding in {mode:?} modelling mode: {e}"),
+                    None => {}
+                }
+                return None;
+            }
+            Job::AutoArrange(on) => {
+                let built = session.set_auto_arrange(on);
+                if let Some(j) = ctx.running.take() {
+                    match &built {
+                        Some(result) => j.finish(result, false),
+                        None => j.done(),
+                    }
+                }
+                match built {
+                    Some(Ok(ev)) => {
+                        if *ctx.xr {
+                            post_xr_plate(&ev, 0);
+                        }
+                        let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
+                        let done = Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None };
+                        Cx::post_action(HostAction::Shown(Shown::Rebuilt(Box::new(done))));
+                    }
+                    Some(Err(e)) => log!("fab: toggling auto-arrange ({on}): {e}"),
                     None => {}
                 }
                 return None;
@@ -4239,6 +4267,12 @@ impl Drop for ModelHost {
 impl ModelHost {
     /// Remote/test sessions leave the user's crash copy alone.
     pub fn start_in(cx: &Cx, persist: bool, dirs: &crate::dirs::FabDirs) -> ModelHost {
+        Self::start_in_mode(cx, persist, dirs, true)
+    }
+
+    /// Start the model host with an explicit initial `auto_arrange` setting (`false` for Design
+    /// mode, `true` for Print mode).
+    pub fn start_in_mode(cx: &Cx, persist: bool, dirs: &crate::dirs::FabDirs, initial_auto_arrange: bool) -> ModelHost {
         load_hold::register();
         let steps = Arc::new(AtomicU64::new(0));
         let logged = Arc::new(AtomicU64::new(0));
@@ -4256,7 +4290,7 @@ impl ModelHost {
         let state = HostState { app_data: dirs.app_data.clone(), documents: dirs.documents.clone(),
             setup_failed: false, journal: Default::default(), spawner: cx.thread_spawner(), steps: steps.clone(), logged: logged.clone(), words: words.clone(), docs_newest: docs_newest.clone(), replacing: replacing.clone(), switched_now: switched_now.clone(), session: None, xr: false, overlay: SurfaceOverlay::None, scenes: Scenes::on(cx.task_pool()), plates_seen: None, list_reads: ListReads::default(),
             painting: Default::default(), paint_dirty: Default::default(), painting_run: None, paint_seen: Default::default(), paint_again: Default::default(), painting_alone: false, quitting: quitting.clone(), seam_bevel_gen: seam_bevel_gen.clone(), saved: saved.clone(), persist, retry_after: std::time::Instant::now(),
-            pool: cx.task_pool(), stress_seen: 0, volumes_seen: std::sync::Weak::new(), volume_version: Version::new(), veins_seen: 0, veins_asked: Default::default(), grows: grow_runs.clone(), grow_seen: 0, grow_next: 0, hub: Default::default(), clay_tier3_gen: Default::default(), clay_tier3_asked: Vec::new(), recovery };
+            pool: cx.task_pool(), stress_seen: 0, volumes_seen: std::sync::Weak::new(), volume_version: Version::new(), veins_seen: 0, veins_asked: Default::default(), grows: grow_runs.clone(), grow_seen: 0, grow_next: 0, hub: Default::default(), clay_tier3_gen: Default::default(), clay_tier3_asked: Vec::new(), initial_auto_arrange, recovery };
         let strand = Strand::with_state(&cx.task_pool(), "fab model", state);
         strand.submit(Class::Visible, Ticket::none(), |state| {
             state.init();
@@ -4867,6 +4901,11 @@ impl ModelHost {
     /// Mesh the field parts too (Mesh shading) or not.
     pub fn modelling(&mut self, mode: fab_model::Modelling) {
         self.queue(Job::Modelling(mode));
+    }
+
+    /// Enable (Print mode) or freeze (Design mode) dynamic auto-arrangement of unplaced parts.
+    pub fn auto_arrange(&mut self, on: bool) {
+        self.queue(Job::AutoArrange(on));
     }
 
     pub fn mesh_fields(&mut self, on: bool) {

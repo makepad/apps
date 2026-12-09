@@ -4127,6 +4127,59 @@ fn arrange_keeps_each_footprint_where_its_nozzles_reach() {
     assert_eq!(project::parse("use mod.fab.*\narrange(gap: 0.005)").unwrap().arrange_gap, Some(5.0), "unitless project lengths must be metres");
 }
 
+#[test]
+fn design_mode_freezes_unplaced_objects_when_resizing_other_parts() {
+    let cyl_src = src("let r = 20mm\nlet cyl = m.cylinder({radius: r height: 60mm})\nobject(cyl)\n");
+    let box_src = src("let a = m.box({size: [40mm 20mm 40mm]})\nlet b = m.box({size: [60mm 20mm 50mm]})\nobject(a)\nobject(b)\n");
+    let project = "use mod.fab.*\nscript(\"cyl.cad.splash\", name: \"c\")\nscript(\"boxes.cad.splash\", name: \"s\")\nplace(\"c\", object: \"cyl\", at: [200mm 180mm])\n";
+    let mut m = FabModel::load(
+        "freeze",
+        project,
+        [("cyl.cad.splash".to_string(), cyl_src), ("boxes.cad.splash".to_string(), box_src)].into(),
+    )
+    .expect("project loads");
+    let mut e = Evaluator::new(Machine::dual_nozzle_350(), crate::Modelling::Exact);
+    // Design mode: auto-arrange is disabled; unplaced parts get initial positions once and freeze.
+    e.set_auto_arrange(false);
+    let (_, ev0) = m.evaluate(&mut e, None).expect("initial Design eval");
+    let center = |ev: &Evaluated, id: &str| ev.plate.parts.iter().find(|p| p.object == id).unwrap().bounds().center();
+    let a0 = center(&ev0, "s/a");
+    let b0 = center(&ev0, "s/b");
+    assert!((a0[0] - b0[0]).abs() > 1.0 || (a0[1] - b0[1]).abs() > 1.0, "unplaced objects start non-overlapping");
+    assert!(ev0.warnings.is_empty(), "Design mode must not warn on bed layout: {:?}", ev0.warnings);
+
+    // Growing the cylinder massively (radius 20 -> 140mm) must NOT shift `s/a` or `s/b` or emit bed warnings.
+    let big_cyl = src("let r = 140mm\nlet cyl = m.cylinder({radius: r height: 60mm})\nobject(cyl)\n");
+    let (_, _, ev1) = apply(
+        &mut m,
+        &mut e,
+        "grow-cyl",
+        vec![Change::Script { file: "cyl.cad.splash".into(), edit: Edit::Program { source: big_cyl } }],
+    );
+    let a1 = center(&ev1, "s/a");
+    let b1 = center(&ev1, "s/b");
+    assert!((a1[0] - a0[0]).abs() < 1e-6 && (a1[1] - a0[1]).abs() < 1e-6, "s/a shifted in Design mode: {a0:?} -> {a1:?}");
+    assert!((b1[0] - b0[0]).abs() < 1e-6 && (b1[1] - b0[1]).abs() < 1e-6, "s/b shifted in Design mode: {b0:?} -> {b1:?}");
+    assert!(!ev1.warnings.iter().any(|w| w.contains("no room")), "Design mode must suppress bed no-room warnings: {:?}", ev1.warnings);
+
+    // Switching to Print mode re-enables shelf-pack auto-arrange for unplaced objects.
+    e.set_auto_arrange(true);
+    let (_, ev_print) = m.evaluate(&mut e, None).expect("Print eval");
+    let a_print = center(&ev_print, "s/a");
+    let b_print = center(&ev_print, "s/b");
+    assert!(
+        (a_print[0] - a0[0]).abs() > 1.0 || (a_print[1] - a0[1]).abs() > 1.0
+            || (b_print[0] - b0[0]).abs() > 1.0 || (b_print[1] - b0[1]).abs() > 1.0,
+        "Print mode repacks unplaced parts when auto-arrange is enabled"
+    );
+
+    // Switching back to Design mode freezes them right where Print mode placed them (no jump).
+    e.set_auto_arrange(false);
+    let (_, ev_back) = m.evaluate(&mut e, None).expect("Back to Design eval");
+    assert!((center(&ev_back, "s/a")[0] - a_print[0]).abs() < 1e-6);
+    assert!((center(&ev_back, "s/b")[1] - b_print[1]).abs() < 1e-6);
+}
+
 /// The layout keeps what the job prints round the parts (its skirt, a brim) where their nozzles
 /// reach: two 150 mm boxes on the Right nozzle (reach x 25..350) make a row whose centring meets
 /// the reach's edge. With no rim the row runs to that edge, which put the skirt out of reach;

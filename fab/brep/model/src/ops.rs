@@ -41,7 +41,7 @@ use makepad_csg_brep::sweep::api_surfaces::create_skin_primitive;
 use makepad_csg_brep::topology::brep::{mirror, p2, p3, p5};
 use makepad_csg_brep::topology::{Brep, EdgeId, FaceId};
 use makepad_csg_cad::Sketch;
-use makepad_csg_graph::HoleKind;
+use makepad_csg_graph::{FilletMode, HoleKind};
 
 /// An exact solid. Geometry lives in its arenas; a [`Kernel`] carries the tolerances.
 pub type Body = Brep;
@@ -527,9 +527,31 @@ fn map_edges_by_index(from: &Body, to: &Body, edges: &[EdgeId]) -> Vec<EdgeId> {
         .collect()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Map user-facing bevel tension (`0.05..=0.95`, `0.50` = equal-area circular equivalent on 90°
+/// edges) onto a valid constant `GnSectionFsg` thumbweight (`w < 1.0`).
+/// Lower tension flattens the section toward a chamfer; higher tension pulls it tighter
+/// toward the sharp corner. Using an explicit constant thumbweight keeps certification ~10x faster
+/// than the per-station varying-thumbweight solver while staying strictly smooth across [0.05, 0.95].
+pub fn tension_to_thumbweight(order: u32, tension: Option<f64>) -> f64 {
+    // Exact equal-area thumbweights for a 90° wedge (from `GnSectionFsg::equal_area_thumbweight`).
+    let w_mid = match order {
+        3 => -0.5809492873021958,
+        4 => -0.6239788633761916,
+        _ => -0.5252124045875581,
+    };
+    let t = tension.unwrap_or(0.50).clamp(0.05, 0.95);
+    let scale = 1.0 - w_mid;
+    // At t = 0.50 this equals `w_mid` exactly; midpoint projection toward the corner scales with
+    // `1 / (1 - w/2) = 2t / (t + scale*(1-t))`, giving linear perceptual response across [0.05, 0.95]
+    // while remaining strictly < 1.0.
+    (1.0 - scale * ((1.0 - t) / t)).min(0.95)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum BlendPassMode {
     Round(TurnChoice),
+    Chordal(TurnChoice),
+    Curvature { order: u32, thumbweight: f64 },
     ChamferEqual,
     ChamferLinear,
 }
@@ -595,6 +617,28 @@ fn run_blend_pass(
                     1.0,
                 )
             }
+            BlendPassMode::Chordal(turn) => {
+                session.set_turns(turn);
+                session.prepare_per_edge_constant_distance(
+                    k,
+                    edges,
+                    &vec![size; edges.len()],
+                    &vec![FilletSurfaceGeneratorType::Circular; edges.len()],
+                    1,
+                    1.0,
+                )
+            }
+            BlendPassMode::Curvature { order, thumbweight } => {
+                session.set_turns(TurnChoice::Mitre);
+                session.prepare_per_edge_constant_radius(
+                    k,
+                    edges,
+                    &vec![size; edges.len()],
+                    &vec![FilletSurfaceGeneratorType::BlendCurve; edges.len()],
+                    order,
+                    thumbweight,
+                )
+            }
             BlendPassMode::ChamferEqual => {
                 session.set_turns(TurnChoice::Mitre);
                 session.set_chamfer_corner(BlendChamferCorner::Mitre);
@@ -629,7 +673,7 @@ fn run_blend_pass(
             })
         } else {
             session.create_corners(k, None).and_then(|()| {
-                if matches!(mode, BlendPassMode::Round(TurnChoice::Auto)) {
+                if matches!(mode, BlendPassMode::Round(TurnChoice::Auto) | BlendPassMode::Chordal(TurnChoice::Auto)) {
                     for corner_id in session.fillet_corners()? {
                         if let Ok(c) = session.corner(corner_id) {
                             if c.blend.is_some_and(|bc| bc.event == BlendCornerEvent::Turn && bc.turn == BlendTurn::Swept) {
@@ -851,16 +895,25 @@ fn try_roll_over_chain(
     }
 }
 
-fn blend(k: &mut Kernel, b: &mut Body, edges: &[EdgeId], size: f64, bevel: bool) -> Result<(), BrepError> {
+fn blend(
+    k: &mut Kernel,
+    b: &mut Body,
+    edges: &[EdgeId],
+    size: f64,
+    fillet_mode: Option<(FilletMode, Option<f64>)>,
+) -> Result<(), BrepError> {
+    let bevel = fillet_mode.is_none();
     if edges.is_empty() {
         return Err(input("no edges selected"));
     }
-    if let Some(fit) = convex_support_radius_limit(k, b, edges, size, bevel)? {
-        let what = if bevel { "chamfer" } else { "fillet" };
-        let fit_hint = format_fit_hint(fit, size);
-        return Err(BrepError::Kernel(format!(
-            "the {size} mm {what} does not fit{fit_hint}: a face it runs onto is narrower than that (a smaller size, or more material beside the edge)"
-        )));
+    if !matches!(fillet_mode, Some((FilletMode::Chordal, _))) {
+        if let Some(fit) = convex_support_radius_limit(k, b, edges, size, bevel)? {
+            let what = if bevel { "chamfer" } else { "fillet" };
+            let fit_hint = format_fit_hint(fit, size);
+            return Err(BrepError::Kernel(format!(
+                "the {size} mm {what} does not fit{fit_hint}: a face it runs onto is narrower than that (a smaller size, or more material beside the edge)"
+            )));
+        }
     }
     let sizes = vec![size; edges.len()];
     // Strip spurious boolean split edges on faces beside picked seam edges so the blend runs
@@ -879,7 +932,7 @@ fn blend(k: &mut Kernel, b: &mut Body, edges: &[EdgeId], size: f64, bevel: bool)
     let work_sizes = vec![size; work_edges.len()];
 
     // Multi-edge separate-ends plan (two concave blends separated at a vertex by an opening).
-    if work_edges.len() > 1 {
+    if work_edges.len() > 1 && matches!(fillet_mode, None | Some((FilletMode::Round, _))) {
         let kind = if bevel { SectionKind::Chamfer } else { SectionKind::Round };
         match separate_end_plan(k, &mut work, &work_edges, &work_sizes, kind) {
             Ok(SeparateEndPlan::Limited { size: fit, .. }) => {
@@ -985,6 +1038,81 @@ fn blend(k: &mut Kernel, b: &mut Body, edges: &[EdgeId], size: f64, bevel: bool)
                 }
                 return Err(fail.error);
             }
+        }
+    }
+
+    if let Some((mode, tension)) = fillet_mode {
+        match mode {
+            FilletMode::Chordal => {
+                let mut attempt = p3::brep_copy(k, &work)?;
+                let attempt_edges = map_edges_by_index(&work, &attempt, &work_edges);
+                let first_err = match run_blend_pass(
+                    k,
+                    &mut attempt,
+                    &attempt_edges,
+                    size,
+                    BlendPassMode::Chordal(TurnChoice::Auto),
+                    &[],
+                    false,
+                    false,
+                    None,
+                ) {
+                    Ok(_) => {
+                        *b = attempt;
+                        return Ok(());
+                    }
+                    Err(PassFail { error: BrepError::Cancelled, .. }) => return Err(BrepError::Cancelled),
+                    Err(fail) => fail,
+                };
+                if first_err.had_swept_turn {
+                    let mut mitre_body = p3::brep_copy(k, &work)?;
+                    let mitre_edges = map_edges_by_index(&work, &mitre_body, &work_edges);
+                    match run_blend_pass(
+                        k,
+                        &mut mitre_body,
+                        &mitre_edges,
+                        size,
+                        BlendPassMode::Chordal(TurnChoice::Mitre),
+                        &[],
+                        false,
+                        false,
+                        None,
+                    ) {
+                        Ok(_) => {
+                            *b = mitre_body;
+                            return Ok(());
+                        }
+                        Err(PassFail { error: BrepError::Cancelled, .. }) => return Err(BrepError::Cancelled),
+                        Err(f) => return Err(f.error),
+                    }
+                }
+                return Err(first_err.error);
+            }
+            FilletMode::G2 | FilletMode::G3 => {
+                let order = if mode == FilletMode::G2 { 2 } else { 3 };
+                let thumbweight = tension_to_thumbweight(order, tension);
+                let mut attempt = p3::brep_copy(k, &work)?;
+                let attempt_edges = map_edges_by_index(&work, &attempt, &work_edges);
+                return match run_blend_pass(
+                    k,
+                    &mut attempt,
+                    &attempt_edges,
+                    size,
+                    BlendPassMode::Curvature { order, thumbweight },
+                    &[],
+                    false,
+                    false,
+                    None,
+                ) {
+                    Ok(_) => {
+                        *b = attempt;
+                        Ok(())
+                    }
+                    Err(PassFail { error: BrepError::Cancelled, .. }) => Err(BrepError::Cancelled),
+                    Err(fail) => Err(fail.error),
+                };
+            }
+            FilletMode::Round => {}
         }
     }
 
@@ -1203,6 +1331,10 @@ pub(crate) fn is_blend_geometric_refusal(msg: &str) -> bool {
         || msg.contains("runs into a neighbouring face it cannot trim against")
         || msg.contains("cannot close a corner where the selected edges meet")
         || msg.contains("cannot be built along a selected edge")
+        || msg.contains("reaches the end of an edge at the corner")
+        || msg.contains("meet on the shared edge")
+        || msg.contains("only convex corners can be beveled")
+        || msg.contains("edges lie in one plane: there is no corner to cut")
 }
 
 #[cfg(test)]
@@ -1240,13 +1372,26 @@ fn blend_failure<O, E>(
     }
 }
 
-/// Rounds these edges.
-pub fn fillet(k: &mut Kernel, b: &mut Body, edges: &[EdgeId], radius: f64) -> Result<(), BrepError> {
+/// Rounds these edges with the requested profile mode (`Round`, `Chordal`, `G2`, `G3`) and
+/// optional `tension` (`0.05..=0.95` for `G2`/`G3`; `None` or `0.50` = equal-area circular).
+pub fn fillet_with_mode(
+    k: &mut Kernel,
+    b: &mut Body,
+    edges: &[EdgeId],
+    radius: f64,
+    mode: FilletMode,
+    tension: Option<f64>,
+) -> Result<(), BrepError> {
     crate::guard::check_entry(k, "fillet")?;
     if radius <= 0.0 {
         return Err(input("a fillet needs a positive radius"));
     }
-    blend(k, b, edges, radius, false)
+    blend(k, b, edges, radius, Some((mode, tension)))
+}
+
+/// Rounds these edges (standard circular G1 fillet).
+pub fn fillet(k: &mut Kernel, b: &mut Body, edges: &[EdgeId], radius: f64) -> Result<(), BrepError> {
+    fillet_with_mode(k, b, edges, radius, FilletMode::Round, None)
 }
 
 /// Bevels these edges by `size` on each side.
@@ -1255,7 +1400,473 @@ pub fn chamfer(k: &mut Kernel, b: &mut Body, edges: &[EdgeId], size: f64) -> Res
     if size <= 0.0 {
         return Err(input("a chamfer needs a positive size"));
     }
-    blend(k, b, edges, size, true)
+    blend(k, b, edges, size, None)
+}
+
+/// One sharp edge incident to a corner vertex, oriented outward from the corner.
+#[derive(Clone, Debug)]
+pub struct CornerIncidentEdge {
+    pub id: EdgeId,
+    pub length: f64,
+    pub is_line: bool,
+    pub convex: bool,
+    /// Unit tangent leaving the corner along this edge.
+    pub dir: [f64; 3],
+    /// Polyline samples ordered starting at the corner vertex.
+    pub points: Vec<[f64; 3]>,
+}
+
+/// A corner vertex of a B-rep body where three or more sharp edges meet.
+#[derive(Clone, Debug)]
+pub struct CornerVertex {
+    pub index: usize,
+    pub at: [f64; 3],
+    pub edges: Vec<CornerIncidentEdge>,
+    /// Indices into `names::faces_of(b)` for the faces meeting at this corner.
+    pub face_indices: Vec<usize>,
+    pub all_convex: bool,
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn len3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
+}
+
+fn unit3(a: [f64; 3]) -> Option<[f64; 3]> {
+    let l = len3(a);
+    (l > 1e-12 && l.is_finite()).then(|| [a[0] / l, a[1] / l, a[2] / l])
+}
+
+/// Point and outgoing unit tangent at arc-length `dist` along an edge polyline starting at `pts[0]`.
+fn point_and_tangent_at(pts: &[[f64; 3]], is_line: bool, dist: f64) -> Option<([f64; 3], [f64; 3])> {
+    if pts.len() < 2 {
+        return None;
+    }
+    if is_line {
+        let u = unit3(sub3(pts[pts.len() - 1], pts[0]))?;
+        return Some((add3(pts[0], scale3(u, dist)), u));
+    }
+    let mut acc = 0.0;
+    for w in pts.windows(2) {
+        let seg = sub3(w[1], w[0]);
+        let seg_len = len3(seg);
+        if seg_len < 1e-12 {
+            continue;
+        }
+        if acc + seg_len >= dist - 1e-9 {
+            let t = ((dist - acc) / seg_len).clamp(0.0, 1.0);
+            let p = add3(w[0], scale3(seg, t));
+            let u = scale3(seg, 1.0 / seg_len);
+            return Some((p, u));
+        }
+        acc += seg_len;
+    }
+    None
+}
+
+/// Exact circumcenter and circumradius of three non-collinear 3D points.
+fn circumcircle3(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> Option<([f64; 3], f64)> {
+    let u = sub3(b, a);
+    let v = sub3(c, a);
+    let w = cross3(u, v);
+    let ww = dot3(w, w);
+    if ww < 1e-18 {
+        return None;
+    }
+    let uu = dot3(u, u);
+    let vv = dot3(v, v);
+    let num = add3(scale3(cross3(v, w), uu), scale3(cross3(w, u), vv));
+    let o = add3(a, scale3(num, 1.0 / (2.0 * ww)));
+    Some((o, len3(sub3(o, a))))
+}
+
+/// Orthonormal basis `(u, v)` in the plane perpendicular to unit normal `n` with `u x v = n`.
+fn plane_basis(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let helper = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let u = unit3(cross3(helper, n)).unwrap_or([1.0, 0.0, 0.0]);
+    let v = unit3(cross3(n, u)).unwrap_or([0.0, 1.0, 0.0]);
+    (u, v)
+}
+
+/// 2D convex hull (CCW, Andrew's monotone chain).
+fn convex_hull_2d(pts: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let mut p = pts.to_vec();
+    p.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
+    p.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9);
+    if p.len() <= 2 {
+        return p;
+    }
+    let cross2 = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+    let mut lower: Vec<[f64; 2]> = Vec::new();
+    for &q in &p {
+        while lower.len() >= 2 && cross2(lower[lower.len() - 2], lower[lower.len() - 1], q) <= 1e-12 {
+            lower.pop();
+        }
+        lower.push(q);
+    }
+    let mut upper: Vec<[f64; 2]> = Vec::new();
+    for &q in p.iter().rev() {
+        while upper.len() >= 2 && cross2(upper[upper.len() - 2], upper[upper.len() - 1], q) <= 1e-12 {
+            upper.pop();
+        }
+        upper.push(q);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+/// Extract all corner vertices of `b` where 3 or more sharp edges meet.
+pub fn body_corners(k: &Kernel, b: &mut Body) -> Result<Vec<CornerVertex>, BrepError> {
+    crate::guard::check_entry(k, "body_corners")?;
+    let edge_infos = crate::query::edges(k, b)?;
+    let faces = crate::names::faces_of(b)?;
+    let face_pos = |fid: FaceId| faces.iter().position(|f| *f == fid);
+
+    const CLUSTER_TOL: f64 = 1e-3;
+    let mut clusters: Vec<([f64; 3], Vec<(usize, bool)>)> = Vec::new();
+    for (ei, e) in edge_infos.iter().enumerate() {
+        if e.smooth || e.length < 1e-6 || e.points.len() < 2 {
+            continue;
+        }
+        // Skip closed loops whose endpoints coincide.
+        if len3(sub3(e.start, e.end)) < CLUSTER_TOL {
+            continue;
+        }
+        for (at_end, pt) in [(false, e.start), (true, e.end)] {
+            if let Some(c) = clusters.iter_mut().find(|(pos, _)| len3(sub3(*pos, pt)) <= CLUSTER_TOL) {
+                c.1.push((ei, at_end));
+            } else {
+                clusters.push((pt, vec![(ei, at_end)]));
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (pos, refs) in clusters {
+        if refs.len() < 3 {
+            continue;
+        }
+        let mut inc_edges = Vec::with_capacity(refs.len());
+        let mut face_indices: Vec<usize> = Vec::new();
+        let mut all_convex = true;
+        for (ei, at_end) in refs {
+            let e = &edge_infos[ei];
+            if !e.convex {
+                all_convex = false;
+            }
+            let mut pts = e.points.clone();
+            if at_end {
+                pts.reverse();
+            }
+            let dir = if e.shape == crate::query::EdgeShape::Line || pts.len() < 3 {
+                unit3(sub3(pts[1], pts[0]))
+            } else {
+                // Quadratic tangent leaving pts[0] along the curve.
+                let t = [0, 1, 2].map(|i| -3.0 * pts[0][i] + 4.0 * pts[1][i] - pts[2][i]);
+                unit3(t).or_else(|| unit3(sub3(pts[1], pts[0])))
+            };
+            let Some(dir) = dir else { continue };
+            for fid in crate::names::edge_faces(b, e.id)? {
+                if let Some(fi) = face_pos(fid) {
+                    if !face_indices.contains(&fi) {
+                        face_indices.push(fi);
+                    }
+                }
+            }
+            inc_edges.push(CornerIncidentEdge {
+                id: e.id,
+                length: e.length,
+                is_line: e.shape == crate::query::EdgeShape::Line,
+                convex: e.convex,
+                dir,
+                points: pts,
+            });
+        }
+        if inc_edges.len() < 3 {
+            continue;
+        }
+        face_indices.sort_unstable();
+        out.push(CornerVertex {
+            index: out.len(),
+            at: pos,
+            edges: inc_edges,
+            face_indices,
+            all_convex,
+        });
+    }
+    Ok(out)
+}
+
+/// Bevels the given corner vertices of `b` by setback `size` mm along each incident edge:
+/// planar corner chamfer (`round == false`) or smooth spherical corner dome (`round == true`).
+pub fn bevel_vertices(
+    k: &mut Kernel,
+    mut b: Body,
+    corners: &[CornerVertex],
+    size: f64,
+    round: bool,
+) -> Result<Body, BrepError> {
+    crate::guard::check_entry(k, "bevel_vertices")?;
+    let what = if round { "fillet" } else { "chamfer" };
+    if !size.is_finite() || size <= 0.0 {
+        return Err(input(format!("a corner {what} needs a positive size")));
+    }
+    if corners.is_empty() {
+        return Err(input("no corner vertices selected"));
+    }
+
+    // Validate edge lengths, convexity, and shared-edge overlap across all picked corners up front.
+    for c in corners {
+        if !c.all_convex {
+            return Err(input("this corner is concave: only convex corners can be beveled"));
+        }
+        for e in &c.edges {
+            if size >= e.length - 1e-4 {
+                let fit_hint = format_fit_hint((e.length - 0.05).max(0.0), size);
+                return Err(input(format!(
+                    "the {size} mm corner {what} does not fit{fit_hint}: the distance {size} reaches the end of an edge at the corner ({:.2} mm long)",
+                    e.length
+                )));
+            }
+        }
+    }
+    for i in 0..corners.len() {
+        for j in (i + 1)..corners.len() {
+            for ei in &corners[i].edges {
+                if corners[j].edges.iter().any(|ej| ej.id == ei.id) {
+                    if 2.0 * size >= ei.length - 1e-4 {
+                        let fit_hint = format_fit_hint((0.5 * ei.length - 0.05).max(0.0), size);
+                        return Err(input(format!(
+                            "the {size} mm corner {what} does not fit{fit_hint}: the cuts at two corners meet on the shared edge ({:.2} mm long)",
+                            ei.length
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    // For 3-straight-edge corners, cross-check with Solidcore's exact vertex_chamfer planner.
+    let all_three_straight = corners.iter().all(|c| c.edges.len() == 3 && c.edges.iter().all(|e| e.is_line));
+    let planned_cuts = if all_three_straight {
+        let mut edge_ids: Vec<EdgeId> = Vec::new();
+        let mut edge_idx = |id: EdgeId| -> usize {
+            if let Some(p) = edge_ids.iter().position(|&x| x == id) {
+                p
+            } else {
+                edge_ids.push(id);
+                edge_ids.len() - 1
+            }
+        };
+        let specs: Vec<makepad_csg_brep_ops::vertex_chamfer::Corner> = corners
+            .iter()
+            .map(|c| makepad_csg_brep_ops::vertex_chamfer::Corner {
+                vertex: c.index,
+                pick: c.at,
+                at: c.at,
+                edges: c
+                    .edges
+                    .iter()
+                    .map(|e| makepad_csg_brep_ops::vertex_chamfer::CornerEdge {
+                        edge: edge_idx(e.id),
+                        far: Some(*e.points.last().unwrap_or(&c.at)),
+                    })
+                    .collect(),
+                distances: [size; 3],
+            })
+            .collect();
+        Some(
+            makepad_csg_brep_ops::vertex_chamfer::plan(&specs, 1e-3)
+                .map_err(|r| input(r.to_string()))?,
+        )
+    } else {
+        None
+    };
+
+    for (ci, c) in corners.iter().enumerate() {
+        let v = c.at;
+        let mut pts = Vec::with_capacity(c.edges.len());
+        let mut tangents = Vec::with_capacity(c.edges.len());
+        for e in &c.edges {
+            let (p, u) = point_and_tangent_at(&e.points, e.is_line, size)
+                .ok_or_else(|| input(format!("the distance {size} reaches the end of an edge at the corner ({:.2} mm long)", e.length)))?;
+            pts.push(p);
+            tangents.push(u);
+        }
+
+        // Cutting plane P: n · p = plane_d, with n pointing outward toward V.
+        let (n, plane_d) = if let Some(cuts) = &planned_cuts {
+            cuts[ci].plane
+        } else if pts.len() == 3 {
+            let raw = cross3(sub3(pts[1], pts[0]), sub3(pts[2], pts[0]));
+            let mut n = unit3(raw)
+                .ok_or_else(|| input("the corner's edges lie in one plane: there is no corner to cut"))?;
+            if dot3(n, sub3(v, pts[0])) < 0.0 {
+                n = scale3(n, -1.0);
+            }
+            (n, dot3(n, pts[0]))
+        } else {
+            let sum_u = c.edges.iter().fold([0.0; 3], |acc, e| add3(acc, e.dir));
+            let n = unit3(scale3(sum_u, -1.0))
+                .ok_or_else(|| input("the corner's edges lie in one plane: there is no corner to cut"))?;
+            let mean_d = pts.iter().map(|p| dot3(n, *p)).sum::<f64>() / (pts.len() as f64);
+            (n, mean_d)
+        };
+
+        let h_v = dot3(n, v) - plane_d;
+        if !(h_v > 1e-4) {
+            return Err(input("the corner's edges lie in one plane: there is no corner to cut"));
+        }
+        if c.edges.iter().any(|e| dot3(n, e.dir) >= -1e-4) {
+            return Err(input("this corner is concave: only convex corners can be beveled"));
+        }
+
+        let (eu, ev) = plane_basis(n);
+        let o_p = sub3(v, scale3(n, h_v));
+
+        if !round {
+            // Planar corner chamfer: local prism with exact base on cutting plane P, extruded along +n past V.
+            let proj2: Vec<[f64; 2]> = pts
+                .iter()
+                .map(|p| {
+                    let rel = sub3(*p, o_p);
+                    [dot3(rel, eu), dot3(rel, ev)]
+                })
+                .collect();
+            let hull = convex_hull_2d(&proj2);
+            if hull.len() < 3 {
+                return Err(input("the corner's edges lie in one plane: there is no corner to cut"));
+            }
+            let c2 = [
+                hull.iter().map(|q| q[0]).sum::<f64>() / (hull.len() as f64),
+                hull.iter().map(|q| q[1]).sum::<f64>() / (hull.len() as f64),
+            ];
+            let pad = (0.30 * size).clamp(0.35, 1.5);
+            let poly3: Vec<Point3> = hull
+                .iter()
+                .map(|q| {
+                    let dx = q[0] - c2[0];
+                    let dy = q[1] - c2[1];
+                    let r = dx.hypot(dy).max(1e-9);
+                    let target_r = (r * 1.35).max(r + pad);
+                    let u = c2[0] + dx * (target_r / r);
+                    let w = c2[1] + dy * (target_r / r);
+                    p3d(add3(o_p, add3(scale3(eu, u), scale3(ev, w))))
+                })
+                .collect();
+            let mut curves = Vec::with_capacity(poly3.len());
+            for idx in 0..poly3.len() {
+                let a = poly3[idx];
+                let z = poly3[(idx + 1) % poly3.len()];
+                curves.push(Curve::from(api_curves::create_line_segment(a, z)?));
+            }
+            let height = h_v + (0.5 * size).max(0.5);
+            let prism = create_linear_sweep(k, &refs(&curves), v3d(n), height, true)?;
+            b = boolean(k, BoolMode::Difference, b, prism)?;
+        } else {
+            // Spherical corner round: sphere S(C, R) passing through p_i, cleanly crossing every
+            // incident edge with a non-zero angle so a shifted local cylinder minus sphere cuts
+            // ONLY the smooth spherical dome off the corner.
+            let (o_tri, r_tri) = if pts.len() == 3 {
+                circumcircle3(pts[0], pts[1], pts[2])
+                    .ok_or_else(|| input("the corner's edges lie in one plane: there is no corner to cut"))?
+            } else {
+                let proj_pts: Vec<[f64; 3]> = pts
+                    .iter()
+                    .map(|p| sub3(*p, scale3(n, dot3(n, *p) - plane_d)))
+                    .collect();
+                let mut o = [0.0; 3];
+                for p in &proj_pts {
+                    o = add3(o, *p);
+                }
+                o = scale3(o, 1.0 / (proj_pts.len() as f64));
+                let r = proj_pts.iter().map(|p| len3(sub3(*p, o))).fold(0.0_f64, f64::max);
+                (o, r)
+            };
+
+            let mut s_tan = 0.5 * r_tri;
+            for (p, u) in pts.iter().zip(&tangents) {
+                let denom = dot3(n, *u);
+                if denom < -1e-4 {
+                    let si = -dot3(sub3(*p, o_tri), *u) / denom;
+                    if si.is_finite() && si > s_tan {
+                        s_tan = si;
+                    }
+                }
+            }
+
+            // Use 1.35x the edge-tangency setback so every incident edge enters the sphere cleanly
+            // past p_i (zero tangent cusps, zero plane-edge coincidence).
+            let mut factor = 1.35;
+            let (sphere_c, sphere_r, s_used) = loop {
+                let s = factor * s_tan;
+                let sc = sub3(o_tri, scale3(n, s));
+                let sr = pts.iter().map(|p| len3(sub3(*p, sc))).fold(0.0_f64, f64::max);
+                if len3(sub3(v, sc)) > sr + 1e-4 {
+                    break (sc, sr, s);
+                }
+                if factor <= 1.06 {
+                    return Err(input("this corner is too flat to round smoothly at this size"));
+                }
+                factor = (factor - 0.12).max(1.05);
+            };
+
+            let mut min_depth_exit = f64::MAX;
+            for (p, u) in pts.iter().zip(&tangents) {
+                let t_exit = -2.0 * dot3(sub3(*p, sphere_c), *u);
+                let dn = -dot3(n, *u);
+                if t_exit > 0.0 && dn > 1e-4 {
+                    min_depth_exit = min_depth_exit.min(t_exit * dn);
+                } else {
+                    min_depth_exit = 0.0;
+                }
+            }
+            let has_curved = c.edges.iter().any(|e| !e.is_line);
+            let frac = if has_curved { 0.15 } else { 0.25 };
+            let shift = if min_depth_exit.is_finite() && min_depth_exit > 1e-4 {
+                (frac * min_depth_exit).min(0.12 * size).min(0.5 * s_used)
+            } else {
+                0.0
+            };
+
+            let d_base = (s_used - shift).max(0.0);
+            let r_base = (sphere_r * sphere_r - d_base * d_base).max(0.0).sqrt();
+            let v_off = len3(sub3(o_p, o_tri));
+            let r_prism = r_base.max(v_off + 0.15 * size) + (0.18 * size).clamp(0.2, 0.75);
+            let height = shift + h_v + (0.5 * size).max(0.5);
+            let base_origin = sub3(o_tri, scale3(n, shift));
+
+            let mut cyl = prim::create_cylinder(k, Point3::ZERO, r_prism, height)?;
+            place_frame(k, &mut cyl, base_origin, eu, ev)?;
+            let sph = prim::create_sphere(k, p3d(sphere_c), sphere_r)?;
+            let cap_tool = boolean(k, BoolMode::Difference, cyl, sph)?;
+            b = boolean(k, BoolMode::Difference, b, cap_tool)?;
+        }
+    }
+
+    check_solid(&b, what)?;
+    Ok(b)
 }
 
 /// Hollows a body, walls `thickness` inward, leaving these faces open (none: a closed cavity).
@@ -1518,7 +2129,7 @@ mod seam_blend_tests {
         let na = vec![names::Names::new(); names::faces_of(&a).unwrap().len()];
         let nb = vec![names::Names::new(); names::faces_of(&b).unwrap().len()];
         let mut u = boolean(k, BoolMode::Union, a, b).unwrap();
-        let step = names::Step { key: [7u8; 32], offset: 0.0, shell: 0.0, blend: None, boolean: true };
+        let step = names::Step { key: [7u8; 32], offset: 0.0, shell: 0.0, blend: None, vertex_bevel: None, boolean: true };
         let mut inputs = vec![a_copy, b_copy];
         let in_names = vec![na, nb];
         let unames = names::carry(k, &mut u, &mut inputs, &in_names, &step).unwrap();
@@ -1767,7 +2378,7 @@ mod seam_blend_tests {
                 let na = vec![names::Names::new(); names::faces_of(&op1).unwrap().len()];
                 let nb = vec![names::Names::new(); names::faces_of(&op2).unwrap().len()];
                 let mut u = boolean(&mut k, BoolMode::Union, op1, op2).unwrap();
-                let step = names::Step { key: [3u8; 32], offset: 0.0, shell: 0.0, blend: None, boolean: true };
+                let step = names::Step { key: [3u8; 32], offset: 0.0, shell: 0.0, blend: None, vertex_bevel: None, boolean: true };
                 let mut inputs = vec![a_copy, b_copy];
                 let in_names = vec![na, nb];
                 let unames = names::carry(&mut k, &mut u, &mut inputs, &in_names, &step).unwrap();
@@ -1836,7 +2447,7 @@ mod seam_blend_tests {
                     let na = vec![names::Names::new(); names::faces_of(&a).unwrap().len()];
                     let nb = vec![names::Names::new(); names::faces_of(&cutter).unwrap().len()];
                     let mut u = boolean(k, BoolMode::Difference, a, cutter).unwrap();
-                    let step = names::Step { key: [key_b; 32], offset: 0.0, shell: 0.0, blend: None, boolean: true };
+                    let step = names::Step { key: [key_b; 32], offset: 0.0, shell: 0.0, blend: None, vertex_bevel: None, boolean: true };
                     let mut inputs = vec![a_copy, b_copy];
                     let in_names = vec![na, nb];
                     let unames = names::carry(k, &mut u, &mut inputs, &in_names, &step).unwrap();
@@ -1898,6 +2509,48 @@ mod seam_blend_tests {
                     fillet(&mut k, &mut b_sp_big, &m_sp_big, 3.8).expect_err("3.8mm exceeds cornered spline corner room")
                 };
                 assert!(is_blend_geometric_refusal(&err_sp.to_string()), "expected geometric blend refusal, got: {err_sp}");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn fillet_modes_and_tension_build_valid_distinct_solids() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let mut k = new_kernel(Modelling::Fast);
+                let run = |k: &mut Kernel, mode: FilletMode, tension: Option<f64>| -> f64 {
+                    let t0 = std::time::Instant::now();
+                    let mut b = make_box(k, [20.0, 20.0, 20.0]).unwrap();
+                    let top_edge = b.edge_list()[0];
+                    fillet_with_mode(k, &mut b, &[top_edge], 3.0, mode, tension)
+                        .unwrap_or_else(|e| panic!("fillet mode {mode:?} tension {tension:?} failed: {e}"));
+                    assert!(brep_is_manifold_solid(&b).unwrap(), "result for {mode:?} must be manifold solid");
+                    let vol = crate::query::measure(k, &mut b).unwrap().volume;
+                    let ord = if mode == FilletMode::G3 { 3 } else { 2 };
+                    eprintln!("mode={mode:?} tension={tension:?} w={} vol={vol:.3} in {:?}", tension_to_thumbweight(ord, tension), t0.elapsed());
+                    vol
+                };
+                let vol_round = run(&mut k, FilletMode::Round, None);
+                let vol_chordal = run(&mut k, FilletMode::Chordal, None);
+                let vol_g2_flat = run(&mut k, FilletMode::G2, Some(0.20));
+                let vol_g2_mid = run(&mut k, FilletMode::G2, Some(0.50));
+                let vol_g2_tight = run(&mut k, FilletMode::G2, Some(0.85));
+                let vol_g3_mid = run(&mut k, FilletMode::G3, None);
+                let vol_g3_tight = run(&mut k, FilletMode::G3, Some(0.85));
+
+                // Chordal width 3mm on a 90° corner corresponds to radius ~3/sqrt(2) ≈ 2.12mm,
+                // so it removes strictly less volume than an R=3mm circular fillet.
+                assert!(vol_chordal > vol_round + 5.0, "chordal volume {vol_chordal} should exceed round {vol_round}");
+                // Equal-area G2 matches circular volume closely!
+                assert!((vol_g2_mid - vol_round).abs() < 1.0, "G2 default volume {vol_g2_mid} should match round {vol_round}");
+                // Higher tension pulls the bevel toward the original corner (removing less volume);
+                // lower tension flattens toward the chord (removing more volume).
+                assert!(vol_g2_flat < vol_g2_mid - 1.0, "low tension G2 {vol_g2_flat} should be flatter than mid {vol_g2_mid}");
+                assert!(vol_g2_tight > vol_g2_mid + 1.0, "high tension G2 {vol_g2_tight} should be fuller than mid {vol_g2_mid}");
+                assert!(vol_g3_tight > vol_g3_mid + 1.0, "high tension G3 {vol_g3_tight} should be fuller than mid {vol_g3_mid}");
             })
             .unwrap()
             .join()

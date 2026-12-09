@@ -666,6 +666,16 @@ impl PrimitiveKind {
         Self::Revolve,
     ];
 
+    /// True 3D primitive shapes offered in the 3D Primitives left-rail sub-toolbar.
+    /// Loft, Sweep, and Revolve operate on selected sketch curves in the contextual toolbar.
+    pub const TOOLBAR: [Self; 5] = [
+        Self::Box,
+        Self::Cylinder,
+        Self::Sphere,
+        Self::Cone,
+        Self::Torus,
+    ];
+
     pub fn shape_id(self) -> &'static str {
         match self {
             Self::Box => "box",
@@ -1394,7 +1404,7 @@ pub enum LoadStatus {
     },
 }
 
-/// A page of the Model sources editor.
+/// A page of the Model sources view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SourcesPage {
     /// The sources and their switches.
@@ -1404,6 +1414,18 @@ pub enum SourcesPage {
     EasyEdaWarning,
     /// Every external resource Fab uses: what, from where, under which licence.
     Licences,
+}
+
+/// The active tab in the About dialog (`FabAbout`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AboutTab {
+    /// Fab's name, version and credits.
+    #[default]
+    About,
+    /// Every external resource Fab uses and its licence.
+    Licences,
+    /// Where Fab may get the 3D models of electronics parts.
+    ModelSources,
 }
 
 /// What the plate is being worked in (Blender's object modes): which sim runs, whose camera the
@@ -1764,8 +1786,8 @@ pub struct UiState {
     pub command_palette_open: bool,
     pub keymap_help_open: bool,
     pub about_open: bool,
-    /// The About screen's tab: Fab and its credits, or the external resources and their licences.
-    pub about_licences: bool,
+    /// The About dialog's active tab: About, External Resources and Licences, or 3D Model Sources.
+    pub about_tab: AboutTab,
     /// The plates the Trash question is open for (`FabTrashAsk`); none: it is closed.
     pub trash_ask: Vec<String>,
     /// The page the Model sources editor shows.
@@ -1996,7 +2018,7 @@ impl Default for UiState {
             command_palette_open: false,
             keymap_help_open: false,
             about_open: false,
-            about_licences: false,
+            about_tab: AboutTab::About,
             trash_ask: Vec::new(),
             sources_page: SourcesPage::Settings,
             page: None,
@@ -2508,6 +2530,9 @@ pub struct PlateInfo {
     pub merged_seams: Vec<MergedSeam>,
     /// The project's requested shelf-pack gap in mm, before any sequential-print clearance.
     pub arrange_gap: Option<f64>,
+    /// Number of placed object groups currently unplaced (`at: None`), i.e. auto-arranged by the
+    /// plate layout when in Print mode.
+    pub auto_arranged: usize,
     pub nozzles: Vec<String>,
     /// The print colours (the project's, then implicit ones); where each prints is the
     /// printer mapping's (`PrintState::colors`).
@@ -2707,8 +2732,11 @@ pub enum PartAction {
     Scale { object: String, scale: [f64; 3] },
     /// Sit it on the plate.
     Drop { object: String },
-    /// Spread every part over the plate.
+    /// Spread every part over the plate (enables live auto-arrange in Print mode).
     Arrange,
+    /// Pin all currently auto-arranged (`at: None`) parts at their current bed coordinates,
+    /// turning live auto-arrange off while keeping their positions intact.
+    PinArranged,
     /// Change the spacing of the free parts, keeping explicit placements.
     SetArrangeGap(f64),
     DuplicateLinked { object: String },
@@ -2783,6 +2811,14 @@ pub enum PartAction {
     /// Loft two or more splines (which may live in the same sketch or across different sketch
     /// instances; secondary splines are imported into the primary sketch atomically), one undo step.
     SketchLoft { splines: Vec<(String, String)> },
+    /// Sweep a closed profile spline along an open path spline (which may live in the same sketch
+    /// or across different sketch instances; the path is imported into the profile's sketch
+    /// atomically when they differ), one undo step.
+    SketchSweep { profile: (String, String), path: (String, String) },
+    /// Slice one or more 3D target objects (`targets` = `inst/obj`) with one or more 2D drawing
+    /// objects (`splines` = `(sketch_instance, spline_name)`), replacing each cut target with its
+    /// separate resulting pieces in one atomic undo step.
+    SketchSlice { splines: Vec<(String, String)>, targets: Vec<String> },
     /// Extrude a closed spline drawn on a 3D object's surface (`target`) by signed `height` mm:
     /// positive height unions (`Combine`) with `target`, negative height subtracts (`Subtract`)
     /// from `target`, producing one exact B-rep composed solid (`// Fab merge:`) in one undo step.
@@ -3146,6 +3182,7 @@ pub enum ShapeKind {
     Polygon,
     Star,
     Arc,
+    Spiral,
 }
 
 /// A parametric shape on its plane (plate mm): its middle, its size (a rectangle's width and
@@ -3163,9 +3200,9 @@ pub struct SketchShape {
 }
 
 impl SketchShape {
-    /// Whether this parametric shape is a closed loop (`false` for open circular arcs).
+    /// Whether this parametric shape is a closed loop (`false` for open circular arcs and spirals).
     pub fn is_closed(&self) -> bool {
-        self.kind != ShapeKind::Arc
+        !matches!(self.kind, ShapeKind::Arc | ShapeKind::Spiral)
     }
 
     /// Its outline as a spline's points, and whether a smooth curve runs through them (a circle or
@@ -3220,6 +3257,22 @@ impl SketchShape {
                     place([r * a.cos(), r * a.sin()])
                 }).collect(), false)
             }
+            ShapeKind::Spiral => {
+                // Archimedean spiral: size = [outer_r, inner_r], corner = turns (0.25..=20),
+                // sides = 0 (CCW) or 1 (CW), turn = start angle (degrees).
+                let outer = self.size[0].abs().max(0.5);
+                let inner = self.size[1].abs().min(outer * 0.95);
+                let turns = self.corner.clamp(0.25, 20.0);
+                let dir = if self.sides == 1 { -1.0 } else { 1.0 };
+                let steps = ((turns * 16.0).round() as usize).clamp(12, 320);
+                let a0 = self.turn.to_radians();
+                ((0..=steps).map(|i| {
+                    let u = i as f64 / steps as f64;
+                    let r = inner + (outer - inner) * u;
+                    let a = a0 + dir * turns * tau * u;
+                    [self.center[0] + r * a.cos(), self.center[1] + r * a.sin()]
+                }).collect(), true)
+            }
         }
     }
 
@@ -3232,6 +3285,7 @@ impl SketchShape {
             ShapeKind::Polygon => "polygon",
             ShapeKind::Star => "star",
             ShapeKind::Arc => "arc",
+            ShapeKind::Spiral => "spiral",
         };
         let r = |v: f64| (v * 1000.0).round() / 1000.0;
         format!("{kind} {} {} {} {} {} {} {}", r(self.center[0]), r(self.center[1]), r(self.size[0]), r(self.size[1]), r(self.corner), self.sides, r(self.turn))
@@ -3245,6 +3299,7 @@ impl SketchShape {
             "polygon" => ShapeKind::Polygon,
             "star" => ShapeKind::Star,
             "arc" => ShapeKind::Arc,
+            "spiral" => ShapeKind::Spiral,
             _ => return None,
         };
         let mut n = || -> Option<f64> { w.next()?.parse().ok() };
@@ -5502,7 +5557,26 @@ impl AppState {
     fn is_drawn_under(&self, id: ElementId, pane: PaneId, poses: PanePoses) -> bool {
         !self.case_hidden_in(pane, id)
             && self.is_visible(id) && !self.embed_waits(id) && (self.plate.is_context(id) || !self.parts_under_slice() || self.plate.is_insert(id))
-            && !(self.plate.is_context(id) && self.modeling()) && !self.is_ghost_under(poses, id) && !self.is_glass_under(poses, id) && !self.under_deformed(id) && (self.floor_shown_in(pane) || !self.plate.is_floor(id)) && !self.view.see.drawn.contains(&id) && !self.drawn_by_link.contains(&id) && (self.mech.posed_only.is_empty() || self.plate.part_of(id).is_none_or(|i| !self.part_unposed(i)))
+            && !(self.plate.is_context(id) && self.modeling()) && !self.is_ghost_under(poses, id) && !self.is_glass_under(poses, id) && !self.is_xray_under(poses, id) && !self.under_deformed(id) && (self.floor_shown_in(pane) || !self.plate.is_floor(id)) && !self.view.see.drawn.contains(&id) && !self.drawn_by_link.contains(&id) && (self.mech.posed_only.is_empty() || self.plate.part_of(id).is_none_or(|i| !self.part_unposed(i)))
+    }
+
+    /// Whether this element draws in the translucent X-Ray pass under `poses`.
+    pub fn is_xray_under(&self, poses: PanePoses, id: ElementId) -> bool {
+        self.xray_candidate(id) && !self.is_ghost_under(poses, id)
+    }
+
+    /// A visible plate part eligible for translucent X-Ray rendering before choosing a pose source.
+    pub fn xray_candidate(&self, id: ElementId) -> bool {
+        if !self.view.xray || !self.is_visible(id) || self.parts_under_slice() || self.drawn_by_link.contains(&id) || self.embed_waits(id) {
+            return false;
+        }
+        if self.plate.is_context(id) || self.plate.is_floor(id) || self.under_deformed(id) || self.view.see.drawn.contains(&id) {
+            return false;
+        }
+        let Some(part) = self.plate.part_of(id) else { return false };
+        !self.plate.parts[part].arriving
+            && !self.extra_ghosts().any(|(e, _)| *e == id)
+            && !self.part_unposed(part)
     }
 
     /// Whether this element draws as glass under `poses`.
@@ -5513,7 +5587,7 @@ impl AppState {
 
     /// A mesh-backed insert host or transparent part eligible for glass before choosing a pose source.
     pub fn glass_candidate(&self, id: ElementId) -> bool {
-        if !self.view.glass || !self.is_visible(id) || self.parts_under_slice() || self.drawn_by_link.contains(&id) {
+        if !self.view.glass || self.view.xray || !self.is_visible(id) || self.parts_under_slice() || self.drawn_by_link.contains(&id) {
             return false;
         }
         let Some(&(part, batch)) = self.glass_parts.elements.get(&id) else { return false };
@@ -6227,38 +6301,51 @@ impl AppState {
             }
             ShowAbout(open) => {
                 self.ui.about_open = *open;
-                // (it opens on Fab's own tab; the licences are their own action's)
+                // It opens on Fab's own tab; Licences and 3D Model Sources have their own actions.
                 if *open {
-                    self.ui.about_licences = false;
+                    self.ui.about_tab = self::AboutTab::About;
+                } else {
+                    self.ui.sources_page = SourcesPage::Settings;
                 }
                 true
             }
-            AboutTab(licences) => {
-                self.ui.about_licences = *licences;
+            AboutTab(tab) => {
+                self.ui.about_tab = *tab;
                 true
             }
             AskTrashPlates(plates) => {
                 self.ui.trash_ask = plates.clone();
                 true
             }
-            // the external resources and their licences are the About screen's second tab
+            // External Resources and Licences and 3D Model Sources live as tabs of the About dialog.
             ShowModelSources(Some(SourcesPage::Licences)) | ModelSourcesPage(SourcesPage::Licences) => {
                 self.ui.about_open = true;
-                self.ui.about_licences = true;
+                self.ui.about_tab = self::AboutTab::Licences;
+                if self.ui.page == Some(Editor::ModelSources) {
+                    self.ui.page = None;
+                }
                 true
             }
             ShowModelSources(page) => {
                 match page {
                     Some(page) => {
                         self.ui.sources_page = *page;
-                        self.ui.page = Some(Editor::ModelSources);
+                        self.ui.about_open = true;
+                        self.ui.about_tab = self::AboutTab::ModelSources;
+                        self.ui.page = None;
                     }
-                    None => self.ui.page = None,
+                    None => {
+                        self.ui.about_open = false;
+                        self.ui.sources_page = SourcesPage::Settings;
+                        self.ui.page = None;
+                    }
                 }
                 true
             }
             ModelSourcesPage(page) => {
                 self.ui.sources_page = *page;
+                self.ui.about_open = true;
+                self.ui.about_tab = self::AboutTab::ModelSources;
                 true
             }
             SetModeling(on) => std::mem::replace(&mut self.ui.modeling, *on) != *on,
@@ -6272,13 +6359,11 @@ impl AppState {
             SetModelSource(source, on) => {
                 match self.model_sources.set(*source, *on) {
                     Ok(()) => crate::model_sources::save(&self.model_sources),
-                    // EasyEDA turns on through its warning: show it (over the workspace unless an
-                    // area shows the editor), change nothing yet.
+                    // EasyEDA turns on through its warning inside the About dialog's 3D Model Sources tab.
                     Err(crate::model_sources::Refused::NeedsAcceptance) => {
                         self.ui.sources_page = SourcesPage::EasyEdaWarning;
-                        if !self.ui.on_screen(Editor::ModelSources) {
-                            self.ui.page = Some(Editor::ModelSources);
-                        }
+                        self.ui.about_open = true;
+                        self.ui.about_tab = self::AboutTab::ModelSources;
                     }
                 }
                 true
@@ -6796,8 +6881,8 @@ pub enum ShellAction {
     ViewportFrame(ViewportFrame),
     ShowKeymapHelp(bool),
     ShowAbout(bool),
-    /// The About screen's tab: the licences (true) or Fab's own.
-    AboutTab(bool),
+    /// The About dialog's active tab.
+    AboutTab(AboutTab),
     /// Show the Model sources editor at a page alone over the workspace, or go back to the
     /// workspace (None).
     ShowModelSources(Option<SourcesPage>),

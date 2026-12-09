@@ -17,6 +17,7 @@ use crate::out::{arr, n, obj, s};
 use crate::picks::{Kind, Pick};
 use crate::{inspect, Reply, Session};
 use fab_model::params::{Kind as PKind, Template, Writes, AT_VALUE};
+pub use makepad_csg_graph::FilletMode;
 use makepad_model::json::Value;
 
 /// The tool's name, for the AI and for the view's own rounds.
@@ -36,7 +37,7 @@ pub(crate) fn object_target(ids: &[String]) -> Option<&str> {
 }
 
 /// What a pick must be for a round.
-const NOTHING: &str = "pick what to round first (E): an edge or a chain of an exact part, or a crease or an edit's edges on a part drawn from its field";
+const NOTHING: &str = "pick what to round first (E): an edge, chain or corner vertex of an exact part, or a crease or an edit's edges on a part drawn from its field";
 
 /// An existing bevel feature being re-edited (after selecting an already-beveled edge/face).
 #[derive(Clone, Debug, PartialEq)]
@@ -57,33 +58,125 @@ pub struct EdgeBevelPlan {
     pub chamfer: Option<Plan>,
     /// Present when re-editing an already-beveled edge/face rather than adding a new bevel.
     pub existing: Option<ExistingBevel>,
+    /// True when exact B-rep edge fillet profile modes (`Chordal`, `G2`, `G3`) and tension apply.
+    pub supports_fillet_modes: bool,
+}
+
+fn format_tension(t: f64) -> String {
+    let s = format!("{t:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn fillet_mode_suffix(mode: makepad_csg_graph::FilletMode, tension: Option<f64>) -> Vec<String> {
+    let mut extra = Vec::new();
+    if mode != makepad_csg_graph::FilletMode::Round {
+        extra.push(format!("mode: @{}", mode.splash_name()));
+    }
+    if mode.supports_tension() {
+        if let Some(t) = tension {
+            let t = t.clamp(0.05, 0.95);
+            if (t - 0.50).abs() >= 1e-4 {
+                extra.push(format!("tension: {}", format_tension(t)));
+            }
+        }
+    }
+    extra
+}
+
+/// Inject `mode: @...` and optional `tension: ...` into an uncommitted exact `m.brep.fillet`
+/// template so the user can choose Chordal / G2 / G3 (and tension) before dragging or typing.
+pub fn template_with_fillet_mode(
+    template: &Template,
+    mode: makepad_csg_graph::FilletMode,
+    tension: Option<f64>,
+) -> Template {
+    let extra = fillet_mode_suffix(mode, tension);
+    if extra.is_empty() {
+        return template.clone();
+    }
+    let extra_str = extra.join(" ");
+    fn rewrite(w: &Writes, extra: &str) -> Writes {
+        match w {
+            Writes::After { solid, code } if code.starts_with("m.brep.fillet(") => {
+                let next = if let Some(prefix) = code.strip_suffix("})") {
+                    format!("{prefix} {extra}}})")
+                } else if let Some(prefix) = code.strip_suffix(')') {
+                    format!("{prefix}, {{{extra}}})")
+                } else {
+                    code.clone()
+                };
+                Writes::After { solid: solid.clone(), code: next }
+            }
+            Writes::Hoisted { hoists, then } => Writes::Hoisted {
+                hoists: hoists.clone(),
+                then: Box::new(rewrite(then, extra)),
+            },
+            other => other.clone(),
+        }
+    }
+    Template {
+        file: template.file.clone(),
+        kind: template.kind,
+        writes: rewrite(&template.writes, &extra_str),
+    }
 }
 
 /// Parts of a committed fillet/chamfer statement (`let <solid> = m.brep.fillet(base, r, {edges: ...})`
-/// or `m.fillet` / `m.brep.chamfer` / `m.chamfer`), used to switch cleanly between fillet, chamfer,
-/// and sharp (`0 mm`) after the initial commit without re-picking consumed edges.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// or `{vertices: ...}` or `m.fillet` / `m.brep.chamfer` / `m.chamfer`), used to switch cleanly
+/// between fillet modes, chamfer, and sharp (`0 mm`) after the initial commit without re-picking.
+#[derive(Clone, Debug, PartialEq)]
 pub struct CommittedBevel {
     pub file: String,
     pub solid: String,
     pub base_expr: String,
     pub edges_expr: Option<String>,
+    pub vertices_expr: Option<String>,
     pub is_brep: bool,
+    pub mode: makepad_csg_graph::FilletMode,
+    pub tension: Option<f64>,
 }
 
 impl CommittedBevel {
+    pub fn supports_fillet_modes(&self) -> bool {
+        self.is_brep && self.vertices_expr.is_none()
+    }
+
     /// Template that switches the committed statement to fillet (`chamfer = false`) or
     /// chamfer (`chamfer = true`), parameterized by `%value%`.
     pub fn switch_template(&self, chamfer: bool) -> Template {
+        self.switch_template_with_mode(chamfer, makepad_csg_graph::FilletMode::Round, None)
+    }
+
+    /// Template that switches the committed statement to fillet (`chamfer = false`, with `mode`
+    /// and optional `tension`) or chamfer (`chamfer = true`), parameterized by `%value%`.
+    pub fn switch_template_with_mode(
+        &self,
+        chamfer: bool,
+        mode: makepad_csg_graph::FilletMode,
+        tension: Option<f64>,
+    ) -> Template {
         let (callee, kind) = match (self.is_brep, chamfer) {
             (true, false) => ("m.brep.fillet", PKind::Radius),
             (true, true) => ("m.brep.chamfer", PKind::Length),
             (false, false) => ("m.fillet", PKind::Radius),
             (false, true) => ("m.chamfer", PKind::Length),
         };
-        let code = match &self.edges_expr {
-            Some(edges) => format!("{callee}({}, {AT_VALUE}, {{edges: {edges}}})", self.base_expr),
-            None => format!("{callee}({}, {AT_VALUE})", self.base_expr),
+        let code = match (&self.vertices_expr, &self.edges_expr) {
+            (Some(verts), _) => format!("{callee}({}, {AT_VALUE}, {{vertices: {verts}}})", self.base_expr),
+            (None, edges) => {
+                let mut opts = Vec::new();
+                if let Some(edges) = edges {
+                    opts.push(format!("edges: {edges}"));
+                }
+                if self.is_brep && !chamfer {
+                    opts.extend(fillet_mode_suffix(mode, tension));
+                }
+                if opts.is_empty() {
+                    format!("{callee}({}, {AT_VALUE})", self.base_expr)
+                } else {
+                    format!("{callee}({}, {AT_VALUE}, {{{}}})", self.base_expr, opts.join(" "))
+                }
+            }
         };
         Template {
             file: self.file.clone(),
@@ -156,13 +249,32 @@ pub fn committed_bevel(
     };
     let base_expr = field_text("source")?;
     let edges_expr = field_text("edges");
+    let vertices_expr = field_text("vertices");
+    let mode = if is_brep && !is_chamfer {
+        field_text("mode")
+            .as_deref()
+            .and_then(makepad_csg_graph::FilletMode::parse)
+            .unwrap_or_default()
+    } else {
+        makepad_csg_graph::FilletMode::Round
+    };
+    let tension = if is_brep && !is_chamfer && mode.supports_tension() {
+        field_text("tension")
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|t| t.is_finite() && (0.05..=0.95).contains(t))
+    } else {
+        None
+    };
     Some((
         CommittedBevel {
             file: file.to_string(),
             solid: solid_id.to_string(),
             base_expr,
             edges_expr,
+            vertices_expr,
             is_brep,
+            mode,
+            tension,
         },
         is_chamfer,
     ))
@@ -448,17 +560,25 @@ impl Session {
             surface_at[2] + dir[2] * signed_val,
         ];
 
-        let (round_tpl, chamfer_tpl, label, says) = match &existing {
+        let (round_tpl, chamfer_tpl, label, says, supports_fillet_modes) = match &existing {
             ExistingBevel::Statement { bevel, chamfer } => {
-                let r_tpl = if *chamfer { bevel.switch_template(false) } else { bevel.set_template(false) };
-                let c_tpl = if *chamfer { bevel.set_template(true) } else { bevel.switch_template(true) };
+                let r_tpl = if *chamfer {
+                    bevel.switch_template_with_mode(false, bevel.mode, bevel.tension)
+                } else {
+                    bevel.set_template(false)
+                };
+                let c_tpl = if *chamfer {
+                    bevel.set_template(true)
+                } else {
+                    bevel.switch_template(true)
+                };
                 let field = if *chamfer { "size" } else { "radius" };
                 let label = if *chamfer { "Chamfer" } else { "Round" };
-                (r_tpl, c_tpl, label.to_string(), format!("sets `{}`'s {field}", bevel.solid))
+                (r_tpl, c_tpl, label.to_string(), format!("sets `{}`'s {field}", bevel.solid), bevel.supports_fillet_modes())
             }
             ExistingBevel::SignedParam { template } => {
                 let label = if signed_val < 0.0 { "Chamfer" } else { "Round" };
-                (template.clone(), template.clone(), label.to_string(), format!("sets `{solid_id}`'s bevel"))
+                (template.clone(), template.clone(), label.to_string(), format!("sets `{solid_id}`'s bevel"), false)
             }
         };
 
@@ -485,6 +605,7 @@ impl Session {
             round,
             chamfer: Some(chamfer),
             existing: Some(existing),
+            supports_fillet_modes,
         })
     }
 
@@ -493,11 +614,17 @@ impl Session {
     /// handle can drag inward to fillet or outward to chamfer.
     pub fn edge_bevel_plan(&mut self, ids: &[String]) -> Result<EdgeBevelPlan, String> {
         let picks = self.chosen_picks(ids)?;
+        let vertices: Vec<&Pick> = picks.iter().filter(|p| p.kind == Kind::Vertex).collect();
+        if !vertices.is_empty() {
+            let round = self.round_exact_vertices(&vertices, false)?;
+            let chamfer = self.round_exact_vertices(&vertices, true).ok();
+            return Ok(EdgeBevelPlan { round, chamfer, existing: None, supports_fillet_modes: false });
+        }
         let edges: Vec<&Pick> = picks.iter().filter(|p| matches!(p.kind, Kind::Edge | Kind::Chain)).collect();
         if !edges.is_empty() {
             let round = self.round_exact(&edges, false)?;
             let chamfer = self.round_exact(&edges, true).ok();
-            return Ok(EdgeBevelPlan { round, chamfer, existing: None });
+            return Ok(EdgeBevelPlan { round, chamfer, existing: None, supports_fillet_modes: true });
         }
         if picks.len() == 1 && picks[0].kind == Kind::Face {
             if let Ok(eb) = self.round_existing_bevel(&picks[0]) {
@@ -506,19 +633,19 @@ impl Session {
         }
         if let Some(p) = picks.iter().rev().find(|p| matches!(p.kind, Kind::Crease | Kind::Edges)) {
             if let Ok(round) = self.round_field(p) {
-                return Ok(EdgeBevelPlan { round, chamfer: None, existing: None });
+                return Ok(EdgeBevelPlan { round, chamfer: None, existing: None, supports_fillet_modes: false });
             }
         }
         if let Some(p) = picks.last() {
             if self.exact_body(&p.on)?.is_none() {
                 if matches!(p.kind, Kind::Edit | Kind::Body) {
                     if let Ok(round) = self.round_box_if_applicable(p) {
-                        return Ok(EdgeBevelPlan { round, chamfer: None, existing: None });
+                        return Ok(EdgeBevelPlan { round, chamfer: None, existing: None, supports_fillet_modes: false });
                     }
                 }
                 let round = self.round_mesh(p, false)?;
                 let chamfer = self.round_mesh(p, true).ok();
-                return Ok(EdgeBevelPlan { round, chamfer, existing: None });
+                return Ok(EdgeBevelPlan { round, chamfer, existing: None, supports_fillet_modes: false });
             }
         }
         Err(NOTHING.into())
@@ -527,6 +654,10 @@ impl Session {
     /// The round of picks `ids` (none: all of them); `chamfer` bevels exact edges instead.
     pub fn round_plan(&mut self, ids: &[String], chamfer: bool) -> Result<Plan, String> {
         let picks = self.chosen_picks(ids)?;
+        let vertices: Vec<&Pick> = picks.iter().filter(|p| p.kind == Kind::Vertex).collect();
+        if !vertices.is_empty() {
+            return self.round_exact_vertices(&vertices, chamfer);
+        }
         let edges: Vec<&Pick> = picks.iter().filter(|p| matches!(p.kind, Kind::Edge | Kind::Chain)).collect();
         if !edges.is_empty() {
             return self.round_exact(&edges, chamfer);
@@ -560,7 +691,7 @@ impl Session {
             }
         }
         if chamfer {
-            Err("pick an edge to chamfer first (E)".into())
+            Err("pick an edge or corner vertex to chamfer first (E)".into())
         } else {
             Err(NOTHING.into())
         }
@@ -703,6 +834,79 @@ impl Session {
             at,
             dir: dir.or_else(|| unit(normal)).unwrap_or([0.0, 1.0, 0.0]),
             picks: edges.iter().map(|p| p.id.clone()).collect(),
+        })
+    }
+
+    /// Exact corner vertices on one step: a fillet or chamfer statement with `{vertices: ...}` after it.
+    fn round_exact_vertices(&mut self, vertices: &[&Pick], chamfer: bool) -> Result<Plan, String> {
+        let object = vertices[0].object.clone();
+        if vertices.iter().any(|p| p.object != object) {
+            return Err("the picked corners are on different parts: bevel one part's corners at a time".into());
+        }
+        let body = self.exact_body(&vertices[0].on)?;
+        let (inst, k) = self.build_on(vertices)?;
+        let program = &inst.script.program;
+        let solid = &program.solids[k];
+        if !solid.named || solid.call.is_some() {
+            return Err(format!("`{}` has no `let` of its own at the top level: name its body to bevel its corners", solid.id));
+        }
+        let mut own = body.clone().map(|b| crate::hoist::Own::new(program, b));
+        let mut max_mm = 50.0_f64;
+        let selectors: Vec<String> = vertices
+            .iter()
+            .map(|p| {
+                if let (Some(b), Some(crate::picks::Named::Vertex(faces))) = (&body, &p.named) {
+                    let at_pt = p.at.map(|(q, _)| q);
+                    let d = |v: &inspect::ExactVertex| at_pt.map_or(0.0, |q| (0..3).map(|i| (v.at[i] - q[i]).powi(2)).sum::<f64>());
+                    if let Some(v) = inspect::vertices_at_faces(b, faces).into_iter().min_by(|a, c| d(a).total_cmp(&d(c))) {
+                        if !v.all_convex {
+                            return Err("this corner is concave: only convex corners can be beveled".into());
+                        }
+                        max_mm = max_mm.min((v.min_edge_len * 0.95).max(0.2));
+                    }
+                }
+                let selector = p.selector.clone().ok_or_else(|| format!("pick {} has no name a script can write", p.id))?;
+                match (&mut own, &p.named) {
+                    (Some(own), Some(crate::picks::Named::Vertex(faces))) => Ok(own.vertex(faces, p.at.map(|(q, _)| q))?.unwrap_or(selector)),
+                    _ => Ok(selector),
+                }
+            })
+            .collect::<Result<_, String>>()?;
+        let (op, field, label) = if chamfer { ("chamfer", "size", "Chamfer") } else { ("fillet", "radius", "Round") };
+        let picked = if selectors.len() == 1 { selectors[0].clone() } else { format!("[{}]", selectors.join(" ")) };
+        let code = format!("m.brep.{op}({}, {AT_VALUE}, {{vertices: {picked}}})", solid.id);
+        let after = Writes::After { solid: solid.id.clone(), code };
+        let file = inst.script.file.clone();
+        let kind = if chamfer { PKind::Length } else { PKind::Radius };
+        let last = vertices[vertices.len() - 1];
+        let (mut at, normal) = last.at.unwrap_or(([0.0; 3], [0.0, 1.0, 0.0]));
+        let dir = body.and_then(|b| {
+            let crate::picks::Named::Vertex(faces) = last.named.as_ref()? else { return None };
+            let d = |v: &inspect::ExactVertex| (0..3).map(|i| (v.at[i] - at[i]).powi(2)).sum::<f64>();
+            let v = inspect::vertices_at_faces(&b, faces).into_iter().min_by(|a, c| d(a).total_cmp(&d(c)))?;
+            at = v.at;
+            unit(v.dir)
+        });
+        let count = vertices.len();
+        let says = format!(
+            "{} {count} corner{} of `{id}`: `{id}` becomes its {op}",
+            if chamfer { "chamfers" } else { "rounds" },
+            if count == 1 { "" } else { "s" },
+            id = solid.id
+        );
+        Ok(Plan {
+            object,
+            label: label.into(),
+            says,
+            template: Template { file: file.clone(), kind, writes: own.as_ref().map_or_else(|| after.clone(), |own| own.writes(after.clone())) },
+            then: Some(Template { file, kind, writes: Writes::Set { site: format!("{}.{field}", solid.id) } }),
+            value: 0.0,
+            min: 0.1,
+            max: max_mm.clamp(0.5, 50.0),
+            step: 0.1,
+            at,
+            dir: dir.or_else(|| unit(normal)).unwrap_or([0.0, 1.0, 0.0]),
+            picks: vertices.iter().map(|p| p.id.clone()).collect(),
         })
     }
 

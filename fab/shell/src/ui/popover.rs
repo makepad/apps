@@ -52,6 +52,16 @@ pub enum MenuRegion {
     Column(u8),
 }
 
+/// Configuration of a foldable section header inside a menu (`MenuItem::section`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MenuSection {
+    /// Accordion group id. Expanding a section collapses any other open section sharing the
+    /// same `accordion_group`, while sections in different groups fold independently.
+    pub accordion_group: u8,
+    /// Whether this section starts expanded when the menu opens.
+    pub open: bool,
+}
+
 /// One row of a menu. `id` comes back in [`FabUiAction::MenuPicked`].
 #[derive(Clone, Debug)]
 pub struct MenuItem {
@@ -63,8 +73,12 @@ pub struct MenuItem {
     pub icon: MenuIcon,
     pub enabled: bool,
     pub region: MenuRegion,
-    /// A dim, non-selectable title with a rule underneath.
+    /// A dim, non-selectable title with a rule underneath (or a foldable section header when
+    /// `section` is `Some`).
     pub heading: bool,
+    /// When `Some`, this heading acts as a foldable `PropSection`-style accordion header
+    /// controlling the rows that follow it until the next section header.
+    pub section: Option<MenuSection>,
     /// The current choice gets an accent fill.
     pub current: bool,
     /// A 1 px rule instead of a row; `id`/`label` are ignored.
@@ -91,6 +105,7 @@ impl MenuItem {
             enabled: true,
             region: MenuRegion::Main,
             heading: false,
+            section: None,
             current: false,
             separator: false,
             submenu: Vec::new(),
@@ -112,6 +127,16 @@ impl MenuItem {
 
     pub fn heading(label: &str) -> Self {
         Self { heading: true, enabled: false, ..Self::new(LiveId(0), label) }
+    }
+
+    /// A foldable `PropSection`-style accordion header controlling the rows that follow it.
+    pub fn section(label: &str, accordion_group: u8, open: bool) -> Self {
+        Self {
+            heading: true,
+            enabled: true,
+            section: Some(MenuSection { accordion_group, open }),
+            ..Self::new(LiveId(0), label)
+        }
     }
 
     /// A colour chip (linear RGB, or an empty outline) in the swatch column.
@@ -188,6 +213,7 @@ impl MenuItem {
             separator: true,
             region: MenuRegion::Main,
             heading: false,
+            section: None,
             current: false,
             submenu: Vec::new(),
             swatch: None,
@@ -412,54 +438,47 @@ pub fn open_menu_columns(
     open_menu(cx, owner, items, anchor, place);
 }
 
-/// Grouped rows packed into a compact grid of columns: no column taller than the tallest group,
-/// each group in the first column it fits under (in order, so related groups share a column),
-/// a group after another in its column parted from it by a rule. `last`, when given, is a column
-/// of its own at the right end (an area's commands). O(groups x columns).
-pub fn open_menu_packed(
+/// Open a single-column menu organized into foldable `PropSection`-style accordion sections.
+///
+/// Within `groups` (accordion group `0`), whichever section contains a `current` item starts
+/// expanded (falling back to the first section), and activating any other group header smoothly
+/// expands it while folding the previous one. When `footer` is given (e.g. `("Area", rows)`),
+/// it sits below a divider as an independent foldable section (accordion group `1`) starting
+/// expanded so area commands remain one click away while still collapsible.
+pub fn open_menu_accordion(
     cx: &mut Cx,
     owner: LiveId,
     groups: Vec<(String, Vec<MenuItem>)>,
-    last: Option<(String, Vec<MenuItem>)>,
+    footer: Option<(String, Vec<MenuItem>)>,
     anchor: Rect,
     place: MenuPlace,
 ) {
-    let columns = pack_groups(groups, last);
-    let mut items = Vec::new();
-    for (c, rows) in columns.into_iter().enumerate() {
-        let region = MenuRegion::Column(u8::try_from(c).unwrap_or(u8::MAX));
-        items.extend(rows.into_iter().map(|row| row.in_region(region)));
-    }
+    let items = build_accordion_items(groups, footer);
     open_menu(cx, owner, items, anchor, place);
 }
 
-/// The rows of each column [`open_menu_packed`] draws: a heading over each group's rows.
-fn pack_groups(groups: Vec<(String, Vec<MenuItem>)>, last: Option<(String, Vec<MenuItem>)>) -> Vec<Vec<MenuItem>> {
-    // (the menu's row metrics: a heading, a row, a separator)
-    let height = |rows: &[MenuItem]| 22.0 + rows.iter().map(|r| if r.separator { 9.0 } else { 24.0 }).sum::<f64>();
-    let tallest = groups.iter().chain(last.iter()).map(|(_, rows)| height(rows)).fold(0.0, f64::max);
-    let mut columns: Vec<(f64, Vec<MenuItem>)> = Vec::new();
-    for (name, rows) in groups {
-        let h = height(&rows);
-        let at = match columns.iter().position(|(used, _)| used + 9.0 + h <= tallest + 0.5) {
-            Some(at) => {
-                columns[at].0 += 9.0;
-                columns[at].1.push(MenuItem::sep());
-                at
-            }
-            None => {
-                columns.push((0.0, Vec::new()));
-                columns.len() - 1
-            }
-        };
-        columns[at].0 += h;
-        columns[at].1.push(MenuItem::heading(&name));
-        columns[at].1.extend(rows);
+/// Flatten grouped rows into foldable accordion [`MenuItem`]s.
+pub(crate) fn build_accordion_items(
+    groups: Vec<(String, Vec<MenuItem>)>,
+    footer: Option<(String, Vec<MenuItem>)>,
+) -> Vec<MenuItem> {
+    let default_open = groups
+        .iter()
+        .position(|(_, rows)| rows.iter().any(|r| r.current))
+        .unwrap_or(0);
+    let mut items = Vec::new();
+    for (idx, (name, rows)) in groups.into_iter().enumerate() {
+        items.push(MenuItem::section(&name, 0, idx == default_open));
+        items.extend(rows);
     }
-    if let Some((name, rows)) = last {
-        columns.push((height(&rows), std::iter::once(MenuItem::heading(&name)).chain(rows).collect()));
+    if let Some((name, rows)) = footer {
+        if !items.is_empty() {
+            items.push(MenuItem::sep());
+        }
+        items.push(MenuItem::section(&name, 1, true));
+        items.extend(rows);
     }
-    columns.into_iter().map(|(_, rows)| rows).collect()
+    items
 }
 
 /// The pick for `owner`, if this actions pass carried one.

@@ -2083,6 +2083,7 @@ impl Session {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.eval.modelling().hash(&mut h);
+        self.eval.auto_arrange().hash(&mut h);
         format!("{:?}|{:?}|{}|{}", self.eval.machine, self.eval.profile, self.eval.mesh_fields, self.eval.print_chord).hash(&mut h);
         h.finish()
     }
@@ -3048,6 +3049,23 @@ impl Session {
         Some(self.rebuild())
     }
 
+    /// Enable or disable dynamic auto-arrangement of unplaced (`at: None`) objects (off in Design
+    /// mode, on in Print mode). Rebuilds only when the plate currently has unplaced objects whose
+    /// layout or warnings could change.
+    pub fn set_auto_arrange(&mut self, on: bool) -> Option<Result<Arc<Evaluated>, String>> {
+        if !self.eval.set_auto_arrange(on) {
+            return None;
+        }
+        let has_unplaced = self
+            .compiled
+            .as_ref()
+            .is_some_and(|c| c.instances.iter().any(|i| i.placed.iter().any(|p| p.show && p.at.is_none())));
+        if !has_unplaced {
+            return None;
+        }
+        Some(self.rebuild())
+    }
+
     /// Field parts shown as meshes (the Mesh look) or from their fields: their display meshes
     /// only, no build (they are laid out, checked and sliced from their fields either way).
     /// `None`: nothing shows differently.
@@ -3240,6 +3258,7 @@ impl Session {
             thumb: std::mem::replace(&mut self.thumb, doc.thumb),
             built,
         };
+        let previous_frozen = self.eval.take_frozen_slots();
         let shown = match reuse {
             Some((c, mut ev, _)) => {
                 if ev.colour_mode != self.eval.colour_mode || ev.printer_linked != self.eval.printer_linked {
@@ -3259,6 +3278,7 @@ impl Session {
                         Arc::new(ev)
                     }
                 };
+                self.eval.seed_frozen_slots_from(&ev);
                 self.compiled = Some(c);
                 self.last = Some(ev.clone());
                 self.built_of = Some(self.built_now());
@@ -3302,6 +3322,7 @@ impl Session {
                 Ok(ev)
             }
             Err(e) => {
+                self.eval.restore_frozen_slots(previous_frozen);
                 // the document's build, when it was made, goes back aside with it
                 let built = match (&self.compiled, &self.last) {
                     (Some(c), Some(ev)) if self.built_of == Some(self.built_now())

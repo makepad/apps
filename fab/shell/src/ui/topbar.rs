@@ -133,7 +133,7 @@ script_mod! {
                 }
                 // Fab's own settings (how the 3D views take the mouse, ...) in their flyout
                 FabTip{ text: "Settings: how the 3D views take the mouse"
-                    settings := CapIcon{ a11y: {label: "Settings"} padding: Inset{left: 8.5 right: 8.5 top: 7.5 bottom: 7.5} draw_icon +: { svg: crate_resource("self://resources/icons/cog.svg") } }
+                    settings := CapIcon{ a11y: {label: "Settings"} draw_icon +: { svg: crate_resource("self://resources/icons/cog.svg") } }
                 }
                 CapRule{}
                 FabTip{ text: "Print the sliced plate (asks first)"

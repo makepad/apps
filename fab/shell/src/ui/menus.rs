@@ -72,8 +72,9 @@ pub(crate) fn file_menu(state: &AppState) -> Vec<MenuItem> {
 
 pub(crate) fn edit_menu(state: &AppState) -> Vec<MenuItem> {
     let has_parts = !state.scene_state.selection.set.is_empty();
-    let has_sel = has_parts || !crate::tools::sketch::selected(state).is_empty();
-    let has_scene = !state.scene.elements.is_empty();
+    let has_sel = has_parts || (state.modeling() && !crate::tools::sketch::selected(state).is_empty());
+    let has_scene = state.scene.elements.iter().any(|e| state.is_visible(e.id) && !state.plate.is_context(e.id))
+        || (state.modeling() && !state.plate.sketches.is_empty());
     let in_mechanics = state.ui.in_mode(PlateMode::Mechanics);
     let can_edit = !state.slice_blocks_edits() && !in_mechanics;
     vec![
@@ -86,7 +87,7 @@ pub(crate) fn edit_menu(state: &AppState) -> Vec<MenuItem> {
         MenuItem::new(live_id!(edit_copy), "Copy").key(&keymap::shortcut(Key::Copy)).enabled_if(has_sel && !in_mechanics),
         MenuItem::new(live_id!(edit_paste), "Paste").key(&keymap::shortcut(Key::Paste)).enabled_if(state.ui.has_clipboard && can_edit),
         MenuItem::sep(),
-        MenuItem::new(live_id!(edit_select_all), "Select All").enabled_if(has_scene),
+        MenuItem::new(live_id!(edit_select_all), "Select All").key(&keymap::shortcut(Key::SelectAll)).enabled_if(has_scene),
         MenuItem::new(live_id!(edit_deselect), "Deselect All").enabled_if(has_parts || crate::tools::sketch::has_any_selection(state)),
         MenuItem::sep(),
         MenuItem::new(live_id!(edit_hide), "Hide Selected")
@@ -359,6 +360,64 @@ mod tests {
         assert!(matches!(action_for(&state, live_id!(edit_copy)), Some(ShellAction::Command(c)) if c == "copy"));
         assert!(matches!(action_for(&state, live_id!(edit_paste)), Some(ShellAction::Command(c)) if c == "paste"));
     }
+
+    #[test]
+    fn edit_menu_select_all_shortcut_enablement_and_command() {
+        let mut state = AppState::default();
+        let row = |st: &AppState| {
+            edit_menu(st).into_iter().find(|i| i.id == live_id!(edit_select_all)).expect("Select All exists")
+        };
+        let empty_row = row(&state);
+        assert!(!empty_row.enabled, "disabled on an empty plate");
+        assert_eq!(empty_row.shortcut, keymap::shortcut(Key::SelectAll));
+        assert!(matches!(action_for(&state, live_id!(edit_select_all)), Some(ShellAction::Command(c)) if c == "select all"));
+
+        // Context-only elements (e.g. bed/plate) do not enable Select All.
+        let mut scene = Scene::empty();
+        scene.elements.push(crate::model::Element {
+            id: ElementId(0),
+            name: "fab:bed".into(),
+            bounds: crate::model::aabb_empty(),
+            ranges: Vec::new(),
+            triangle_count: 0,
+        });
+        state.scene = std::sync::Arc::new(scene);
+        state.plate.context_elements.push(ElementId(0));
+        assert!(!row(&state).enabled, "context elements alone do not enable Select All");
+
+        // Adding a visible 2D sketch enables Select All even with no 3D parts.
+        state.plate.sketches.push(SketchSpline {
+            instance: "sketch1".into(),
+            name: "spline1".into(),
+            points: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]],
+            z: 0.0,
+            smooth: true,
+            closed: true,
+            handles: Vec::new(),
+            shape: None,
+            text: None,
+            plane: None,
+            project: None,
+        });
+        assert!(row(&state).enabled, "sketch enables Select All");
+
+        // Removing sketches and adding a visible non-context 3D element enables Select All.
+        state.plate.sketches.clear();
+        let mut scene2 = (*state.scene).clone();
+        scene2.elements.push(crate::model::Element {
+            id: ElementId(1),
+            name: "box1/box".into(),
+            bounds: crate::model::aabb_empty(),
+            ranges: Vec::new(),
+            triangle_count: 0,
+        });
+        state.scene = std::sync::Arc::new(scene2);
+        assert!(row(&state).enabled, "visible 3D part enables Select All");
+
+        // Hiding that 3D element disables Select All again.
+        state.scene_state.set_hidden(ElementId(1), true);
+        assert!(!row(&state).enabled, "hidden 3D part does not enable Select All");
+    }
 }
 
 fn current_path(state: &AppState) -> Option<std::path::PathBuf> {
@@ -419,15 +478,7 @@ pub(crate) fn action_for(state: &AppState, id: LiveId) -> Option<ShellAction> {
             },
             _ if id == live_id!(file_quit) => Some(ShellAction::Quit),
             // ---- Edit ----
-            _ if id == live_id!(edit_select_all) => Some(ShellAction::SelectSet(
-                state
-                    .scene
-                    .elements
-                    .iter()
-                    .map(|e| e.id)
-                    .filter(|id| state.is_visible(*id) && !state.plate.is_context(*id))
-                    .collect(),
-            )),
+            _ if id == live_id!(edit_select_all) => Some(ShellAction::Command("select all".into())),
             _ if id == live_id!(edit_deselect) => Some(ShellAction::ClearSelection),
             _ if id == live_id!(edit_hide) => Some(ShellAction::HideSelected),
             _ if id == live_id!(edit_isolate) => Some(ShellAction::IsolateSelected),

@@ -276,6 +276,7 @@ const PLANE: Field = o("plane", "Plane", Kind::Choice(PLANES), false, "the sketc
 const SKETCH: Field = o("sketch", "Sketch", Kind::Sketch, true, "a Sketch, one shape or a list of shapes");
 const SOURCE: Field = o("source", "Solid", Kind::Solid, true, "the solid it changes");
 const EDGES: Field = o("edges", "Edges", Kind::Edges, false, "@all (default), {top: true}, {dir: @y convex: true}, ..., on an exact body m.edge(b.top, b.front) (the edge those two faces share; {near: [x y z]} one piece of it, {chain: true} with the edges running on from it), or a list of those");
+const VERTICES: Field = o("vertices", "Vertices", Kind::Edges, false, "on an exact body: m.vertex(b.top, b.front, b.right) (the corner those faces share; optional {near: [x y z]}), {near: [x y z]}, or a list of those");
 const SEGMENTS: Field = f("segments", "Segments", Kind::Count, false, 3.0, 256.0, 1.0, "facets round the circumference");
 const CELL: Field = f("cell", "Cell", Kind::Length, false, 0.05 * MM, 10.0 * MM, 0.05 * MM, "meshing resolution (default: 80 cells over the bounds)");
 const AT2: Field = o("at", "Centre", Kind::Point2, false, "[u v] in the sketch");
@@ -297,7 +298,7 @@ const WEAVE_SIDES: Field = f("sides", "Sides", Kind::Count, false, 6.0, 32.0, 1.
 
 /// The module's calls that build no part: they answer values (`m.metric`, `m.heat_set`, `m.screw`, `m.constrained_sketch`) or the
 /// part they were given, tagged (`m.link`, `m.optics`, `m.keepouts`).
-pub const VALUE_CALLS: &[&str] = &["metric", "heat_set", "screw", "link", "optics", "keepouts", "host_call", "edge", "constrained_sketch"];
+pub const VALUE_CALLS: &[&str] = &["metric", "heat_set", "screw", "link", "optics", "keepouts", "host_call", "edge", "vertex", "constrained_sketch"];
 
 // The two drill operations take the same dimensions. An exact hole also accepts a face.
 macro_rules! hole_fields {
@@ -375,15 +376,19 @@ pub const PROTOS: &[Proto] = &[
         o("a", "Solid", Kind::Solid, true, ""),
         o("b", "With", Kind::Solids, true, "one body or a list"),
     ], example: "m.brep.intersect(a, b)" },
-    Proto { name: "BrepFillet", call: "fillet", args: &["source", "radius"], group: Group::Brep, help: "Rounds exact edges of a body with a true circular surface. Its faces: r.face(m.edge(a, b)) along the edge of a and b, r.corner(a, b, c) where blends meet; the rest keep their names.", fields: &[
+    Proto { name: "BrepFillet", call: "fillet", args: &["source", "radius"], group: Group::Brep, help: "Rounds exact edges or corner vertices of a body. Its faces: r.face(m.edge(a, b)) along the edge of a and b, r.corner(a, b, c) where blends meet or at a rounded vertex; the rest keep their names.", fields: &[
         SOURCE,
         f("radius", "Radius", Kind::Radius, true, 0.05 * MM, 100.0 * MM, 0.1 * MM, ""),
         EDGES,
+        VERTICES,
+        o("mode", "Mode", Kind::Choice(&["round", "chordal", "g2", "g3"]), false, "@round (circular, default), @chordal (constant width), @g2 (curvature continuous), or @g3 (torsion continuous)"),
+        f("tension", "Tension", Kind::Number, false, 0.05, 0.95, 0.05, "profile fullness for @g2/@g3 (0.05 flat to 0.95 tight; 0.50 balanced)"),
     ], example: "m.brep.fillet(body, 2mm, {edges: m.edge(body.top, body.front)})" },
-    Proto { name: "BrepChamfer", call: "chamfer", args: &["source", "size"], group: Group::Brep, help: "Bevels exact edges of a body by size back along each face. Its faces: c.face(m.edge(a, b)), c.corner(a, b, c); the rest keep their names.", fields: &[
+    Proto { name: "BrepChamfer", call: "chamfer", args: &["source", "size"], group: Group::Brep, help: "Bevels exact edges or corner vertices of a body by size back along each face or incident edge. Its faces: c.face(m.edge(a, b)), c.corner(a, b, c); the rest keep their names.", fields: &[
         SOURCE,
         f("size", "Size", Kind::Length, true, 0.05 * MM, 100.0 * MM, 0.1 * MM, ""),
         EDGES,
+        VERTICES,
     ], example: "m.brep.chamfer(body, 1mm, {edges: {bottom: true}})" },
     Proto { name: "BrepShell", call: "shell", args: &["source", "thickness"], group: Group::Brep, help: "Hollows a body with walls inward, leaving its flat top or bottom open, or the faces named. Its faces: s.inner() every inner one, s.inner(b.front) the one inside b.front; the rest keep their names.", fields: &[
         SOURCE,

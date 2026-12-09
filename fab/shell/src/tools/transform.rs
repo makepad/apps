@@ -480,7 +480,7 @@ pub(crate) fn spline_posed(s: &SketchSpline, pose: &Pose) -> SketchSpline {
                 } else {
                     [shape.size[0] * su, shape.size[1] * sv]
                 };
-                out.corner = shape.corner * su.min(sv);
+                out.corner = if shape.kind == ShapeKind::Spiral { shape.corner } else { shape.corner * su.min(sv) };
                 return SketchSpline { z, plane: new_plane, ..crate::tools::sketch::shaped(s, out) };
             }
         }
@@ -525,7 +525,7 @@ pub(crate) fn spline_posed(s: &SketchSpline, pose: &Pose) -> SketchSpline {
             } else {
                 [shape.size[0] * by[0] as f64, shape.size[1] * by[1] as f64]
             };
-            out.corner = shape.corner * by[0].min(by[1]) as f64;
+            out.corner = if shape.kind == ShapeKind::Spiral { shape.corner } else { shape.corner * by[0].min(by[1]) as f64 };
             // `pose_scale_turn` returns the delta rotation about Z; add it to `shape.turn`.
             out.turn = ((shape.turn + heading as f64) * 1000.0).round() / 1000.0;
             return SketchSpline { z, ..crate::tools::sketch::shaped(s, out) };

@@ -98,55 +98,64 @@ script_mod! {
         label +: { width: Fill max_lines: 1 text_overflow: TextOverflow.Ellipsis text: "—" }
     }
 
-    // A printer's folding section in the Printers editor: its name, and a status pill in the
-    // header's trail.
+    // A printer's folding section in the Printers editor: its name, an optional "Use this printer"
+    // action (for printers not in use), and its status pill in the header's trail.
     let PrinterSection = PropSection{
         header +: {hdr +: {
             icon +: {visible: true draw_icon +: {svg: crate_resource("self://resources/icons/printer.svg")}}
             title +: {text: ""}
             trail +: {
-                width: Fit height: Fit flow: Right spacing: 4 align: Align{y: 0.5}
+                width: Fit height: Fit flow: Right spacing: 6 align: Align{y: 0.5}
+                use_row := View{
+                    visible: false
+                    width: Fit height: Fit flow: Right align: Align{y: 0.5}
+                    use_tip := FabTip{ text: "Use this printer: its trays, its job and its status show here, and Print sends to it"
+                        use_btn := mod.widgets.FabButton{ height: 20 padding: Inset{left: 7 right: 7} text: "Use this printer" }
+                    }
+                }
                 pill := mod.widgets.FabStatusPill{}
             }
         }}
-        body +: {flow: Down spacing: 2 padding: Inset{top: 4 bottom: 8}}
+        body +: {flow: Down spacing: 6 padding: Inset{left: theme.prop_pad right: theme.prop_pad top: 6 bottom: 8}}
     }
 
     // A part of a printer's section: a nested section that folds, as the Part panel's parameter
     // groups and the Legend's parts (its bar a short level in), no card behind it.
     let Sub = PropSection{
-        // with its body's spacing (2), the sections' gap above it
-        margin: Inset{top: theme.prop_section_gap}
+        // the sections' gap above it, none below (as Group in Part and LegendPart in Slice)
+        margin: Inset{top: theme.prop_section_gap * 2.0}
         header +: {hdr +: {
             // in by the indent on the left; on the right, the same edge as every header's
-            margin: Inset{left: 10 right: theme.prop_pad}
+            // (`prop_pad` is already on the enclosing PrinterSection's body)
+            margin: Inset{left: 10}
             padding: Inset{left: theme.prop_label_gap right: theme.prop_pad}
         }}
-        body +: {flow: Down spacing: 6 padding: Inset{left: 10 right: theme.prop_pad top: 6 bottom: 8}}
+        body +: {flow: Down spacing: 6 padding: Inset{left: 10 top: 6 bottom: 8}}
     }
 
-    // A row of the Status table: the name in a column of its own, the value beside it; a rule
-    // between the columns and under the row, and every other row shaded (`odd`).
+    // A row of the Status table: the name in a column of its own, the value beside it; a gapped
+    // horizontal rule under each cell (every row but the last).
     let TableRow = View{
-        width: Fill height: Fit flow: Right align: Align{y: 0.5}
+        width: Fill height: Fit flow: Right spacing: #(TABLE_COL_GAP) align: Align{y: 0.5}
         show_bg: true
         draw_bg +: {
-            odd: instance(0.0)
             last: instance(0.0)
             pixel: fn() {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                sdf.rect(1.0, 0.0, self.rect_size.x - 2.0, self.rect_size.y)
-                sdf.fill(vec4(1.0, 1.0, 1.0, 0.03 * self.odd))
-                // the rule between the columns, and under the row (not the last)
-                sdf.rect(#(TABLE_NAME_W), 0.0, 1.0, self.rect_size.y)
-                sdf.fill(#xffffff14)
-                sdf.rect(1.0, self.rect_size.y - 1.0, self.rect_size.x - 2.0, (1.0 - self.last))
-                sdf.fill(#xffffff14)
+                if self.last < 0.5 {
+                    let left_w = min(#(TABLE_NAME_W), self.rect_size.x)
+                    sdf.rect(0.0, self.rect_size.y - 1.0, left_w, 1.0)
+                    sdf.fill(#xffffff14)
+                    if self.rect_size.x > #(TABLE_VALUE_X) {
+                        sdf.rect(#(TABLE_VALUE_X), self.rect_size.y - 1.0, self.rect_size.x - #(TABLE_VALUE_X), 1.0)
+                        sdf.fill(#xffffff14)
+                    }
+                }
                 return sdf.result
             }
         }
-        name := mod.widgets.FabLabelDim{ width: #(TABLE_NAME_W) padding: Inset{left: 8 right: 8 top: 5 bottom: 5} text: "" max_lines: 1 text_overflow: TextOverflow.Ellipsis }
-        value := mod.widgets.FabLabel{ width: Fill padding: Inset{left: 8 right: 8 top: 5 bottom: 5} text: "" }
+        name := mod.widgets.FabLabelDim{ width: #(TABLE_NAME_W) padding: Inset{left: 0 right: 0 top: 5 bottom: 6} text: "" max_lines: 1 text_overflow: TextOverflow.Ellipsis }
+        value := mod.widgets.FabLabel{ width: Fill padding: Inset{left: 0 right: 0 top: 5 bottom: 6} text: "" }
     }
 
     // The job of the printer in use (in the Printers editor's Jobs tab): its profile, its
@@ -156,7 +165,7 @@ script_mod! {
         width: Fill
         height: Fit
         flow: Down
-        spacing: 2
+        spacing: 0
         profile := Sub{
             header +: {hdr +: {icon +: {visible: true draw_icon +: {svg: crate_resource("self://resources/icons/gear.svg")}} title +: {text: "Profile"}}}
             body +: {
@@ -201,19 +210,16 @@ script_mod! {
     }
 
     // The printers other than the one in use, before or after it in the list (`part` 0 or 1):
-    // each a section with what it last reported and the button that puts it in use.
+    // each a section with "Use this printer" in its header and what it last reported in its body.
     mod.widgets.FabPrinterSectionsBase = #(FabPrinterSections::register_widget(vm))
     mod.widgets.FabPrinterSections = set_type_default() do mod.widgets.FabPrinterSectionsBase{
         width: Fill height: Fit flow: Down
         Printer := PrinterSection{
+            header +: {hdr +: {trail +: {
+                use_row +: { visible: true }
+            }}}
             body +: {
                 summary := mod.widgets.FabLabelDim{ width: Fill text: "" }
-                use_row := View{
-                    width: Fill height: Fit flow: Right
-                    FabTip{ text: "Use this printer: its trays, its job and its status show here, and Print sends to it"
-                        use_btn := mod.widgets.FabButton{ text: "Use this printer" }
-                    }
-                }
             }
         }
     }
@@ -224,15 +230,14 @@ script_mod! {
     mod.widgets.FabPrinterJobs = set_type_default() do mod.widgets.FabPrinterJobsBase{
         width: Fill height: Fit flow: Down
         Printer := PrinterSection{
+            header +: {hdr +: {trail +: {
+                use_row +: {
+                    use_tip +: { text: "Use this printer: its job (profile, colours, slice) shows here, and Print sends to it" }
+                }
+            }}}
             body +: {
                 jobs := mod.widgets.FabJobRows{}
-                none := mod.widgets.FabLabelDim{ width: Fill visible: false margin: Inset{left: 10} text: "No jobs sent to this printer yet." }
-                use_row := View{
-                    width: Fill height: Fit flow: Right margin: Inset{left: 10 top: 4}
-                    FabTip{ text: "Use this printer: its job (profile, colours, slice) shows here, and Print sends to it"
-                        use_btn := mod.widgets.FabButton{ text: "Use this printer" }
-                    }
-                }
+                none := mod.widgets.FabLabelDim{ width: Fill visible: false text: "No jobs sent to this printer yet." }
             }
         }
     }
@@ -273,7 +278,7 @@ script_mod! {
             // no printer in use (or none at all): what to do
             none := mod.widgets.FabCard{
                 visible: true
-                margin: Inset{bottom: 10}
+                margin: Inset{left: theme.prop_pad right: theme.prop_pad bottom: 10}
                 title := mod.widgets.FabTitleLabel{ text: "" draw_text +: { color: fab.color_text_well } }
                 text := mod.widgets.FabLabelDim{ width: Fill text: "" draw_text +: { color: fab.color_text_well_dim } }
             }
@@ -283,7 +288,9 @@ script_mod! {
             active := PrinterSection{
                 visible: false
                 body +: {
-                    link_note := mod.widgets.FabLabelSmall{width: Fill height: Fit text: "" visible: false}
+                    spacing: 0
+                    padding: Inset{left: theme.prop_pad right: theme.prop_pad top: 0 bottom: 6}
+                    link_note := mod.widgets.FabLabelSmall{width: Fill height: Fit margin: Inset{top: 6 bottom: 2} text: "" visible: false}
                     // the print's question, from the top bar's Print until Start print or Cancel
                     confirm := Sub{
                         visible: false
@@ -344,15 +351,6 @@ script_mod! {
                             // the bed, the chamber, storage and errors (`printer_rows`)
                             status_table := View{
                                 width: Fill height: Fit flow: Down spacing: 0
-                                show_bg: true
-                                draw_bg +: {
-                                    pixel: fn() {
-                                        let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                                        sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, fab.radius)
-                                        sdf.stroke(#xffffff14, 1.0)
-                                        return sdf.result
-                                    }
-                                }
                                 row0 := TableRow{ visible: false }
                                 row1 := TableRow{ visible: false }
                                 row2 := TableRow{ visible: false }
@@ -392,20 +390,26 @@ script_mod! {
                         body +: {
                             heads := mod.widgets.FabColourRows{}
                             printer_text := mod.widgets.FabLabelDim{ width: Fill text: "" }
-                            job_title := mod.widgets.FabGroupTitle{ text: "THE JOB THAT WAS SENT" }
-                            job_text := mod.widgets.FabLabelDim{ width: Fill text: "" }
-                            filaments := mod.widgets.FabColourRows{ job: true }
                             FabTip{ text: "Everything else the printer's reports carry, without who or where it is"
                                 raw_button := mod.widgets.FabButton{ text: "Raw report" }
                             }
                             raw := mod.widgets.FabLabelDim{ width: Fill visible: false text: "" }
                         }
                     }
-                    job := mod.widgets.FabJobCard{ visible: false }
+                    job_stats_card := Sub{
+                        visible: false
+                        header +: {hdr +: {icon +: {visible: true draw_icon +: {svg: crate_resource("self://resources/icons/clock.svg")}} title +: {text: "The job that was sent"}}}
+                        body +: {
+                            job_text := mod.widgets.FabLabelDim{ width: Fill text: "" }
+                            filaments := mod.widgets.FabColourRows{ job: true }
+                        }
+                    }
+                    job := mod.widgets.FabJobCard{ visible: false margin: Inset{top: theme.prop_section_gap * 2.0} }
                     trays_card := Sub{
                         visible: false
                         header +: {hdr +: {icon +: {visible: true draw_icon +: {svg: crate_resource("self://resources/icons/nozzle.svg")}} title +: {text: "Filament on the printer"}}}
                         body +: {
+                            padding: Inset{left: 10 top: theme.prop_section_gap * 2.0 bottom: 6}
                             trays := mod.widgets.FabTrayGrid{}
                         }
                     }
@@ -419,7 +423,7 @@ script_mod! {
                     settings_box := Sub{
                         header +: {hdr +: {icon +: {visible: true draw_icon +: {svg: crate_resource("self://resources/icons/gear.svg")}} title +: {text: "Settings"}}}
                         body +: {
-                            mode_row := PrintRow{ name +: { text: "Link" }
+                            mode_row := PrintRow{ height: Fit name +: { text: "Link" }
                                 modes := mod.widgets.FabButtonGroup{
                                     connected := mod.widgets.FabSegmentTab{text: "Connected" a11y: {label: "Connected mode"}}
                                     disconnected := mod.widgets.FabSegmentTab{text: "Virtual" a11y: {label: "Virtual mode"}}
@@ -455,14 +459,15 @@ script_mod! {
                                 mod.widgets.FabLabelSmall{width: Fill height: Fit flow: Right{wrap: true} text: "Set slot contents in the trays below or in the colour list."}
                             }
                             no_settings := mod.widgets.FabLabelDim{ width: Fill text: "This printer has no link or feed settings in Fab." visible: false }
-                            // tuning Fab to this printer and its filament: each step a section
-                            calibrate_part := View{
-                                width: Fill height: Fit flow: Down spacing: 4 margin: Inset{top: 4}
-                                cal_title := mod.widgets.FabGroupTitle{ text: "CALIBRATION" }
-                                cal_context := mod.widgets.FabLabelDim{ width: Fill text: "" }
-                                steps := mod.widgets.FabCalibrateSteps{}
-                                cal_status := mod.widgets.FabLabelDim{ width: Fill text: "" }
-                            }
+                        }
+                    }
+                    // tuning Fab to this printer and its filament: its own folding section, each step a nested section
+                    calibrate_part := Sub{
+                        header +: {hdr +: {icon +: {visible: true draw_icon +: {svg: crate_resource("self://resources/icons/tune.svg")}} title +: {text: "Calibration"}}}
+                        body +: {
+                            cal_context := mod.widgets.FabLabelDim{ width: Fill text: "" }
+                            steps := mod.widgets.FabCalibrateSteps{}
+                            cal_status := mod.widgets.FabLabelDim{ width: Fill text: "" }
                         }
                     }
                 }
@@ -475,7 +480,7 @@ script_mod! {
             padding: Inset{left: theme.prop_pad right: theme.prop_pad top: #(crate::ui::widgets::PANEL_TOP)}
             jobs_none := mod.widgets.FabCard{
                 visible: false
-                margin: Inset{bottom: 10}
+                margin: Inset{left: theme.prop_pad right: theme.prop_pad bottom: 10}
                 title := mod.widgets.FabTitleLabel{ text: "No printer in use." draw_text +: { color: fab.color_text_well } }
                 text := mod.widgets.FabLabelDim{ width: Fill text: "Use one of the printers below: its job, its profile, colours and slice, shows in its section." draw_text +: { color: fab.color_text_well_dim } }
             }
@@ -484,6 +489,8 @@ script_mod! {
             jobs_active := PrinterSection{
                 visible: false
                 body +: {
+                    spacing: 0
+                    padding: Inset{left: theme.prop_pad right: theme.prop_pad top: 0 bottom: 6}
                     job_settings := mod.widgets.FabSettingsPanel{}
                     sent := Sub{
                         header +: {hdr +: {icon +: {visible: true draw_icon +: {svg: crate_resource("self://resources/icons/clock.svg")}} title +: {text: "Sent jobs"}}}
@@ -982,8 +989,10 @@ pub fn printer_rows(p: &fab_printer_link::Snapshot) -> Vec<(String, String)> {
     rows
 }
 
-/// The Status table's name column.
-const TABLE_NAME_W: f64 = 84.0;
+/// The Status table's name column, column gap, and value column start.
+pub(crate) const TABLE_NAME_W: f64 = 72.0;
+pub(crate) const TABLE_COL_GAP: f64 = 12.0;
+const TABLE_VALUE_X: f64 = TABLE_NAME_W + TABLE_COL_GAP;
 
 /// The Status table's rows (ten rows; a longer list puts the rest in the last).
 fn set_status_rows(cx: &mut Cx, card: &WidgetRef, rows: &[(String, String)]) {
@@ -996,7 +1005,6 @@ fn set_status_rows(cx: &mut Cx, card: &WidgetRef, rows: &[(String, String)]) {
         let row = card.widget(cx, path);
         row.set_visible(cx, i < rows.len());
         if let Some(mut view) = row.borrow_mut::<View>() {
-            view.draw_bg.set_dyn_instance(cx, live_id!(odd), &[(i % 2) as f32]);
             view.draw_bg.set_dyn_instance(cx, live_id!(last), &[u8::from(i + 1 == shown) as f32]);
         }
         match (&spill, rows.get(i)) {
@@ -1564,6 +1572,7 @@ impl FabPrinterPanel {
         let Some(printer) = shown else {
             v.view(cx, ids!(body.job)).set_visible(cx, false);
             v.widget(cx, ids!(body.stats_card)).set_visible(cx, false);
+            v.widget(cx, ids!(body.job_stats_card)).set_visible(cx, false);
             return;
         };
         let s = &printer.state;
@@ -1577,15 +1586,15 @@ impl FabPrinterPanel {
         // Everything the printer reports and the job's own numbers: Monitor's.
         let monitor = state.ui.in_mode(crate::api::PlateMode::Monitor);
         let stats = v.widget(cx, ids!(body.stats_card));
+        let job_stats = v.widget(cx, ids!(body.job_stats_card));
         stats.set_visible(cx, monitor);
         if monitor {
             let now = Cx::time_now();
             stats.label(cx, ids!(printer_text)).set_text(cx, &job_stats::printer_lines(printer, p.follow.heard.map(|(_, at)| now - at)));
             let job = p.job_stats();
-            stats.label(cx, ids!(job_title)).set_visible(cx, job.is_some());
-            stats.label(cx, ids!(job_text)).set_visible(cx, job.is_some());
+            job_stats.set_visible(cx, job.is_some());
             if let Some((pv, numbers)) = job {
-                stats.label(cx, ids!(job_text)).set_text(cx, &job_stats::job_lines(p, pv, numbers, now));
+                job_stats.label(cx, ids!(job_text)).set_text(cx, &job_stats::job_lines(p, pv, numbers, now));
             }
             stats.button(cx, ids!(raw_button)).set_text(cx, if self.raw_open { "Hide raw report" } else { "Raw report" });
             stats.label(cx, ids!(raw)).set_visible(cx, self.raw_open);
@@ -1596,6 +1605,8 @@ impl FabPrinterPanel {
             if job_card::job_view(p, now).is_some_and(|j| j.running) && self.tick.is_empty() {
                 self.tick = cx.start_timeout(1.0);
             }
+        } else {
+            job_stats.set_visible(cx, false);
         }
 
         // The job on its way or on the printer; Monitor shows it at the top of its view.
@@ -1671,7 +1682,13 @@ impl FabPrinterPanel {
         }
         out.push(v.widget(cx, ids!(body.active)));
         for path in [ids!(body.confirm), ids!(body.card), ids!(body.orient), ids!(body.stats_card),
-            ids!(body.trays_card), ids!(body.map_card), ids!(body.settings_box)] {
+            ids!(body.job_stats_card), ids!(body.trays_card)] {
+            out.push(v.widget(cx, path));
+        }
+        if let Some(trays) = v.widget(cx, ids!(body.trays_card.trays)).borrow::<crate::print::trays::FabTrayGrid>() {
+            out.extend(trays.headers());
+        }
+        for path in [ids!(body.map_card), ids!(body.settings_box), ids!(body.calibrate_part)] {
             out.push(v.widget(cx, path));
         }
         if let Some(steps) = v.widget(cx, ids!(body.calibrate_part.steps)).borrow::<crate::print::calibrate::FabCalibrateSteps>() {
@@ -1770,7 +1787,7 @@ impl FabPrinterPanel {
         use resin::{Linked, ResinStage, Route, Sticks};
         let p = &state.print;
         let v = &self.view;
-        for path in [ids!(body.trays_card), ids!(body.stats_card), ids!(body.map_card)] {
+        for path in [ids!(body.trays_card), ids!(body.stats_card), ids!(body.job_stats_card), ids!(body.map_card)] {
             v.widget(cx, path).set_visible(cx, false);
         }
         // a resin printer has no camera on Fab's link, nor filament to calibrate
@@ -2196,5 +2213,266 @@ pub(crate) mod tests {
             "Tool 3 · 212 → 220 °C · PLA", "Tool 4 · 212 → 220 °C · PLA",
         ]);
         assert!(!text.contains("from tray") && !text.contains("% left"));
+    }
+
+    #[test]
+    fn printer_status_table_uses_clean_gapped_rows() {
+        use crate::ui::shell::tests::PartTest;
+        use fab_printer_link::{model::{CloudNozzleId, Extruder, PrinterState}, Snapshot};
+
+        let mut printer = PartTest::new(|vm| {
+            makepad_widgets_core::script_mod_with(vm, WindowFamilies::default(), &[
+                makepad_widgets_fab::fab_mod,
+                makepad_widgets_pickers::pickers_mod,
+                makepad_widgets_data::dock_mod,
+                makepad_widgets_data::data_mod,
+                makepad_widgets_extras::glass_mod,
+                makepad_widgets_extras::color_mod,
+                makepad_widgets_extras::charts_mod,
+                makepad_widgets_rich_text::rich_text_mod,
+            ]);
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabPrinterPanel{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        {
+            let mut s = printer.state.borrow_mut();
+            let a = PrinterChoice::Real("A".into());
+            s.print.links.picked = a.clone();
+            s.print.links.choices.push((a.clone(), "Printer A".into()));
+            s.print.printers.set(&a, 1, Arc::new(Snapshot {
+                name: "Printer A".into(),
+                model: "Fab Virtual nozzles two-materials".into(),
+                virtual_printer: true,
+                state: Arc::new(PrinterState {
+                    extruders: vec![
+                        Extruder { id: Some(CloudNozzleId(1)), ..Default::default() },
+                        Extruder { id: Some(CloudNozzleId(0)), ..Default::default() },
+                    ],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }));
+        }
+        let size = dvec2(480.0, 900.0);
+        printer.draw_sized(size);
+        printer.draw_incremental(size);
+
+        let card = printer.root.widget(&printer.cx, ids!(body.card));
+        let cam_rect = card.widget(&printer.cx, ids!(cam_box)).area().rect(&printer.cx);
+        let table = card.widget(&printer.cx, ids!(status_table));
+        assert!(!table.borrow::<View>().expect("status_table is a View").show_bg, "status_table must not draw an outer outline");
+
+        let row0 = card.widget(&printer.cx, ids!(row0));
+        let row0_rect = row0.area().rect(&printer.cx);
+        let name_w = row0.widget(&printer.cx, ids!(name));
+        let value_w = row0.widget(&printer.cx, ids!(value));
+        let name_rect = name_w.area().rect(&printer.cx);
+        let value_rect = value_w.area().rect(&printer.cx);
+        assert!(row0_rect.size.x > 0.0 && cam_rect.size.x > 0.0, "status table and camera box must draw");
+        assert!((name_rect.pos.x - cam_rect.pos.x).abs() < 0.5, "name cell must align flush with left edge (no excess left padding)");
+        assert!((value_rect.pos.x + value_rect.size.x - (cam_rect.pos.x + cam_rect.size.x)).abs() < 0.5, "value cell must align flush with right edge");
+        assert!((name_rect.size.x - TABLE_NAME_W).abs() < 0.5, "name cell width must match TABLE_NAME_W");
+        assert!((value_rect.pos.x - (name_rect.pos.x + name_rect.size.x) - TABLE_COL_GAP).abs() < 0.5, "column gap must match TABLE_COL_GAP");
+
+        let name_mid_y = name_rect.pos.y + name_rect.size.y * 0.5;
+        let value_mid_y = value_rect.pos.y + value_rect.size.y * 0.5;
+        assert_eq!(
+            name_w.borrow::<Label>().expect("name is a Label").selection_point_to_char_index(&printer.cx, dvec2(name_rect.pos.x + 1.0, name_mid_y)),
+            Some(0),
+            "name text must start flush at the cell's left edge without excess horizontal padding"
+        );
+        assert_eq!(
+            value_w.borrow::<Label>().expect("value is a Label").selection_point_to_char_index(&printer.cx, dvec2(value_rect.pos.x + 1.0, value_mid_y)),
+            Some(0),
+            "value text must start flush at the cell's left edge without excess horizontal padding"
+        );
+        // Verify "Right nozzle" renders in full within TABLE_NAME_W (no ellipsis truncation).
+        let row2 = card.widget(&printer.cx, ids!(row2));
+        let row2_name = row2.widget(&printer.cx, ids!(name));
+        let row2_label = row2_name.borrow::<Label>().expect("row2 name");
+        assert_eq!(row2_label.text(), "Right nozzle");
+        let row2_rect = row2_name.area().rect(&printer.cx);
+        let row2_mid_y = row2_rect.pos.y + row2_rect.size.y * 0.5;
+        let max_idx = (0..row2_rect.size.x as usize)
+            .filter_map(|dx| row2_label.selection_point_to_char_index(&printer.cx, dvec2(row2_rect.pos.x + dx as f64, row2_mid_y)))
+            .max();
+        assert_eq!(max_idx, Some("Right nozzle".len()), "Right nozzle must fit inside TABLE_NAME_W without truncation");
+    }
+
+    #[test]
+    fn printer_accordions_share_consistent_gaps_alignment_and_calibration_section() {
+        use crate::print::calibrate::CalStepRow;
+        use crate::ui::shell::tests::PartTest;
+        use fab_printer_link::{model::{AmsUnit, CloudNozzleId, Extruder, PrinterState, Tray, TrayId}, Snapshot};
+
+        let mut printer = PartTest::new(|vm| {
+            makepad_widgets_core::script_mod_with(vm, WindowFamilies::default(), &[
+                makepad_widgets_fab::fab_mod,
+                makepad_widgets_pickers::pickers_mod,
+                makepad_widgets_data::dock_mod,
+                makepad_widgets_data::data_mod,
+                makepad_widgets_extras::glass_mod,
+                makepad_widgets_extras::color_mod,
+                makepad_widgets_extras::charts_mod,
+                makepad_widgets_rich_text::rich_text_mod,
+            ]);
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabPrinterPanel{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let b = PrinterChoice::Real("B".into());
+        {
+            let mut s = printer.state.borrow_mut();
+            let a = PrinterChoice::Real("A".into());
+            s.print.links.picked = a.clone();
+            s.print.links.choices.push((a.clone(), "Printer A".into()));
+            s.print.links.choices.push((b.clone(), "Printer B".into()));
+            s.print.printers.set(&a, 1, Arc::new(Snapshot {
+                name: "Printer A".into(),
+                state: Arc::new(PrinterState {
+                    extruders: vec![Extruder { id: Some(CloudNozzleId(1)), ..Default::default() }],
+                    ams: vec![AmsUnit {
+                        id: Some(0),
+                        extruder: Some(CloudNozzleId(1)),
+                        trays: vec![
+                            Tray { id: Some(TrayId { ams: 0, slot: 0 }), material: Some("PLA".into()), ..Default::default() },
+                            Tray { id: Some(TrayId { ams: 0, slot: 1 }), material: Some("PLA".into()), ..Default::default() },
+                        ],
+                        ..Default::default()
+                    }],
+                    external: vec![Tray { id: Some(TrayId { ams: 254, slot: 0 }), material: Some("TPU".into()), ..Default::default() }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }));
+            s.print.calibrate.steps.push(CalStepRow { title: "Clearance".into(), feeds: "Mechanics".into(), ..Default::default() });
+            s.print.calibrate.steps.push(CalStepRow { title: "Layer gap".into(), feeds: "Mechanics".into(), ..Default::default() });
+            s.print.calibrate.steps.push(CalStepRow { title: "Slip and press fit".into(), feeds: "Mechanics".into(), ..Default::default() });
+        }
+        let size = dvec2(480.0, 1400.0);
+        printer.draw_sized(size);
+        printer.draw_incremental(size);
+
+        // Open inactive Printer B and fold the calibration steps + tray subsections to verify gaps and alignment.
+        let b_id = choice_id(&b);
+        let b_sec = printer.root.widget(&printer.cx, ids!(body.after)).widget(&printer.cx, &[b_id]);
+        b_sec.as_prop_section().set_is_open(&mut printer.cx, true, Animate::No);
+        let steps = printer.root.widget(&printer.cx, ids!(body.active.calibrate_part.steps));
+        for step_idx in [LiveId(1), LiveId(2), LiveId(3)] {
+            steps.widget(&printer.cx, &[step_idx]).as_prop_section().set_is_open(&mut printer.cx, false, Animate::No);
+        }
+        let trays = printer.root.widget(&printer.cx, ids!(body.active.trays_card.trays));
+        let tray_headers = trays.borrow::<crate::print::trays::FabTrayGrid>().expect("FabTrayGrid").headers();
+        assert_eq!(tray_headers.len(), 2, "AMS A and External spool must each be a folding subsection");
+        assert_eq!(tray_headers[0].as_prop_section().header().label(&printer.cx, ids!(hdr.title)).text(), "AMS A · left nozzle");
+        assert_eq!(tray_headers[1].as_prop_section().header().label(&printer.cx, ids!(hdr.title)).text(), "External spool");
+        for h in &tray_headers {
+            h.as_prop_section().set_is_open(&mut printer.cx, false, Animate::No);
+        }
+        // Fold Settings so we can also compare sibling Sub header gaps directly.
+        printer.root.widget(&printer.cx, ids!(body.active.settings_box)).as_prop_section().set_is_open(&mut printer.cx, false, Animate::No);
+        printer.draw_sized(size);
+        printer.draw_incremental(size);
+
+        let top_hdr = printer.root.widget(&printer.cx, ids!(body.active.hdr)).area().rect(&printer.cx);
+        let top_grip = printer.root.widget(&printer.cx, ids!(body.active.hdr.grip)).area().rect(&printer.cx);
+        let trays_hdr = printer.root.widget(&printer.cx, ids!(body.active.trays_card.hdr)).area().rect(&printer.cx);
+        let ams_hdr = tray_headers[0].widget(&printer.cx, ids!(hdr)).area().rect(&printer.cx);
+        let ams_grip = tray_headers[0].widget(&printer.cx, ids!(hdr.grip)).area().rect(&printer.cx);
+        let ext_hdr = tray_headers[1].widget(&printer.cx, ids!(hdr)).area().rect(&printer.cx);
+        assert!((ams_hdr.pos.y - (trays_hdr.pos.y + trays_hdr.size.y) - 4.0).abs() < 0.5, "first tray subsection gap must be 4 px");
+        assert!((ext_hdr.pos.y - (ams_hdr.pos.y + ams_hdr.size.y) - 4.0).abs() < 0.5, "gap between AMS and External spool subsections must be 4 px");
+        assert!((ams_hdr.pos.x + ams_hdr.size.x - (top_hdr.pos.x + top_hdr.size.x)).abs() < 0.5, "tray subsection right edge must align with top-level section");
+        assert!((ams_grip.pos.x - top_grip.pos.x).abs() < 0.5, "tray subsection grip x must align with top-level grip");
+
+        // 1. Calibration is its own folding PropSection (`Sub`) with title "Calibration".
+        let cal_sec = printer.root.widget(&printer.cx, ids!(body.active.calibrate_part));
+        assert!(cal_sec.borrow::<PropSection>().is_some(), "Calibration must be a folding PropSection");
+        assert_eq!(cal_sec.as_prop_section().header().label(&printer.cx, ids!(hdr.title)).text(), "Calibration");
+
+        // 2. Sibling accordion gaps match `theme.prop_section_gap * 2.0` (4 px) across Sub and Step sections.
+        let settings_hdr = printer.root.widget(&printer.cx, ids!(body.active.settings_box.hdr)).area().rect(&printer.cx);
+        let cal_hdr = printer.root.widget(&printer.cx, ids!(body.active.calibrate_part.hdr)).area().rect(&printer.cx);
+        let sub_gap = cal_hdr.pos.y - (settings_hdr.pos.y + settings_hdr.size.y);
+        let step1_hdr = steps.widget(&printer.cx, &[LiveId(1), live_id!(hdr)]).area().rect(&printer.cx);
+        let step2_hdr = steps.widget(&printer.cx, &[LiveId(2), live_id!(hdr)]).area().rect(&printer.cx);
+        let step3_hdr = steps.widget(&printer.cx, &[LiveId(3), live_id!(hdr)]).area().rect(&printer.cx);
+        let step_gap_12 = step2_hdr.pos.y - (step1_hdr.pos.y + step1_hdr.size.y);
+        let step_gap_23 = step3_hdr.pos.y - (step2_hdr.pos.y + step2_hdr.size.y);
+        assert!((sub_gap - 4.0).abs() < 0.5, "Sub accordion gap ({sub_gap}) must be 4 px");
+        assert!((step_gap_12 - sub_gap).abs() < 0.5, "Calibration step gap ({step_gap_12}) must match Sub accordion gap ({sub_gap})");
+        assert!((step_gap_23 - sub_gap).abs() < 0.5, "Calibration step gap ({step_gap_23}) must match Sub accordion gap ({sub_gap})");
+
+        // 3. Inactive printer body text ("Use it to see its trays...") aligns flush with its header bar,
+        //    and "Use this printer" lives inside the section header trail (to the left of the status pill).
+        let b_hdr = b_sec.widget(&printer.cx, ids!(hdr)).area().rect(&printer.cx);
+        let b_summary = b_sec.widget(&printer.cx, ids!(summary)).area().rect(&printer.cx);
+        let b_use_btn = b_sec.widget(&printer.cx, ids!(hdr.trail.use_row.use_tip.use_btn));
+        let b_use_rect = b_use_btn.area().rect(&printer.cx);
+        let b_pill_rect = b_sec.widget(&printer.cx, ids!(hdr.trail.pill)).area().rect(&printer.cx);
+        assert!(b_hdr.size.x > 0.0 && b_summary.size.x > 0.0 && b_use_rect.size.x > 0.0, "inactive printer header, summary and use button must draw");
+        assert!(
+            (b_summary.pos.x - b_hdr.pos.x).abs() < 0.5,
+            "inactive printer summary x ({}) must align with its header bar x ({})",
+            b_summary.pos.x,
+            b_hdr.pos.x
+        );
+        assert!(
+            b_use_rect.pos.y >= b_hdr.pos.y - 0.5 && b_use_rect.pos.y + b_use_rect.size.y <= b_hdr.pos.y + b_hdr.size.y + 0.5,
+            "Use this printer button ({:?}) must sit inside the section header ({:?})",
+            b_use_rect,
+            b_hdr
+        );
+        assert!(
+            b_use_rect.pos.x + b_use_rect.size.x <= b_pill_rect.pos.x + 0.5,
+            "Use this printer button must sit to the left of the status pill so status dots stay aligned"
+        );
+        assert!(
+            !printer.root.widget(&printer.cx, ids!(body.active.hdr.trail.use_row)).visible(),
+            "active printer header must hide Use this printer"
+        );
+        // Clicking "Use this printer" inside a folded header must emit LinkPrinter without toggling the fold.
+        b_sec.as_prop_section().set_is_open(&mut printer.cx, false, Animate::No);
+        printer.draw_sized(size);
+        printer.draw_incremental(size);
+        let btn_rect = b_sec.widget(&printer.cx, ids!(hdr.trail.use_row.use_tip.use_btn)).area().rect(&printer.cx);
+        let click_at = btn_rect.pos + btn_rect.size * 0.5;
+        let down = Event::MouseDown(MouseDownEvent {
+            abs: click_at,
+            button: MouseButton::PRIMARY,
+            window_id: CxWindowPool::id_zero(),
+            modifiers: KeyModifiers::default(),
+            handled: Default::default(),
+            time: 0.1,
+        });
+        let up = Event::MouseUp(MouseUpEvent {
+            abs: click_at,
+            button: MouseButton::PRIMARY,
+            window_id: CxWindowPool::id_zero(),
+            modifiers: KeyModifiers::default(),
+            time: 0.15,
+        });
+        let mut emitted = Vec::new();
+        for ev in [down, up] {
+            let acts = printer.cx.capture_actions(|cx| {
+                printer.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *printer.state.borrow_mut()));
+            });
+            emitted.extend(acts.iter().filter_map(|a| a.downcast_ref::<PrintAction>().cloned()));
+            if !acts.is_empty() {
+                let acts2 = printer.cx.capture_actions(|cx| {
+                    printer.root.handle_event(cx, &Event::Actions(acts), &mut Scope::with_data(&mut *printer.state.borrow_mut()));
+                });
+                emitted.extend(acts2.iter().filter_map(|a| a.downcast_ref::<PrintAction>().cloned()));
+            }
+        }
+        assert!(
+            emitted.iter().any(|a| matches!(a, PrintAction::LinkPrinter(_, choice) if choice == &b)),
+            "clicking Use this printer in the header must link Printer B, got: {emitted:?}"
+        );
+        assert!(
+            !b_sec.as_prop_section().is_open(&printer.cx),
+            "clicking Use this printer in the header must not toggle the section's fold state"
+        );
     }
 }

@@ -103,6 +103,16 @@ script_mod! {
                 return sdf.result
             }
         }
+        // the dock area holding dock focus (or the floating Parts/Part sidebar inside 3D)
+        draw_focus +: {
+            color: fab.color_accent
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, fab.radius_lg)
+                sdf.stroke(vec4(self.color.xyz, self.color.w * 0.55), 0.65)
+                return sdf.result
+            }
+        }
         color_outside: fab.color_text_active
         color_notice: fab.color_text_dim
         color_notice_warn: fab.color_warning
@@ -134,6 +144,29 @@ script_mod! {
                 padding: Inset{left: 0 right: 0 top: 0 bottom: 0}
                 icon_walk: Walk{width: 14 height: 14}
                 draw_icon +: {svg: crate_resource("self://resources/icons/plus.svg") color: fab.color_text_dim}
+            }
+        }
+        // at the right end of an area's tab bar: maximize this area, or restore all areas
+        MaximizeArea := mod.widgets.FabTip{
+            text: "Maximize area"
+            button := mod.widgets.FabIconButton{
+                a11y: {label: "Maximize area"}
+                width: 20 height: 20
+                align: Align{x: 0.5 y: 0.5}
+                padding: Inset{left: 0 right: 0 top: 0 bottom: 0}
+                icon_walk: Walk{width: 14 height: 14}
+                draw_icon +: {svg: crate_resource("self://resources/icons/maximize.svg") color: fab.color_text_dim}
+            }
+        }
+        RestoreArea := mod.widgets.FabTip{
+            text: "Restore area"
+            button := mod.widgets.FabIconButton{
+                a11y: {label: "Restore area"}
+                width: 20 height: 20
+                align: Align{x: 0.5 y: 0.5}
+                padding: Inset{left: 0 right: 0 top: 0 bottom: 0}
+                icon_walk: Walk{width: 14 height: 14}
+                draw_icon +: {svg: crate_resource("self://resources/icons/restore.svg") color: fab.color_accent}
             }
         }
         // one nub per editor kind (`Editor::kind`), its glyph and its menu name
@@ -170,6 +203,7 @@ script_mod! {
         BoardControls := Notch{tip +: {text: "Board controls" chip +: {a11y: {label: "Board controls: area menu"} draw_icon +: {svg: crate_resource("self://resources/icons/gear.svg")}}}}
         Jobs := Notch{tip +: {text: "Jobs" chip +: {a11y: {label: "Jobs: area menu"} draw_icon +: {svg: crate_resource("self://resources/icons/layers.svg")}}}}
         ModelSources := Notch{tip +: {text: "Model sources" chip +: {a11y: {label: "Model sources: area menu"} draw_icon +: {svg: crate_resource("self://resources/icons/import.svg")}}}}
+        Analysis := Notch{tip +: {text: "Analysis" chip +: {a11y: {label: "Analysis: area menu"} draw_icon +: {svg: crate_resource("self://resources/icons/section.svg")}}}}
     }
 }
 
@@ -185,6 +219,10 @@ pub struct NotchedArea {
     pub strip: bool,
     /// Its last tab, while its tab bar shows: the new-tab button sits after it.
     pub last: Option<LiveId>,
+    /// Maximize / Restore button on the right of the area's tab bar:
+    /// `None` = hidden (single unmaximized area or compact mode),
+    /// `Some(false)` = Maximize, `Some(true)` = Restore.
+    pub maximize: Option<bool>,
 }
 
 /// The view that speaks in an area with this front editor.
@@ -278,7 +316,7 @@ fn in_toolbar(kind: LiveId) -> bool {
     matches!(
         Editor::of_kind(kind),
         Some(Plates | Parts | Part | Slicer | Settings | Printer | Calibrate | Mechanics | Features | Slice | Arm | Scan | Force
-            | Overrides | TestPrints | Strength | Library | Checks | BoardControls | Paint | Jobs | Code | Viewport | Device)
+            | Overrides | TestPrints | Strength | Analysis | Library | Checks | BoardControls | Paint | Jobs | Code | Viewport | Device)
     )
 }
 
@@ -300,6 +338,9 @@ pub struct FabAreaNotches {
     /// Each tab bar's new-tab button, by its area's front tab.
     #[rust]
     adds: ComponentMap<LiveId, WidgetRef>,
+    /// Each area's right-aligned maximize/restore button (`bool` = currently maximized / Restore).
+    #[rust]
+    maxes: ComponentMap<LiveId, (WidgetRef, bool)>,
     /// A press on a nub's chip, held: its tab and where it went down. The editor menu opens on
     /// the press and takes the pointer, so the drag that moves the area is read off the raw
     /// moves (`handle_event`).
@@ -332,6 +373,14 @@ pub struct FabAreaNotches {
     dock: Option<DockRef>,
     #[live]
     draw_lit: DrawColor,
+    #[live]
+    draw_focus: DrawColor,
+    /// The front tab of the dock area that currently holds dock focus.
+    #[rust]
+    focused_tab: Option<LiveId>,
+    /// True when dock focus inside a `Viewport` area rests on its floating Parts/Part sidebar.
+    #[rust]
+    focused_part_sidebar: bool,
     /// An outline's colour for an edit not known to be the AI's.
     #[live]
     color_outside: Vec4f,
@@ -373,6 +422,13 @@ impl ScriptHook for FabAreaNotches {
                     *place = Place::Corner;
                 }
             }
+            for (_, (w, restore)) in self.maxes.iter_mut() {
+                let id = if *restore { live_id!(RestoreArea) } else { live_id!(MaximizeArea) };
+                if let Some(template) = self.templates.get(&id) {
+                    let v: ScriptValue = template.as_object().into();
+                    w.script_apply(vm, apply, scope, v);
+                }
+            }
         }
     }
 }
@@ -389,6 +445,14 @@ impl FabAreaNotches {
         }
     }
 
+    pub fn set_focus(&mut self, cx: &mut Cx, tab: Option<LiveId>, part_sidebar: bool) {
+        if self.focused_tab != tab || self.focused_part_sidebar != part_sidebar {
+            self.focused_tab = tab;
+            self.focused_part_sidebar = part_sidebar;
+            self.area.redraw(cx);
+        }
+    }
+
     pub fn cancel_corner(&mut self, cx: &mut Cx) {
         if let Some(press) = self.corner_press.take() {
             press.emit(cx, self.uid, press.start, CornerPhase::Cancel);
@@ -401,6 +465,7 @@ impl FabAreaNotches {
         self.corners.clear();
         self.items.retain(|tab, _| areas.iter().any(|a| a.tab == *tab));
         self.adds.retain(|tab, _| areas.iter().any(|a| a.tab == *tab && a.last.is_some()));
+        self.maxes.retain(|tab, (_, restore)| areas.iter().any(|a| a.tab == *tab && a.maximize == Some(*restore)));
         self.notice_items.retain(|tab, _| areas.iter().any(|a| a.tab == *tab));
         self.notice_revision = None;
         self.areas = areas;
@@ -481,6 +546,20 @@ impl FabAreaNotches {
             let button = w.button(cx, ids!(button));
             button.pressed(actions).then(|| (*tab, button.area().rect(cx)))
         })
+    }
+
+    /// An area's right-aligned maximize/restore button clicked: returns the area's front tab.
+    pub fn max_clicked(&self, cx: &Cx, actions: &Actions) -> Option<LiveId> {
+        self.maxes.iter().find_map(|(tab, (w, _))| {
+            w.button(cx, ids!(button)).clicked(actions).then_some(*tab)
+        })
+    }
+
+    /// Drawn screen rectangle of an area's maximize/restore button, if visible (for layout tests).
+    pub fn max_button_rect(&self, cx: &Cx, tab: LiveId) -> Option<(Rect, bool)> {
+        let (w, restore) = self.maxes.get(&tab)?;
+        let area = w.button(cx, ids!(button)).area();
+        area.is_valid(cx).then(|| (area.rect(cx), *restore))
     }
 
     /// The area whose chip was pressed, and the chip's rectangle (the menu opens under it). A
@@ -606,6 +685,21 @@ impl FabAreaNotches {
         Some(w)
     }
 
+    /// The maximize/restore button at the right end of `tab`'s tab bar.
+    fn max_button(&mut self, cx: &mut Cx, tab: LiveId, restore: bool) -> Option<WidgetRef> {
+        if let Some((w, cur)) = self.maxes.get(&tab) {
+            if *cur == restore {
+                return Some(w.clone());
+            }
+        }
+        let template_id = if restore { live_id!(RestoreArea) } else { live_id!(MaximizeArea) };
+        let value: ScriptValue = self.templates.get(&template_id)?.as_object().into();
+        let w = cx.with_vm(|vm| WidgetRef::script_from_value(vm, value));
+        cx.widget_tree_insert_child(self.uid, LiveId::from_str(&format!("max:{}", tab.0)), w.clone());
+        self.maxes.insert(tab, (w.clone(), restore));
+        Some(w)
+    }
+
     /// The nub of `tab`'s area as `kind`, at its `place`.
     fn notch(&mut self, cx: &mut Cx, tab: LiveId, kind: LiveId, place: Place) -> Option<WidgetRef> {
         if let Some((w, t, p)) = self.items.get_mut(&tab) {
@@ -695,6 +789,9 @@ impl Widget for FabAreaNotches {
         for (_, w) in self.adds.iter_mut() {
             w.handle_event(cx, event, scope);
         }
+        for (_, (w, _)) in self.maxes.iter_mut() {
+            w.handle_event(cx, event, scope);
+        }
         if !captured && self.corner_event(cx, event) {
             return;
         }
@@ -745,6 +842,32 @@ impl Widget for FabAreaNotches {
         if !self.lit.is_empty() {
             cx.new_next_frame();
         }
+        if let (Some(focused_tab), Some(dock)) = (self.focused_tab, dock.as_ref()) {
+            if let Some(area) = self.areas.iter().find(|a| a.tab == focused_tab) {
+                let body = dock.item(area.tab);
+                if self.focused_part_sidebar && Editor::of_kind(area.kind) == Some(Editor::Viewport) {
+                    // Never paint the sidebar focus outline on top of an open View options flyout.
+                    let flyout_open = body.view(cx, ids!(view_flyout)).visible();
+                    let part_side = body.view(cx, ids!(model_ui.part_side));
+                    let part_card = body.view(cx, ids!(model_ui.part_side.part_room.part_card));
+                    if !flyout_open && part_side.visible() && part_card.area().is_valid(cx) {
+                        let rect = part_card.area().rect(cx);
+                        if rect.size.x >= 1.0 && rect.size.y >= 1.0 {
+                            self.draw_focus.draw_abs(cx, rect);
+                        }
+                    }
+                } else if self.areas.len() > 1 {
+                    let mut rect = body.area().rect(cx);
+                    if rect.size.x >= 1.0 && rect.size.y >= 1.0 {
+                        if area.bar {
+                            rect.pos.y -= BAR_H;
+                            rect.size.y += BAR_H;
+                        }
+                        self.draw_focus.draw_abs(cx, rect);
+                    }
+                }
+            }
+        }
         self.corners.clear();
         for area in self.areas.clone() {
             let Some(body) = dock.as_ref().map(|dock| dock.item(area.tab)) else { break };
@@ -771,6 +894,18 @@ impl Widget for FabAreaNotches {
                         let walk = add.walk(cx).with_abs_pos(at);
                         add.draw_walk_all(cx, scope, walk);
                     }
+                }
+            }
+            // at the right end of the area's tab bar (or top-right when bare): maximize / restore
+            if let Some(restore) = area.maximize {
+                if let Some(max_btn) = self.max_button(cx, area.tab, restore) {
+                    let at = if area.bar {
+                        dvec2(rect.pos.x + rect.size.x - 24.0, rect.pos.y - BAR_H + (BAR_H - 20.0) / 2.0)
+                    } else {
+                        dvec2(rect.pos.x + rect.size.x - 32.0, rect.pos.y + 6.0)
+                    };
+                    let walk = max_btn.walk(cx).with_abs_pos(at);
+                    max_btn.draw_walk_all(cx, scope, walk);
                 }
             }
             // The notice at the area's foot, centred, over the editor's own bar when it has one

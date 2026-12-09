@@ -24,9 +24,9 @@
 //! search halves the span to the value's precision); the UI thread does no more.
 
 use super::*;
-use fab::params::{ParamAction, ParamKind, ParamValue};
+use fab::params::{BevelStyle, ParamAction, ParamKind, ParamValue};
 use fab::tools::picks::Repeat;
-use fab_ai::round::Op;
+use fab_ai::round::{FilletMode, Op};
 
 /// The command's site in its key.
 pub(super) const SITE: &str = "@round";
@@ -76,8 +76,14 @@ pub(super) struct RoundCmd {
     /// True when opened passively on edge selection rather than explicitly triggered by a toolbar.
     passive: bool,
     /// After committing a bidirectional edge bevel, holds `(CommittedBevel, current_style)` where
-    /// `current_style` is `Some(false)` (Fillet), `Some(true)` (Chamfer), or `None` (cleared sharp).
-    committed: Option<(fab_ai::round::CommittedBevel, Option<bool>)>,
+    /// `current_style` is `Some((is_chamfer, fillet_mode, tension))` or `None` (cleared sharp).
+    committed: Option<(fab_ai::round::CommittedBevel, Option<(bool, FilletMode, Option<f64>)>)>,
+    /// Active fillet cross-section profile (`Round`, `Chordal`, `G2`, `G3`) for exact edge bevels.
+    fillet_mode: FilletMode,
+    /// Active bevel profile tension (`0.05..=0.95`, `0.50` = equal-area circular) for `G2`/`G3`.
+    tension: f64,
+    /// True when exact B-rep edge fillet profile modes (`Chordal`, `G2`, `G3`, `tension`) apply.
+    can_bevel_modes: bool,
     /// Present when re-editing a signed declared bevel parameter (`+v` = Fillet, `-v` = Chamfer,
     /// `0` = sharp), such as a sketch extrusion's `extrude*_top` / `extrude*_bottom` or `merged_seam`.
     signed_param: Option<fab_model::params::Template>,
@@ -106,6 +112,40 @@ impl RoundCmd {
 
     fn bidirectional(&self) -> bool {
         self.chamfer.is_some()
+    }
+
+    fn effective_tension(&self) -> Option<f64> {
+        if self.fillet_mode.supports_tension() && (self.tension - 0.50).abs() >= 1e-4 {
+            Some((self.tension * 100.0).round() / 100.0)
+        } else {
+            None
+        }
+    }
+
+    fn active_bevel_style(&self) -> BevelStyle {
+        let is_chamfer = if self.bidirectional() {
+            self.plan.value < -1e-6 || (self.plan.value.abs() <= 1e-6 && self.op == Op::Chamfer)
+        } else {
+            self.op == Op::Chamfer
+        };
+        if is_chamfer {
+            BevelStyle::Chamfer
+        } else {
+            match self.fillet_mode {
+                FilletMode::Round => BevelStyle::Round,
+                FilletMode::Chordal => BevelStyle::Chordal,
+                FilletMode::G2 => BevelStyle::G2,
+                FilletMode::G3 => BevelStyle::G3,
+            }
+        }
+    }
+
+    fn style_differs_from_committed(&self, signed_v: f64) -> bool {
+        let Some((_, current_style)) = &self.committed else { return false };
+        let want_chamfer = signed_v < 0.0;
+        let want_mode = if want_chamfer { FilletMode::Round } else { self.fillet_mode };
+        let want_tension = if want_chamfer { None } else { self.effective_tension() };
+        *current_style != Some((want_chamfer, want_mode, want_tension))
     }
 
     fn kind(&self) -> ParamKind {
@@ -158,14 +198,21 @@ impl RoundCmd {
             }
             let want_chamfer = signed_v < 0.0;
             let abs_v = signed_v.abs();
-            let tpl = if *current_style == Some(want_chamfer) {
+            let want_mode = if want_chamfer { FilletMode::Round } else { self.fillet_mode };
+            let want_tension = if want_chamfer { None } else { self.effective_tension() };
+            let tpl = if *current_style == Some((want_chamfer, want_mode, want_tension)) {
                 bevel.set_template(want_chamfer)
             } else {
-                bevel.switch_template(want_chamfer)
+                bevel.switch_template_with_mode(want_chamfer, want_mode, want_tension)
             };
             Some((tpl, abs_v, false))
         } else if signed_v >= CLEAR_EPS {
-            Some((self.plan.template.clone(), signed_v, false))
+            let tpl = if self.can_bevel_modes {
+                fab_ai::round::template_with_fillet_mode(&self.plan.template, self.fillet_mode, self.effective_tension())
+            } else {
+                self.plan.template.clone()
+            };
+            Some((tpl, signed_v, false))
         } else if signed_v <= -CLEAR_EPS {
             Some((self.chamfer.as_ref()?.template.clone(), -signed_v, false))
         } else {
@@ -198,14 +245,14 @@ impl App {
             Op::Round => {
                 editable_bevel_face
                     || picks.iter().any(|p| {
-                        matches!(p.kind.as_str(), "edge" | "chain" | "crease" | "edges")
+                        matches!(p.kind.as_str(), "edge" | "chain" | "vertex" | "crease" | "edges")
                             || !self.is_exact_object(&p.object)
                     })
             }
             Op::Chamfer => {
                 editable_bevel_face
                     || picks.iter().any(|p| {
-                        matches!(p.kind.as_str(), "edge" | "chain")
+                        matches!(p.kind.as_str(), "edge" | "chain" | "vertex")
                             || !self.is_exact_object(&p.object)
                     })
             }
@@ -225,7 +272,7 @@ impl App {
         }
         let all_edges = picks
             .iter()
-            .all(|p| matches!(p.kind.as_str(), "edge" | "chain" | "crease" | "edges"));
+            .all(|p| matches!(p.kind.as_str(), "edge" | "chain" | "vertex" | "crease" | "edges"));
         let existing_bevel = picks.len() == 1
             && first.kind == "face"
             && self.pick_is_editable_bevel(&first.id);
@@ -302,16 +349,27 @@ impl App {
                             && self.state.picks.list.iter().all(|p| r.plan.picks.contains(&p.id))))
             });
             if swap_active {
-                let (object, key, current_v, committed) = {
+                let (object, key, current_v, committed, mode_changed) = {
                     let r = self.round.as_mut().unwrap();
+                    let prev_mode = r.fillet_mode;
                     r.passive = false;
                     r.op = op;
-                    (r.plan.object.clone(), r.key.clone(), r.plan.value, r.committed.is_some() || r.signed_param.is_some())
+                    if op == Op::Round {
+                        r.fillet_mode = FilletMode::Round;
+                    }
+                    (
+                        r.plan.object.clone(),
+                        r.key.clone(),
+                        r.plan.value,
+                        r.committed.is_some() || r.signed_param.is_some(),
+                        op == Op::Round && prev_mode != FilletMode::Round,
+                    )
                 };
+                self.forget_drag();
                 self.round_view(cx);
                 if committed && current_v.abs() >= CLEAR_EPS {
                     let target = if op == Op::Chamfer { -current_v.abs() } else { current_v.abs() };
-                    if (target - current_v).abs() > 1e-6 {
+                    if (target - current_v).abs() > 1e-6 || mode_changed {
                         self.round_param(
                             cx,
                             &ParamAction::Commit { object, key, value: ParamValue::Num(target) },
@@ -368,8 +426,8 @@ impl App {
         cx.action(ShellAction::SetTool(Tool::Select));
         cx.action(StageAction::Gizmo(GizmoMode::Shape));
         let hint = match op {
-            Op::Round => "Fillet: click an edge to drag its radius (Esc cancels)",
-            Op::Chamfer => "Chamfer: click an edge to drag its bevel (Esc cancels)",
+            Op::Round => "Fillet: click an edge or corner vertex to drag its radius (Esc cancels)",
+            Op::Chamfer => "Chamfer: click an edge or corner vertex to drag its bevel (Esc cancels)",
             Op::Pull => "Pull: click a flat face to drag it (Esc cancels)",
             Op::Hole => "Hole: click a spot on a face to drill, then drag its diameter (Esc cancels)",
             Op::Shell => "Shell: click a face to leave open, then drag wall thickness (Esc cancels)",
@@ -424,18 +482,27 @@ impl App {
             cx.action(StageAction::Gizmo(GizmoMode::Shape));
             fab::tools::session::with(|s| s.hint = String::new());
         }
-        let (committed, signed_param, initial_op) = match eb.existing {
-            Some(fab_ai::round::ExistingBevel::Statement { bevel, chamfer }) => (
-                Some((bevel, Some(chamfer))),
-                None,
-                if ask.passive { if chamfer { Op::Chamfer } else { Op::Round } } else { ask.op },
-            ),
+        let (committed, signed_param, initial_op, initial_mode, initial_tension) = match eb.existing {
+            Some(fab_ai::round::ExistingBevel::Statement { bevel, chamfer }) => {
+                let mode = bevel.mode;
+                let tension = bevel.tension.unwrap_or(0.50);
+                let style = (chamfer, mode, bevel.tension);
+                (
+                    Some((bevel, Some(style))),
+                    None,
+                    if ask.passive { if chamfer { Op::Chamfer } else { Op::Round } } else { ask.op },
+                    mode,
+                    tension,
+                )
+            }
             Some(fab_ai::round::ExistingBevel::SignedParam { template }) => (
                 None,
                 Some(template),
                 if ask.passive { if eb.round.value < 0.0 { Op::Chamfer } else { Op::Round } } else { ask.op },
+                FilletMode::Round,
+                0.50,
             ),
-            None => (None, None, ask.op),
+            None => (None, None, ask.op, FilletMode::Round, 0.50),
         };
         if !self.round.as_ref().is_some_and(|r| r.op == initial_op && r.plan.picks == eb.round.picks) {
             self.round_rev += 1;
@@ -446,6 +513,9 @@ impl App {
             chamfer: eb.chamfer,
             passive: ask.passive,
             committed,
+            fillet_mode: initial_mode,
+            tension: initial_tension,
+            can_bevel_modes: eb.supports_fillet_modes,
             signed_param,
             keep_without_picks: false,
             key,
@@ -503,6 +573,9 @@ impl App {
             chamfer: None,
             passive: ask.passive,
             committed: None,
+            fillet_mode: FilletMode::Round,
+            tension: 0.50,
+            can_bevel_modes: false,
             signed_param: None,
             keep_without_picks: false,
             key,
@@ -596,6 +669,9 @@ impl App {
             rev: self.round_rev,
             passive: r.passive || r.bidirectional(),
             prefer_chamfer: r.op == Op::Chamfer,
+            bevel_style: r.active_bevel_style(),
+            can_bevel_modes: r.can_bevel_modes,
+            bevel_tension: r.tension,
         });
         cx.redraw_all();
     }
@@ -669,6 +745,66 @@ impl App {
         use fab::params::ParamAction as P;
         let Some(r) = &self.round else { return false };
         match a {
+            P::SetBevelStyle(style) => {
+                if !r.bidirectional() {
+                    return false;
+                }
+                let (next_op, next_mode) = match style {
+                    BevelStyle::Round => (Op::Round, FilletMode::Round),
+                    BevelStyle::Chordal => (Op::Round, FilletMode::Chordal),
+                    BevelStyle::G2 => (Op::Round, FilletMode::G2),
+                    BevelStyle::G3 => (Op::Round, FilletMode::G3),
+                    BevelStyle::Chamfer => (Op::Chamfer, FilletMode::Round),
+                };
+                if next_mode != FilletMode::Round && !r.can_bevel_modes {
+                    return true;
+                }
+                let (object, key, current_v, committed) = {
+                    let r = self.round.as_mut().unwrap();
+                    r.passive = false;
+                    r.op = next_op;
+                    r.fillet_mode = next_mode;
+                    (
+                        r.plan.object.clone(),
+                        r.key.clone(),
+                        r.plan.value,
+                        r.committed.is_some() || r.signed_param.is_some(),
+                    )
+                };
+                self.forget_drag();
+                self.round_view(cx);
+                if committed && current_v.abs() >= CLEAR_EPS {
+                    let target = if next_op == Op::Chamfer { -current_v.abs() } else { current_v.abs() };
+                    self.round_param(
+                        cx,
+                        &P::Commit { object, key, value: ParamValue::Num(target) },
+                    );
+                }
+                true
+            }
+            P::SetBevelTension { tension, commit } => {
+                if !r.can_bevel_modes || !r.fillet_mode.supports_tension() {
+                    return true;
+                }
+                let clamped = tension.clamp(0.05, 0.95);
+                let (object, key, current_v, committed) = {
+                    let r = self.round.as_mut().unwrap();
+                    r.passive = false;
+                    r.tension = clamped;
+                    (r.plan.object.clone(), r.key.clone(), r.plan.value, r.committed.is_some())
+                };
+                self.forget_drag();
+                self.round_view(cx);
+                if committed && current_v >= CLEAR_EPS {
+                    let action = if *commit {
+                        P::Commit { object, key, value: ParamValue::Num(current_v) }
+                    } else {
+                        P::Preview { object, key, value: ParamValue::Num(current_v) }
+                    };
+                    self.round_param(cx, &action);
+                }
+                true
+            }
             P::Preview { object, key, value } if *key == r.key => {
                 let Some(v) = value.num() else { return true };
                 let resolved = r.resolve(v);
@@ -730,8 +866,9 @@ impl App {
                 let start_v = r.plan.value;
                 let decimals = r.decimals();
                 let resolved = r.resolve(v);
+                let style_changed = r.style_differs_from_committed(v);
                 let unchanged = if bidirectional {
-                    resolved.is_none() || (v - start_v).abs() < 1e-9
+                    resolved.is_none() || ((v - start_v).abs() < 1e-9 && !style_changed)
                 } else {
                     match r.op {
                         Op::Mirror if r.plan.then.is_some() => false,
@@ -768,9 +905,9 @@ impl App {
                     host.edit(changes)
                 } else if bidirectional && !is_signed_param {
                     let want_chamfer = v < 0.0;
-                    let same_side = (start_v > 0.0 && !want_chamfer) || (start_v < 0.0 && want_chamfer);
+                    let same_side = !style_changed && ((start_v > 0.0 && !want_chamfer) || (start_v < 0.0 && want_chamfer));
                     let from_abs = if same_side { start_v.abs() } else { 0.0 };
-                    let good_same = (good_signed > 0.0 && !want_chamfer) || (good_signed < 0.0 && want_chamfer);
+                    let good_same = !style_changed && ((good_signed > 0.0 && !want_chamfer) || (good_signed < 0.0 && want_chamfer));
                     let good_abs = if good_same { good_signed.abs() } else { 0.0 };
                     host.command(template, abs_v, from_abs, good_abs, decimals)
                 } else {
@@ -835,7 +972,17 @@ impl App {
                 // trailing zeros only after a decimal point: 20 stays 20, 2.50 reads 2.5
                 let number = if number.contains('.') { number.trim_end_matches('0').trim_end_matches('.') } else { number.as_str() };
                 let (active_op, label) = if bidirectional {
-                    if v < 0.0 { (Op::Chamfer, "Chamfer") } else { (Op::Round, "Round") }
+                    if v < 0.0 {
+                        (Op::Chamfer, "Chamfer")
+                    } else {
+                        let lbl = match r.fillet_mode {
+                            FilletMode::Round => "Round",
+                            FilletMode::Chordal => "Chordal",
+                            FilletMode::G2 => "G2 Fillet",
+                            FilletMode::G3 => "G3 Fillet",
+                        };
+                        (Op::Round, lbl)
+                    }
                 } else {
                     (r.op, r.plan.label.as_str())
                 };
@@ -856,16 +1003,28 @@ impl App {
                     let compiled = done.update.as_ref().and_then(|u| u.4.as_ref()).or(self.program.as_ref()).map(|(c, _)| c.as_ref());
                     if let (Some(c), Some(sid)) = (compiled, solid_id.as_deref()) {
                         if let Some((bevel, is_chamfer)) = fab_ai::round::committed_bevel(c, &file, sid) {
-                            r.committed = Some((bevel, Some(is_chamfer)));
+                            let style = (is_chamfer, bevel.mode, bevel.tension);
+                            if !is_chamfer {
+                                r.fillet_mode = bevel.mode;
+                                if let Some(t) = bevel.tension {
+                                    r.tension = t;
+                                }
+                            }
+                            r.committed = Some((bevel, Some(style)));
                         }
-                    } else if let Some((_, style)) = &mut r.committed {
-                        *style = Some(v < 0.0);
+                    } else if r.committed.is_some() {
+                        let is_chamfer = v < 0.0;
+                        let mode = if is_chamfer { FilletMode::Round } else { r.fillet_mode };
+                        let tension = if is_chamfer { None } else { r.effective_tension() };
+                        if let Some((_, style)) = &mut r.committed {
+                            *style = Some((is_chamfer, mode, tension));
+                        }
                     }
                     if was_uncommitted {
                         r.keep_without_picks = true;
                     }
                     r.plan.then = None;
-                    if let Some((bevel, Some(is_chamfer))) = &r.committed {
+                    if let Some((bevel, Some((is_chamfer, _, _)))) = &r.committed {
                         let field = if *is_chamfer { "size" } else { "radius" };
                         r.plan.says = format!("sets `{}`'s {field}", bevel.solid);
                     }

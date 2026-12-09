@@ -727,25 +727,16 @@ const SHAPE_EDITS: [(&str, &str, fab::api::ShapeOp); 9] = {
 };
 
 /// The Modify menu (the 3D view's bar): what changes the selected part. A feature of the
-/// vocabulary (the Add menu's groups but its primitives, which are new parts), a primitive cut
-/// away or joined, a flat or a plane cut, a split, a print settings box over it. Off with no part
-/// selected. Its picks are the feature menu's and the shape edits' ids ([`add_pick`],
-/// [`shape_pick`]) and `modify_settings_here`.
-pub fn modify_menu(has_part: bool, can_merge: bool) -> Vec<fab::ui::popover::MenuItem> {
+/// vocabulary (the Add menu's groups but its primitives, which are new parts), a flat or a
+/// plane cut, a split, and a print settings box over it. Boolean operations on overlapping
+/// objects live in the contextual toolbar. Off with no part selected. Its picks are the feature
+/// menu's and the shape edits' ids ([`add_pick`], [`shape_pick`]) and `modify_settings_here`.
+pub fn modify_menu(has_part: bool) -> Vec<fab::ui::popover::MenuItem> {
     use fab::ui::popover::MenuItem;
     use makepad_widgets::LiveId;
     let features: Vec<MenuItem> = add_menu().into_iter().filter(|m| m.id != LiveId::from_str("add_group_primitive")).collect();
-    let prims = |verb: &str, svgs: [&'static str; 3]| -> Vec<MenuItem> {
-        [("box", "Box"), ("cylinder", "Cylinder"), ("sphere", "Sphere")].iter().zip(svgs).map(|((p, label), svg)| MenuItem::new(LiveId::from_str(&format!("shape_{verb}_{p}")), label).svg(svg)).collect()
-    };
-    let cuts = ["self://resources/icons/cut_box.svg", "self://resources/icons/cut_cylinder.svg", "self://resources/icons/cut_sphere.svg"];
-    let joins = [icon("box"), icon("cylinder"), icon("sphere")];
     vec![
-        MenuItem::new(LiveId::from_str("modify_merge"), "Merge overlapping").svg("self://resources/icons/add.svg").enabled_if(can_merge),
-        MenuItem::sep(),
         MenuItem::new(LiveId::from_str("modify_feature"), "Add feature").svg("self://resources/icons/plus.svg").flyout(features).enabled_if(has_part),
-        MenuItem::new(LiveId::from_str("modify_cut"), "Cut away").svg(cuts[0]).flyout(prims("subtract", cuts)).enabled_if(has_part),
-        MenuItem::new(LiveId::from_str("modify_join"), "Join").svg("self://resources/icons/add.svg").flyout(prims("add", joins)).enabled_if(has_part),
         MenuItem::sep(),
         MenuItem::new(LiveId::from_str("shape_cut_bottom"), "Cut bottom flat").svg("self://resources/icons/cut_bottom.svg").enabled_if(has_part),
         MenuItem::new(LiveId::from_str("shape_cut_plane"), "Plane cut").svg("self://resources/icons/cut_plane.svg").enabled_if(has_part),
@@ -1090,5 +1081,14 @@ mod tests {
         assert!(off_reply.ok, "{}", off_reply.text);
         let tris_box = session.last.as_ref().unwrap().plate.parts[0].mesh.triangles.len();
         assert!(tris_box < tris_rounded, "bypassing Round turns rounded mesh ({tris_rounded} tris) back into box ({tris_box} tris)");
+    }
+
+    #[test]
+    fn modify_menu_drops_redundant_boolean_items_and_keeps_add_feature() {
+        let menu = modify_menu(true);
+        let labels: Vec<&str> = menu.iter().filter(|m| !m.label.is_empty()).map(|m| m.label.as_str()).collect();
+        assert_eq!(labels, ["Add feature", "Cut bottom flat", "Plane cut", "Split + pins", "Settings here"]);
+        let add_feat = menu.iter().find(|m| m.label == "Add feature").expect("Add feature flyout retained");
+        assert!(!add_feat.submenu.is_empty(), "Add feature retains its parametric feature groups");
     }
 }

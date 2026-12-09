@@ -1,6 +1,6 @@
 //! The plate scene's GPU uploads and shared field data.
 
-use super::{board, casters, clay, force, glass, paint, sdf, see_through, stage, tile_light};
+use super::{board, casters, clay, force, glass, paint, sdf, see_through, stage, tile_light, xray};
 use crate::api::*;
 use fab_sdf_tiles::draw::TileLight;
 use makepad_render::material_surface::{device_texture_from_source, PixelSemantic, PreparedTexture};
@@ -64,6 +64,8 @@ pub struct SceneGpu {
     pub(super) part_glow: super::part_glow::PartGlowLayer,
     /// Mesh glass over each pane's finished opaque composite, ordered for that pane's camera.
     pub(super) glass_layer: glass::GlassLayer,
+    /// True translucent X-Ray surfaces over each pane's composite, ordered far-to-near.
+    pub(super) xray_layer: xray::XrayLayer,
     /// Created only while at least one pane is Traced. CPU snapshots are shared;
     /// each pane owns its camera's GPU accumulation.
     pub(crate) product_scene: Option<super::product_scene::ProductSceneCache>,
@@ -91,7 +93,7 @@ impl Default for SceneGpu {
             synced_frame: None, fields_frame: None, batch_geometries: Vec::new(), uploaded_generation: 0,
             model_id: String::new(), model_revision: 0, sdf, casters, sdf_revision: 0, sdf_busy: false,
             sdf_look: false, sdf_drawn: Vec::new(), see: Default::default(), force_layer: Default::default(), clay_layer: Default::default(), clay_gpu: None, clay_pitch: Default::default(), clay_pitch_seq: 0, clay_pump_event: None,
-            board_layer, part_glow: Default::default(), glass_layer: Default::default(), product_scene: None, plate_index: None,
+            board_layer, part_glow: Default::default(), glass_layer: Default::default(), xray_layer: Default::default(), product_scene: None, plate_index: None,
             star_map_asked: false, star_map_task: None, studios: Default::default(),
             studio_lit: false, lighting_revision: 0, mixed_poses: false,
         }
@@ -489,6 +491,7 @@ impl SceneGpu {
         sdf_drawn.clear();
         sdf_drawn.extend(self.sdf.borrow().drawn_elements());
         self.glass_layer.sync(state, &self.batch_geometries);
+        self.xray_layer.sync(state, &self.batch_geometries);
         let board_changed = self.board_layer.sync(cx, state);
         // the case parts whose boards the board layer draws leave the plate passes
         if state.drawn_by_link != self.board_layer.drawn_parts() {

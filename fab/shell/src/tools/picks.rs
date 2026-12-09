@@ -65,12 +65,14 @@ pub enum PickKind {
     Face,
     /// An exact part's edge; a crease or an edit's own edges on a part drawn from its field.
     Edge,
+    /// An exact part's corner vertex (where three or more sharp edges meet).
+    Vertex,
     Feature,
     Body,
 }
 
 impl PickKind {
-    pub const ALL: [PickKind; 5] = [PickKind::Any, PickKind::Face, PickKind::Edge, PickKind::Feature, PickKind::Body];
+    pub const ALL: [PickKind; 6] = [PickKind::Any, PickKind::Face, PickKind::Edge, PickKind::Vertex, PickKind::Feature, PickKind::Body];
 
     /// As the worker takes it.
     pub fn name(self) -> &'static str {
@@ -78,6 +80,7 @@ impl PickKind {
             PickKind::Any => "any",
             PickKind::Face => "face",
             PickKind::Edge => "edge",
+            PickKind::Vertex => "vertex",
             PickKind::Feature => "feature",
             PickKind::Body => "body",
         }
@@ -88,6 +91,7 @@ impl PickKind {
             PickKind::Any => "Any",
             PickKind::Face => "Face",
             PickKind::Edge => "Edge",
+            PickKind::Vertex => "Vertex",
             PickKind::Feature => "Feature",
             PickKind::Body => "Body",
         }
@@ -135,8 +139,8 @@ impl PickCommand {
 
 /// The pick commands in the order the strip offers them.
 pub const PICK_COMMANDS: &[PickCommand] = &[
-    PickCommand { command: "round", label: "Round", slot: 2, kinds: &["edge", "chain", "crease", "edges"], strip: true },
-    PickCommand { command: "chamfer", label: "Chamfer", slot: 3, kinds: &["edge", "chain"], strip: true },
+    PickCommand { command: "round", label: "Round", slot: 2, kinds: &["edge", "chain", "vertex", "crease", "edges"], strip: true },
+    PickCommand { command: "chamfer", label: "Chamfer", slot: 3, kinds: &["edge", "chain", "vertex"], strip: true },
     PickCommand { command: "pull", label: "Pull", slot: 1, kinds: &["face"], strip: true },
     PickCommand { command: "hole", label: "Hole", slot: 6, kinds: &["face"], strip: true },
     PickCommand { command: "shell", label: "Shell", slot: 5, kinds: &["face"], strip: true },
@@ -264,6 +268,8 @@ pub struct Under {
     /// along it (model frame).
     pub tint: Vec<(u32, f32)>,
     pub tick: Option<(V3, V3)>,
+    /// Snapped 3D corner point in `object`'s model frame when hovering a vertex.
+    pub point: Option<V3>,
 }
 
 /// A hit (or miss) on the scene installed when the pointer event arrived.
@@ -558,10 +564,10 @@ pub fn active(state: &AppState) -> bool {
     state.ui.gizmo == GizmoMode::Shape && state.tool == Tool::Select && state.ui.in_mode(PlateMode::Design)
 }
 
-/// True when the user explicitly chose Face or Edge selection mode in Edit shape, so picking
-/// faces/edges (including inside subtracted holes) takes priority over floating seam overlays.
+/// True when the user explicitly chose Face, Edge or Vertex selection mode in Edit shape, so
+/// picking sub-elements (including inside subtracted holes) takes priority over floating overlays.
 pub fn explicit_subpick(state: &AppState) -> bool {
-    active(state) && matches!(state.picks.filter, PickKind::Face | PickKind::Edge)
+    active(state) && matches!(state.picks.filter, PickKind::Face | PickKind::Edge | PickKind::Vertex)
 }
 
 /// A point in `object`'s model frame mapped onto the plate (mm), including any live whole-part

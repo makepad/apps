@@ -116,9 +116,42 @@ script_mod! {
                             label +: { text: "Print" }
                         }
                     }
-                    // Mechanics is one of Print's: on here; off, back to the plate
-                    FabTip{ text: "Mechanics on: turn it off to go back to the plate"
-                        mech_off := Toggle{ a11y: {label: "Mechanics"} draw_icon +: { svg: crate_resource("self://resources/icons/shake.svg") } }
+                    // Keep the full Print mode button group visible in Mechanics so the user can
+                    // switch straight back to Plate, Test prints, or Monitor (or toggle Mechanics off).
+                    print_modes := mod.widgets.FabButtonGroup{
+                        a11y: {role: "radio_group" label: "Print"}
+                        FabTip{ text: "Plate: arrange the parts on the plate and slice them"
+                            pm_plate := mod.widgets.FabSegmentTab{ height: 20 text: "Plate" a11y: {label: "Plate"} }
+                        }
+                        FabTip{ text: "Test prints: small prints that try a setting before the whole plate"
+                            pm_tests := mod.widgets.FabSegmentTab{ height: 20 text: "Test prints" a11y: {label: "Test prints"} }
+                        }
+                        FabTip{ text: "Monitor: the printer's own camera and job"
+                            pm_monitor := mod.widgets.FabSegmentTab{ height: 20 text: "Monitor" a11y: {label: "Monitor"} }
+                        }
+                        FabTip{ text: "Mechanics on: click to go back to the plate"
+                            pm_mechanics := mod.widgets.FabIconCheck{
+                                width: Fit
+                                height: 20
+                                align: Align{x: 0.5 y: 0.5}
+                                padding: Inset{left: 7 right: 9 top: 0 bottom: 0}
+                                text: "Mechanics"
+                                icon_walk: Walk{width: fab.icon_size height: fab.icon_size}
+                                label_walk: Walk{width: Fit height: Fit margin: Inset{left: 5}}
+                                label_align: Align{x: 0.0 y: 0.5}
+                                a11y: {label: "Mechanics"}
+                                draw_icon +: { svg: crate_resource("self://resources/icons/shake.svg") }
+                                draw_text +: {
+                                    ink_centered: true
+                                    color: fab.color_toggle_ink
+                                    color_hover: fab.color_toggle_label_hover
+                                    color_down: fab.color_toggle_label_down
+                                    color_focus: fab.color_toggle_label_hover
+                                    color_active: fab.color_toggle_ink_active
+                                    text_style: theme.font_regular{font_size: fab.font_size_ui}
+                                }
+                            }
+                        }
                     }
                     FabTip{ text: "View options: the tool rails, the projection, framing and the filament colours"
                         view_options := mod.widgets.FabDropdownButton{
@@ -339,6 +372,18 @@ impl Widget for FabMechActions {
             progress.set_visible(cx, m.listen_progress.is_some());
             if let Some(f) = m.listen_progress {
                 crate::ui::widgets::set_progress(cx, &progress, f);
+            }
+            let pm = bar.view(cx, ids!(print_modes));
+            for (id, on) in [
+                (ids!(pm_plate), false),
+                (ids!(pm_tests), false),
+                (ids!(pm_monitor), false),
+                (ids!(pm_mechanics), s.ui.in_mode(PlateMode::Mechanics)),
+            ] {
+                let b = pm.radio_button(cx, id);
+                if b.active(cx) != on {
+                    b.set_active(cx, on, Animate::No);
+                }
             }
             bar.button(cx, ids!(play)).set_visible(cx, !m.running);
             bar.button(cx, ids!(pause)).set_visible(cx, m.running);

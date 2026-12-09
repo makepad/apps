@@ -562,6 +562,86 @@
         assert!(nav.marquee.is_none() && nav.pending.is_some(), "dragging from a 3D part still orbits in Fab");
     }
 
+    #[test]
+    fn marquee_selects_only_completely_encompassed_3d_and_2d_objects_in_both_drag_directions() {
+        let pane = PaneId::PLATE_ZERO;
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(1000.0, 700.0) };
+
+        let mut state = AppState::default();
+        state.ui.enter(Workspace::Design);
+        state.tool = Tool::Select;
+        state.ui.nav = NavScheme::Fab;
+
+        // Add two 3D parts: part_in (80..100, 80..100, 0..10 mm) wholly inside the marquee, and
+        // part_cross (85..170, 80..100, 0..10 mm) overlapping it but extending well outside.
+        let box_mesh = |min: [f32; 3], max: [f32; 3]| -> crate::model::MeshData {
+            let mut m = crate::model::MeshData::default();
+            for i in 0..8 {
+                let x = if i & 1 == 0 { min[0] } else { max[0] };
+                let y = if i & 2 == 0 { min[1] } else { max[1] };
+                let z = if i & 4 == 0 { min[2] } else { max[2] };
+                m.positions.push([x, y, z]);
+                m.normals.push([0.0, 0.0, 1.0]);
+            }
+            m.indices.extend_from_slice(&[0, 1, 3, 0, 3, 2, 4, 5, 7, 4, 7, 6]);
+            m
+        };
+        let el_in = ElementId(0);
+        let el_cross = ElementId(1);
+        let model = crate::model::ModelData {
+            meshes: vec![
+                box_mesh([0.080, 0.080, 0.0], [0.100, 0.100, 0.010]),
+                box_mesh([0.085, 0.080, 0.0], [0.170, 0.100, 0.010]),
+            ],
+            elements: vec![
+                crate::model::ElementData { id: el_in, name: "a/in".into(), meshes: vec![crate::model::MeshRef::identity(crate::model::MeshId::from_index(0))], ..Default::default() },
+                crate::model::ElementData { id: el_cross, name: "b/cross".into(), meshes: vec![crate::model::MeshRef::identity(crate::model::MeshId::from_index(1))], ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        state.scene = std::sync::Arc::new(crate::model::Scene::from_model(model, &mut |_| {}));
+        state.plate.parts = vec![
+            PlatePart { object: "a/in".into(), script: "a".into(), name: "in".into(), element: Some(el_in), min_mm: [80.0, 80.0, 0.0], max_mm: [100.0, 100.0, 10.0], ..Default::default() },
+            PlatePart { object: "b/cross".into(), script: "b".into(), name: "cross".into(), element: Some(el_cross), min_mm: [85.0, 80.0, 0.0], max_mm: [170.0, 100.0, 10.0], ..Default::default() },
+        ];
+
+        // Add two 2D sketch objects: spline_in fully inside, spline_cross extending past both sides.
+        state.plate.sketches = vec![
+            SketchSpline { instance: "sketch1".into(), name: "spline_in".into(), z: 0.0, points: vec![[82.0, 82.0], [98.0, 82.0], [98.0, 98.0], [82.0, 98.0]], smooth: false, closed: true, handles: Vec::new(), shape: None, text: None, plane: None, project: None },
+            SketchSpline { instance: "sketch1".into(), name: "spline_cross".into(), z: 0.0, points: vec![[50.0, 90.0], [90.0, 90.0], [150.0, 90.0]], smooth: true, closed: false, handles: Vec::new(), shape: None, text: None, plane: None, project: None },
+        ];
+
+        // Compute tight screen box around part_in (80..100, 80..100, 0..10 mm).
+        let proj = ViewProjector::new(*state.view.camera(pane), rect);
+        let (mut lo, mut hi) = (dvec2(f64::MAX, f64::MAX), dvec2(f64::MIN, f64::MIN));
+        for i in 0..8 {
+            let c = vec3(
+                if i & 1 == 0 { 0.080 } else { 0.100 },
+                if i & 2 == 0 { 0.080 } else { 0.100 },
+                if i & 4 == 0 { 0.0 } else { 0.010 },
+            );
+            let s = proj.project(c).unwrap();
+            lo = dvec2(lo.x.min(s.x), lo.y.min(s.y));
+            hi = dvec2(hi.x.max(s.x), hi.y.max(s.y));
+        }
+        let from = lo - dvec2(4.0, 4.0);
+        let to = hi + dvec2(4.0, 4.0);
+
+        // Test BOTH left-to-right (from -> to) AND right-to-left (to -> from) drags: neither may
+        // select overlapping-only part_cross or spline_cross.
+        for (label, a, b) in [("left-to-right", from, to), ("right-to-left", to, from)] {
+            let m = Marquee { from: a, to: b, additive: false, active: true };
+            let picked_3d = marquee_pick(&state, pane, rect, &m);
+            assert_eq!(picked_3d, vec![el_in], "{label}: 3D marquee must select only completely encompassed part");
+            let picked_2d = crate::tools::sketch::marquee_pick(&state, pane, rect, a, b, &picked_3d);
+            assert_eq!(
+                picked_2d,
+                vec![("sketch1".to_string(), "spline_in".to_string())],
+                "{label}: 2D marquee must select only completely encompassed spline"
+            );
+        }
+    }
+
     /// In Sculpt and Paint, bare primary drags belong to the brush and secondary drags still pan,
     /// while Shift+primary drags orbit the camera instead of starting a selection marquee.
     #[test]

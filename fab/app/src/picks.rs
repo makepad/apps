@@ -205,12 +205,12 @@ impl App {
                     self.pick_hover_next = None;
                     self.state.picks.under = None;
                 }
-                if matches!(kind, fab::tools::picks::PickKind::Edge | fab::tools::picks::PickKind::Face | fab::tools::picks::PickKind::Body)
+                if matches!(kind, fab::tools::picks::PickKind::Edge | fab::tools::picks::PickKind::Vertex | fab::tools::picks::PickKind::Face | fab::tools::picks::PickKind::Body)
                     && self.state.params.focus.is_some()
                 {
                     self.state.params.focus = None;
                 }
-                if matches!(kind, fab::tools::picks::PickKind::Edge | fab::tools::picks::PickKind::Any) {
+                if matches!(kind, fab::tools::picks::PickKind::Edge | fab::tools::picks::PickKind::Vertex | fab::tools::picks::PickKind::Any) {
                     self.edge_bevel_auto_start(cx);
                 }
                 fab::ui::redraw(cx, &[ids!(tool_overlay), ids!(viewport)]);
@@ -263,7 +263,8 @@ impl App {
                 // a part drawn from its field: the features to tint, a crease's tick
                 let tint = v.field("tint").and_then(|f| f.value.items()).map(|rows| rows.iter().filter_map(|r| Some((r.items()?.first()?.number()? as u32, r.items()?.get(1)?.number()? as f32))).collect()).unwrap_or_default();
                 let tick = v.field("tick").and_then(|f| f.value.items()).and_then(|t| Some((point(t.first()?)?, point(t.get(1)?)?)));
-                Some(Under { at: hover.at, words: format!("{} {}", words(pick, "kind")?, words(pick, "label")?), view: hover.view, outline, object, tint, tick })
+                let vertex_point = v.field("vertex_at").and_then(|f| point(&f.value));
+                Some(Under { at: hover.at, words: format!("{} {}", words(pick, "kind")?, words(pick, "label")?), view: hover.view, outline, object, tint, tick, point: vertex_point })
             });
             if under.is_some() || self.state.picks.under.is_some() {
                 // the view draws its tint and outline: it records again only when they change
@@ -408,7 +409,11 @@ impl App {
             return false;
         }
         let Some(lost) = self.repick.as_ref().and_then(|r| r.lost.first()) else { return false };
-        self.state.picks.filter = if lost.kind == "face" { fab::tools::picks::PickKind::Face } else { fab::tools::picks::PickKind::Edge };
+        self.state.picks.filter = match lost.kind {
+            "face" => fab::tools::picks::PickKind::Face,
+            "vertex" => fab::tools::picks::PickKind::Vertex,
+            _ => fab::tools::picks::PickKind::Edge,
+        };
         cx.action(ShellAction::SetTool(Tool::Select));
         cx.action(StageAction::Gizmo(GizmoMode::Shape));
         cx.redraw_all();
@@ -430,10 +435,16 @@ impl App {
         let fits = match pick.kind {
             Kind::Edge | Kind::Chain => lost.kind == "edge",
             Kind::Face => lost.kind == "face",
+            Kind::Vertex => lost.kind == "vertex",
             _ => false,
         };
         if !fits {
-            return say(cx, format!("{}: pick an {} (the strip's {})", lost.hint, lost.kind, if lost.kind == "edge" { "Edge" } else { "Face" }));
+            let filter_label = match lost.kind {
+                "edge" => "Edge",
+                "vertex" => "Vertex",
+                _ => "Face",
+            };
+            return say(cx, format!("{}: pick a {} (the strip's {filter_label})", lost.hint, lost.kind));
         }
         let Some(selector) = pick.selector.clone() else {
             return say(cx, format!("{}: this {} has no name a script can write; pick another", lost.hint, lost.kind));

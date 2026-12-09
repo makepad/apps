@@ -701,7 +701,10 @@ impl Widget for FabStrengthPanel {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.view.handle_event(cx, event, scope);
         let Event::Actions(actions) = event else { return };
-        if scope.data.get::<AppState>().is_some_and(|s| !s.ui.on_screen(crate::ui::editors::Editor::Strength)) {
+        if scope.data.get::<AppState>().is_some_and(|s| {
+            !s.ui.on_screen(crate::ui::editors::Editor::Strength)
+                && !s.ui.on_screen(crate::ui::editors::Editor::Analysis)
+        }) {
             // off screen: none of its controls can be pressed
             return;
         }

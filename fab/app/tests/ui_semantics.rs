@@ -229,16 +229,16 @@ object(block)
     // Modify is a grid while this placement is selected. The Back row takes the group's label.
     let row = |name: &str| app.locator(Selector::role(Role::MenuItem).name(name));
     app.locator(Selector::role(Role::Button).name("Modify")).wait_visible().press();
-    let join = row("Join").wait_visible().snapshot().node.id;
-    let cut = row("Cut away").snapshot().node.id;
-    row("Cut away").press();
-    let cut_box = row("Box").wait_visible().snapshot().node.id;
-    assert_missing_press(&app, join, "a root tile must not pick the tile at its index after a drill");
-    assert_eq!(row("Box").snapshot().node.id, cut_box, "a stale tile press must leave the drilled grid open");
-    row("Cut away").press();
-    assert_eq!(row("Cut away").wait_visible().snapshot().node.id, cut, "Back must restore the opening tile's identity");
-    assert_missing_press(&app, cut_box, "a tile from the drilled grid must not activate a root tile after Back");
-    assert_eq!(row("Join").snapshot().node.id, join, "Back must restore the sibling tile's identity");
+    let split = row("Split + pins").wait_visible().snapshot().node.id;
+    let feat = row("Add feature").snapshot().node.id;
+    row("Add feature").press();
+    let from_sketch = row("From a sketch").wait_visible().snapshot().node.id;
+    assert_missing_press(&app, split, "a root tile must not pick the tile at its index after a drill");
+    assert_eq!(row("From a sketch").snapshot().node.id, from_sketch, "a stale tile press must leave the drilled grid open");
+    row("Add feature").press();
+    assert_eq!(row("Add feature").wait_visible().snapshot().node.id, feat, "Back must restore the opening tile's identity");
+    assert_missing_press(&app, from_sketch, "a tile from the drilled grid must not activate a root tile after Back");
+    assert_eq!(row("Split + pins").snapshot().node.id, split, "Back must restore the sibling tile's identity");
     app.press_key(KeyCode::Escape);
 
     app.locator(Selector::role(Role::Button).name("Settings")).wait_visible().press();

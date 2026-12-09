@@ -27,6 +27,7 @@
         uid: WidgetUid,
         pass: DrawPass,
         list: DrawList2d,
+        overlay: Overlay,
     }
 
     impl PartTest {
@@ -51,7 +52,8 @@
             let window = WindowHandle::new(&mut cx);
             let pass = DrawPass::new(&mut cx);
             let list = DrawList2d::new(&mut cx);
-            Self { cx, root, state, tree: Default::default(), window, uid: WidgetUid::new(), pass, list }
+            let overlay = Overlay { draw_list: DrawList::new(&mut cx) };
+            Self { cx, root, state, tree: Default::default(), window, uid: WidgetUid::new(), pass, list, overlay }
         }
 
         pub fn draw(&mut self) {
@@ -82,7 +84,9 @@
                 frame.begin_pass(&self.pass, Some(1.0));
                 self.list.begin_always(&mut frame);
                 frame.begin_root_turtle(size, makepad_widgets_core::Layout::flow_down());
+                self.overlay.begin(&mut frame);
                 self.root.draw_all(&mut frame, &mut Scope::with_data(&mut *self.state.borrow_mut()));
+                self.overlay.end(&mut frame);
                 frame.end_pass_sized_turtle();
                 self.list.end(&mut frame);
                 frame.end_pass(&self.pass);
@@ -265,7 +269,7 @@
                 check("FabIconToggle.draw_bg", &[("color", clear), ("color_hover", hover), ("color_down", down), ("color_focus", clear), ("color_active", selected)]);
                 check("FabIconToggle.draw_text", &[("color", body), ("color_hover", outer_hover), ("color_down", outer_down), ("color_focus", outer_hover), ("color_active", body)]);
                 check("FabIconToggle.draw_icon", &toggle_icon);
-                for path in ["FabStage.primary.view_flyout.options_card.grid.o_rails",
+                for path in ["FabStage.primary.view_flyout.options_card.sec_display.body.display_grid.o_rails",
                              "FabStage.primary.render_row.modes_row.tests_group.tests_toggle"] {
                     check(&format!("{path}.draw_icon"), &toggle_icon);
                     check(&format!("{path}.draw_text"), &toggle_label);
@@ -547,13 +551,18 @@
     }
 
     #[test]
-    fn part_tab_and_force_extra_front_are_independent_and_transient() {
+    fn part_tab_and_analysis_extra_front_are_independent_and_transient() {
         use crate::ui::popover::{ui_actions, FabUiAction};
         let (mut cx, mut shell, mut state, _) = electronics_shell();
         show_design_with_parts(&mut cx, &mut shell, &mut state);
+        // Remove the stored Analysis tab so mode_extras exercises transient Analysis hosting.
+        let analysis_area = state.ui.workspaces.current().tree.showing(Editor::Analysis).expect("Design holds Analysis");
+        run(&mut cx, &mut shell, &mut state, |cx, _, _| {
+            cx.action(ShellAction::EditAreas(WorkspaceOp::CloseTab { area: analysis_area, instance: Instance::first(Editor::Analysis) }));
+        });
         shell.width = 1594.0;
         shell.force_shown = true;
-        shell.mode_changed(&state.ui.workspaces.current().tree, Editor::Slicer, Editor::Force, true);
+        shell.mode_changed(&state.ui.workspaces.current().tree, Editor::Slicer, Editor::Analysis, true);
         shell.relayout(&mut cx);
         shell.sync_part_placement(&mut cx, &mut state);
         shell.drag_tab(Editor::Part.tab());
@@ -561,48 +570,67 @@
         let actions = cx.capture_actions(|cx| shell.show_panel(cx, Editor::Part));
         assert!(shell_actions(&actions).next().is_none());
         assert_eq!(front_of(&shell, Editor::Parts), Editor::Part.tab());
-        assert_eq!(front_of(&shell, Editor::Slicer), Editor::Force.tab());
+        assert_eq!(front_of(&shell, Editor::Slicer), Editor::Analysis.tab());
         let menu = cx.capture_actions(|cx| shell.open_area_menu(cx, Editor::Part.tab(), Rect::default(), Some(&state.ui.workspaces)));
         assert!(ui_actions(&menu).any(|a| matches!(a, FabUiAction::OpenMenu { owner, items, .. }
-            if *owner == AREA_MENU && items.iter().any(|row| row.id == CLOSE_TAB && !row.enabled))));
-        shell.slice_shown = true;
-        shell.mode_changed(&state.ui.workspaces.current().tree, Editor::Parts, Editor::Slice, true);
-        shell.relayout(&mut cx);
-        for editor in [Editor::Force, Editor::Slice, Editor::Part] {
+            if *owner == AREA_MENU
+                && !items.iter().any(|row| matches!(row.id, id if id == TOOLS || id == CLOSE_TAB || id == CLOSE_AREA || id == SPLIT_RIGHT || id == SPLIT_DOWN || id == MAXIMIZE || id == RESTORE))
+                && !items.iter().any(|row| row.label == "Swap with"))));
+        for editor in [Editor::Analysis, Editor::Part] {
             shell.view.dock(&mut cx, ids!(main.dock)).select_tab(&mut cx, editor.tab());
             shell.tab_pressed(&mut cx, editor.tab());
             assert_eq!(front_of(&shell, editor), editor.tab());
-            assert_eq!(front_of(&shell, Editor::Slicer), Editor::Force.tab());
+            assert_eq!(front_of(&shell, Editor::Slicer), Editor::Analysis.tab());
         }
-        // Removing Part while Slice is to its right must restore the real selected tab.
+        // Removing Part must restore the real selected tab in Parts while keeping Analysis front of Slicer.
         state.ui.part_sidebar = false;
         shell.width = 1654.0;
         shell.sync_part_placement(&mut cx, &mut state);
         assert!(state.ui.part_sidebar);
         assert_eq!(front_of(&shell, Editor::Parts), Editor::Parts.tab());
+        assert_eq!(front_of(&shell, Editor::Slicer), Editor::Analysis.tab());
         check_dock(&mut cx, &shell);
         let actions = cx.capture_actions(|cx| shell.show_panel(cx, Editor::Part));
         assert!(actions.iter().any(|a| matches!(a.downcast_ref::<StageAction>(), Some(StageAction::PartSidebar(true)))));
         assert!(shell_actions(&actions).next().is_none());
-        shell.slice_shown = false;
-        shell.mode_changed(&state.ui.workspaces.current().tree, Editor::Parts, Editor::Slice, false);
+        shell.force_shown = false;
+        shell.mode_changed(&state.ui.workspaces.current().tree, Editor::Slicer, Editor::Analysis, false);
         shell.relayout(&mut cx);
-        assert!(!shell.layout.contains_key(&Editor::Slice.tab()));
-        assert_eq!(front_of(&shell, Editor::Slicer), Editor::Force.tab());
+        assert!(!shell.layout.contains_key(&Editor::Analysis.tab()));
         check_dock(&mut cx, &shell);
     }
 
     #[test]
-    fn the_slice_editor_joins_the_plates_where_no_area_shows_the_parts() {
+    fn analysis_joins_plates_when_absent_and_reuses_existing_tab_when_present() {
         let (mut cx, mut shell, mut state, _) = electronics_shell();
         show(&mut cx, &mut shell, &mut state, Origin::Design);
         assert!(state.ui.workspaces.current().tree.showing(Editor::Parts).is_none(), "Design's default holds no Parts");
+        // Default Design already has Analysis stacked with Overrides: Slice mode brings that tab forward without duplicating it.
+        let analysis_area = state.ui.workspaces.current().tree.showing(Editor::Analysis).expect("Design holds Analysis");
+        let overrides_set = shell.set_of_tab(Editor::Overrides.tab()).expect("Overrides stack");
+        assert_eq!(shell.set_of_tab(Editor::Analysis.tab()), Some(overrides_set));
         shell.slice_shown = true;
-        shell.mode_changed(&state.ui.workspaces.current().tree, slice_beside(&state.ui.workspaces.current().tree), Editor::Slice, true);
+        shell.mode_changed(&state.ui.workspaces.current().tree, slice_beside(&state.ui.workspaces.current().tree), Editor::Analysis, true);
         shell.relayout(&mut cx);
-        let set = shell.set_of_tab(Editor::Slice.tab()).expect("the Slice editor shows");
-        assert_eq!(shell.set_of_tab(Editor::Plates.tab()), Some(set), "Slice is in the Plates stack");
-        assert_eq!(front_of(&shell, Editor::Plates), Editor::Slice.tab(), "in front, from when the slice came on");
+        run(&mut cx, &mut shell, &mut state, |cx, shell, _| shell.bring_existing_analysis_forward(cx));
+        assert_eq!(shell.set_of_tab(Editor::Analysis.tab()), Some(overrides_set), "Analysis stays in its existing stack");
+        assert_eq!(front_of(&shell, Editor::Overrides), Editor::Analysis.tab(), "Slice mode brings existing Analysis forward");
+        check_dock(&mut cx, &shell);
+
+        // When Analysis was closed from the layout, Slice mode transiently hosts it in the Plates stack.
+        shell.slice_shown = false;
+        shell.mode_changed(&state.ui.workspaces.current().tree, slice_beside(&state.ui.workspaces.current().tree), Editor::Analysis, false);
+        shell.relayout(&mut cx);
+        run(&mut cx, &mut shell, &mut state, |cx, _, _| {
+            cx.action(ShellAction::EditAreas(WorkspaceOp::CloseTab { area: analysis_area, instance: Instance::first(Editor::Analysis) }));
+        });
+        assert!(state.ui.workspaces.current().tree.showing(Editor::Analysis).is_none());
+        shell.slice_shown = true;
+        shell.mode_changed(&state.ui.workspaces.current().tree, slice_beside(&state.ui.workspaces.current().tree), Editor::Analysis, true);
+        shell.relayout(&mut cx);
+        let set = shell.set_of_tab(Editor::Analysis.tab()).expect("transient Analysis editor shows");
+        assert_eq!(shell.set_of_tab(Editor::Plates.tab()), Some(set), "transient Analysis is in the Plates stack");
+        assert_eq!(front_of(&shell, Editor::Plates), Editor::Analysis.tab(), "in front, from when the slice came on");
         check_dock(&mut cx, &shell);
     }
 
@@ -937,14 +965,14 @@
         // no neighbour on screen: the area it was asked from; a view's never (the last area splits)
         let mut scan = Origin::Scan.tree().0;
         let panel = scan.showing(Editor::Scan).expect("Scan's panel");
-        scan.apply(WorkspaceOp::Reveal { editor: Editor::Strength, from: Some(panel) }).expect("Strength shows");
-        assert_eq!(scan.showing(Editor::Strength), Some(panel), "a list joins the area it was asked from");
+        scan.apply(WorkspaceOp::Reveal { editor: Editor::Analysis, from: Some(panel) }).expect("Analysis shows");
+        assert_eq!(scan.showing(Editor::Analysis), Some(panel), "a list joins the area it was asked from");
         let mut mech = Origin::Mechanics.tree().0;
         let plate = mech.showing(Editor::Viewport).expect("the plate");
         let areas = mech.areas().len();
-        mech.apply(WorkspaceOp::Reveal { editor: Editor::Strength, from: Some(plate) }).expect("Strength shows");
+        mech.apply(WorkspaceOp::Reveal { editor: Editor::Checks, from: Some(plate) }).expect("Checks shows");
         assert!(mech.areas().len() == areas + 1 && front(&mech, Editor::Viewport) == Some(Editor::Viewport), "a list never covers a view");
-        let column = mech.showing(Editor::Strength).and_then(|a| mech.parent_split(a));
+        let column = mech.showing(Editor::Checks).and_then(|a| mech.parent_split(a));
         assert!(matches!(column, Some((_, SplitterAxis::Horizontal, SplitterAlign::FromB(w), true)) if w == 320.0)
             && mech.parent_split(plate).map(|(split, ..)| split) == column.map(|(split, ..)| split),
             "a list asked from a view opens as a side column at its right, as wide as the side columns: {column:?}");
@@ -1088,10 +1116,10 @@
         assert!(tabs.len() == before.len() + 1 && tabs[k].editor == Editor::Board, "the Board is a new tab, in front: {tabs:?}");
         assert!(tree.area_of_tab(Editor::Board.tab()) != Some(board_area), "it left the area it was in");
         // one no area holds: a new tab of it, in front
-        tree.apply(WorkspaceOp::AddTab { area: scope_area, editor: Editor::Slice }).expect("Slice opens here");
+        tree.apply(WorkspaceOp::AddTab { area: scope_area, editor: Editor::Analysis }).expect("Analysis opens here");
         let (tabs, k) = stack(&tree, scope_area);
-        assert_eq!(tabs[k].editor, Editor::Slice, "the new tab is in front");
-        assert_eq!(tabs.last().map(|i| i.editor), Some(Editor::Slice), "after the others");
+        assert_eq!(tabs[k].editor, Editor::Analysis, "the new tab is in front");
+        assert_eq!(tabs.last().map(|i| i.editor), Some(Editor::Analysis), "after the others");
         // one the area holds, behind: it comes forward, no tab added
         tree.apply(WorkspaceOp::AddTab { area: scope_area, editor: Editor::Board }).expect("the Board comes forward");
         let (again, k) = stack(&tree, scope_area);
@@ -1134,33 +1162,34 @@
         show(&mut cx, &mut shell, &mut state, Origin::Mechanics);
         let plate = Instance::first(Editor::Viewport);
         let plate_area = area_of(&state.ui.workspaces.current().tree, plate.editor).0;
-        let mechanics_area = area_of(&state.ui.workspaces.current().tree, Editor::Mechanics).0;
-        let tools_row = |cx: &mut Cx, shell: &mut FabShell, ws: &Workspaces, editor: Editor| {
-            let open = cx.capture_actions(|cx| shell.open_area_menu(cx, editor.tab(), Rect::default(), Some(ws)));
-            let rows = ui_actions(&open).find_map(|a| match a {
-                FabUiAction::OpenMenu { owner, items, .. } if *owner == AREA_MENU => Some(items),
-                _ => None,
-            }).expect("the nub opens the area's menu");
-            rows.iter().find(|row| row.label == "Tools").map(|row| (row.id, row.current))
-        };
+        let mechanics_area = area_of(&state.ui.workspaces.current().tree, Editor::Analysis).0;
+        // The area menu offers editor switching only (no Tools, Swap, Split, Maximize, or Close entries).
+        let open = cx.capture_actions(|cx| shell.open_area_menu(cx, plate.editor.tab(), Rect::default(), Some(&state.ui.workspaces)));
+        let rows = ui_actions(&open).find_map(|a| match a {
+            FabUiAction::OpenMenu { owner, items, .. } if *owner == AREA_MENU => Some(items),
+            _ => None,
+        }).expect("the nub opens the area's menu");
+        for removed in ["Tools", "Close tab", "Close area", "Swap with", "Split down", "Split right", "Maximize", "Restore", "Area"] {
+            assert!(!rows.iter().any(|row| row.label == removed), "area menu must omit '{removed}'");
+        }
+        assert!(rows.iter().any(|row| row.label == "3D" && row.current), "active editor is marked current");
+
         let mut probe = state.ui.workspaces.clone();
-        assert_eq!(tools_row(&mut cx, &mut shell, &state.ui.workspaces, plate.editor), Some((TOOLS, true)), "the Plate offers its open shelf");
-        act(&mut cx, &mut shell, &mut state, vec![Box::new(FabUiAction::MenuPicked { owner: AREA_MENU, id: TOOLS })]);
-        assert!(!state.ui.workspaces.instance_state(plate).tools, "picking Tools folds the Plate shelf");
-        assert_eq!(tools_row(&mut cx, &mut shell, &state.ui.workspaces, plate.editor), Some((TOOLS, false)), "the menu reads the folded shelf");
-        assert_eq!(tools_row(&mut cx, &mut shell, &state.ui.workspaces, Editor::Mechanics), None, "the Mechanics panel has no Tools row");
+        // Tool rails remain toggleable via View options' ToolRailsAsked action and workspace_tool.
+        act(&mut cx, &mut shell, &mut state, vec![Box::new(crate::ui::stage::ToolRailsAsked(plate))]);
+        assert!(!state.ui.workspaces.instance_state(plate).tools, "ToolRailsAsked folds the Plate shelf");
 
         let mut mode = state.ui.plate_mode;
         let edit = |ws: &mut Workspaces, mode: &mut PlateMode, text: String| workspace_tool::run(&text, ws, mode, &|_| true);
         let edits = edit(&mut probe, &mut mode, format!("region({plate_area}, tools: off)")).expect("the statement folds the Plate shelf");
         assert!(matches!(edits.as_slice(), [workspace_tool::WsEdit::List(ListOp::Region { instance, tools: Some(false), left: None })] if *instance == plate));
-        assert_eq!(probe.instance_state(plate), state.ui.workspaces.instance_state(plate), "the statement and the menu change the same instance");
+        assert_eq!(probe.instance_state(plate), state.ui.workspaces.instance_state(plate), "the statement and View options change the same instance");
         let read = workspace_tool::describe(&probe, mode, &[], false, &|_| true);
         assert!(read.contains(&format!("area: {plate_area} editors: [\"3D\"] front: \"3D\" tools: off")), "the read shows the 3D shelf: {read}");
         let error = edit(&mut probe, &mut mode, format!("region({plate_area}, side: left)")).expect_err("the Plate shelf stays in place");
         assert!(error.contains("3D has a fixed tool shelf"), "{error}");
-        let error = edit(&mut probe, &mut mode, format!("region({mechanics_area}, tools: off)")).expect_err("the Mechanics panel has no shelf");
-        assert!(error.contains("Mechanics has no tool shelf") && error.contains("Plate and Schematic"), "{error}");
+        let error = edit(&mut probe, &mut mode, format!("region({mechanics_area}, tools: off)")).expect_err("the Analysis panel has no shelf");
+        assert!(error.contains("Analysis has no tool shelf") && error.contains("Plate and Schematic"), "{error}");
         let schematic = of_origin(&state, Origin::Schematic);
         let sheet_area = area_of(&probe.get(schematic).unwrap().tree, Editor::Circuit).0;
         edit(&mut probe, &mut mode, format!("switch(\"Schematic\") region({sheet_area}, side: left) region({sheet_area}, tools: off)"))
@@ -1326,4 +1355,260 @@
         assert!(!shell.layout.contains_key(&Editor::Parts.tab()) && !shell.layout.contains_key(&Editor::Part.tab()));
         check_dock(&mut cx, &shell);
         assert_eq!(state.ui.workspaces.to_ron(), saved, "transient placement never mutates saved workspaces");
+    }
+
+    #[test]
+    fn dock_focus_tracks_tabs_and_cmd_f_opens_toolbar_search() {
+        let (mut cx, mut shell, mut state, errors) = electronics_shell();
+        assert!(errors.is_empty(), "shell startup errors: {errors:?}");
+        show(&mut cx, &mut shell, &mut state, Origin::Design);
+
+        let cmd_f = Event::KeyDown(KeyEvent {
+            key_code: KeyCode::KeyF,
+            is_repeat: false,
+            modifiers: KeyModifiers {
+                logo: cfg!(target_os = "macos"),
+                control: !cfg!(target_os = "macos"),
+                ..Default::default()
+            },
+            time: 0.1,
+        });
+        let type_ev = |s: &str| Event::TextInput(TextInputEvent {
+            input: s.to_owned(),
+            replace_last: false,
+            was_paste: false,
+            composition: None,
+            full_state_sync: None,
+            replace_range: None,
+        });
+
+        // Selecting a searchable tab (`Plates`) gives it dock focus, bare typing does NOT steal keys,
+        // and Cmd/Ctrl+F opens & focuses its toolbar search input.
+        shell.show_panel(&mut cx, Editor::Plates);
+        assert_eq!(shell.focused_tab(), Some((Editor::Plates.tab(), Editor::Plates)));
+        assert!(shell.has_focused_search(&cx), "focused Plates tab has a toolbar search");
+        shell.handle_event(&mut cx, &type_ev("b"), &mut Scope::with_data(&mut state));
+        let plates_body = shell.view.dock(&cx, ids!(main.dock)).item(Editor::Plates.tab());
+        let search_input = plates_body.text_input(&cx, ids!(tools.search.row.input));
+        assert_eq!(search_input.text(), "", "bare typing must not automatically trigger tab search");
+        shell.handle_event(&mut cx, &cmd_f, &mut Scope::with_data(&mut state));
+        assert!(search_input.visible(), "Cmd/Ctrl+F opens Plates toolbar search");
+
+        // Moving dock focus to the 3D Viewport has no tab search target.
+        shell.show_panel(&mut cx, Editor::Viewport);
+        assert_eq!(shell.focused_tab(), Some((Editor::Viewport.tab(), Editor::Viewport)));
+        assert!(!shell.focused_part_sidebar());
+        assert!(!shell.has_focused_search(&cx), "3D canvas focus has no toolbar search target");
+
+        // Switching to Slicer: Cmd/Ctrl+F opens Slicer's search.
+        run(&mut cx, &mut shell, &mut state, |cx, shell, _| shell.show_panel(cx, Editor::Slicer));
+        assert_eq!(shell.focused_tab(), Some((Editor::Slicer.tab(), Editor::Slicer)));
+        assert!(shell.has_focused_search(&cx));
+        shell.handle_event(&mut cx, &cmd_f, &mut Scope::with_data(&mut state));
+        let slicer_body = shell.view.dock(&cx, ids!(main.dock)).item(Editor::Slicer.tab());
+        assert!(slicer_body.text_input(&cx, ids!(bar.search.row.input)).visible(), "Cmd/Ctrl+F opens Slicer search");
+
+        // Switching to Analysis (or legacy Slice): Cmd/Ctrl+F opens Analysis's toolbar search.
+        run(&mut cx, &mut shell, &mut state, |cx, shell, _| shell.show_panel(cx, Editor::Slice));
+        assert_eq!(shell.focused_tab(), Some((Editor::Analysis.tab(), Editor::Analysis)));
+        assert!(shell.has_focused_search(&cx));
+        shell.handle_event(&mut cx, &cmd_f, &mut Scope::with_data(&mut state));
+        let analysis_body = shell.view.dock(&cx, ids!(main.dock)).item(Editor::Analysis.tab());
+        assert!(analysis_body.text_input(&cx, ids!(editor_bar.search.row.input)).visible(), "Cmd/Ctrl+F opens Analysis search");
+
+        // Switching to Library in Schematic: Cmd/Ctrl+F focuses LibraryPanel's search input.
+        show(&mut cx, &mut shell, &mut state, Origin::Schematic);
+        run(&mut cx, &mut shell, &mut state, |cx, shell, _| shell.show_panel(cx, Editor::Library));
+        assert_eq!(shell.focused_tab(), Some((Editor::Library.tab(), Editor::Library)));
+        assert!(shell.has_focused_search(&cx));
+        assert!(shell.open_focused_search(&mut cx), "Library search opens via Cmd/Ctrl+F");
+    }
+
+    #[test]
+    fn dock_focus_in_design_part_sidebar_uses_cmd_f_and_ignores_view_flyout() {
+        let mut test = PartTest::new(|vm| {
+            register_families(vm);
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabShell{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.ui.parts_sidebar = true;
+            s.ui.part_sidebar = true;
+        }
+        test.draw_sized(dvec2(1920.0, 900.0));
+        // Second draw settles floating part_side visibility and layout rects.
+        test.draw_sized(dvec2(1920.0, 900.0));
+
+        let card_rect = {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let vp = shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Viewport.tab());
+            assert!(vp.view(&test.cx, ids!(model_ui.part_side)).visible(), "Parts sidebar visible in wide Design");
+            vp.view(&test.cx, ids!(model_ui.part_side.part_room.part_card)).area().rect(&test.cx)
+        };
+        assert!(card_rect.size.x > 10.0 && card_rect.size.y > 10.0, "part_card has valid drawn rect: {card_rect:?}");
+
+        // Clicking inside the floating part_card sets dock focus on the sidebar.
+        let click = Event::MouseDown(MouseDownEvent {
+            abs: card_rect.pos + dvec2(12.0, 12.0),
+            button: MouseButton::PRIMARY,
+            window_id: test.window.window_id(),
+            modifiers: Default::default(),
+            time: 0.1,
+            handled: Default::default(),
+        });
+        test.root.handle_event(&mut test.cx, &click, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            assert!(shell.focused_part_sidebar(), "clicking inside part_card focuses the sidebar");
+            assert!(shell.has_focused_search(&test.cx), "focused Parts sidebar has search target");
+        }
+
+        // Bare typing does not steal keys; Cmd/Ctrl+F opens the sidebar filter input.
+        let typed = Event::TextInput(TextInputEvent {
+            input: "gear".to_owned(),
+            replace_last: false,
+            was_paste: false,
+            composition: None,
+            full_state_sync: None,
+            replace_range: None,
+        });
+        test.root.handle_event(&mut test.cx, &typed, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let vp = shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Viewport.tab());
+            let input = vp.text_input(&test.cx, ids!(model_ui.part_side.part_room.part_card.side_body.side_bar.side_search_parts.row.input));
+            assert_eq!(input.text(), "", "bare typing does not auto-populate sidebar filter");
+        }
+        let cmd_f = Event::KeyDown(KeyEvent {
+            key_code: KeyCode::KeyF,
+            is_repeat: false,
+            modifiers: KeyModifiers {
+                logo: cfg!(target_os = "macos"),
+                control: !cfg!(target_os = "macos"),
+                ..Default::default()
+            },
+            time: 0.15,
+        });
+        test.root.handle_event(&mut test.cx, &cmd_f, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let vp = shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Viewport.tab());
+            let input = vp.text_input(&test.cx, ids!(model_ui.part_side.part_room.part_card.side_body.side_bar.side_search_parts.row.input));
+            assert!(input.visible(), "Cmd/Ctrl+F opens the focused sidebar search input");
+        }
+
+        // Opening View options over part_card: clicking inside options_card must NOT focus part_card.
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let vp = shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Viewport.tab());
+            vp.borrow_mut::<crate::ui::stage::FabStage>().unwrap().set_options_open(true);
+        }
+        test.draw_sized(dvec2(1920.0, 900.0));
+        let flyout_rect = {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let vp = shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Viewport.tab());
+            assert!(vp.view(&test.cx, ids!(view_flyout)).visible(), "View options flyout open");
+            vp.view(&test.cx, ids!(view_flyout.options_card)).area().rect(&test.cx)
+        };
+        let flyout_click = Event::MouseDown(MouseDownEvent {
+            abs: flyout_rect.pos + dvec2(20.0, 20.0),
+            button: MouseButton::PRIMARY,
+            window_id: test.window.window_id(),
+            modifiers: Default::default(),
+            time: 0.18,
+            handled: Default::default(),
+        });
+        test.root.handle_event(&mut test.cx, &flyout_click, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            assert!(!shell.focused_part_sidebar(), "clicking inside open View options flyout must not focus underlying part_card");
+        }
+
+        // Tab bar right edge renders the Maximize button when multiple areas are visible, and clicking it maximizes.
+        let (max_rect, is_restore) = {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let nubs = shell.view.widget(&test.cx, ids!(area_nubs));
+            let res = nubs.borrow::<crate::ui::area_notch::FabAreaNotches>()
+                .unwrap()
+                .max_button_rect(&test.cx, Editor::Viewport.tab())
+                .expect("Maximize icon button shown on multi-area tab bar");
+            res
+        };
+        assert!(!is_restore, "unmaximized area shows Maximize icon");
+        let vp_rect = {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Viewport.tab()).area().rect(&test.cx)
+        };
+        assert!(
+            max_rect.pos.x + max_rect.size.x <= vp_rect.pos.x + vp_rect.size.x + 0.5
+                && max_rect.pos.x >= vp_rect.pos.x + vp_rect.size.x - 32.0
+                && max_rect.pos.y < vp_rect.pos.y,
+            "Maximize button sits at right end of the tab bar: max={max_rect:?} vp={vp_rect:?}"
+        );
+    }
+
+    #[test]
+    fn button_groups_keep_uniform_padding_and_aligned_items() {
+        let mut test = PartTest::new(|vm| {
+            register_families(vm);
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabShell{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.apply_core(&ShellAction::SetModeling(false));
+        }
+        test.draw_sized(dvec2(1920.0, 900.0));
+        test.draw_sized(dvec2(1920.0, 900.0));
+
+        let vp = {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Viewport.tab())
+        };
+        let pm = vp.view(&test.cx, ids!(render_row.print_modes));
+        assert!(pm.visible(), "print_modes is visible in Print workflow");
+        let group = pm.area().rect(&test.cx);
+        let plate = pm.radio_button(&test.cx, ids!(pm_plate)).area().rect(&test.cx);
+        let tests = pm.radio_button(&test.cx, ids!(pm_tests)).area().rect(&test.cx);
+        let monitor = pm.radio_button(&test.cx, ids!(pm_monitor)).area().rect(&test.cx);
+        let mech = pm.radio_button(&test.cx, ids!(pm_mechanics)).area().rect(&test.cx);
+
+        assert!((group.size.y - 24.0).abs() < 0.5, "print_modes total height matches 24pt toolbar controls: {group:?}");
+        for (name, r) in [("Plate", plate), ("Test prints", tests), ("Monitor", monitor), ("Mechanics", mech)] {
+            assert!((r.size.y - 20.0).abs() < 0.5, "{name} height should be 20pt: {r:?}");
+            assert!((r.pos.y - group.pos.y - 2.0).abs() < 0.5, "{name} top padding should be 2pt (group={group:?}, item={r:?})");
+            assert!(((group.pos.y + group.size.y) - (r.pos.y + r.size.y) - 2.0).abs() < 0.5,
+                "{name} bottom padding should be 2pt (group={group:?}, item={r:?})");
+        }
+        let left_pad = plate.pos.x - group.pos.x;
+        let right_pad = (group.pos.x + group.size.x) - (mech.pos.x + mech.size.x);
+        assert!((left_pad - 2.0).abs() < 0.5, "left padding should be 2pt, got {left_pad}");
+        assert!((right_pad - 2.0).abs() < 0.5, "right padding should be 2pt, got {right_pad}");
+        let mech_gap = mech.pos.x - (monitor.pos.x + monitor.size.x);
+        assert!((mech_gap - 1.0).abs() < 0.5, "Mechanics spacing should match sibling 1pt gap, got {mech_gap}");
+
+        // Force panel wrapped button group fits its items cleanly with symmetric 2pt padding.
+        let mut force_test = PartTest::new(|vm| {
+            register_families(vm);
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabForcePanel{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        force_test.draw_sized(dvec2(520.0, 400.0));
+        let fields = force_test.root.view(&force_test.cx, ids!(body.fields));
+        let fg = fields.area().rect(&force_test.cx);
+        let first = fields.radio_button(&force_test.cx, ids!(f_vm)).area().rect(&force_test.cx);
+        let last = fields.radio_button(&force_test.cx, ids!(f_u)).area().rect(&force_test.cx);
+        assert!((first.pos.x - fg.pos.x - 2.0).abs() < 0.5, "Force group left pad = 2pt (fg={fg:?}, first={first:?})");
+        assert!(((fg.pos.x + fg.size.x) - (last.pos.x + last.size.x) - 2.0).abs() < 0.5,
+            "Force group right pad = 2pt without trailing empty fill (fg={fg:?}, last={last:?})");
+        assert!((first.pos.y - fg.pos.y - 2.0).abs() < 0.5, "Force group top pad = 2pt");
+        assert!(((fg.pos.y + fg.size.y) - (first.pos.y + first.size.y) - 2.0).abs() < 0.5, "Force group bottom pad = 2pt");
     }

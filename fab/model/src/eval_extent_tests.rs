@@ -73,7 +73,7 @@
             let mut render = vec![RenderMesh::default(); parts.len()];
             let rests: Vec<_> = shapes.iter().map(|s| Some(s.clone())).collect();
             let (n, layer) = (parts.len(), 0.2);
-            layout(&machine, &Rim::default(), false, DEFAULT_ARRANGE_GAP, &mut parts, &mut render, &BTreeMap::new(), &vec!["stack".to_string(); n], &BTreeMap::new(), &vec![None; n], &rests, &rests.iter().map(|r| r.as_ref().map(|(s, _)| s.clone())).collect::<Vec<_>>(), &[], layer, &mut |shape, key, m| extent_of(shape, key, m));
+            layout(&machine, &Rim::default(), false, DEFAULT_ARRANGE_GAP, true, &mut BTreeMap::new(), &mut parts, &mut render, &BTreeMap::new(), &vec!["stack".to_string(); n], &BTreeMap::new(), &vec![None; n], &rests, &rests.iter().map(|r| r.as_ref().map(|(s, _)| s.clone())).collect::<Vec<_>>(), &[], layer, &mut |shape, key, m| extent_of(shape, key, m));
             for (k, part) in parts.iter().enumerate().skip(1) {
                 assert!(machine::check_part(&machine, part).is_empty(), "no verdict before its proof");
                 part.prove_floor();
@@ -113,7 +113,7 @@
             let group = vec!["assembly".to_string(); 2];
             let fields = vec![None, None];
             let rests: Vec<_> = shapes.iter().map(|s| Some((*s).clone())).collect();
-            let (_, _, _, gaps, _) = layout(&machine, &Rim::default(), false, DEFAULT_ARRANGE_GAP, &mut parts, &mut render, &BTreeMap::new(), &group, &BTreeMap::new(), &fields, &rests, &rests.iter().map(|r| r.as_ref().map(|(s, _)| s.clone())).collect::<Vec<_>>(), &[], 0.2, &mut |shape, key, m| extent_of(shape, key, m));
+            let (_, _, _, gaps, _) = layout(&machine, &Rim::default(), false, DEFAULT_ARRANGE_GAP, true, &mut BTreeMap::new(), &mut parts, &mut render, &BTreeMap::new(), &group, &BTreeMap::new(), &fields, &rests, &rests.iter().map(|r| r.as_ref().map(|(s, _)| s.clone())).collect::<Vec<_>>(), &[], 0.2, &mut |shape, key, m| extent_of(shape, key, m));
             assert!(gaps.is_empty(), "a block's bottom closes: {gaps:?}");
             let (setter, other) = (rests_on, 1 - rests_on);
             assert_eq!(parts[setter].known_floor(), Some(0.0), "the lowest part is proven and rests on the bed");
@@ -167,7 +167,7 @@
             }).collect();
             let mut render = vec![RenderMesh::default(); 2];
             let rests: Vec<_> = shapes.iter().map(|s| Some(s.clone())).collect();
-            let (_, _, _, gaps, _) = layout(&machine, &Rim::default(), false, DEFAULT_ARRANGE_GAP, &mut parts, &mut render, &BTreeMap::new(), &vec!["assembly".to_string(); 2], &BTreeMap::new(), &[None, None], &rests, &rests.iter().map(|r| r.as_ref().map(|(s, _)| s.clone())).collect::<Vec<_>>(), &[], 0.2, &mut |shape, key, m| extent_of(shape, key, m));
+            let (_, _, _, gaps, _) = layout(&machine, &Rim::default(), false, DEFAULT_ARRANGE_GAP, true, &mut BTreeMap::new(), &mut parts, &mut render, &BTreeMap::new(), &vec!["assembly".to_string(); 2], &BTreeMap::new(), &[None, None], &rests, &rests.iter().map(|r| r.as_ref().map(|(s, _)| s.clone())).collect::<Vec<_>>(), &[], 0.2, &mut |shape, key, m| extent_of(shape, key, m));
             if sets {
                 let witness = |(shape, key): &(Arc<SdfShape>, [u8; 32])| bottom_of(shape, *key, &TO_PRINTER).unwrap();
                 let (b, block) = (witness(&shapes[0]), witness(&shapes[1]));

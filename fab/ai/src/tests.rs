@@ -4273,3 +4273,99 @@ fn fab_export_strict_blocks_open_mesh_with_witnesses() {
     assert!(!bytes[..5].eq_ignore_ascii_case(b"solid") && bytes.len() == 84 + 50 * u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn vertex_pick_bevel_and_reedit_flow() {
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+    s.rebuild().unwrap();
+    let h = head(&s);
+    let source = format!("{PRELUDE}let block = m.brep.box({{size: [20mm 20mm 20mm]}})\nobject(block)\n");
+    tool_ok(&mut s, "script", &[("request_id", "vb"), ("expected", &h), ("script", "vbevel.cad.splash"), ("source", &source)]);
+    let obj_id = s
+        .last
+        .as_ref()
+        .unwrap()
+        .plate
+        .parts
+        .iter()
+        .find(|p| p.object.starts_with("vbevel/"))
+        .map(|p| p.object.clone())
+        .unwrap();
+
+    // 1. Pick a corner vertex in "vertex" mode by model point near [10, 10, 10].
+    let r = s.call(
+        "select",
+        &args(&format!(r#"{{"set": {{"solid": "{obj_id}", "at": [9.8, 9.9, 9.8], "kind": "vertex"}}}}"#)),
+        None,
+    );
+    assert!(r.ok, "vertex pick failed: {}", r.text);
+    assert_eq!(s.picks.list.len(), 1);
+    let p0 = &s.picks.list[0];
+    assert_eq!(p0.kind, crate::picks::Kind::Vertex);
+    assert_eq!(p0.selector.as_deref(), Some("m.vertex(block.front, block.right, block.top)"));
+    assert_eq!(p0.outline.len(), 3, "corner vertex highlights 3 incident edge ticks");
+    let (vat, vdir) = p0.at.expect("snapped exact corner position & outward dir");
+    assert!((vat[0] - 10.0).abs() < 1e-4 && (vat[1] - 10.0).abs() < 1e-4 && (vat[2] - 10.0).abs() < 1e-4, "snapped to exact vertex: {vat:?}");
+    assert!(vdir[0] > 0.5 && vdir[1] > 0.5 && vdir[2] > 0.5, "outward corner bisector: {vdir:?}");
+
+    // 2. Add a second corner vertex by selector and verify bidirectional EdgeBevelPlan.
+    let r = s.call(
+        "select",
+        &args(&format!(r#"{{"add": {{"solid": "{obj_id}", "select": "m.vertex(block.front, block.left, block.top)"}}}}"#)),
+        None,
+    );
+    assert!(r.ok, "second vertex pick failed: {}", r.text);
+    assert_eq!(s.picks.list.len(), 2);
+    let eb = s.edge_bevel_plan(&[]).expect("edge_bevel_plan on 2 vertices");
+    assert!(eb.chamfer.is_some(), "vertices support both Round and Chamfer");
+    assert!(eb.existing.is_none());
+
+    // 3. Commit Round (3 mm) on both corners and verify script + watertight B-rep + 8 faces.
+    let commit = s.commit(crate::round::TOOL, eb.round.template.changes(3.0));
+    assert!(commit.ok, "commit vertex round failed: {}", commit.text);
+    let src_after = s.model.source("vbevel.cad.splash").unwrap().to_string();
+    assert!(
+        src_after.contains("m.brep.fillet(block_box, 3mm, {vertices: [m.vertex(block_box.front, block_box.right, block_box.top) m.vertex(block_box.front, block_box.left, block_box.top)]})"),
+        "unexpected script after vertex round:\n{src_after}"
+    );
+    let body = s.exact_body(&obj_id).unwrap().unwrap();
+    assert_eq!(body.faces.len(), 8, "2 rounded corners -> 8 faces");
+
+    // 4. Re-select the beveled corner face in "vertex" mode and verify it re-opens as editable bevel.
+    let corner_face = body
+        .faces
+        .iter()
+        .find(|f| f.kind == "sphere" && f.at[0] > 0.0)
+        .expect("spherical rounded corner face present");
+    let hit = crate::picks::ViewHit {
+        object: obj_id.clone(),
+        on: obj_id.clone(),
+        at: corner_face.at,
+        normal: [1.0, 1.0, 1.0],
+        dir: [-1.0, -1.0, -1.0],
+        depth: 10.0,
+        pixel: 0.2,
+    };
+    let r = s.view_pick(crate::picks::ViewPick::Point {
+        hit: Some(hit),
+        kind: "vertex".into(),
+        gesture: crate::picks::Gesture::Click { add: false },
+    });
+    assert!(r.ok, "re-selecting beveled corner in vertex mode failed: {}", r.text);
+    assert_eq!(s.picks.list.len(), 1);
+    assert!(s.picks.list[0].editable_bevel, "beveled corner must be marked editable_bevel");
+    let re = s.edge_bevel_plan(&[]).expect("edge_bevel_plan on re-selected beveled corner");
+    let Some(crate::round::ExistingBevel::Statement { bevel, chamfer }) = re.existing else {
+        panic!("expected ExistingBevel::Statement, got {:?}", re.existing);
+    };
+    assert!(!chamfer, "currently a fillet");
+    assert!(bevel.vertices_expr.is_some(), "CommittedBevel captured vertices_expr");
+
+    // 5. Switch the committed vertex fillet to a 4 mm Chamfer in place!
+    let sw = s.commit(crate::round::TOOL, bevel.switch_template(true).changes(4.0));
+    assert!(sw.ok, "switching vertex fillet to chamfer failed: {}", sw.text);
+    let src_ch = s.model.source("vbevel.cad.splash").unwrap().to_string();
+    assert!(src_ch.contains("m.brep.chamfer(block_box, 4mm, {vertices:"), "switched to chamfer:\n{src_ch}");
+    let body_ch = s.exact_body(&obj_id).unwrap().unwrap();
+    assert_eq!(body_ch.faces.len(), 8, "2 chamfered corners -> 8 faces");
+}

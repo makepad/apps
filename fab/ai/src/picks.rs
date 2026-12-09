@@ -58,6 +58,8 @@ pub enum Kind {
     Edge,
     /// An exact part's edge and the edges continuing it tangent.
     Chain,
+    /// An exact part's corner vertex: where three or more sharp edges meet.
+    Vertex,
 }
 
 impl Kind {
@@ -72,10 +74,11 @@ impl Kind {
             Kind::Face => "face",
             Kind::Edge => "edge",
             Kind::Chain => "chain",
+            Kind::Vertex => "vertex",
         }
     }
     fn parse(t: &str) -> Option<Kind> {
-        [Kind::Edit, Kind::Crease, Kind::Edges, Kind::Spot, Kind::Feature, Kind::Body, Kind::Face, Kind::Edge, Kind::Chain].into_iter().find(|k| k.name() == t)
+        [Kind::Edit, Kind::Crease, Kind::Edges, Kind::Spot, Kind::Feature, Kind::Body, Kind::Face, Kind::Edge, Kind::Chain, Kind::Vertex].into_iter().find(|k| k.name() == t)
     }
 }
 
@@ -95,6 +98,8 @@ pub enum WrittenNames {
     Face(makepad_csg_graph::edges::FaceName),
     /// `m.edge(a, b)`: its two faces, the point near it, the chain.
     Edge([makepad_csg_graph::edges::FaceName; 2], Option<P3>, bool),
+    /// `m.vertex(f1, f2, f3)`: its meeting faces and optional disambiguating point.
+    Vertex(Vec<makepad_csg_graph::edges::FaceName>, Option<P3>),
 }
 
 impl Written {
@@ -119,6 +124,7 @@ impl Written {
                 origins(a, &mut keys);
                 origins(c, &mut keys);
             }
+            WrittenNames::Vertex(fs, _) => fs.iter().for_each(|f| origins(f, &mut keys)),
         }
         let parts: std::collections::HashMap<_, _> = keys.into_iter().filter_map(|k| Some((k, b.parts.get(&k)?.clone()))).collect();
         let sides = parts.keys().filter_map(|k| Some((*k, b.sides.get(k)?.clone()))).collect();
@@ -144,16 +150,23 @@ impl Written {
                 pair.sort();
                 inspect::edge_text(&pair[0], &pair[1], *near, *chain)
             }
+            WrittenNames::Vertex(fs, near) => {
+                let mut names: Vec<String> = fs.iter().map(|f| inspect::written(f, &parts, &sides)).collect();
+                names.sort();
+                names.dedup();
+                inspect::vertex_text(&names, *near)
+            }
         })
     }
 }
 
-/// An exact part's face or edge as a script names it, and how a pick finds it again after a
-/// build: a face's name (`b.top`), or the names of an edge's two faces.
+/// An exact part's face, edge or corner vertex as a script names it, and how a pick finds it
+/// again after a build: a face's name (`b.top`), an edge's two faces, or a vertex's meeting faces.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Named {
     Face(String),
     Edge([String; 2]),
+    Vertex(Vec<String>),
 }
 
 /// One pick.
@@ -341,30 +354,90 @@ fn exact_feature(b: &fab_model::eval::ExactBody, face: u32, on: &str) -> Option<
     })
 }
 
-/// A selector as `fab.exact` writes it: a face's name (`b.top`), or `m.edge(a, b)` with its
-/// options (`{near: [x y z] chain: true}`): the names, the chain, the point near.
+/// A selector as `fab.exact` writes it: a face's name (`b.top`), `m.edge(a, b)`, or
+/// `m.vertex(a, b, c)` with options (`{near: [x y z] chain: true}`): the names, the chain, the point near.
 fn parse_selector(text: &str) -> Result<(Named, bool, Option<P3>), String> {
+    let parse_near = |options: &str| -> Result<Option<P3>, String> {
+        match options.find("near:") {
+            Some(i) => {
+                let rest = &options[i + 5..];
+                let open = rest.find('[').ok_or("`near:` is a point: [x y z]")?;
+                let close = rest.find(']').ok_or("`near:` is a point: [x y z]")?;
+                let xs: Vec<f64> = rest[open + 1..close].split(|c: char| c == ',' || c.is_whitespace()).filter(|x| !x.is_empty()).map(|x| x.trim_end_matches("mm").parse::<f64>()).collect::<Result<_, _>>().map_err(|_| "`near:` is a point: [x y z] in mm")?;
+                match xs[..] {
+                    [x, y, z] => Ok(Some([x, y, z])),
+                    _ => Err("`near:` is a point: [x y z]".into()),
+                }
+            }
+            None => Ok(None),
+        }
+    };
+    fn split_args(inner: &str) -> Vec<&str> {
+        let (mut args, mut depth, mut from) = (Vec::new(), 0i32, 0);
+        for (i, c) in inner.char_indices() {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    args.push(inner[from..i].trim());
+                    from = i + 1;
+                }
+                _ => {}
+            }
+        }
+        args.push(inner[from..].trim());
+        args
+    }
     let t = text.trim();
+    if let Some(inner) = t.strip_prefix("m.vertex(").and_then(|r| r.strip_suffix(')')) {
+        let args = split_args(inner);
+        let mut faces: Vec<String> = Vec::new();
+        let mut options = "";
+        for a in args {
+            if a.is_empty() {
+                continue;
+            }
+            if a.starts_with('{') {
+                options = a;
+            } else if let Some(list) = a.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+                let (mut cur, mut depth, mut from) = (Vec::new(), 0i32, 0);
+                for (i, c) in list.char_indices() {
+                    match c {
+                        '(' | '[' | '{' => depth += 1,
+                        ')' | ']' | '}' => depth -= 1,
+                        ch if depth == 0 && (ch == ',' || ch.is_whitespace()) => {
+                            let part = list[from..i].trim();
+                            if !part.is_empty() {
+                                cur.push(part.to_string());
+                            }
+                            from = i + 1;
+                        }
+                        _ => {}
+                    }
+                }
+                let tail = list[from..].trim();
+                if !tail.is_empty() {
+                    cur.push(tail.to_string());
+                }
+                faces.extend(cur);
+            } else {
+                faces.push(a.to_string());
+            }
+        }
+        if faces.len() < 3 {
+            return Err(format!("`m.vertex(a, b, c)` names at least three faces: `{t}`"));
+        }
+        faces.sort();
+        faces.dedup();
+        return Ok((Named::Vertex(faces), false, parse_near(options)?));
+    }
     let Some(inner) = t.strip_prefix("m.edge(").and_then(|r| r.strip_suffix(')')) else {
         if t.is_empty() || t.contains(char::is_whitespace) && !t.contains('(') {
-            return Err(format!("'select' is a face's name (`b.top`) or `m.edge(a, b)`, not `{t}`"));
+            return Err(format!("'select' is a face's name (`b.top`), `m.edge(a, b)` or `m.vertex(a, b, c)`, not `{t}`"));
         }
         return Ok((Named::Face(t.to_string()), false, None));
     };
-    // the arguments at the top level
-    let (mut args, mut depth, mut from) = (Vec::new(), 0i32, 0);
-    for (i, c) in inner.char_indices() {
-        match c {
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth -= 1,
-            ',' if depth == 0 => {
-                args.push(inner[from..i].trim());
-                from = i + 1;
-            }
-            _ => {}
-        }
-    }
-    args.push(inner[from..].trim());
+    let args = split_args(inner);
     let (a, b) = match args[..] {
         [a, b] | [a, b, _] if !a.is_empty() && !b.is_empty() => (a, b),
         _ => return Err(format!("`m.edge(a, b)` names two faces: `{t}`")),
@@ -373,20 +446,7 @@ fn parse_selector(text: &str) -> Result<(Named, bool, Option<P3>), String> {
     pair.sort();
     let options = args.get(2).copied().unwrap_or("");
     let chain = options.split(|c: char| c == ',' || c == '{' || c == '}' || c.is_whitespace()).collect::<Vec<_>>().windows(2).any(|w| w[0] == "chain:" && w[1] == "true");
-    let near = match options.find("near:") {
-        Some(i) => {
-            let rest = &options[i + 5..];
-            let open = rest.find('[').ok_or("`near:` is a point: [x y z]")?;
-            let close = rest.find(']').ok_or("`near:` is a point: [x y z]")?;
-            let xs: Vec<f64> = rest[open + 1..close].split(|c: char| c == ',' || c.is_whitespace()).filter(|x| !x.is_empty()).map(|x| x.trim_end_matches("mm").parse::<f64>()).collect::<Result<_, _>>().map_err(|_| "`near:` is a point: [x y z] in mm")?;
-            match xs[..] {
-                [x, y, z] => Some([x, y, z]),
-                _ => return Err("`near:` is a point: [x y z]".into()),
-            }
-        }
-        None => None,
-    };
-    Ok((Named::Edge(pair), chain, near))
+    Ok((Named::Edge(pair), chain, parse_near(options)?))
 }
 
 /// How far `p` is from a polyline.
@@ -759,9 +819,9 @@ impl Session {
                 vec![format!("`{}`{}{}", first.short, statement(&first), values(&first))],
                 format!("The whole printed object `{}` ({}{}).{}", first.short, first.builder, size(&first), wall_words),
             ),
-            Kind::Face | Kind::Edge | Kind::Chain => {
-                let (label, write, what, (selector, written), outline, editable_bevel) = self.describe_exact(want, &first, want.at)?;
-                return Ok(Pick { id: String::new(), kind: want.kind, object, on: want.on.clone(), solids, at, bounds: first.bounds, label, write, what: format!("{what}{wall_words}"), selector: Some(selector), written, named: want.named.clone(), outline, tint, tick, editable_bevel });
+            Kind::Face | Kind::Edge | Kind::Chain | Kind::Vertex => {
+                let (label, write, what, (selector, written), outline, editable_bevel, exact_at) = self.describe_exact(want, &first, want.at)?;
+                return Ok(Pick { id: String::new(), kind: want.kind, object, on: want.on.clone(), solids, at: exact_at.or(at), bounds: first.bounds, label, write, what: format!("{what}{wall_words}"), selector: Some(selector), written, named: want.named.clone(), outline, tint, tick, editable_bevel });
             }
         };
         // On an exact solid, also outline Feature and Body picks so hovering/clicking in Feature
@@ -830,6 +890,7 @@ impl Session {
             let feature = self.feature_at(hit.part, &hit.object, hit.point, tol);
             return Ok(Some(match (kind, feature) {
                 (Some(Kind::Spot), f) => want(Kind::Spot, vec![f.unwrap_or(hit.object.clone())]),
+                (Some(Kind::Vertex), _) => return Err("corner vertices are picked on exact (m.brep) parts".into()),
                 (Some(Kind::Crease | Kind::Edges | Kind::Edge | Kind::Chain), _) => return Err("creases and edges are picked on parts drawn from their field or exact (m.brep) parts; on this part pick a feature or a spot".into()),
                 (_, Some(f)) => want(Kind::Feature, vec![f]),
                 (_, None) => body,
@@ -846,6 +907,7 @@ impl Session {
         // A field part has no faces: a face is the edit there, an edge the crease or its own edges.
         Ok(Some(match kind {
             Some(Kind::Spot) => want(Kind::Spot, vec![winner]),
+            Some(Kind::Vertex) => return Err("corner vertices are picked on exact (m.brep) parts".into()),
             Some(Kind::Edit | Kind::Feature | Kind::Face) => want(Kind::Edit, vec![winner]),
             Some(Kind::Edges) => want(Kind::Edges, vec![winner]),
             Some(Kind::Crease) => match crease {
@@ -933,6 +995,38 @@ impl Session {
             Some(Kind::Body) => None,
             Some(Kind::Edit | Kind::Feature) => at.face.and_then(|f| exact_feature(&b, f, on)).map(|f| Want { kind: Kind::Feature, on: on.to_string(), solids: vec![f], at: Some(p), named: None }),
             Some(Kind::Face) => face.and_then(|f| want(Kind::Face, Named::Face(f))),
+            Some(Kind::Vertex) => {
+                // Re-selecting an already-beveled corner face in Vertex mode re-opens its bevel gizmo.
+                let hit_corner_bevel = hit_bevel_face.is_some_and(|fid| {
+                    b.faces
+                        .iter()
+                        .find(|f| f.id == fid)
+                        .is_some_and(|f| f.names.iter().any(|n| matches!(n.role, makepad_csg_graph::edges::Role::Corner(..))))
+                });
+                if hit_corner_bevel {
+                    face.and_then(|f| want(Kind::Face, Named::Face(f)))
+                } else {
+                    let v_reach = 4.0 * tol;
+                    let verts = inspect::exact_vertices(&b);
+                    let best = verts
+                        .iter()
+                        .filter_map(|v| {
+                            let d = dot(sub(v.at, p), sub(v.at, p)).sqrt();
+                            (d <= v_reach).then_some((v, d))
+                        })
+                        .min_by(|a, c| a.1.total_cmp(&c.1));
+                    match best.and_then(|(v, _)| inspect::vertex_faces(&b, v).map(|fs| (v.at, fs))) {
+                        Some((vat, fs)) => Some(Want {
+                            kind: Kind::Vertex,
+                            on: on.to_string(),
+                            solids: vec![object.to_string()],
+                            at: Some(vat),
+                            named: Some(Named::Vertex(fs)),
+                        }),
+                        None => return Err(format!("no corner vertex within {} pixels: point nearer a corner", 4.0 * NEAR_PX)),
+                    }
+                }
+            }
             Some(Kind::Chain) => match edge {
                 Some(pair) => want(Kind::Chain, Named::Edge(pair)),
                 None => return Err(format!("no edge within {} pixels: point nearer an edge", 3.0 * NEAR_PX)),
@@ -983,10 +1077,11 @@ impl Session {
         })
     }
 
-    /// An exact pick (face, edge or chain) found by its names on this build: what to write, what it
-    /// is, its selector (as text and as names), outline, and whether it is an editable bevel face.
+    /// An exact pick (face, edge, chain or vertex) found by its names on this build: what to write,
+    /// what it is, its selector (as text and as names), outline, whether it is an editable bevel
+    /// face, and an optional snapped exact `(point, normal)` override (used for corner vertices).
     /// `at`: where it was pointed at (it chooses among an edge's pieces).
-    fn describe_exact(&mut self, want: &Want, first: &Facts, at: Option<P3>) -> Result<(String, Vec<String>, String, (String, Option<Written>), Vec<Vec<P3>>, bool), String> {
+    fn describe_exact(&mut self, want: &Want, first: &Facts, at: Option<P3>) -> Result<(String, Vec<String>, String, (String, Option<Written>), Vec<Vec<P3>>, bool, Option<(P3, P3)>), String> {
         let b = self.exact_body(&want.on)?.ok_or_else(|| format!("`{}` is no longer an exact solid", short(&want.on)))?;
         let named = want.named.clone().ok_or("an exact pick without its names")?;
         let statement = |f: &Facts| f.statement.as_ref().map_or(String::new(), |(place, text)| format!(" at {place} `{text}`"));
@@ -1031,7 +1126,7 @@ impl Session {
                     }
                     None => name.clone(),
                 };
-                Ok((label, write, what, (name, written), outline, bevel_info.is_some()))
+                Ok((label, write, what, (name, written), outline, bevel_info.is_some(), None))
             }
             Named::Edge(pair) => {
                 let pieces = inspect::edges_between(&b, &pair[0], &pair[1]);
@@ -1067,7 +1162,37 @@ impl Session {
                 };
                 let named = |text: &str| edge.faces.iter().find_map(|f| inspect::face_named(&b, *f, text)).cloned();
                 let written = named(&pair[0]).zip(named(&pair[1])).map(|(a, c)| Written::new(&b, WrittenNames::Edge([a, c], inspect::edge_near(&b, [pair[0].as_str(), pair[1].as_str()], edge), chain)));
-                Ok((pair.join(", "), write, what, (selector, written), outline, false))
+                Ok((pair.join(", "), write, what, (selector, written), outline, false, None))
+            }
+            Named::Vertex(faces) => {
+                let matches = inspect::vertices_at_faces(&b, &faces);
+                let d = |v: &inspect::ExactVertex| at.map_or(0.0, |p| dot(sub(v.at, p), sub(v.at, p)));
+                let Some(vertex) = matches.into_iter().min_by(|x, y| d(x).total_cmp(&d(y))) else {
+                    return Err(format!("faces ({}) no longer meet at a corner on `{}`", faces.join(", "), short(&want.on)));
+                };
+                let selector = inspect::vertex_selector(&b, &faces, &vertex);
+                let outline = inspect::vertex_outline(&b, &vertex);
+                let comes = vertex.faces.first().map_or(String::new(), |f| feature_words(self, *f));
+                let shape = if vertex.all_convex {
+                    format!("convex corner of {} edges (shortest {:.1} mm)", vertex.edges.len(), vertex.min_edge_len)
+                } else {
+                    format!("concave corner of {} edges", vertex.edges.len())
+                };
+                let write = vec![format!(
+                    "`{selector}`: a corner vertex of {of}{comes}. Round or chamfer it with `m.brep.fillet(<part>, <radius>, {{vertices: {selector}}})` or `m.brep.chamfer`"
+                )];
+                let what = format!("The corner vertex where {} meet on `{}`: {shape}.", faces.join(", "), short(&want.on));
+                let face_names: Option<Vec<makepad_csg_graph::edges::FaceName>> = faces
+                    .iter()
+                    .map(|nm| vertex.faces.iter().find_map(|&fid| inspect::face_named(&b, fid, nm)).cloned())
+                    .collect();
+                let written = face_names.map(|fs| Written::new(&b, WrittenNames::Vertex(fs, inspect::vertex_near(&b, &faces, &vertex))));
+                let label = if faces.len() <= 3 {
+                    faces.join(", ")
+                } else {
+                    format!("corner ({} faces)", faces.len())
+                };
+                Ok((label, write, what, (selector, written), outline, false, Some((vertex.at, vertex.dir))))
             }
         }
     }
@@ -1160,6 +1285,20 @@ impl Session {
                     }
                     rows.push(row(Kind::Edge, Named::Edge(pair)));
                 }
+                if let Some((vat, fs)) = inspect::exact_vertices(&b)
+                    .iter()
+                    .filter_map(|v| {
+                        let d = dot(sub(v.at, at_point), sub(v.at, at_point)).sqrt();
+                        (d <= 4.0 * tol).then_some((v, d))
+                    })
+                    .min_by(|a, c| a.1.total_cmp(&c.1))
+                    .and_then(|(v, _)| inspect::vertex_faces(&b, v).map(|fs| (v.at, fs)))
+                {
+                    rows.push((
+                        Want { on: on.to_string(), kind: Kind::Vertex, solids: vec![object.to_string()], at: Some(vat), named: Some(Named::Vertex(fs)) },
+                        depth,
+                    ));
+                }
                 if on != object {
                     if let Some(id) = at.face.and_then(|f| exact_feature(&b, f, on)) {
                         rows.push((Want { kind: Kind::Feature, on: on.into(), solids: vec![id], at: Some(at_point), named: None }, depth));
@@ -1222,7 +1361,7 @@ impl Session {
                     _ => return Err("a pick object names its 'solid' (or 'solids' for a crease)".into()),
                 };
                 let kind = match str_arg(v, "kind") {
-                    Some(k) => Some(Kind::parse(k).ok_or_else(|| format!("'kind' is one of edit, crease, edges, spot, feature, body, face, edge, chain; not '{k}'"))?),
+                    Some(k) => Some(Kind::parse(k).ok_or_else(|| format!("'kind' is one of edit, crease, edges, spot, feature, body, face, edge, chain, vertex; not '{k}'"))?),
                     None => None,
                 };
                 let first = self.facts(solids.first().ok_or("a pick needs a solid")?)?;
@@ -1230,13 +1369,14 @@ impl Session {
                     Some(step) => self.pick_step(&first.object, step.as_str().ok_or("'on' names a step of the printed object")?)?,
                     None => first.object.clone(),
                 };
-                // an exact part's face or edge by what a script writes for it
+                // an exact part's face, edge or vertex by what a script writes for it
                 if let Some(text) = str_arg(v, "select") {
                     let (named, chain, near) = parse_selector(text)?;
                     let kind = match (&named, kind) {
                         (Named::Face(_), None | Some(Kind::Face)) => Kind::Face,
                         (Named::Edge(_), None) => if chain { Kind::Chain } else { Kind::Edge },
                         (Named::Edge(_), Some(k @ (Kind::Edge | Kind::Chain))) => k,
+                        (Named::Vertex(_), None | Some(Kind::Vertex)) => Kind::Vertex,
                         (_, Some(k)) => return Err(format!("'select' `{text}` is not a {}", k.name())),
                     };
                     return Ok(Want { kind, on, solids: vec![first.object], at: near.or(at), named: Some(named) });
@@ -1250,8 +1390,8 @@ impl Session {
                 if (kind == Kind::Crease) != (solids.len() == 2) {
                     return Err("a crease names two solids, every other pick one".into());
                 }
-                if matches!(kind, Kind::Face | Kind::Edge | Kind::Chain) || (!view_row && at.is_some() && v.get("on").is_some() && matches!(kind, Kind::Feature | Kind::Edit)) {
-                    let p = at.ok_or("a face, edge or chain is named by 'select' (as fab.exact writes it), or pointed at with 'at'")?;
+                if matches!(kind, Kind::Face | Kind::Edge | Kind::Chain | Kind::Vertex) || (!view_row && at.is_some() && v.get("on").is_some() && matches!(kind, Kind::Feature | Kind::Edit)) {
+                    let p = at.ok_or("a face, edge, chain or vertex is named by 'select' (as fab.exact writes it), or pointed at with 'at'")?;
                     // a point the AI names has no pixel: an edge within a millimetre
                     return self.exact_want(&first.object, &on, p, Some(kind), 1.0 / 3.0)?.ok_or_else(|| format!("`{}` is not an exact part with named faces: pick a feature or a spot", short(&on)));
                 }
@@ -1356,6 +1496,12 @@ impl Session {
         Some(match named {
             Named::Face(t) => Named::Face(rename(t)),
             Named::Edge([a, b]) => Named::Edge([rename(a), rename(b)]),
+            Named::Vertex(fs) => {
+                let mut out: Vec<String> = fs.iter().map(|t| rename(t)).collect();
+                out.sort();
+                out.dedup();
+                Named::Vertex(out)
+            }
         })
     }
 
@@ -1396,6 +1542,11 @@ impl Session {
                     }
                     if let Some((p, d)) = pick.tick {
                         f.push(("tick", arr([arr(p.iter().map(|x| n(*x))), arr(d.iter().map(|x| n(*x)))])));
+                    }
+                    if pick.kind == Kind::Vertex {
+                        if let Some((p, _)) = pick.at {
+                            f.push(("vertex_at", arr(p.iter().map(|x| n(*x)))));
+                        }
                     }
                     obj(f)
                 }
@@ -1527,7 +1678,7 @@ impl Session {
         }
         let kind = match str_arg(args, "kind") {
             None | Some("any") => None,
-            Some(k) => Some(Kind::parse(k).ok_or_else(|| format!("'kind' is any, edit, crease, edges, spot, feature, body, face, edge or chain; not '{k}'"))?),
+            Some(k) => Some(Kind::parse(k).ok_or_else(|| format!("'kind' is any, edit, crease, edges, spot, feature, body, face, edge, chain or vertex; not '{k}'"))?),
         };
         let adding = args.get("add").and_then(Value::as_bool) == Some(true);
         // The view's ray, or a pixel of a render's view.

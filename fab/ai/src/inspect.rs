@@ -591,6 +591,192 @@ pub(crate) fn edge_text(a: &str, c: &str, near: Option<[f64; 3]>, chain: bool) -
     if options.is_empty() { format!("m.edge({a}, {c})") } else { format!("m.edge({a}, {c}, {{{}}})", options.join(" ")) }
 }
 
+/// A corner vertex of an exact body derived from clustering sharp edge endpoints.
+#[derive(Clone, Debug)]
+pub(crate) struct ExactVertex {
+    pub at: [f64; 3],
+    pub edges: Vec<u32>,
+    pub faces: Vec<u32>,
+    pub all_convex: bool,
+    pub dir: [f64; 3],
+    pub min_edge_len: f64,
+}
+
+fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+fn unit3(v: [f64; 3]) -> Option<[f64; 3]> {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    (l > 1e-12 && l.is_finite()).then(|| [v[0] / l, v[1] / l, v[2] / l])
+}
+
+/// All corner vertices on `b` where 3 or more sharp edges meet.
+pub(crate) fn exact_vertices(b: &fab_model::eval::ExactBody) -> Vec<ExactVertex> {
+    const CLUSTER_TOL: f64 = 1e-3;
+    let mut clusters: Vec<([f64; 3], Vec<(usize, bool)>)> = Vec::new();
+    for (ei, e) in b.edges.iter().enumerate() {
+        if e.smooth || e.size < 1e-6 || e.points.len() < 2 {
+            continue;
+        }
+        let start = e.points[0];
+        let end = e.points[e.points.len() - 1];
+        if dist3(start, end) < CLUSTER_TOL {
+            continue;
+        }
+        for (at_end, pt) in [(false, start), (true, end)] {
+            if let Some(c) = clusters.iter_mut().find(|(pos, _)| dist3(*pos, pt) <= CLUSTER_TOL) {
+                c.1.push((ei, at_end));
+            } else {
+                clusters.push((pt, vec![(ei, at_end)]));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (pos, refs) in clusters {
+        if refs.len() < 3 {
+            continue;
+        }
+        let mut edges = Vec::with_capacity(refs.len());
+        let mut faces: Vec<u32> = Vec::new();
+        let mut all_convex = true;
+        let mut min_edge_len = f64::MAX;
+        let mut sum_out = [0.0; 3];
+        for (ei, at_end) in refs {
+            let e = &b.edges[ei];
+            edges.push(e.id);
+            all_convex &= e.convex;
+            min_edge_len = min_edge_len.min(e.size);
+            for &fid in &e.faces {
+                if !faces.contains(&fid) {
+                    faces.push(fid);
+                }
+            }
+            let n = e.points.len();
+            let dir = if !at_end {
+                if e.kind == "line" || n < 3 {
+                    unit3([e.points[1][0] - e.points[0][0], e.points[1][1] - e.points[0][1], e.points[1][2] - e.points[0][2]])
+                } else {
+                    unit3([0, 1, 2].map(|k| -3.0 * e.points[0][k] + 4.0 * e.points[1][k] - e.points[2][k]))
+                        .or_else(|| unit3([0, 1, 2].map(|k| e.points[1][k] - e.points[0][k])))
+                }
+            } else if e.kind == "line" || n < 3 {
+                unit3([e.points[n - 2][0] - e.points[n - 1][0], e.points[n - 2][1] - e.points[n - 1][1], e.points[n - 2][2] - e.points[n - 1][2]])
+            } else {
+                unit3([0, 1, 2].map(|k| -3.0 * e.points[n - 1][k] + 4.0 * e.points[n - 2][k] - e.points[n - 3][k]))
+                    .or_else(|| unit3([0, 1, 2].map(|k| e.points[n - 2][k] - e.points[n - 1][k])))
+            };
+            if let Some(u) = dir {
+                for k in 0..3 {
+                    sum_out[k] -= u[k];
+                }
+            }
+        }
+        let normal_sum = faces.iter().fold([0.0; 3], |mut acc, &fid| {
+            if let Some(nm) = b.faces.iter().find(|f| f.id == fid).and_then(|f| f.normal) {
+                for k in 0..3 {
+                    acc[k] += nm[k];
+                }
+            }
+            acc
+        });
+        let dir = unit3(sum_out).or_else(|| unit3(normal_sum)).unwrap_or([0.0, 1.0, 0.0]);
+        out.push(ExactVertex {
+            at: pos,
+            edges,
+            faces,
+            all_convex,
+            dir,
+            min_edge_len: if min_edge_len.is_finite() { min_edge_len } else { 10.0 },
+        });
+    }
+    out
+}
+
+/// The sorted writable face names meeting at corner vertex `v` (`>= 3` names).
+pub(crate) fn vertex_faces(b: &fab_model::eval::ExactBody, v: &ExactVertex) -> Option<Vec<String>> {
+    let mut names: Vec<String> = v.faces.iter().filter_map(|&fid| face_pick(b, fid)).collect();
+    names.sort();
+    names.dedup();
+    (names.len() >= 3).then_some(names)
+}
+
+/// Every corner vertex of `b` where faces carrying all of `names` meet.
+pub(crate) fn vertices_at_faces(b: &fab_model::eval::ExactBody, names: &[String]) -> Vec<ExactVertex> {
+    if names.len() < 3 {
+        return Vec::new();
+    }
+    exact_vertices(b)
+        .into_iter()
+        .filter(|v| names.iter().all(|nm| v.faces.iter().any(|&fid| face_holds(b, fid, nm))))
+        .collect()
+}
+
+/// Disambiguating point when the same face set meets at more than one corner vertex.
+pub(crate) fn vertex_near(b: &fab_model::eval::ExactBody, faces: &[String], v: &ExactVertex) -> Option<[f64; 3]> {
+    (vertices_at_faces(b, faces).len() > 1).then_some(v.at)
+}
+
+/// `m.vertex(f1, f2, f3)` (or `m.vertex([f1 f2 f3 f4 ...])`) with optional `{near: [..]}`.
+pub(crate) fn vertex_text(faces: &[String], near: Option<[f64; 3]>) -> String {
+    let near = near.map(|at| format!("{{near: {}}}", makepad_script::syntax::write::list(at.map(|v| format!("{v:.2}mm")))));
+    if faces.len() <= 4 {
+        match near {
+            Some(opt) => format!("m.vertex({}, {opt})", faces.join(", ")),
+            None => format!("m.vertex({})", faces.join(", ")),
+        }
+    } else {
+        match near {
+            Some(opt) => format!("m.vertex([{}], {opt})", faces.join(" ")),
+            None => format!("m.vertex([{}])", faces.join(" ")),
+        }
+    }
+}
+
+/// Selector for corner vertex `v` named by `faces`.
+pub(crate) fn vertex_selector(b: &fab_model::eval::ExactBody, faces: &[String], v: &ExactVertex) -> String {
+    vertex_text(faces, vertex_near(b, faces, v))
+}
+
+/// Short corner highlight ticks along each incident edge leaving `v.at`.
+pub(crate) fn vertex_outline(b: &fab_model::eval::ExactBody, v: &ExactVertex) -> Vec<Vec<[f64; 3]>> {
+    let mut lines = Vec::new();
+    for &eid in &v.edges {
+        let Some(e) = b.edges.iter().find(|x| x.id == eid) else { continue };
+        if e.points.len() < 2 {
+            continue;
+        }
+        let mut pts = e.points.clone();
+        if dist3(pts[pts.len() - 1], v.at) < dist3(pts[0], v.at) {
+            pts.reverse();
+        }
+        let tick_len = (0.22 * e.size).clamp(0.5, 4.0).min(0.45 * e.size);
+        let mut tick = vec![pts[0]];
+        let mut acc = 0.0;
+        for w in pts.windows(2) {
+            let seg = dist3(w[0], w[1]);
+            if seg < 1e-12 {
+                continue;
+            }
+            if acc + seg >= tick_len {
+                let t = ((tick_len - acc) / seg).clamp(0.0, 1.0);
+                tick.push([
+                    w[0][0] + (w[1][0] - w[0][0]) * t,
+                    w[0][1] + (w[1][1] - w[0][1]) * t,
+                    w[0][2] + (w[1][2] - w[0][2]) * t,
+                ]);
+                break;
+            }
+            tick.push(w[1]);
+            acc += seg;
+        }
+        if tick.len() >= 2 {
+            lines.push(tick);
+        }
+    }
+    lines
+}
+
 /// Why an edit by the name `name` face `face` holds must not be made: the name comes from a part
 /// the body holds more than once (a part and its anonymous mirror, two equal unplaced boxes), so
 /// it names every copy's face and an edit by it could land on another copy. None: the name is

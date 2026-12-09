@@ -19,9 +19,56 @@ const MIN_DRAG_MM: f64 = 1.0;
 /// Far reach (mm) when dragging past the horizon over a bounded bed.
 const PAST_THE_BED: f64 = 1e6;
 
+/// Creation workflow for 3D Box primitives (mirrors sketch `RectMode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrimBoxMode {
+    #[default]
+    Corner,
+    Center,
+    ThreePoint,
+}
+
+/// Creation workflow for radial 3D primitives (Cylinder, Cone, Sphere, Torus, Loft, Sweep, Revolve;
+/// mirrors sketch `CircleMode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrimRadialMode {
+    #[default]
+    Center,
+    TwoPoint,
+    ThreePoint,
+}
+
+/// Second phase of 2-step 3D primitive placement (`pick_height == true`):
+/// base footprint is locked and vertical pointer movement pulls the 3D height live.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeightPhase {
+    pub center: [f64; 2],
+    pub plane: Option<SketchPlane>,
+    pub z: f64,
+    pub on_surface: bool,
+    pub width: f64,
+    pub depth: f64,
+    pub radius: f64,
+    pub height: f64,
+    pub default_height: f64,
+    pub base_screen: DVec2,
+    pub per_up: DVec2,
+}
+
 /// In-flight interactive primitive placement state, shared between `ToolSet` and `FabToolOverlay`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PrimitiveDraft {
+    /// Selected Box creation mode (`Corner`, `Center`, `ThreePoint`). Preserved across placements.
+    pub box_mode: PrimBoxMode,
+    /// Selected radial primitive creation mode (`Center`, `TwoPoint`, `ThreePoint`). Preserved across placements.
+    pub radial_mode: PrimRadialMode,
+    /// When `true`, height-bearing primitives enter an interactive 3D height-pull phase after
+    /// finishing the base footprint. Preserved across placements.
+    pub pick_height: bool,
+    /// Committed intermediate footprint points for multi-step (`TwoPoint` / `ThreePoint`) workflows.
+    pub base_points: Vec<[f64; 2]>,
+    /// Active 2nd phase height pull after finishing the footprint when `pick_height` is enabled.
+    pub height_phase: Option<HeightPhase>,
     /// Current hovered placement target: `(plane_uv_mm, z_mm, plane, on_surface)`.
     pub hover: Option<([f64; 2], f64, Option<SketchPlane>, bool)>,
     /// Screen position of the active primary press.
@@ -44,11 +91,16 @@ pub struct PrimitiveDraft {
     pub box_dir: [f64; 2],
     /// Active inline textual dimension input (`Tab` during hover or drag).
     pub dim_input: Option<DimInput>,
+    /// Last object/sketch snap indicator for overlay rendering.
+    pub snapped: Option<super::sketch::Snapped>,
+    /// Element id of the hovered/targeted 3D part surface (prioritizes its face/circle centers).
+    pub focus_element: Option<ElementId>,
 }
 
 impl PrimitiveDraft {
     pub fn clear(&mut self) {
-        *self = Self::default();
+        let (box_mode, radial_mode, pick_height) = (self.box_mode, self.radial_mode, self.pick_height);
+        *self = Self { box_mode, radial_mode, pick_height, ..Self::default() };
     }
 
     pub fn clear_drag(&mut self) {
@@ -62,11 +114,178 @@ impl PrimitiveDraft {
         self.centered = false;
         self.box_dir = [0.0, 0.0];
         self.dim_input = None;
+        self.snapped = None;
+        self.base_points.clear();
+        self.height_phase = None;
     }
 
     pub fn is_pressed(&self) -> bool {
         self.anchor.is_some()
     }
+
+    pub fn in_progress(&self) -> bool {
+        self.anchor.is_some() || !self.base_points.is_empty() || self.height_phase.is_some() || self.dim_input.is_some()
+    }
+}
+
+/// Whether `kind` has an adjustable vertical height (eligible for 2-step height pull).
+pub fn kind_has_height(kind: PrimitiveKind) -> bool {
+    !matches!(kind, PrimitiveKind::Sphere | PrimitiveKind::Torus)
+}
+
+/// Rotate `(plane, z)` by `yaw_deg` around its normal and re-origin it at `center_uv` (mm).
+pub fn rotate_plane_at(plane: Option<SketchPlane>, z: f64, center_uv: [f64; 2], yaw_deg: f64) -> SketchPlane {
+    let base = plane.unwrap_or(SketchPlane {
+        origin: [0.0, 0.0, 0.0],
+        u: [1.0, 0.0, 0.0],
+        v: [0.0, 1.0, 0.0],
+        normal: [0.0, 0.0, 1.0],
+    });
+    let origin = base.to_plate(center_uv, z);
+    let (sn, cs) = yaw_deg.to_radians().sin_cos();
+    let u = [
+        base.u[0] * cs + base.v[0] * sn,
+        base.u[1] * cs + base.v[1] * sn,
+        base.u[2] * cs + base.v[2] * sn,
+    ];
+    let v = [
+        -base.u[0] * sn + base.v[0] * cs,
+        -base.u[1] * sn + base.v[1] * cs,
+        -base.u[2] * sn + base.v[2] * cs,
+    ];
+    SketchPlane { origin, u, v, normal: base.normal }
+}
+
+/// Compute `(center_uv, z, plane, size)` for a footprint defined by `pts` under the active mode.
+fn footprint_spec(
+    kind: PrimitiveKind,
+    d: &PrimitiveDraft,
+    pts: &[[f64; 2]],
+    base_plane: Option<SketchPlane>,
+    base_z: f64,
+    alt_center: bool,
+) -> Option<([f64; 2], f64, Option<SketchPlane>, PrimitiveSize)> {
+    match kind {
+        PrimitiveKind::Box => match d.box_mode {
+            PrimBoxMode::Corner | PrimBoxMode::Center => {
+                if pts.len() < 2 { return None; }
+                let centered = d.box_mode == PrimBoxMode::Center || alt_center;
+                let (at, sz) = drag_spec(kind, pts[0], pts[1], centered);
+                Some((at, base_z, base_plane, sz))
+            }
+            PrimBoxMode::ThreePoint => {
+                if pts.len() < 3 { return None; }
+                let sh = super::sketch_geom::rect_shape_from_points(
+                    super::sketch_geom::RectMode::ThreePoint,
+                    &pts[..3],
+                )?;
+                let w = round1(sh.size[0].clamp(1.0, 400.0));
+                let dep = round1(sh.size[1].clamp(1.0, 400.0));
+                let h = round1(((w + dep) * 0.5).clamp(2.0, 200.0));
+                let rot_pl = rotate_plane_at(base_plane, base_z, sh.center, sh.turn);
+                Some(([0.0, 0.0], 0.0, Some(rot_pl), PrimitiveSize::Box { width: w, depth: dep, height: h }))
+            }
+        },
+        _ => match d.radial_mode {
+            PrimRadialMode::Center => {
+                if pts.len() < 2 { return None; }
+                let (at, sz) = drag_spec(kind, pts[0], pts[1], false);
+                Some((at, base_z, base_plane, sz))
+            }
+            PrimRadialMode::TwoPoint => {
+                if pts.len() < 2 { return None; }
+                let (c, r) = super::sketch_geom::circle_from_2_points(pts[0], pts[1])?;
+                let sz = radial_size_from_r(kind, r);
+                Some(([round1(c[0]), round1(c[1])], base_z, base_plane, sz))
+            }
+            PrimRadialMode::ThreePoint => {
+                if pts.len() < 3 { return None; }
+                let (c, r) = super::sketch_geom::circle_from_3_points(pts[0], pts[1], pts[2])?;
+                let sz = radial_size_from_r(kind, r);
+                Some(([round1(c[0]), round1(c[1])], base_z, base_plane, sz))
+            }
+        },
+    }
+}
+
+fn radial_size_from_r(kind: PrimitiveKind, raw_r: f64) -> PrimitiveSize {
+    match kind {
+        PrimitiveKind::Cylinder | PrimitiveKind::Cone => {
+            let r = round1(raw_r.clamp(1.0, 200.0));
+            let h = round1((r * 2.0).clamp(2.0, 200.0));
+            PrimitiveSize::Radial { radius: r, height: Some(h) }
+        }
+        PrimitiveKind::Sphere => {
+            let r = round1(raw_r.clamp(1.0, 200.0));
+            PrimitiveSize::Radial { radius: r, height: None }
+        }
+        PrimitiveKind::Torus => {
+            let outer = round1(raw_r.clamp(2.5, 200.0));
+            PrimitiveSize::Radial { radius: outer, height: None }
+        }
+        PrimitiveKind::Loft | PrimitiveKind::Revolve => {
+            let r = round1(raw_r.clamp(2.0, 200.0));
+            let h = round1((r * 2.0).clamp(4.0, 200.0));
+            PrimitiveSize::Radial { radius: r, height: Some(h) }
+        }
+        PrimitiveKind::Sweep => {
+            let r = round1(raw_r.clamp(2.0, 200.0));
+            let h = round1((r * 3.0).clamp(6.0, 240.0));
+            PrimitiveSize::Radial { radius: r, height: Some(h) }
+        }
+        PrimitiveKind::Box => default_size(kind),
+    }
+}
+
+/// Edit the primitive draft in place (e.g. changing creation mode from `prim_bar` or Space shortcut).
+pub fn edit(cx: &mut Cx, f: impl FnOnce(&mut PrimitiveDraft)) {
+    session::with(|s| f(&mut s.primitive));
+    crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+}
+
+/// Cycle creation mode for the active primitive (`Space` shortcut):
+/// Box: Corner → Center → 3-Point; Radial: Center → 2-Point → 3-Point.
+pub fn cycle_mode(cx: &mut Cx, kind: PrimitiveKind) {
+    edit(cx, |d| {
+        d.clear_drag();
+        if kind == PrimitiveKind::Box {
+            d.box_mode = match d.box_mode {
+                PrimBoxMode::Corner => PrimBoxMode::Center,
+                PrimBoxMode::Center => PrimBoxMode::ThreePoint,
+                PrimBoxMode::ThreePoint => PrimBoxMode::Corner,
+            };
+        } else {
+            d.radial_mode = match d.radial_mode {
+                PrimRadialMode::Center => PrimRadialMode::TwoPoint,
+                PrimRadialMode::TwoPoint => PrimRadialMode::ThreePoint,
+                PrimRadialMode::ThreePoint => PrimRadialMode::Center,
+            };
+        }
+    });
+}
+
+/// Step back one placement stage (`Backspace`): exits height phase to base or pops last base point.
+pub fn undo_step(cx: &mut Cx) -> bool {
+    let changed = session::with(|s| {
+        if s.primitive.height_phase.take().is_some() {
+            return true;
+        }
+        if s.primitive.base_points.pop().is_some() {
+            if s.primitive.base_points.is_empty() {
+                s.primitive.clear_drag();
+            }
+            return true;
+        }
+        if s.primitive.anchor.take().is_some() {
+            s.primitive.clear_drag();
+            return true;
+        }
+        false
+    });
+    if changed {
+        crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+    }
+    changed
 }
 
 /// Resolved 3D preview geometry shared between the live viewport overlay and the committed action.
@@ -91,6 +310,10 @@ pub struct PreviewSpec {
     pub cursor: Option<[f64; 2]>,
     /// True when resting on an existing 3D part surface rather than the bed or space plane.
     pub on_surface: bool,
+    /// Up to 2 already-placed footprint points for multi-step (`2-Point`/`3-Point`) visual guides.
+    pub base_pts: [Option<[f64; 2]>; 2],
+    /// True while pulling the 3D height in step 2 (`pick_height` mode).
+    pub picking_height: bool,
 }
 
 /// Round a dimension cleanly to 0.1 mm for readable Splash scripts and crisp overlay readouts.
@@ -271,6 +494,8 @@ fn sync_dim_hint(kind: PrimitiveKind, d: &mut PrimitiveDraft) {
             anchor: Some(anchor),
             cursor: None,
             on_surface: d.on_surface,
+            base_pts: [None, None],
+            picking_height: false,
         });
         session::with(|s| {
             s.hint = format!("{label} · Tab: next · Enter: create · Esc: cancel");
@@ -407,6 +632,27 @@ pub fn handle_key_event(
         return true;
     }
     if !text_input_active() {
+        if key == KeyCode::Space && !mods.control && !mods.logo && !mods.alt && !mods.shift {
+            if !repeat {
+                cycle_mode(cx, kind);
+            }
+            return true;
+        }
+        if key == KeyCode::Backspace && !mods.control && !mods.logo && !mods.alt {
+            if !repeat {
+                return undo_step(cx);
+            }
+            return true;
+        }
+        if matches!(key, KeyCode::ReturnKey | KeyCode::NumpadEnter) && !mods.control && !mods.logo && !mods.alt {
+            let hp = session::with(|s| s.primitive.height_phase.clone());
+            if let Some(hp) = hp {
+                if !repeat {
+                    commit_height_phase(cx, kind, hp);
+                }
+                return true;
+            }
+        }
         return false;
     }
     match key {
@@ -492,10 +738,32 @@ pub fn handle_key_event(
 pub fn preview_geometry(state: &AppState) -> Option<PreviewSpec> {
     let kind = active_kind(state)?;
     let d = draft();
+    let bp = [d.base_points.first().copied(), d.base_points.get(1).copied()];
+    if let Some(hp) = d.height_phase.as_ref() {
+        let size = if kind == PrimitiveKind::Box {
+            PrimitiveSize::Box { width: hp.width, depth: hp.depth, height: hp.height }
+        } else {
+            PrimitiveSize::Radial { radius: hp.radius, height: Some(hp.height) }
+        };
+        return Some(PreviewSpec {
+            kind,
+            at: hp.center,
+            z: hp.z,
+            plane: hp.plane,
+            size,
+            dragging: true,
+            typing: false,
+            anchor: Some(hp.center),
+            cursor: None,
+            on_surface: hp.on_surface,
+            base_pts: [None, None],
+            picking_height: true,
+        });
+    }
     if let Some(anchor) = d.anchor {
         if let Some(dim) = d.dim_input.as_ref() {
             let size = size_from_dim(kind, dim);
-            let at = center_from_dim(kind, anchor, d.centered, d.box_dir, size);
+            let at = center_from_dim(kind, anchor, d.centered || d.box_mode == PrimBoxMode::Center, d.box_dir, size);
             return Some(PreviewSpec {
                 kind,
                 at,
@@ -507,23 +775,33 @@ pub fn preview_geometry(state: &AppState) -> Option<PreviewSpec> {
                 anchor: Some(anchor),
                 cursor: None,
                 on_surface: d.on_surface,
+                base_pts: [None, None],
+                picking_height: false,
             });
         }
         let cur = d.current.unwrap_or(anchor);
         if d.dragged {
-            let (at, size) = drag_spec(kind, anchor, cur, d.centered);
-            return Some(PreviewSpec {
-                kind,
-                at,
-                z: d.z,
-                plane: d.plane,
-                size,
-                dragging: true,
-                typing: false,
-                anchor: Some(anchor),
-                cursor: Some(cur),
-                on_surface: d.on_surface,
-            });
+            let mut pts = d.base_points.clone();
+            if pts.is_empty() {
+                pts.push(anchor);
+            }
+            pts.push(cur);
+            if let Some((at, z, plane, size)) = footprint_spec(kind, &d, &pts, d.plane, d.z, d.centered) {
+                return Some(PreviewSpec {
+                    kind,
+                    at,
+                    z,
+                    plane,
+                    size,
+                    dragging: true,
+                    typing: false,
+                    anchor: Some(anchor),
+                    cursor: Some(cur),
+                    on_surface: d.on_surface,
+                    base_pts: bp,
+                    picking_height: false,
+                });
+            }
         }
         return Some(PreviewSpec {
             kind,
@@ -534,8 +812,46 @@ pub fn preview_geometry(state: &AppState) -> Option<PreviewSpec> {
             dragging: false,
             typing: false,
             anchor: Some(anchor),
-            cursor: None,
+            cursor: Some(cur),
             on_surface: d.on_surface,
+            base_pts: bp,
+            picking_height: false,
+        });
+    }
+    // Multi-step click-click in progress (1 or 2 base points already placed, hovering next point).
+    if !d.base_points.is_empty() {
+        let cur = d.hover.map(|h| h.0).or(d.current).unwrap_or(d.base_points[0]);
+        let mut pts = d.base_points.clone();
+        pts.push(cur);
+        if let Some((at, z, plane, size)) = footprint_spec(kind, &d, &pts, d.plane, d.z, false) {
+            return Some(PreviewSpec {
+                kind,
+                at,
+                z,
+                plane,
+                size,
+                dragging: true,
+                typing: false,
+                anchor: Some(d.base_points[0]),
+                cursor: Some(cur),
+                on_surface: d.on_surface,
+                base_pts: bp,
+                picking_height: false,
+            });
+        }
+        return Some(PreviewSpec {
+            kind,
+            at: cur,
+            z: d.z,
+            plane: d.plane,
+            size: default_size(kind),
+            dragging: false,
+            typing: false,
+            anchor: Some(d.base_points[0]),
+            cursor: Some(cur),
+            on_surface: d.on_surface,
+            base_pts: bp,
+            picking_height: false,
         });
     }
     let (at, z, plane, on_surface) = d.hover?;
@@ -550,6 +866,8 @@ pub fn preview_geometry(state: &AppState) -> Option<PreviewSpec> {
         anchor: None,
         cursor: None,
         on_surface,
+        base_pts: [None, None],
+        picking_height: false,
     })
 }
 
@@ -594,13 +912,13 @@ pub fn owns_input(state: &AppState, input: &ViewportInput) -> bool {
     if !active(state) {
         return false;
     }
-    let pressed = session::with(|s| s.primitive.is_pressed());
+    let busy = session::with(|s| s.primitive.is_pressed() || s.primitive.height_phase.is_some());
     match input.kind {
         ViewportInputKind::PointerDown { button: PointerButton::Primary, mods, .. } => {
             !mods.control && !mods.logo && !mods.shift
         }
-        ViewportInputKind::PointerMove { buttons, .. } => buttons == 0 || (buttons & 1 != 0 && pressed),
-        ViewportInputKind::PointerUp { button: PointerButton::Primary, .. } => pressed,
+        ViewportInputKind::PointerMove { buttons, .. } => buttons == 0 || (buttons & 1 != 0 && busy),
+        ViewportInputKind::PointerUp { button: PointerButton::Primary, .. } => busy,
         _ => false,
     }
 }
@@ -634,24 +952,46 @@ fn pick_target(
     hit: Option<RayHit>,
     pane: PaneId,
     snap: bool,
-) -> Option<([f64; 2], f64, Option<SketchPlane>, bool)> {
+) -> Option<([f64; 2], f64, Option<SketchPlane>, bool, Option<super::sketch::Snapped>, Option<ElementId>)> {
     let surf = super::sketch::surface_from_hit(state, hit);
+    let focus_el = surf.map(|(_, el)| el);
     let empty_sketch = super::sketch::SketchDraft::default();
     let wp = super::sketch::resolve_workplane(state, pane, &empty_sketch, surf);
+    let ctx = super::sketch::SnapCtx {
+        shift_held: !snap,
+        skip_origin_axes: wp.on_surface && wp.plane.is_some(),
+        focus_element: focus_el,
+        ..Default::default()
+    };
     if wp.on_surface {
         if let Some(pl) = wp.plane {
-            return Some(([0.0, 0.0], wp.z, Some(pl), true));
+            let (uv, sn) = if snap {
+                super::sketch::snap_point(state, rect, pane, Some(pl), wp.z, [0.0, 0.0], &ctx)
+            } else {
+                ([0.0, 0.0], None)
+            };
+            return Some((uv, wp.z, Some(pl), true, sn, focus_el));
         }
         if let Some((pl, _)) = surf {
-            let xy = clamp_bed(state, snap_xy([pl.origin[0], pl.origin[1]], snap));
+            let raw = [pl.origin[0], pl.origin[1]];
             let z = (wp.z * 100.0).round() / 100.0;
-            return Some((xy, z, None, true));
+            let (xy, sn) = if snap {
+                super::sketch::snap_point(state, rect, pane, None, z, raw, &ctx)
+            } else {
+                ([round1(raw[0]), round1(raw[1])], None)
+            };
+            let xy = clamp_bed(state, xy);
+            return Some((xy, z, None, true, sn, focus_el));
         }
     }
-    if let Some(uv) = super::sketch::on_plane_frame(state, rect, pos, wp.plane, wp.z, pane) {
-        let uv = snap_xy(uv, snap);
+    if let Some(raw_uv) = super::sketch::on_plane_frame(state, rect, pos, wp.plane, wp.z, pane) {
+        let (uv, sn) = if snap {
+            super::sketch::snap_point(state, rect, pane, wp.plane, wp.z, raw_uv, &ctx)
+        } else {
+            ([round1(raw_uv[0]), round1(raw_uv[1])], None)
+        };
         let uv = if wp.plane.is_none() { clamp_bed(state, uv) } else { uv };
-        return Some((uv, wp.z, wp.plane, false));
+        return Some((uv, wp.z, wp.plane, false, sn, focus_el));
     }
     None
 }
@@ -665,10 +1005,22 @@ fn drag_on_plane(
     z: f64,
     pane: PaneId,
     snap: bool,
-) -> Option<[f64; 2]> {
-    if let Some(uv) = super::sketch::on_plane_frame(state, rect, pos, plane, z, pane) {
-        let uv = snap_xy(uv, snap);
-        return Some(if plane.is_none() { clamp_bed(state, uv) } else { uv });
+    on_surface: bool,
+    focus_element: Option<ElementId>,
+) -> Option<([f64; 2], Option<super::sketch::Snapped>)> {
+    if let Some(raw_uv) = super::sketch::on_plane_frame(state, rect, pos, plane, z, pane) {
+        let ctx = super::sketch::SnapCtx {
+            shift_held: !snap,
+            skip_origin_axes: on_surface && plane.is_some(),
+            focus_element,
+            ..Default::default()
+        };
+        let (uv, sn) = if snap {
+            super::sketch::snap_point(state, rect, pane, plane, z, raw_uv, &ctx)
+        } else {
+            ([round1(raw_uv[0]), round1(raw_uv[1])], None)
+        };
+        return Some((if plane.is_none() { clamp_bed(state, uv) } else { uv }, sn));
     }
     if plane.is_some() {
         return None;
@@ -679,15 +1031,128 @@ fn drag_on_plane(
     if way.length() > 1e-9 && hi[0] > lo[0] && hi[1] > lo[1] && !state.modeling() {
         let far = way.normalize() * PAST_THE_BED;
         let p = [ray.origin.x as f64 * 1000.0 + far.x, ray.origin.y as f64 * 1000.0 + far.y];
-        return Some(clamp_bed(state, snap_xy(p, snap)));
+        return Some((clamp_bed(state, snap_xy(p, snap)), None));
     }
     None
 }
 
-fn idle_hint(kind: PrimitiveKind) -> String {
+fn commit_primitive(
+    cx: &mut Cx,
+    kind: PrimitiveKind,
+    at: [f64; 2],
+    z: f64,
+    size: Option<PrimitiveSize>,
+    plane: Option<SketchPlane>,
+) -> InputResponse {
+    session::with(|s| {
+        s.primitive.clear();
+        s.hint.clear();
+    });
+    cx.action(PartAction::AddPrimitive { kind, at, z, size, plane });
+    cx.action(ShellAction::SetTool(Tool::Select));
+    cx.set_cursor(MouseCursor::Default);
+    crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+    InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() }
+}
+
+fn commit_height_phase(cx: &mut Cx, kind: PrimitiveKind, hp: HeightPhase) -> InputResponse {
+    let size = if kind == PrimitiveKind::Box {
+        PrimitiveSize::Box { width: hp.width, depth: hp.depth, height: hp.height }
+    } else {
+        PrimitiveSize::Radial { radius: hp.radius, height: Some(hp.height) }
+    };
+    commit_primitive(cx, kind, hp.center, hp.z, Some(size), hp.plane)
+}
+
+fn finish_footprint(
+    cx: &mut Cx,
+    state: &AppState,
+    rect: Rect,
+    pane: PaneId,
+    kind: PrimitiveKind,
+    at: [f64; 2],
+    z: f64,
+    size: PrimitiveSize,
+    plane: Option<SketchPlane>,
+    on_surface: bool,
+    pick_height: bool,
+) -> InputResponse {
+    if pick_height && kind_has_height(kind) {
+        let base_3d = match plane {
+            Some(pl) => pl.to_plate(at, z),
+            None => [at[0], at[1], z],
+        };
+        let normal = plane.map_or([0.0, 0.0, 1.0], |pl| pl.normal);
+        let tip_3d = [base_3d[0] + normal[0] * 10.0, base_3d[1] + normal[1] * 10.0, base_3d[2] + normal[2] * 10.0];
+        let base_sc = super::sketch::screen_3d(state, rect, pane, base_3d).unwrap_or(rect.pos + rect.size * 0.5);
+        let per_up = super::sketch::screen_3d(state, rect, pane, tip_3d)
+            .map(|t| (t - base_sc) * 0.1)
+            .filter(|v| v.length() > 0.05)
+            .unwrap_or(dvec2(0.0, -4.0));
+        let (width, depth, radius, default_height) = match size {
+            PrimitiveSize::Box { width, depth, height } => (width, depth, 0.0, height),
+            PrimitiveSize::Radial { radius, height } => (0.0, 0.0, radius, height.unwrap_or(radius * 2.0)),
+        };
+        session::with(|s| {
+            s.primitive.anchor = None;
+            s.primitive.down_pos = None;
+            s.primitive.current = None;
+            s.primitive.dragged = false;
+            s.primitive.base_points.clear();
+            s.primitive.height_phase = Some(HeightPhase {
+                center: at,
+                plane,
+                z,
+                on_surface,
+                width,
+                depth,
+                radius,
+                height: default_height,
+                default_height,
+                base_screen: base_sc,
+                per_up,
+            });
+            s.hint = format!("Move vertically to set height ({default_height:.1} mm) · Click or Enter to create · Backspace: back");
+        });
+        crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+        return InputResponse { cursor: Some(MouseCursor::NsResize), ..InputResponse::consumed() };
+    }
+    commit_primitive(cx, kind, at, z, Some(size), plane)
+}
+
+fn is_three_point_mode(kind: PrimitiveKind, d: &PrimitiveDraft) -> bool {
+    (kind == PrimitiveKind::Box && d.box_mode == PrimBoxMode::ThreePoint)
+        || (kind != PrimitiveKind::Box && d.radial_mode == PrimRadialMode::ThreePoint)
+}
+
+fn is_two_point_click_mode(kind: PrimitiveKind, d: &PrimitiveDraft) -> bool {
+    kind != PrimitiveKind::Box && d.radial_mode == PrimRadialMode::TwoPoint
+}
+
+fn idle_hint(kind: PrimitiveKind, d: &PrimitiveDraft) -> String {
     match kind {
-        PrimitiveKind::Box => "Box: click to place, drag corner-to-corner (Alt: center), or Tab: type exact size · Esc to cancel".into(),
-        _ => format!("{}: click to place, drag radius, or Tab: type exact size · Esc to cancel", kind.label()),
+        PrimitiveKind::Box => match d.box_mode {
+            PrimBoxMode::Corner => "Box (Corner): click to place, drag corner-to-corner · Space: mode · Tab: type · Esc: cancel".into(),
+            PrimBoxMode::Center => "Box (Center): click to place, drag center-to-corner · Space: mode · Tab: type · Esc: cancel".into(),
+            PrimBoxMode::ThreePoint => match d.base_points.len() {
+                0 => "Box (3-Point): click 1st edge corner · Space: mode · Esc: cancel".into(),
+                1 => "Box (3-Point): click 2nd edge corner (sets angle) · Backspace: back".into(),
+                _ => "Box (3-Point): click depth point · Backspace: back".into(),
+            },
+        },
+        _ => match d.radial_mode {
+            PrimRadialMode::Center => format!("{} (Center): click to place, drag radius · Space: mode · Tab: type · Esc: cancel", kind.label()),
+            PrimRadialMode::TwoPoint => if d.base_points.is_empty() {
+                format!("{} (2-Point): click or drag 1st diameter point · Space: mode · Esc: cancel", kind.label())
+            } else {
+                format!("{} (2-Point): click 2nd diameter point · Backspace: back", kind.label())
+            },
+            PrimRadialMode::ThreePoint => match d.base_points.len() {
+                0 => format!("{} (3-Point): click point 1 of 3 · Space: mode · Esc: cancel", kind.label()),
+                1 => format!("{} (3-Point): click point 2 of 3 · Backspace: back", kind.label()),
+                _ => format!("{} (3-Point): click point 3 of 3 · Backspace: back", kind.label()),
+            },
+        },
     }
 }
 
@@ -705,18 +1170,18 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                 return Some(InputResponse::consumed());
             }
             if key == KeyCode::Escape && !repeat {
-                let was_dragging = session::with(|s| {
-                    let was = s.primitive.is_pressed();
+                let was_busy = session::with(|s| {
+                    let was = s.primitive.in_progress();
                     if was {
                         s.primitive.clear_drag();
-                        s.hint = idle_hint(kind);
+                        s.hint = idle_hint(kind, &s.primitive);
                     } else {
                         s.primitive.clear();
                         s.hint.clear();
                     }
                     was
                 });
-                if !was_dragging {
+                if !was_busy {
                     cx.action(ShellAction::SetTool(Tool::Select));
                     if state.ui.gizmo != GizmoMode::Off {
                         cx.action(crate::ui::stage::StageAction::Gizmo(GizmoMode::Off));
@@ -731,12 +1196,55 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
         ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, mods, .. }
             if !mods.control && !mods.logo && !mods.shift =>
         {
-            // A fresh click while Tab textual input is active confirms and places the exact primitive.
             if text_input_active() {
                 commit_dim_input(cx, state);
                 return Some(InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() });
             }
-            let Some((at, z, plane, on_surface)) = pick_target(state, input.rect, pos, input.hit, pane, snap) else {
+            // Step 2 (height pull): primary click commits the current live height.
+            if let Some(hp) = session::with(|s| s.primitive.height_phase.clone()) {
+                return Some(commit_height_phase(cx, kind, hp));
+            }
+            let d_now = draft();
+            // Multi-step continuation when 1 or 2 base points are already locked on a plane.
+            if !d_now.base_points.is_empty() {
+                let Some((pt, _)) = drag_on_plane(
+                    state, input.rect, pos, d_now.plane, d_now.z, pane, snap, d_now.on_surface, d_now.focus_element,
+                ) else {
+                    return Some(crosshair);
+                };
+                if is_two_point_click_mode(kind, &d_now) {
+                    let pts = [d_now.base_points[0], pt];
+                    if let Some((at, z, pl, sz)) = footprint_spec(kind, &d_now, &pts, d_now.plane, d_now.z, false) {
+                        return Some(finish_footprint(cx, state, input.rect, pane, kind, at, z, sz, pl, d_now.on_surface, d_now.pick_height));
+                    }
+                    return Some(crosshair);
+                }
+                if is_three_point_mode(kind, &d_now) {
+                    if d_now.base_points.len() == 1 {
+                        let p0 = d_now.base_points[0];
+                        if (pt[0] - p0[0]).hypot(pt[1] - p0[1]) >= MIN_DRAG_MM {
+                            session::with(|s| {
+                                s.primitive.base_points.push(pt);
+                                s.primitive.current = Some(pt);
+                                s.hint = idle_hint(kind, &s.primitive);
+                            });
+                            crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+                        }
+                        return Some(crosshair);
+                    }
+                    let pts = [d_now.base_points[0], d_now.base_points[1], pt];
+                    if let Some((at, z, pl, sz)) = footprint_spec(kind, &d_now, &pts, d_now.plane, d_now.z, false) {
+                        return Some(finish_footprint(cx, state, input.rect, pane, kind, at, z, sz, pl, d_now.on_surface, d_now.pick_height));
+                    }
+                    cx.action(ShellAction::Notice {
+                        view: NoticeView::Plate,
+                        text: "Pick a non-collinear third point to complete the footprint".into(),
+                    });
+                    return Some(crosshair);
+                }
+            }
+
+            let Some((at, z, plane, on_surface, snapped, focus_element)) = pick_target(state, input.rect, pos, input.hit, pane, snap) else {
                 cx.action(ShellAction::Notice {
                     view: NoticeView::Plate,
                     text: format!("{}: click on the active plane or a part surface", kind.label()),
@@ -744,20 +1252,21 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                 return Some(crosshair);
             };
             session::with(|s| {
-                s.primitive = PrimitiveDraft {
-                    hover: Some((at, z, plane, on_surface)),
-                    down_pos: Some(pos),
-                    anchor: Some(at),
-                    current: Some(at),
-                    plane,
-                    z,
-                    on_surface,
-                    dragged: false,
-                    centered: mods.alt,
-                    box_dir: [1.0, 1.0],
-                    dim_input: None,
-                };
-                s.hint = idle_hint(kind);
+                s.primitive.hover = Some((at, z, plane, on_surface));
+                s.primitive.down_pos = Some(pos);
+                s.primitive.anchor = Some(at);
+                s.primitive.current = Some(at);
+                s.primitive.plane = plane;
+                s.primitive.z = z;
+                s.primitive.on_surface = on_surface;
+                s.primitive.dragged = false;
+                s.primitive.centered = mods.alt || (kind == PrimitiveKind::Box && s.primitive.box_mode == PrimBoxMode::Center);
+                s.primitive.box_dir = [1.0, 1.0];
+                s.primitive.dim_input = None;
+                s.primitive.snapped = snapped;
+                s.primitive.focus_element = focus_element;
+                s.primitive.base_points.clear();
+                s.hint = idle_hint(kind, &s.primitive);
             });
             crate::ui::redraw(cx, &[ids!(tool_overlay)]);
             Some(crosshair)
@@ -766,36 +1275,81 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
             if text_input_active() {
                 return Some(InputResponse { cursor: Some(MouseCursor::Crosshair), ..Default::default() });
             }
-            let pressed = session::with(|s| s.primitive.is_pressed());
-            if pressed && (buttons & 1 != 0) {
-                let (anchor, plane, z, down_pos) = session::with(|s| {
-                    (s.primitive.anchor, s.primitive.plane, s.primitive.z, s.primitive.down_pos)
+            // Step 2: interactive 3D height pull along the locked plane's normal.
+            let hp = session::with(|s| s.primitive.height_phase.clone());
+            if let Some(hp) = hp {
+                let d_sc = pos - hp.base_screen;
+                let denom = hp.per_up.x * hp.per_up.x + hp.per_up.y * hp.per_up.y;
+                let raw_h = if denom > 1e-4 {
+                    (d_sc.x * hp.per_up.x + d_sc.y * hp.per_up.y) / denom
+                } else {
+                    hp.default_height
+                };
+                let step = if mods.shift { 1.0 } else { 0.5 };
+                let next_h = round1(((raw_h / step).round() * step).clamp(1.0, 400.0));
+                session::with(|s| {
+                    if let Some(h) = &mut s.primitive.height_phase {
+                        h.height = next_h;
+                        let sz = if kind == PrimitiveKind::Box {
+                            PrimitiveSize::Box { width: h.width, depth: h.depth, height: next_h }
+                        } else {
+                            PrimitiveSize::Radial { radius: h.radius, height: Some(next_h) }
+                        };
+                        s.hint = format!(
+                            "{} · Click or Enter to create · Backspace: back",
+                            preview_label(&PreviewSpec {
+                                kind,
+                                at: h.center,
+                                z: h.z,
+                                plane: h.plane,
+                                size: sz,
+                                dragging: true,
+                                typing: false,
+                                anchor: Some(h.center),
+                                cursor: None,
+                                on_surface: h.on_surface,
+                                base_pts: [None, None],
+                                picking_height: true,
+                            })
+                        );
+                    }
                 });
-                if let Some(anchor) = anchor {
-                    if let Some(cur) = drag_on_plane(state, input.rect, pos, plane, z, pane, snap && !mods.shift) {
-                        let px_moved = down_pos.is_some_and(|p0| (pos - p0).length() > DRAG_SLOP);
+                crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+                return Some(InputResponse { cursor: Some(MouseCursor::NsResize), ..InputResponse::consumed() });
+            }
+
+            let d_now = draft();
+            if d_now.is_pressed() && (buttons & 1 != 0) {
+                if let Some(anchor) = d_now.anchor {
+                    if let Some((cur, sn)) = drag_on_plane(state, input.rect, pos, d_now.plane, d_now.z, pane, snap && !mods.shift, d_now.on_surface, d_now.focus_element) {
+                        let px_moved = d_now.down_pos.is_some_and(|p0| (pos - p0).length() > DRAG_SLOP);
                         let mm_moved = (cur[0] - anchor[0]).hypot(cur[1] - anchor[1]) >= MIN_DRAG_MM;
                         session::with(|s| {
                             s.primitive.current = Some(cur);
-                            s.primitive.hover = Some((cur, z, plane, s.primitive.on_surface));
-                            s.primitive.centered = mods.alt;
+                            s.primitive.hover = Some((cur, d_now.z, d_now.plane, s.primitive.on_surface));
+                            s.primitive.snapped = sn;
+                            s.primitive.centered = mods.alt || (kind == PrimitiveKind::Box && s.primitive.box_mode == PrimBoxMode::Center);
                             if px_moved && mm_moved {
                                 s.primitive.dragged = true;
                             }
                             if s.primitive.dragged {
-                                let (_, sz) = drag_spec(kind, anchor, cur, mods.alt);
-                                s.hint = preview_label(&PreviewSpec {
-                                    kind,
-                                    at: anchor,
-                                    z,
-                                    plane,
-                                    size: sz,
-                                    dragging: true,
-                                    typing: false,
-                                    anchor: Some(anchor),
-                                    cursor: Some(cur),
-                                    on_surface: s.primitive.on_surface,
-                                });
+                                let pts = [anchor, cur];
+                                if let Some((at, z, pl, sz)) = footprint_spec(kind, &s.primitive, &pts, d_now.plane, d_now.z, s.primitive.centered) {
+                                    s.hint = preview_label(&PreviewSpec {
+                                        kind,
+                                        at,
+                                        z,
+                                        plane: pl,
+                                        size: sz,
+                                        dragging: true,
+                                        typing: false,
+                                        anchor: Some(anchor),
+                                        cursor: Some(cur),
+                                        on_surface: s.primitive.on_surface,
+                                        base_pts: [None, None],
+                                        picking_height: false,
+                                    });
+                                }
                             }
                         });
                         crate::ui::redraw(cx, &[ids!(tool_overlay)]);
@@ -804,14 +1358,52 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                 return Some(crosshair);
             }
             if buttons == 0 {
-                let target = pick_target(state, input.rect, pos, input.hit, pane, snap && !mods.shift);
+                // If mid-way through a multi-step base placement, track cursor on the locked plane!
+                if !d_now.base_points.is_empty() {
+                    if let Some((cur, sn)) = drag_on_plane(state, input.rect, pos, d_now.plane, d_now.z, pane, snap && !mods.shift, d_now.on_surface, d_now.focus_element) {
+                        session::with(|s| {
+                            s.primitive.current = Some(cur);
+                            s.primitive.hover = Some((cur, d_now.z, d_now.plane, d_now.on_surface));
+                            s.primitive.snapped = sn;
+                            let mut pts = s.primitive.base_points.clone();
+                            pts.push(cur);
+                            if let Some((at, z, pl, sz)) = footprint_spec(kind, &s.primitive, &pts, d_now.plane, d_now.z, false) {
+                                s.hint = preview_label(&PreviewSpec {
+                                    kind,
+                                    at,
+                                    z,
+                                    plane: pl,
+                                    size: sz,
+                                    dragging: true,
+                                    typing: false,
+                                    anchor: Some(s.primitive.base_points[0]),
+                                    cursor: Some(cur),
+                                    on_surface: d_now.on_surface,
+                                    base_pts: [s.primitive.base_points.first().copied(), s.primitive.base_points.get(1).copied()],
+                                    picking_height: false,
+                                });
+                            } else {
+                                s.hint = idle_hint(kind, &s.primitive);
+                            }
+                        });
+                        crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+                    }
+                    return Some(InputResponse { cursor: Some(MouseCursor::Crosshair), redraw: true, ..Default::default() });
+                }
+                let got = pick_target(state, input.rect, pos, input.hit, pane, snap && !mods.shift);
+                let target = got.as_ref().map(|t| (t.0, t.1, t.2, t.3));
+                let snapped = got.as_ref().and_then(|t| t.4.clone());
+                let focus_el = got.as_ref().and_then(|t| t.5);
                 let changed = session::with(|s| {
                     let prev = s.primitive.hover;
+                    let prev_sn = s.primitive.snapped.clone();
                     s.primitive.hover = target;
+                    s.primitive.snapped = snapped;
+                    s.primitive.focus_element = focus_el;
                     if s.hint.is_empty() {
-                        s.hint = idle_hint(kind);
+                        s.hint = idle_hint(kind, &s.primitive);
                     }
-                    prev != target
+                    prev != target || prev_sn != s.primitive.snapped
                 });
                 if changed {
                     crate::ui::redraw(cx, &[ids!(tool_overlay)]);
@@ -825,55 +1417,74 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
             None
         }
         ViewportInputKind::PointerUp { button: PointerButton::Primary, pos, mods } => {
-            // Releasing the mouse button after pressing Tab mid-drag keeps textual input open!
             if text_input_active() {
                 session::with(|s| {
                     s.primitive.down_pos = None;
                 });
                 return Some(crosshair);
             }
-            let pressed = session::with(|s| s.primitive.is_pressed());
-            if !pressed {
+            let d_now = draft();
+            if !d_now.is_pressed() {
                 return None;
             }
-            let finished = session::with(|s| {
-                let d = s.primitive.clone();
-                s.primitive.clear();
-                s.hint.clear();
-                d
-            });
-            let Some(anchor) = finished.anchor else {
+            let Some(anchor) = d_now.anchor else {
                 return Some(InputResponse::consumed());
             };
-            let cur = drag_on_plane(state, input.rect, pos, finished.plane, finished.z, pane, snap && !mods.shift)
-                .or(finished.current)
+            let cur = drag_on_plane(state, input.rect, pos, d_now.plane, d_now.z, pane, snap && !mods.shift, d_now.on_surface, d_now.focus_element)
+                .map(|(p, _)| p)
+                .or(d_now.current)
                 .unwrap_or(anchor);
-            let px_moved = finished.down_pos.is_some_and(|p0| (pos - p0).length() > DRAG_SLOP);
+            let px_moved = d_now.down_pos.is_some_and(|p0| (pos - p0).length() > DRAG_SLOP);
             let mm_moved = (cur[0] - anchor[0]).hypot(cur[1] - anchor[1]) >= MIN_DRAG_MM;
-            let is_drag = finished.dragged || (px_moved && mm_moved);
-            let (at, size) = if is_drag {
-                let (center, sz) = drag_spec(kind, anchor, cur, mods.alt || finished.centered);
-                (center, Some(sz))
-            } else {
-                (anchor, None)
-            };
-            cx.action(PartAction::AddPrimitive {
-                kind,
-                at,
-                z: finished.z,
-                size,
-                plane: finished.plane,
-            });
-            cx.action(ShellAction::SetTool(Tool::Select));
-            cx.set_cursor(MouseCursor::Default);
-            crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
-            Some(InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() })
+            let is_drag = d_now.dragged || (px_moved && mm_moved);
+
+            // 3-Point mode (Box or Radial): plain click places P0; drag P0->P1 places [P0, P1] and awaits P2!
+            if is_three_point_mode(kind, &d_now) {
+                session::with(|s| {
+                    s.primitive.anchor = None;
+                    s.primitive.down_pos = None;
+                    s.primitive.dragged = false;
+                    s.primitive.base_points = if is_drag { vec![anchor, cur] } else { vec![anchor] };
+                    s.primitive.current = Some(cur);
+                    s.hint = idle_hint(kind, &s.primitive);
+                });
+                crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+                return Some(crosshair);
+            }
+
+            // 2-Point Radial mode: drag P0->P1 finishes footprint; plain click places P0 and awaits P1!
+            if is_two_point_click_mode(kind, &d_now) {
+                if is_drag {
+                    let pts = [anchor, cur];
+                    if let Some((at, z, pl, sz)) = footprint_spec(kind, &d_now, &pts, d_now.plane, d_now.z, false) {
+                        return Some(finish_footprint(cx, state, input.rect, pane, kind, at, z, sz, pl, d_now.on_surface, d_now.pick_height));
+                    }
+                }
+                session::with(|s| {
+                    s.primitive.anchor = None;
+                    s.primitive.down_pos = None;
+                    s.primitive.dragged = false;
+                    s.primitive.base_points = vec![anchor];
+                    s.primitive.current = Some(cur);
+                    s.hint = idle_hint(kind, &s.primitive);
+                });
+                crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+                return Some(crosshair);
+            }
+
+            // Standard Corner / Center modes: drag finishes footprint (or enters height pull);
+            // plain click places default-sized primitive immediately.
+            if is_drag {
+                let centered = mods.alt || d_now.centered || (kind == PrimitiveKind::Box && d_now.box_mode == PrimBoxMode::Center);
+                let (center, sz) = drag_spec(kind, anchor, cur, centered);
+                return Some(finish_footprint(cx, state, input.rect, pane, kind, center, d_now.z, sz, d_now.plane, d_now.on_surface, d_now.pick_height));
+            }
+            Some(commit_primitive(cx, kind, anchor, d_now.z, None, d_now.plane))
         }
         ViewportInputKind::HoverOut => {
             let changed = session::with(|s| {
-                if !s.primitive.is_pressed() && s.primitive.dim_input.is_none() {
-                    let had = s.primitive.hover.take().is_some();
-                    had
+                if !s.primitive.in_progress() {
+                    s.primitive.hover.take().is_some()
                 } else {
                     false
                 }
@@ -1207,5 +1818,95 @@ mod tests {
             (ViewportInputKind::KeyDown { key: KeyCode::Escape, mods, repeat: false }, None),
         ]);
         assert!(esc_parts.is_empty() && !text_input_active());
+    }
+
+    #[test]
+    fn box_center_and_three_point_and_radial_two_and_three_point_workflows() {
+        let mods = KeyModifiers::default();
+
+        // 1. Box Center mode: drag from center (120, 120) to corner (140, 130) => 40 x 20 box centered at (120, 120).
+        session::with(|s| { s.primitive = PrimitiveDraft { box_mode: PrimBoxMode::Center, ..Default::default() }; });
+        let (mut cx, mut state, rect, pane) = test_state(PrimitiveKind::Box);
+        let proj = ViewProjector::new(*state.view.camera(pane), rect);
+        let c = proj.project(crate::tools::transform::mm_to_world([120.0, 120.0, 0.0])).unwrap();
+        let corner = proj.project(crate::tools::transform::mm_to_world([140.0, 130.0, 0.0])).unwrap();
+        let (parts, _) = run_inputs(&mut cx, &mut state, rect, pane, &[
+            (ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: c, mods, tap_count: 1 }, None),
+            (ViewportInputKind::PointerMove { pos: corner, delta: corner - c, mods, buttons: 1 }, None),
+            (ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: corner, mods }, None),
+        ]);
+        match parts.as_slice() {
+            [PartAction::AddPrimitive { kind: PrimitiveKind::Box, at, size: Some(PrimitiveSize::Box { width, depth, .. }), plane: None, .. }] => {
+                assert!((at[0] - 120.0).abs() <= 1.0 && (at[1] - 120.0).abs() <= 1.0, "center box at {at:?}");
+                assert!((*width - 40.0).abs() <= 1.5 && (*depth - 20.0).abs() <= 1.5, "center box size {width}x{depth}");
+            }
+            other => panic!("expected Center Box, got {other:?}"),
+        }
+
+        // 2. Box ThreePoint mode: click (100, 100), (140, 100), (140, 120) => rotated SketchPlane with 40x20 box!
+        session::with(|s| { s.primitive = PrimitiveDraft { box_mode: PrimBoxMode::ThreePoint, ..Default::default() }; });
+        let (mut cx, mut state, rect, pane) = test_state(PrimitiveKind::Box);
+        let proj = ViewProjector::new(*state.view.camera(pane), rect);
+        let p0 = proj.project(crate::tools::transform::mm_to_world([100.0, 100.0, 0.0])).unwrap();
+        let p1 = proj.project(crate::tools::transform::mm_to_world([140.0, 100.0, 0.0])).unwrap();
+        let p2 = proj.project(crate::tools::transform::mm_to_world([140.0, 120.0, 0.0])).unwrap();
+        let (parts, _) = run_inputs(&mut cx, &mut state, rect, pane, &[
+            (ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: p0, mods, tap_count: 1 }, None),
+            (ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: p0, mods }, None),
+            (ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: p1, mods, tap_count: 1 }, None),
+            (ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: p1, mods }, None),
+            (ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: p2, mods, tap_count: 1 }, None),
+        ]);
+        match parts.as_slice() {
+            [PartAction::AddPrimitive { kind: PrimitiveKind::Box, size: Some(PrimitiveSize::Box { width, depth, .. }), plane: Some(pl), .. }] => {
+                assert!((*width - 40.0).abs() <= 1.5 && (*depth - 20.0).abs() <= 1.5, "3pt box {width}x{depth}");
+                assert!((pl.origin[0] - 120.0).abs() <= 1.5 && (pl.origin[1] - 110.0).abs() <= 1.5, "3pt plane origin {:?}", pl.origin);
+            }
+            other => panic!("expected 3-Point Box, got {other:?}"),
+        }
+
+        // 3. Cylinder TwoPoint diameter mode: click (100, 120) then click (140, 120) => center (120, 120), R=20.
+        session::with(|s| { s.primitive = PrimitiveDraft { radial_mode: PrimRadialMode::TwoPoint, ..Default::default() }; });
+        let (mut cx, mut state, rect, pane) = test_state(PrimitiveKind::Cylinder);
+        let proj = ViewProjector::new(*state.view.camera(pane), rect);
+        let d0 = proj.project(crate::tools::transform::mm_to_world([100.0, 120.0, 0.0])).unwrap();
+        let d1 = proj.project(crate::tools::transform::mm_to_world([140.0, 120.0, 0.0])).unwrap();
+        let (parts, _) = run_inputs(&mut cx, &mut state, rect, pane, &[
+            (ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: d0, mods, tap_count: 1 }, None),
+            (ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: d0, mods }, None),
+            (ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: d1, mods, tap_count: 1 }, None),
+        ]);
+        match parts.as_slice() {
+            [PartAction::AddPrimitive { kind: PrimitiveKind::Cylinder, at, size: Some(PrimitiveSize::Radial { radius, .. }), .. }] => {
+                assert!((at[0] - 120.0).abs() <= 1.0 && (at[1] - 120.0).abs() <= 1.0, "2pt cyl center {at:?}");
+                assert!((*radius - 20.0).abs() <= 1.5, "2pt cyl R={radius}");
+            }
+            other => panic!("expected 2-Point Cylinder, got {other:?}"),
+        }
+
+        // 4. Cylinder ThreePoint mode: 3 points on circle centered at (120, 120) with R=15.
+        session::with(|s| { s.primitive = PrimitiveDraft { radial_mode: PrimRadialMode::ThreePoint, ..Default::default() }; });
+        let (mut cx, mut state, rect, pane) = test_state(PrimitiveKind::Cylinder);
+        let proj = ViewProjector::new(*state.view.camera(pane), rect);
+        let c0 = proj.project(crate::tools::transform::mm_to_world([135.0, 120.0, 0.0])).unwrap();
+        let c1 = proj.project(crate::tools::transform::mm_to_world([120.0, 135.0, 0.0])).unwrap();
+        let c2 = proj.project(crate::tools::transform::mm_to_world([105.0, 120.0, 0.0])).unwrap();
+        let (parts, _) = run_inputs(&mut cx, &mut state, rect, pane, &[
+            (ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: c0, mods, tap_count: 1 }, None),
+            (ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: c0, mods }, None),
+            (ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: c1, mods, tap_count: 1 }, None),
+            (ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: c1, mods }, None),
+            (ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: c2, mods, tap_count: 1 }, None),
+        ]);
+        match parts.as_slice() {
+            [PartAction::AddPrimitive { kind: PrimitiveKind::Cylinder, at, size: Some(PrimitiveSize::Radial { radius, .. }), .. }] => {
+                assert!((at[0] - 120.0).abs() <= 1.5 && (at[1] - 120.0).abs() <= 1.5, "3pt cyl center {at:?}");
+                assert!((*radius - 15.0).abs() <= 1.5, "3pt cyl R={radius}");
+            }
+            other => panic!("expected 3-Point Cylinder, got {other:?}"),
+        }
+
+        // Reset modes back to defaults for subsequent tests.
+        session::with(|s| { s.primitive = PrimitiveDraft::default(); });
     }
 }

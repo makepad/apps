@@ -699,10 +699,10 @@ fn field_anchor(op: &Op, field: &str, index: Option<usize>, bounds: Option<(V3, 
         (Op::Thread { length, .. }, "length", None) => Anchor::linear([0.0; 3], [0.0, *length, 0.0], 1.0),
         (Op::Revolve { angle, .. } | Op::Brep { op: BrepOp::Revolve { angle, .. }, .. }, "angle", None) => Anchor::Angle { center: [0.0; 3], axis: Y, from: [1.0, 0.0, 0.0], radius: 0.0, angle: *angle, rate: 1.0 },
         // Modify ops (both mesh/field and exact B-rep): direct 3D drag handles
-        (Op::Fillet { radius, .. } | Op::Brep { op: BrepOp::Fillet { radius, .. }, .. }, "radius", None) => {
+        (Op::Fillet { radius, .. } | Op::Brep { op: BrepOp::Fillet { radius, .. } | BrepOp::BevelVertex { size: radius, round: true, .. }, .. }, "radius", None) => {
             Anchor::linear(corner, add(corner, scale(diag, 4.0 + radius.max(0.0))), 1.0)
         }
-        (Op::Chamfer { size, .. } | Op::Brep { op: BrepOp::Chamfer { size, .. }, .. }, "size", None) => {
+        (Op::Chamfer { size, .. } | Op::Brep { op: BrepOp::Chamfer { size, .. } | BrepOp::BevelVertex { size, round: false, .. }, .. }, "size", None) => {
             Anchor::linear(corner, add(corner, scale(diag, 4.0 + size.max(0.0))), 1.0)
         }
         (Op::Hole { kind, diameter, depth, at, dir, .. }, f, idx) => return hole_anchor(*kind, *diameter, *depth, at, *dir, f, idx, bounds),

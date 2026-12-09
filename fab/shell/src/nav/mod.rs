@@ -149,13 +149,12 @@ struct Marquee {
     active: bool,
 }
 
-/// The parts a marquee from `m.from` to `m.to` takes in the view `rect`: their boxes on screen
-/// wholly inside it when dragged rightwards, touching it when dragged leftwards (as CAD programs
-/// do). Parts out of the view or partly behind the eye are not taken. O(parts).
+/// The parts a marquee from `m.from` to `m.to` takes in the view `rect`: only parts whose
+/// projected screen-space bounding boxes are completely encompassed by the marquee (regardless of
+/// drag direction). Parts out of the view or partly behind the eye are not taken. O(parts).
 fn marquee_pick(state: &AppState, pane: PaneId, rect: Rect, m: &Marquee) -> Vec<ElementId> {
     let lo = dvec2(m.from.x.min(m.to.x), m.from.y.min(m.to.y));
     let hi = dvec2(m.from.x.max(m.to.x), m.from.y.max(m.to.y));
-    let crossing = m.to.x < m.from.x;
     let proj = ViewProjector::new(*state.view.camera(pane), rect);
     let mut out = Vec::new();
     for p in state.plate.parts.iter().filter(|p| !p.hidden) {
@@ -174,8 +173,7 @@ fn marquee_pick(state: &AppState, pane: PaneId, rect: Rect, m: &Marquee) -> Vec<
         }
         if !seen { continue; }
         let inside = sl.x >= lo.x && sl.y >= lo.y && sh.x <= hi.x && sh.y <= hi.y;
-        let touching = sl.x <= hi.x && sh.x >= lo.x && sl.y <= hi.y && sh.y >= lo.y;
-        if inside || (crossing && touching) {
+        if inside {
             out.push(e);
         }
     }

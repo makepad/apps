@@ -12,6 +12,7 @@ mod chat;
 mod clipboard;
 mod merge;
 mod project;
+mod sketch_slice;
 mod closed_box;
 mod device_assembly;
 mod motion_link;
@@ -428,6 +429,9 @@ pub struct App {
     meshing_fields: bool,
     #[rust]
     modelling: Option<fab::api::Modelling>,
+    /// Last `auto_arrange` state pushed to `self.host` (`false` in Design mode, `true` in Print).
+    #[rust]
+    auto_arrange: Option<bool>,
     #[rust]
     chat: ChatDock,
     /// The headset's microphone into the chat (`voice`).
@@ -1149,7 +1153,33 @@ impl App {
         if now_modeling == was_modeling {
             return;
         }
+        // Leave tools that belong exclusively to the workflow being exited.
+        if now_modeling {
+            if matches!(self.state.tool, Tool::SettingsHere | Tool::NoTrees) {
+                self.state.tool = Tool::Select;
+            }
+        } else {
+            if matches!(self.state.tool, Tool::Sketch | Tool::Primitive(_)) {
+                fab::tools::primitive::cancel(cx);
+                self.state.tool = Tool::Select;
+            }
+            if matches!(self.state.ui.gizmo, GizmoMode::Shape | GizmoMode::Paint | GizmoMode::Sculpt | GizmoMode::Force) {
+                self.state.ui.gizmo = GizmoMode::Off;
+            }
+            fab::tools::sketch::clear_selection(cx);
+            if fab::tools::array::active() {
+                fab::tools::array::cancel_drag(cx);
+                fab::tools::array::cancel(cx);
+            }
+        }
         plate_scene::SHOW_BLOCKED.store(!now_modeling, std::sync::atomic::Ordering::Relaxed);
+        let want_auto = !now_modeling;
+        if self.auto_arrange != Some(want_auto) {
+            if let Some(host) = &mut self.host {
+                self.auto_arrange = Some(want_auto);
+                host.auto_arrange(want_auto);
+            }
+        }
         if let Some(ev) = self.plate.clone() {
             self.committed_notice = self.committed_notice_for(&ev);
             if !self.notice_is_preview {
@@ -1536,6 +1566,7 @@ impl App {
             "right" | "right view" => Action(ShellAction::PresetView(PresetView::Right)),
             "iso" | "isometric" => Action(ShellAction::PresetView(PresetView::Isometric)),
             "ortho" | "perspective" | "toggle ortho" => Action(ShellAction::ToggleOrtho),
+            "xray" | "x-ray" | "toggle xray" => Action(ShellAction::ToggleXray),
             "hide selected" => Action(ShellAction::HideSelected),
             "unhide all" => Action(ShellAction::UnhideAll),
             "isolate" | "isolate selected" => Action(ShellAction::IsolateSelected),
@@ -1682,7 +1713,16 @@ impl App {
                 self.paste_clipboard(cx);
                 Handled
             }
+            "select all" => {
+                self.select_all_objects(cx);
+                Handled
+            }
             "arrange plate" => {
+                if self.state.modeling() {
+                    let was = self.state.modeling();
+                    self.state.apply_core(&ShellAction::SetModeling(false));
+                    self.sync_modeling_plate_state(cx, was);
+                }
                 cx.action(PartAction::Arrange);
                 Handled
             }
@@ -1787,6 +1827,10 @@ impl App {
             && !self.state.ui.shows(Family::Electronics)
         {
             match ke.key_code {
+                KeyCode::KeyA => {
+                    self.select_all_objects(cx);
+                    return true;
+                }
                 KeyCode::KeyC if !text_clipboard_handled => {
                     let has_sel = !self.state.scene_state.selection.set.is_empty()
                         || !fab::tools::sketch::selected(&self.state).is_empty();
@@ -2122,6 +2166,85 @@ impl App {
         if ke.key_code == KeyCode::KeyQ && plain && !ke.is_repeat {
             cx.action(fab::ui::stage::StageAction::ViewPie);
             return true;
+        }
+        // Drawing and 3D primitive creation shortcuts (Design mode, outside Sculpt/Paint/Force,
+        // modal transforms, and active spline point edits).
+        if model_keys
+            && self.state.ui.in_mode(PlateMode::Design)
+            && !self.state.slice_blocks_edits()
+            && !fab::tools::transform::modal_active()
+            && !fab::tools::sketch::changing()
+            && !m.control
+            && !m.logo
+        {
+            let shift_only = m.shift && !m.alt;
+            let alt_only = m.alt && !m.shift;
+            if alt_only {
+                let prim = match ke.key_code {
+                    KeyCode::Key1 => Some(fab::api::PrimitiveKind::Box),
+                    KeyCode::Key2 => Some(fab::api::PrimitiveKind::Cylinder),
+                    KeyCode::Key3 => Some(fab::api::PrimitiveKind::Sphere),
+                    KeyCode::Key4 => Some(fab::api::PrimitiveKind::Cone),
+                    KeyCode::Key5 => Some(fab::api::PrimitiveKind::Torus),
+                    _ => None,
+                };
+                if let Some(kind) = prim {
+                    cx.action(ShellAction::SetTool(Tool::Primitive(kind)));
+                    return true;
+                }
+            }
+            if plain {
+                match ke.key_code {
+                    KeyCode::KeyP => {
+                        fab::tools::sketch::activate_tool(cx, None, true, false, None);
+                        return true;
+                    }
+                    KeyCode::KeyA => {
+                        fab::tools::sketch::activate_tool(cx, Some(fab::api::ShapeKind::Arc), true, false, None);
+                        return true;
+                    }
+                    KeyCode::KeyT => {
+                        fab::tools::sketch::activate_tool(cx, None, false, true, None);
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            if shift_only {
+                match ke.key_code {
+                    KeyCode::KeyL => {
+                        fab::tools::sketch::activate_tool(cx, None, false, false, None);
+                        return true;
+                    }
+                    KeyCode::KeyR => {
+                        fab::tools::sketch::activate_tool(cx, Some(fab::api::ShapeKind::Rect), true, false, None);
+                        return true;
+                    }
+                    KeyCode::KeyO => {
+                        fab::tools::sketch::activate_tool(cx, Some(fab::api::ShapeKind::Circle), true, false, None);
+                        return true;
+                    }
+                    KeyCode::KeyP => {
+                        fab::tools::sketch::activate_tool(cx, Some(fab::api::ShapeKind::Polygon), true, false, Some(6));
+                        return true;
+                    }
+                    KeyCode::KeyS => {
+                        fab::tools::sketch::activate_tool(cx, Some(fab::api::ShapeKind::Spiral), true, false, None);
+                        return true;
+                    }
+                    KeyCode::KeyF => {
+                        if fab::tools::sketch::start_offset_op(cx, &self.state) {
+                            return true;
+                        }
+                    }
+                    KeyCode::KeyJ => {
+                        if fab::tools::sketch::start_bridge_op(cx, &self.state) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
         // a part's change after the pointer (G, R, S): X, Y, Z keep it to an axis, Shift and one
         // to the plane across it; Enter applies it, Escape puts it back
@@ -4088,6 +4211,7 @@ impl App {
                     self.state.params.rebuilding = None;
                 }
             }
+            P::SetBevelStyle(_) | P::SetBevelTension { .. } => {}
         }
         if matches!(a, P::Commit { .. } | P::Link { .. }) && self.state.steps.editing.is_some() {
             self.step_view.edit_job = self.param_job;
@@ -6450,6 +6574,24 @@ impl App {
         s.scene_state.selection.set.iter().filter_map(|e| s.plate.part_of(*e)).map(|i| s.plate.parts[i].object.clone()).collect()
     }
 
+    fn select_all_objects(&mut self, cx: &mut Cx) {
+        if self.round.is_none() && !self.state.picks.list.is_empty() {
+            self.pick_action(cx, &fab::tools::picks::PickAction::Clear);
+        }
+        let picked: Vec<ElementId> = self
+            .state
+            .scene
+            .elements
+            .iter()
+            .map(|e| e.id)
+            .filter(|id| self.state.is_visible(*id) && !self.state.plate.is_context(*id))
+            .collect();
+        let picked_splines = fab::tools::sketch::all_selectable(&self.state, &picked);
+        fab::tools::sketch::apply_marquee(cx, &self.state, picked_splines, false);
+        cx.action(ShellAction::SelectSet(picked));
+        fab::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+    }
+
     fn copy_or_cut(&mut self, cx: &mut Cx, cut: bool) {
         if self.state.ui.in_mode(PlateMode::Mechanics) {
             return;
@@ -7145,6 +7287,35 @@ impl App {
             cx.redraw_all();
             return;
         }
+        if let PartAction::SketchSlice { splines, targets } = a {
+            if self.state.ui.in_mode(PlateMode::Mechanics) || self.state.slice_blocks_edits() {
+                self.state.ui.notices.say(NoticeView::Plate, "Switch to Design to slice objects.".into());
+                cx.redraw_all();
+                return;
+            }
+            let (Some((c, _)), Some(ev)) = (&self.program, &self.plate) else {
+                self.state.ui.notices.say(NoticeView::Plate, "The plate is still being built.".into());
+                cx.redraw_all();
+                return;
+            };
+            match sketch_slice::slice_plan(c, ev, splines, targets) {
+                Ok(plan) => {
+                    if let Some(host) = &mut self.host {
+                        self.preview_floor = host.cancel_preview();
+                        let job = host.edit(plan.changes);
+                        self.paste_job = Some((job, "Slice", Vec::new(), plan.created));
+                        self.state.ui.notices.say(NoticeView::Plate, plan.summary);
+                    } else {
+                        self.state.ui.notices.say(NoticeView::Plate, "The plate is not ready yet.".into());
+                    }
+                }
+                Err(msg) => {
+                    self.state.ui.notices.say(NoticeView::Plate, msg);
+                }
+            }
+            cx.redraw_all();
+            return;
+        }
         if let Some((op, objects)) = match a {
             PartAction::Merge { objects } => Some((fab::api::ComposeOp::Combine, objects)),
             PartAction::Compose { op, objects } => Some((*op, objects)),
@@ -7214,7 +7385,10 @@ impl App {
             cx.redraw_all();
             return;
         }
-        if self.state.slice_blocks_edits() && matches!(a, PartAction::Place { .. } | PartAction::Scale { .. } | PartAction::Drop { .. } | PartAction::LayFlat { .. } | PartAction::Tilt { .. } | PartAction::SetVisible { .. } | PartAction::SetHidden { .. } | PartAction::SetPrint { .. } | PartAction::Preview(Some(_)) | PartAction::Arrange | PartAction::SetArrangeGap(_) | PartAction::DuplicateLinked { .. } | PartAction::DuplicateCopy { .. } | PartAction::DuplicateParts { .. } | PartAction::SeamBevel { .. } | PartAction::SetComposeRole { .. } | PartAction::SketchMakeBatch { .. } | PartAction::SketchSurfaceExtrudeMany { .. } | PartAction::SketchLoft { .. } | PartAction::SketchArray { .. } | PartAction::ObjectArray { .. } | PartAction::MakeReal { .. } | PartAction::AddPrimitive { .. }) {
+        if self.state.slice_blocks_edits() && matches!(a, PartAction::Place { .. } | PartAction::Scale { .. } | PartAction::Drop { .. } | PartAction::LayFlat { .. } | PartAction::Tilt { .. } | PartAction::SetVisible { .. } | PartAction::SetHidden { .. } | PartAction::SetPrint { .. } | PartAction::Preview(Some(_)) | PartAction::Arrange | PartAction::PinArranged | PartAction::SetArrangeGap(_) | PartAction::DuplicateLinked { .. } | PartAction::DuplicateCopy { .. } | PartAction::DuplicateParts { .. } | PartAction::SeamBevel { .. } | PartAction::SetComposeRole { .. } | PartAction::SketchMakeBatch { .. } | PartAction::SketchSurfaceExtrudeMany { .. } | PartAction::SketchLoft { .. } | PartAction::SketchSweep { .. } | PartAction::SketchSlice { .. } | PartAction::SketchArray { .. } | PartAction::ObjectArray { .. } | PartAction::MakeReal { .. } | PartAction::AddPrimitive { .. }) {
+            return;
+        }
+        if matches!(a, PartAction::Arrange) && self.state.modeling() {
             return;
         }
         let deletion = match a {
@@ -7405,7 +7579,10 @@ impl App {
                     if !created_sketch_solids.is_empty() {
                         let label = match a {
                             PartAction::SketchLoft { .. } => "Loft",
+                            PartAction::SketchSweep { .. } => "Sweep",
                             PartAction::SketchMake { make: fab::api::SketchMake::Loft { .. }, .. } => "Loft",
+                            PartAction::SketchMake { make: fab::api::SketchMake::Sweep { .. }, .. } => "Sweep",
+                            PartAction::SketchMake { make: fab::api::SketchMake::Lathe { .. }, .. } => "Revolve",
                             PartAction::SketchMake { .. } | PartAction::SketchMakeMany { .. } | PartAction::SketchMakeBatch { .. } => "Sketch solid",
                             PartAction::AddPrimitive { .. } | PartAction::Add { .. } => "Add primitive",
                             _ => "Edit",
@@ -8395,19 +8572,10 @@ impl MatchEvent for App {
         let modify = live_id!(fab_modify);
         if let Some(anchor) = fab::ui::popover::dropdown_clicked(actions, modify) {
             let has_part = fab::ui::parts::active_part(&self.state).is_some();
-            let can_merge = !fab::tools::merge::overlapping_selection(&self.state).is_empty();
-            fab::ui::popover::open_menu(cx, modify, code_edit::modify_menu(has_part, can_merge), anchor, fab::ui::popover::MenuPlace::Below);
+            fab::ui::popover::open_menu(cx, modify, code_edit::modify_menu(has_part), anchor, fab::ui::popover::MenuPlace::Below);
         }
         if let Some(pick) = fab::ui::popover::menu_picked(actions, modify) {
-            if pick == LiveId::from_str("modify_merge") {
-                let objects = fab::tools::merge::overlapping_selection(&self.state);
-                if objects.len() >= 2 {
-                    self.part_action(cx, &PartAction::Merge { objects });
-                } else {
-                    self.state.ui.notices.say(NoticeView::Plate, "Select two or more overlapping objects to merge.".into());
-                    self.ui.redraw(cx);
-                }
-            } else if let Some(feature) = code_edit::add_pick(pick) {
+            if let Some(feature) = code_edit::add_pick(pick) {
                 self.add_feature(cx, feature);
             } else if let Some(op) = code_edit::shape_pick(pick) {
                 if let Some(object) = fab::ui::parts::active_part(&self.state).map(|i| self.state.plate.parts[i].object.clone()) {
@@ -8434,6 +8602,13 @@ impl MatchEvent for App {
             if let Some(host) = &mut self.host {
                 self.modelling = Some(self.state.ui.modelling);
                 host.modelling(modelling_of(self.state.ui.modelling));
+            }
+        }
+        let want_auto = !self.state.modeling();
+        if self.auto_arrange != Some(want_auto) {
+            if let Some(host) = &mut self.host {
+                self.auto_arrange = Some(want_auto);
+                host.auto_arrange(want_auto);
             }
         }
         // Field parts have meshes only while the view shows meshes, or a pane path-traces the
@@ -8902,7 +9077,9 @@ impl AppMain for App {
                 // under a home of its own).
                 let test_lane = std::env::var_os("MAKEPAD_TEST_LANE").is_some();
                 let own_plates = std::env::var_os("FAB_PLATES").is_some_and(|v| v == "1");
-                let mut host = ModelHost::start_in(cx, (!driven && !test_lane) || own_plates, &self.dirs);
+                let initial_auto_arrange = !self.state.modeling();
+                let mut host = ModelHost::start_in_mode(cx, (!driven && !test_lane) || own_plates, &self.dirs, initial_auto_arrange);
+                self.auto_arrange = Some(initial_auto_arrange);
                 host.colour_mode(self.state.view.colours, self.state.print.target_printer().is_some());
                 self.host = Some(host);
                 snapshot_service::register(cx);

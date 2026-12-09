@@ -21,6 +21,7 @@
 pub mod annotate;
 pub mod areas;
 pub mod array;
+pub mod curve_ops;
 pub mod dim_input;
 pub mod fine_drag;
 pub mod fit;
@@ -30,6 +31,7 @@ pub mod isolate;
 pub mod mech_grab;
 pub mod measure;
 pub mod merge;
+pub mod obj_snap;
 pub mod overlay;
 pub mod paint;
 pub mod picks;

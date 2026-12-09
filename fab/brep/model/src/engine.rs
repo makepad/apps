@@ -34,7 +34,7 @@ use makepad_csg_brep::math::{Point3, Vec3, EFF_ZERO};
 use makepad_csg_brep::query::api_queries::face_internal_point;
 use makepad_csg_brep::topology::{brep, FaceId};
 use makepad_csg_cad::split;
-use makepad_csg_graph::edges::{DurableFaceRef, EdgeFilter, EdgeKind, EdgeSel, Face, FaceName, FaceResolve, FeatureRef, RigidFaceFrame, Role};
+use makepad_csg_graph::edges::{DurableFaceRef, EdgeFilter, EdgeKind, EdgeSel, Face, FaceName, FaceResolve, FeatureRef, RigidFaceFrame, Role, VertexSel};
 use makepad_csg_graph::eval::plane_frame;
 use makepad_csg_graph::{BoolMode, BrepAt, BrepEngine, BrepEntity, BrepFailure, BrepMeasure, BrepOp, BrepStep, BrepTaken, HoleKind, Key, MirrorPlane, Open, P3, SplitPiece, SplitPins, StepExportPart, StepNote, StepSchema, TriMesh};
 use std::borrow::Cow;
@@ -1464,11 +1464,13 @@ impl Worker {
                     lists.push((*in_names[n]).clone());
                 }
                 let picked: Vec<names::Picked>;
+                let picked_verts: Vec<names::PickedVertex>;
                 let mut rec = names::Step {
                     key: *key,
                     offset: 0.0,
                     shell: 0.0,
                     blend: None,
+                    vertex_bevel: None,
                     boolean: matches!(op, BrepOp::Boolean { .. }) && step.inputs.len() >= 2,
                 };
                 match op {
@@ -1479,11 +1481,26 @@ impl Worker {
                         inputs.push(image);
                         lists.push((*in_names[0]).clone());
                     }
-                    BrepOp::Fillet { radius: size, edges } | BrepOp::Chamfer { size, edges } => {
+                    BrepOp::Fillet { radius: size, edges, .. } | BrepOp::Chamfer { size, edges } => {
                         let seam_origin = step.inputs.first().and_then(|&k| outermost_boolean_key(steps, k));
                         let ids = select_edges(&k, &mut inputs[0], edges, Some(&lists[0]), seam_origin, &mut Vec::new())?;
                         picked = names::picked(&k, &mut inputs[0], &lists[0], &ids)?;
                         rec.blend = Some((&picked[..], *size, matches!(op, BrepOp::Fillet { .. })));
+                    }
+                    BrepOp::BevelVertex { vertices, .. } => {
+                        let corners = select_vertices(&k, &mut inputs[0], vertices, Some(&lists[0]), None)?;
+                        picked_verts = corners
+                            .into_iter()
+                            .map(|c| names::PickedVertex {
+                                at: c.at,
+                                faces: c
+                                    .face_indices
+                                    .iter()
+                                    .filter_map(|&fi| lists[0].get(fi).cloned())
+                                    .collect(),
+                            })
+                            .collect();
+                        rec.vertex_bevel = Some(&picked_verts[..]);
                     }
                     BrepOp::Shell { thickness, .. } => rec.shell = *thickness,
                     BrepOp::Offset { distance } => rec.offset = *distance,
@@ -1585,7 +1602,7 @@ impl Worker {
                     // neighbour) are purely geometric even on Fast-built ancestors, so skip the
                     // redundant Exact chain rebuild; keep `!chain` for merge/trim/vertex refusals.
                     Err(BrepError::Kernel(msg))
-                        if matches!(step.op, BrepOp::Fillet { .. } | BrepOp::Chamfer { .. })
+                        if matches!(step.op, BrepOp::Fillet { .. } | BrepOp::Chamfer { .. } | BrepOp::BevelVertex { .. })
                             && hits(&k) == [0; 4]
                             && ops::is_blend_geometric_refusal(&msg) =>
                     {
@@ -1720,10 +1737,10 @@ impl Worker {
                 }
                 Ok(out)
             }
-            BrepOp::Fillet { radius, edges } => {
+            BrepOp::Fillet { radius, edges, mode, tension } => {
                 let mut b = first(self, k)?;
                 let picked = select_edges(k, &mut b, edges, self.input_names.as_deref().map(|n| &n[..]), self.input_seam_origin, &mut self.taken)?;
-                ops::fillet(k, &mut b, &picked, *radius)?;
+                ops::fillet_with_mode(k, &mut b, &picked, *radius, *mode, *tension)?;
                 Ok(b)
             }
             BrepOp::Chamfer { size, edges } => {
@@ -1731,6 +1748,11 @@ impl Worker {
                 let picked = select_edges(k, &mut b, edges, self.input_names.as_deref().map(|n| &n[..]), self.input_seam_origin, &mut self.taken)?;
                 ops::chamfer(k, &mut b, &picked, *size)?;
                 Ok(b)
+            }
+            BrepOp::BevelVertex { size, round, vertices } => {
+                let mut b = first(self, k)?;
+                let corners = select_vertices(k, &mut b, vertices, self.input_names.as_deref().map(|n| &n[..]), Some(&mut self.taken))?;
+                ops::bevel_vertices(k, b, &corners, *size, *round)
             }
             BrepOp::Shell { thickness, open } => {
                 let mut b = first(self, k)?;
@@ -1834,6 +1856,74 @@ fn split_rod(k: &mut Kernel, rod: &split::Rod) -> Result<Body, BrepError> {
     Ok(b)
 }
 
+/// Resolve corner vertices selected by face names (`m.vertex(a, b, c)`) or proximity (`{near}`).
+fn select_vertices(
+    k: &Kernel,
+    b: &mut Body,
+    sel: &VertexSel,
+    names: Option<&[Names]>,
+    mut taken: Option<&mut Vec<BrepTaken>>,
+) -> Result<Vec<ops::CornerVertex>, BrepError> {
+    let corners = ops::body_corners(k, b)?;
+    if corners.is_empty() {
+        return Err(BrepError::Input("this body has no sharp corner vertices to bevel".into()));
+    }
+    let dist_sq = |a: [f64; 3], c: [f64; 3]| (0..3).map(|i| (a[i] - c[i]).powi(2)).sum::<f64>();
+    let mut out: Vec<ops::CornerVertex> = Vec::new();
+    let mut push_unique = |corner: &ops::CornerVertex| {
+        if !out.iter().any(|c| c.index == corner.index) {
+            out.push(corner.clone());
+        }
+    };
+
+    for (idx, vn) in sel.named.iter().enumerate() {
+        let names = names.ok_or_else(|| BrepError::Input("named vertices need a named body".into()))?;
+        let face_sets: Vec<Vec<usize>> = vn.faces.iter().map(|f| names::faces_named(names, f)).collect();
+        let mut hits: Vec<&ops::CornerVertex> = corners
+            .iter()
+            .filter(|c| {
+                face_sets
+                    .iter()
+                    .all(|fs| fs.iter().any(|fi| c.face_indices.contains(fi)))
+            })
+            .collect();
+        if hits.is_empty() {
+            let desc = vn.faces.iter().map(names::describe).collect::<Vec<_>>().join(", ");
+            return Err(BrepError::Lost {
+                index: idx,
+                message: format!("no corner vertex where ({desc}) meet is left on this body"),
+            });
+        }
+        if let Some(near) = vn.near {
+            hits.sort_by(|a, c| dist_sq(a.at, near).total_cmp(&dist_sq(c.at, near)));
+            hits.truncate(1);
+        }
+        if let Some(taken) = taken.as_deref_mut() {
+            let desc = vn.faces.iter().map(names::describe).collect::<Vec<_>>().join(", ");
+            taken.push(BrepTaken {
+                named: format!("vertex({desc})"),
+                kinds: vec!["vertex"; hits.len()],
+            });
+        }
+        for c in hits {
+            push_unique(c);
+        }
+    }
+
+    for &near in &sel.near {
+        let best = corners
+            .iter()
+            .min_by(|a, c| dist_sq(a.at, near).total_cmp(&dist_sq(c.at, near)))
+            .ok_or_else(|| BrepError::Input("no corner vertex near that point".into()))?;
+        push_unique(best);
+    }
+
+    if out.is_empty() {
+        return Err(BrepError::Input("no corner vertices selected".into()));
+    }
+    Ok(out)
+}
+
 /// The pieces left of a named face, recording the selection when building the body.
 fn select_faces(k: &Kernel, b: &mut Body, names: Option<&[Names]>, face: &FaceName, verb: &str, taken: Option<&mut Vec<BrepTaken>>) -> Result<Vec<FaceId>, BrepError> {
     let names = names.ok_or_else(|| BrepError::Input(format!("the face to {verb} has no names to be found by")))?;
@@ -1897,6 +1987,7 @@ fn mirror_normal(plane: MirrorPlane) -> [f64; 3] {
 fn names_by(op: &BrepOp) -> bool {
     match op {
         BrepOp::Fillet { edges, .. } | BrepOp::Chamfer { edges, .. } => !edges.named.is_empty() || edges.any.iter().any(|f| f.seam),
+        BrepOp::BevelVertex { vertices, .. } => !vertices.named.is_empty(),
         BrepOp::Shell { open: Open::Faces(_), .. } => true,
         BrepOp::Pull { .. } | BrepOp::Hole { on: Some(_), .. } => true,
         _ => false,
@@ -2058,6 +2149,8 @@ fn op_kind(op: &BrepOp) -> Option<&'static str> {
         BrepOp::Boolean { .. } => "booleans",
         BrepOp::Fillet { .. } => "fillets",
         BrepOp::Chamfer { .. } => "chamfers",
+        BrepOp::BevelVertex { round: true, .. } => "fillets",
+        BrepOp::BevelVertex { round: false, .. } => "chamfers",
         BrepOp::Shell { .. } => "shells",
         BrepOp::Offset { .. } => "offsets",
         BrepOp::Pull { .. } => "pulls",
@@ -2082,6 +2175,8 @@ fn op_name(op: &BrepOp) -> &'static str {
         BrepOp::Boolean { .. } => "boolean",
         BrepOp::Fillet { .. } => "fillet",
         BrepOp::Chamfer { .. } => "chamfer",
+        BrepOp::BevelVertex { round: true, .. } => "fillet",
+        BrepOp::BevelVertex { round: false, .. } => "chamfer",
         BrepOp::Shell { .. } => "shell",
         BrepOp::Offset { .. } => "offset",
         BrepOp::Pull { .. } => "pull",
@@ -2393,7 +2488,7 @@ mod tests {
         let top = EdgeSel { any: vec![EdgeFilter { top: true, ..EdgeFilter::default() }], ..EdgeSel::default() };
         [
             BrepStep { key: [1; 32], op: BrepOp::Box { size: [40.0, 20.0, 30.0] }, inputs: vec![] },
-            BrepStep { key: [2; 32], op: BrepOp::Fillet { radius: 2.0, edges: top }, inputs: vec![[1; 32]] },
+            BrepStep { key: [2; 32], op: BrepOp::Fillet { radius: 2.0, edges: top, mode: makepad_csg_graph::FilletMode::Round, tension: None }, inputs: vec![[1; 32]] },
         ]
     }
 
@@ -2751,7 +2846,7 @@ mod tests {
 
             let bottom = EdgeSel { any: vec![EdgeFilter { bottom: true, ..EdgeFilter::default() }], ..EdgeSel::default() };
             for (name, op) in [
-                ("bottom fillet", BrepOp::Fillet { radius: 1.0, edges: bottom }),
+                ("bottom fillet", BrepOp::Fillet { radius: 1.0, edges: bottom, mode: makepad_csg_graph::FilletMode::Round, tension: None }),
                 ("second shell", BrepOp::Shell { thickness: 0.8, open: Open::Bottom }),
             ] {
                 let mut steps = housing.to_vec();
@@ -3152,7 +3247,7 @@ mod tests {
                 BrepStep { key: k_c1, op: BrepOp::Cylinder { radius: 10.0, top_radius: 10.0, height: 20.0 }, inputs: vec![] },
                 BrepStep { key: [108; 32], op: BrepOp::Place { at: [0.0, 10.0, 0.0], rotate: [0.0; 3], scale: [1.0; 3] }, inputs: vec![k_c1] },
                 BrepStep { key: k_cut1, op: BrepOp::Boolean { mode: BoolMode::Difference }, inputs: vec![k_box, [108; 32]] },
-                BrepStep { key: k_fil1, op: BrepOp::Fillet { radius: 2.0, edges: seam_sel.clone() }, inputs: vec![k_cut1] },
+                BrepStep { key: k_fil1, op: BrepOp::Fillet { radius: 2.0, edges: seam_sel.clone(), mode: makepad_csg_graph::FilletMode::Round, tension: None }, inputs: vec![k_cut1] },
                 BrepStep { key: k_c2, op: BrepOp::Cylinder { radius: 10.0, top_radius: 10.0, height: 20.0 }, inputs: vec![] },
                 BrepStep { key: [109; 32], op: BrepOp::Place { at: [12.0, 10.0, 0.0], rotate: [0.0; 3], scale: [1.0; 3] }, inputs: vec![k_c2] },
                 BrepStep { key: k_cut2, op: BrepOp::Boolean { mode: BoolMode::Difference }, inputs: vec![k_fil1, [109; 32]] },
@@ -3168,13 +3263,13 @@ mod tests {
 
             // 2. Valid 1.0 mm seam fillet on nested `k_cut2` must pick `k_cut2`'s seam (not `k_cut1`'s already-filleted seam).
             let mut ok_steps = base_steps[..8].to_vec();
-            ok_steps.push(BrepStep { key: [110; 32], op: BrepOp::Fillet { radius: 1.0, edges: seam_sel.clone() }, inputs: vec![k_cut2] });
+            ok_steps.push(BrepStep { key: [110; 32], op: BrepOp::Fillet { radius: 1.0, edges: seam_sel.clone(), mode: makepad_csg_graph::FilletMode::Round, tension: None }, inputs: vec![k_cut2] });
             let _ = w.run(&ok_steps, &Want::Body, &cancel, Modelling::Fast)?;
 
             // 3. Oversized 15.0 mm seam fillet on verified `k_cut2` must refuse cleanly in Fast WITHOUT triggering Exact retry!
             let fallbacks_before = w.shared.fallbacks.load(Ordering::Relaxed);
             let mut bad_steps = base_steps[..8].to_vec();
-            bad_steps.push(BrepStep { key: [111; 32], op: BrepOp::Fillet { radius: 15.0, edges: seam_sel }, inputs: vec![k_cut2] });
+            bad_steps.push(BrepStep { key: [111; 32], op: BrepOp::Fillet { radius: 15.0, edges: seam_sel, mode: makepad_csg_graph::FilletMode::Round, tension: None }, inputs: vec![k_cut2] });
             let err = match w.run(&bad_steps, &Want::Body, &cancel, Modelling::Fast) {
                 Err(e) => e,
                 Ok(_) => panic!("15mm seam fillet must be refused"),
@@ -3326,7 +3421,7 @@ mod tests {
                 BrepStep { key: key(1), op: BrepOp::Box { size: [w, 30.0, 20.0] }, inputs: vec![] },
                 BrepStep { key: key(2), op: BrepOp::Box { size: [5.0, 5.0, w] }, inputs: vec![] },
                 BrepStep { key: key(3), op: BrepOp::Boolean { mode: BoolMode::Difference }, inputs: vec![key(1), key(2)] },
-                BrepStep { key: key(4), op: BrepOp::Fillet { radius: r, edges: all }, inputs: vec![key(3)] },
+                BrepStep { key: key(4), op: BrepOp::Fillet { radius: r, edges: all, mode: makepad_csg_graph::FilletMode::Round, tension: None }, inputs: vec![key(3)] },
             ]
         };
         let (a, b) = (steps(40.0, 2.0), steps(50.0, 3.0));
@@ -3338,5 +3433,214 @@ mod tests {
             assert_eq!(fa.get(&x.key), fb.get(&y.key), "and no feature");
         }
         assert_eq!((fa.len(), fa.get(&[0; 32])), (4, None), "a key outside the recipe has no feature");
+    }
+
+    #[test]
+    fn vertex_bevel_chamfer_and_round_on_box_and_l_bracket_and_curved_corner() {
+        on_kernel_stack(|| {
+            use makepad_csg_cad::{Seg, Shape, Sketch};
+            use makepad_csg_graph::edges::VertexName;
+            let open_edges = |mesh: &TriMesh| -> usize {
+                let mut directed = std::collections::HashMap::<(u32, u32), i32>::new();
+                for tri in &mesh.triangles {
+                    for (a, c) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                        if a < c {
+                            *directed.entry((a, c)).or_default() += 1;
+                        } else {
+                            *directed.entry((c, a)).or_default() -= 1;
+                        }
+                    }
+                }
+                directed.values().filter(|&&n| n != 0).count()
+            };
+
+            let k_box = [61; 32];
+            let block = BrepStep { key: k_box, op: BrepOp::Box { size: [20.0, 20.0, 20.0] }, inputs: vec![] };
+            let corner_sel = |faces: &[Face]| VertexSel {
+                named: vec![VertexName {
+                    faces: faces.iter().map(|&f| FaceName { origin: k_box, role: Role::Named(f) }).collect(),
+                    near: None,
+                }],
+                near: Vec::new(),
+            };
+
+            let mut w = Worker::new(Arc::default());
+
+            // 1. Single box corner chamfer: exact volume = 8000 - d^3 / 6, 7 faces, watertight, Role::Corner named.
+            let d = 4.0;
+            let k_ch = [62; 32];
+            let ch_steps = vec![
+                block.clone(),
+                BrepStep {
+                    key: k_ch,
+                    op: BrepOp::BevelVertex {
+                        size: d,
+                        round: false,
+                        vertices: corner_sel(&[Face::Top, Face::Front, Face::Right]),
+                    },
+                    inputs: vec![k_box],
+                },
+            ];
+            let ch = evaluated(&mut w, &ch_steps, Modelling::Fast)?;
+            let Answer::Measure(ch_m) = w.run(&ch_steps, &Want::Measure, &CancelToken::default(), Modelling::Fast)? else {
+                panic!("expected measure")
+            };
+            let want_ch_vol = 8000.0 - (d * d * d) / 6.0;
+            assert!((ch_m.volume - want_ch_vol).abs() < 0.05, "chamfer vol {} vs {want_ch_vol}", ch_m.volume);
+            assert_eq!(ch_m.faces, 7, "box with 1 chamfered corner has 7 faces");
+            assert_eq!(open_edges(&ch.mesh), 0, "chamfered box must be watertight");
+            let has_corner_name = ch.faces.iter().any(|f| {
+                f.names.iter().any(|n| n.origin == k_ch && matches!(&n.role, Role::Corner(r) if r.len() >= 3))
+            });
+            assert!(has_corner_name, "new chamfer face must carry Role::Corner");
+
+            // 2. Single box corner round: exact spherical dome face, volume strictly between chamfer & box, watertight.
+            let k_rd = [63; 32];
+            let rd_steps = vec![
+                block.clone(),
+                BrepStep {
+                    key: k_rd,
+                    op: BrepOp::BevelVertex {
+                        size: d,
+                        round: true,
+                        vertices: corner_sel(&[Face::Top, Face::Front, Face::Right]),
+                    },
+                    inputs: vec![k_box],
+                },
+            ];
+            let rd = evaluated(&mut w, &rd_steps, Modelling::Fast)?;
+            let Answer::Measure(rd_m) = w.run(&rd_steps, &Want::Measure, &CancelToken::default(), Modelling::Fast)? else {
+                panic!("expected measure")
+            };
+            assert!(
+                rd_m.volume > want_ch_vol + 0.2 && rd_m.volume < 8000.0 - 0.2,
+                "spherical round vol {} should sit strictly between chamfer {want_ch_vol} and box 8000",
+                rd_m.volume
+            );
+            assert_eq!(rd_m.faces, 7, "box with 1 rounded corner has 7 faces");
+            assert_eq!(open_edges(&rd.mesh), 0, "rounded box must be watertight");
+            let has_sphere_corner = rd.faces.iter().any(|f| {
+                f.kind == "sphere"
+                    && f.names.iter().any(|n| n.origin == k_rd && matches!(&n.role, Role::Corner(r) if r.len() >= 3))
+            });
+            assert!(has_sphere_corner, "rounded corner must be an analytic sphere face with Role::Corner: {:?}", rd.faces);
+
+            // 3. Two adjacent corners chamfered and rounded simultaneously; overlap refused when 2*size >= edge_len.
+            let two_sel = VertexSel {
+                named: vec![
+                    VertexName {
+                        faces: [Face::Top, Face::Front, Face::Right].iter().map(|&f| FaceName { origin: k_box, role: Role::Named(f) }).collect(),
+                        near: None,
+                    },
+                    VertexName {
+                        faces: [Face::Top, Face::Front, Face::Left].iter().map(|&f| FaceName { origin: k_box, role: Role::Named(f) }).collect(),
+                        near: None,
+                    },
+                ],
+                near: Vec::new(),
+            };
+            let k_two = [64; 32];
+            let two_steps = vec![
+                block.clone(),
+                BrepStep { key: k_two, op: BrepOp::BevelVertex { size: 3.0, round: true, vertices: two_sel.clone() }, inputs: vec![k_box] },
+            ];
+            let two = evaluated(&mut w, &two_steps, Modelling::Fast)?;
+            assert_eq!(open_edges(&two.mesh), 0, "2-corner rounded box must be watertight");
+            assert_eq!(two.faces.len(), 8, "2 rounded corners -> 8 faces");
+
+            let k_overlap = [65; 32];
+            let overlap_steps = vec![
+                block.clone(),
+                BrepStep { key: k_overlap, op: BrepOp::BevelVertex { size: 11.0, round: false, vertices: two_sel }, inputs: vec![k_box] },
+            ];
+            let Err(err) = w.run(&overlap_steps, &Want::Body, &CancelToken::default(), Modelling::Fast) else {
+                panic!("expected overlap refusal")
+            };
+            assert!(err.to_string().contains("meet on the shared edge"), "expected overlap refusal, got: {err}");
+
+            // 4. L-bracket: concave inner corner refused; outer corner rounded cleanly without clipping inner arm.
+            let k_l = [66; 32];
+            let l_sketch = Sketch::new(vec![Shape::Polygon {
+                points: vec![
+                    [0.0, 0.0],
+                    [20.0, 0.0],
+                    [20.0, 8.0],
+                    [8.0, 8.0],
+                    [8.0, 20.0],
+                    [0.0, 20.0],
+                ],
+                fillet: 0.0,
+            }]);
+            let l_step = BrepStep {
+                key: k_l,
+                op: BrepOp::Extrude { sketch: l_sketch, plane: makepad_csg_graph::Plane::Xz, height: 10.0, both: false },
+                inputs: vec![],
+            };
+            let k_l_outer = [67; 32];
+            let l_outer_steps = vec![
+                l_step.clone(),
+                BrepStep {
+                    key: k_l_outer,
+                    op: BrepOp::BevelVertex {
+                        size: 2.0,
+                        round: true,
+                        vertices: VertexSel { named: vec![], near: vec![[0.0, 10.0, 0.0]] },
+                    },
+                    inputs: vec![k_l],
+                },
+            ];
+            let l_out = evaluated(&mut w, &l_outer_steps, Modelling::Fast)?;
+            assert_eq!(open_edges(&l_out.mesh), 0, "L-bracket outer rounded corner must be watertight");
+
+            let k_l_concave = [71; 32];
+            let l_concave_steps = vec![
+                l_step,
+                BrepStep {
+                    key: k_l_concave,
+                    op: BrepOp::BevelVertex {
+                        size: 2.0,
+                        round: false,
+                        vertices: VertexSel { named: vec![], near: vec![[8.0, 10.0, -8.0]] },
+                    },
+                    inputs: vec![k_l],
+                },
+            ];
+            let Err(conc_err) = w.run(&l_concave_steps, &Want::Body, &CancelToken::default(), Modelling::Fast) else {
+                panic!("expected concave corner refusal")
+            };
+            assert!(conc_err.to_string().contains("concave"), "expected concave refusal, got: {conc_err}");
+
+            // 5. Curved-edge convex corner (D-shape extruded): both chamfer and round succeed watertight.
+            let k_d = [68; 32];
+            let d_sketch = Sketch::new(vec![Shape::Path {
+                start: [0.0, -10.0],
+                segs: vec![
+                    Seg::Line([0.0, 10.0]),
+                    Seg::ArcThrough { through: [10.0, 0.0], to: [0.0, -10.0] },
+                ],
+            }]);
+            let d_step = BrepStep {
+                key: k_d,
+                op: BrepOp::Extrude { sketch: d_sketch, plane: makepad_csg_graph::Plane::Xz, height: 12.0, both: false },
+                inputs: vec![],
+            };
+            for (idx, round) in [(69u8, false), (70u8, true)] {
+                let d_steps = vec![
+                    d_step.clone(),
+                    BrepStep {
+                        key: [idx; 32],
+                        op: BrepOp::BevelVertex {
+                            size: 2.0,
+                            round,
+                            vertices: VertexSel { named: vec![], near: vec![[0.0, 12.0, 10.0]] },
+                        },
+                        inputs: vec![k_d],
+                    },
+                ];
+                let d_res = evaluated(&mut w, &d_steps, Modelling::Fast)?;
+                assert_eq!(open_edges(&d_res.mesh), 0, "D-shape curved corner (round={round}) must be watertight");
+            }
+            Ok(())
+        });
     }
 }

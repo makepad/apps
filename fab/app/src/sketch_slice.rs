@@ -1,0 +1,1142 @@
+//! Slice 3D objects with 2D drawing objects (open splines, lines, polylines, arcs, or closed
+//! shapes such as circles, rectangles, polygons, closed splines, and text), splitting each cut
+//! solid into independent, movable, editable pieces (`// Fab slice:`) in one atomic undo step.
+
+use crate::merge::{
+    decompose_model_place, inline_brep_operand, inline_raw_operand, wrap_place, SKETCH_HELPERS,
+};
+use crate::plate_edit;
+use fab_model::eval::{Engine, Evaluated};
+use fab_model::program::Compiled;
+use fab_model::sketch::{
+    closed_slice_sketch, open_slice_half_space, parse_text_shape, text_slice_body_expr,
+    SketchPlane, Spline,
+};
+use fab_model::{script_file, Change, PlaceArg};
+use fab_plate::{Bounds, Part, PartMesh};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+/// Marker header identifying a sliced-piece script.
+pub const MARK: &str = "// Fab slice:";
+
+/// Atomic slice transaction plan: model changes plus every newly created `(instance, object)` piece.
+#[derive(Clone, Debug)]
+pub struct SlicePlan {
+    pub changes: Vec<Change>,
+    pub created: Vec<(String, String)>,
+    pub summary: String,
+}
+
+fn round_mm(v: f64) -> f64 {
+    let r = (v * 1000.0).round() / 1000.0;
+    if r.abs() < 1e-9 { 0.0 } else { r }
+}
+
+fn fmt_mm(v: f64) -> String {
+    let v = round_mm(v);
+    if v == 0.0 { "0mm".to_string() } else { format!("{v}mm") }
+}
+
+fn fmt_num(v: f64) -> String {
+    let v = (v * 10000.0).round() / 10000.0;
+    if v.abs() < 1e-9 { "0".to_string() } else { format!("{v}") }
+}
+
+fn fmt_deg(v: f64) -> String {
+    let v = (v * 1000.0).round() / 1000.0;
+    if v.abs() < 1e-9 { "0°".to_string() } else { format!("{v}°") }
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn source_uses_non_brep_ops(src: &str) -> bool {
+    const NON_BREP: &[&str] = &[
+        "m.sdf(", "m.import(", "m.blend(", "m.carve(", "m.instance(", "m.bone(", "m.twist(",
+        "m.bend(", "m.taper(", "m.displace(", "m.mesh(", "m.gyroid(", "m.voronoi(", "m.text(",
+    ];
+    NON_BREP.iter().any(|needle| src.contains(needle))
+}
+
+fn wrap_mesh_place(expr: &str, at: [f64; 3], rotate: [f64; 3], scale: [f64; 3]) -> String {
+    let has_at = at.iter().any(|v| v.abs() > 1e-4);
+    let has_rot = rotate.iter().any(|v| v.abs() > 1e-4);
+    let has_scale = scale.iter().any(|v| (v - 1.0).abs() > 1e-5);
+    if !has_at && !has_rot && !has_scale {
+        return expr.to_string();
+    }
+    let uniform = (scale[0] - scale[1]).abs() < 1e-5 && (scale[1] - scale[2]).abs() < 1e-5;
+    if uniform {
+        let mut p_opts = Vec::new();
+        if has_at {
+            p_opts.push(format!("at: [{}, {}, {}]", fmt_mm(at[0]), fmt_mm(at[1]), fmt_mm(at[2])));
+        }
+        if has_rot {
+            p_opts.push(format!("rotate: [{}, {}, {}]", fmt_deg(rotate[0]), fmt_deg(rotate[1]), fmt_deg(rotate[2])));
+        }
+        if has_scale {
+            p_opts.push(format!("scale: {}", fmt_num(scale[0])));
+        }
+        format!("m.instance({expr}, [Place{{{}}}])", p_opts.join(" "))
+    } else {
+        let mut opts = Vec::new();
+        if has_at {
+            opts.push(format!("at: [{}, {}, {}]", fmt_mm(at[0]), fmt_mm(at[1]), fmt_mm(at[2])));
+        }
+        if has_rot {
+            opts.push(format!("rotate: [{}, {}, {}]", fmt_deg(rotate[0]), fmt_deg(rotate[1]), fmt_deg(rotate[2])));
+        }
+        opts.push(format!("scale: [{}, {}, {}]", fmt_num(scale[0]), fmt_num(scale[1]), fmt_num(scale[2])));
+        format!("m.instance({expr}, [Place{{}}], {{{}}})", opts.join(" "))
+    }
+}
+
+/// Ray-triangle intersection check along `dir` (testing both `+dir` and `-dir` from `orig`)
+/// returning true if the infinite line `(orig, dir)` hits any triangle of `mesh`.
+fn line_hits_mesh(mesh: &PartMesh, orig: [f64; 3], dir: [f64; 3]) -> Option<[f64; 3]> {
+    let mut best_abs = f64::INFINITY;
+    let mut best_pt = None;
+    for &[ia, ib, ic] in &mesh.triangles {
+        let (Some(&a), Some(&b), Some(&c)) = (
+            mesh.positions.get(ia as usize),
+            mesh.positions.get(ib as usize),
+            mesh.positions.get(ic as usize),
+        ) else {
+            continue;
+        };
+        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let h = cross3(dir, e2);
+        let det = dot3(e1, h);
+        if det.abs() < 1e-11 {
+            continue;
+        }
+        let inv = 1.0 / det;
+        let s = [orig[0] - a[0], orig[1] - a[1], orig[2] - a[2]];
+        let u = inv * dot3(s, h);
+        if !(-1e-6..=1.0 + 1e-6).contains(&u) {
+            continue;
+        }
+        let q = cross3(s, e1);
+        let v = inv * dot3(dir, q);
+        if v < -1e-6 || u + v > 1.0 + 1e-6 {
+            continue;
+        }
+        let t = inv * dot3(e2, q);
+        if t.is_finite() && t.abs() < best_abs {
+            best_abs = t.abs();
+            best_pt = Some([orig[0] + dir[0] * t, orig[1] + dir[1] * t, orig[2] + dir[2] * t]);
+        }
+    }
+    best_pt
+}
+
+/// Standard 2D even-odd point-in-polygon test.
+fn point_in_poly_2d(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = (poly[i][0], poly[i][1]);
+        let (xj, yj) = (poly[j][0], poly[j][1]);
+        let crosses = (yi > p[1]) != (yj > p[1]);
+        if crosses {
+            let x_int = xj + (p[1] - yj) * (xi - xj) / (yi - yj);
+            if p[0] < x_int {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Project a 3D plate point into `pl`'s `(u, v, w)` coordinates.
+fn to_plane_uvw(pl: &SketchPlane, p: [f64; 3]) -> [f64; 3] {
+    let d = [p[0] - pl.origin[0], p[1] - pl.origin[1], p[2] - pl.origin[2]];
+    [dot3(d, pl.u), dot3(d, pl.v), dot3(d, pl.normal)]
+}
+
+/// Project `bounds`'s 8 corners into `pl` returning `(uv_min, uv_max, w_min, w_max)`.
+fn bounds_in_plane(bounds: &Bounds, pl: &SketchPlane) -> ([f64; 2], [f64; 2], f64, f64) {
+    let (mut u0, mut v0, mut w0) = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let (mut u1, mut v1, mut w1) = (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for i in 0..8 {
+        let c = [
+            if i & 1 == 0 { bounds.min[0] } else { bounds.max[0] },
+            if i & 2 == 0 { bounds.min[1] } else { bounds.max[1] },
+            if i & 4 == 0 { bounds.min[2] } else { bounds.max[2] },
+        ];
+        let uvw = to_plane_uvw(pl, c);
+        u0 = u0.min(uvw[0]);
+        v0 = v0.min(uvw[1]);
+        w0 = w0.min(uvw[2]);
+        u1 = u1.max(uvw[0]);
+        v1 = v1.max(uvw[1]);
+        w1 = w1.max(uvw[2]);
+    }
+    ([u0, v0], [u1, v1], w0, w1)
+}
+
+/// Collect representative 3D plate sample points on `part` (mesh vertices + triangle centroids +
+/// bounding corners when sparse) for fast inside/outside cut verification and piece centroids.
+fn sample_part_points(part: &Part) -> Vec<[f64; 3]> {
+    let mut pts = Vec::new();
+    let mesh = &part.mesh;
+    if !mesh.triangles.is_empty() {
+        let n_pos = mesh.positions.len();
+        let stride_v = (n_pos / 1500).max(1);
+        for i in (0..n_pos).step_by(stride_v) {
+            pts.push(mesh.positions[i]);
+        }
+        let n_tri = mesh.triangles.len();
+        let stride_t = (n_tri / 1500).max(1);
+        for i in (0..n_tri).step_by(stride_t) {
+            let [a, b, c] = mesh.triangles[i];
+            if let (Some(&pa), Some(&pb), Some(&pc)) = (
+                mesh.positions.get(a as usize),
+                mesh.positions.get(b as usize),
+                mesh.positions.get(c as usize),
+            ) {
+                pts.push([
+                    (pa[0] + pb[0] + pc[0]) / 3.0,
+                    (pa[1] + pb[1] + pc[1]) / 3.0,
+                    (pa[2] + pb[2] + pc[2]) / 3.0,
+                ]);
+            }
+        }
+    }
+    if pts.is_empty() {
+        let b = part.bounds();
+        for ix in 0..=2 {
+            for iy in 0..=2 {
+                for iz in 0..=2 {
+                    let fx = ix as f64 * 0.5;
+                    let fy = iy as f64 * 0.5;
+                    let fz = iz as f64 * 0.5;
+                    pts.push([
+                        b.min[0] + (b.max[0] - b.min[0]) * fx,
+                        b.min[1] + (b.max[1] - b.min[1]) * fy,
+                        b.min[2] + (b.max[2] - b.min[2]) * fz,
+                    ]);
+                }
+            }
+        }
+    }
+    pts
+}
+
+fn mean_point(pts: &[[f64; 3]], fallback: [f64; 3]) -> [f64; 3] {
+    if pts.is_empty() {
+        return fallback;
+    }
+    let mut sum = [0.0; 3];
+    for p in pts {
+        sum[0] += p[0];
+        sum[1] += p[1];
+        sum[2] += p[2];
+    }
+    let inv = 1.0 / pts.len() as f64;
+    [round_mm(sum[0] * inv), round_mm(sum[1] * inv), round_mm(sum[2] * inv)]
+}
+
+/// Remap a projected spline's points into the orthogonal projection plane along `-dir` when it is
+/// projected onto `target_obj`; otherwise return `(sp.clone(), sp.plane_frame())`.
+fn effective_cutter_spline(sp: &Spline, target_obj: &str) -> (Spline, SketchPlane) {
+    if let Some(proj) = sp.project.as_ref().filter(|p| p.target == target_obj) {
+        let len = (proj.dir[0] * proj.dir[0] + proj.dir[1] * proj.dir[1] + proj.dir[2] * proj.dir[2]).sqrt();
+        if len > 1e-9 && len.is_finite() {
+            let outward = [-proj.dir[0] / len, -proj.dir[1] / len, -proj.dir[2] / len];
+            let pl = SketchPlane::from_point_normal(sp.point_3d(sp.centre(), 0.0), outward);
+            let mut remapped = sp.clone();
+            remapped.points = sp
+                .points
+                .iter()
+                .map(|&p| {
+                    let q = sp.point_3d(p, 0.0);
+                    let uvw = to_plane_uvw(&pl, q);
+                    [uvw[0], uvw[1]]
+                })
+                .collect();
+            remapped.plane = Some(pl);
+            remapped.z = 0.0;
+            remapped.shape = None;
+            return (remapped, pl);
+        }
+    }
+    (sp.clone(), sp.plane_frame())
+}
+
+/// Prepared cutter prism specification for one drawing object against one 3D target.
+struct PreparedCutter {
+    closed: bool,
+    is_text: bool,
+    sp: Spline,
+    plane: SketchPlane,
+    sketch_expr: String,
+    poly_2d: Vec<[f64; 2]>,
+    w_lo: f64,
+    h_total: f64,
+    /// Sample hit point inside the cutter on `target` (if a small closed cutter sits inside a large face).
+    inner_hit: Option<[f64; 3]>,
+}
+
+impl PreparedCutter {
+    /// Emit a Splash expression constructing this cutter prism relative to `origin_plate`.
+    fn body_expr(&self, origin_plate: [f64; 3], use_brep: bool) -> String {
+        if self.is_text {
+            if let Some(txt) = text_slice_body_expr(&self.sp, origin_plate, self.w_lo, self.h_total) {
+                return txt;
+            }
+        }
+        let shifted = SketchPlane {
+            origin: [
+                self.plane.origin[0] - origin_plate[0],
+                self.plane.origin[1] - origin_plate[1],
+                self.plane.origin[2] - origin_plate[2],
+            ],
+            u: self.plane.u,
+            v: self.plane.v,
+            normal: self.plane.normal,
+        };
+        let (at, rot) = shifted.to_script_at_rotate();
+        let verb = if use_brep { "m.brep.extrude" } else { "m.extrude" };
+        let local = format!(
+            "{verb}({{sketch: {} plane: @xz height: {} at: [0mm, {}, 0mm]}})",
+            self.sketch_expr,
+            fmt_mm(self.h_total),
+            fmt_mm(self.w_lo),
+        );
+        if use_brep {
+            wrap_place(&local, at, rot, [1.0, 1.0, 1.0])
+        } else {
+            wrap_mesh_place(&local, at, rot, [1.0, 1.0, 1.0])
+        }
+    }
+
+    fn contains_3d(&self, p: [f64; 3]) -> bool {
+        let uvw = to_plane_uvw(&self.plane, p);
+        point_in_poly_2d([uvw[0], uvw[1]], &self.poly_2d)
+    }
+}
+
+/// Prepare one drawing object against `target_obj`/`part`. Returns `Ok(None)` when the drawing
+/// object cleanly misses `part` (or completely swallows it without splitting).
+fn prepare_cutter(
+    sp: &Spline,
+    target_obj: &str,
+    part: &Part,
+    samples: &[[f64; 3]],
+) -> Result<Option<PreparedCutter>, String> {
+    let (eff_sp, pl) = effective_cutter_spline(sp, target_obj);
+    let (tu0, tu1, w0, w1) = bounds_in_plane(&part.bounds(), &pl);
+    let span_w = (w1 - w0).abs();
+    let pad_w = (span_w * 0.25).clamp(5.0, 50.0);
+    let w_lo = w0 - pad_w;
+    let h_total = (span_w + 2.0 * pad_w).max(2.0);
+    let is_text = eff_sp.shape.as_deref().is_some_and(|s| parse_text_shape(s).is_some());
+
+    let (sketch_expr, poly_2d) = if eff_sp.closed {
+        closed_slice_sketch(&eff_sp)?
+    } else {
+        open_slice_half_space(&eff_sp, (tu0, tu1))?
+    };
+
+    let mut n_in = 0usize;
+    let mut n_out = 0usize;
+    for &p in samples {
+        let uvw = to_plane_uvw(&pl, p);
+        if point_in_poly_2d([uvw[0], uvw[1]], &poly_2d) {
+            n_in += 1;
+        } else {
+            n_out += 1;
+        }
+    }
+
+    // A small closed shape (or curved open notch) inside a coarse flat face (e.g. an 8-vertex box)
+    // may contain zero mesh vertices even though it cuts right through the face. Probe the mesh
+    // along `pl.normal` at interior / curve points to catch that case cleanly.
+    let mut inner_hit = None;
+    if (n_in == 0 || n_out == 0) && !part.mesh.triangles.is_empty() {
+        let mesh = &part.mesh;
+        let w_mid = 0.5 * (w0 + w1);
+        let probe_2d = |uv: [f64; 2]| -> Option<[f64; 3]> {
+            let orig = pl.to_plate(uv, w_mid);
+            line_hits_mesh(mesh, orig, pl.normal)
+        };
+        if eff_sp.closed && n_in == 0 && n_out > 0 {
+            let c = eff_sp.centre();
+            let mut candidates = vec![c];
+            let step = (poly_2d.len() / 8).max(1);
+            for i in (0..poly_2d.len()).step_by(step) {
+                candidates.push(poly_2d[i]);
+                candidates.push([(poly_2d[i][0] + c[0]) * 0.5, (poly_2d[i][1] + c[1]) * 0.5]);
+            }
+            for uv in candidates {
+                if let Some(hit) = probe_2d(uv) {
+                    inner_hit = Some(hit);
+                    n_in = 1;
+                    break;
+                }
+            }
+        } else if !eff_sp.closed {
+            // Check points slightly on both sides of the open curve when target mesh is sparse.
+            let step = (eff_sp.points.len() / 8).max(1);
+            for i in (0..eff_sp.points.len()).step_by(step) {
+                let p = eff_sp.points[i];
+                if let Some(hit) = probe_2d(p) {
+                    inner_hit = Some(hit);
+                    if n_in == 0 { n_in = 1; }
+                    if n_out == 0 { n_out = 1; }
+                    break;
+                }
+            }
+        }
+    }
+
+    if n_in == 0 || n_out == 0 {
+        return Ok(None);
+    }
+
+    Ok(Some(PreparedCutter {
+        closed: eff_sp.closed,
+        is_text,
+        sp: eff_sp,
+        plane: pl,
+        sketch_expr,
+        poly_2d,
+        w_lo,
+        h_total,
+        inner_hit,
+    }))
+}
+
+/// Emit one standalone Splash script computing `target` combined with `cutters` via `(cutter_idx,
+/// keep_inside)` (`true` = `intersect`, `false` = `subtract`), centered at `origin_plate`.
+#[allow(clippy::too_many_arguments)]
+fn build_piece_script(
+    target_obj: &str,
+    label: &str,
+    inlined: &crate::merge::InlinedOperand,
+    frame: &[[f64; 4]; 3],
+    origin_plate: [f64; 3],
+    cutters: &[PreparedCutter],
+    ops: &[(usize, bool)],
+    use_brep: bool,
+) -> String {
+    let mut src = String::from(fab_model::program::EMPTY);
+    src.push_str(&format!("{MARK} {target_obj} {label}\n"));
+    if inlined.uses_sketch_helpers {
+        src.push_str(SKETCH_HELPERS);
+    }
+    for hfn in &inlined.hoisted_fns {
+        src.push_str(hfn);
+    }
+    src.push_str(&inlined.fn_code);
+
+    let (at_t, rot_t, scale_t) = decompose_model_place(frame, origin_plate);
+    let call = format!("{}()", inlined.fn_name);
+    let t_placed = if use_brep {
+        wrap_place(&call, at_t, rot_t, scale_t)
+    } else {
+        wrap_mesh_place(&call, at_t, rot_t, scale_t)
+    };
+    src.push_str(&format!("let base = {t_placed}\n"));
+
+    let mut cur = "base".to_string();
+    let intersect_verb = if use_brep { "m.brep.intersect" } else { "m.intersect" };
+    let subtract_verb = if use_brep { "m.brep.subtract" } else { "m.subtract" };
+    for (step_idx, &(cutter_idx, keep_inside)) in ops.iter().enumerate() {
+        let cname = format!("cutter_{}", step_idx + 1);
+        let cexpr = cutters[cutter_idx].body_expr(origin_plate, use_brep);
+        src.push_str(&format!("let {cname} = {cexpr}\n"));
+        let next = if step_idx + 1 == ops.len() {
+            "slice".to_string()
+        } else {
+            format!("step_{}", step_idx + 1)
+        };
+        let verb = if keep_inside { intersect_verb } else { subtract_verb };
+        src.push_str(&format!("let {next} = {verb}({cur}, {cname})\n"));
+        cur = next;
+    }
+    src.push_str(&format!("object({cur}, name: \"slice\")\n"));
+    src
+}
+
+/// Build one atomic undoable [`SlicePlan`] slicing `targets` with `splines`, replacing each
+/// sliced target with its separate independent pieces (`slice1`, `slice2`, ...) positioned in place.
+pub fn slice_plan(
+    c: &Compiled,
+    ev: &Evaluated,
+    splines: &[(String, String)],
+    targets: &[String],
+) -> Result<SlicePlan, String> {
+    let mut unique_splines: Vec<(String, String)> = Vec::new();
+    for pair in splines {
+        if !unique_splines.contains(pair) {
+            unique_splines.push(pair.clone());
+        }
+    }
+    if unique_splines.is_empty() {
+        return Err("Select a spline or drawing shape to slice with.".into());
+    }
+    if unique_splines.len() > 6 {
+        return Err("Select up to 6 cutting shapes at once to slice.".into());
+    }
+    let mut unique_targets: Vec<String> = Vec::new();
+    for t in targets {
+        if !unique_targets.contains(t) {
+            unique_targets.push(t.clone());
+        }
+    }
+    if unique_targets.is_empty() {
+        return Err("Select or click a 3D object to slice.".into());
+    }
+
+    // Resolve all cutting splines from the compiled model.
+    let mut cutter_splines: Vec<((String, String), Spline)> = Vec::with_capacity(unique_splines.len());
+    for (inst, name) in &unique_splines {
+        let Some((_, sk, _)) = plate_edit::sketch_of(c, inst) else {
+            return Err(format!("Sketch '{inst}' is no longer in the model."));
+        };
+        let Some(sp) = sk.spline(name).cloned() else {
+            return Err(format!("Drawing object '{name}' is no longer in sketch '{inst}'."));
+        };
+        cutter_splines.push(((inst.clone(), name.clone()), sp));
+    }
+    let protected_splines: HashSet<(String, String)> = unique_splines.iter().cloned().collect();
+
+    // Reserve free `sliceN` instance names across all pieces created in this transaction.
+    let mut used_names: HashSet<String> = c.instances.iter().map(|i| i.name.clone()).collect();
+    let mut used_files: HashSet<String> = c.instances.iter().map(|i| i.script.file.clone()).collect();
+    for p in ev.plate.placed_parts() {
+        used_names.insert(p.name.clone());
+    }
+    let mut alloc_slice_name = || -> (String, String) {
+        let n = (1..)
+            .map(|i| format!("slice{i}"))
+            .find(|n| !used_names.contains(n) && !used_files.contains(&script_file(n)))
+            .unwrap();
+        let f = script_file(&n);
+        used_names.insert(n.clone());
+        used_files.insert(f.clone());
+        (n, f)
+    };
+
+    let mut sketch_solids_to_drop: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut regular_to_drop: Vec<String> = Vec::new();
+    let mut add_changes: Vec<Change> = Vec::new();
+    let mut created: Vec<(String, String)> = Vec::new();
+    let mut sliced_targets = 0usize;
+
+    for target_obj in &unique_targets {
+        let Some((target_inst, emitted)) = c.object(target_obj) else {
+            return Err(format!("Selected object '{target_obj}' is no longer in the model."));
+        };
+        let Some(solid) = target_inst.script.program.solids.get(emitted.solid) else {
+            return Err(format!("Selected object '{target_obj}' has no buildable solid."));
+        };
+        let Some(idx) = ev.plate.placed_parts().position(|p| p.object == *target_obj) else {
+            return Err(format!("Selected object '{target_obj}' is not placed on the plate."));
+        };
+        let Some(frame) = ev.placed_frame(idx).copied() else {
+            return Err(format!("Selected object '{target_obj}' has no transform frame."));
+        };
+        let Some(part) = ev.plate.placed_part(idx) else {
+            return Err(format!("Selected object '{target_obj}' has no geometry."));
+        };
+        let color = target_inst
+            .placed
+            .iter()
+            .find(|p| p.object == emitted.name)
+            .and_then(|p| p.color.clone());
+        let tb = part.bounds();
+        let target_center = [
+            round_mm((tb.min[0] + tb.max[0]) * 0.5),
+            round_mm((tb.min[1] + tb.max[1]) * 0.5),
+            round_mm((tb.min[2] + tb.max[2]) * 0.5),
+        ];
+        let samples = sample_part_points(part);
+
+        let mut cutters = Vec::new();
+        for (_, sp) in &cutter_splines {
+            if let Some(prepared) = prepare_cutter(sp, target_obj, part, &samples)? {
+                cutters.push(prepared);
+            }
+        }
+        if cutters.is_empty() {
+            continue;
+        }
+
+        let any_text_cutter = cutters.iter().any(|ct| ct.is_text);
+        let use_brep = !any_text_cutter
+            && ev.engine(idx) == Engine::Exact
+            && !source_uses_non_brep_ops(target_inst.script.source());
+        let inlined = if use_brep {
+            inline_brep_operand(target_inst, &solid.id, 1)?
+        } else {
+            inline_raw_operand(target_inst, &solid.id, 1)?
+        };
+
+        // Plan pieces as `(label, origin_plate, ops: Vec<(cutter_idx, keep_inside)>)`.
+        let mut piece_specs: Vec<(String, [f64; 3], Vec<(usize, bool)>)> = Vec::new();
+        if cutters.len() == 1 {
+            let mut in_pts = Vec::new();
+            let mut out_pts = Vec::new();
+            for &p in &samples {
+                if cutters[0].contains_3d(p) {
+                    in_pts.push(p);
+                } else {
+                    out_pts.push(p);
+                }
+            }
+            if in_pts.is_empty() {
+                if let Some(hit) = cutters[0].inner_hit {
+                    in_pts.push(hit);
+                }
+            }
+            piece_specs.push(("a".into(), mean_point(&in_pts, target_center), vec![(0, true)]));
+            piece_specs.push(("b".into(), mean_point(&out_pts, target_center), vec![(0, false)]));
+        } else if cutters.iter().all(|ct| ct.closed) {
+            // Multiple closed cookie-cutters: each inner cutout is a separate piece plus one outer body.
+            let mut out_all = Vec::new();
+            for (ci, ct) in cutters.iter().enumerate() {
+                let mut in_pts: Vec<[f64; 3]> = samples.iter().copied().filter(|&p| ct.contains_3d(p)).collect();
+                if in_pts.is_empty() {
+                    if let Some(hit) = ct.inner_hit {
+                        in_pts.push(hit);
+                    }
+                }
+                piece_specs.push((format!("cut_{}", ci + 1), mean_point(&in_pts, target_center), vec![(ci, true)]));
+            }
+            for &p in &samples {
+                if cutters.iter().all(|ct| !ct.contains_3d(p)) {
+                    out_all.push(p);
+                }
+            }
+            if !out_all.is_empty() {
+                let ops: Vec<(usize, bool)> = (0..cutters.len()).map(|ci| (ci, false)).collect();
+                piece_specs.push(("outer".into(), mean_point(&out_all, target_center), ops));
+            }
+        } else {
+            // Multiple open (or mixed) cutters: emit only occupied sign-combination cells.
+            let mut buckets: BTreeMap<u32, Vec<[f64; 3]>> = BTreeMap::new();
+            for &p in &samples {
+                let mut mask = 0u32;
+                for (ci, ct) in cutters.iter().enumerate() {
+                    if ct.contains_3d(p) {
+                        mask |= 1u32 << ci;
+                    }
+                }
+                buckets.entry(mask).or_default().push(p);
+            }
+            if buckets.len() < 2 {
+                continue;
+            }
+            for (piece_idx, (mask, pts)) in buckets.into_iter().enumerate() {
+                let ops: Vec<(usize, bool)> = (0..cutters.len())
+                    .map(|ci| (ci, (mask & (1u32 << ci)) != 0))
+                    .collect();
+                piece_specs.push((format!("p{}", piece_idx + 1), mean_point(&pts, target_center), ops));
+            }
+        }
+
+        if piece_specs.len() < 2 {
+            continue;
+        }
+        sliced_targets += 1;
+
+        // Mark original target for atomic removal.
+        if plate_edit::sketch_of(c, &target_inst.name).is_some() {
+            sketch_solids_to_drop
+                .entry(target_inst.name.clone())
+                .or_default()
+                .insert(emitted.name.clone());
+        } else {
+            regular_to_drop.push(target_obj.clone());
+        }
+
+        for (label, origin_plate, ops) in piece_specs {
+            let (inst_name, file_name) = alloc_slice_name();
+            let src = build_piece_script(
+                target_obj,
+                &label,
+                &inlined,
+                &frame,
+                origin_plate,
+                &cutters,
+                &ops,
+                use_brep,
+            );
+            add_changes.push(Change::AddInstance {
+                file: file_name,
+                source: Some(src),
+                name: Some(inst_name.clone()),
+                at: Some([origin_plate[0], origin_plate[1]]),
+            });
+            let place = |arg| Change::Place {
+                instance: inst_name.clone(),
+                object: "slice".to_string(),
+                arg,
+            };
+            add_changes.extend([
+                place(PlaceArg::Drop(false)),
+                place(PlaceArg::At(Some([origin_plate[0], origin_plate[1]]))),
+                place(PlaceArg::Z(origin_plate[2])),
+                place(PlaceArg::Rotate([0.0; 3])),
+                place(PlaceArg::Scale([1.0; 3])),
+            ]);
+            if let Some(col) = color.clone() {
+                add_changes.push(place(PlaceArg::Color(Some(col))));
+            }
+            created.push((inst_name, "slice".to_string()));
+        }
+    }
+
+    if sliced_targets == 0 || created.is_empty() {
+        return Err("The selected drawing object does not cross the 3D object — position it across the object to slice.".into());
+    }
+
+    // Remove replaced targets first, preserving all cutting splines cleanly.
+    let mut changes = Vec::new();
+    if !regular_to_drop.is_empty() {
+        changes.extend(plate_edit::delete_edits(c, &regular_to_drop, false)?);
+    }
+    for (inst_name, drop_solids) in sketch_solids_to_drop {
+        if let Some((file, mut sk, renew)) = plate_edit::sketch_of(c, &inst_name) {
+            let old_sk = sk.clone();
+            let mut dropped_splines: HashSet<String> = HashSet::new();
+            for solid in &sk.solids {
+                if drop_solids.contains(&solid.name) {
+                    for sp in solid.make.splines() {
+                        dropped_splines.insert(sp.to_string());
+                    }
+                }
+            }
+            sk.solids.retain(|s| !drop_solids.contains(&s.name));
+            sk.tail = sk.filtered_tail(&sk.solids);
+            let kept_splines: HashSet<String> = sk
+                .solids
+                .iter()
+                .flat_map(|s| s.make.splines().into_iter().map(str::to_string))
+                .collect();
+            sk.splines.retain(|sp| {
+                !dropped_splines.contains(&sp.name)
+                    || kept_splines.contains(&sp.name)
+                    || protected_splines.contains(&(inst_name.clone(), sp.name.clone()))
+            });
+            if sk.splines.is_empty() && sk.solids.is_empty() {
+                changes.push(Change::RemoveInstance { instance: inst_name });
+            } else {
+                changes.extend(fab_model::sketch::changes_preserving_paint(
+                    &c.strokes,
+                    &inst_name,
+                    &file,
+                    false,
+                    renew,
+                    Some(&old_sk),
+                    &sk,
+                ));
+                if let Some(inst) = c.instance(&inst_name) {
+                    for (param_name, _) in &inst.params {
+                        if drop_solids.iter().any(|solid| {
+                            param_name == solid
+                                || param_name
+                                    .strip_prefix(solid.as_str())
+                                    .is_some_and(|rest| rest.starts_with('_'))
+                        }) {
+                            changes.push(Change::Param {
+                                instance: inst_name.clone(),
+                                name: param_name.clone(),
+                                value: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    changes.extend(add_changes);
+
+    let summary = if sliced_targets == 1 {
+        format!("Sliced into {} pieces", created.len())
+    } else {
+        format!("Sliced {sliced_targets} objects into {} pieces", created.len())
+    };
+    Ok(SlicePlan {
+        changes,
+        created,
+        summary,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fab::api::{ShapeKind, SketchShape};
+    use fab_model::eval::Evaluator;
+    use fab_model::sketch::{self, Make, Sketch, Solid};
+    use fab_model::{FabModel, HistoryAction, Modelling};
+    use fab_plate::machine::Machine;
+
+    fn empty_model(mode: Modelling) -> (FabModel, Evaluator) {
+        let model = FabModel::with_script(
+            "seed",
+            "seed.cad.splash",
+            &format!("{}let s = m.box({{size: [10mm 10mm 10mm]}})\nobject(s)\n", fab_model::program::EMPTY),
+        );
+        let mut eval = Evaluator::new(Machine::dual_nozzle_350(), mode);
+        let (_, _) = model.evaluate(&mut eval, None).unwrap();
+        let mut m = model;
+        let _ = m
+            .apply(
+                &mut eval,
+                "clear",
+                m.head(),
+                &[Change::RemoveInstance { instance: "seed".into() }],
+                None,
+            )
+            .unwrap();
+        (m, eval)
+    }
+
+    fn apply(model: &mut FabModel, eval: &mut Evaluator, label: &str, changes: &[Change]) -> (Compiled, Evaluated) {
+        let (_, update) = model
+            .apply(eval, label, model.head(), changes, None)
+            .unwrap_or_else(|e| panic!("{label} failed: {e}"));
+        update.expect("apply publishes update")
+    }
+
+    fn mesh_volume_mm3(mesh: &PartMesh) -> f64 {
+        let mut v = 0.0;
+        for &[a, b, c] in &mesh.triangles {
+            let pa = mesh.positions[a as usize];
+            let pb = mesh.positions[b as usize];
+            let pc = mesh.positions[c as usize];
+            v += dot3(pa, cross3(pb, pc)) / 6.0;
+        }
+        v.abs()
+    }
+
+    #[test]
+    fn slice_beveled_rounded_rect_with_open_spline_and_reslice_watertight_with_undo() {
+        for mode in [Modelling::Exact, Modelling::Fast] {
+            let (mut model, mut eval) = empty_model(mode);
+            // Exact screenshot constellation: extruded & beveled rounded rectangle + open smooth
+            // S-curve spline crossing right across it in the same sketch (`sketch1`).
+            let rect_sh = SketchShape {
+                kind: ShapeKind::Rect,
+                center: [120.0, 120.0],
+                size: [40.0, 60.0],
+                corner: 6.0,
+                sides: 0,
+                turn: 0.0,
+            };
+            let (rect_pts, rect_smooth) = rect_sh.outline();
+            let mut sk = Sketch::default();
+            sk.splines.push(Spline {
+                name: "spline1".into(),
+                points: rect_pts,
+                z: 0.0,
+                smooth: rect_smooth,
+                closed: true,
+                handles: Vec::new(),
+                shape: Some(rect_sh.to_text()),
+                plane: None,
+                project: None,
+            });
+            sk.solids.push(Solid {
+                name: "extrude1".into(),
+                make: Make::Extrude {
+                    of: "spline1".into(),
+                    height: 20.0,
+                    taper: 1.0,
+                    twist: 0.0,
+                    top: 3.0,
+                    bottom: 0.0,
+                    top_chamfer: false,
+                    bottom_chamfer: false,
+                },
+            });
+            sk.splines.push(Spline {
+                name: "spline2".into(),
+                points: vec![[80.0, 120.0], [115.0, 126.0], [130.0, 108.0], [160.0, 110.0]],
+                z: 0.0,
+                smooth: true,
+                closed: false,
+                handles: Vec::new(),
+                shape: None,
+                plane: None,
+                project: None,
+            });
+            let (c, ev) = apply(
+                &mut model,
+                &mut eval,
+                "setup",
+                &sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sk),
+            );
+            let orig_obj = ev
+                .plate
+                .placed_parts()
+                .find(|p| p.object.starts_with("sketch1/extrude1"))
+                .expect("extrude1")
+                .object
+                .clone();
+            let orig = ev.plate.placed_parts().find(|p| p.object == orig_obj).expect("extrude1");
+            let orig_vol = mesh_volume_mm3(&orig.mesh);
+            let orig_bb = orig.bounds();
+            assert!(orig_vol > 30_000.0, "{mode:?}: original volume sane: {orig_vol}");
+
+            // Slice extrude1 with open spline2.
+            let plan = slice_plan(
+                &c,
+                &ev,
+                &[("sketch1".into(), "spline2".into())],
+                &[orig_obj.clone()],
+            )
+            .expect("open spline slice_plan succeeds");
+            assert_eq!(plan.created.len(), 2, "{mode:?}: creates 2 separate pieces");
+
+            let (c2, ev2) = apply(&mut model, &mut eval, "slice", &plan.changes);
+            assert!(
+                ev2.plate.placed_parts().all(|p| p.object != orig_obj),
+                "{mode:?}: original extrude1 replaced"
+            );
+            // Cutting spline2 is preserved in sketch1.
+            let (_, sk_after, _) = plate_edit::sketch_of(&c2, "sketch1").expect("sketch1 kept");
+            assert!(sk_after.spline("spline2").is_some(), "{mode:?}: cutting spline2 preserved");
+
+            let mut sum_vol = 0.0;
+            let mut min_all = [f64::INFINITY; 3];
+            let mut max_all = [f64::NEG_INFINITY; 3];
+            for (inst, obj) in &plan.created {
+                let id = format!("{inst}/{obj}");
+                let p = ev2.plate.placed_parts().find(|p| p.object == id).expect("sliced piece");
+                assert_eq!(p.mesh.open_edges(), 0, "{mode:?}: {id} must be watertight");
+                let vol = mesh_volume_mm3(&p.mesh);
+                assert!(vol > 5_000.0, "{mode:?}: {id} has substantial volume: {vol}");
+                sum_vol += vol;
+                let bb = p.bounds();
+                for k in 0..3 {
+                    min_all[k] = min_all[k].min(bb.min[k]);
+                    max_all[k] = max_all[k].max(bb.max[k]);
+                }
+            }
+            assert!(
+                ((sum_vol - orig_vol) / orig_vol).abs() < 0.01,
+                "{mode:?}: volumes conserved (orig={orig_vol:.1}, sum={sum_vol:.1})"
+            );
+            for k in 0..3 {
+                assert!(
+                    (min_all[k] - orig_bb.min[k]).abs() < 0.25 && (max_all[k] - orig_bb.max[k]).abs() < 0.25,
+                    "{mode:?}: axis {k} bounds preserved: orig=({:?},{:?}) sliced=({:?},{:?})",
+                    orig_bb.min, orig_bb.max, min_all, max_all
+                );
+            }
+
+            // Recursive slice: slice piece 1 again with a vertical straight 2-point line!
+            let mut sk2 = sk_after.clone();
+            sk2.splines.push(Spline {
+                name: "line3".into(),
+                points: vec![[120.0, 80.0], [120.0, 160.0]],
+                z: 0.0,
+                smooth: false,
+                closed: false,
+                handles: Vec::new(),
+                shape: None,
+                plane: None,
+                project: None,
+            });
+            let (c3, ev3) = apply(
+                &mut model,
+                &mut eval,
+                "add-line",
+                &sketch::changes("sketch1", "sketch1.cad.splash", false, false, &sk2),
+            );
+            let first_piece = format!("{}/{}", plan.created[0].0, plan.created[0].1);
+            let plan2 = slice_plan(
+                &c3,
+                &ev3,
+                &[("sketch1".into(), "line3".into())],
+                &[first_piece.clone()],
+            )
+            .expect("re-slicing a sliced piece succeeds");
+            assert_eq!(plan2.created.len(), 2);
+            let (_, ev4) = apply(&mut model, &mut eval, "reslice", &plan2.changes);
+            assert_eq!(ev4.plate.placed_parts().count(), 3, "{mode:?}: now 3 independent pieces on plate");
+            for p in ev4.plate.placed_parts() {
+                assert_eq!(p.mesh.open_edges(), 0, "{mode:?}: {} watertight after reslice", p.object);
+            }
+
+            // Undo reslice -> undo add-line -> undo slice -> restores original extrude1 cleanly!
+            for _ in 0..3 {
+                let h = model.head();
+                model.history(&mut eval, h, HistoryAction::Undo, None).unwrap();
+            }
+            let (_, ev_undo) = model.evaluate(&mut eval, None).unwrap();
+            assert!(
+                ev_undo.plate.placed_parts().any(|p| p.object == orig_obj),
+                "{mode:?}: undo restores original extrude1"
+            );
+            assert_eq!(ev_undo.plate.placed_parts().count(), 1, "{mode:?}: undo removes sliced pieces");
+        }
+    }
+
+    #[test]
+    fn slice_supports_line_arc_closed_circle_vertical_plane_and_multi_spline_cutters() {
+        let (mut model, mut eval) = empty_model(Modelling::Exact);
+        let box_src = format!(
+            "{}let blk = m.brep.box({{size: [40mm, 20mm, 40mm] at: [0mm, 10mm, 0mm]}})\nobject(blk)\n",
+            fab_model::program::EMPTY
+        );
+        let add_box = |name: &str, at: [f64; 2]| Change::AddInstance {
+            file: format!("{name}.cad.splash"),
+            source: Some(box_src.clone()),
+            name: Some(name.into()),
+            at: Some(at),
+        };
+        let circle_sh = SketchShape {
+            kind: ShapeKind::Circle,
+            center: [180.0, 100.0],
+            size: [10.0, 0.0],
+            corner: 0.0,
+            sides: 0,
+            turn: 0.0,
+        };
+        let (c_pts, c_smooth) = circle_sh.outline();
+        let arc_sh = SketchShape {
+            kind: ShapeKind::Arc,
+            center: [100.0, 175.0],
+            size: [28.0, 120.0],
+            corner: 0.0,
+            sides: 0,
+            turn: 30.0,
+        };
+        let (a_pts, a_smooth) = arc_sh.outline();
+        let front_plane = SketchPlane {
+            origin: [180.0, 180.0, 0.0],
+            u: [1.0, 0.0, 0.0],
+            v: [0.0, 0.0, 1.0],
+            normal: [0.0, -1.0, 0.0],
+        };
+        let mut sk = Sketch::default();
+        // 1. Two crossing straight lines over b_multi at (100, 100).
+        sk.splines.push(Spline {
+            name: "cut_x".into(),
+            points: vec![[70.0, 100.0], [130.0, 100.0]],
+            z: 0.0, smooth: false, closed: false, handles: Vec::new(), shape: None, plane: None, project: None,
+        });
+        sk.splines.push(Spline {
+            name: "cut_y".into(),
+            points: vec![[100.0, 70.0], [100.0, 130.0]],
+            z: 0.0, smooth: false, closed: false, handles: Vec::new(), shape: None, plane: None, project: None,
+        });
+        // 2. Closed circle centered inside b_circle at (180, 100).
+        sk.splines.push(Spline {
+            name: "cut_circle".into(),
+            points: c_pts,
+            z: 0.0, smooth: c_smooth, closed: true, handles: Vec::new(), shape: Some(circle_sh.to_text()), plane: None, project: None,
+        });
+        // 3. Open circular arc crossing b_arc at (100, 180).
+        sk.splines.push(Spline {
+            name: "cut_arc".into(),
+            points: a_pts,
+            z: 0.0, smooth: a_smooth, closed: false, handles: Vec::new(), shape: Some(arc_sh.to_text()), plane: None, project: None,
+        });
+        // 4. Open curved spline on vertical Front plane slicing b_vert at (180, 180) horizontally at Z ~ 10mm.
+        sk.splines.push(Spline {
+            name: "cut_front".into(),
+            points: vec![[-30.0, 8.0], [0.0, 12.0], [30.0, 8.0]],
+            z: 0.0, smooth: true, closed: false, handles: Vec::new(), shape: None, plane: Some(front_plane), project: None,
+        });
+        // 5. Miss spline far away.
+        sk.splines.push(Spline {
+            name: "cut_miss".into(),
+            points: vec![[10.0, 10.0], [20.0, 10.0]],
+            z: 0.0, smooth: false, closed: false, handles: Vec::new(), shape: None, plane: None, project: None,
+        });
+
+        let mut init_changes = vec![
+            add_box("b_multi", [100.0, 100.0]),
+            add_box("b_circle", [180.0, 100.0]),
+            add_box("b_arc", [100.0, 180.0]),
+            add_box("b_vert", [180.0, 180.0]),
+        ];
+        init_changes.extend(sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sk));
+        let (c, ev) = apply(&mut model, &mut eval, "setup", &init_changes);
+
+        let expected_box_vol = 40.0 * 40.0 * 20.0;
+
+        // A. Miss spline returns clean error.
+        let err = slice_plan(&c, &ev, &[("sketch1".into(), "cut_miss".into())], &["b_multi/blk".into()])
+            .expect_err("miss spline should refuse cleanly");
+        assert!(err.contains("does not cross"), "helpful error: {err}");
+
+        // B. 2 crossing lines dice b_multi into 4 watertight quarters conserving volume.
+        let p_multi = slice_plan(
+            &c,
+            &ev,
+            &[("sketch1".into(), "cut_x".into()), ("sketch1".into(), "cut_y".into())],
+            &["b_multi/blk".into()],
+        )
+        .expect("2 crossing lines slice plan");
+        assert_eq!(p_multi.created.len(), 4, "2 crossing lines produce 4 quarters");
+        let (c, ev) = apply(&mut model, &mut eval, "slice-multi", &p_multi.changes);
+        let vol_multi: f64 = p_multi.created.iter().map(|(i, o)| {
+            let p = ev.plate.placed_parts().find(|p| p.object == format!("{i}/{o}")).unwrap();
+            assert_eq!(p.mesh.open_edges(), 0, "quarter watertight");
+            mesh_volume_mm3(&p.mesh)
+        }).sum();
+        assert!(((vol_multi - expected_box_vol) / expected_box_vol).abs() < 0.01, "4 quarters conserve volume: {vol_multi}");
+
+        // C. Closed circle cookie-cuts b_circle into cylindrical core + outer body with through-hole.
+        let p_circ = slice_plan(&c, &ev, &[("sketch1".into(), "cut_circle".into())], &["b_circle/blk".into()])
+            .expect("closed circle slice plan");
+        assert_eq!(p_circ.created.len(), 2);
+        let (c, ev) = apply(&mut model, &mut eval, "slice-circle", &p_circ.changes);
+        let vols_circ: Vec<f64> = p_circ.created.iter().map(|(i, o)| {
+            let p = ev.plate.placed_parts().find(|p| p.object == format!("{i}/{o}")).unwrap();
+            assert_eq!(p.mesh.open_edges(), 0, "circle piece watertight");
+            mesh_volume_mm3(&p.mesh)
+        }).collect();
+        let expected_core = std::f64::consts::PI * 100.0 * 20.0;
+        assert!((vols_circ[0] - expected_core).abs() / expected_core < 0.02, "core volume matches cylinder: {}", vols_circ[0]);
+        assert!(((vols_circ[0] + vols_circ[1]) - expected_box_vol).abs() / expected_box_vol < 0.01, "circle cut conserves total volume");
+
+        // D. Open circular arc slices b_arc into 2 watertight curved-interface pieces.
+        let p_arc = slice_plan(&c, &ev, &[("sketch1".into(), "cut_arc".into())], &["b_arc/blk".into()])
+            .expect("arc slice plan");
+        assert_eq!(p_arc.created.len(), 2);
+        let (c, ev) = apply(&mut model, &mut eval, "slice-arc", &p_arc.changes);
+        let vol_arc: f64 = p_arc.created.iter().map(|(i, o)| {
+            let p = ev.plate.placed_parts().find(|p| p.object == format!("{i}/{o}")).unwrap();
+            assert_eq!(p.mesh.open_edges(), 0, "arc piece watertight");
+            mesh_volume_mm3(&p.mesh)
+        }).sum();
+        assert!(((vol_arc - expected_box_vol) / expected_box_vol).abs() < 0.01, "arc cut conserves volume: {vol_arc}");
+
+        // E. Vertical Front-plane spline slices b_vert horizontally into upper + lower watertight pieces.
+        let p_vert = slice_plan(&c, &ev, &[("sketch1".into(), "cut_front".into())], &["b_vert/blk".into()])
+            .expect("front-plane slice plan");
+        assert_eq!(p_vert.created.len(), 2);
+        let (_, ev) = apply(&mut model, &mut eval, "slice-vert", &p_vert.changes);
+        let vol_vert: f64 = p_vert.created.iter().map(|(i, o)| {
+            let p = ev.plate.placed_parts().find(|p| p.object == format!("{i}/{o}")).unwrap();
+            assert_eq!(p.mesh.open_edges(), 0, "front-plane piece watertight");
+            mesh_volume_mm3(&p.mesh)
+        }).sum();
+        assert!(((vol_vert - expected_box_vol) / expected_box_vol).abs() < 0.01, "front-plane cut conserves volume: {vol_vert}");
+    }
+}

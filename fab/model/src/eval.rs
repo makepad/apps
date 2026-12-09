@@ -521,7 +521,7 @@ pub fn subobject_union_split(
             }
             // Allow unary fillets/chamfers (e.g. merged intersection seam bevels, including nested merges)
             // anywhere along the pure-additive path strictly above `target`.
-            Op::Brep { op: BrepOp::Fillet { .. } | BrepOp::Chamfer { .. }, inputs } if inputs.len() == 1 => {
+            Op::Brep { op: BrepOp::Fillet { .. } | BrepOp::Chamfer { .. } | BrepOp::BevelVertex { .. }, inputs } if inputs.len() == 1 => {
                 walk(g, inputs[0], target, xf, memo, statics, moving, saw_union)
             }
             Op::Fillet { source, .. } | Op::Chamfer { source, .. } => {
@@ -2174,6 +2174,14 @@ pub struct Evaluator {
     brep_bounds_cache: HashMap<makepad_csg_graph::Key, ([f64; 3], [f64; 3])>,
     /// Cached model-frame intersection seams of merged B-rep bodies by `(object, body_key)`.
     seam_cache: HashMap<(String, makepad_csg_graph::Key), Option<EvaluatedSeam>>,
+    /// Whether unplaced (`at: None`) objects dynamically shelf-pack on every build (true in Print
+    /// mode, CLI, and tests; false in Design mode where unplaced objects keep their frozen origin
+    /// coordinates instead of shifting when other parts change size).
+    auto_arrange: bool,
+    /// Frozen model-origin XY coordinates for unplaced (`at: None`) object groups while
+    /// `auto_arrange` is false, updated whenever `auto_arrange` packs them so toggling
+    /// Print -> Design preserves exact positions without a jump.
+    frozen_slots: BTreeMap<String, [f64; 2]>,
     /// The B-rep parts' clay as last built: an edit of the body moves it with its face
     /// instead of baking the strokes anew ([`crate::clay_regen::evaluate_brep_clay`]).
     clay_regen: crate::clay_regen::ClayRegenCache,
@@ -2781,12 +2789,58 @@ impl Evaluator {
             part_cache: HashMap::new(),
             brep_bounds_cache: HashMap::new(),
             seam_cache: HashMap::new(),
+            auto_arrange: true,
+            frozen_slots: BTreeMap::new(),
             clay_regen: Default::default(),
         }
     }
 
     pub fn modelling(&self) -> crate::Modelling {
         self.modelling
+    }
+
+    pub fn auto_arrange(&self) -> bool {
+        self.auto_arrange
+    }
+
+    /// Enable or disable dynamic shelf-packing of unplaced (`at: None`) objects. Returns `true`
+    /// when the state changed. Turning it off keeps [`Self::frozen_slots`] from the most recent
+    /// evaluation so parts stay put on Print -> Design transitions.
+    pub fn set_auto_arrange(&mut self, on: bool) -> bool {
+        if self.auto_arrange == on {
+            return false;
+        }
+        self.auto_arrange = on;
+        true
+    }
+
+    /// Swap out the frozen slot table (e.g. when switching documents on the bed).
+    pub fn take_frozen_slots(&mut self) -> BTreeMap<String, [f64; 2]> {
+        std::mem::take(&mut self.frozen_slots)
+    }
+
+    /// Restore a previously taken frozen slot table (e.g. if a document switch rolled back).
+    pub fn restore_frozen_slots(&mut self, slots: BTreeMap<String, [f64; 2]>) {
+        self.frozen_slots = slots;
+    }
+
+    /// Populate [`Self::frozen_slots`] from an existing [`Evaluated`] build's frames for all
+    /// unplaced (`at: None`) object groups (used when reusing a cached build on document switch).
+    pub fn seed_frozen_slots_from(&mut self, ev: &Evaluated) {
+        self.frozen_slots.clear();
+        for idx in 0..ev.plate.placed_parts().count() {
+            let Some(h) = ev.placed_handles(idx) else { continue };
+            if h.at.is_some() {
+                continue;
+            }
+            let Some(group) = h.place.as_ref() else { continue };
+            if self.frozen_slots.contains_key(group) {
+                continue;
+            }
+            if let Some(frame) = ev.placed_frame(idx) {
+                self.frozen_slots.insert(group.clone(), [frame[0][3], frame[1][3]]);
+            }
+        }
     }
 
     pub fn set_modelling(&mut self, modelling: crate::Modelling) {
@@ -3796,7 +3850,7 @@ impl Evaluator {
     }
 
     fn plan_and_layout_plate(
-        &self, c: &Compiled, arrange_gap: Option<f64>, instances: InstanceMeshes, build: &mut MeshBuild,
+        &mut self, c: &Compiled, arrange_gap: Option<f64>, instances: InstanceMeshes, build: &mut MeshBuild,
         mapped: &Mapped, steps: &Steps<'_>, plate_step: Option<&makepad_jobs::JobReporter>,
     ) -> Result<LaidOutPlate, Failure> {
         let InstanceMeshes { mut meshes, placements, part_group, attached, part_fields, part_volumes, part_rests, part_solids } = instances;
@@ -3822,7 +3876,7 @@ impl Evaluator {
         let by_object = c.settings.iter().rev().find(|(k, _)| k == "print_sequence").is_some_and(|(_, v)| v == "by object");
         let requested = arrange_gap.unwrap_or(DEFAULT_ARRANGE_GAP);
         let gap = shelf_gap(&self.machine, by_object, requested);
-        if gap > requested {
+        if self.auto_arrange && gap > requested {
             warnings.push(format!("Object-by-object printing raised the arrange gap from {requested} mm to {gap} mm for toolhead clearance."));
         }
         // A grown pattern grows on its part's own shape in the model frame: a mesh part's before
@@ -3906,7 +3960,7 @@ impl Evaluator {
         }
         // Each object stands where every nozzle its colours print with reaches.
         let nozzles = object_nozzles(&plans, part_colors, printed, &attached, &part_group, colors, mapped);
-        let (model_to_plate, frames, in_part, rest_gaps, unplaced) = layout(&self.machine, &self.rim, by_object, gap, parts, render, &placements, &part_group, &nozzles, &part_fields, &part_rests, &part_solids, &attached, layer_height(&c.settings), &mut |shape, key, m| extent_of(shape, key, m));
+        let (model_to_plate, frames, in_part, rest_gaps, unplaced) = layout(&self.machine, &self.rim, by_object, gap, self.auto_arrange, &mut self.frozen_slots, parts, render, &placements, &part_group, &nozzles, &part_fields, &part_rests, &part_solids, &attached, layer_height(&c.settings), &mut |shape, key, m| extent_of(shape, key, m));
         steps.halt()?;
         warnings.extend(unplaced.into_iter().map(|(g, size)| no_room(&self.machine, &g, size, &nozzles[&g])));
         for ((part, steps), m) in parts.iter_mut().zip(print_steps).zip(&model_to_plate) {
@@ -4211,6 +4265,15 @@ impl Evaluator {
             content.update(&[by_object as u8]);
             content.update(&gap.to_bits().to_le_bytes());
         }
+        if !self.auto_arrange {
+            content.update(b"design_frozen");
+            for (g, xy) in &self.frozen_slots {
+                content.update(g.as_bytes());
+                content.update(&[0]);
+                content.update(&xy[0].to_bits().to_le_bytes());
+                content.update(&xy[1].to_bits().to_le_bytes());
+            }
+        }
         // Calibrated joints and weaves can change the printable solids under the same script.
         content.update(b"part_nodes");
         for &(ii, s) in &part_src {
@@ -4366,6 +4429,7 @@ impl Evaluator {
                 };
                 let names = match &p.graph.node(node).op {
                     Op::Brep { op: BrepOp::Fillet { edges, .. } | BrepOp::Chamfer { edges, .. }, .. } => !edges.named.is_empty(),
+                    Op::Brep { op: BrepOp::BevelVertex { vertices, .. }, .. } => !vertices.named.is_empty(),
                     Op::Brep { op: BrepOp::Shell { open: Open::Faces(_), .. } | BrepOp::Pull { .. } | BrepOp::Hole { on: Some(_), .. }, .. } => true,
                     _ => false,
                 };
@@ -4877,6 +4941,8 @@ fn layout(
     rim: &Rim,
     by_object: bool,
     gap: f64,
+    auto_arrange: bool,
+    frozen_slots: &mut BTreeMap<String, [f64; 2]>,
     parts: &mut [Part],
     render: &mut [RenderMesh],
     placements: &BTreeMap<String, Placement>,
@@ -5005,41 +5071,86 @@ fn layout(
         let gap = rest[group[i].as_str()] - bottom?.bound;
         (gap > EXTENT_TOL).then_some((i, gap))
     }).collect();
-    // Where each object goes: its origin to its `at`, else its footprint centre to its slot in
-    // the shelf pack of every object (a placed one keeps its slot, so placing one never moves
-    // another).
+    // Where each object goes: its origin to its `at`, else (when `auto_arrange` is active, i.e.
+    // Print mode) its footprint centre to its slot in the shelf pack of every object (a placed one
+    // keeps its slot, so placing one never moves another). When `auto_arrange` is off (Design
+    // mode), unplaced objects keep their frozen origin coordinates instead of shifting as other
+    // objects change size, and bed-fit `no_room` warnings are suppressed.
     let mut slot: BTreeMap<&str, [f64; 2]> = BTreeMap::new();
-    // Free (arranged) objects pack by their actual transformed footprint (`after`) so rotated or
-    // scaled parts respect the gap and bed bounds; pinned objects keep their pre-transform slot
-    // size (`before`) so turning or scaling a placed part never shifts other free parts.
-    // A slot keeps what the job prints round the object (its brim and the skirt) where the
-    // object's nozzles reach, and as far off the bed's edges.
-    let reach = |g: &str, size: [f64; 2], height: f64| inset_on(machine.reach(nozzles.get(g).map_or(&[][..], Vec::as_slice)), machine.bed, rim.past(size, height));
-    let mut all: Vec<(&str, [f64; 2], f64, Rect)> = before.iter().map(|(g, b)| {
-        let b = if placements.get(g).is_none_or(|p| p.at.is_none()) {
-            after.get(g).unwrap_or(b)
-        } else {
-            b
-        };
-        let (size, height) = ([b.max[0] - b.min[0], b.max[1] - b.min[1]], b.max[2] - b.min[2]);
-        (g.as_str(), size, height, reach(g, size, height))
-    }).collect();
-    let (slots, no_slot) = shelf_pack(machine, &mut all, by_object, gap);
-    for (g, at) in slots {
-        slot.insert(g, at);
+    let needs_pack = auto_arrange
+        || before
+            .keys()
+            .any(|g| placements.get(g).is_none_or(|p| p.at.is_none()) && !frozen_slots.contains_key(g));
+    let mut unplaced = Vec::new();
+    if needs_pack {
+        // Free (arranged) objects pack by their actual transformed footprint (`after`) so rotated
+        // or scaled parts respect the gap and bed bounds; pinned objects keep their pre-transform
+        // slot size (`before`) so turning or scaling a placed part never shifts other free parts.
+        // A slot keeps what the job prints round the object (its brim and the skirt) where the
+        // object's nozzles reach, and as far off the bed's edges.
+        let reach = |g: &str, size: [f64; 2], height: f64| inset_on(machine.reach(nozzles.get(g).map_or(&[][..], Vec::as_slice)), machine.bed, rim.past(size, height));
+        let mut all: Vec<(&str, [f64; 2], f64, Rect)> = before.iter().map(|(g, b)| {
+            let b = if placements.get(g).is_none_or(|p| p.at.is_none()) {
+                after.get(g).unwrap_or(b)
+            } else {
+                b
+            };
+            let (size, height) = ([b.max[0] - b.min[0], b.max[1] - b.min[1]], b.max[2] - b.min[2]);
+            (g.as_str(), size, height, reach(g, size, height))
+        }).collect();
+        let (slots, no_slot) = shelf_pack(machine, &mut all, by_object, gap);
+        for (g, at) in slots {
+            slot.insert(g, at);
+        }
+        if auto_arrange {
+            // A placed object stands where it was put.
+            unplaced = no_slot
+                .into_iter()
+                .filter(|g| placements.get(*g).is_none_or(|p| p.at.is_none()))
+                .map(|g| {
+                    let [w, d, _] = after.get(g).unwrap_or(&before[g]).size();
+                    (g.to_string(), [w, d])
+                })
+                .collect();
+        }
     }
-    // A placed object stands where it was put.
-    let unplaced = no_slot.into_iter().filter(|g| placements.get(*g).is_none_or(|p| p.at.is_none())).map(|g| {
-        let [w, d, _] = after.get(g).unwrap_or(&before[g]).size();
-        (g.to_string(), [w, d])
-    }).collect();
+    let mut group_xy: BTreeMap<&str, [f64; 2]> = BTreeMap::new();
+    for g in before.keys() {
+        let xy = if let Some(at) = placements.get(g).and_then(|p| p.at) {
+            at
+        } else if !auto_arrange {
+            if let Some(&frozen) = frozen_slots.get(g) {
+                frozen
+            } else {
+                let xy = match slot.get(g.as_str()) {
+                    Some(at) => {
+                        let b = after[g];
+                        [at[0] - b.center()[0], at[1] - b.center()[1]]
+                    }
+                    None => [0.0; 2],
+                };
+                frozen_slots.insert(g.clone(), xy);
+                xy
+            }
+        } else {
+            let xy = match slot.get(g.as_str()) {
+                Some(at) => {
+                    let b = after[g];
+                    [at[0] - b.center()[0], at[1] - b.center()[1]]
+                }
+                None => [0.0; 2],
+            };
+            frozen_slots.insert(g.clone(), xy);
+            xy
+        };
+        group_xy.insert(g.as_str(), xy);
+    }
     for (i, (part, rm)) in parts.iter_mut().zip(render.iter_mut()).enumerate() {
         let g = group[i].as_str();
-        let xy = match (placements.get(g).and_then(|p| p.at), slot.get(g)) {
-            (Some(at), _) => at,
-            (None, Some(at)) => { let b = after[g]; [at[0] - b.center()[0], at[1] - b.center()[1]] },
-            (None, None) => [0.0; 2],
-        };
+        let xy = group_xy
+            .get(g)
+            .copied()
+            .unwrap_or_else(|| placements.get(g).and_then(|p| p.at).unwrap_or([0.0; 2]));
         // 0.0 - rest, never -rest: a rest of +0.0 would move by -0.0, which keeps a vertex's -0.0
         // where +0.0 makes every zero +0.0. With `drop: false`, `p.z` sets the model origin Z
         // directly (allowing negative Z in Design view).

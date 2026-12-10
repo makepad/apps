@@ -1,7 +1,7 @@
 //! Lettering for the stadium in Makepad's own typefaces (the UI's IBM Plex Sans SemiBold and the theme sheets' Anton,
 //! the fonts the app's own text draws with): the LED boards' sponsor words and the signs on the brick buildings.
 //!
-//! Each line is shaped once by the text stack's shaper (rustybuzz through makepad-font-core, so its kerning is the
+//! Each line is shaped once by the text stack's shaper (harfrust through makepad-font-core, so its kerning is the
 //! face's own), its glyphs' outlines rasterised by the text stack's rasteriser into a coverage image on a grid of a
 //! given pitch (an LED board's 16 mm diodes, a sign's 4 mm), and kept as a summed-area table, so the coverage over any
 //! box is exact and a far word fades to its mean without sparkle. Made once per process (the words are fixed lists;
@@ -13,7 +13,7 @@ use makepad_font_core::{
     font_face::{FontData, FontFace},
     geom::{Point, Rect, Size},
     image::{Image, R},
-    rustybuzz,
+    harfrust,
 };
 
 static ANTON: &[u8] = include_bytes!("../../../../../widgets/sheets/resources/Anton-Regular.ttf");
@@ -44,7 +44,7 @@ impl Lettering {
     fn new(font: &Font, text: &str, cap_m: f32, px: f32) -> Lettering {
         let cap = font.cap_height_in_ems().max(0.5);
         let em_px = cap_m / cap / px;
-        let mut buffer = rustybuzz::UnicodeBuffer::new();
+        let mut buffer = harfrust::UnicodeBuffer::new();
         buffer.push_str(text);
         let glyphs = font.face().shape(&[], buffer);
         let upem = font.units_per_em();

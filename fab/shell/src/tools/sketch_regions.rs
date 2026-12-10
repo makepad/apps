@@ -182,14 +182,16 @@ pub fn discretize_spline(s: &SketchSpline) -> Vec<[f64; 2]> {
     let mut raw: Vec<[f64; 2]> = if let Some(sh) = s.shape {
         match sh.kind {
             ShapeKind::Circle => {
-                let r = sh.size[0].abs();
-                if r < 1e-6 {
+                let (rx, ry) = sh.radii();
+                if rx < 1e-6 || ry < 1e-6 {
                     return Vec::new();
                 }
+                let (sn, cs) = sh.turn.to_radians().sin_cos();
                 (0..CIRCLE_SEGS)
                     .map(|i| {
                         let a = std::f64::consts::TAU * i as f64 / CIRCLE_SEGS as f64;
-                        [sh.center[0] + r * a.cos(), sh.center[1] + r * a.sin()]
+                        let (lx, ly) = (rx * a.cos(), ry * a.sin());
+                        [sh.center[0] + lx * cs - ly * sn, sh.center[1] + lx * sn + ly * cs]
                     })
                     .collect()
             }
@@ -436,7 +438,7 @@ struct RawEdge {
 
 fn circle_of(s: &SketchSpline) -> Option<([f64; 2], f64)> {
     let sh = s.shape?;
-    if sh.kind == ShapeKind::Circle {
+    if sh.kind == ShapeKind::Circle && sh.is_circular() {
         let r = sh.size[0].abs();
         (r > 1e-6).then_some((sh.center, r))
     } else {
@@ -1041,7 +1043,7 @@ fn extract_fill_regions(
 pub fn compute_arrangement(splines: &[SketchSpline]) -> Arrangement {
     let mut by_z: HashMap<i64, Vec<usize>> = HashMap::new();
     for (i, s) in splines.iter().enumerate() {
-        if s.points.len() >= 2 && s.plane.is_none() && s.project.is_none() && s.text.is_none() {
+        if s.points.len() >= 2 && s.plane.is_none() && s.project.is_none() && s.text.is_none() && !s.is_3d_spiral() {
             by_z.entry(z_key(s.z)).or_default().push(i);
         }
     }
@@ -1133,6 +1135,7 @@ fn fingerprint(splines: &[SketchSpline]) -> u64 {
             sh.corner.to_bits().hash(&mut h);
             sh.sides.hash(&mut h);
             sh.turn.to_bits().hash(&mut h);
+            sh.height.to_bits().hash(&mut h);
         }
         s.text.is_some().hash(&mut h);
         if let Some(t) = &s.text {
@@ -1436,13 +1439,13 @@ mod tests {
     use crate::api::SketchShape;
 
     fn circle(name: &str, cx: f64, cy: f64, r: f64, z: f64) -> SketchSpline {
-        let sh = SketchShape { kind: ShapeKind::Circle, center: [cx, cy], size: [r, r], corner: 0.0, sides: 6, turn: 0.0 };
+        let sh = SketchShape { kind: ShapeKind::Circle, center: [cx, cy], size: [r, r], corner: 0.0, sides: 6, turn: 0.0, height: 0.0 };
         let (points, smooth) = sh.outline();
         SketchSpline { instance: "sketch1".into(), name: name.into(), points, z, smooth, closed: true, handles: Vec::new(), shape: Some(sh), text: None, plane: None, project: None }
     }
 
     fn rect(name: &str, cx: f64, cy: f64, w: f64, h: f64, z: f64) -> SketchSpline {
-        let sh = SketchShape { kind: ShapeKind::Rect, center: [cx, cy], size: [w, h], corner: 0.0, sides: 4, turn: 0.0 };
+        let sh = SketchShape { kind: ShapeKind::Rect, center: [cx, cy], size: [w, h], corner: 0.0, sides: 4, turn: 0.0, height: 0.0 };
         let (points, smooth) = sh.outline();
         SketchSpline { instance: "sketch1".into(), name: name.into(), points, z, smooth, closed: true, handles: Vec::new(), shape: Some(sh), text: None, plane: None, project: None }
     }

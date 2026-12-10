@@ -762,9 +762,14 @@ script_mod! {
             let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0)
             let a4 = self.u_inv_proj * vec4(ndc.x, ndc.y, 0.0, 1.0)
             let b4 = self.u_inv_proj * vec4(ndc.x, ndc.y, 1.0, 1.0)
+            let is_ortho = step(abs(a4.w - b4.w), 0.0001)
             let av = a4.xyz / a4.w
-            let dv = b4.xyz / b4.w - av
-            let o4 = self.u_inv_view * vec4(av, 1.0)
+            let bv = b4.xyz / b4.w
+            // In perspective, start the ray at the camera eye (view origin) rather than
+            // z_ndc = 0 (~2*near), so low/close cameras never clip the foreground floor.
+            let start_v = vec3(0.0, 0.0, 0.0).mix(av, is_ortho)
+            let dv = bv - start_v
+            let o4 = self.u_inv_view * vec4(start_v, 1.0)
             let o = o4.xyz / o4.w
             let d = (self.u_inv_view * vec4(dv, 0.0)).xyz
             let m = self.u_ground.w
@@ -772,7 +777,11 @@ script_mod! {
                 let dz = (step(0.0, d.z) * 2.0 - 1.0) * max(abs(d.z), 0.000001)
                 let t = (0.0 - o.z) / dz
                 let p = o + d * t
-                let valid = max(step(0.0, t), step(2.5, m))
+                // Perspective rejects intersections behind the eye (past the horizon);
+                // orthographic rays are parallel (eye at infinity), so the floor stays valid
+                // across the entire viewport whenever rays are not parallel to z = 0.
+                let ortho_ok = is_ortho * step(0.0005, abs(d.z) / max(length(d), 0.000001))
+                let valid = max(max(step(0.0, t), ortho_ok), step(2.5, m))
                 return vec3(p.x - self.u_ground.y, p.y - self.u_ground.z, valid)
             }
             if m < 1.5 {
@@ -801,19 +810,6 @@ script_mod! {
             major = mix(major, vec2(2.0 * 0.0004 / 0.05, 2.0 * 0.0004 / 0.05),
                 smoothstep(vec2(0.15 * 0.05, 0.15 * 0.05), vec2(0.5 * 0.05, 0.5 * 0.05), f))
             return vec2(max(minor.x, minor.y), max(major.x, major.y))
-        }
-
-        // The studio sweep follows the camera in Fab's Z-up world: a soft, lifted horizon.
-        studio_backdrop: fn(uv: vec2f) -> vec3f {
-            let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0)
-            let a4 = self.u_inv_proj * vec4(ndc.x, ndc.y, 0.0, 1.0)
-            let b4 = self.u_inv_proj * vec4(ndc.x, ndc.y, 1.0, 1.0)
-            let ray = normalize((self.u_inv_view * vec4(b4.xyz / b4.w - a4.xyz / a4.w, 0.0)).xyz)
-            let e = ray.z
-            let horizon = self.u_bg_top.xyz * 1.12
-            let above = horizon.mix(self.u_bg_bottom.xyz * 0.9, smoothstep(0.0, 0.7, e))
-            let below = horizon.mix(self.u_bg_bottom.xyz, smoothstep(0.0, 0.25, 0.0 - e))
-            return below.mix(above, smoothstep(0.0 - 0.15, 0.15, e))
         }
 
         // The selection state of a G-buffer id, 0 where nothing is drawn.
@@ -948,13 +944,13 @@ script_mod! {
             let uv = self.pos
             let g = self.aux.sample_nearest(uv)
             let realtime = self.u_mode.x > 0.5
-            // Background: Solid's vertical gradient, the camera-aware studio sweep, or the
-            // renderer's sky for Realtime under the sun and sky.
+            // Background: Solid's vertical gradient, the uniform studio backdrop (matching the
+            // floor view from every plane), or the renderer's sky for Realtime under the sun and sky.
             var bg = self.u_bg_top.xyz.mix(self.u_bg_bottom.xyz, uv.y)
             if realtime && self.u_mode.w < 0.5 {
                 bg = self.display(self.lit.sample(uv).xyz)
             } else if realtime && self.u_mode.w > 0.5 {
-                bg = self.studio_backdrop(uv)
+                bg = self.u_bg_bottom.xyz
             }
             // Design's viewport grid: 10 and 50 mm lines fading to the horizon, on XY normally
             // (X red, Y green) and switching automatically to XZ (X red, Z blue) or YZ (Y green,

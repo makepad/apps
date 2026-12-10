@@ -51,9 +51,9 @@ script_mod! {
     let BoardSettingRow = View{
         width: Fill height: Fit flow: Down spacing: 2
         line := View{
-            width: Fill height: 25 flow: Right spacing: 6 align: Align{y: 0.5}
+            width: Fill height: 22 flow: Right spacing: 6 align: Align{y: 0.5}
             caption := mod.widgets.FabLabelDim{width: 87}
-            value := mod.widgets.FabInput{width: Fill height: 24}
+            value := mod.widgets.FabInput{width: Fill height: theme.prop_row_height}
             swatch := mod.widgets.ColorSwatch{visible: false width: 20 height: 20}
             limit := mod.widgets.FabLabelSmall{visible: false}
             raised := mod.widgets.FabLabelSmall{visible: false draw_text +: {color: fab.color_warning}}
@@ -95,6 +95,7 @@ script_mod! {
 
     mod.widgets.BenchJackLoad = mod.widgets.BenchJackLoad{
         draw_bg +: {
+            border_radius: fab.radius
             color: fab.color_input_field color_hover: fab.color_input_field_hover color_focus: fab.color_input_field
             arrow_color: fab.color_text_input arrow_color_hover: fab.color_text_input_hover
         }
@@ -301,6 +302,7 @@ script_mod! {
                 ScanView := FabScanView{}
                 Force := FabForcePanel{}
                 Analysis := FabAnalysisPanel{}
+                Ai := FabAiPanel{}
                 Board := BoardPane{
                     flags +: {radius: fab.radius radius_lg: fab.radius_lg}
                     // The Board canvas's one tool strip, down its left edge
@@ -414,7 +416,7 @@ script_mod! {
                                     a_stitch := mod.widgets.FabFlatButton{width: 42 height: 25 padding: 0 text: "Stitch" a11y: {label: "Stitch pours"}}
                                 }
                                 FabTip{ place: TipPlace.Right text: "Stitch grid pitch in millimetres"
-                                    stitch_pitch := mod.widgets.FabInput{width: 42 height: 22 text: "5 mm" a11y: {label: "Stitch pitch in millimetres"}}
+                                    stitch_pitch := mod.widgets.FabInput{width: 42 height: theme.prop_row_height text: "5 mm" a11y: {label: "Stitch pitch in millimetres"}}
                                 }
                             }
                             FabTip{ place: TipPlace.Right text: "Board stackup and base rules"
@@ -1099,6 +1101,9 @@ pub struct FabShell {
     /// (the draw that brings the editor forward, or makes it).
     #[rust]
     library_search: bool,
+    /// Opening or toggling the AI editor asks its composer input to take focus after the next draw.
+    #[rust]
+    focus_ai: bool,
     /// The window's width at the last draw.
     #[rust]
     width: f64,
@@ -1846,7 +1851,10 @@ impl FabShell {
         let plates = self.areas.as_ref().map(|tree| tree.instances()).unwrap_or_default();
         for plate in plates.into_iter().map(|(_, i)| i).filter(|i| i.editor == Editor::Viewport) {
             if let Some(mut stage) = dock.item(plate.tab()).borrow_mut::<crate::ui::stage::FabStage>() {
-                stage.set_tools_shown(cx, workspaces.instance_state(plate).tools);
+                // Keep the 3D editor's tool rail always visible (paired secondary Underside/Traced
+                // views remain rail-free so they don't duplicate the primary rail).
+                let show_rail = plate.n == 0 || workspaces.instance_state(plate).link.is_none();
+                stage.set_tools_shown(cx, show_rail);
             }
         }
         if self.library_restored {
@@ -2193,19 +2201,6 @@ impl FabShell {
             if let (Some(area), Some(editor)) = (self.add_menu.take(), Editor::all().find(|e| e.tab() == id)) {
                 self.set_focused_area(cx, Some(area), false, true);
                 cx.action(ShellAction::EditAreas(WorkspaceOp::AddTab { area, editor }));
-            }
-        }
-        // a plate view's Tool rails (its View options, in every mode): on or off, as its area
-        // menu's Tools
-        if let Some(ws) = workspaces {
-            let plates = self.areas.as_ref().map(|tree| tree.instances()).unwrap_or_default();
-            for plate in plates.into_iter().map(|(_, i)| i).filter(|i| i.editor == Editor::Viewport) {
-                let asked = actions.iter().any(|a| a.downcast_ref::<crate::ui::stage::ToolRailsAsked>().is_some_and(|t| t.0 == plate));
-                if asked {
-                    cx.action(ShellAction::EditWorkspaces(ListOp::Region {
-                        instance: plate, tools: Some(!ws.instance_state(plate).tools), left: None,
-                    }));
-                }
             }
         }
         let nubs = self.view.widget(cx, ids!(area_nubs));
@@ -2994,6 +2989,19 @@ impl Widget for FabShell {
             }
         }
         self.view.handle_event(cx, event, scope);
+        // Keep the resident AI dock panel's engine pumped on background events even when its tab
+        // is closed or stacked behind another editor.
+        if matches!(event, Event::Signal | Event::NextFrame(_) | Event::Timer(_) | Event::Actions(_))
+            && scope.data.get::<AppState>().is_none_or(|s| !s.ui.on_screen(Editor::Ai))
+        {
+            let resident_ai = {
+                let dock = self.view.dock(cx, ids!(main.dock));
+                dock.borrow_mut().and_then(|mut d| d.items().get(&Editor::Ai.tab()).map(|(_, body)| body.clone()))
+            };
+            if let Some(body) = resident_ai {
+                body.handle_event(cx, event, scope);
+            }
+        }
 
         if let Event::Actions(actions) = event {
             // the temporary layout's strip: Keep moves it into the row, Back drops it
@@ -3068,6 +3076,12 @@ impl Widget for FabShell {
             }
             if actions.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::ShowPlates))) {
                 self.show_panel(cx, Editor::Plates);
+            }
+            if actions.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::ShowAi(true) | ShellAction::ToggleAi))) {
+                if state.is_some_and(|s| s.ui.ai_visible()) {
+                    self.focus_editor = Some(Editor::Ai);
+                    self.focus_ai = true;
+                }
             }
             // An electronics view's focus, plain or from its widget: the board pane answers it.
             for a in actions.iter() {
@@ -3260,6 +3274,10 @@ impl Widget for FabShell {
             let library = self.view.dock(cx, ids!(main.dock)).item(Editor::Library.tab());
             library.widget(cx, ids!(library.search)).set_key_focus(cx);
         }
+        if self.focus_ai && scope.data.get::<AppState>().is_some_and(|s| s.ui.on_screen(Editor::Ai)) {
+            self.focus_ai = false;
+            self.focus_ai_input(cx);
+        }
         let chip = scope.data.get::<AppState>().and_then(|s| s.ui.drop_chip.clone());
         self.draw_drop_chip(cx, chip.as_ref());
         DrawStep::done()
@@ -3267,6 +3285,25 @@ impl Widget for FabShell {
 }
 
 impl FabShell {
+    /// Returns the resident `AiChatPanel` inside Fab's docked `FabAiPanel` (`Editor::Ai`),
+    /// instantiating the dock item lazily on first access so the conversation and engine stay
+    /// resident across tab closes and workspace switches.
+    pub fn ai_panel(&self, cx: &mut Cx) -> Option<WidgetRef> {
+        let dock = self.view.dock(cx, ids!(main.dock));
+        let body = dock.item_or_create(cx, Editor::Ai.tab(), Editor::Ai.kind())?;
+        let chat = body.widget(cx, ids!(chat));
+        (!chat.is_empty()).then_some(chat)
+    }
+
+    /// Focuses the composer input of Fab's docked AI assistant (`Editor::Ai`).
+    pub fn focus_ai_input(&self, cx: &mut Cx) {
+        let dock = self.view.dock(cx, ids!(main.dock));
+        let body = dock.item(Editor::Ai.tab());
+        if let Some(ai) = body.borrow::<crate::ui::ai_panel::FabAiPanel>() {
+            ai.focus_input(cx);
+        };
+    }
+
     /// The Schematic's Library float shows only while no Library editor is on screen (it is the
     /// Schematic's quick-open; the editor holds the same library). Before each draw: O(1).
     fn fit_library(&mut self, cx: &mut Cx, state: &AppState) {

@@ -37,12 +37,13 @@ impl ClosedBox {
     }
 
     /// Keep the lead Plate view and the views of its camera (an Underside view) on the device
-    /// while closed, including one opened mid-scene. O(panes).
+    /// while closed or in Product mode, including one opened mid-scene. O(panes).
     pub fn sync_panes(state: &mut AppState) -> bool {
         let closed = Self::showing(state);
+        let want_device = closed || state.ui.in_mode(PlateMode::Product);
         let device = PanePoses::Set(PoseSetId::DEVICE);
-        if closed || state.pane_poses(state.view.lead_plate()) == device {
-            let poses = if closed { device } else { PanePoses::Stage };
+        if want_device || state.pane_poses(state.view.lead_plate()) == device {
+            let poses = if want_device { device } else { PanePoses::Stage };
             let lead = state.view.lead_plate();
             state.set_pane_poses(lead, poses);
             for i in 0..state.view.panes.len() {

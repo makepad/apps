@@ -388,7 +388,8 @@ fn spline_in_prism_frame(sp: &Spline, p_frame: SketchPlane) -> (String, SketchPl
                 let nums: Vec<f64> = words.filter_map(|w| w.parse().ok()).collect();
                 if let [cx, cy, sx, sy, corner, _sides, turn] = nums[..] {
                     let at = map_pt([cx, cy]);
-                    if kind == "circle" && sx.abs() > 1e-6 {
+                    let circular = sy <= 1e-6 || (sx.abs() - sy.abs()).abs() <= 1e-4 * sx.abs().max(sy.abs()).max(1.0);
+                    if kind == "circle" && sx.abs() > 1e-6 && circular {
                         return (
                             format!("Circle{{radius: {} at: [{}, {}]}}", fmt_mm(sx.abs()), fmt_mm(at[0]), fmt_mm(at[1])),
                             aligned_frame,
@@ -885,7 +886,7 @@ mod tests {
     }
 
     fn circle_spline(name: &str, cx: f64, cy: f64, r: f64, z: f64, plane: Option<SketchPlane>) -> Spline {
-        let sh = SketchShape { kind: ShapeKind::Circle, center: [cx, cy], size: [r, 0.0], corner: 0.0, sides: 0, turn: 0.0 };
+        let sh = SketchShape { kind: ShapeKind::Circle, center: [cx, cy], size: [r, 0.0], corner: 0.0, sides: 0, turn: 0.0, height: 0.0 };
         let (points, smooth) = sh.outline();
         Spline {
             name: name.into(),
@@ -901,7 +902,7 @@ mod tests {
     }
 
     fn star_spline(name: &str, cx: f64, cy: f64, r_out: f64, r_in: f64, z: f64, plane: Option<SketchPlane>) -> Spline {
-        let sh = SketchShape { kind: ShapeKind::Star, center: [cx, cy], size: [r_out, r_in], corner: 0.0, sides: 5, turn: 0.0 };
+        let sh = SketchShape { kind: ShapeKind::Star, center: [cx, cy], size: [r_out, r_in], corner: 0.0, sides: 5, turn: 0.0, height: 0.0 };
         let (points, smooth) = sh.outline();
         Spline {
             name: name.into(),

@@ -245,10 +245,11 @@ pub fn offset_spline(s: &SketchSpline, dist: f64) -> Option<SketchSection> {
     // 1. Exact parametric shape offsets (Star falls through to general polygon offset).
     if let Some(sh) = s.shape.filter(|sh| sh.kind != ShapeKind::Star) {
         let next_shape = match sh.kind {
-            ShapeKind::Circle => {
+            ShapeKind::Circle if sh.is_circular() => {
                 let r = sh.size[0] + dist;
                 (r >= 0.25).then_some(SketchShape { size: [r, 0.0], ..sh })
             }
+            ShapeKind::Circle => None,
             ShapeKind::Arc => {
                 let r = sh.size[0] + dist;
                 (r >= 0.25).then_some(SketchShape { size: [r, sh.size[1]], ..sh })
@@ -267,16 +268,22 @@ pub fn offset_spline(s: &SketchSpline, dist: f64) -> Option<SketchSection> {
                     None
                 }
             }
-            ShapeKind::Polygon => {
+            ShapeKind::Polygon if sh.is_circular() => {
                 let n = sh.sides.max(3) as f64;
                 let cos_half = (std::f64::consts::PI / n).cos().max(0.2);
                 let r = sh.size[0] + dist / cos_half;
                 (r >= 0.25).then_some(SketchShape { size: [r, 0.0], ..sh })
             }
+            ShapeKind::Polygon => None,
             ShapeKind::Spiral => {
                 let outer = sh.size[0] + dist;
                 let inner = (sh.size[1] + dist).max(0.0);
-                (outer >= 0.5 && outer > inner + 0.25).then_some(SketchShape { size: [outer, inner], ..sh })
+                let ok = if sh.height.abs() > 1e-3 {
+                    outer >= 0.5
+                } else {
+                    outer >= 0.5 && outer > inner + 0.25
+                };
+                ok.then_some(SketchShape { size: [outer, inner], ..sh })
             }
             ShapeKind::Star => unreachable!(),
         };
@@ -705,7 +712,7 @@ mod tests {
 
     #[test]
     fn offset_parametric_circle_and_rect_are_exact() {
-        let circ_shape = SketchShape { kind: ShapeKind::Circle, center: [10.0, 20.0], size: [15.0, 0.0], corner: 0.0, sides: 0, turn: 0.0 };
+        let circ_shape = SketchShape { kind: ShapeKind::Circle, center: [10.0, 20.0], size: [15.0, 0.0], corner: 0.0, sides: 0, turn: 0.0, height: 0.0 };
         let (pts, smooth) = circ_shape.outline();
         let mut s = spline("c1", pts, smooth, true);
         s.shape = Some(circ_shape);

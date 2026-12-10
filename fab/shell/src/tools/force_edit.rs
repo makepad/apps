@@ -24,7 +24,7 @@ script_mod! {
     use mod.prelude.fab.*
     use mod.widgets.*
 
-    let Num = ValueInput{ width: Fill height: 22 min: 0.0 max: 0.0 step: 1.0 precision: 2 }
+    let Num = ValueInput{ width: Fill height: theme.prop_row_height min: 0.0 max: 0.0 step: 1.0 precision: 2 }
     let Axis = Num{ precision: 1 }
 
     mod.widgets.FabForceEditorBase = #(FabForceEditor::register_widget(vm))

@@ -4733,7 +4733,7 @@ fn a_sketch_builds_its_solids_where_its_splines_are() {
     };
     assert_eq!(Sketch::parse(&sketch.source()), Some(sketch.clone()), "reads back");
     for (name, make) in [
-        ("loft1", Make::Loft { of: vec!["spline1".into(), "spline2".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false }),
+        ("loft1", Make::Loft { of: vec!["spline1".into(), "spline2".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false, wall: None }),
         ("extrude1", Make::Extrude { of: "spline4".into(), height: 6.0, top: 1.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false, taper: 1.0, twist: 0.0 }),
         ("extrude2", Make::Extrude { of: "spline1".into(), height: 4.0, top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false, taper: 1.0, twist: 0.0 }),
         ("lathe1", Make::Lathe { of: "spline3".into(), wall: 0.0 }),
@@ -4743,13 +4743,13 @@ fn a_sketch_builds_its_solids_where_its_splines_are() {
         sketch.solids.push(Solid { name: name.into(), make });
     }
     assert_eq!(Sketch::parse(&sketch.source()), Some(sketch.clone()), "reads back with its solids");
-    assert!(sketch.check(&Make::Loft { of: vec!["spline1".into(), "spline3".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false }).is_err(), "an open spline lofts nothing");
+    assert!(sketch.check(&Make::Loft { of: vec!["spline1".into(), "spline3".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false, wall: None }).is_err(), "an open spline lofts nothing");
     // a shape keeps its parameters; a straight one lofts with a smooth one
     let mut shaped = sketch.clone();
     shaped.splines[3].shape = Some("polygon 250 60 3 3 0 6 0".into());
     assert_eq!(Sketch::parse(&shaped.source()), Some(shaped.clone()), "reads back its shape");
     shaped.splines[3].z = 9.0;
-    assert_eq!(shaped.check(&Make::Loft { of: vec!["spline1".into(), "spline4".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false }), Ok(()), "a smooth and a straight spline loft together");
+    assert_eq!(shaped.check(&Make::Loft { of: vec!["spline1".into(), "spline4".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false, wall: None }), Ok(()), "a smooth and a straight spline loft together");
     let (mut m, mut e) = setup();
     let (_, _, ev) = apply(&mut m, &mut e, "sketch", crate::sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sketch));
     let part = |ev: &Evaluated, object: &str| ev.plate.placed_parts().find(|p| p.object == format!("sketch1/{object}") || p.name == object).unwrap_or_else(|| panic!("{object} placed")).bounds();
@@ -5207,7 +5207,7 @@ fn extrude_twist_and_convert_to_loft_preserves_bevels_and_chamfers() {
         assert!((top_sp.z - 18.0).abs() < 1e-6, "{name}: top spline sits at z + height");
         let solid = sketch.solids.iter().find(|s| s.name == name).unwrap();
         match &solid.make {
-            Make::Loft { of, top, bottom, top_chamfer, bottom_chamfer } => {
+            Make::Loft { of, top, bottom, top_chamfer, bottom_chamfer, wall: None } => {
                 assert_eq!(of.len(), 2);
                 assert_eq!(of[1], top_name);
                 if name == "ex_rrect" {
@@ -5941,6 +5941,7 @@ fn spline_vertex_handles_roundtrip_and_build_exact_brep_solids() {
                     bottom: 0.0,
                     top_chamfer: false,
                     bottom_chamfer: false,
+                    wall: None,
                 },
             },
             Solid {
@@ -6905,15 +6906,15 @@ fn loft_fixes_mixed_planes_cw_ccw_and_open_splines() {
         solids: vec![
             Solid {
                 name: "mixed_loft".into(),
-                make: Make::Loft { of: vec!["bot".into(), "top".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false },
+                make: Make::Loft { of: vec!["bot".into(), "top".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false, wall: None },
             },
             Solid {
                 name: "open_loft".into(),
-                make: Make::Loft { of: vec!["open_lo".into(), "open_hi".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false },
+                make: Make::Loft { of: vec!["open_lo".into(), "open_hi".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false, wall: None },
             },
             Solid {
                 name: "coplanar_loft".into(),
-                make: Make::Loft { of: vec!["co_a".into(), "co_b".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false },
+                make: Make::Loft { of: vec!["co_a".into(), "co_b".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false, wall: None },
             },
         ],
         tail: Vec::new(),
@@ -7083,11 +7084,11 @@ fn loft_rounded_rects_non_parallel_screenspace_and_mixed_splines() {
     let sk = Sketch {
         splines: vec![rr_left, rr_right, rr_tilt1, rr_tilt2, sp_c1, sp_c2, op_1, op_2, sharp_rect, pill_rect],
         solids: vec![
-            Solid { name: "rrect_side".into(), make: Make::Loft { of: vec!["rr_left".into(), "rr_right".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false } },
-            Solid { name: "rrect_tilted".into(), make: Make::Loft { of: vec!["rr_tilt1".into(), "rr_tilt2".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false } },
-            Solid { name: "splines_tilted".into(), make: Make::Loft { of: vec!["sp_c1".into(), "sp_c2".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false } },
-            Solid { name: "open_mixed_tilted".into(), make: Make::Loft { of: vec!["op_1".into(), "op_2".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false } },
-            Solid { name: "sharp_to_pill".into(), make: Make::Loft { of: vec!["sharp_rect".into(), "pill_rect".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false } },
+            Solid { name: "rrect_side".into(), make: Make::Loft { of: vec!["rr_left".into(), "rr_right".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false, wall: None } },
+            Solid { name: "rrect_tilted".into(), make: Make::Loft { of: vec!["rr_tilt1".into(), "rr_tilt2".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false, wall: None } },
+            Solid { name: "splines_tilted".into(), make: Make::Loft { of: vec!["sp_c1".into(), "sp_c2".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false, wall: None } },
+            Solid { name: "open_mixed_tilted".into(), make: Make::Loft { of: vec!["op_1".into(), "op_2".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false, wall: None } },
+            Solid { name: "sharp_to_pill".into(), make: Make::Loft { of: vec!["sharp_rect".into(), "pill_rect".into()], top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false, wall: None } },
         ],
         tail: Vec::new(),
     };
@@ -7268,4 +7269,168 @@ fn open_spline_sheet_and_wall_survive_hairpins_and_self_crossings() {
         assert_eq!(p.mesh.open_edges(), 0, "{name} must be watertight");
         assert!(!p.mesh.triangles.is_empty(), "{name} must have triangles");
     }
+}
+
+#[test]
+fn editing_wall_rim_converts_to_loft_preserving_sheet_wall_and_hollow_geometry() {
+    use crate::sketch::{changes, LoftWall, Make, Sketch, Solid, Spline};
+
+    let open_pts = vec![[20.0, 20.0], [40.0, 32.0], [60.0, 20.0]];
+    let open2_pts = vec![[80.0, 20.0], [100.0, 32.0], [120.0, 20.0]];
+    let sq_pts = vec![[145.0, 20.0], [175.0, 20.0], [175.0, 50.0], [145.0, 50.0]];
+    let pipe_pts = vec![[200.0, 20.0], [230.0, 20.0], [230.0, 50.0], [200.0, 50.0]];
+    let mk_sp = |name: &str, points: Vec<[f64; 2]>, z: f64, smooth: bool, closed: bool| Spline {
+        name: name.into(),
+        points,
+        z,
+        smooth,
+        closed,
+        handles: Vec::new(),
+        shape: None,
+        plane: None,
+        project: None,
+    };
+
+    let mut sk = Sketch {
+        splines: vec![
+            mk_sp("open1", open_pts.clone(), 0.0, true, false),
+            mk_sp("rim1", open_pts, 18.0, true, false),
+            mk_sp("open2", open2_pts.clone(), 0.0, true, false),
+            mk_sp("rim2", open2_pts, 18.0, true, false),
+            mk_sp("closed1", sq_pts.clone(), 0.0, false, true),
+            mk_sp("rim3", sq_pts, 18.0, false, true),
+            mk_sp("closed2", pipe_pts.clone(), 0.0, false, true),
+            mk_sp("rim4", pipe_pts, 18.0, false, true),
+        ],
+        solids: vec![
+            Solid {
+                name: "open_sheet".into(),
+                make: Make::Wall { of: "open1".into(), rim: "rim1".into(), height: 18.0, thickness: 2.0, outward: true, sheet: true, taper: 1.0 },
+            },
+            Solid {
+                name: "open_wall".into(),
+                make: Make::Wall { of: "open2".into(), rim: "rim2".into(), height: 18.0, thickness: 4.0, outward: false, sheet: false, taper: 1.0 },
+            },
+            Solid {
+                name: "closed_sheet".into(),
+                make: Make::Wall { of: "closed1".into(), rim: "rim3".into(), height: 18.0, thickness: 2.0, outward: true, sheet: true, taper: 1.0 },
+            },
+            Solid {
+                name: "closed_pipe".into(),
+                make: Make::Wall { of: "closed2".into(), rim: "rim4".into(), height: 18.0, thickness: 2.0, outward: true, sheet: false, taper: 1.0 },
+            },
+        ],
+        tail: Vec::new(),
+    };
+    sk.sync_rims();
+
+    // Move one vertex on each top rim and promote edited wall rims into lofts.
+    let old = sk.clone();
+    sk.splines.iter_mut().find(|s| s.name == "rim1").unwrap().points[1][1] += 14.0;
+    sk.splines.iter_mut().find(|s| s.name == "rim2").unwrap().points[1][1] += 14.0;
+    sk.splines.iter_mut().find(|s| s.name == "rim3").unwrap().points[2][0] += 10.0;
+    sk.splines.iter_mut().find(|s| s.name == "rim4").unwrap().points[2][0] += 10.0;
+    assert!(sk.promote_edited_wall_rims(&old, &["rim1", "rim2", "rim3", "rim4"]).unwrap());
+
+    assert_eq!(
+        sk.solids[0].make,
+        Make::Loft {
+            of: vec!["open1".into(), "rim1".into()],
+            top: 0.0,
+            bottom: 0.0,
+            top_chamfer: false,
+            bottom_chamfer: false,
+            wall: Some(LoftWall { thickness: 2.0, outward: true, sheet: true }),
+        }
+    );
+    assert_eq!(
+        sk.solids[1].make,
+        Make::Loft {
+            of: vec!["open2".into(), "rim2".into()],
+            top: 0.0,
+            bottom: 0.0,
+            top_chamfer: false,
+            bottom_chamfer: false,
+            wall: Some(LoftWall { thickness: 4.0, outward: false, sheet: false }),
+        }
+    );
+    assert_eq!(
+        sk.solids[2].make,
+        Make::Loft {
+            of: vec!["closed1".into(), "rim3".into()],
+            top: 0.0,
+            bottom: 0.0,
+            top_chamfer: false,
+            bottom_chamfer: false,
+            wall: Some(LoftWall { thickness: 2.0, outward: true, sheet: true }),
+        }
+    );
+    assert_eq!(
+        sk.solids[3].make,
+        Make::Loft {
+            of: vec!["closed2".into(), "rim4".into()],
+            top: 0.0,
+            bottom: 0.0,
+            top_chamfer: false,
+            bottom_chamfer: false,
+            wall: Some(LoftWall { thickness: 2.0, outward: true, sheet: false }),
+        }
+    );
+
+    // Source/parse round-trip preserves LoftWall and moved rim vertices (sync_rims does not snap back).
+    let parsed = Sketch::parse(&sk.source()).expect("promoted loft walls parse back");
+    assert_eq!(parsed, sk, "promoted loft walls round-trip losslessly");
+
+    let (mut m, mut e) = setup();
+    let (_, _, ev) = apply(&mut m, &mut e, "loft-walls", changes("lw", "lw.cad.splash", true, false, &sk));
+    assert!(ev.warnings.is_empty(), "loft-wall warnings: {:?}", ev.warnings);
+
+    // 1. Open sheet loft stays non-printable, watertight, and reaches moved rim vertex Y = 46.
+    assert!(ev.plate.excluded.iter().any(|x| x.part.name == "open_sheet"), "open_sheet stays non-printable sheet");
+    let p_open_sheet = ev.plate.placed_parts().find(|p| p.name == "open_sheet").unwrap();
+    assert_eq!(p_open_sheet.mesh.open_edges(), 0);
+    assert!(p_open_sheet.bounds().max[1] > 42.0, "moved rim1 vertex preserved: {:?}", p_open_sheet.bounds());
+    let v_open_sheet = ev.objects.iter().find(|o| o.name == p_open_sheet.object).unwrap().exact.as_ref().unwrap().read().unwrap().volume;
+
+    // 2. Open 4mm wall loft stays printable, watertight, and ~20x thicker than the 0.2mm sheet.
+    let p_open_wall = ev.plate.parts.iter().find(|p| p.name == "open_wall").expect("open_wall stays printable");
+    assert_eq!(p_open_wall.mesh.open_edges(), 0);
+    assert!(p_open_wall.bounds().max[1] > 42.0, "moved rim2 vertex preserved: {:?}", p_open_wall.bounds());
+    let v_open_wall = ev.objects.iter().find(|o| o.name == p_open_wall.object).unwrap().exact.as_ref().unwrap().read().unwrap().volume;
+    assert!(v_open_wall > v_open_sheet * 12.0, "4mm lofted wall volume ({v_open_wall:.1}) >> 0.2mm sheet ({v_open_sheet:.1})");
+
+    // 3. Closed sheet loft stays hollow & non-printable, watertight, reaching moved corner X = 185.
+    assert!(ev.plate.excluded.iter().any(|x| x.part.name == "closed_sheet"), "closed_sheet stays non-printable");
+    let p_closed_sheet = ev.plate.placed_parts().find(|p| p.name == "closed_sheet").unwrap();
+    assert_eq!(p_closed_sheet.mesh.open_edges(), 0);
+    assert!(p_closed_sheet.bounds().max[0] > 183.0, "moved rim3 corner preserved: {:?}", p_closed_sheet.bounds());
+    let v_closed_sheet = ev.objects.iter().find(|o| o.name == p_closed_sheet.object).unwrap().exact.as_ref().unwrap().read().unwrap().volume;
+    assert!(v_closed_sheet < 1500.0, "closed hollow sheet tube must not fill solid (vol={v_closed_sheet:.1})");
+
+    // 4. Closed 2mm hollow pipe loft stays hollow & printable, watertight, reaching moved corner X = 242.
+    let p_closed_pipe = ev.plate.parts.iter().find(|p| p.name == "closed_pipe").expect("closed_pipe stays printable");
+    assert_eq!(p_closed_pipe.mesh.open_edges(), 0);
+    assert!(p_closed_pipe.bounds().max[0] > 239.0, "moved rim4 corner preserved: {:?}", p_closed_pipe.bounds());
+    let v_closed_pipe = ev.objects.iter().find(|o| o.name == p_closed_pipe.object).unwrap().exact.as_ref().unwrap().read().unwrap().volume;
+    // Solid 30x30x18 prism is ~16200 mm³; a 2mm hollow wall around perimeter ~128mm x 18mm is ~4800 mm³.
+    assert!(v_closed_pipe > 2500.0 && v_closed_pipe < 9000.0, "closed pipe must remain hollow 2mm wall (vol={v_closed_pipe:.1})");
+
+    // 5. Explicit convert_extrude_to_loft also works on Make::Wall.
+    let mut wall_only = Sketch {
+        splines: vec![
+            mk_sp("c1", vec![[0.0, 0.0], [20.0, 10.0], [40.0, 0.0]], 0.0, true, false),
+            mk_sp("r1", Vec::new(), 0.0, true, false),
+        ],
+        solids: vec![Solid {
+            name: "s1".into(),
+            make: Make::Wall { of: "c1".into(), rim: "r1".into(), height: 15.0, thickness: 2.0, outward: true, sheet: true, taper: 1.0 },
+        }],
+        tail: Vec::new(),
+    };
+    let top_name = wall_only.convert_extrude_to_loft("s1").expect("Wall converts via convert_extrude_to_loft");
+    assert_eq!(top_name, "r1");
+    assert!(matches!(
+        wall_only.solids[0].make,
+        Make::Loft { wall: Some(LoftWall { sheet: true, .. }), .. }
+    ));
 }

@@ -203,6 +203,15 @@ impl DimInput {
         s.is_some_and(|ch| self.push_str(ch))
     }
 
+    /// Select the entire focused field so the next typed character or Backspace replaces it.
+    pub fn select_all(&mut self) -> bool {
+        if self.fields.get(self.focus).is_none() {
+            return false;
+        }
+        self.replace_on_type = true;
+        true
+    }
+
     /// Handle Backspace in the focused field.
     pub fn backspace(&mut self) -> bool {
         let Some(field) = self.fields.get_mut(self.focus) else { return false };

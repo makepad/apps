@@ -187,6 +187,18 @@ pub fn save_code(shown: bool, width: Option<f64>) {
     }
 }
 
+/// The AI dock panel's remembered width when split on the right.
+pub fn load_ai_width() -> Option<f64> {
+    load("ai_width").and_then(|w| w.trim().parse::<f64>().ok()).filter(|w| w.is_finite() && *w >= 220.0)
+}
+
+/// Remember the AI dock panel's width when closed from a right horizontal split.
+pub fn save_ai_width(width: f64) {
+    if width.is_finite() && width >= 220.0 {
+        save("ai_width", &format!("{width:.0}"));
+    }
+}
+
 /// Normal shows the printed surface (the layer lines).
 pub fn load_surface() -> bool {
     load("surface").as_deref() == Some("1")

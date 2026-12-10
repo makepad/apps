@@ -165,11 +165,11 @@ impl Camera {
     /// each ray starts behind what it can meet and near and far hold all of it, however close
     /// the view is zoomed in.
     pub fn fit_clip_planes(&mut self, bounds: &Aabb, aspect: f32) {
-        if aabb_is_empty(bounds) {
-            return;
-        }
         if self.ortho {
             self.fit_ortho(bounds, aspect);
+            return;
+        }
+        if aabb_is_empty(bounds) {
             return;
         }
         let r = aabb_radius(bounds).max(1.0);
@@ -209,19 +209,21 @@ impl Camera {
             return None;
         }
         let (mut lo, mut hi) = (f32::MAX, f32::MIN);
-        for bits in 0..8 {
-            let c = vec3(
-                if bits & 1 == 0 { bounds.min.x } else { bounds.max.x },
-                if bits & 2 == 0 { bounds.min.y } else { bounds.max.y },
-                if bits & 4 == 0 { bounds.min.z } else { bounds.max.z },
-            );
-            let d = (c - self.target).dot(f);
-            (lo, hi) = (lo.min(d), hi.max(d));
+        if !aabb_is_empty(bounds) {
+            for bits in 0..8 {
+                let c = vec3(
+                    if bits & 1 == 0 { bounds.min.x } else { bounds.max.x },
+                    if bits & 2 == 0 { bounds.min.y } else { bounds.max.y },
+                    if bits & 4 == 0 { bounds.min.z } else { bounds.max.z },
+                );
+                let d = (c - self.target).dot(f);
+                (lo, hi) = (lo.min(d), hi.max(d));
+            }
         }
-        // Seen from above, the floor runs past the bounds to the view's edges: toward the eye at
-        // the bottom, away at the top, the farther the flatter the view (along the bed, as far
-        // as perspective's far plane holds it).
-        if f.z < -1e-3 {
+        // Seen from above or below, the floor runs past the bounds to the view's edges: toward
+        // the eye on one side, away on the other, the farther the flatter the view (along the
+        // bed, as far as perspective's far plane holds it).
+        if f.z.abs() > 1e-3 {
             let h = self.ortho_height.max(1e-3) * 0.5;
             let w = h * aspect.max(1e-4);
             for (x, y) in [(-w, -h), (w, -h), (w, h), (-w, h)] {
@@ -229,6 +231,10 @@ impl Camera {
                 let t = (-o.z / f.z).clamp(-ORTHO_FLOOR_REACH, ORTHO_FLOOR_REACH);
                 (lo, hi) = (lo.min(t), hi.max(t));
             }
+        }
+        if lo > hi {
+            let span = self.ortho_height.max(1.0);
+            (lo, hi) = (-span, span);
         }
         Some((lo, hi, ((hi - lo) * 0.05).max(self.ortho_height * 0.1).max(1e-3)))
     }
@@ -568,6 +574,209 @@ impl Lighting {
     }
 }
 
+/// Light rig presets for Product mode and path-traced Product shots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum LightRig {
+    /// Classic three-point studio rig: warm-neutral softbox key, cool fill scrim, crisp back-right rim kicker.
+    #[default]
+    ThreePoint,
+    /// Softbox cyclorama light tent: broad overhead canopy and wrap-around diffusion scrims for even diffuse illumination.
+    Diffuse,
+    /// Dark editorial product table: softbox key, overhead scrim, and specular edge strips for glossy/metallic hero shots.
+    Studio,
+    /// High-contrast chiaroscuro lighting: focused warm key disc, cool razor rim strip, deep charcoal backdrop.
+    Dramatic,
+    /// Physical Preetham Sun & Sky dome (`AppState::sun`).
+    Daylight,
+}
+
+impl LightRig {
+    pub const ALL: [Self; 5] = [
+        Self::ThreePoint,
+        Self::Diffuse,
+        Self::Studio,
+        Self::Dramatic,
+        Self::Daylight,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ThreePoint => "3-Point",
+            Self::Diffuse => "Diffuse",
+            Self::Studio => "Studio",
+            Self::Dramatic => "Dramatic",
+            Self::Daylight => "Daylight",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::ThreePoint => "three_point",
+            Self::Diffuse => "diffuse",
+            Self::Studio => "studio",
+            Self::Dramatic => "dramatic",
+            Self::Daylight => "daylight",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.key() == key.trim())
+    }
+
+    pub fn is_studio(self) -> bool {
+        !matches!(self, Self::Daylight)
+    }
+}
+
+/// Studio floor surface under parts in Product mode when the build plate is hidden.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum StudioFloor {
+    /// Matte cyclorama floor catching soft contact shadows.
+    #[default]
+    Matte,
+    /// Satin-gloss reflective acrylic tabletop.
+    Reflective,
+    /// No studio floor (floating product).
+    None,
+}
+
+impl StudioFloor {
+    pub const ALL: [Self; 3] = [Self::Matte, Self::Reflective, Self::None];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Matte => "Matte",
+            Self::Reflective => "Reflective",
+            Self::None => "None",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Matte => "matte",
+            Self::Reflective => "reflective",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Physical thin-lens Depth of Field parameters for the path-traced Product shot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DofSettings {
+    /// Enable physical thin-lens depth of field (`false` = sharp pinhole).
+    pub enabled: bool,
+    /// Lens aperture f-number (smaller = shallower depth of field).
+    pub f_stop: f32,
+    /// Equivalent 35 mm focal length in mm (controls physical lens aperture diameter `f / N`).
+    pub focal_mm: f32,
+    /// Relative shift around the camera's target distance (`-0.5..=0.5`), used when `focus_override` is `None`.
+    pub focus_offset: f32,
+    /// Explicit focus distance in metres (e.g. set by clicking on the product with Pick focus).
+    pub focus_override: Option<f32>,
+    /// Artistic bokeh multiplier (`1.0` = physically exact 35 mm aperture).
+    pub bokeh_scale: f32,
+    /// Aperture iris blade count (`0` = round bokeh; `5`, `6`, `8` = polygonal iris).
+    pub blades: u32,
+    /// One-shot focus picking mode: next primary click on the product locks `focus_override`.
+    pub picking_focus: bool,
+}
+
+impl Default for DofSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            f_stop: 2.8,
+            focal_mm: 50.0,
+            focus_offset: 0.0,
+            focus_override: None,
+            bokeh_scale: 1.0,
+            blades: 0,
+            picking_focus: false,
+        }
+    }
+}
+
+impl DofSettings {
+    pub fn clamped(self) -> Self {
+        let hold = |v: f32, lo: f32, hi: f32, fallback: f32| {
+            if v.is_finite() { v.clamp(lo, hi) } else { fallback }
+        };
+        let d = Self::default();
+        Self {
+            enabled: self.enabled,
+            f_stop: hold(self.f_stop, 1.2, 22.0, d.f_stop),
+            focal_mm: hold(self.focal_mm, 18.0, 200.0, d.focal_mm),
+            focus_offset: hold(self.focus_offset, -0.5, 0.5, d.focus_offset),
+            focus_override: self.focus_override.filter(|v| v.is_finite() && *v > 0.0).map(|v| v.clamp(0.01, 100.0)),
+            bokeh_scale: hold(self.bokeh_scale, 0.25, 4.0, d.bokeh_scale),
+            blades: if self.blades == 0 { 0 } else { self.blades.clamp(5, 9) },
+            picking_focus: self.picking_focus,
+        }
+    }
+
+    /// Effective focus distance in metres for a camera at `camera_distance`.
+    pub fn focus_distance(self, camera_distance: f32) -> f32 {
+        self.focus_override
+            .unwrap_or_else(|| (camera_distance * (1.0 + self.focus_offset)).max(0.01))
+            .max(0.01)
+    }
+
+    /// Effective f-stop sent to the path tracer (`0.0` disables thin-lens blur).
+    pub fn trace_f_stop(self) -> f32 {
+        if self.enabled { self.f_stop.clamp(1.2, 22.0) } else { 0.0 }
+    }
+}
+
+/// Studio lighting, floor, depth of field and path-tracer settings for Product mode and Product shot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProductShotSettings {
+    pub rig: LightRig,
+    /// Additional horizontal rotation of the light rig around the product, in degrees (`-180..=180`).
+    pub rig_rotation_deg: f32,
+    /// Display exposure trim in stops (`-2.0..=2.0` EV); adjusts live without restarting path-tracing samples.
+    pub exposure_ev: f32,
+    /// Studio floor under parts in Product mode when the build plate is hidden.
+    pub floor: StudioFloor,
+    /// Thin-lens Depth of Field settings.
+    pub dof: DofSettings,
+    /// Path-tracing target sample budget (`64`, `128`, `256`, `512`).
+    pub samples: u32,
+    /// Post-trace denoiser toggle.
+    pub denoise: bool,
+}
+
+impl Default for ProductShotSettings {
+    fn default() -> Self {
+        Self {
+            rig: LightRig::ThreePoint,
+            rig_rotation_deg: 0.0,
+            exposure_ev: 0.0,
+            floor: StudioFloor::Matte,
+            dof: DofSettings::default(),
+            samples: 256,
+            denoise: true,
+        }
+    }
+}
+
+impl ProductShotSettings {
+    pub fn clamped(self) -> Self {
+        let hold = |v: f32, lo: f32, hi: f32, fallback: f32| {
+            if v.is_finite() { v.clamp(lo, hi) } else { fallback }
+        };
+        let d = Self::default();
+        Self {
+            rig: self.rig,
+            rig_rotation_deg: hold(self.rig_rotation_deg, -180.0, 180.0, d.rig_rotation_deg),
+            exposure_ev: hold(self.exposure_ev, -2.0, 2.0, d.exposure_ev),
+            floor: self.floor,
+            dof: self.dof.clamped(),
+            samples: self.samples.clamp(16, 2048),
+            denoise: self.denoise,
+        }
+    }
+}
+
 /// Viewport overlay toggles (View › Overlays in the ⋯ menu).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Overlays {
@@ -735,9 +944,33 @@ impl PrimitiveKind {
 pub enum PrimitiveSize {
     /// Box width (plate X), depth (plate Y), and height (plate Z) in mm.
     Box { width: f64, depth: f64, height: f64 },
-    /// Radial primitive (Cylinder, Sphere, Cone, Torus, Loft, Sweep, Revolve):
-    /// primary radius (mm) and optional height (mm).
-    Radial { radius: f64, height: Option<f64> },
+    /// Radial primitive (Cylinder, Sphere, Cone, Loft, Sweep, Revolve):
+    /// X semi-axis (`radius`), optional independent Y semi-axis (`radius_y`; `None` means circular
+    /// with `ry == radius`), and optional height (mm; for Sphere, `height = 2 * rz`).
+    Radial { radius: f64, radius_y: Option<f64>, height: Option<f64> },
+    /// Torus with major ring X semi-axis (`radius`), optional independent Y semi-axis (`radius_y`;
+    /// `None` means circular ring with `ry == radius`), and explicit tube cross-section radius (`tube`, mm).
+    Torus { radius: f64, radius_y: Option<f64>, tube: f64 },
+}
+
+impl PrimitiveSize {
+    /// `(rx, ry)` semi-axes for `PrimitiveSize::Radial` or `PrimitiveSize::Torus`, resolving
+    /// `radius_y: None` to `radius`.
+    pub fn radial_axes(self) -> Option<(f64, f64)> {
+        match self {
+            Self::Radial { radius, radius_y, .. } | Self::Torus { radius, radius_y, .. } => {
+                let rx = radius.abs();
+                let ry = radius_y.map_or(rx, f64::abs);
+                Some((rx, ry))
+            }
+            Self::Box { .. } => None,
+        }
+    }
+
+    /// True when a radial/torus primitive has equal X and Y semi-axes (`rx == ry`).
+    pub fn is_circular(self) -> bool {
+        self.radial_axes().is_some_and(|(rx, ry)| (rx - ry).abs() <= 1e-3 * rx.max(ry).max(1.0))
+    }
 }
 
 /// The view tools: select (with the part gizmo), measure and section.
@@ -829,6 +1062,8 @@ pub struct ViewportState {
     pub lighting: Lighting,
     /// Electronics' own lighting choice, saved independently of the other workspaces.
     pub board_lighting: Lighting,
+    /// Product mode & path-traced Product shot studio lighting, floor, DOF and render settings.
+    pub product_shot: ProductShotSettings,
     /// View > Overlays: the person's choice, saved on this machine.
     pub overlays: Overlays,
     pub xray: bool,
@@ -878,6 +1113,7 @@ impl Default for ViewportState {
             soldered: true,
             lighting: Lighting::default(),
             board_lighting: Lighting::BrightStudio,
+            product_shot: ProductShotSettings::default(),
             overlays: Overlays::default(),
             xray: false,
             see: SeeThrough::default(),
@@ -921,6 +1157,11 @@ impl ViewportState {
     /// view while it shows without a Plate ([`UiState::board_lit`]). O(1).
     pub fn lighting_for(&self, ui: &UiState) -> Lighting {
         if ui.board_lit() { self.board_lighting } else { self.lighting }
+    }
+
+    /// Whether `pane` uses the Product shot light rig (in Product mode or when path-tracing).
+    pub fn uses_product_rig(&self, ui: &UiState, pane: PaneId) -> bool {
+        ui.in_mode(PlateMode::Product) || self.pane(pane).mode == PaneMode::Traced
     }
 
     /// A camera moved away from its preset view.
@@ -1440,6 +1681,8 @@ pub enum PlateMode {
     Mechanics,
     /// The printer's own camera and job: the plate shows what the printer prints.
     Monitor,
+    /// The assembled/kit product view: the device in its case with boards, build steps, and product shot.
+    Product,
 }
 
 /// A workspace is one saved arrangement of the editors a stage of the job needs. Switching it
@@ -1887,6 +2130,20 @@ impl UiState {
         self.workspaces.current().tree.any_instance(&|i| i.editor == Editor::Code)
     }
 
+    /// The shown workspace holds the AI assistant editor (`Editor::Ai`). O(tabs).
+    pub fn ai_shown(&self) -> bool {
+        self.workspaces.current().tree.any_instance(&|i| i.editor == Editor::Ai)
+    }
+
+    /// The AI assistant editor is currently the front, visible tab of an unhidden area in the shown
+    /// workspace. O(areas).
+    pub fn ai_visible(&self) -> bool {
+        let ws = self.workspaces.current();
+        ws.tree.areas().into_iter().any(|(area, inst)| {
+            inst.editor == Editor::Ai && ws.maximized.is_none_or(|m| m == area)
+        })
+    }
+
     /// The workspace is offered: one holding an experimental family only while View ›
     /// Experimental has that family on. O(areas).
     pub fn offered(&self, def: &crate::workspaces::WorkspaceDef) -> bool {
@@ -1928,10 +2185,10 @@ impl UiState {
         self.workspaces.current().shows(family)
     }
 
-    /// The 3D views on screen draw in the electronics' lighting: theirs show and no Plate does
-    /// ([`ViewportState::lighting_for`]). O(1).
+    /// The 3D views on screen draw in the electronics' lighting: theirs show without a Plate, or
+    /// alongside a 3D editor in Product mode ([`ViewportState::lighting_for`]). O(1).
     pub fn board_lit(&self) -> bool {
-        self.shows(Family::Electronics) && !self.shows(Family::Plate)
+        self.shows(Family::Electronics) && (!self.shows(Family::Plate) || self.in_mode(PlateMode::Product))
     }
 
     /// Show the first workspace that answers `kind` and put the plate in the mode it pins, nothing
@@ -2615,7 +2872,11 @@ impl PlateInfo {
         self.sketch_solids.iter().any(|(i, n, m)| {
             *i == part.script
                 && (*n == stem || *n == emitted || *n == part.name)
-                && matches!(m, SketchMake::Wall { sheet: true, .. })
+                && matches!(
+                    m,
+                    SketchMake::Wall { sheet: true, .. }
+                        | SketchMake::Loft { wall: Some(LoftWall { sheet: true, .. }), .. }
+                )
         })
     }
     pub fn is_context(&self, element: ElementId) -> bool {
@@ -2864,9 +3125,10 @@ pub enum PartAction {
     /// Turn the object so the surface whose outward `normal` (printer frame) was clicked faces
     /// the bed, and sit it there.
     LayFlat { object: String, normal: [f64; 3] },
-    /// Tilt the object `deg` degrees about the printer's X (`axis` 0) or Y (1) through its
-    /// middle, and sit it on the bed again (the part gizmo's upright rings).
-    Tilt { object: String, axis: u8, deg: f64 },
+    /// Tilt the object `deg` degrees about the printer's X (`axis` 0) or Y (1) through `pivot`
+    /// (defaults to its bounding-box center). In Design view it stays at the rotated 3D pose; in
+    /// Print view a dropped part sits back on the bed.
+    Tilt { object: String, axis: u8, deg: f64, pivot: Option<[f64; 3]> },
     /// A tree of the object's supports deleted in the Sliced view, by its tips (mm, the part's
     /// slice frame): a mark on its placement, one undo step; its trees plan without it.
     DeleteTree { object: String, tips: Vec<[f64; 3]> },
@@ -3142,6 +3404,30 @@ impl SketchSpline {
         }
     }
 
+    /// Signed 3D rise (mm along the plane normal) if this spline is a 3D helical spiral.
+    pub fn spiral_height(&self) -> f64 {
+        self.shape.map_or(0.0, |sh| sh.spiral_height())
+    }
+
+    /// True when this spline is a non-flat 3D helical spiral (`|height| > 1e-6`).
+    pub fn is_3d_spiral(&self) -> bool {
+        self.shape.is_some_and(|sh| sh.is_3d_spiral())
+    }
+
+    /// 3D plate-space position (mm) of control vertex `index` on this spline (accounts for
+    /// linear vertical progression along a 3D spiral's axis from `0` at start to `height` at end).
+    pub fn point_3d_at(&self, index: usize) -> [f64; 3] {
+        let p = self.points.get(index).copied().unwrap_or([0.0, 0.0]);
+        let h = self.spiral_height();
+        let extra_h = if h.abs() > 1e-6 && self.points.len() >= 2 {
+            let u = (index as f64 / (self.points.len() - 1) as f64).clamp(0.0, 1.0);
+            h * u
+        } else {
+            0.0
+        };
+        self.point_3d(p, extra_h)
+    }
+
     /// Default `[turn_deg, scale]` for a vertex on this spline.
     pub fn default_handle(&self) -> [f64; 2] {
         [0.0, if self.smooth { 1.0 } else { 0.0 }]
@@ -3187,8 +3473,10 @@ pub enum ShapeKind {
 
 /// A parametric shape on its plane (plate mm): its middle, its size (a rectangle's width and
 /// height; a circle/polygon's radius; a star's outer and inner radii; an arc's radius and signed
-/// sweep angle in degrees), a rectangle's corner rounding, a polygon's or a star's corners
-/// (points), and its turn about the upright (degrees; for an arc, its start angle CCW from +U).
+/// sweep angle in degrees; a spiral's outer and inner radii), a rectangle's corner rounding (or
+/// spiral's turn count), a polygon's or a star's corners (or spiral's CW flag), its turn about
+/// the upright (degrees; for an arc or spiral, its start angle CCW from +U), and for spirals its
+/// optional signed 3D height along the sketch plane normal (mm; `0.0` = flat 2D spiral).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SketchShape {
     pub kind: ShapeKind,
@@ -3197,6 +3485,8 @@ pub struct SketchShape {
     pub corner: f64,
     pub sides: u32,
     pub turn: f64,
+    /// Signed 3D rise along the sketch plane normal (mm) for `ShapeKind::Spiral` (`0.0` = flat).
+    pub height: f64,
 }
 
 impl SketchShape {
@@ -3205,8 +3495,73 @@ impl SketchShape {
         !matches!(self.kind, ShapeKind::Arc | ShapeKind::Spiral)
     }
 
-    /// Its outline as a spline's points, and whether a smooth curve runs through them (a circle or
-    /// circular arc) or straight lines (the corners of the rest; a rounded corner in short steps).
+    /// Signed 3D height (mm) if this is a Spiral, else `0.0`.
+    pub fn spiral_height(&self) -> f64 {
+        if self.kind == ShapeKind::Spiral && self.height.is_finite() {
+            self.height
+        } else {
+            0.0
+        }
+    }
+
+    /// True when this is a 3D helical spiral (`|height| > 1e-6`).
+    pub fn is_3d_spiral(&self) -> bool {
+        self.kind == ShapeKind::Spiral && self.height.is_finite() && self.height.abs() > 1e-6
+    }
+
+    /// Effective `(outer_r, inner_r)` for a Spiral. Flat 2D spirals keep `inner <= outer * 0.95`
+    /// so coils do not collapse onto one circle; 3D helical spirals (`|height| > 1e-3`) allow
+    /// `inner == outer` (cylindrical coil spring / helix) and arbitrary tapered cones.
+    pub fn spiral_radii(&self) -> (f64, f64) {
+        let outer = self.size[0].abs().max(0.5);
+        let inner = if self.height.is_finite() && self.height.abs() > 1e-3 {
+            self.size[1].abs().clamp(0.0, 250.0)
+        } else {
+            self.size[1].abs().min(outer * 0.95)
+        };
+        (outer, inner)
+    }
+
+    /// Sample a 3D helical spiral directly in plate 3D millimetres (smooth exact parametric curve).
+    pub fn spiral_curve_3d(&self, plane: Option<SketchPlane>, base_z: f64, pts_per_turn: usize) -> Vec<[f64; 3]> {
+        let (outer, inner) = self.spiral_radii();
+        let turns = self.corner.clamp(0.25, 20.0);
+        let dir = if self.sides == 1 { -1.0 } else { 1.0 };
+        let height = self.spiral_height();
+        let steps = ((turns * pts_per_turn.max(12) as f64).round() as usize).clamp(16, 960);
+        let a0 = self.turn.to_radians();
+        let tau = std::f64::consts::TAU;
+        (0..=steps)
+            .map(|i| {
+                let u = i as f64 / steps as f64;
+                let r = inner + (outer - inner) * u;
+                let a = a0 + dir * turns * tau * u;
+                let p = [self.center[0] + r * a.cos(), self.center[1] + r * a.sin()];
+                let z = base_z + height * u;
+                match plane {
+                    Some(pl) => pl.to_plate(p, z),
+                    None => [p[0], p[1], z],
+                }
+            })
+            .collect()
+    }
+
+    /// Semi-axes `(rx, ry)` for Circle/Ellipse and Polygon shapes. Legacy `size[1] <= 0.0` means
+    /// circular/regular (`ry == rx`).
+    pub fn radii(&self) -> (f64, f64) {
+        let rx = self.size[0].abs();
+        let ry = if self.size[1] > 1e-6 { self.size[1].abs() } else { rx };
+        (rx, ry)
+    }
+
+    /// True when a Circle/Polygon has equal X and Y semi-axes (`rx == ry` within tolerance).
+    pub fn is_circular(&self) -> bool {
+        let (rx, ry) = self.radii();
+        (rx - ry).abs() <= 1e-4 * rx.max(ry).max(1.0)
+    }
+
+    /// Its outline as a spline's points, and whether a smooth curve runs through them (a circle,
+    /// ellipse, or circular arc) or straight lines (the corners of the rest; a rounded corner in short steps).
     pub fn outline(&self) -> (Vec<[f64; 2]>, bool) {
         let (s, c) = self.turn.to_radians().sin_cos();
         let place = |p: [f64; 2]| [self.center[0] + p[0] * c - p[1] * s, self.center[1] + p[0] * s + p[1] * c];
@@ -3227,10 +3582,13 @@ impl SketchShape {
                 }
                 (out, false)
             }
-            ShapeKind::Circle => ((0..12).map(|i| {
-                let a = i as f64 / 12.0 * tau;
-                place([self.size[0] * a.cos(), self.size[0] * a.sin()])
-            }).collect(), true),
+            ShapeKind::Circle => {
+                let (rx, ry) = self.radii();
+                ((0..12).map(|i| {
+                    let a = i as f64 / 12.0 * tau;
+                    place([rx * a.cos(), ry * a.sin()])
+                }).collect(), true)
+            }
             ShapeKind::Arc => {
                 let r = self.size[0].abs().max(0.1);
                 let sweep = self.size[1].clamp(-359.0, 359.0);
@@ -3244,9 +3602,10 @@ impl SketchShape {
             }
             ShapeKind::Polygon => {
                 let n = self.sides.max(3);
+                let (rx, ry) = self.radii();
                 ((0..n).map(|i| {
                     let a = i as f64 / n as f64 * tau + tau / 4.0;
-                    place([self.size[0] * a.cos(), self.size[0] * a.sin()])
+                    place([rx * a.cos(), ry * a.sin()])
                 }).collect(), false)
             }
             ShapeKind::Star => {
@@ -3258,10 +3617,9 @@ impl SketchShape {
                 }).collect(), false)
             }
             ShapeKind::Spiral => {
-                // Archimedean spiral: size = [outer_r, inner_r], corner = turns (0.25..=20),
-                // sides = 0 (CCW) or 1 (CW), turn = start angle (degrees).
-                let outer = self.size[0].abs().max(0.5);
-                let inner = self.size[1].abs().min(outer * 0.95);
+                // Archimedean / 3D helical spiral: size = [outer_r, inner_r], corner = turns (0.25..=20),
+                // sides = 0 (CCW) or 1 (CW), turn = start angle (degrees), height = signed 3D rise (mm).
+                let (outer, inner) = self.spiral_radii();
                 let turns = self.corner.clamp(0.25, 20.0);
                 let dir = if self.sides == 1 { -1.0 } else { 1.0 };
                 let steps = ((turns * 16.0).round() as usize).clamp(12, 320);
@@ -3277,7 +3635,7 @@ impl SketchShape {
     }
 
     /// Its parameters as the sketch script keeps them (`rect 120 80 40 20 3 4 0`: kind, middle,
-    /// size, corner, sides, turn), and back.
+    /// size, corner, sides, turn; plus optional 8th `height` token for 3D helical spirals), and back.
     pub fn to_text(&self) -> String {
         let kind = match self.kind {
             ShapeKind::Rect => "rect",
@@ -3288,7 +3646,12 @@ impl SketchShape {
             ShapeKind::Spiral => "spiral",
         };
         let r = |v: f64| (v * 1000.0).round() / 1000.0;
-        format!("{kind} {} {} {} {} {} {} {}", r(self.center[0]), r(self.center[1]), r(self.size[0]), r(self.size[1]), r(self.corner), self.sides, r(self.turn))
+        let h = self.spiral_height();
+        if self.kind == ShapeKind::Spiral && h.abs() > 1e-6 {
+            format!("{kind} {} {} {} {} {} {} {} {}", r(self.center[0]), r(self.center[1]), r(self.size[0]), r(self.size[1]), r(self.corner), self.sides, r(self.turn), r(h))
+        } else {
+            format!("{kind} {} {} {} {} {} {} {}", r(self.center[0]), r(self.center[1]), r(self.size[0]), r(self.size[1]), r(self.corner), self.sides, r(self.turn))
+        }
     }
 
     pub fn from_text(text: &str) -> Option<SketchShape> {
@@ -3304,7 +3667,12 @@ impl SketchShape {
         };
         let mut n = || -> Option<f64> { w.next()?.parse().ok() };
         let (cx, cy, sx, sy, corner, sides, turn) = (n()?, n()?, n()?, n()?, n()?, n()?, n()?);
-        Some(SketchShape { kind, center: [cx, cy], size: [sx, sy], corner, sides: sides as u32, turn })
+        let height = if kind == ShapeKind::Spiral {
+            n().filter(|v| v.is_finite()).unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        Some(SketchShape { kind, center: [cx, cy], size: [sx, sy], corner, sides: sides as u32, turn, height })
     }
 }
 
@@ -3478,11 +3846,21 @@ pub struct SketchLive {
     pub remake: Option<(String, SketchMake)>,
 }
 
+/// Wall/sheet thickness settings carried by a `SketchMake::Loft` converted from (or acting as) an
+/// open or hollow sheet/wall loft (`fab_model::sketch::LoftWall`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoftWall {
+    pub thickness: f64,
+    pub outward: bool,
+    pub sheet: bool,
+}
+
 /// A solid the spline toolbar makes of selected splines (`fab_model::sketch::Make`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum SketchMake {
-    /// Through closed splines, bottom to top, with independent top and bottom round/chamfer bevels.
-    Loft { of: Vec<String>, top: f64, bottom: f64, top_chamfer: bool, bottom_chamfer: bool },
+    /// Through closed or open splines, bottom to top, with independent top and bottom round/chamfer
+    /// bevels. When `wall` is `Some`, lofts an open or hollow sheet/wall of the given thickness.
+    Loft { of: Vec<String>, top: f64, bottom: f64, top_chamfer: bool, bottom_chamfer: bool, wall: Option<LoftWall> },
     /// A closed spline raised `height` mm, its top and bottom edges bevelled (mm), each
     /// independently round (`false`) or chamfered (`true`), with top `taper` scale and `twist`
     /// rotation (degrees CCW).
@@ -5181,9 +5559,12 @@ impl AppState {
         self.pose_under(self.shared_poses(), element)
     }
 
-    /// One of the device's case parts that `pane`'s Case toggle leaves out. O(1).
+    /// One of the device's case parts that `pane`'s Case toggle leaves out (only while that pane
+    /// shows device poses). O(1).
     pub fn case_hidden_in(&self, pane: PaneId, id: ElementId) -> bool {
-        self.view.panes.get(pane.0 as usize).and_then(Option::as_ref).is_some_and(|p| p.case_hidden && self.device.case.contains(&id))
+        self.view.panes.get(pane.0 as usize).and_then(Option::as_ref).is_some_and(|p| {
+            p.case_hidden && p.poses == PanePoses::Set(PoseSetId::DEVICE) && self.device.case.contains(&id)
+        })
     }
 
     /// Apply startup preferences loaded on the app's real startup path before the first draw.
@@ -5410,6 +5791,66 @@ impl AppState {
         done
     }
 
+    /// Show or hide Fab's docked AI assistant (`Editor::Ai`) in the current workspace. Opening
+    /// brings an existing AI tab to the front (clearing maximize if another area hid it) or splits
+    /// a full-height right-hand dock pane at the remembered width. Closing saves the split width
+    /// and closes the AI tab (leaving the conversation resident in the dock).
+    pub fn show_ai(&mut self, on: bool) -> bool {
+        if on {
+            let ws = self.ui.workspaces.current();
+            if let Some(area) = ws.tree.showing(Editor::Ai) {
+                let mut changed = false;
+                if ws.maximized.is_some_and(|m| m != area) {
+                    changed |= self.ui.workspaces.edit(WorkspaceOp::Maximize { area: None }).is_ok();
+                }
+                let instance = self.ui.workspaces.current().tree
+                    .stack_of(area)
+                    .and_then(|(tabs, _)| tabs.into_iter().find(|i| i.editor == Editor::Ai))
+                    .unwrap_or_else(|| crate::ui::areas::Instance::first(Editor::Ai));
+                changed |= self.ui.workspaces.edit(WorkspaceOp::Select { area, instance }).is_ok();
+                if changed {
+                    self.ui.workspaces.save();
+                }
+                return changed;
+            }
+            let root = ws.tree.id();
+            if ws.maximized.is_some() {
+                let _ = self.ui.workspaces.edit(WorkspaceOp::Maximize { area: None });
+            }
+            let width = crate::view_prefs::load_ai_width().unwrap_or(crate::workspaces::AI_START_W);
+            let op = WorkspaceOp::Split {
+                area: root,
+                side: crate::ui::areas::Side::Right,
+                editor: Editor::Ai,
+                align: SplitterAlign::FromB(width),
+            };
+            let done = self.ui.workspaces.edit(op).is_ok();
+            if done {
+                self.ui.workspaces.save();
+            }
+            done
+        } else {
+            let tree = &self.ui.workspaces.current().tree;
+            let Some(area) = tree.showing(Editor::Ai) else { return false };
+            let Some(instance) = tree.stack_of(area).and_then(|(tabs, _)| tabs.into_iter().find(|i| i.editor == Editor::Ai)) else {
+                return false;
+            };
+            if let Some((_, SplitterAxis::Horizontal, SplitterAlign::FromB(w), true)) = tree.parent_split(area) {
+                crate::view_prefs::save_ai_width(w);
+            }
+            let done = self.ui.workspaces.edit(WorkspaceOp::CloseTab { area, instance }).is_ok();
+            if done {
+                self.ui.workspaces.save();
+            }
+            done
+        }
+    }
+
+    fn toggle_ai(&mut self) -> bool {
+        let visible = self.ui.ai_visible();
+        self.show_ai(!visible)
+    }
+
     /// What follows the plate mode in force, once it moved from `before` to [`UiState::mode`]
     /// (a workspace chosen; the same mode again still settles the gizmo and Monitor's copy).
     /// A workspace change `f` makes, and what follows the mode it moves; a tool's stroke in
@@ -5437,14 +5878,50 @@ impl AppState {
         } else if before == Some(Mechanics) && after != Some(Mechanics) {
             self.print.play.active = self.ui.slice_after_mechanics;
         }
+        // Entering Product mode switches the lead Plate view (and same-camera panes) onto device
+        // poses and leaves slice/test/force overlays; leaving restores stage poses and raster mode.
+        if after == Some(Product) && before != Some(Product) {
+            self.print.play.active = false;
+            self.print.play.playing = false;
+            self.print.test_mode = false;
+            self.force.active = false;
+            self.tool = Tool::Select;
+            let lead = self.view.lead_plate();
+            let device = PanePoses::Set(PoseSetId::DEVICE);
+            self.set_pane_poses(lead, device);
+            for i in 0..self.view.panes.len() {
+                let pane = PaneId(i as u16);
+                if self.view.same_camera(lead, pane) {
+                    self.set_pane_poses(pane, device);
+                }
+            }
+        } else if before == Some(Product) && after != Some(Product) {
+            let lead = self.view.lead_plate();
+            self.set_pane_poses(lead, PanePoses::Stage);
+            for i in 0..self.view.panes.len() {
+                let pane = PaneId(i as u16);
+                if self.view.same_camera(lead, pane) {
+                    self.set_pane_poses(pane, PanePoses::Stage);
+                }
+            }
+            if let Some(p) = self.view.panes.get_mut(lead.0 as usize).and_then(Option::as_mut) {
+                if p.mode == PaneMode::Traced {
+                    p.mode = PaneMode::Raster;
+                    p.trace = TraceProgress::default();
+                }
+            }
+            if !self.view.panes.iter().flatten().any(|p| !p.parked && p.mode == PaneMode::Traced) {
+                self.scene_gpu.borrow_mut().product_scene = None;
+            }
+        }
         if after == Some(Monitor) {
             self.swap_monitor_view();
         }
         // Move, turn and scale stay chosen across modes; Shape, Paint, Sculpt and Force are Design's.
         self.ui.gizmo = match (after, self.ui.gizmo) {
             (Some(Monitor), GizmoMode::Paint | GizmoMode::Sculpt | GizmoMode::Force) => GizmoMode::Off,
-            // Mechanics grabs parts with the pointer: no gizmo.
-            (Some(Mechanics), _) => GizmoMode::Off,
+            // Mechanics grabs parts with the pointer; Product previews the assembled device: no gizmo.
+            (Some(Mechanics | Product), _) => GizmoMode::Off,
             (_, g) => g,
         };
         self.print.follow.monitor = after == Some(Monitor);
@@ -5532,6 +6009,16 @@ impl AppState {
     /// Design chosen over Print. It shows no plate and slices nothing.
     pub fn modeling(&self) -> bool {
         self.ui.modeling && self.ui.in_mode(PlateMode::Design) && !self.print.test_mode
+    }
+
+    /// Whether the 3D editor is in Product mode (assembled/kit device view and product shot).
+    pub fn product_mode(&self) -> bool {
+        self.ui.in_mode(PlateMode::Product)
+    }
+
+    /// Whether the 3D editor is in its Print workflow (Plate, Test prints, Monitor or Mechanics).
+    pub fn print_mode(&self) -> bool {
+        self.ui.shows(Family::Plate) && !self.modeling() && !self.product_mode()
     }
 
     pub fn is_drawn(&self, id: ElementId) -> bool {
@@ -5904,9 +6391,9 @@ impl AppState {
     }
 
     /// What Frame All looks at: the plate and anything off it, or the scene where no printer's
-    /// plate shows (Mechanics).
+    /// plate shows (Mechanics or Product).
     pub fn frame_all_bounds(&self) -> Aabb {
-        if !self.ui.in_mode(PlateMode::Mechanics) {
+        if !self.ui.in_mode(PlateMode::Mechanics) && !self.ui.in_mode(PlateMode::Product) {
             let plate = self.plate.view_box();
             if !aabb_is_empty(&plate) {
                 return plate;
@@ -5919,7 +6406,7 @@ impl AppState {
     /// What Frame all frames in `pane`: the Product view's device (its case and boards, as
     /// posed there) when it has one, else the plate ([`Self::frame_all_bounds`]).
     pub fn frame_all_bounds_in(&self, pane: PaneId) -> Aabb {
-        if self.view.panes.get(pane.0 as usize).and_then(Option::as_ref).is_some_and(|p| p.role == PaneRole::Device) {
+        if self.view.panes.get(pane.0 as usize).and_then(Option::as_ref).is_some_and(|p| p.role == PaneRole::Device || p.poses == PanePoses::Set(PoseSetId::DEVICE)) {
             let device = crate::ui::device3d::device_bounds(self, pane);
             if !aabb_is_empty(&device) {
                 return device;
@@ -6136,7 +6623,17 @@ impl AppState {
                 }
                 true
             }
+            SetProductShot(settings) => {
+                let next = settings.clamped();
+                if self.view.product_shot == next {
+                    return false;
+                }
+                self.view.product_shot = next;
+                true
+            }
             ShowCode(on) => self.show_code(*on),
+            ShowAi(on) => self.show_ai(*on),
+            ToggleAi => self.toggle_ai(),
             // Turning an experimental workspace on also opens it: whoever switches it on wants
             // to see it. Turning it off while it shows goes back to Design.
             ShowArm(on) | ShowScan(on) => {
@@ -6170,9 +6667,12 @@ impl AppState {
                     crate::view_prefs::save_look(look);
                 }
                 let slice = *mode == RenderMode::Slice;
-                // slicing is Print's: the 3D editor leaves Design (modelling) for it
+                // slicing is Print's: the 3D editor leaves Design (modelling) or Product for it
                 if slice {
                     self.ui.modeling = false;
+                    if self.ui.in_mode(PlateMode::Product) {
+                        self.switch_workspace(|ui| ui.plate_mode = PlateMode::Design);
+                    }
                 }
                 self.force.active = *mode == RenderMode::Force;
                 // the Force tool works on the Force mode's study: another mode ends it
@@ -6273,6 +6773,15 @@ impl AppState {
                 changed
             }
             EditAreas(op) => {
+                if let WorkspaceOp::CloseTab { area, instance } = *op {
+                    if instance.editor == Editor::Ai {
+                        if let Some((_, SplitterAxis::Horizontal, SplitterAlign::FromB(w), true)) =
+                            self.ui.workspaces.current().tree.parent_split(area)
+                        {
+                            crate::view_prefs::save_ai_width(w);
+                        }
+                    }
+                }
                 let done = self.ui.workspaces.edit(*op).is_ok();
                 if done && !matches!(op, WorkspaceOp::Resize { .. }) && !self.ui.workspaces.temp_shown() {
                     self.ui.workspaces.save();
@@ -6806,11 +7315,17 @@ pub enum ShellAction {
     ShowBoard(bool),
     /// Either studio or the sun and sky, kept for this workspace's next start.
     SetLighting(Lighting),
+    /// Product mode / Product shot lighting rig, rotation, exposure, studio floor, DOF and render settings.
+    SetProductShot(ProductShotSettings),
     SetRenderMode(RenderMode),
     /// An override's row clicked (its id), lit where the overrides are listed.
     PickOverride(Option<String>),
     /// Design's code split beside the view: shown or hidden.
     ShowCode(bool),
+    /// Fab's docked AI assistant editor (`Editor::Ai`): shown or hidden in the active workspace.
+    ShowAi(bool),
+    /// Toggle Fab's docked AI assistant editor (`Editor::Ai`).
+    ToggleAi,
     /// View › Experimental › Arm: the Arm workspace offered or hidden.
     ShowArm(bool),
     /// View › Experimental › Scan: the Scan workspaces offered or hidden.

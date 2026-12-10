@@ -10,8 +10,8 @@ use super::areas::AreaTree;
 use super::editors::Editor;
 pub use super::areas::layout_map;
 
-/// The 3D editor: the Device view, the device on its own camera (FabDevice3d).
-pub const ELEC_3D: Editor = Editor::Device;
+/// The 3D editor: the unified 3D view (`FabStage`), opened in Product mode for Electronics layouts.
+pub const ELEC_3D: Editor = Editor::Viewport;
 
 /// The editors an area offers, in its menu's order: the four core ones, then the other two.
 pub const EDITORS: [Editor; 6] = [Editor::Scope, ELEC_3D, Editor::Circuit, Editor::Board, Editor::Firmware, Editor::Bench];

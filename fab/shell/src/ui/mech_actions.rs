@@ -45,6 +45,9 @@ script_mod! {
                 width: Fill height: Fit flow: Right align: Align{y: 0.5}
                 padding: Inset{top: 8 bottom: 8 left: 0 right: 0} spacing: 1
                 a11y: {role: "toolbar" label: "Mechanics actions"}
+                // Leftmost mode switch (shared with FabStage's toolbar), followed by a vertical rule.
+                mode_group := mod.widgets.FabViewportModeGroup{}
+                mode_rule := Rule{}
                 run_parts := Run{
                     FabTip{ text: "Drop: let the selected parts fall onto the plate (all parts when none is selected)"
                         drop := Button{ a11y: {label: "Drop"} draw_icon +: { svg: crate_resource("self://resources/icons/drop.svg") } }
@@ -101,59 +104,11 @@ script_mod! {
                         contact := mod.widgets.FabDropdownButton{ height: 24 tag: @fab_mech_contact owner: @fab_mech_contact label +: { text: "Fast" } }
                     }
                 }
-                // what the view shows, at the bar's right end as on the plate's bar in the other
-                // modes: the plate's mode and the view's options (the stage answers both: their
-                // tags are the plate bar's)
+                // View options at the bar's right end (the mode button group lives at the left).
                 Filler{}
                 run_view := Run{
                     spacing: 6
-                    FabTip{ text: "Design models (no plate shown); Print is the plate: arranging, slicing, test prints, Monitor and Mechanics"
-                        plate_mode := mod.widgets.FabDropdownButton{
-                            height: 24
-                            a11y: {label: "Plate mode"}
-                            tag: @fab_plate_mode
-                            owner: @fab_plate_mode
-                            label +: { text: "Print" }
-                        }
-                    }
-                    // Keep the full Print mode button group visible in Mechanics so the user can
-                    // switch straight back to Plate, Test prints, or Monitor (or toggle Mechanics off).
-                    print_modes := mod.widgets.FabButtonGroup{
-                        a11y: {role: "radio_group" label: "Print"}
-                        FabTip{ text: "Plate: arrange the parts on the plate and slice them"
-                            pm_plate := mod.widgets.FabSegmentTab{ height: 20 text: "Plate" a11y: {label: "Plate"} }
-                        }
-                        FabTip{ text: "Test prints: small prints that try a setting before the whole plate"
-                            pm_tests := mod.widgets.FabSegmentTab{ height: 20 text: "Test prints" a11y: {label: "Test prints"} }
-                        }
-                        FabTip{ text: "Monitor: the printer's own camera and job"
-                            pm_monitor := mod.widgets.FabSegmentTab{ height: 20 text: "Monitor" a11y: {label: "Monitor"} }
-                        }
-                        FabTip{ text: "Mechanics on: click to go back to the plate"
-                            pm_mechanics := mod.widgets.FabIconCheck{
-                                width: Fit
-                                height: 20
-                                align: Align{x: 0.5 y: 0.5}
-                                padding: Inset{left: 7 right: 9 top: 0 bottom: 0}
-                                text: "Mechanics"
-                                icon_walk: Walk{width: fab.icon_size height: fab.icon_size}
-                                label_walk: Walk{width: Fit height: Fit margin: Inset{left: 5}}
-                                label_align: Align{x: 0.0 y: 0.5}
-                                a11y: {label: "Mechanics"}
-                                draw_icon +: { svg: crate_resource("self://resources/icons/shake.svg") }
-                                draw_text +: {
-                                    ink_centered: true
-                                    color: fab.color_toggle_ink
-                                    color_hover: fab.color_toggle_label_hover
-                                    color_down: fab.color_toggle_label_down
-                                    color_focus: fab.color_toggle_label_hover
-                                    color_active: fab.color_toggle_ink_active
-                                    text_style: theme.font_regular{font_size: fab.font_size_ui}
-                                }
-                            }
-                        }
-                    }
-                    FabTip{ text: "View options: the tool rails, the projection, framing and the filament colours"
+                    FabTip{ text: "View options: X-Ray, filament colours, projection, framing and matcaps"
                         view_options := mod.widgets.FabDropdownButton{
                             a11y: {label: "View options"}
                             tag: @fab_view_options
@@ -373,18 +328,8 @@ impl Widget for FabMechActions {
             if let Some(f) = m.listen_progress {
                 crate::ui::widgets::set_progress(cx, &progress, f);
             }
-            let pm = bar.view(cx, ids!(print_modes));
-            for (id, on) in [
-                (ids!(pm_plate), false),
-                (ids!(pm_tests), false),
-                (ids!(pm_monitor), false),
-                (ids!(pm_mechanics), s.ui.in_mode(PlateMode::Mechanics)),
-            ] {
-                let b = pm.radio_button(cx, id);
-                if b.active(cx) != on {
-                    b.set_active(cx, on, Animate::No);
-                }
-            }
+            let mode_group = bar.view(cx, ids!(mode_group));
+            crate::ui::stage::sync_viewport_mode_group(cx, &mode_group, s);
             bar.button(cx, ids!(play)).set_visible(cx, !m.running);
             bar.button(cx, ids!(pause)).set_visible(cx, m.running);
             bar.view(cx, ids!(speed)).label(cx, ids!(label)).set_text(cx, &speed_text(m));

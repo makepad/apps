@@ -1033,8 +1033,12 @@ impl Navigator {
         repeat: bool,
     ) -> InputResponse {
         if repeat {
-            // Held preset keys would fight their own animation.
-            return InputResponse::default();
+            // Held preset or orbit keys would fight their own animation / held-orbit loop;
+            // still consume them so OS repeats do not leak to other handlers.
+            let handled = !mods.logo && !mods.alt && !mods.shift
+                && (self.preset_for_key(key, mods).is_some()
+                    || (!mods.control && self.orbit_step_for_key(key).is_some()));
+            return InputResponse { consumed: handled, ..Default::default() };
         }
         if mods.logo || mods.alt || mods.shift {
             return InputResponse::default();
@@ -1059,7 +1063,9 @@ impl Navigator {
             let mut to = self.heading(state);
             self.break_auto_ortho(&mut to, preset);
             orbit::orbit_trackball(&mut to, dx, dy);
+            let held = self.held_orbit.clone();
             self.glide(state, to, ANIM_FAST, None);
+            self.held_orbit = held;
             if !self.held_orbit.iter().any(|(k, _)| *k == key) {
                 self.held_orbit.push((key, (dx, dy)));
             }
@@ -1253,6 +1259,9 @@ impl Navigator {
             self.commit(state, cam, preset);
             if done {
                 self.anim = None;
+                if !self.held_orbit.is_empty() {
+                    wants = true;
+                }
             } else {
                 wants = true;
             }
@@ -1262,15 +1271,21 @@ impl Navigator {
             let since = *self.held_since.get_or_insert(time);
             let ramp = ((time - since) / HELD_ORBIT_RAMP).clamp(0.0, 1.0) as f32;
             let ease = ramp * ramp * (3.0 - 2.0 * ramp);
-            let (dx, dy) = self.held_orbit.iter().fold((0.0, 0.0), |(x, y), (_, (dx, dy))| (x + dx.signum(), y + dy.signum()));
-            let rate = orbit_step_points() * HELD_ORBIT_STEPS * ease * dt;
-            let preset = state.view.pane(self.pane).preset;
-            let mut cam = *state.view.camera(self.pane);
-            self.break_auto_ortho(&mut cam, preset);
-            orbit::orbit_trackball(&mut cam, dx * rate, dy * rate);
-            self.commit(state, cam, None);
+            let sign0 = |v: f32| if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 };
+            let (dx, dy) = self
+                .held_orbit
+                .iter()
+                .fold((0.0f32, 0.0f32), |(x, y), (_, (dx, dy))| (x + sign0(*dx), y + sign0(*dy)));
+            if dx != 0.0 || dy != 0.0 {
+                let rate = orbit_step_points() * HELD_ORBIT_STEPS * ease * dt;
+                let preset = state.view.pane(self.pane).preset;
+                let mut cam = *state.view.camera(self.pane);
+                self.break_auto_ortho(&mut cam, preset);
+                orbit::orbit_trackball(&mut cam, dx * rate, dy * rate);
+                self.commit(state, cam, None);
+                redraw = true;
+            }
             wants = true;
-            redraw = true;
         } else if let Some((drag, vel)) = self.inertia {
             let step = vel * dt as f64;
             let style = state.view.orbit_style;

@@ -29,7 +29,7 @@ use makepad_zune_png::PngDecoder;
 use std::time::Duration;
 
 /// The viewport's widget path, for its live diagnostics.
-const VIEWPORT: &str = "body.chat_split.shell.main.dock.tab_viewport.viewport";
+const VIEWPORT: &str = "body.shell.main.dock.tab_viewport.viewport";
 
 fn remote(app: &TestApp, args: &[String]) -> Result<Vec<String>, String> {
     let client = makepad_remote::Client::connect(&app.remote_endpoint()).map_err(|e| format!("connect: {e:?}"))?;

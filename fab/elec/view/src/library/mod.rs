@@ -126,7 +126,7 @@ script_mod! {
                 color_empty: uniform(theme.prop_field)
                 color_2: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
                 border_size: 1.0
-                border_radius: theme.prop_radius
+                border_radius: min(theme.corner_radius 2.5)
                 border_color: uniform(#x00000000)
                 border_color_hover: uniform(#xffffff20)
                 border_color_focus: uniform(#xffffff20)

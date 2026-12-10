@@ -210,17 +210,28 @@ pub struct Spline {
     pub project: Option<SketchProject>,
 }
 
+/// Wall/sheet thickness settings carried by a `Make::Loft` converted from (or acting as) an open
+/// or hollow sheet/wall loft.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoftWall {
+    pub thickness: f64,
+    pub outward: bool,
+    pub sheet: bool,
+}
+
 /// What a solid of the sketch is made as, from splines named in it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Make {
-    /// Through closed splines, bottom to top, with optional independent top and bottom round or
-    /// chamfer bevels (mm; none at 0).
+    /// Through closed or open splines, bottom to top, with optional independent top and bottom
+    /// round or chamfer bevels (mm; none at 0). When `wall` is `Some`, lofts an open or hollow
+    /// sheet/wall of the given thickness instead of a capped solid.
     Loft {
         of: Vec<String>,
         top: f64,
         bottom: f64,
         top_chamfer: bool,
         bottom_chamfer: bool,
+        wall: Option<LoftWall>,
     },
     /// A closed spline raised `height` mm off its plane, its top and bottom edges bevelled (mm;
     /// none at 0), each independently round (`false`) or chamfered (`true`). Height and bevels are
@@ -3320,7 +3331,7 @@ fn exact_outline(sp: &Spline, k: f64, grow: f64, twist_deg: f64) -> Option<Strin
     let c = sp.centre();
     let at = [c[0] + (cx - c[0]) * k, c[1] + (cy - c[1]) * k];
     match kind {
-        "circle" => {
+        "circle" if sy <= 1e-6 || (sx.abs() - sy.abs()).abs() <= 1e-4 * sx.abs().max(sy.abs()).max(1.0) => {
             let r = sx.abs() * k + grow;
             (r > 1e-6).then(|| format!("Circle{{radius: {} at: [{}, {}]}}", mm(r), mm(at[0]), mm(at[1])))
         }
@@ -3397,6 +3408,17 @@ impl Spline {
         }
     }
 
+    /// Signed 3D rise (mm along the sketch plane normal) if this spline is a 3D spiral
+    /// (`// shape <name>: spiral cx cy outer inner turns sides turn <height>`).
+    pub fn spiral_height(&self) -> f64 {
+        let Some(text) = self.shape.as_deref() else { return 0.0 };
+        let mut w = text.split_whitespace();
+        if w.next() != Some("spiral") {
+            return 0.0;
+        }
+        w.nth(7).and_then(|tok| tok.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0)
+    }
+
     /// A straight spline's path: its corners (closed when it is), with points along each edge (a
     /// sweep runs a smooth curve through its path; these keep it straight).
     pub fn edges(&self) -> Vec<[f64; 2]> {
@@ -3442,7 +3464,12 @@ impl Sketch {
     pub fn check(&self, make: &Make) -> Result<(), String> {
         let get = |n: &str| self.spline(n).ok_or_else(|| format!("no spline {n} in the sketch"));
         match make {
-            Make::Loft { of, .. } => {
+            Make::Loft { of, wall, .. } => {
+                if let Some(w) = wall {
+                    if !w.thickness.is_finite() || w.thickness <= 0.0 {
+                        return Err("Loft: wall thickness must be above zero".into());
+                    }
+                }
                 let of = of.iter().map(|n| get(n)).collect::<Result<Vec<_>, _>>()?;
                 if of.len() < 2 {
                     return Err("Loft: select two splines at least".into());
@@ -3568,8 +3595,8 @@ impl Sketch {
 
     /// The off-axis 3D sketch plane of `make`, if its defining spline(s) lie on one and its
     /// builder emits local `@xz` geometry. (`Make::Lathe` builds in the `@xy` revolve plane and
-    /// applies [`place_lathe_on_plane`] directly inside [`Self::builder`]; non-parallel 3D lofts
-    /// place every section directly in script coordinates via explicit per-section 3D frames.)
+    /// applies [`place_lathe_on_plane`] directly inside [`Self::builder`]; `Make::Sweep` and
+    /// non-parallel 3D lofts place their 3D path / sections directly in script coordinates.)
     fn solid_plane(&self, make: &Make) -> Option<SketchPlane> {
         match make {
             Make::Loft { of, .. } => {
@@ -3581,8 +3608,7 @@ impl Sketch {
                 }
             }
             Make::Extrude { of, .. } | Make::Wall { of, .. } => self.spline(of).and_then(|s| s.plane),
-            Make::Sweep { path, .. } => self.spline(path).and_then(|s| s.plane),
-            Make::Lathe { .. } | Make::ExtrudeRegion { .. } => None,
+            Make::Lathe { .. } | Make::ExtrudeRegion { .. } | Make::Sweep { .. } => None,
         }
     }
 
@@ -3619,7 +3645,7 @@ impl Sketch {
             // crisp corners, matching smooth splines keep their control loops, mixed shapes
             // resample cleanly with 3D seam alignment, open splines loft as uniform 4-curve
             // ribbons, and non-parallel 3D planes loft directly on their own 3D frames.
-            Make::Loft { of, .. } => {
+            Make::Loft { of, wall, .. } => {
                 struct LoftSec<'a> {
                     sp: &'a Spline,
                     pts: Vec<[f64; 2]>,
@@ -3770,9 +3796,11 @@ impl Sketch {
 
                 let all_open = secs.iter().all(|sec| !sec.sp.closed);
                 if all_open {
+                    let wall_t = wall.map_or(SHEET, |w| if w.sheet { SHEET } else { w.thickness });
+                    let wall_out = wall.map_or(true, |w| w.outward);
                     if parallel && secs.len() == 2 && (secs[0].z - secs[1].z).abs() < 1e-4 {
                         let sk = coplanar_open_loft_sketch(secs[0].sp, &secs[0].pts, secs[1].sp, &secs[1].pts);
-                        return format!("m.brep.extrude({{sketch: {sk} plane: @xz height: {} at: [0, {}, 0]}})", mm(SHEET), mm(secs[0].z));
+                        return format!("m.brep.extrude({{sketch: {sk} plane: @xz height: {} at: [0, {}, 0]}})", mm(wall_t), mm(secs[0].z));
                     }
                     // Align consecutive open spline directions in 3D space so the loft ribbon
                     // never twists 180° when two splines were drawn in opposite directions.
@@ -3794,6 +3822,7 @@ impl Sketch {
                         }
                     }
                     // Keep 3D ribbon offset side consistent across non-parallel planes.
+                    let first_signed_t = if wall_out { wall_t } else { -wall_t };
                     let mut prev_off_3d: Option<[f64; 3]> = None;
                     let mut sections: Vec<String> = Vec::with_capacity(secs.len());
                     for sec in &secs {
@@ -3802,9 +3831,9 @@ impl Sketch {
                         let p_b = sec.to_3d(n2);
                         let off_3d = [p_b[0] - p_a[0], p_b[1] - p_a[1], p_b[2] - p_a[2]];
                         let signed_t = if let Some(prev) = prev_off_3d {
-                            if dot3(prev, off_3d) < 0.0 { -SHEET } else { SHEET }
+                            if dot3(prev, off_3d) < 0.0 { -wall_t } else { wall_t }
                         } else {
-                            SHEET
+                            first_signed_t
                         };
                         let eff_off = if signed_t < 0.0 { [-off_3d[0], -off_3d[1], -off_3d[2]] } else { off_3d };
                         prev_off_3d = Some(eff_off);
@@ -3812,6 +3841,133 @@ impl Sketch {
                         sections.push(sec.emit_section(&sk));
                     }
                     return format!("m.brep.loft({{sections: [{}] plane: @xz}})", sections.join("\n    "));
+                }
+
+                // Closed hollow sheet/wall loft: subtract an end-extended inner loft from the outer loft.
+                if let Some(w) = wall {
+                    let t = if w.sheet { SHEET } else { w.thickness };
+                    let d = if w.outward { t } else { -t };
+                    let all_straight = secs.iter().all(|sec| !sec.sp.has_curves());
+                    let all_same_len = secs[0].pts.len() >= 3 && secs.iter().all(|sec| sec.pts.len() == secs[0].pts.len());
+                    let straight_poly = all_straight && all_same_len;
+                    let mut outer_rings: Vec<Vec<[f64; 2]>> = Vec::with_capacity(secs.len());
+                    let mut inner_rings: Vec<Vec<[f64; 2]>> = Vec::with_capacity(secs.len());
+                    for sec in &secs {
+                        let (mut own, mut grown) = if straight_poly {
+                            (sec.pts.clone(), offset_points(&sec.pts, &sec.handles, false, d))
+                        } else {
+                            let own_raw = resample(&curve_with_handles(&sec.pts, &sec.handles, sec.sp.smooth, true, 12), LOFT_POINTS);
+                            let grown_raw = resample(&offset_points(&sec.pts, &sec.handles, sec.sp.smooth, d), LOFT_POINTS);
+                            (own_raw, grown_raw)
+                        };
+                        let mut empty_h = Vec::new();
+                        normalize_closed_ccw(&mut own, &mut empty_h);
+                        normalize_closed_ccw(&mut grown, &mut empty_h);
+                        if w.outward {
+                            outer_rings.push(grown);
+                            inner_rings.push(own);
+                        } else {
+                            outer_rings.push(own);
+                            inner_rings.push(grown);
+                        }
+                    }
+                    for i in 1..secs.len() {
+                        let prev_o: Vec<[f64; 3]> = outer_rings[i - 1].iter().map(|&p| secs[i - 1].to_3d(p)).collect();
+                        let prev_i: Vec<[f64; 3]> = inner_rings[i - 1].iter().map(|&p| secs[i - 1].to_3d(p)).collect();
+                        let mut empty_h = Vec::new();
+                        let sec_i = &secs[i];
+                        align_ring_start_3d(&prev_o, &mut outer_rings[i], &mut empty_h, |p| sec_i.to_3d(p));
+                        align_ring_start_3d(&prev_i, &mut inner_rings[i], &mut empty_h, |p| sec_i.to_3d(p));
+                    }
+                    let ring_sketch = |ring: &[[f64; 2]]| -> String {
+                        if straight_poly {
+                            format!("Polygon{{points: [{}]}}", pts(ring))
+                        } else {
+                            let through: Vec<[f64; 2]> = ring[1..].iter().copied().chain(std::iter::once(ring[0])).collect();
+                            format!("Path{{from: {} segs: [SplineTo{{points: [{}]}}]}}", pts(&ring[..1]), pts(&through))
+                        }
+                    };
+                    let outer_secs: Vec<String> = secs
+                        .iter()
+                        .zip(&outer_rings)
+                        .map(|(sec, ring)| sec.emit_section(&ring_sketch(ring)))
+                        .collect();
+                    let outer_loft = format!("m.brep.loft({{sections: [{}] plane: @xz}})", outer_secs.join("\n    "));
+
+                    let emit_at_z = |ring: &[[f64; 2]], z: f64| -> String {
+                        format!("Section{{sketch: {} at: {}}}", ring_sketch(ring), mm(z))
+                    };
+                    let inner_secs: Vec<String> = if parallel {
+                        if secs.len() == 2 && inner_rings[0].len() == inner_rings[1].len() {
+                            let dz = (secs[1].z - secs[0].z).abs().max(0.2);
+                            let k_lo = -1.0 / dz;
+                            let k_hi = 1.0 + 1.0 / dz;
+                            let lerp_ring = |k: f64| -> Vec<[f64; 2]> {
+                                inner_rings[0]
+                                    .iter()
+                                    .zip(&inner_rings[1])
+                                    .map(|(a, b)| [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k])
+                                    .collect()
+                            };
+                            let ext_lo = lerp_ring(k_lo);
+                            let ext_hi = lerp_ring(k_hi);
+                            let a0 = signed_area2(&inner_rings[0]).max(1e-6);
+                            let a1 = signed_area2(&inner_rings[1]).max(1e-6);
+                            if signed_area2(&ext_lo) > 0.2 * a0 && signed_area2(&ext_hi) > 0.2 * a1 {
+                                vec![
+                                    emit_at_z(&ext_lo, secs[0].z - 1.0),
+                                    emit_at_z(&ext_hi, secs[1].z + 1.0),
+                                ]
+                            } else {
+                                vec![
+                                    emit_at_z(&inner_rings[0], secs[0].z - 1.0),
+                                    emit_at_z(&inner_rings[0], secs[0].z),
+                                    emit_at_z(&inner_rings[1], secs[1].z),
+                                    emit_at_z(&inner_rings[1], secs[1].z + 1.0),
+                                ]
+                            }
+                        } else {
+                            let mut list = Vec::with_capacity(secs.len() + 2);
+                            list.push(emit_at_z(&inner_rings[0], secs[0].z - 1.0));
+                            for (sec, ring) in secs.iter().zip(&inner_rings) {
+                                list.push(sec.emit_section(&ring_sketch(ring)));
+                            }
+                            let last = secs.len() - 1;
+                            list.push(emit_at_z(&inner_rings[last], secs[last].z + 1.0));
+                            list
+                        }
+                    } else {
+                        let emit_shifted = |sec: &LoftSec<'_>, ring: &[[f64; 2]], delta: f64| -> String {
+                            let sk = ring_sketch(ring);
+                            if let Some((o, u, v)) = sec.plate_frame {
+                                let n = [
+                                    u[1] * v[2] - u[2] * v[1],
+                                    u[2] * v[0] - u[0] * v[2],
+                                    u[0] * v[1] - u[1] * v[0],
+                                ];
+                                let o2 = [o[0] + n[0] * delta, o[1] + n[1] * delta, o[2] + n[2] * delta];
+                                let os = plate_to_script(o2);
+                                let us = plate_to_script(u);
+                                let vs = plate_to_script(v);
+                                format!(
+                                    "Section{{sketch: {sk} origin: [{}, {}, {}] u: {} v: {}}}",
+                                    mm(os[0]), mm(os[1]), mm(os[2]), fmt_unit3(us), fmt_unit3(vs),
+                                )
+                            } else {
+                                sec.emit_section(&sk)
+                            }
+                        };
+                        let mut list = Vec::with_capacity(secs.len() + 2);
+                        list.push(emit_shifted(&secs[0], &inner_rings[0], -1.0));
+                        for (sec, ring) in secs.iter().zip(&inner_rings) {
+                            list.push(sec.emit_section(&ring_sketch(ring)));
+                        }
+                        let last = secs.len() - 1;
+                        list.push(emit_shifted(&secs[last], &inner_rings[last], 1.0));
+                        list
+                    };
+                    let inner_loft = format!("m.brep.loft({{sections: [{}] plane: @xz}})", inner_secs.join("\n    "));
+                    return format!("m.brep.subtract({outer_loft}, {inner_loft})");
                 }
 
                 // Exact analytical rounded-rectangle loft when every section is a rounded rect:
@@ -4144,10 +4300,18 @@ impl Sketch {
                 } else {
                     path.edges()
                 };
+                let height = path.spiral_height();
+                let last_idx = along.len().saturating_sub(1).max(1) as f64;
                 let way: Vec<String> = along
                     .iter()
-                    .map(|q| {
-                        let w = path.point_3d(*q, 0.0);
+                    .enumerate()
+                    .map(|(i, q)| {
+                        let extra_h = if height.abs() > 1e-6 {
+                            height * (i as f64 / last_idx)
+                        } else {
+                            0.0
+                        };
+                        let w = path.point_3d(*q, extra_h);
                         format!("[{}, {}, {}]", mm(w[0]), mm(w[2]), mm(-w[1]))
                     })
                     .collect();
@@ -4208,8 +4372,17 @@ impl Sketch {
                 (false, true) => "round/chamfer",
             };
             let extra = match &solid.make {
-                Make::Loft { top_chamfer, bottom_chamfer, .. } => {
-                    format!(" {}", bevel_style(*top_chamfer, *bottom_chamfer))
+                Make::Loft { top_chamfer, bottom_chamfer, wall, .. } => {
+                    let mut s = format!(" {}", bevel_style(*top_chamfer, *bottom_chamfer));
+                    if let Some(w) = wall {
+                        s.push_str(&format!(
+                            " wall {} {} {}",
+                            mm(w.thickness),
+                            if w.outward { "out" } else { "in" },
+                            if w.sheet { "sheet" } else { "solid" },
+                        ));
+                    }
+                    s
                 }
                 Make::Extrude { top_chamfer, bottom_chamfer, taper, twist, .. }
                 | Make::ExtrudeRegion { top_chamfer, bottom_chamfer, taper, twist, .. } => {
@@ -4227,7 +4400,7 @@ impl Sketch {
                 _ => String::new(),
             };
             out.push_str(&format!("// {tag}: {of}{extra} => {n}\n"));
-            if let Make::Loft { of, top, bottom, top_chamfer, bottom_chamfer } = &solid.make {
+            if let Make::Loft { of, top, bottom, top_chamfer, bottom_chamfer, wall: None } = &solid.make {
                 let raw_secs: Vec<&Spline> = of.iter().filter_map(|s| self.spline(s)).collect();
                 let parallel = Self::loft_sections_parallel(&raw_secs);
                 let base_plane = self.solid_plane(&solid.make);
@@ -4361,7 +4534,7 @@ impl Sketch {
                             let nums: Vec<f64> = w.map(|v| v.parse().ok()).collect::<Option<_>>()?;
                             let [_cx, _cy, sx, sy, ..] = nums[..] else { return None };
                             match kind {
-                                "circle" => Some(sx.abs() * 2.0),
+                                "circle" => Some(sx.abs().min(if sy > 1e-6 { sy.abs() } else { sx.abs() }) * 2.0),
                                 "rect" => Some(sx.abs().min(sy.abs())),
                                 _ => None,
                             }
@@ -4533,14 +4706,34 @@ impl Sketch {
                 };
                 let make = match (note.0, words.as_slice()) {
                     ("loft", of) if !of.is_empty() => {
-                        let (splines, (top_chamfer, bottom_chamfer)) = if of.len() >= 2 {
-                            if let Some(st) = parse_style(of[of.len() - 1]) {
-                                (&of[..of.len() - 1], st)
+                        let (rest, wall) = if of.len() >= 6 && of[of.len() - 4] == "wall" {
+                            if let (Some(thickness), true, true) = (
+                                num(of[of.len() - 3]),
+                                matches!(of[of.len() - 2], "out" | "in"),
+                                matches!(of[of.len() - 1], "sheet" | "solid"),
+                            ) {
+                                (
+                                    &of[..of.len() - 4],
+                                    Some(LoftWall {
+                                        thickness,
+                                        outward: of[of.len() - 2] == "out",
+                                        sheet: of[of.len() - 1] == "sheet",
+                                    }),
+                                )
                             } else {
-                                (of, (false, false))
+                                (of, None)
                             }
                         } else {
-                            (of, (false, false))
+                            (of, None)
+                        };
+                        let (splines, (top_chamfer, bottom_chamfer)) = if rest.len() >= 2 {
+                            if let Some(st) = parse_style(rest[rest.len() - 1]) {
+                                (&rest[..rest.len() - 1], st)
+                            } else {
+                                (rest, (false, false))
+                            }
+                        } else {
+                            (rest, (false, false))
                         };
                         Some(Make::Loft {
                             of: splines.iter().map(|s| s.to_string()).collect(),
@@ -4548,6 +4741,7 @@ impl Sketch {
                             bottom: 0.0,
                             top_chamfer,
                             bottom_chamfer,
+                            wall,
                         })
                     }
                     ("extrude", [s, style, rest @ ..]) => {
@@ -4668,7 +4862,7 @@ impl Sketch {
                 }
                 sketch.splines.push(Spline { name: name.into(), points, z: num(z)?, smooth: is_smooth, closed: closed.trim() == "true", handles, shape, plane, project });
             } else if let Some((ref make_ref, Some(ref named))) = pending {
-                let uses_done = matches!(make_ref, Make::Loft { .. } | Make::Extrude { .. } | Make::ExtrudeRegion { .. });
+                let uses_done = matches!(make_ref, Make::Loft { wall: None, .. } | Make::Extrude { .. } | Make::ExtrudeRegion { .. });
                 let done_var = format!("{named}_done");
                 let done_prefix = format!("{named}_done_");
                 let direct_prefix = format!("{named}_");
@@ -4772,10 +4966,73 @@ impl Sketch {
         }
     }
 
-    /// Convert an extruded solid (`Make::Extrude` or hole-free `Make::ExtrudeRegion`) into a
-    /// `Make::Loft` by materializing its extruded top end shape (with current taper & rotation)
-    /// as a real editable freeform spline at `z + height` while preserving all top/bottom bevel
-    /// and chamfer properties. Returns the newly created top spline's name.
+    /// Promote any `Make::Wall` whose top `rim` spline was edited (diverging from its base outline)
+    /// into a `Make::Loft` carrying the wall's thickness/sheet settings, so moving vertices or
+    /// reshaping the top rim converts the extrusion into an editable loft instead of snapping back
+    /// during [`Self::sync_rims`]. Returns `Ok(true)` if at least one wall was converted.
+    pub fn promote_edited_wall_rims(&mut self, old: &Sketch, edited: &[&str]) -> Result<bool, String> {
+        if edited.is_empty() {
+            return Ok(false);
+        }
+        let mut promoted = false;
+        let round_pt = |p: [f64; 2]| [(p[0] * 1000.0).round() / 1000.0, (p[1] * 1000.0).round() / 1000.0];
+        let rim_matches_synced = |of: &Spline, rim: &Spline, height: f64, taper: f64| -> bool {
+            if rim.points.len() != of.points.len()
+                || rim.smooth != of.smooth
+                || rim.closed != of.closed
+                || rim.handles != of.handles
+                || rim.plane != of.plane
+                || (rim.z - (of.z + height)).abs() > 1e-3
+            {
+                return false;
+            }
+            let expected_shape = if (taper - 1.0).abs() < 1e-6 { of.shape.as_deref() } else { None };
+            if rim.shape.as_deref() != expected_shape {
+                return false;
+            }
+            let expected_pts: Vec<[f64; 2]> = scaled(&of.points, of.centre(), taper).into_iter().map(round_pt).collect();
+            rim.points
+                .iter()
+                .zip(&expected_pts)
+                .all(|(a, b)| (a[0] - b[0]).abs() <= 1e-3 && (a[1] - b[1]).abs() <= 1e-3)
+        };
+        for idx in 0..self.solids.len() {
+            let Make::Wall { of, rim, height, thickness, outward, sheet, taper } = self.solids[idx].make.clone() else {
+                continue;
+            };
+            if rim.is_empty() || !edited.iter().any(|&n| n == rim) {
+                continue;
+            }
+            let (Some(cur_of), Some(cur_rim)) = (self.spline(&of), self.spline(&rim)) else {
+                continue;
+            };
+            if old.spline(&rim) == Some(cur_rim) {
+                continue;
+            }
+            // If base and rim were edited together in lockstep (e.g. multi-selected and shifted as one),
+            // keep it as a Wall extrusion.
+            if edited.iter().any(|&n| n == of) && rim_matches_synced(cur_of, cur_rim, height, taper) {
+                continue;
+            }
+            let candidate = Make::Loft {
+                of: vec![of, rim],
+                top: 0.0,
+                bottom: 0.0,
+                top_chamfer: false,
+                bottom_chamfer: false,
+                wall: Some(LoftWall { thickness, outward, sheet }),
+            };
+            self.check(&candidate)?;
+            self.solids[idx].make = candidate;
+            promoted = true;
+        }
+        Ok(promoted)
+    }
+
+    /// Convert an extruded solid (`Make::Extrude`, hole-free `Make::ExtrudeRegion`, or `Make::Wall`)
+    /// into a `Make::Loft` by materializing its extruded top end shape (with current taper &
+    /// rotation) as a real editable freeform spline at `z + height` while preserving bevel/chamfer
+    /// or wall/sheet properties. Returns the top spline's name.
     pub fn convert_extrude_to_loft(&mut self, solid_name: &str) -> Result<String, String> {
         let Some(idx) = self.solids.iter().position(|s| s.name == solid_name) else {
             return Err(format!("Extrusion '{solid_name}' is no longer in the sketch."));
@@ -4821,6 +5078,7 @@ impl Sketch {
                     bottom,
                     top_chamfer,
                     bottom_chamfer,
+                    wall: None,
                 };
                 Ok(top_name)
             }
@@ -4867,8 +5125,26 @@ impl Sketch {
                     bottom,
                     top_chamfer,
                     bottom_chamfer,
+                    wall: None,
                 };
                 Ok(top_name)
+            }
+            Make::Wall { of, rim, thickness, outward, sheet, .. } => {
+                self.sync_rims();
+                if rim.is_empty() || self.spline(&rim).is_none() {
+                    return Err(format!("Top rim spline '{rim}' is missing from the sketch."));
+                }
+                let candidate = Make::Loft {
+                    of: vec![of, rim.clone()],
+                    top: 0.0,
+                    bottom: 0.0,
+                    top_chamfer: false,
+                    bottom_chamfer: false,
+                    wall: Some(LoftWall { thickness, outward, sheet }),
+                };
+                self.check(&candidate)?;
+                self.solids[idx].make = candidate;
+                Ok(rim)
             }
             _ => Err(format!("'{solid_name}' is not an extrusion.")),
         }
@@ -5517,6 +5793,8 @@ pub fn changes(instance: &str, file: &str, new: bool, renew: bool, sketch: &Sket
         // a sheet never prints: it is to be thickened
         if let Make::Wall { sheet, .. } = s.make {
             out.push(place(PlaceArg::Print(!sheet)));
+        } else if let Make::Loft { wall: Some(w), .. } = s.make {
+            out.push(place(PlaceArg::Print(!w.sheet)));
         }
         // an extrusion's or loft's height/bevels are the script's own: no value kept beside it
         if let Make::Extrude { of, .. } = &s.make {
@@ -5533,11 +5811,118 @@ pub fn changes(instance: &str, file: &str, new: bool, renew: bool, sketch: &Sket
             for p in ["height", "top", "bottom"] {
                 out.push(Change::Param { instance: instance.into(), name: format!("{}_{p}", s.name), value: None });
             }
-        } else if matches!(s.make, Make::Loft { .. }) {
+        } else if matches!(s.make, Make::Loft { wall: None, .. }) {
             for p in ["top", "bottom"] {
                 out.push(Change::Param { instance: instance.into(), name: format!("{}_{p}", s.name), value: None });
             }
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spiral_height_parses_optional_8th_token() {
+        let flat = Spline {
+            name: "s1".into(),
+            points: vec![[0.0, 0.0], [10.0, 0.0]],
+            z: 0.0,
+            smooth: true,
+            closed: false,
+            handles: Vec::new(),
+            shape: Some("spiral 0 0 20 5 3 0 0".into()),
+            plane: None,
+            project: None,
+        };
+        assert_eq!(flat.spiral_height(), 0.0);
+
+        let helix = Spline {
+            shape: Some("spiral 0 0 20 20 3 0 0 45.5".into()),
+            ..flat.clone()
+        };
+        assert!((helix.spiral_height() - 45.5).abs() < 1e-9);
+
+        let downward = Spline {
+            shape: Some("spiral 0 0 20 5 2 1 30 -25".into()),
+            ..flat
+        };
+        assert!((downward.spiral_height() + 25.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sweep_along_3d_helical_spiral_rises_in_3d_and_does_not_double_place() {
+        let profile = Spline {
+            name: "p".into(),
+            points: (0..12)
+                .map(|i| {
+                    let a = i as f64 / 12.0 * std::f64::consts::TAU;
+                    [2.0 * a.cos(), 2.0 * a.sin()]
+                })
+                .collect(),
+            z: 0.0,
+            smooth: true,
+            closed: true,
+            handles: Vec::new(),
+            shape: Some("circle 0 0 2 0 0 0 0".into()),
+            plane: None,
+            project: None,
+        };
+        // 2-turn cylindrical helix of radius 15mm, height 40mm starting at z = 5mm.
+        let steps = 32usize;
+        let path_pts: Vec<[f64; 2]> = (0..=steps)
+            .map(|i| {
+                let u = i as f64 / steps as f64;
+                let a = u * 2.0 * std::f64::consts::TAU;
+                [15.0 * a.cos(), 15.0 * a.sin()]
+            })
+            .collect();
+        let path = Spline {
+            name: "h".into(),
+            points: path_pts,
+            z: 5.0,
+            smooth: true,
+            closed: false,
+            handles: Vec::new(),
+            shape: Some("spiral 0 0 15 15 2 0 0 40".into()),
+            plane: None,
+            project: None,
+        };
+        let sketch = Sketch {
+            splines: vec![profile, path],
+            solids: vec![Solid {
+                name: "spring".into(),
+                make: Make::Sweep { profile: "p".into(), path: "h".into() },
+            }],
+            tail: Vec::new(),
+        };
+        let src = sketch.source();
+        // Shape comment preserves the 8th height token across source/parse roundtrip.
+        let parsed = Sketch::parse(&src).expect("3D spiral sweep sketch parses");
+        assert!((parsed.spline("h").unwrap().spiral_height() - 40.0).abs() < 1e-6);
+
+        // Generated m.brep.sweep path starts at Y = 5mm and ends at Y = 45mm (5 + 40).
+        let sweep_line = src
+            .lines()
+            .find(|l| l.contains("m.brep.sweep("))
+            .expect("sweep builder line present");
+        assert!(sweep_line.contains("[15mm, 5mm, 0]"), "start point at base z=5mm: {sweep_line}");
+        assert!(sweep_line.contains("[15mm, 45mm, 0]"), "end point at top z=45mm: {sweep_line}");
+
+        // Off-axis workplane sweep must NOT wrap m.brep.sweep in a redundant place_on_plane.
+        let mut off_axis = sketch.clone();
+        off_axis.splines[1].plane = Some(SketchPlane {
+            origin: [10.0, 20.0, 30.0],
+            u: [1.0, 0.0, 0.0],
+            v: [0.0, 0.0, 1.0],
+            normal: [0.0, -1.0, 0.0],
+        });
+        let off_src = off_axis.source();
+        assert!(
+            !off_src.contains("m.brep.place(m.brep.sweep("),
+            "off-axis sweep path is already in 3D script coordinates and must not be double-placed"
+        );
+    }
 }

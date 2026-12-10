@@ -1506,6 +1506,7 @@ mod tests {
             corner: 0.0,
             sides: 6,
             turn: 0.0,
+            height: 0.0,
         };
         let (points, smooth) = shape.outline();
         Spline { name: name.into(), points, z, smooth, closed: true, handles: Vec::new(), shape: Some(shape.to_text()), plane: None, project: None }
@@ -1519,6 +1520,7 @@ mod tests {
             corner,
             sides: 4,
             turn: 0.0,
+            height: 0.0,
         };
         let (points, smooth) = shape.outline();
         Spline { name: name.into(), points, z, smooth, closed: true, handles: Vec::new(), shape: Some(shape.to_text()), plane: None, project: None }
@@ -2253,6 +2255,7 @@ let merged_seam = param(0mm, min: -30mm, max: 30mm, label: "Intersection bevel",
             corner: 0.0,
             sides: 0,
             turn: 0.0,
+            height: 0.0,
         };
         let (pts, smooth) = circle.outline();
         let sk = Sketch {

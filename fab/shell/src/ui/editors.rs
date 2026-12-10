@@ -96,6 +96,8 @@ pub enum Editor {
     Journal,
     /// Consolidated analysis editor: Slice, Strength, Force and Mechanics in folding sections.
     Analysis,
+    /// Fab's docked AI assistant editor (`FabAiPanel`).
+    Ai,
 }
 
 /// The kinds of editor the app's gates ask about: a sim, a host or a park follows whether an
@@ -114,9 +116,10 @@ pub enum Family {
 
 /// The area menu's groups (Blender's editor-type menu): a heading and its editors, in order.
 /// Experimental's editors are offered only while View › Experimental has their family on.
-pub const MENU: [(&str, &[Editor]); 6] = [
-    ("3D views", &[Editor::Viewport, Editor::Device]),
+pub const MENU: [(&str, &[Editor]); 7] = [
+    ("3D views", &[Editor::Viewport]),
     ("Plate data", &[Editor::Plates, Editor::Code]),
+    ("Assistant", &[Editor::Ai]),
     ("Print", &[Editor::Slicer, Editor::Overrides, Editor::Printer]),
     ("Analysis", &[Editor::Analysis]),
     ("Electronics", &[Editor::Circuit, Editor::Board, Editor::Library, Editor::Checks, Editor::Requirements, Editor::Bom, Editor::Bench, Editor::BoardControls, Editor::Scope, Editor::Transport, Editor::Firmware]),
@@ -143,7 +146,7 @@ const fn def(editor: Editor, tab: LiveId, kind: LiveId, name: &'static str, titl
 }
 
 /// Every editor, in [`Editor`]'s order.
-pub const EDITORS: [EditorDef; 42] = [
+pub const EDITORS: [EditorDef; 43] = [
     def(Editor::Viewport, live_id!(tab_viewport), live_id!(Viewport), "3D", "3D", true),
     def(Editor::Device, live_id!(tab_device), live_id!(Device), "Product", "Product", false),
     def(Editor::Plates, live_id!(tab_plates), live_id!(Plates), "Project browser", "Project browser", false),
@@ -186,6 +189,7 @@ pub const EDITORS: [EditorDef; 42] = [
     def(Editor::Bom, live_id!(tab_bom), live_id!(Bom), "BOM", "BOM", false),
     def(Editor::Journal, live_id!(tab_journal), live_id!(Journal), "Journal", "Journal", false),
     def(Editor::Analysis, live_id!(tab_analysis), live_id!(Analysis), "Analysis", "Analysis", false),
+    def(Editor::Ai, live_id!(tab_ai), live_id!(Ai), "AI", "AI assistant", false),
 ];
 
 // The table is in the enum's order, so an editor finds its row by its discriminant; each editor
@@ -225,7 +229,7 @@ impl Editor {
     }
 
     pub fn has_tools(self) -> bool {
-        matches!(self, Editor::Viewport | Editor::Circuit)
+        self == Editor::Circuit
     }
 
     pub fn tools_move(self) -> bool {
@@ -262,7 +266,7 @@ impl Editor {
 
     /// An editor no area shows any more (it went into another), kept for the layouts that name it.
     pub fn retired(self) -> bool {
-        matches!(self, Editor::Parts | Editor::Part | Editor::Parameters | Editor::Paint | Editor::Camera | Editor::Calibrate | Editor::Jobs | Editor::Settings | Editor::TestPrints | Editor::Performance | Editor::Journal | Editor::Steps | Editor::Slice | Editor::Strength | Editor::Force | Editor::Mechanics | Editor::ModelSources)
+        matches!(self, Editor::Device | Editor::Parts | Editor::Part | Editor::Parameters | Editor::Paint | Editor::Camera | Editor::Calibrate | Editor::Jobs | Editor::Settings | Editor::TestPrints | Editor::Performance | Editor::Journal | Editor::Steps | Editor::Slice | Editor::Strength | Editor::Force | Editor::Mechanics | Editor::ModelSources)
     }
 
     pub fn of_kind(kind: LiveId) -> Option<Editor> {

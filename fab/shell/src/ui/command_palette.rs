@@ -69,7 +69,7 @@ pub const COMMANDS: &[(&str, &str, Option<Key>)] = &[
     ("show parts", "Show or Hide the Parts Under the Toolpaths", None),
     ("cut at layer", "Cut the Parts Among the Toolpaths at the Layer", None),
     ("toggle zones", "Nozzle Zones", None),
-    ("toggle code", "Show or Hide the Code", Some(Key::Code)),
+    ("toggle code", "Show or Hide the Code", None),
     ("insert selector", "Insert the Picks' Selectors in the Code", None),
     ("round", "Round the Picked Edges", None),
     ("chamfer", "Chamfer the Picked Edges", None),

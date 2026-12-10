@@ -162,6 +162,7 @@ fn input_splines(make: &Make) -> Vec<&str> {
 
 fn solid_stem(make: &Make) -> &'static str {
     match make {
+        Make::Loft { wall: Some(w), .. } => if w.sheet { "sheet" } else { "wall" },
         Make::Loft { .. } => "loft",
         Make::Extrude { .. } | Make::ExtrudeRegion { .. } => "extrude",
         Make::Lathe { .. } => "lathe",
@@ -716,12 +717,13 @@ impl Clipboard {
                         .ok_or_else(|| format!("Clipboard sketch solid '{}' is missing spline '{old}'.", cs.solid.name))
                 };
                 let make = match &cs.solid.make {
-                    Make::Loft { of, top, bottom, top_chamfer, bottom_chamfer } => Make::Loft {
+                    Make::Loft { of, top, bottom, top_chamfer, bottom_chamfer, wall } => Make::Loft {
                         of: of.iter().map(|n| map_ref(n)).collect::<Result<Vec<_>, _>>()?,
                         top: *top,
                         bottom: *bottom,
                         top_chamfer: *top_chamfer,
                         bottom_chamfer: *bottom_chamfer,
+                        wall: *wall,
                     },
                     Make::Extrude { of, height, top, bottom, top_chamfer, bottom_chamfer, taper, twist } => Make::Extrude {
                         of: map_ref(of)?,
@@ -805,7 +807,11 @@ impl Clipboard {
                 if cs.hidden {
                     changes.push(place(PlaceArg::Hidden(true)));
                 }
-                let is_sheet = matches!(cs.solid.make, Make::Wall { sheet: true, .. });
+                let is_sheet = matches!(
+                    cs.solid.make,
+                    Make::Wall { sheet: true, .. }
+                        | Make::Loft { wall: Some(fab_model::sketch::LoftWall { sheet: true, .. }), .. }
+                );
                 if !cs.print && !is_sheet {
                     changes.push(place(PlaceArg::Print(false)));
                 }
@@ -970,6 +976,7 @@ mod tests {
             corner: 0.0,
             sides: 6,
             turn: 0.0,
+            height: 0.0,
         };
         let (points, smooth) = shape.outline();
         Spline { name: name.into(), points, z, smooth, closed: true, handles: Vec::new(), shape: Some(shape.to_text()), plane: None, project: None }
@@ -983,6 +990,7 @@ mod tests {
             corner,
             sides: 4,
             turn: 0.0,
+            height: 0.0,
         };
         let (points, smooth) = shape.outline();
         Spline { name: name.into(), points, z, smooth, closed: true, handles: Vec::new(), shape: Some(shape.to_text()), plane: None, project: None }
@@ -1205,6 +1213,7 @@ mod tests {
                         bottom: 0.0,
                         top_chamfer: false,
                         bottom_chamfer: false,
+                        wall: None,
                     },
                 },
             ],
@@ -1343,7 +1352,7 @@ mod tests {
         use fab::tools::sketch_regions::{cached_arrangement, SegmentCompose};
 
         let make_rect = |name: &str, cx: f64, cy: f64, w: f64, h: f64, z: f64| -> Spline {
-            let sh = SketchShape { kind: ShapeKind::Rect, center: [cx, cy], size: [w, h], corner: 0.0, sides: 4, turn: 0.0 };
+            let sh = SketchShape { kind: ShapeKind::Rect, center: [cx, cy], size: [w, h], corner: 0.0, sides: 4, turn: 0.0, height: 0.0 };
             let (points, smooth) = sh.outline();
             Spline { name: name.into(), points, z, smooth, closed: true, handles: Vec::new(), shape: Some(sh.to_text()), plane: None, project: None }
         };

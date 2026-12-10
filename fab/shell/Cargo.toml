@@ -58,6 +58,8 @@ fab_controls = { package = "fab-controls", path = "../controls" }
 makepad-xr-stream = { path = "../../../../libs/xr_stream" }
 # The Force render mode's surface and its ray buckets.
 fab-force = { path = "../force" }
+# Fab's docked AI assistant editor (`FabAiPanel`), embedded directly inside FabShell's Dock.
+makepad-app-aichat = { path = "../../../aichat", default-features = false, features = ["engine"] }
 
 [dev-dependencies]
 fab-elec-fixtures = { path = "../elec/fixtures" }

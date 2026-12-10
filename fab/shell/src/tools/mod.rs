@@ -691,7 +691,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
 
 /// The tools' action hook, called from `App::dispatch`.
 pub fn apply(cx: &mut Cx, state: &mut AppState, action: &ShellAction) -> bool {
-    match action {
+    let changed = match action {
         ShellAction::SelectOnly(_) | ShellAction::SelectToggle(_) | ShellAction::SelectAdd(_)
         | ShellAction::ClearSelection => {
             session::with(|s| {
@@ -802,6 +802,25 @@ pub fn apply(cx: &mut Cx, state: &mut AppState, action: &ShellAction) -> bool {
             true
         }
         _ => false,
+    };
+    sync_creation_ime(cx);
+    changed
+}
+
+fn creation_ime_config() -> makepad_widgets_core::makepad_platform::ime::TextInputConfig {
+    use makepad_widgets_core::makepad_platform::ime::{
+        AutoCapitalize, AutoCorrect, InputMode, ReturnKeyType, SoftKeyboardConfig, TextInputConfig,
+    };
+    TextInputConfig {
+        soft_keyboard: SoftKeyboardConfig {
+            input_mode: InputMode::Decimal,
+            autocapitalize: AutoCapitalize::None,
+            autocorrect: AutoCorrect::Disabled,
+            return_key_type: ReturnKeyType::Done,
+        },
+        is_multiline: false,
+        submit_on_enter: true,
+        ..Default::default()
     }
 }
 
@@ -810,32 +829,91 @@ pub fn creation_text_active() -> bool {
     primitive::text_input_active() || sketch::text_input_active()
 }
 
+/// Keep the OS text input context (`ShowTextIME` / `HideTextIME`) aligned with whether inline
+/// `Tab` dimension entry is active. macOS AppKit only forwards keystrokes to `NSTextInputContext`
+/// (emitting `Event::TextInput`) while the window's IME is active.
+pub fn sync_creation_ime(cx: &mut Cx) {
+    let active = creation_text_active();
+    let was = session::with(|s| {
+        let prev = s.creation_ime_active;
+        s.creation_ime_active = active;
+        prev
+    });
+    if active && !was && !cx.key_focus_takes_text() {
+        cx.show_text_ime_with_config(Area::Empty, Rect::default(), creation_ime_config());
+    } else if !active && was && !cx.key_focus_takes_text() {
+        cx.hide_text_ime();
+    }
+}
+
+/// Anchor the OS text input context on the focused dimension pill during overlay draw.
+pub fn sync_creation_ime_rect(cx: &mut Cx, area: Area, cursor_rect: Rect) {
+    if !creation_text_active() || cx.key_focus_takes_text() {
+        return;
+    }
+    session::with(|s| s.creation_ime_active = true);
+    cx.show_text_ime_with_config(area, cursor_rect, creation_ime_config());
+}
+
 /// Route `Tab`, `Enter`, `Escape`, `Backspace`, arrow nudges, and bare typing swallows at the app
 /// level during primitive or sketch creation (leaving character insertion to `Event::TextInput`).
 pub fn handle_creation_key(cx: &mut Cx, state: &AppState, ke: &KeyEvent) -> bool {
     let pane = state.view.active_plate();
-    if primitive::active(state)
+    let handled = if primitive::active(state)
         && primitive::handle_key_event(cx, state, pane, ke.key_code, ke.modifiers, ke.is_repeat, false)
     {
-        return true;
-    }
-    if (sketch::active(state) || sketch::editing(state))
+        true
+    } else if (sketch::active(state) || sketch::editing(state))
         && sketch::handle_key_event(cx, state, pane, ke.key_code, ke.modifiers, ke.is_repeat, false)
     {
-        return true;
-    }
-    false
+        true
+    } else {
+        false
+    };
+    sync_creation_ime(cx);
+    handled
 }
 
 /// Route OS `Event::TextInput` characters into the active primitive or sketch dimension field.
 pub fn handle_creation_text(cx: &mut Cx, state: &AppState, text: &str) -> bool {
-    if primitive::text_input_active() {
-        return primitive::handle_text_input(cx, state, text);
+    let handled = if primitive::text_input_active() {
+        primitive::handle_text_input(cx, state, text)
+    } else if sketch::text_input_active() {
+        sketch::handle_text_input(cx, state, text)
+    } else {
+        false
+    };
+    sync_creation_ime(cx);
+    handled
+}
+
+/// While actively drawing a spline, multi-step sketch shape, 3D primitive, or measurement,
+/// Undo (`Cmd/Ctrl+Z` / Edit → Undo / toolbar Undo) removes the last placed anchor or vertex
+/// instead of undoing committed model history. Returns `true` when an in-progress drawing step
+/// was undone.
+pub fn undo_drawing_step(cx: &mut Cx, state: &AppState) -> bool {
+    let handled = if sketch::active(state) && sketch::undo_drawing_step(cx, state) {
+        true
+    } else if primitive::active(state) && primitive::undo_step(cx) {
+        true
+    } else if matches!(state.tool, Tool::Measure(_))
+        && session::with(|s| {
+            if s.measure.is_empty() {
+                return false;
+            }
+            s.measure.undo();
+            true
+        })
+    {
+        crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+        true
+    } else {
+        false
+    };
+    if handled {
+        sync_creation_ime(cx);
     }
-    if sketch::text_input_active() {
-        return sketch::handle_text_input(cx, state, text);
-    }
-    false
+    handled
 }
 
 /// Used by global keys (Parts or viewport focus) and the viewport's tool input.
@@ -973,5 +1051,148 @@ mod tests {
             });
             assert!(acts.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::ClearSelection))));
         }
+    }
+
+    #[test]
+    fn tab_creation_input_activates_and_hides_os_text_ime() {
+        use makepad_widgets_core::makepad_platform::CxOsOp;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let key = |code: KeyCode, mods: KeyModifiers| KeyEvent {
+            key_code: code,
+            is_repeat: false,
+            modifiers: mods,
+            time: 0.0,
+        };
+        let plain = KeyModifiers::default();
+        let primary = KeyModifiers {
+            logo: cfg!(target_os = "macos"),
+            control: !cfg!(target_os = "macos"),
+            ..Default::default()
+        };
+
+        // 1. 3D primitive creation (Box): Tab shows IME so macOS emits Event::TextInput; typing
+        //    updates values; Cmd+A selects all; Enter commits exact values and hides IME.
+        let mut state = AppState::default();
+        state.ui.enter(Workspace::Design);
+        state.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+        state.apply_core(&ShellAction::SetTool(Tool::Primitive(PrimitiveKind::Box)));
+        session::with(|s| {
+            s.primitive.clear();
+            s.sketch = Default::default();
+            s.creation_ime_active = false;
+        });
+        let _ = cx.take_platform_ops();
+
+        assert!(handle_creation_key(&mut cx, &state, &key(KeyCode::Tab, plain)));
+        assert!(creation_text_active(), "Tab activates primitive dimension input");
+        let ops = cx.take_platform_ops();
+        assert!(
+            ops.iter().any(|op| matches!(op, CxOsOp::ShowTextIME(..))),
+            "Tab must activate OS text IME so typed characters arrive as Event::TextInput: {ops:?}"
+        );
+
+        assert!(handle_creation_key(&mut cx, &state, &key(KeyCode::Key4, plain)), "bare digit KeyDown is swallowed");
+        assert!(handle_creation_text(&mut cx, &state, "42.5"), "Event::TextInput updates focused Width field");
+        assert!(handle_creation_key(&mut cx, &state, &key(KeyCode::Tab, plain)));
+        assert!(handle_creation_text(&mut cx, &state, "20"), "Event::TextInput updates Depth field");
+        assert!(handle_creation_key(&mut cx, &state, &key(KeyCode::KeyA, primary)), "Cmd/Ctrl+A selects focused field");
+        assert!(handle_creation_text(&mut cx, &state, "15"), "typing after Cmd/Ctrl+A replaces Depth field");
+
+        let acts = cx.capture_actions(|cx| {
+            assert!(handle_creation_key(cx, &state, &key(KeyCode::ReturnKey, plain)));
+        });
+        assert!(!creation_text_active(), "Enter exits primitive dimension input");
+        let ops = cx.take_platform_ops();
+        assert!(
+            ops.iter().any(|op| matches!(op, CxOsOp::HideTextIME)),
+            "Enter must hide OS text IME once dimension entry ends: {ops:?}"
+        );
+        let added = acts.iter().find_map(|a| match a.downcast_ref::<PartAction>() {
+            Some(PartAction::AddPrimitive { kind, size, .. }) => Some((*kind, *size)),
+            _ => None,
+        });
+        match added {
+            Some((PrimitiveKind::Box, Some(PrimitiveSize::Box { width, depth, .. }))) => {
+                assert!((width - 42.5).abs() < 1e-6 && (depth - 15.0).abs() < 1e-6, "committed W={width} D={depth}");
+            }
+            other => panic!("expected Box primitive with exact W=42.5 D=15, got {other:?}"),
+        }
+
+        // 2. 2D sketch creation (Rectangle): Tab activates IME, typing updates width, Escape hides IME.
+        state.apply_core(&ShellAction::SetTool(Tool::Sketch));
+        session::with(|s| {
+            s.sketch = Default::default();
+            s.sketch.shape = Some(ShapeKind::Rect);
+            s.sketch.hover = Some([100.0, 100.0]);
+            s.creation_ime_active = false;
+        });
+        let _ = cx.take_platform_ops();
+
+        assert!(handle_creation_key(&mut cx, &state, &key(KeyCode::Tab, plain)));
+        assert!(creation_text_active(), "Tab activates sketch dimension input");
+        let ops = cx.take_platform_ops();
+        assert!(ops.iter().any(|op| matches!(op, CxOsOp::ShowTextIME(..))), "sketch Tab activates OS text IME");
+
+        assert!(handle_creation_text(&mut cx, &state, "35,5"), "comma decimal updates sketch width");
+        let w = session::with(|s| s.sketch.dim_entry.as_ref().unwrap().input.value(0));
+        assert!((w - 35.5).abs() < 1e-6, "sketch width parsed 35.5, got {w}");
+
+        assert!(handle_creation_key(&mut cx, &state, &key(KeyCode::Escape, plain)));
+        assert!(!creation_text_active(), "Escape cancels sketch dimension input");
+        let ops = cx.take_platform_ops();
+        assert!(ops.iter().any(|op| matches!(op, CxOsOp::HideTextIME)), "Escape hides OS text IME");
+    }
+
+    #[test]
+    fn undo_while_drawing_removes_last_anchor_or_vertex() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut state = AppState::default();
+        state.ui.enter(Workspace::Design);
+        state.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+
+        // 1. Freeform spline / polyline: Undo pops points one by one and clears workplane lock when empty.
+        state.apply_core(&ShellAction::SetTool(Tool::Sketch));
+        session::with(|s| {
+            s.sketch = Default::default();
+            s.sketch.points = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]];
+            s.sketch.hover_close = true;
+            s.sketch.draw_z = Some(15.0);
+        });
+        assert!(undo_drawing_step(&mut cx, &state));
+        assert_eq!(session::with(|s| s.sketch.points.clone()), vec![[0.0, 0.0], [10.0, 0.0]]);
+        assert!(!session::with(|s| s.sketch.hover_close));
+
+        assert!(undo_drawing_step(&mut cx, &state));
+        assert_eq!(session::with(|s| s.sketch.points.clone()), vec![[0.0, 0.0]]);
+
+        assert!(undo_drawing_step(&mut cx, &state));
+        assert!(session::with(|s| s.sketch.points.is_empty() && s.sketch.draw_z.is_none()));
+        assert!(!undo_drawing_step(&mut cx, &state), "once no points remain, undo falls through to model history");
+
+        // 2. Multi-step parametric shape (3-point arc): pops placed anchors one by one.
+        session::with(|s| {
+            s.sketch = Default::default();
+            s.sketch.shape = Some(ShapeKind::Arc);
+            s.sketch.shape_points = vec![[0.0, 0.0], [20.0, 0.0]];
+            s.sketch.draw_z = Some(5.0);
+        });
+        assert!(undo_drawing_step(&mut cx, &state));
+        assert_eq!(session::with(|s| s.sketch.shape_points.clone()), vec![[0.0, 0.0]]);
+        assert!(undo_drawing_step(&mut cx, &state));
+        assert!(session::with(|s| s.sketch.shape_points.is_empty() && s.sketch.draw_z.is_none()));
+        assert!(!undo_drawing_step(&mut cx, &state));
+
+        // 3. 3D primitive sequential creation: pops placed base points cleanly.
+        state.apply_core(&ShellAction::SetTool(Tool::Primitive(PrimitiveKind::Box)));
+        session::with(|s| {
+            s.primitive.clear();
+            s.primitive.base_points = vec![[0.0, 0.0], [30.0, 0.0]];
+        });
+        assert!(undo_drawing_step(&mut cx, &state));
+        assert_eq!(session::with(|s| s.primitive.base_points.clone()), vec![[0.0, 0.0]]);
+        assert!(undo_drawing_step(&mut cx, &state));
+        assert!(session::with(|s| s.primitive.base_points.is_empty()));
+        assert!(!undo_drawing_step(&mut cx, &state));
     }
 }

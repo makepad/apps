@@ -174,7 +174,7 @@ fn status_info(state: &AppState) -> String {
         let n = state.plate.parts.len();
         info = format!("{n} part{}", if n == 1 { "" } else { "s" });
     }
-    if !state.modeling() {
+    if state.print_mode() {
         let issues = state.plate.parts.iter().filter(|p| p.blocking || !p.issues.is_empty()).count();
         if issues > 0 {
             if !info.is_empty() { info.push_str(" · "); }

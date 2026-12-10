@@ -592,6 +592,26 @@
         }
     }
 
+    #[test]
+    fn an_orthographic_view_holds_the_floor_from_below_and_when_empty() {
+        let plate = Aabb { min: vec3(0.0, 0.0, 0.0), max: vec3(0.35, 0.40, 0.15) };
+        let aspect = 1.4;
+        for (bounds, label) in [(plate, "below box"), (aabb_empty(), "empty scene")] {
+            let mut cam = Camera { target: vec3(0.0, 0.0, 0.05), eye: vec3(0.6, -0.6, -0.4), ..Camera::default() };
+            crate::nav::orbit::set_ortho(&mut cam, true);
+            cam.ortho_height = 1.2;
+            cam.fit_clip_planes(&bounds, aspect);
+            for ndc in [vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, 1.0)] {
+                let ray = cam.ray_at_ndc(ndc, aspect);
+                let t = -ray.origin.z / ray.dir.z;
+                assert!(t > 0.0, "{label}: the floor at {ndc:?} is behind the ray's start (t={t})");
+                let floor = ray.origin + ray.dir * t;
+                let c = cam.view_projection(aspect).transform_vec4(vec4(floor.x, floor.y, floor.z, 1.0));
+                assert!(c.z >= 0.0 && c.z <= c.w, "{label}: the floor at {ndc:?} clipped: near {}, far {}", cam.near, cam.far);
+            }
+        }
+    }
+
     /// The framing box follows what is there, whatever the scale: no padding in scene units.
     #[test]
     fn framing_bounds_have_no_absolute_pad() {

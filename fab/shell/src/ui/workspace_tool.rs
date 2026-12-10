@@ -129,7 +129,7 @@ pub fn show_statements(ws: &Workspaces, offered: &dyn Fn(&WorkspaceDef) -> bool,
 fn shows_thing(editor: Editor, thing: &Thing) -> bool {
     match editor {
         Editor::Circuit | Editor::Board => true,
-        Editor::Device => matches!(thing, Thing::Any(_) | Thing::Part(_)),
+        Editor::Device | Editor::Viewport => matches!(thing, Thing::Any(_) | Thing::Part(_)),
         Editor::Scope => matches!(thing, Thing::Any(_) | Thing::Net(_)),
         _ => false,
     }
@@ -272,6 +272,7 @@ fn mode_word(mode: PlateMode) -> &'static str {
         PlateMode::Design => "design",
         PlateMode::Mechanics => "mechanics",
         PlateMode::Monitor => "monitor",
+        PlateMode::Product => "product",
     }
 }
 
@@ -418,7 +419,7 @@ impl<'a> Args<'a> {
         let instance = tree.instance(area).ok_or_else(|| op_error(OpError::NoArea(area)))?;
         let editor = instance.editor;
         if !editor.has_tools() {
-            return Err(format!("{} has no tool shelf. The editors with shelves are Plate and Schematic", editor.title()));
+            return Err(format!("{} has no foldable tool shelf. Only Schematic has a foldable tool shelf", editor.title()));
         }
         if self.rest.is_empty() {
             return Err("region needs tools or side".into());
@@ -593,6 +594,7 @@ fn resolve(name: &str, mut args: Args<'_>, probe: &Workspaces, offered: &dyn Fn(
             Some("design") => PlateMode::Design,
             Some("mechanics") => PlateMode::Mechanics,
             Some("monitor") => PlateMode::Monitor,
+            Some("product") => PlateMode::Product,
             _ => return Err("unknown plate mode".into()),
         }),
         "temporary" => {

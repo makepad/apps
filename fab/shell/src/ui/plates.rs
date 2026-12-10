@@ -222,7 +222,7 @@ script_mod! {
             }
         }
         name := mod.widgets.FabLabel{ width: Fill text: "" max_lines: 1 text_overflow: TextOverflow.Ellipsis }
-        rename := mod.widgets.FabInput{ width: Fill height: 22 visible: false a11y: {label: "Rename plate"} }
+        rename := mod.widgets.FabInput{ width: Fill height: theme.prop_row_height visible: false a11y: {label: "Rename plate"} }
         // cut short, it shows in full in its tooltip (the panel's: see `hover_tip`)
         info := mod.widgets.FabLabelSmall{ width: Fill text: "" max_lines: 1 text_overflow: TextOverflow.Ellipsis }
     }

@@ -843,6 +843,7 @@ mod tests {
                 corner: 6.0,
                 sides: 0,
                 turn: 0.0,
+                height: 0.0,
             };
             let (rect_pts, rect_smooth) = rect_sh.outline();
             let mut sk = Sketch::default();
@@ -1014,6 +1015,7 @@ mod tests {
             corner: 0.0,
             sides: 0,
             turn: 0.0,
+            height: 0.0,
         };
         let (c_pts, c_smooth) = circle_sh.outline();
         let arc_sh = SketchShape {
@@ -1023,6 +1025,7 @@ mod tests {
             corner: 0.0,
             sides: 0,
             turn: 30.0,
+            height: 0.0,
         };
         let (a_pts, a_smooth) = arc_sh.outline();
         let front_plane = SketchPlane {

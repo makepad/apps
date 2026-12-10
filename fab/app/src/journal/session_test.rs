@@ -3,7 +3,7 @@ fn journal_links_a_ledctl_session_and_rebuilds_each_revision() {
     use crate::journal::{self, Plate};
     use fab_elec_host::doc_actions::TextChange;
     use makepad_ai_services::wire::CallOrigin;
-    use makepad_app_shell::chat::ChatCaller;
+    use crate::chat_dock::ChatCaller;
     use makepad_strict_json::Value;
     use std::fs;
 

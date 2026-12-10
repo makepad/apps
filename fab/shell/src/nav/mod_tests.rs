@@ -777,6 +777,59 @@
     }
 
     #[test]
+    fn held_numpad_orbit_keys_stay_strictly_axis_aligned() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let pane = PaneId::PRIMARY;
+        for (key, is_horizontal) in [
+            (KeyCode::Numpad4, true),
+            (KeyCode::Numpad6, true),
+            (KeyCode::Numpad8, false),
+            (KeyCode::Numpad2, false),
+        ] {
+            let mut state = AppState::default();
+            let cam = state.view.camera_mut(pane);
+            cam.target = vec3(0.0, 0.0, 0.0);
+            cam.eye = vec3(0.0, -1.0, 0.0);
+            cam.up = orbit::WORLD_UP;
+            let axis0 = if is_horizontal { cam.true_up() } else { cam.right() };
+            let mut nav = Navigator::default();
+            nav.pane = pane;
+
+            send(&mut nav, &mut cx, &mut state, ViewportInputKind::KeyDown { key, mods: KeyModifiers::default(), repeat: false });
+            let mut time = 0.0;
+            for i in 0..90 {
+                if i % 6 == 3 {
+                    let resp = nav.handle(
+                        &mut cx,
+                        &ViewportInput {
+                            rect: TEST_RECT,
+                            kind: ViewportInputKind::KeyDown { key, mods: KeyModifiers::default(), repeat: true },
+                            hit: None,
+                        },
+                        &mut state,
+                    );
+                    assert!(resp.consumed, "{key:?} repeat should be consumed");
+                }
+                time += 1.0 / 60.0;
+                send(&mut nav, &mut cx, &mut state, ViewportInputKind::Frame { dt: 1.0 / 60.0, time });
+                let cur = *state.view.camera(pane);
+                let axis_now = if is_horizontal { cur.true_up() } else { cur.right() };
+                assert!(
+                    (axis_now - axis0).length() < 1e-3,
+                    "{key:?} frame {i}: rotation drifted off axis (expected {axis0:?}, got {axis_now:?})"
+                );
+                let boom = (cur.eye - cur.target).normalize();
+                assert!(
+                    boom.dot(axis0).abs() < 1e-3,
+                    "{key:?} frame {i}: boom drifted out of axis-aligned plane (dot={})",
+                    boom.dot(axis0)
+                );
+            }
+            send(&mut nav, &mut cx, &mut state, ViewportInputKind::KeyUp { key, mods: KeyModifiers::default() });
+        }
+    }
+
+    #[test]
     fn a_move_during_a_glide_ends_where_it_would_after_the_glide() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let pane = PaneId::PRIMARY;

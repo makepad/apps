@@ -44,6 +44,8 @@ pub enum Origin {
 const TRANSPORT_START_H: f64 = 77.0;
 /// The Program's width beside the plate in a new Design, before the person sizes it.
 pub const CODE_START_W: f64 = 440.0;
+/// The AI assistant's starting dock width when opened on the right edge of a workspace.
+pub const AI_START_W: f64 = 380.0;
 
 impl Origin {
     /// The caption's starting order.
@@ -106,7 +108,13 @@ impl Origin {
     }
 
     pub(crate) fn tree_with_code(self, code: (bool, Option<f64>)) -> (AreaTree, Option<PlateMode>) {
-        (self.arrangement(code), self.kind().pinned_mode())
+        let tree = self.arrangement(code);
+        let mode = if self.electronics() && tree.any_instance(&|i| i.editor == Editor::Viewport) {
+            Some(PlateMode::Product)
+        } else {
+            self.kind().pinned_mode()
+        };
+        (tree, mode)
     }
 
     /// Its areas, Design's with the Program beside the plate when `code` says so (on, and its
@@ -210,9 +218,13 @@ impl WorkspaceDef {
         WorkspaceDef { id, name: origin.name().to_string(), tree, mode, origin: Some(origin), shape: 0, maximized: None }
     }
 
-    /// The kind it is ([`Workspaces::seek`], the menus, the keys): with the plate, its pinned
-    /// mode's (Design without one); else the family it holds, electronics first. O(tabs).
+    /// The kind it is ([`Workspaces::seek`], the menus, the keys): electronics workspaces keep
+    /// `Workspace::Electronics` even when they include the 3D editor in Product mode; otherwise a
+    /// plate workspace reports its pinned mode's kind (Design without one). O(tabs).
     pub fn kind(&self) -> Workspace {
+        if self.shows(Family::Electronics) && (self.mode == Some(PlateMode::Product) || !self.shows(Family::Plate)) {
+            return Workspace::Electronics;
+        }
         if self.shows(Family::Plate) {
             return match self.mode {
                 Some(PlateMode::Mechanics) => Workspace::Mechanics,
@@ -909,7 +921,17 @@ impl Workspaces {
             let tree = without_retired(tree);
             // a default still under its old name takes the new one ("Design" is "3D modeling")
             let name = if d.origin == Some(Origin::Design) && d.name == "Design" { Origin::Design.name().to_string() } else { d.name };
-            tree.whole().then_some(WorkspaceDef { id: d.id, name, mode: d.mode, origin: d.origin, shape: 0, tree, maximized: None })
+            // Electronics layouts migrated from the retired Product editor (`Editor::Device`) to
+            // the unified 3D editor open in Product mode.
+            let mode = if d.mode.is_none()
+                && d.origin.is_some_and(Origin::electronics)
+                && tree.any_instance(&|i| i.editor == Editor::Viewport)
+            {
+                Some(PlateMode::Product)
+            } else {
+                d.mode
+            };
+            tree.whole().then_some(WorkspaceDef { id: d.id, name, mode, origin: d.origin, shape: 0, tree, maximized: None })
         }).collect::<Option<_>>()?;
         if list.is_empty() {
             return None;
@@ -979,9 +1001,33 @@ fn without_retired(mut tree: AreaTree) -> AreaTree {
             }
         }
     }
+    fn promote_device(node: &mut AreaTree, done: &mut bool) {
+        if *done {
+            return;
+        }
+        match node {
+            AreaTree::Area { tabs, .. } => {
+                for inst in tabs.iter_mut() {
+                    if inst.editor == Editor::Device {
+                        *inst = Instance::first(Editor::Viewport);
+                        *done = true;
+                        return;
+                    }
+                }
+            }
+            AreaTree::Split { a, b, .. } => {
+                promote_device(a, done);
+                promote_device(b, done);
+            }
+        }
+    }
     if tree.showing(Editor::Analysis).is_none() {
         let mut done = false;
         promote_analysis(&mut tree, &mut done);
+    }
+    if tree.showing(Editor::Viewport).is_none() {
+        let mut done = false;
+        promote_device(&mut tree, &mut done);
     }
     while let Some((area, instance)) = tree.instances().into_iter().find(|(_, i)| i.editor.retired()) {
         if tree.apply(WorkspaceOp::CloseTab { area, instance }).is_err() {
@@ -1035,5 +1081,26 @@ mod tests {
         let analysis_count = migrated_multi.instances().iter().filter(|(_, i)| i.editor == Editor::Analysis).count();
         assert_eq!(analysis_count, 1, "multiple legacy analysis tabs consolidate into one");
         assert!(migrated_multi.instances().iter().all(|(_, i)| !i.editor.retired()));
+    }
+
+    #[test]
+    fn electronics_3d_layouts_use_viewport_in_product_mode_and_migrate_legacy_device() {
+        for origin in [Origin::Board3d, Origin::DeviceScope, Origin::Firmware, Origin::AllFour] {
+            let def = WorkspaceDef::of_with_code(origin, WorkspaceId(1), (false, None));
+            assert_eq!(def.mode, Some(PlateMode::Product), "{origin:?} pins Product mode");
+            assert!(def.tree.showing(Editor::Viewport).is_some(), "{origin:?} shows unified 3D editor");
+            assert!(def.tree.showing(Editor::Device).is_none(), "{origin:?} omits retired Device editor");
+            assert_eq!(def.kind(), Workspace::Electronics, "{origin:?} stays in Electronics workspace family");
+        }
+        let legacy_board3d = AreaTree::split(
+            SplitterAxis::Horizontal,
+            SplitterAlign::Weighted(0.58),
+            AreaTree::area(Editor::Board),
+            AreaTree::area(Editor::Device),
+        )
+        .numbered();
+        let migrated = without_retired(legacy_board3d);
+        assert!(migrated.showing(Editor::Device).is_none());
+        assert!(migrated.showing(Editor::Viewport).is_some(), "legacy Device tab migrates to unified 3D Viewport");
     }
 }

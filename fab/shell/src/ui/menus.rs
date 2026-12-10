@@ -271,7 +271,7 @@ pub(crate) fn view_menu(state: &AppState) -> Vec<MenuItem> {
         MenuItem::new(live_id!(view_undo_layout), "Undo layout change").enabled_if(state.ui.workspaces.can_undo(state.ui.workspaces.current)),
         MenuItem::new(live_id!(view_workspace), "Workspace").flyout(workspaces),
         MenuItem::new(live_id!(view_follow_ai), "Follow AI").checked(state.ui.follow_ai),
-        MenuItem::new(live_id!(view_code), "Code").key(&keymap::shortcut(Key::Code)).checked(state.ui.code_shown()).enabled_if(state.ui.kind() == Workspace::Design),
+        MenuItem::new(live_id!(view_code), "Code").checked(state.ui.code_shown()).enabled_if(state.ui.kind() == Workspace::Design),
         // work that is done enough to keep but not to offer: shown on this machine on request
         MenuItem::new(live_id!(view_experimental), "Experimental").flyout(vec![
             MenuItem::new(live_id!(exp_arm), "Arm").checked(state.ui.arm_shown),
@@ -468,7 +468,7 @@ pub(crate) fn action_for(state: &AppState, id: LiveId) -> Option<ShellAction> {
             _ if id == live_id!(edit_undo) => Some(ShellAction::Command("undo".into())),
             _ if id == live_id!(edit_redo) => Some(ShellAction::Command("redo".into())),
             _ if id == live_id!(edit_undo_turn) => Some(ShellAction::Command("undo ai turn".into())),
-            _ if id == live_id!(edit_chat) => Some(ShellAction::Command("toggle chat".into())),
+            _ if id == live_id!(edit_chat) => Some(ShellAction::ToggleAi),
             _ if id == live_id!(edit_cut) => Some(ShellAction::Command("cut".into())),
             _ if id == live_id!(edit_copy) => Some(ShellAction::Command("copy".into())),
             _ if id == live_id!(edit_paste) => Some(ShellAction::Command("paste".into())),

@@ -174,7 +174,6 @@ keymap! {
     ValueSnap => ("Ctrl", "Snap to increment while dragging", "Panels", Global),
     ValueFine => ("Shift", "Fine adjust while dragging", "Panels", Global),
     CodeScrub => ("Alt+LMB drag", "Scrub a number", "Code panel", Global),
-    Code => ("`", "Show or hide the code", "Design", Global),
     Workspaces => ("Cmd/Ctrl+1 … 9", "The caption's first nine workspaces, in its order", "App", Global),
     PrevWorkspace => ("Ctrl+PageUp", "The workspace left of the shown one", "App", Global),
     NextWorkspace => ("Ctrl+PageDown", "The workspace right of the shown one", "App", Global),

@@ -9,6 +9,7 @@ mod force;
 mod grow_live;
 mod calibrate;
 mod chat;
+mod chat_dock;
 mod clipboard;
 mod merge;
 mod project;
@@ -97,7 +98,7 @@ use fab::workspaces::{ListOp, WorkspaceId, Workspaces};
 use fab_elec_view::flow::FlowStage;
 use fab::ui::review_strip::{ReviewAction, ReviewNext};
 use makepad_ai_services::wire::{ServiceManifest, TaskAction, TaskCard, ToolResult};
-use makepad_app_shell::chat::{self as shell_chat, ChatCaller, ChatDock, ChatHost};
+use crate::chat_dock::{self as shell_chat, ChatCaller, ChatDock, ChatHost};
 use makepad_model::json::{self, Value};
 use model_host::{HostAction, ModelHost, Status};
 use undo_order::{Target, Tops, UndoOrder};
@@ -187,20 +188,8 @@ script_mod! {
                     spacing: 0
                     margin: 0
                     padding: 0
-                    // The one chat (F10 or Cmd+K shows and hides it) docks
-                    // to the right of the shell.
-                    chat_split := Splitter{width: Fill height: Fill axis: SplitterAxis.Horizontal align: SplitterAlign.FromB(380) size: 6
-                        // Folded here, not from code: a live patch re-applies this template.
-                        collapse: SplitterCollapse.B
-                        fold: SplitterCollapse.B
-                        a: View{width: Fill height: Fill
-                            shell := FabShell{}
-                        }
-                        // its own list: the chat redraws itself as it changes
-                        b: View{width: Fill height: Fill new_batch: true
-                            ai_chat := AiChatPanel{width: Fill height: Fill}
-                        }
-                    }
+                    // The AI assistant is a first-class dock editor (`Editor::Ai`) inside FabShell.
+                    shell := FabShell{}
                     // what comes and goes: notices, hints, the slice, the jobs, the plate's counts
                     status_bar := mod.widgets.FabStatusBar{}
                     // Offscreen review passes for fab.render (1x1, invisible).
@@ -1090,8 +1079,8 @@ impl App {
             };
         }
         // The electronics host starts with its editors, whichever action put them on screen (a
-        // workspace choice or a demo), or with Mechanics' closed box.
-        if self.state.ui.shows(Family::Electronics) || closed_box::ClosedBox::showing(&self.state) {
+        // workspace choice or a demo), with Mechanics' closed box, or with Product mode.
+        if self.state.ui.shows(Family::Electronics) || closed_box::ClosedBox::showing(&self.state) || self.state.ui.in_mode(PlateMode::Product) {
             self.start_elec(cx);
         }
         changed |= tools::apply(cx, &mut self.state, action);
@@ -1125,10 +1114,10 @@ impl App {
     }
 
     /// The standing plate notice for `ev`: bed/nozzle/below-plate blocking issues are only shown
-    /// in Print/Plate view (`!state.modeling()`); Design view models free of the printer plate.
+    /// in Print/Plate view (`state.print_mode()`); Design and Product model/present free of the plate.
     fn committed_notice_for(&self, ev: &fab_model::eval::Evaluated) -> String {
         let mut problems = Vec::new();
-        if !self.state.modeling() {
+        if self.state.print_mode() {
             let blocking = ev.blocking_issues();
             if blocking > 0 {
                 problems.push(format!("{blocking} part(s) off the printable volume or a nozzle's reach"));
@@ -1821,9 +1810,10 @@ impl App {
             || self.state.ui.about_open
             || !self.state.ui.trash_ask.is_empty()
             || self.state.ui.command_palette_open;
-        if !modal_open && !cx.key_focus_takes_text() && !ke.is_repeat
+        if !modal_open && !cx.key_focus_takes_text() && !fab::tools::creation_text_active() && !ke.is_repeat
             && m.is_primary() && !m.shift && !m.alt
             && !self.state.ui.in_mode(PlateMode::Mechanics)
+            && !self.state.ui.in_mode(PlateMode::Product)
             && !self.state.ui.shows(Family::Electronics)
         {
             match ke.key_code {
@@ -1876,7 +1866,9 @@ impl App {
         }
         // Tab switches to live inline textual dimension input during 3D primitive or sketch creation
         // (handled before `is_repeat` so Backspace and Up/Down arrows repeat smoothly while typing).
-        if !self.state.ui.in_mode(PlateMode::Mechanics) && !self.state.ui.shows(Family::Electronics)
+        if !self.state.ui.in_mode(PlateMode::Mechanics)
+            && !self.state.ui.in_mode(PlateMode::Product)
+            && !self.state.ui.shows(Family::Electronics)
             && fab::tools::handle_creation_key(cx, &self.state, ke)
         {
             return true;
@@ -1904,10 +1896,6 @@ impl App {
             }
             return true;
         }
-        if ke.key_code == KeyCode::Backtick && plain && self.state.ui.kind() == Workspace::Design {
-            cx.action(ShellAction::ShowCode(!self.state.ui.code_shown()));
-            return true;
-        }
         if self.state.ui.in_mode(PlateMode::Mechanics) && plain {
             let action = match ke.key_code {
                 KeyCode::KeyG => Some(fab::MechAction::Tool(fab::MechTool::Grab)),
@@ -1926,7 +1914,9 @@ impl App {
         }
         // The plate's bare keys. Mechanics has its own above; Electronics parks the plate, and its
         // sheet and board take their tool keys themselves (W, L, Q, B, P, A, V ...).
-        let model_keys = !self.state.ui.in_mode(PlateMode::Mechanics) && !self.state.ui.shows(Family::Electronics);
+        let model_keys = !self.state.ui.in_mode(PlateMode::Mechanics)
+            && !self.state.ui.in_mode(PlateMode::Product)
+            && !self.state.ui.shows(Family::Electronics);
         if plain && model_keys && ke.key_code == KeyCode::Escape {
             // Let transient view popups / flyouts close first without touching tools.
             if fab::ui::view_pie::active()
@@ -2767,6 +2757,11 @@ impl App {
     /// One undo or redo press, queued in the shared order whichever pane has the focus.
     fn history_step(&mut self, cx: &mut Cx, undo: bool) {
         self.cancel_clay_pitch(cx);
+        // While actively drawing a spline, multi-step shape, 3D primitive, or measurement,
+        // Undo removes the last placed anchor/vertex without touching committed model history.
+        if undo && fab::tools::undo_drawing_step(cx, &self.state) {
+            return;
+        }
         // While the Object Array tool is open, Undo/Redo steps through the in-flow array option
         // and spacing adjustments without disturbing the underlying model's history.
         if fab::tools::array::active() {
@@ -7503,7 +7498,7 @@ impl App {
                     return;
                 }
                 // Moves share the headset's edit path; everything else is a model batch.
-                if let Some(moves) = plate_edit::moves(&ev, a) {
+                if let Some(moves) = plate_edit::moves(&ev, a, self.state.modeling()) {
                     if let (false, Some(host)) = (moves.is_empty(), &mut self.host) {
                         self.place_job = Some(host.place(moves));
                     }
@@ -8604,7 +8599,7 @@ impl MatchEvent for App {
                 host.modelling(modelling_of(self.state.ui.modelling));
             }
         }
-        let want_auto = !self.state.modeling();
+        let want_auto = self.state.print_mode();
         if self.auto_arrange != Some(want_auto) {
             if let Some(host) = &mut self.host {
                 self.auto_arrange = Some(want_auto);
@@ -8836,7 +8831,6 @@ impl AppMain for App {
         // host's desktop sheet in the host's appearance, before the theme loads.
         fab::theme::wear_host_sheet(vm);
         makepad_widgets::script_mod(vm);
-        makepad_app_aichat::script_mod(vm);
         fab::script_mod(vm);
         review::script_mod(vm);
         makepad_xr_ui::script_mod(vm);
@@ -8895,7 +8889,7 @@ impl AppMain for App {
         // chord, and the chord it was moved off answers no more. Not while typing, nor while the
         // reference listens for a new chord.
         if let Event::KeyDown(ke) | Event::KeyUp(ke) = event {
-            if !cx.key_focus_takes_text() && !fab::ui::keymap::capturing() {
+            if !cx.key_focus_takes_text() && !fab::tools::creation_text_active() && !fab::ui::keymap::capturing() {
                 match fab::ui::keymap::remap(ke) {
                     fab::ui::keymap::Remap::Pass => {}
                     fab::ui::keymap::Remap::Swallow => return,
@@ -9077,7 +9071,7 @@ impl AppMain for App {
                 // under a home of its own).
                 let test_lane = std::env::var_os("MAKEPAD_TEST_LANE").is_some();
                 let own_plates = std::env::var_os("FAB_PLATES").is_some_and(|v| v == "1");
-                let initial_auto_arrange = !self.state.modeling();
+                let initial_auto_arrange = self.state.print_mode();
                 let mut host = ModelHost::start_in_mode(cx, (!driven && !test_lane) || own_plates, &self.dirs, initial_auto_arrange);
                 self.auto_arrange = Some(initial_auto_arrange);
                 host.colour_mode(self.state.view.colours, self.state.print.target_printer().is_some());
@@ -9095,8 +9089,12 @@ impl AppMain for App {
                 self.printing.sync_calibration(&mut self.state.print);
                 self.ghosts = Some(ghost::GhostWorker::start(cx, self.printing.machine().expect("Fab defaults have a valid machine").clone(), modelling_of(self.state.ui.modelling)));
                 live_slice::set_print_setup(self.printing.check_setup(&self.state.print));
-                // The AI column starts folded: the header's spark button opens it.
-                shell_chat::set_open(self, cx, false);
+                // Detach Window's external F10 AI overlay: Fab owns the assistant inside its Dock.
+                {
+                    let req = cx.global::<makepad_widgets::ai_slot::AiSlotRequests>();
+                    req.docked = true;
+                    req.is_open = self.state.ui.ai_visible();
+                }
                 self.open_from_args(cx);
             }
         }
@@ -9294,6 +9292,7 @@ impl AppMain for App {
         switch_watch::mark("before the widgets");
         self.ui
             .handle_event(cx, event, &mut Scope::with_data(&mut self.state));
+        fab::tools::sync_creation_ime(cx);
         if let Event::TextCopy(e) | Event::TextCut(e) = event {
             self.text_clipboard_handled = e.written().is_some();
         }
@@ -9594,7 +9593,7 @@ impl App {
         match (instance.editor, kind) {
             (Editor::Scope, FocusKind::Net) => Ok(Point::Lane(instance.tab(), text.to_string())),
             (Editor::Scope, _) => Err(format!("a Scope shows nets; {text} is a {word}")),
-            (Editor::Device, FocusKind::Part) | (Editor::Circuit | Editor::Board, _) => Ok(Point::View(Focus { kind, sel, origin: FocusOrigin::Ai })),
+            (Editor::Device | Editor::Viewport, FocusKind::Part) | (Editor::Circuit | Editor::Board, _) => Ok(Point::View(Focus { kind, sel, origin: FocusOrigin::Ai })),
             (editor, _) => Err(format!("the {} shows parts; {text} is a {word}", editor.title())),
         }
     }
@@ -10030,6 +10029,23 @@ impl ChatHost for App {
         self.ui.clone()
     }
 
+    fn chat_is_open(&self) -> bool {
+        self.state.ui.ai_visible()
+    }
+
+    fn chat_set_open(&mut self, cx: &mut Cx, open: bool) {
+        let changed = self.state.apply_core(&ShellAction::ShowAi(open));
+        if changed {
+            cx.action(ShellAction::ShowAi(open));
+            self.ui.redraw(cx);
+        } else if open {
+            let shell = self.ui.widget(cx, ids!(shell));
+            if let Some(s) = shell.borrow::<fab::ui::shell::FabShell>() {
+                s.focus_ai_input(cx);
+            };
+        }
+    }
+
     fn chat_services(&mut self) -> Vec<ServiceManifest> {
         chat::services()
     }
@@ -10093,7 +10109,7 @@ impl ChatHost for App {
         let _ = self.voice.toggle(cx, None);
     }
 
-    fn chat_voice_says(&mut self, _cx: &mut Cx) -> Vec<makepad_app_shell::chat::VoiceSays> {
+    fn chat_voice_says(&mut self, _cx: &mut Cx) -> Vec<crate::chat_dock::VoiceSays> {
         self.voice.take_says()
     }
 

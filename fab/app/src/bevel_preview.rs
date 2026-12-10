@@ -730,6 +730,7 @@ mod tests {
             corner,
             sides: 4,
             turn: 0.0,
+            height: 0.0,
         };
         let (points, smooth) = shape.outline();
         SketchSpline {
@@ -831,12 +832,12 @@ mod tests {
     #[test]
     fn extrude_preview_covers_all_basic_shapes() {
         let shapes = [
-            SketchShape { kind: ShapeKind::Circle, center: [100.0, 80.0], size: [18.0, 0.0], corner: 0.0, sides: 0, turn: 15.0 },
-            SketchShape { kind: ShapeKind::Rect, center: [100.0, 80.0], size: [36.0, 22.0], corner: 0.0, sides: 4, turn: 25.0 },
-            SketchShape { kind: ShapeKind::Rect, center: [100.0, 80.0], size: [36.0, 22.0], corner: 5.0, sides: 4, turn: 25.0 },
-            SketchShape { kind: ShapeKind::Polygon, center: [100.0, 80.0], size: [20.0, 0.0], corner: 0.0, sides: 3, turn: 0.0 },
-            SketchShape { kind: ShapeKind::Polygon, center: [100.0, 80.0], size: [20.0, 0.0], corner: 0.0, sides: 6, turn: 0.0 },
-            SketchShape { kind: ShapeKind::Star, center: [100.0, 80.0], size: [22.0, 10.0], corner: 0.0, sides: 5, turn: 0.0 },
+            SketchShape { kind: ShapeKind::Circle, center: [100.0, 80.0], size: [18.0, 0.0], corner: 0.0, sides: 0, turn: 15.0, height: 0.0 },
+            SketchShape { kind: ShapeKind::Rect, center: [100.0, 80.0], size: [36.0, 22.0], corner: 0.0, sides: 4, turn: 25.0, height: 0.0 },
+            SketchShape { kind: ShapeKind::Rect, center: [100.0, 80.0], size: [36.0, 22.0], corner: 5.0, sides: 4, turn: 25.0, height: 0.0 },
+            SketchShape { kind: ShapeKind::Polygon, center: [100.0, 80.0], size: [20.0, 0.0], corner: 0.0, sides: 3, turn: 0.0, height: 0.0 },
+            SketchShape { kind: ShapeKind::Polygon, center: [100.0, 80.0], size: [20.0, 0.0], corner: 0.0, sides: 6, turn: 0.0, height: 0.0 },
+            SketchShape { kind: ShapeKind::Star, center: [100.0, 80.0], size: [22.0, 10.0], corner: 0.0, sides: 5, turn: 0.0, height: 0.0 },
         ];
         for sh in shapes {
             let (points, smooth) = sh.outline();

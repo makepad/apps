@@ -576,11 +576,11 @@ struct Volume {
 }
 
 impl Volume {
-    /// None in Mechanics (the piece moves free of the printer), in Design (modelling: no
-    /// printer shows) or without a printer height.
+    /// None in Mechanics (the piece moves free of the printer), in Product (assembled studio
+    /// view), in Design (modelling: no printer shows) or without a printer height.
     fn of(state: &AppState) -> Option<Volume> {
         let p = &state.plate;
-        (!state.ui.in_mode(PlateMode::Mechanics) && !state.modeling() && p.max_height > 0.0).then_some(Volume { min: p.bed_min, max: p.bed_max, height: p.max_height })
+        (state.print_mode() && !state.ui.in_mode(PlateMode::Mechanics) && p.max_height > 0.0).then_some(Volume { min: p.bed_min, max: p.bed_max, height: p.max_height })
     }
 
     /// Its four uprights and its top's four sides, a quad each: two vertices at each end
@@ -1591,6 +1591,8 @@ struct SceneKey {
     sdf: u64,
     look: PartLook,
     lighting: Lighting,
+    /// Product mode lighting rig, rotation bits, and exposure trim bits (when active on this pane).
+    product_light: Option<(LightRig, u32, u32)>,
     volume: Option<Volume>,
     /// See-Through: its opacity, its glow and what its grids hold (`SeeThroughLayer::revision`).
     see: Option<(u32, u32, u64)>,
@@ -1710,7 +1712,7 @@ impl SceneKey {
         else if self.poses != o.poses { "poses" }
         else if self.ghost_copy != o.ghost_copy { "ghost copy" }
         else if self.camera != o.camera { "camera" }
-        else if self.shading != o.shading || self.overlays != o.overlays || self.xray != o.xray || self.look != o.look || self.lighting != o.lighting || self.volume != o.volume || self.see != o.see || self.glass != o.glass { "view" }
+        else if self.shading != o.shading || self.overlays != o.overlays || self.xray != o.xray || self.look != o.look || self.lighting != o.lighting || self.product_light != o.product_light || self.volume != o.volume || self.see != o.see || self.glass != o.glass { "view" }
         else if self.clip != o.clip || self.cut != o.cut || self.caps != o.caps { "section" }
         else if self.sun != o.sun { "sun" }
         else if self.print != o.print || self.markers != o.markers || self.hovered_marker != o.hovered_marker { "print" }
@@ -1765,6 +1767,10 @@ impl SceneKey {
             sdf,
             look: vs.look,
             lighting: vs.lighting_for(&state.ui),
+            product_light: vs.uses_product_rig(&state.ui, pane).then(|| {
+                let ps = vs.product_shot;
+                (ps.rig, ps.rig_rotation_deg.to_bits(), ps.exposure_ev.to_bits())
+            }),
             volume: Volume::of(state),
             see: vs.see.on.then(|| (vs.see.opacity.to_bits(), vs.see.glow.to_bits(), see)),
             glass: vs.glass,
@@ -2562,7 +2568,7 @@ impl FabViewport {
                 realtime,
                 if vs.xray { 1.0 } else { 0.0 },
                 if section_on { 1.0 } else { 0.0 },
-                if vs.lighting_for(&state.ui).is_studio() { 1.0 } else { 0.0 },
+                if stage::StudioSet::active(state, self.pane).is_some() { 1.0 } else { 0.0 },
             ],
         );
         comp.set_uniform(cx.cx, live_id!(u_flags), &[flags[0], if self.debug_off as u32 & 128 == 0 { flags[1] } else { 0.0 }, if self.debug_off as u32 & 8 != 0 { 1.0 } else { 0.0 }, realtime_edge_light(vs)]);
@@ -2724,7 +2730,8 @@ impl FabViewport {
             self.draw_grid.draw_vars.set_uniform(cx.cx, live_id!(u_axis_x), &ax_col);
             self.draw_grid.draw_vars.set_uniform(cx.cx, live_id!(u_axis_y), &ay_col);
             self.draw_grid.transform = transform;
-            self.draw_grid.fade_far = (radius * 14.0).max(120.0);
+            let base_fade = (radius * 14.0).max(120.0);
+            self.draw_grid.fade_far = if c.ortho { base_fade } else { base_fade.min((c.far * 0.90).max(1.0)) };
             self.draw_grid.ortho_reach = if c.ortho { crate::nav::orbit::seen_from(c) } else { 0.0 };
             self.draw_grid.draw_geometry(cx.cx, gid);
             self.draw_calls += 1;
@@ -2917,12 +2924,15 @@ impl FabViewport {
     /// The display curve's values (`FabDisplay`: the exposure, the HDR lane, the contrast, the
     /// dither switch; the white balance) on every draw that takes it, before the aux pass draws:
     /// the far aux puts its beads' taps on the display with them, the composite the scene's light.
-    fn bind_display(&mut self, cx: &mut Cx, vs: &ViewportState, lighting: Lighting) {
+    fn bind_display(&mut self, cx: &mut Cx, state: &AppState) {
         let scene = self.scene().clone();
         let mut scene = scene.borrow_mut();
         let scene = &mut *scene;
+        let studio_set = stage::StudioSet::active(state, self.pane);
+        let studio_sun = scene.studio_keys(studio_set).and_then(|k| k.sun);
+        let exposure_ev = if state.view.uses_product_rig(&state.ui, self.pane) { state.view.product_shot.exposure_ev } else { 0.0 };
         let renderer = Self::pane_renderer(scene.host == Some(self.pane), &mut scene.renderer, &mut self.review, &scene.model_id);
-        let (exposure, balance, contrast) = display_transform(renderer, vs, lighting, self.hdr);
+        let (exposure, balance, contrast) = display_transform(renderer, &state.view, studio_set, studio_sun, exposure_ev, self.hdr);
         let exposure = [exposure, if self.hdr { 1.0 } else { 0.0 }, contrast, if self.debug_off as u32 & 512 != 0 { 1.0 } else { 0.0 }];
         for vars in [&mut self.draw_comp.draw_super.draw_vars, &mut self.draw_glow_over.draw_super.draw_vars, &mut self.draw_far_aux.draw_vars, &mut self.draw_glass.draw_vars] {
             vars.set_uniform(cx, live_id!(u_exposure), &exposure);
@@ -3065,14 +3075,14 @@ impl FabViewport {
         scene.sdf.borrow_mut().begin_record();
         drop(scene);
         self.bind_state_uniforms(cx.cx, planes);
-        self.bind_display(cx.cx, &state.view, state.view.lighting_for(&state.ui));
+        self.bind_display(cx.cx, state);
         {
             let mut scene = scene_handle.borrow_mut();
             let scene = &mut *scene;
             Self::pane_renderer(scene.host == Some(self.pane), &mut scene.renderer, &mut self.review, &scene.model_id).set_host_box(lit_box(state));
         }
         self.bind_cut(cx.cx, cut);
-        let model_markers = if self.role == PaneRole::Plate && print_frame.is_none() && state.plate.whole.is_none() { state.print.markers().cloned() } else { None };
+        let model_markers = if self.role == PaneRole::Plate && !state.product_mode() && print_frame.is_none() && state.plate.whole.is_none() { state.print.markers().cloned() } else { None };
 
         // Aux supplies depth and normals before the screen AO and lit, then composite and the
         // window. CORTAO parents prepass → main → filter → resolve → lit (no resolve in StillAa);
@@ -3869,9 +3879,9 @@ impl FabViewport {
             None
         };
         let input = ViewportInput { rect, kind, hit };
-        if self.role != PaneRole::Plate {
-            // Tools live on Plate panes. Suppress their priority while this pane's
-            // navigator handles input, then restore the UI choices before dispatch continues.
+        if self.role != PaneRole::Plate || state.product_mode() {
+            // Tools live on Plate panes outside Product mode. Suppress their priority while this
+            // pane's navigator handles input, then restore the UI choices before dispatch continues.
             let (tool, gizmo, marker) = (state.tool, state.ui.gizmo, state.ui.marker);
             state.tool = Tool::Select;
             state.ui.gizmo = GizmoMode::Off;
@@ -4116,33 +4126,64 @@ const GLARE_FRACTION: f32 = 0.4;
 /// reads the map's mean, which every such edit moves. Before the studio's key is prepared,
 /// elsewhere, and on the legacy lane (whose lanes carry the map's own exposure): the renderer's
 /// meter times the display bias, as before.
-fn display_exposure(renderer: &Renderer, vs: &ViewportState, lighting: Lighting, hdr: bool) -> f32 {
-    let metered = renderer.exposure() * display_tone(vs, lighting).0;
-    let studio = lighting.is_studio() && vs.shading == Shading::Realtime;
-    let Some(key) = renderer.ibl_sun().filter(|_| studio && hdr) else { return metered };
-    let light = makepad_render::sky::luminance(key.radiance * makepad_render::sun::env_sun_scale(&key));
-    if !(light.is_finite() && light > 0.0) { return metered }
-    STUDIO_KEY_EXPOSURE / light
+fn display_exposure(
+    renderer: &Renderer,
+    vs: &ViewportState,
+    studio_set: Option<stage::StudioSet>,
+    studio_sun: Option<makepad_scene::EnvSun>,
+    product_exposure_ev: f32,
+    hdr: bool,
+) -> f32 {
+    let is_studio = studio_set.is_some();
+    let metered = renderer.exposure() * display_tone_studio(vs, is_studio).0;
+    let studio = is_studio && vs.shading == Shading::Realtime;
+    let base = match studio_sun.or_else(|| renderer.ibl_sun()).filter(|_| studio && hdr) {
+        Some(key) => {
+            let light = makepad_render::sky::luminance(key.radiance * makepad_render::sun::env_sun_scale(&key));
+            if light.is_finite() && light > 0.0 {
+                (STUDIO_KEY_EXPOSURE / light) * studio_set.map_or(1.0, stage::StudioSet::exposure_scale)
+            } else {
+                metered
+            }
+        }
+        None => metered,
+    };
+    base * 2.0_f32.powf(product_exposure_ev)
 }
 
 /// The composite's display transform for `vs` (`FabDisplay`): the exposure, the white balance
 /// and the tone curve's contrast. A traced pane shows through the same (`TracedPane::set_display`).
-fn display_transform(renderer: &Renderer, vs: &ViewportState, lighting: Lighting, hdr: bool) -> (f32, [f32; 3], f32) {
+fn display_transform(
+    renderer: &Renderer,
+    vs: &ViewportState,
+    studio_set: Option<stage::StudioSet>,
+    studio_sun: Option<makepad_scene::EnvSun>,
+    product_exposure_ev: f32,
+    hdr: bool,
+) -> (f32, [f32; 3], f32) {
     // A studio is exposed for its key (`display_exposure`). The renderer meters an environment
     // on its mean: a studio's dark stage reads as a dim scene and the key would burn a bright
     // filament's faces into one colour.
-    let exposure = display_exposure(renderer, vs, lighting, hdr);
+    let exposure = display_exposure(renderer, vs, studio_set, studio_sun, product_exposure_ev, hdr);
     // A studio is balanced to its key, as a camera is set to the light it shoots under: a white
     // part reads white, its shadows neutral.
-    let studio = lighting.is_studio() && vs.shading == Shading::Realtime;
-    let balance = renderer.ibl_sun().filter(|_| studio).map_or([1.0; 3], |key| white_balance(key.radiance));
-    (exposure, balance, display_tone(vs, lighting).1)
+    let is_studio = studio_set.is_some();
+    let studio = is_studio && vs.shading == Shading::Realtime;
+    let balance = studio_sun
+        .or_else(|| renderer.ibl_sun())
+        .filter(|_| studio)
+        .map_or([1.0; 3], |key| white_balance(key.radiance));
+    (exposure, balance, display_tone_studio(vs, is_studio).1)
+}
+
+fn display_tone_studio(vs: &ViewportState, is_studio: bool) -> (f32, f32) {
+    if is_studio && vs.shading == Shading::Realtime { (STUDIO_EXPOSURE_BIAS, STUDIO_CONTRAST) } else { (1.0, 1.0) }
 }
 
 /// The composite's bias on the renderer's exposure and its tone curve's contrast for `vs`: a
 /// studio's in Realtime, else the renderer's own.
 fn display_tone(vs: &ViewportState, lighting: Lighting) -> (f32, f32) {
-    if lighting.is_studio() && vs.shading == Shading::Realtime { (STUDIO_EXPOSURE_BIAS, STUDIO_CONTRAST) } else { (1.0, 1.0) }
+    display_tone_studio(vs, lighting.is_studio())
 }
 
 
@@ -4274,6 +4315,8 @@ impl Widget for FabViewport {
         // Pool completion signals the UI; polling never waits or drives extra frames.
         if scene.host == Some(self.pane) {
             scene.poll_star_map(cx, &mut self.force_record, self.area);
+        }
+        if scene.host == Some(self.pane) || state.view.pane(self.pane).mode == PaneMode::Traced {
             scene.poll_studio(cx, &mut self.force_record, self.area);
         }
         let raster = state.view.pane(self.pane).mode == PaneMode::Raster;
@@ -4440,6 +4483,7 @@ impl Widget for FabViewport {
                     | ShellAction::SetCustomMatcap { .. }
                     | ShellAction::SetOverlays(_)
                     | ShellAction::SetLighting(_)
+                    | ShellAction::SetProductShot(_)
                     | ShellAction::ToggleXray
                     | ShellAction::ToggleSeeThrough
                     | ShellAction::ToggleGlass
@@ -4676,7 +4720,7 @@ impl Widget for FabViewport {
                         return;
                     }
                 }
-                if self.role == PaneRole::Plate && button == PointerButton::Primary && !crate::tools::areas::active(state) {
+                if self.role == PaneRole::Plate && !state.product_mode() && button == PointerButton::Primary && !crate::tools::areas::active(state) {
                     // A press on a marker, a branch or a marked area is claimed (`press_claimed`).
                     let marker = self.pick_marker(state, rect, pos);
                     let branch = if marker.is_none() { self.pick_branch(state, rect, pos).and_then(|b| Self::branch_named(state, b)) } else { None };
@@ -4832,12 +4876,33 @@ impl Widget for FabViewport {
                 if fe.cancelled || !fe.is_over || fe.is_sweep {
                     self.pointer_input = Some(ViewportInput { rect: self.area.rect(cx), kind: ViewportInputKind::HoverOut, hit: None });
                 }
-                if self.selects_parts && button == PointerButton::Primary && fe.is_over && !fe.cancelled && !fe.is_sweep
+                if state.view.product_shot.dof.picking_focus
+                    && state.view.uses_product_rig(&state.ui, self.pane)
+                    && button == PointerButton::Primary && fe.is_over && !fe.cancelled && !fe.is_sweep
+                    && (pos - pos_start).length() < crate::nav::DRAG_THRESHOLD_PT
+                {
+                    let u = ((pos.x - rect.pos.x) / rect.size.x.max(1.0)) as f32;
+                    let v = ((pos.y - rect.pos.y) / rect.size.y.max(1.0)) as f32;
+                    let dist = self.traced.as_ref().and_then(|trace| trace.focus_distance_at_uv(u, v)).or_else(|| {
+                        self.pick(state, rect, pos).map(|hit| {
+                            let cam = state.view.camera(self.pane);
+                            let fwd = (cam.target - cam.eye).normalize();
+                            (hit.point - cam.eye).dot(fwd).max(0.01)
+                        })
+                    });
+                    let mut next = state.view.product_shot;
+                    next.dof.picking_focus = false;
+                    if let Some(d) = dist {
+                        next.dof.focus_override = Some(d.clamp(0.01, 100.0));
+                        next.dof.enabled = true;
+                    }
+                    cx.action(ShellAction::SetProductShot(next));
+                } else if (self.selects_parts || state.product_mode()) && button == PointerButton::Primary && fe.is_over && !fe.cancelled && !fe.is_sweep
                     && (pos - pos_start).length() < crate::nav::DRAG_THRESHOLD_PT
                 {
                     self.select_part_at(cx, state, rect, pos);
                 }
-                if self.role == PaneRole::Plate && button == PointerButton::Secondary && std::mem::take(&mut self.context_click)
+                if self.role == PaneRole::Plate && !state.product_mode() && button == PointerButton::Secondary && std::mem::take(&mut self.context_click)
                     && !consumed && fe.is_over && !fe.cancelled && !fe.is_sweep
                     && (pos - pos_start).length() < crate::nav::DRAG_THRESHOLD_PT
                 {
@@ -4865,10 +4930,10 @@ impl Widget for FabViewport {
                 let pos = self.pane_point(fh.abs, rect);
                 let delta = self.last_pointer.map(|p| pos - p).unwrap_or_default();
                 self.last_pointer = Some(pos);
-                let marker = (self.role == PaneRole::Plate).then(|| self.pick_marker(state, rect, pos)).flatten();
+                let marker = (self.role == PaneRole::Plate && !state.product_mode()).then(|| self.pick_marker(state, rect, pos)).flatten();
                 let marker_changed = marker != self.hovered_marker;
                 self.hovered_marker = marker;
-                let branch = if self.role == PaneRole::Plate && marker.is_none() { self.pick_branch(state, rect, pos) } else { None };
+                let branch = if self.role == PaneRole::Plate && !state.product_mode() && marker.is_none() { self.pick_branch(state, rect, pos) } else { None };
                 let branch = branch.and_then(|b| Self::branch_named(state, b));
                 let branch_changed = branch != self.hovered_branch;
                 let on_branch = branch.is_some();
@@ -4882,7 +4947,7 @@ impl Widget for FabViewport {
                 state.view.hover = hit;
                 self.hover_seen = hit.map(|h| h.element);
                 self.pointer_seen = Some(fh.abs);
-                let tints = !self.selects_parts;
+                let tints = !(self.selects_parts || state.product_mode());
                 {
                     let mut scene = state.scene_gpu.borrow_mut();
                     scene.hovered_pane = Some(self.pane);
@@ -4904,7 +4969,9 @@ impl Widget for FabViewport {
                     self.live_control(cx, state, rect, pos).map(|(comp, _)| comp)
                 };
                 self.show_control_tip(cx, control, fh.abs);
-                if marker.is_some() || on_branch || control.is_some() || self.pick_screen(cx, state, rect, pos).is_some() {
+                if state.view.product_shot.dof.picking_focus && state.view.uses_product_rig(&state.ui, self.pane) {
+                    cx.set_cursor(MouseCursor::Crosshair);
+                } else if marker.is_some() || on_branch || control.is_some() || self.pick_screen(cx, state, rect, pos).is_some() {
                     cx.set_cursor(MouseCursor::Hand);
                 }
                 if self.role == PaneRole::Plate && (state.force_shown() || self.force_tip.is_some()) {
@@ -5037,7 +5104,9 @@ impl Widget for FabViewport {
         pane.interacting = pane.pointer_held || self.trace_interacting();
         let mut scene = scene_handle.borrow_mut();
         let is_traced = state.view.pane(self.pane).mode == PaneMode::Traced;
-        let lighting = state.view.lighting_for(&state.ui);
+        let studio_set = stage::StudioSet::active(state, self.pane);
+        let extra_turn = stage::StudioSet::extra_turn_deg(state, self.pane);
+        let product_exposure_ev = if state.view.uses_product_rig(&state.ui, self.pane) { state.view.product_shot.exposure_ev } else { 0.0 };
         if scene.take_host(self.pane) {
             self.drop_fork();
             // Configure the host before a second camera can fork it, including a Traced first draw.
@@ -5050,12 +5119,12 @@ impl Widget for FabViewport {
             self.force_record = true;
             self.ssao_reset = true;
         }
-        if scene.host == Some(self.pane) {
-            scene.start_studio(cx.cx, lighting);
+        if scene.host == Some(self.pane) || is_traced {
+            scene.start_studio(cx.cx, studio_set);
         }
         let sdf_sync = if is_traced { None } else {
             // Any raster view can request the shared sky asset. The host installs it on completion.
-            scene.start_star_map(cx.cx, lighting);
+            scene.start_star_map(cx.cx, studio_set.is_some());
             Some(scene.sync_fields(cx.cx, state))
         };
         // SDF publication is shared with the eyes, so keep it above this gate. Everything
@@ -5163,7 +5232,11 @@ impl Widget for FabViewport {
                 &self.shared_board_moves
             };
             let board_poses = scene.board_layer.board_poses(moves, &mut self.traced_board_poses);
-            let white_to_trace = if self.hdr { 1.0 / display_exposure(&scene.renderer, &state.view, lighting, true) } else { 1.0 };
+            let traced_set = stage::StudioSet::from_rig(state.view.product_shot.rig);
+            let traced_sun = scene.studio_keys(traced_set).and_then(|k| k.sun);
+            let white_to_trace = if self.hdr {
+                1.0 / display_exposure(&scene.renderer, &state.view, traced_set, traced_sun, state.view.product_shot.exposure_ev, true)
+            } else { 1.0 };
             scene.product_scene.get_or_insert_with(Default::default).sync(cx.cx, state, board_poses, white_to_trace, &scene.part_glow);
         } else {
             scene.product_scene = None;
@@ -5191,12 +5264,16 @@ impl Widget for FabViewport {
             }
             if let Some(trace) = &mut self.traced {
                 // Traced light is linear: it takes the HDR lane's display transform.
-                let (exposure, balance, contrast) = display_transform(&scene.renderer, &state.view, lighting, true);
+                let studio_sun = scene.studio_keys(studio_set).and_then(|keys| keys.sun);
+                let (exposure, balance, contrast) = display_transform(&scene.renderer, &state.view, studio_set, studio_sun, product_exposure_ev, true);
                 trace.set_display(exposure, balance, contrast);
                 let product = scene.product_scene.as_ref().unwrap();
-                // Studio lighting traces under the baked studio map, hung as the realtime studio hangs it.
-                let environment = scene.studio_light(lighting)
-                    .map(|light| (light, stage::studio_trace_frame(state.view.camera(self.pane), scene.studio_keys(lighting).and_then(|keys| keys.sun))));
+                // Studio lighting traces under the baked studio map, hung and rotated as the realtime studio hangs it.
+                let environment = studio_set.and_then(|set| {
+                    scene.studio_light(Some(set)).map(|light| {
+                        (light, stage::studio_trace_frame_for(state.view.camera(self.pane), set, studio_sun, extra_turn))
+                    })
+                });
                 if trace.draw(cx, state, self.pane, rect, product, environment) {
                     self.next_frame = cx.new_next_frame();
                 }
@@ -5305,7 +5382,7 @@ impl Widget for FabViewport {
             state.view.custom_matcap.as_ref().map(|m| m.rev),
             pick_overlay_key(state, self.pane),
         );
-        let spot = state.print.issue_spot.as_ref().filter(|s| self.role == PaneRole::Plate && !state.print.monitor_holds() && s.opacity(Cx::time_now()) > 0.0);
+        let spot = state.print.issue_spot.as_ref().filter(|s| self.role == PaneRole::Plate && !state.product_mode() && !state.print.monitor_holds() && s.opacity(Cx::time_now()) > 0.0);
         let spot_changed = spot.is_some() || self.issue_spot_drawn.is_some();
         let comp_changed = self.comp_key != Some(comp_key) || spot_changed;
         // Attached every draw, recorded or not: a pass whose attaching list is recorded again
@@ -5356,7 +5433,9 @@ impl Widget for FabViewport {
             // The fork's cascades have their own fit and borrow the shared field and electronics casters.
             review.set_cascade_casters(Some(scene.casters.clone()));
         }
-        let world = (record_comp || sample.is_some()).then(|| stage::stage_world(state, &camera, scene.studio_keys(lighting), scene.studio_map_key()));
+        let studio_keys = scene.studio_keys(studio_set);
+        let studio_map_key = studio_keys.and_then(|k| k.sun).or_else(|| scene.studio_map_key());
+        let world = (record_comp || sample.is_some()).then(|| stage::stage_world_for(state, self.pane, &camera, studio_keys, studio_map_key));
         let light = world.as_ref().map(|world| {
             if scene.host == Some(self.pane) {
                 scene.sdf_light(world, self.hdr)
@@ -5404,11 +5483,11 @@ impl Widget for FabViewport {
             }
             // Check after the selected world was drawn: an old sky may still be bound
             // while the first requested studio prepares in the background.
-            if scene.host == Some(self.pane) && !scene.studio_lit && scene.studio_keys(lighting).is_some()
+            if scene.host == Some(self.pane) && !scene.studio_lit && scene.studio_keys(studio_set).is_some()
                 && scene.renderer.environment_ready() && !scene.renderer.environment_pending()
             {
                 scene.studio_lit = true;
-                log!("fab studio: the view is lit ({})", lighting.label());
+                log!("fab studio: the view is lit ({})", studio_set.map_or("Daylight", stage::StudioSet::label));
             }
         } else {
             self.spare_scene_key = Some(scene_key);
@@ -5489,9 +5568,10 @@ impl Widget for FabViewport {
             {
                 let mut scene = scene_handle.borrow_mut();
                 let scene = &mut *scene;
+                let studio_sun = scene.studio_keys(studio_set).and_then(|k| k.sun);
                 let renderer = Self::pane_renderer(scene.host == Some(self.pane), &mut scene.renderer, &mut self.review, &scene.model_id);
                 // Emission is in display whites; the layer stores lit-texel units.
-                let glow_gain = if self.hdr { 1.0 / display_exposure(renderer, &state.view, lighting, true) } else { 1.0 };
+                let glow_gain = if self.hdr { 1.0 / display_exposure(renderer, &state.view, studio_set, studio_sun, product_exposure_ev, true) } else { 1.0 };
                 self.glow_white = glow_gain;
                 let cx3d = &mut Cx3d::new(cx.cx);
                 cx3d.begin_scene_3d(aux_state);
@@ -5840,7 +5920,7 @@ mod tests {
         let lighting = state.view.lighting_for(&state.ui);
         assert_eq!(lighting, Lighting::Studio);
         let mut scene = state.scene_gpu.borrow_mut();
-        scene.start_star_map(&mut cx, lighting);
+        scene.start_star_map(&mut cx, lighting.is_studio());
         assert!(!scene.star_map_asked, "Studio must leave the first sky request pending");
         assert!(scene.star_map_task.is_none(), "Studio must not submit star-map work");
     }

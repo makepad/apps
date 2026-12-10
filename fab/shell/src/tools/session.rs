@@ -120,6 +120,8 @@ pub struct ToolSession {
     pub array: super::array::ArrayDraft,
     /// The marker's marks for the AI (not reset by a rebuild: a mark follows its part).
     pub marker: super::annotate::Marker,
+    /// Whether `tools::sync_creation_ime` has activated the OS text input context for Tab dim entry.
+    pub creation_ime_active: bool,
 }
 
 impl ToolSession {

@@ -12,7 +12,7 @@
 
 use crate::api::*;
 use crate::viewport::pack::to_render;
-use makepad_hdri_studio::StudioSceneParams;
+use makepad_hdri_studio::{ScrimParams, StudioBackdropParams, StudioLightParams, StudioLightShape, StudioSceneParams};
 use makepad_render::env_map::GeneratedEnvMap;
 use makepad_scene::{Background, EnvSun, Environment, Fog, Ibl, IblSource, KeyReflection, SkyConfig, SunConfig, TextureRef, World};
 use makepad_widgets_core::makepad_draw::*;
@@ -25,6 +25,12 @@ const STUDIO_PRESET: &str = "product_table";
 pub(crate) const STUDIO_ENV: TextureRef = TextureRef(0x4641_4253_5455_4449);
 /// The bright studio's distinct handle; both maps stay registered after their first bake.
 pub(crate) const BRIGHT_STUDIO_ENV: TextureRef = TextureRef(0x4641_4242_5249_4748);
+/// Product shot three-point studio environment handle.
+pub(crate) const THREE_POINT_ENV: TextureRef = TextureRef(0x4641_4233_504F_494E);
+/// Product shot diffuse softbox cyclorama environment handle.
+pub(crate) const DIFFUSE_ENV: TextureRef = TextureRef(0x4641_4244_4946_4655);
+/// Product shot dramatic chiaroscuro studio environment handle.
+pub(crate) const DRAMATIC_ENV: TextureRef = TextureRef(0x4641_4244_5241_4D41);
 
 /// The bright set's dim grey ceiling.
 const BRIGHT_STUDIO_TOP: [f32; 3] = [0.1; 3];
@@ -45,14 +51,25 @@ const FRONT_SCRIM_HEIGHT_DEG: f32 = 60.0;
 /// test reads umbra/lit 0.757 (0.799 at 3.5, against its limit of 0.8; 0.598 without it).
 const FRONT_SCRIM_INTENSITY_EV: f32 = 3.0;
 
-/// The two retained studio bakes, indexed in `SceneGpu` by this order.
+/// Retained procedural studio bakes, indexed in `SceneGpu` by this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StudioSet {
-    Dark,
-    Bright,
+    Dark = 0,
+    Bright = 1,
+    ThreePoint = 2,
+    Diffuse = 3,
+    Dramatic = 4,
 }
 
 impl StudioSet {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Dark,
+        Self::Bright,
+        Self::ThreePoint,
+        Self::Diffuse,
+        Self::Dramatic,
+    ];
+
     pub(crate) fn from_lighting(lighting: Lighting) -> Option<Self> {
         match lighting {
             Lighting::Studio => Some(Self::Dark),
@@ -61,10 +78,74 @@ impl StudioSet {
         }
     }
 
+    pub(crate) fn from_rig(rig: LightRig) -> Option<Self> {
+        match rig {
+            LightRig::ThreePoint => Some(Self::ThreePoint),
+            LightRig::Diffuse => Some(Self::Diffuse),
+            LightRig::Studio => Some(Self::Dark),
+            LightRig::Dramatic => Some(Self::Dramatic),
+            LightRig::Daylight => None,
+        }
+    }
+
+    /// Resolve the active studio HDRI for `pane`: Product mode and path-traced Product shot panes
+    /// use `state.view.product_shot.rig`; Design, Print and raster Electronics keep `lighting_for`.
+    pub(crate) fn active(state: &AppState, pane: PaneId) -> Option<Self> {
+        if state.view.uses_product_rig(&state.ui, pane) {
+            Self::from_rig(state.view.product_shot.rig)
+        } else {
+            Self::from_lighting(state.view.lighting_for(&state.ui))
+        }
+    }
+
+    /// Additional horizontal rig rotation in degrees (`0.0` outside Product / Traced panes).
+    pub(crate) fn extra_turn_deg(state: &AppState, pane: PaneId) -> f32 {
+        if state.view.uses_product_rig(&state.ui, pane) {
+            state.view.product_shot.rig_rotation_deg
+        } else {
+            0.0
+        }
+    }
+
     pub(crate) fn environment(self) -> TextureRef {
         match self {
             Self::Dark => STUDIO_ENV,
             Self::Bright => BRIGHT_STUDIO_ENV,
+            Self::ThreePoint => THREE_POINT_ENV,
+            Self::Diffuse => DIFFUSE_ENV,
+            Self::Dramatic => DRAMATIC_ENV,
+        }
+    }
+
+    /// Where this rig's key light sits relative to the camera: `(turn_left_deg, elevation_deg)`.
+    /// In the map's frame, `180°` is directly behind the camera, so `key.azimuth_deg = 180 + turn`.
+    pub(crate) fn key_placement(self) -> (f32, f32) {
+        match self {
+            Self::Dark | Self::Bright => (STUDIO_KEY_TURN_DEG, STUDIO_KEY_ELEVATION_DEG),
+            Self::ThreePoint => (45.0, 42.0),
+            Self::Diffuse => (35.0, 62.0),
+            Self::Dramatic => (75.0, 38.0),
+        }
+    }
+
+    /// Per-rig exposure trim relative to `STUDIO_KEY_EXPOSURE / key_irradiance`, compensating for
+    /// broad wrap fill in diffuse tents vs. sparse dark stages.
+    pub(crate) fn exposure_scale(self) -> f32 {
+        match self {
+            Self::Dark | Self::Bright => 1.0,
+            Self::ThreePoint => 0.92,
+            Self::Diffuse => 0.78,
+            Self::Dramatic => 1.08,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Studio",
+            Self::Bright => "Bright Studio",
+            Self::ThreePoint => "3-Point Studio",
+            Self::Diffuse => "Diffuse Softbox",
+            Self::Dramatic => "Dramatic Studio",
         }
     }
 }
@@ -80,23 +161,131 @@ pub(crate) struct StudioKeys {
 /// The selected studio's generator parameters. A missing preset or bounce card is a bug,
 /// never another look.
 pub(crate) fn studio_params(set: StudioSet) -> StudioSceneParams {
-    let mut p = makepad_hdri_studio::presets::preset(STUDIO_PRESET).unwrap_or_else(|| panic!("the HDRI generator has no '{STUDIO_PRESET}' preset"));
-    if set == StudioSet::Bright {
-        p.studio.top = BRIGHT_STUDIO_TOP;
-        p.studio.horizon = BRIGHT_STUDIO_HORIZON;
-        p.studio.floor = BRIGHT_STUDIO_FLOOR;
-        let mut front = p.lights.iter().find(|light| light.name == "Bounce card")
-            .unwrap_or_else(|| panic!("the HDRI generator's '{STUDIO_PRESET}' preset has no 'Bounce card' for Bright Studio"))
-            .clone();
-        front.name = "Front scrim".to_string();
-        front.azimuth_deg = FRONT_SCRIM_AZIMUTH_DEG;
-        front.elevation_deg = FRONT_SCRIM_ELEVATION_DEG;
-        front.width_deg = FRONT_SCRIM_WIDTH_DEG;
-        front.height_deg = FRONT_SCRIM_HEIGHT_DEG;
-        front.intensity_ev = FRONT_SCRIM_INTENSITY_EV;
-        p.lights.push(front);
+    let rect = |name: &str, azimuth_deg, elevation_deg, width_deg, height_deg, intensity_ev, kelvin, corner, softness, hotspot| StudioLightParams {
+        name: name.to_string(),
+        shape: StudioLightShape::Rect,
+        azimuth_deg,
+        elevation_deg,
+        width_deg,
+        height_deg,
+        intensity_ev,
+        kelvin,
+        corner,
+        softness,
+        hotspot,
+        ..Default::default()
+    };
+    let scrim = |name: &str, azimuth_deg, elevation_deg, width_deg, height_deg, intensity_ev, kelvin, softness, source_size| StudioLightParams {
+        name: name.to_string(),
+        shape: StudioLightShape::Scrim,
+        azimuth_deg,
+        elevation_deg,
+        width_deg,
+        height_deg,
+        intensity_ev,
+        kelvin,
+        corner: 0.22,
+        softness,
+        scrim: Some(ScrimParams { source_size, frame: 0.0 }),
+        ..Default::default()
+    };
+    match set {
+        StudioSet::Dark => makepad_hdri_studio::presets::preset(STUDIO_PRESET)
+            .unwrap_or_else(|| panic!("the HDRI generator has no '{STUDIO_PRESET}' preset")),
+        StudioSet::Bright => {
+            let mut p = makepad_hdri_studio::presets::preset(STUDIO_PRESET)
+                .unwrap_or_else(|| panic!("the HDRI generator has no '{STUDIO_PRESET}' preset"));
+            p.studio.top = BRIGHT_STUDIO_TOP;
+            p.studio.horizon = BRIGHT_STUDIO_HORIZON;
+            p.studio.floor = BRIGHT_STUDIO_FLOOR;
+            let mut front = p.lights.iter().find(|light| light.name == "Bounce card")
+                .unwrap_or_else(|| panic!("the HDRI generator's '{STUDIO_PRESET}' preset has no 'Bounce card' for Bright Studio"))
+                .clone();
+            front.name = "Front scrim".to_string();
+            front.azimuth_deg = FRONT_SCRIM_AZIMUTH_DEG;
+            front.elevation_deg = FRONT_SCRIM_ELEVATION_DEG;
+            front.width_deg = FRONT_SCRIM_WIDTH_DEG;
+            front.height_deg = FRONT_SCRIM_HEIGHT_DEG;
+            front.intensity_ev = FRONT_SCRIM_INTENSITY_EV;
+            p.lights.push(front);
+            p
+        }
+        StudioSet::ThreePoint => StudioSceneParams {
+            seed: 31,
+            studio: StudioBackdropParams {
+                top: [0.065; 3],
+                horizon: [0.10; 3],
+                floor: [0.055; 3],
+                horizon_softness: 0.32,
+            },
+            lights: vec![
+                // Classic 45° front-left warm-neutral softbox key (~3:1 ratio over fill).
+                StudioLightParams { key: true, ..rect("Key", 225.0, 42.0, 50.0, 40.0, 5.0, 5400.0, 0.22, 0.4, 0.15) },
+                // Soft cool-balanced fill scrim on camera-right.
+                scrim("Fill scrim", 125.0, 24.0, 78.0, 56.0, 2.5, 6200.0, 0.45, 0.78),
+                // Crisp back-right rim kicker for silhouette separation.
+                rect("Rim kicker", 28.0, 36.0, 38.0, 24.0, 4.5, 6600.0, 0.25, 0.35, 0.1),
+                // Gentle overhead diffusion cloth for bevel & top-face gradients.
+                scrim("Overhead scrim", 0.0, 76.0, 88.0, 64.0, 1.5, 5800.0, 0.4, 0.72),
+                // Subtle front bounce card lifting deep underside shadows.
+                rect("Bounce card", 180.0, 6.0, 80.0, 22.0, 0.3, 5600.0, 0.3, 0.8, 0.0),
+            ],
+            ..Default::default()
+        },
+        StudioSet::Diffuse => StudioSceneParams {
+            seed: 42,
+            studio: StudioBackdropParams {
+                top: [0.22; 3],
+                horizon: [0.30; 3],
+                floor: [0.18; 3],
+                horizon_softness: 0.48,
+            },
+            lights: vec![
+                // Broad overhead light-tent diffusion canopy.
+                StudioLightParams { key: true, ..scrim("Overhead canopy", 215.0, 62.0, 110.0, 92.0, 3.8, 5800.0, 0.5, 0.9) },
+                // Wrap-around left/right/front/back cyclorama diffusion walls (~1.6:1 soft ratio).
+                scrim("Left softbox", 275.0, 24.0, 105.0, 65.0, 2.4, 5950.0, 0.55, 0.85),
+                scrim("Right softbox", 85.0, 24.0, 105.0, 65.0, 2.2, 5700.0, 0.55, 0.85),
+                scrim("Front diffusion", 180.0, 20.0, 112.0, 56.0, 1.9, 5800.0, 0.6, 0.88),
+                scrim("Back cyclorama", 0.0, 24.0, 116.0, 60.0, 2.1, 6000.0, 0.6, 0.9),
+            ],
+            ..Default::default()
+        },
+        StudioSet::Dramatic => StudioSceneParams {
+            seed: 57,
+            studio: StudioBackdropParams {
+                top: [0.008; 3],
+                horizon: [0.014; 3],
+                floor: [0.006; 3],
+                horizon_softness: 0.2,
+            },
+            lights: vec![
+                // Focused warm-neutral key disc carving crisp sculptural shadows.
+                StudioLightParams {
+                    key: true,
+                    name: "Hero key".to_string(),
+                    shape: StudioLightShape::Disc,
+                    azimuth_deg: 255.0,
+                    elevation_deg: 38.0,
+                    width_deg: 24.0,
+                    height_deg: 24.0,
+                    intensity_ev: 6.2,
+                    kelvin: 5000.0,
+                    corner: 0.0,
+                    softness: 0.22,
+                    hotspot: 0.35,
+                    ..Default::default()
+                },
+                // Razor cool rim strip carving the dark silhouette edge.
+                rect("Cool rim", 32.0, 28.0, 12.0, 70.0, 4.8, 7600.0, 0.15, 0.25, 0.0),
+                // Subtle cool kicker on the opposite back edge.
+                rect("Left kicker", 318.0, 18.0, 8.0, 55.0, 2.6, 7000.0, 0.1, 0.25, 0.0),
+                // Very low front-right bounce keeping shadow detail legible without washing contrast.
+                rect("Low bounce", 140.0, 8.0, 65.0, 22.0, -0.2, 5600.0, 0.3, 0.85, 0.0),
+            ],
+            ..Default::default()
+        },
     }
-    p
 }
 
 /// The studio, baked at the generator's width for a named environment, its rows spread by
@@ -110,12 +299,9 @@ const STUDIO_KEY_TURN_DEG: f32 = 70.0;
 /// Height above the horizon: low enough to show the shadow beside the foot.
 const STUDIO_KEY_ELEVATION_DEG: f32 = 52.0;
 
-/// The direction toward the studio key (render frame, Y up): above and to
-/// the left of the camera, so it turns with every orbit and its shadow
-/// stays visible beside the part. From under the bed plane it hangs under the
-/// plane as it hangs over it from above: on the camera's side, lighting the
-/// print's plate-facing side the view shows then.
-pub(crate) fn studio_key_dir(camera: &Camera) -> Vec3f {
+/// The direction toward the studio key (render frame, Y up) for `set`, with an optional
+/// horizontal user rotation (`extra_turn_deg`) around the vertical axis.
+pub(crate) fn studio_key_dir_for(camera: &Camera, set: StudioSet, extra_turn_deg: f32) -> Vec3f {
     let back = to_render(camera.eye) - to_render(camera.target);
     // toward the camera, level; a view straight down keeps its up as "back"
     let mut level = vec3(back.x, 0.0, back.z);
@@ -127,11 +313,19 @@ pub(crate) fn studio_key_dir(camera: &Camera) -> Vec3f {
         level = vec3(0.0, 0.0, 1.0);
     }
     let level = level.normalize();
-    let (st, ct) = STUDIO_KEY_TURN_DEG.to_radians().sin_cos();
+    let (base_turn, base_el) = set.key_placement();
+    let (st, ct) = (base_turn + extra_turn_deg).to_radians().sin_cos();
     let turned = vec3(level.x * ct - level.z * st, 0.0, level.x * st + level.z * ct);
-    let (se, ce) = STUDIO_KEY_ELEVATION_DEG.to_radians().sin_cos();
+    let (se, ce) = base_el.to_radians().sin_cos();
     let se = if camera.under_bed() { -se } else { se };
     vec3(turned.x * ce, se, turned.z * ce).normalize()
+}
+
+/// The direction toward the default dark studio key (render frame, Y up): above and to
+/// the left of the camera, so it turns with every orbit and its shadow stays visible beside
+/// the part.
+pub(crate) fn studio_key_dir(camera: &Camera) -> Vec3f {
+    studio_key_dir_for(camera, StudioSet::Dark, 0.0)
 }
 
 /// The turn (`Ibl::rotation_deg`) that puts the map's own key, `map_key` in the map's frame,
@@ -146,17 +340,16 @@ fn studio_turn_deg(key: Vec3f, map_key: Option<Vec3f>) -> f32 {
 }
 
 /// Where the traced studio's map hangs: world directions (Fab's frame, Z up) into the baked map's
-/// own frame, turned as the realtime studio turns it (`studio_turn_deg`) and at its strength
-/// (`Ibl::intensity` 1), so the map's key sits where the realtime key light hangs.
-pub(crate) fn studio_trace_frame(camera: &Camera, map_key: Option<EnvSun>) -> makepad_raytrace::EnvironmentFrame {
-    let turn = studio_turn_deg(studio_key_dir(camera), map_key.map(|k| k.dir));
+/// own frame, turned for `set` and `extra_turn_deg` at `Ibl::intensity = 1.0`.
+pub(crate) fn studio_trace_frame_for(camera: &Camera, set: StudioSet, map_key: Option<EnvSun>, extra_turn_deg: f32) -> makepad_raytrace::EnvironmentFrame {
+    let turn = studio_turn_deg(studio_key_dir_for(camera, set, extra_turn_deg), map_key.map(|k| k.dir));
     let to_map = |d: Vec3f| makepad_render::env_map::rotate_y(to_render(d), -turn);
     let (x, y, z) = (to_map(vec3(1.0, 0.0, 0.0)), to_map(vec3(0.0, 1.0, 0.0)), to_map(vec3(0.0, 0.0, 1.0)));
     makepad_raytrace::EnvironmentFrame { world_to_map: [vec3(x.x, y.x, z.x), vec3(x.y, y.y, z.y), vec3(x.z, y.z, z.z)], strength: 1.0 }
 }
 
-fn studio_world(world: &mut World, camera: &Camera, set: StudioSet, studio: Option<StudioKeys>, map_key: Option<EnvSun>) {
-    let key = studio_key_dir(camera);
+fn studio_world(world: &mut World, camera: &Camera, set: StudioSet, extra_turn_deg: f32, studio: Option<StudioKeys>, map_key: Option<EnvSun>) {
+    let key = studio_key_dir_for(camera, set, extra_turn_deg);
     world.environment = Environment {
         // The composite paints the viewport's own backdrop over every pixel the plate
         // leaves; the renderer clears to a plain colour under it.
@@ -187,18 +380,18 @@ pub(crate) fn haze_density(amount: f32) -> f32 {
     amount.clamp(0.0, 1.0) * MAX_HAZE_DENSITY
 }
 
-/// The frame's world. `studio`: the selected studio's keys once it is baked and registered (no
-/// environment before). `map_key`: the studio map's own key (in the map's frame), once the
-/// renderer has prepared it (`Renderer::ibl_sun`), which the studio turns with the camera
-/// at the map's own strength.
-pub(crate) fn stage_world(state: &AppState, camera: &Camera, studio: Option<StudioKeys>, map_key: Option<EnvSun>) -> World {
+/// The frame's world for `pane`. `studio`: the selected studio's keys once it is baked and
+/// registered (no environment before). `map_key`: the studio map's own key (in the map's frame),
+/// which the studio turns with the camera (and Product mode's rig rotation) at the map's strength.
+pub(crate) fn stage_world_for(state: &AppState, pane: PaneId, camera: &Camera, studio: Option<StudioKeys>, map_key: Option<EnvSun>) -> World {
     let mut world = World::new();
     world.camera.target = to_render(camera.target);
     world.camera.distance = camera.distance().max(0.5);
     world.camera.fov = camera.fov_y_deg.clamp(20.0, 120.0);
 
-    if let Some(set) = StudioSet::from_lighting(state.view.lighting_for(&state.ui)) {
-        studio_world(&mut world, camera, set, studio, map_key);
+    if let Some(set) = StudioSet::active(state, pane) {
+        let extra = StudioSet::extra_turn_deg(state, pane);
+        studio_world(&mut world, camera, set, extra, studio, map_key);
         world.mark_render_dirty();
         return world;
     }
@@ -229,6 +422,11 @@ pub(crate) fn stage_world(state: &AppState, camera: &Camera, studio: Option<Stud
     };
     world.mark_render_dirty();
     world
+}
+
+#[cfg(test)]
+pub(crate) fn stage_world(state: &AppState, camera: &Camera, studio: Option<StudioKeys>, map_key: Option<EnvSun>) -> World {
+    stage_world_for(state, PaneId::PLATE_ZERO, camera, studio, map_key)
 }
 
 #[cfg(test)]
@@ -424,5 +622,70 @@ mod tests {
             let d = (a - b).sin().abs();
             assert!(d < 0.01 && (a - b).cos() > 0.0, "{map_key:?} turned to {turned:?}, key {key:?}");
         }
+    }
+
+    #[test]
+    fn product_shot_light_rigs_have_valid_keys_and_rotate_around_camera() {
+        use makepad_render::env_map::{dir_from_az_el, rotate_y};
+
+        for set in StudioSet::ALL {
+            let params = studio_params(set);
+            let env = makepad_hdri_studio::StudioEnv::new(&params);
+            let sun = env.sun().unwrap_or_else(|| panic!("{set:?} must produce a metered key sun"));
+            assert!(sun.radiance.length() > 0.0, "{set:?} key radiance must be positive");
+            let key_light = params.lights.iter().find(|l| l.key).unwrap_or_else(|| panic!("{set:?} must mark a key light"));
+            let (expected_turn, expected_el) = set.key_placement();
+            assert!(
+                ((key_light.azimuth_deg - 180.0) - expected_turn).abs() < 0.5,
+                "{set:?} key azimuth {} must match key_placement turn {}",
+                key_light.azimuth_deg, expected_turn
+            );
+            assert!(
+                (key_light.elevation_deg - expected_el).abs() < 0.5,
+                "{set:?} key elevation {} must match key_placement elevation {}",
+                key_light.elevation_deg, expected_el
+            );
+        }
+
+        // Default Product mode resolves ThreePoint rig, and extra rotation turns both the key and trace frame.
+        let mut state = AppState::default();
+        state.apply_core(&ShellAction::SetPlateMode(PlateMode::Product));
+        assert_eq!(StudioSet::active(&state, PaneId::PRIMARY), Some(StudioSet::ThreePoint));
+
+        let cam = Camera::default();
+        let params = studio_params(StudioSet::ThreePoint);
+        let key_light = params.lights.iter().find(|l| l.key).unwrap();
+        let map_sun = EnvSun {
+            dir: dir_from_az_el(key_light.azimuth_deg, key_light.elevation_deg),
+            radiance: vec3(10.0, 10.0, 10.0),
+            cos_radius: 0.9,
+            facing: 0.9,
+            cos_cover: 0.9,
+        };
+        let dir0 = studio_key_dir_for(&cam, StudioSet::ThreePoint, 0.0);
+        let dir90 = studio_key_dir_for(&cam, StudioSet::ThreePoint, 90.0);
+        let horiz_dot = dir0.x * dir90.x + dir0.z * dir90.z;
+        assert!(horiz_dot.abs() < 1e-4, "90° rig rotation must turn key horizontally by 90°: dot={horiz_dot}");
+
+        let frame0 = studio_trace_frame_for(&cam, StudioSet::ThreePoint, Some(map_sun), 0.0);
+        let frame90 = studio_trace_frame_for(&cam, StudioSet::ThreePoint, Some(map_sun), 90.0);
+        assert_ne!(frame0, frame90, "90° rig rotation must update traced environment frame");
+
+        // Verify ThreePoint bounce card sits behind camera at 0° rotation.
+        let bounce = params.lights.iter().find(|l| l.name == "Bounce card").unwrap();
+        let turn = studio_turn_deg(dir0, Some(map_sun.dir));
+        let world_bounce = rotate_y(dir_from_az_el(bounce.azimuth_deg, bounce.elevation_deg), turn);
+        let back = to_render(cam.eye) - to_render(cam.target);
+        let back_lvl = vec3(back.x, 0.0, back.z).normalize();
+        let bounce_lvl = vec3(world_bounce.x, 0.0, world_bounce.z).normalize();
+        assert!(bounce_lvl.dot(back_lvl) > 0.95, "3-point bounce card must face from behind camera");
+
+        // Switching to Daylight disables studio HDRI and enables physical sky.
+        let mut ps = state.view.product_shot;
+        ps.rig = LightRig::Daylight;
+        state.apply_core(&ShellAction::SetProductShot(ps));
+        assert_eq!(StudioSet::active(&state, PaneId::PRIMARY), None);
+        let world = stage_world_for(&state, PaneId::PRIMARY, &cam, None, None);
+        assert!(world.sky.is_some(), "Daylight product rig must use physical sky");
     }
 }

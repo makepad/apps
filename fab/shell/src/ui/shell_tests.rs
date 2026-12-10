@@ -42,7 +42,10 @@
             }));
             cx.init_cx_os();
             let root = cx.with_vm(|vm| {
-                makepad_widgets_core::script_mod_with(vm, WindowFamilies::default(), &[makepad_widgets_fab::fab_mod]);
+                makepad_widgets_core::script_mod_with(vm, WindowFamilies::default(), &[
+                    makepad_widgets_fab::fab_mod,
+                    makepad_widgets_rich_text::rich_text_mod,
+                ]);
                 crate::theme::script_mod(vm);
                 create(vm)
             });
@@ -269,7 +272,7 @@
                 check("FabIconToggle.draw_bg", &[("color", clear), ("color_hover", hover), ("color_down", down), ("color_focus", clear), ("color_active", selected)]);
                 check("FabIconToggle.draw_text", &[("color", body), ("color_hover", outer_hover), ("color_down", outer_down), ("color_focus", outer_hover), ("color_active", body)]);
                 check("FabIconToggle.draw_icon", &toggle_icon);
-                for path in ["FabStage.primary.view_flyout.options_card.sec_display.body.display_grid.o_rails",
+                for path in ["FabStage.primary.view_flyout.options_card.sec_display.body.display_grid.o_xray",
                              "FabStage.primary.render_row.modes_row.tests_group.tests_toggle"] {
                     check(&format!("{path}.draw_icon"), &toggle_icon);
                     check(&format!("{path}.draw_text"), &toggle_label);
@@ -1175,21 +1178,18 @@
         assert!(rows.iter().any(|row| row.label == "3D" && row.current), "active editor is marked current");
 
         let mut probe = state.ui.workspaces.clone();
-        // Tool rails remain toggleable via View options' ToolRailsAsked action and workspace_tool.
-        act(&mut cx, &mut shell, &mut state, vec![Box::new(crate::ui::stage::ToolRailsAsked(plate))]);
-        assert!(!state.ui.workspaces.instance_state(plate).tools, "ToolRailsAsked folds the Plate shelf");
+        // The 3D editor's tool rail cannot be hidden via View options or workspace_tool.
+        let vp = shell.view.dock(&cx, ids!(main.dock)).item(plate.tab());
+        assert!(vp.widget(&cx, ids!(view_flyout.options_card.sec_display.body.display_grid.o_rails)).is_empty(),
+            "View options omits the Tool rails toggle");
+        assert!(vp.view(&cx, ids!(model_ui.left)).visible(), "3D tool rail stays visible");
 
         let mut mode = state.ui.plate_mode;
         let edit = |ws: &mut Workspaces, mode: &mut PlateMode, text: String| workspace_tool::run(&text, ws, mode, &|_| true);
-        let edits = edit(&mut probe, &mut mode, format!("region({plate_area}, tools: off)")).expect("the statement folds the Plate shelf");
-        assert!(matches!(edits.as_slice(), [workspace_tool::WsEdit::List(ListOp::Region { instance, tools: Some(false), left: None })] if *instance == plate));
-        assert_eq!(probe.instance_state(plate), state.ui.workspaces.instance_state(plate), "the statement and View options change the same instance");
-        let read = workspace_tool::describe(&probe, mode, &[], false, &|_| true);
-        assert!(read.contains(&format!("area: {plate_area} editors: [\"3D\"] front: \"3D\" tools: off")), "the read shows the 3D shelf: {read}");
-        let error = edit(&mut probe, &mut mode, format!("region({plate_area}, side: left)")).expect_err("the Plate shelf stays in place");
-        assert!(error.contains("3D has a fixed tool shelf"), "{error}");
+        let error = edit(&mut probe, &mut mode, format!("region({plate_area}, tools: off)")).expect_err("the 3D tool rail cannot be folded");
+        assert!(error.contains("3D has no foldable tool shelf"), "{error}");
         let error = edit(&mut probe, &mut mode, format!("region({mechanics_area}, tools: off)")).expect_err("the Analysis panel has no shelf");
-        assert!(error.contains("Analysis has no tool shelf") && error.contains("Plate and Schematic"), "{error}");
+        assert!(error.contains("Analysis has no foldable tool shelf") && error.contains("Schematic"), "{error}");
         let schematic = of_origin(&state, Origin::Schematic);
         let sheet_area = area_of(&probe.get(schematic).unwrap().tree, Editor::Circuit).0;
         edit(&mut probe, &mut mode, format!("switch(\"Schematic\") region({sheet_area}, side: left) region({sheet_area}, tools: off)"))
@@ -1572,27 +1572,40 @@
             let shell = test.root.borrow::<FabShell>().unwrap();
             shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Viewport.tab())
         };
-        let pm = vp.view(&test.cx, ids!(render_row.print_modes));
-        assert!(pm.visible(), "print_modes is visible in Print workflow");
-        let group = pm.area().rect(&test.cx);
-        let plate = pm.radio_button(&test.cx, ids!(pm_plate)).area().rect(&test.cx);
-        let tests = pm.radio_button(&test.cx, ids!(pm_tests)).area().rect(&test.cx);
-        let monitor = pm.radio_button(&test.cx, ids!(pm_monitor)).area().rect(&test.cx);
-        let mech = pm.radio_button(&test.cx, ids!(pm_mechanics)).area().rect(&test.cx);
+        let mg = vp.view(&test.cx, ids!(render_row.modes_row.mode_group));
+        assert!(mg.visible(), "mode_group is visible in 3D toolbar");
+        let sub = mg.view(&test.cx, ids!(branch_print.sub));
+        assert!(sub.visible(), "Print sub-button-group expands in Print workflow");
+        let group = mg.area().rect(&test.cx);
+        let sub_rect = sub.area().rect(&test.cx);
+        let design = mg.radio_button(&test.cx, ids!(m_design)).area().rect(&test.cx);
+        let prod = mg.radio_button(&test.cx, ids!(branch_product.m_product)).area().rect(&test.cx);
+        let plate = sub.radio_button(&test.cx, ids!(pm_plate)).area().rect(&test.cx);
+        let tests = sub.radio_button(&test.cx, ids!(pm_tests)).area().rect(&test.cx);
+        let monitor = sub.radio_button(&test.cx, ids!(pm_monitor)).area().rect(&test.cx);
+        let mech = sub.radio_button(&test.cx, ids!(pm_mechanics)).area().rect(&test.cx);
 
-        assert!((group.size.y - 24.0).abs() < 0.5, "print_modes total height matches 24pt toolbar controls: {group:?}");
+        assert!((group.size.y - 24.0).abs() < 0.5, "mode_group total height matches 24pt toolbar controls: {group:?}");
+        assert!((sub_rect.size.y - 20.0).abs() < 0.5, "nested sub-group fits flush at 20pt inner height: {sub_rect:?}");
+        assert!((design.pos.x - group.pos.x - 2.0).abs() < 0.5, "outer left padding should be 2pt (group={group:?}, design={design:?})");
+        assert!(((group.pos.x + group.size.x) - (prod.pos.x + prod.size.x) - 2.0).abs() < 0.5, "outer right padding should be 2pt (group={group:?}, prod={prod:?})");
         for (name, r) in [("Plate", plate), ("Test prints", tests), ("Monitor", monitor), ("Mechanics", mech)] {
-            assert!((r.size.y - 20.0).abs() < 0.5, "{name} height should be 20pt: {r:?}");
-            assert!((r.pos.y - group.pos.y - 2.0).abs() < 0.5, "{name} top padding should be 2pt (group={group:?}, item={r:?})");
-            assert!(((group.pos.y + group.size.y) - (r.pos.y + r.size.y) - 2.0).abs() < 0.5,
-                "{name} bottom padding should be 2pt (group={group:?}, item={r:?})");
+            assert!((r.size.y - 18.0).abs() < 0.5, "{name} sub-item height should be 18pt: {r:?}");
+            assert!((r.pos.y - sub_rect.pos.y - 1.0).abs() < 0.5, "{name} sub top padding should be 1pt (sub={sub_rect:?}, item={r:?})");
+            assert!(((sub_rect.pos.y + sub_rect.size.y) - (r.pos.y + r.size.y) - 1.0).abs() < 0.5,
+                "{name} sub bottom padding should be 1pt (sub={sub_rect:?}, item={r:?})");
         }
-        let left_pad = plate.pos.x - group.pos.x;
-        let right_pad = (group.pos.x + group.size.x) - (mech.pos.x + mech.size.x);
-        assert!((left_pad - 2.0).abs() < 0.5, "left padding should be 2pt, got {left_pad}");
-        assert!((right_pad - 2.0).abs() < 0.5, "right padding should be 2pt, got {right_pad}");
+        let sub_left_pad = plate.pos.x - sub_rect.pos.x;
+        let sub_right_pad = (sub_rect.pos.x + sub_rect.size.x) - (mech.pos.x + mech.size.x);
+        assert!((sub_left_pad - 2.0).abs() < 0.5, "sub-group left padding should be 2pt, got {sub_left_pad}");
+        assert!((sub_right_pad - 2.0).abs() < 0.5, "sub-group right padding should be 2pt, got {sub_right_pad}");
         let mech_gap = mech.pos.x - (monitor.pos.x + monitor.size.x);
         assert!((mech_gap - 1.0).abs() < 0.5, "Mechanics spacing should match sibling 1pt gap, got {mech_gap}");
+
+        // Standalone Product editor is retired in favor of the 3D editor's Product mode.
+        assert!(Editor::Device.retired(), "Editor::Device is retired");
+        assert!(crate::ui::editors::MENU.iter().all(|(_, list)| !list.contains(&Editor::Device)),
+            "area menu offers only the unified 3D editor, not a separate Product editor");
 
         // Force panel wrapped button group fits its items cleanly with symmetric 2pt padding.
         let mut force_test = PartTest::new(|vm| {
@@ -1611,4 +1624,126 @@
             "Force group right pad = 2pt without trailing empty fill (fg={fg:?}, last={last:?})");
         assert!((first.pos.y - fg.pos.y - 2.0).abs() < 0.5, "Force group top pad = 2pt");
         assert!(((fg.pos.y + fg.size.y) - (first.pos.y + first.size.y) - 2.0).abs() < 0.5, "Force group bottom pad = 2pt");
+    }
+
+    #[test]
+    fn ai_editor_docks_as_native_tab_and_keeps_panel_resident() {
+        assert!(!Editor::Ai.retired(), "Editor::Ai is an active dock editor");
+        assert!(
+            crate::ui::editors::MENU.iter().any(|(group, list)| *group == "Assistant" && list.contains(&Editor::Ai)),
+            "area menu offers Editor::Ai under Assistant"
+        );
+
+        let mut test = PartTest::new(|vm| {
+            register_families(vm);
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabShell{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            assert!(!s.ui.ai_shown() && !s.ui.ai_visible(), "fresh Design workspace starts without AI docked");
+        }
+        test.draw_sized(dvec2(1600.0, 900.0));
+        test.draw_sized(dvec2(1600.0, 900.0));
+
+        // Open AI as a docked editor via ToggleAi.
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::ToggleAi));
+        {
+            let s = test.state.borrow();
+            assert!(s.ui.ai_shown() && s.ui.ai_visible(), "ToggleAi docks Editor::Ai into the active workspace");
+        }
+        test.draw_sized(dvec2(1600.0, 900.0));
+        test.draw_sized(dvec2(1600.0, 900.0));
+
+        assert!(test.state.borrow().ui.on_screen(Editor::Ai), "Editor::Ai is on screen in the Dock");
+        let (ai_body_uid, chat_uid) = {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let dock = shell.view.dock(&test.cx, ids!(main.dock));
+            let body = dock.item(Editor::Ai.tab());
+            assert!(!body.is_empty(), "FabAiPanel instantiated in Dock");
+            let rect = body.area().rect(&test.cx);
+            assert!(
+                rect.size.x >= 350.0 && rect.size.y >= 800.0,
+                "docked AI editor spans full-height right edge at ~380pt width: {rect:?}"
+            );
+
+            // Fab's native FabEditorBar is shown with toolbar controls.
+            let bar = body.widget(&test.cx, ids!(editor_bar));
+            assert!(!bar.is_empty() && bar.visible(), "FabEditorBar is visible");
+            let bar_rect = bar.area().rect(&test.cx);
+            assert!(bar_rect.size.x >= 350.0 && bar_rect.size.y >= 24.0, "FabEditorBar has valid toolbar rect: {bar_rect:?}");
+            assert!(body.widget(&test.cx, ids!(editor_bar.status_dot)).visible(), "status dot is visible");
+            assert!(body.widget(&test.cx, ids!(editor_bar.model_btn)).visible(), "model dropdown is visible");
+            assert!(body.radio_button(&test.cx, ids!(editor_bar.follow_ai)).visible(), "Follow AI toggle is visible");
+            assert!(body.button(&test.cx, ids!(editor_bar.new_chat)).visible(), "new conversation button is visible");
+
+            // Embedded AiChatPanel's non-Fab header and divider stay hidden.
+            let chat = body.widget(&test.cx, ids!(chat));
+            assert!(!chat.is_empty(), "embedded AiChatPanel exists");
+            assert!(!chat.view(&test.cx, ids!(header)).visible(), "legacy AiChatPanel header must be hidden");
+            assert!(!chat.widget(&test.cx, ids!(header_rule)).visible(), "legacy AiChatPanel header rule must be hidden");
+
+            // FabAreaNotches equips the AI dock area with a toolbar-aligned editor selector chip
+            // (Place::Tool inside FabEditorBar, not a corner notch) and the maximize icon button.
+            assert!(
+                crate::ui::area_notch::in_toolbar(Editor::Ai.kind()),
+                "AI editor selector must render inside FabEditorBar's toolbar slot"
+            );
+            let nubs = shell.view.widget(&test.cx, ids!(area_nubs));
+            assert!(
+                nubs.borrow::<crate::ui::area_notch::FabAreaNotches>()
+                    .unwrap()
+                    .max_button_rect(&test.cx, Editor::Ai.tab())
+                    .is_some(),
+                "docked AI tab bar renders Maximize icon button"
+            );
+
+            (body.widget_uid(), chat.widget_uid())
+        };
+
+        // FabShell::ai_panel resolves the exact same embedded AiChatPanel instance.
+        let resolved_uid = {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            shell.ai_panel(&mut test.cx).expect("ai_panel resolves").widget_uid()
+        };
+        assert_eq!(resolved_uid, chat_uid, "FabShell::ai_panel returns the docked AiChatPanel");
+
+        // Follow AI toolbar pill reflects AppState::ui.follow_ai.
+        test.state.borrow_mut().apply_core(&ShellAction::FollowAi(true));
+        test.draw_sized(dvec2(1600.0, 900.0));
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let body = shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Ai.tab());
+            assert!(body.radio_button(&test.cx, ids!(editor_bar.follow_ai)).active(&test.cx), "Follow pill reflects follow_ai=true");
+        }
+
+        // ToggleAi closes the AI tab while keeping the FabAiPanel widget resident in Dock.items.
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::ToggleAi));
+        assert!(!test.state.borrow().ui.ai_shown() && !test.state.borrow().ui.ai_visible());
+        test.draw_sized(dvec2(1600.0, 900.0));
+        assert!(!test.state.borrow().ui.on_screen(Editor::Ai), "Editor::Ai is off screen after closing");
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let dock = shell.view.dock(&test.cx, ids!(main.dock));
+            assert!(dock.item(Editor::Ai.tab()).is_empty(), "closed AI tab is absent from active dock_items");
+            let dormant_uid = dock
+                .borrow_mut()
+                .and_then(|mut d| d.items().get(&Editor::Ai.tab()).map(|(_, b)| b.widget_uid()))
+                .expect("FabAiPanel remains in Dock.items while closed");
+            assert_eq!(dormant_uid, ai_body_uid, "FabAiPanel stays resident across tab close");
+            let chat = shell.ai_panel(&mut test.cx).expect("ai_panel remains reachable while closed");
+            assert_eq!(chat.widget_uid(), chat_uid, "AiChatPanel stays resident across tab close");
+        }
+
+        // Reopening reuses the exact same resident FabAiPanel instance.
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::ShowAi(true)));
+        test.draw_sized(dvec2(1600.0, 900.0));
+        assert!(test.state.borrow().ui.on_screen(Editor::Ai));
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let body = shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Ai.tab());
+            assert_eq!(body.widget_uid(), ai_body_uid, "reopening Editor::Ai reuses the resident FabAiPanel");
+        }
     }

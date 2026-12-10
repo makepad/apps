@@ -201,11 +201,103 @@ struct ProductInputs {
     parts: Arc<[MeshPart]>,
     pipes: Option<Arc<[PipeGlow]>>,
     bed: Option<BedFace>,
+    /// Procedural studio floor when in Product mode without a visible build plate.
+    studio_floor: Option<(StudioFloor, LightRig)>,
     /// Each scene board's plate pose (scene mm to plate mm, by board index), as BoardLayer
     /// placed it.
     board_poses: Option<Vec<Mat4f>>,
     fields_not_traced: bool,
     live: LivePublication,
+}
+
+fn active_studio_floor(state: &AppState) -> Option<(StudioFloor, LightRig)> {
+    if !state.product_mode() || BedFace::element(state).is_some() {
+        return None;
+    }
+    let ps = state.view.product_shot;
+    (ps.floor != StudioFloor::None).then_some((ps.floor, ps.rig))
+}
+
+fn studio_floor_material(floor: StudioFloor, rig: LightRig) -> Material {
+    match floor {
+        StudioFloor::Matte => Material {
+            albedo: match rig {
+                LightRig::Diffuse => [0.66, 0.66, 0.67],
+                LightRig::ThreePoint => [0.24, 0.245, 0.26],
+                LightRig::Studio => [0.12, 0.125, 0.135],
+                LightRig::Dramatic => [0.06, 0.062, 0.07],
+                LightRig::Daylight => [0.38, 0.37, 0.35],
+            },
+            roughness: 0.78,
+            metal: 0.0,
+            ..Default::default()
+        },
+        StudioFloor::Reflective => Material {
+            albedo: match rig {
+                LightRig::Diffuse => [0.55, 0.56, 0.58],
+                LightRig::ThreePoint => [0.16, 0.165, 0.18],
+                LightRig::Studio => [0.07, 0.075, 0.085],
+                LightRig::Dramatic => [0.035, 0.038, 0.045],
+                LightRig::Daylight => [0.26, 0.26, 0.27],
+            },
+            roughness: 0.14,
+            metal: 0.04,
+            ior: 1.5,
+            ..Default::default()
+        },
+        StudioFloor::None => Material::default(),
+    }
+}
+
+/// Horizontal centre and lowest Z across traced parts / scene bounds, in Z-up metres.
+fn studio_floor_bounds(inputs: &ProductInputs) -> ([f32; 2], f32, f32) {
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for part in inputs.parts.iter() {
+        for &(batch, first, count) in &inputs.scene.elements[part.element.index()].ranges {
+            if count == 0 { continue; }
+            let mesh = &inputs.scene.batches[batch as usize];
+            for &index in &mesh.indices[first as usize..(first + count) as usize] {
+                let v = &mesh.vertices[index as usize * VERTEX_STRIDE..];
+                let p = part.pose.transform_vec4(vec4(v[0], v[1], v[2], 1.0));
+                lo[0] = lo[0].min(p.x);
+                lo[1] = lo[1].min(p.y);
+                lo[2] = lo[2].min(p.z);
+                hi[0] = hi[0].max(p.x);
+                hi[1] = hi[1].max(p.y);
+                hi[2] = hi[2].max(p.z);
+            }
+        }
+    }
+    if !lo[2].is_finite() && !aabb_is_empty(&inputs.scene.bounds) {
+        let b = inputs.scene.bounds;
+        lo = [b.min.x, b.min.y, b.min.z];
+        hi = [b.max.x, b.max.y, b.max.z];
+    }
+    if !lo[2].is_finite() {
+        return ([0.0, 0.0], 0.0, 2.0);
+    }
+    let center = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1])];
+    let span = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(0.25) * 8.0;
+    (center, lo[2] - 0.00015, span)
+}
+
+/// Build the path-tracer camera for `camera` and `dof` (thin-lens aperture when `dof.enabled`).
+pub(super) fn trace_camera_for(camera: &Camera, dof: DofSettings) -> TraceCamera {
+    let dof = dof.clamped();
+    TraceCamera {
+        pos: camera.eye,
+        target: camera.target,
+        up: camera.up,
+        fov_y: camera.fov_y_deg.to_radians(),
+        focal_mm: dof.focal_mm,
+        f_stop: dof.trace_f_stop(),
+        focus_dist: dof.focus_distance(camera.distance()),
+        bokeh_scale: dof.bokeh_scale,
+        blades: dof.blades,
+        ortho_height: camera.ortho.then_some(camera.ortho_height.max(0.001)),
+        ..Default::default()
+    }
 }
 
 impl ProductInputs {
@@ -230,6 +322,12 @@ impl ProductInputs {
             Some(bed) => {
                 key.word(bed.0 as u64 + 1);
                 key.floats(&scene_pose_under(state, poses, bed).v);
+            }
+            None => key.word(0),
+        }
+        match active_studio_floor(state) {
+            Some((floor, rig)) => {
+                key.word(1 + floor as u64 * 16 + rig as u64);
             }
             None => key.word(0),
         }
@@ -262,6 +360,7 @@ impl ProductInputs {
             parts,
             pipes: pipes.cloned(),
             bed: BedFace::of_under(state, poses),
+            studio_floor: active_studio_floor(state),
             board_poses: board_poses.map(<[Mat4f]>::to_vec),
             fields_not_traced,
             live: LivePublication::default(),
@@ -508,6 +607,27 @@ impl ProductScene {
                     VERTEX_STRIDE, &bed.pose, 1.0, bed.material.clone(), reuse_material, None)?;
                 reuse_material = true;
             }
+        } else if let Some((floor, rig)) = inputs.studio_floor {
+            let ([cx, cy], z, half) = studio_floor_bounds(inputs);
+            let mut vertices = Vec::with_capacity(4 * VERTEX_STRIDE);
+            for [x, y] in [
+                [cx - half, cy - half],
+                [cx + half, cy - half],
+                [cx + half, cy + half],
+                [cx - half, cy + half],
+            ] {
+                // VERTEX_STRIDE floats: pos[3], pad, normal[3], ...
+                let mut v = [0.0f32; VERTEX_STRIDE];
+                v[0] = x;
+                v[1] = y;
+                v[2] = z;
+                v[4] = 0.0;
+                v[5] = 0.0;
+                v[6] = 1.0;
+                vertices.extend_from_slice(&v);
+            }
+            let indices = [0u32, 1, 2, 0, 2, 3];
+            visit(&vertices, &indices, VERTEX_STRIDE, &Mat4f::identity(), 1.0, studio_floor_material(floor, rig), false, None)?;
         }
         // Once a pack: each knob's turn, which its shaft takes as the raster's does.
         let knob_turns = inputs.live.knobs.as_ref().map_or_else(Vec::new, |(turned, index)| knob_angles(turned, index.knobs()));
@@ -754,6 +874,8 @@ pub(super) struct TracedPane {
     anchor_list: DrawList,
     anchor_texture: Texture,
     pub(super) stale: bool,
+    /// Display-only settings (exposure, white balance, contrast, denoise) changed since the last draw.
+    display_dirty: bool,
     lights: Option<Option<u64>>,
     sent_gains: Vec<f32>,
     gain_white: Option<u32>,
@@ -796,13 +918,23 @@ impl TracedPane {
             anchor_texture: Texture::new_with_format(cx, TextureFormat::RenderBGRAu8 {
                 size: TextureSize::Fixed { width: 1, height: 1 }, initial: true,
             }),
-            stale: true, lights: None, sent_gains: Vec::new(), gain_white: None,
+            stale: true, display_dirty: false, lights: None, sent_gains: Vec::new(), gain_white: None,
             observed_lights: None, gain_frames: Default::default(), gain_log_at: None,
             logged_uploads: 0, rate_log: None, traced_frames: 0, busy_frames: 0, acted: false, max_latency_frames: 0, chip_at: f64::NEG_INFINITY, chip_timer: None, last_draw: None, recorded_at: None,
         }
     }
 
     pub(super) fn texture(&self) -> Option<&Texture> { self.tracer.view_texture() }
+
+    /// Distance in metres along the camera forward axis to the first traced surface at normalized
+    /// viewport coordinates `(u, v)` in `[0, 1]`.
+    pub(super) fn focus_distance_at_uv(&self, u: f32, v: f32) -> Option<f32> {
+        let (w, h) = self.size;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        self.tracer.focus_distance_at(u.clamp(0.0, 1.0) * w as f32, v.clamp(0.0, 1.0) * h as f32)
+    }
 
     /// Every 2 s while it traces, where a trace's time goes: samples a second, the frames this
     /// pane traced in and the tracer's own a second, the share of them traced while busy
@@ -844,6 +976,7 @@ impl TracedPane {
         s.white_balance = white_balance;
         s.curve = curve;
         self.tracer.set_settings(s);
+        self.display_dirty = true;
     }
 
     pub(super) fn live_changed(&self, cx: &Cx, product: Option<&ProductSceneCache>) -> bool {
@@ -905,27 +1038,40 @@ impl TracedPane {
     /// `environment`: the map that lights the scene in place of the sky and sun (the studio's,
     /// turned as the realtime studio turns it), if any.
     pub(super) fn draw(&mut self, cx: &mut Cx2d, state: &mut AppState, pane: PaneId, rect: Rect, product: &ProductSceneCache, environment: Option<(Arc<EnvironmentLight>, EnvironmentFrame)>) -> bool {
-        let want = state.view.traced_detail == TracedDetail::Exact;
-        if self.tracer.settings.exact != want {
+        let ps = state.view.product_shot.clamped();
+        let want_exact = state.view.traced_detail == TracedDetail::Exact;
+        if self.tracer.settings.exact != want_exact
+            || self.tracer.settings.target_spp != ps.samples
+            || self.tracer.settings.denoise != ps.denoise
+        {
+            let exact_changed = self.tracer.settings.exact != want_exact;
+            let denoise_changed = self.tracer.settings.denoise != ps.denoise;
             let mut s = self.tracer.settings.clone();
-            s.exact = want;
+            s.exact = want_exact;
+            s.target_spp = ps.samples;
+            s.denoise = ps.denoise;
             self.tracer.set_settings(s);
-            self.restart(pane, "traced detail");
+            self.schedule.target = ps.samples;
+            if exact_changed {
+                self.restart(pane, "traced detail");
+            } else {
+                if self.schedule.samples < ps.samples {
+                    self.schedule.done = false;
+                }
+                if denoise_changed {
+                    self.display_dirty = true;
+                }
+            }
         }
         let now = cx.time();
         let publication_changed = self.lights != Some(product.live.lights);
         self.note_gain_paint(cx.cx);
         self.stale = product.stale();
         let camera = state.view.camera(pane);
-        let trace_camera = TraceCamera {
-            pos: camera.eye, target: camera.target, up: camera.up,
-            fov_y: camera.fov_y_deg.to_radians(), f_stop: 0.0,
-            focus_dist: camera.distance(),
-            ortho_height: camera.ortho.then_some(camera.ortho_height.max(0.001)),
-            ..Default::default()
-        };
-        let sun = if state.view.lighting_for(&state.ui).is_studio() {
-            Sun { dir: super::pack::from_render(super::stage::studio_key_dir(camera)), ..Default::default() }
+        let trace_camera = trace_camera_for(camera, ps.dof);
+        let sun = if let Some(set) = super::stage::StudioSet::active(state, pane) {
+            let extra = super::stage::StudioSet::extra_turn_deg(state, pane);
+            Sun { dir: super::pack::from_render(super::stage::studio_key_dir_for(camera, set, extra)), ..Default::default() }
         } else {
             Sun { dir: state.sun.direction(), turbidity: state.sun.turbidity, ..Default::default() }
         };
@@ -994,9 +1140,11 @@ impl TracedPane {
         let fresh_frame = self.last_draw != Some(frame);
         let advance = self.schedule.advance(self.loaded.is_some(), self.stale, interacting);
         let gain_pending = !self.gain_frames.is_empty() && !self.stale;
-        let draw = fresh_frame && (advance || gain_pending);
+        let display_pending = self.display_dirty && self.loaded.is_some() && !self.stale;
+        let draw = fresh_frame && (advance || gain_pending || display_pending);
         self.last_draw = Some(frame);
         if draw {
+            self.display_dirty = false;
             // While the person acts a trace step stays within the frame's slack, so the frames
             // they watch come on time. Otherwise, a running bench beside the shot included (it
             // waits on no input), steps grow to `IDLE_STEP_INTERVALS`, the wait the first acted
@@ -1240,5 +1388,80 @@ mod tests {
         assert_eq!((case.transmission, case.albedo, case.roughness), (super::super::glass::CASE_SEE_THROUGH, [1.0; 3], 0.0),
             "a see-through case passes the raster's share of the view, untinted by its filament");
         assert!(case.two_sided && !case.solid, "a see-through case is a two-sided sheet");
+    }
+
+    #[test]
+    fn product_mode_adds_studio_floor_and_maps_dof_parameters() {
+        use crate::model::{Element, ElementRange};
+        let mut state = AppState::default();
+        state.apply_core(&ShellAction::SetPlateMode(PlateMode::Product));
+
+        let mut scene = Scene::empty();
+        let element = ElementId(0);
+        let mut batch = RenderBatch { material: MaterialId(0), ..Default::default() };
+        for p in [[0.0, 0.0, 0.01], [0.05, 0.0, 0.01], [0.0, 0.05, 0.01]] {
+            batch.push_vertex(&Vertex { position: p, normal: [0.0, 0.0, 1.0], element: 0.0, ..Default::default() });
+        }
+        batch.indices = vec![0, 1, 2];
+        batch.element_ranges.push(ElementRange { element, part: 0, first_index: 0, index_count: 3, draw_priority: 0, coplanar_group: 0 });
+        scene.elements.push(Element { id: element, name: "part0".into(), bounds: aabb_empty(), ranges: vec![(0, 0, 3)], triangle_count: 1 });
+        scene.materials.push(crate::model::Material {
+            id: MaterialId(0), name: String::new(), base_color: [0.7, 0.7, 0.7, 1.0],
+            metallic: 0.0, roughness: FILAMENT_ROUGHNESS, emissive: [0.0; 3],
+            ior: 1.5, transmission: 0.0, double_sided: false, transparent: false, texture: None,
+        });
+        scene.batches.push(batch);
+        state.plate.parts.push(PlatePart { printed: true, element: Some(element), color: [0.7, 0.7, 0.7, 1.0], ..Default::default() });
+        state.scene = Arc::new(scene);
+
+        // Default Product mode floor is Matte: 1 part triangle + 2 floor triangles = 3.
+        let matte_key = ProductInputs::key(&state, None, None);
+        let matte = ProductScene::build(ProductInputs::capture(&state, None, None), None).unwrap();
+        assert_eq!(matte.input.tri_count(), 3, "Matte studio floor adds a 2-triangle studio quad");
+        assert!(matte.input.materials.last().unwrap().roughness > 0.7, "Matte floor is matte");
+        let floor_z = matte.input.positions.last().unwrap()[2];
+        assert!(floor_z < 0.01 && floor_z > 0.009, "studio floor sits just below lowest part Z: {floor_z}");
+
+        // Switching to Reflective changes key & lowers floor roughness.
+        let mut ps = state.view.product_shot;
+        ps.floor = StudioFloor::Reflective;
+        state.apply_core(&ShellAction::SetProductShot(ps));
+        let refl_key = ProductInputs::key(&state, None, None);
+        assert_ne!(refl_key, matte_key, "floor finish changes product inputs key");
+        let refl = ProductScene::build(ProductInputs::capture(&state, None, None), Some(&matte)).unwrap();
+        assert_eq!(refl.input.tri_count(), 3);
+        assert!(refl.input.materials.last().unwrap().roughness < 0.2, "Reflective floor has satin gloss");
+
+        // Switching to None removes floor triangles cleanly.
+        ps.floor = StudioFloor::None;
+        state.apply_core(&ShellAction::SetProductShot(ps));
+        let none_scene = ProductScene::build(ProductInputs::capture(&state, None, None), Some(&refl)).unwrap();
+        assert_eq!(none_scene.input.tri_count(), 1, "StudioFloor::None leaves only part geometry");
+
+        // Verify DOF mapping to TraceCamera: off -> pinhole (f_stop == 0.0), on -> full thin-lens params.
+        let cam = Camera::default();
+        let off = trace_camera_for(&cam, DofSettings::default());
+        assert_eq!(off.f_stop, 0.0, "disabled DOF sends pinhole f_stop=0");
+        assert!((off.focus_dist - cam.distance()).abs() < 1e-5, "default focus targets camera distance");
+
+        let custom = DofSettings {
+            enabled: true,
+            f_stop: 1.8,
+            focal_mm: 85.0,
+            focus_offset: 0.15,
+            focus_override: None,
+            bokeh_scale: 1.5,
+            blades: 6,
+            picking_focus: false,
+        };
+        let on = trace_camera_for(&cam, custom);
+        assert_eq!(on.f_stop, 1.8);
+        assert_eq!(on.focal_mm, 85.0);
+        assert_eq!(on.bokeh_scale, 1.5);
+        assert_eq!(on.blades, 6);
+        assert!((on.focus_dist - cam.distance() * 1.15).abs() < 1e-4, "focus_offset shifts focus distance");
+
+        let picked = trace_camera_for(&cam, DofSettings { focus_override: Some(0.32), ..custom });
+        assert!((picked.focus_dist - 0.32).abs() < 1e-5, "picked focus_override takes precedence over focus_offset");
     }
 }

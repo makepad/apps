@@ -146,7 +146,7 @@ fn wait_until(app: &TestApp, what: &str, mut ok: impl FnMut() -> bool) {
 }
 
 /// The viewport's widget path, for its live diagnostics.
-const VIEWPORT: &str = "body.chat_split.shell.main.dock.tab_viewport.viewport";
+const VIEWPORT: &str = "body.shell.main.dock.tab_viewport.viewport";
 
 /// The screen AO on, or off by the viewport's `debug_off` bit 32.
 fn screen_ao(app: &TestApp, on: bool) {

@@ -5,6 +5,7 @@
 //! the file browser, the keymap help, the command palette).
 
 pub mod about;
+pub mod ai_panel;
 pub mod analysis_panel;
 pub mod arm;
 pub mod scan;
@@ -97,6 +98,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
     device3d::script_mod(vm);
     slice_panel::script_mod(vm);
     analysis_panel::script_mod(vm);
+    ai_panel::script_mod(vm);
     keymap::script_mod(vm);
     about::script_mod(vm);
     model_sources::script_mod(vm);

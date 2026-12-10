@@ -1489,7 +1489,7 @@ impl Widget for FabPartsPanel {
             if open || self.reveal.get(&key).is_some_and(|(now, _)| *now > 0.0) { self.items.push((i, true)); }
         }
         let parts = &state.plate.parts;
-        let show_issues = !state.modeling();
+        let show_issues = state.print_mode();
         let revision = ((state.plate.revision, state.field_loop_marks, show_issues), state.print.revision);
         if self.display_revision.is_none_or(|r| r.0 != revision.0) {
             self.rows = self.tree.iter().map(|row| {

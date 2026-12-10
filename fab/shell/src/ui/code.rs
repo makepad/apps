@@ -117,7 +117,7 @@ script_mod! {
         draw_eye_off: mod.draw.DrawSvg{ svg: crate_resource("self://resources/icons/eye_off.svg") color: fab.color_text_dim }
         draw_link: mod.draw.DrawSvg{ svg: crate_resource("self://resources/icons/link.svg") color: fab.color_text_dim }
         draw_settings: mod.draw.DrawSvg{ svg: crate_resource("self://resources/icons/settings_here.svg") color: fab.color_text_dim }
-        rename_input: mod.widgets.FabInput{ height: 22 a11y: {label: "Feature name"} }
+        rename_input: mod.widgets.FabInput{ height: theme.prop_row_height a11y: {label: "Feature name"} }
         draw_op: mod.draw.DrawText{
             color: fab.color_text_dim
             text_style: theme.font_regular{ font_size: fab.font_size_small }

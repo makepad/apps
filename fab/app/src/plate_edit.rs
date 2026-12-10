@@ -72,7 +72,7 @@ pub fn linked_place(ev: &Evaluated, i: usize) -> Option<(&str, [[f64; 4]; 3])> {
 }
 
 /// The plate moves of an edit (`None`: not a move, or handled by [`edits`] when Z is preserved).
-pub fn moves(ev: &Evaluated, action: &PartAction) -> Option<Vec<PartMove>> {
+pub fn moves(ev: &Evaluated, action: &PartAction, modeling: bool) -> Option<Vec<PartMove>> {
     let part = |object: &str| ev.plate.placed_parts().position(|p| p.object == object);
     match action {
         // Where it is is its origin (what its `at` places), and it turns and scales about that.
@@ -84,12 +84,14 @@ pub fn moves(ev: &Evaluated, action: &PartAction) -> Option<Vec<PartMove>> {
             Some(vec![PartMove { object: object.clone(), delta: delta(o, rotate - now, 1.0, [at[0] - o[0], at[1] - o[1]]) }])
         }
         PartAction::LayFlat { object, normal } => Some(vec![fab_ai::lay_flat_move(ev, object, *normal)?]),
-        PartAction::Tilt { object, axis, deg } => {
+        PartAction::Tilt { object, axis, deg, pivot } => {
             let i = part(object)?;
-            if ev.placed_handles(i).is_some_and(|h| !h.drop) {
+            // In Design view, rotating an object keeps its 3D pose (`drop: false`) instead of
+            // snapping back down onto the floor; in Print view, dropped parts stay on the bed.
+            if modeling || ev.placed_handles(i).is_some_and(|h| !h.drop) {
                 return None;
             }
-            let c = ev.plate.placed_part(i)?.bounds().center();
+            let c = pivot.unwrap_or_else(|| ev.plate.placed_part(i).map(|p| p.bounds().center()).unwrap_or([0.0; 3]));
             let (s, co) = deg.to_radians().sin_cos();
             let r = if *axis == 0 { [[1.0, 0.0, 0.0], [0.0, co, -s], [0.0, s, co]] } else { [[co, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, co]] };
             let row = |i: usize| [r[i][0], r[i][1], r[i][2], c[i] - (r[i][0] * c[0] + r[i][1] * c[1] + r[i][2] * c[2])];
@@ -434,10 +436,10 @@ pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction) -> Result<Vec<Ch
             out.extend(place(object, PlaceArg::Drop(false)));
             out
         }
-        PartAction::Tilt { object, axis, deg } => {
+        PartAction::Tilt { object, axis, deg, pivot } => {
             let Some(i) = ev.plate.placed_parts().position(|p| p.object == *object) else { return Ok(Vec::new()) };
             let (Some(o), Some(part)) = (origin(ev, i), ev.plate.placed_part(i)) else { return Ok(Vec::new()) };
-            let c = part.bounds().center();
+            let c = pivot.unwrap_or_else(|| part.bounds().center());
             let (s, co) = deg.to_radians().sin_cos();
             let r = if *axis == 0 { [[1.0, 0.0, 0.0], [0.0, co, -s], [0.0, s, co]] } else { [[co, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, co]] };
             let new_o: [f64; 3] = std::array::from_fn(|row| c[row] + r[row][0] * (o[0] - c[0]) + r[row][1] * (o[1] - c[1]) + r[row][2] * (o[2] - c[2]));
@@ -630,7 +632,7 @@ pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction) -> Result<Vec<Ch
                 return Err("Primitive placement coordinates must be finite.".into());
             }
             let name = next_primitive_name(c, kind.shape_id());
-            let (source, origin_z_offset) = primitive_source(&name, *kind, *size);
+            let (source, origin_z_offset, scale) = primitive_source(&name, *kind, *size);
             if let Some(pl) = plane {
                 let origin_3d = pl.to_plate(*at, *z + origin_z_offset);
                 let r = [
@@ -650,6 +652,13 @@ pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction) -> Result<Vec<Ch
                     object: name.clone(),
                     arg: PlaceArg::Drop(false),
                 });
+                if let Some(sc) = scale {
+                    out.push(Change::Place {
+                        instance: name.clone(),
+                        object: name.clone(),
+                        arg: PlaceArg::Scale(sc),
+                    });
+                }
                 if rotate.iter().any(|deg| deg.abs() > 1e-4) {
                     out.push(Change::Place {
                         instance: name.clone(),
@@ -670,6 +679,13 @@ pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction) -> Result<Vec<Ch
                     name: Some(name.clone()),
                     at: Some(*at),
                 }];
+                if let Some(sc) = scale {
+                    out.push(Change::Place {
+                        instance: name.clone(),
+                        object: name.clone(),
+                        arg: PlaceArg::Scale(sc),
+                    });
+                }
                 if z.abs() > 1e-3 {
                     out.push(Change::Place {
                         instance: name.clone(),
@@ -829,6 +845,10 @@ pub fn sketch_preview(c: &Compiled, live: &fab::api::SketchLive) -> Option<(Stri
     if let Some((name, make)) = &live.remake {
         sketch.solids.iter_mut().find(|s| s.name == *name)?.make = to_make(make);
     }
+    let edited_names: Vec<&str> = live.splines.iter().map(|s| s.name.as_str()).collect();
+    if sketch.promote_edited_wall_rims(&old, &edited_names).is_err() {
+        return None;
+    }
     let warp = fab_model::sketch::SketchWarp::between(&old, &sketch);
     if warp.is_active() {
         warp.remap_tail(&mut sketch.tail);
@@ -883,6 +903,10 @@ fn sketch_edits(c: &Compiled, action: &PartAction) -> Option<Result<Vec<Change>,
                 if let Some(s) = sketch.solids.iter_mut().find(|s| s.name == *name) {
                     s.make = to_make(make);
                 }
+            }
+            let edited_names: Vec<&str> = splines.iter().map(|s| s.name.as_str()).collect();
+            if let Err(why) = sketch.promote_edited_wall_rims(&old, &edited_names) {
+                return Some(Err(why));
             }
             Ok(changes_preserving_paint(&c.strokes, instance, &file, false, renew, Some(&old), &sketch))
         }
@@ -1044,6 +1068,7 @@ fn sketch_edits(c: &Compiled, action: &PartAction) -> Option<Result<Vec<Change>,
                 bottom: 0.0,
                 top_chamfer: false,
                 bottom_chamfer: false,
+                wall: None,
             };
             if let Err(why) = push_sketch_make(&mut p_sketch, &make) {
                 return Some(Err(why));
@@ -1320,6 +1345,7 @@ pub fn sketch_make_created(c: &Compiled, action: &PartAction) -> Vec<(String, St
                 bottom: 0.0,
                 top_chamfer: false,
                 bottom_chamfer: false,
+                wall: None,
             };
             push_sketch_make(&mut sketch, &make)
                 .ok()
@@ -1373,12 +1399,21 @@ fn fmt_mm(v: f64) -> String {
     }
 }
 
-/// Build the Splash source for an interactively placed 3D primitive and its model-origin
-/// elevation above its base (mm), so resting on a raised surface at `z` puts its bottom at `z`.
-fn primitive_source(name: &str, kind: fab::api::PrimitiveKind, size: Option<fab::api::PrimitiveSize>) -> (String, f64) {
+/// Build the Splash source for an interactively placed 3D primitive, its model-origin elevation
+/// above its base (mm), and an optional non-uniform `[sx, sy, sz]` placement scale when radial
+/// primitives are drawn with an elliptical aspect ratio (`rx != ry`).
+fn primitive_source(name: &str, kind: fab::api::PrimitiveKind, size: Option<fab::api::PrimitiveSize>) -> (String, f64, Option<[f64; 3]>) {
     use fab::api::{PrimitiveKind, PrimitiveSize};
     let head = fab_model::program::EMPTY;
     let effective = size.unwrap_or_else(|| fab::tools::primitive::default_size(kind));
+    let xy_scale = |rx: f64, ry: f64, r_base: f64| -> Option<[f64; 3]> {
+        if (rx - ry).abs() <= 1e-3 * r_base.max(1.0) {
+            None
+        } else {
+            let r3 = |v: f64| ((v * 1000.0).round() / 1000.0).clamp(0.01, 100.0);
+            Some([r3(rx / r_base), r3(ry / r_base), 1.0])
+        }
+    };
     match (kind, effective) {
         (PrimitiveKind::Box, PrimitiveSize::Box { width, depth, height }) => {
             let w = width.clamp(1.0, 500.0);
@@ -1391,48 +1426,77 @@ fn primitive_source(name: &str, kind: fab::api::PrimitiveKind, size: Option<fab:
                 "{head}let {name} = m.box({{size: [{} {} {}] radius: {}}})\nobject({name})\n",
                 fmt_mm(w), fmt_mm(h), fmt_mm(d), fmt_mm(r),
             );
-            (src, h * 0.5)
+            (src, h * 0.5, None)
         }
-        (PrimitiveKind::Cylinder, PrimitiveSize::Radial { radius, height }) => {
-            let r = radius.clamp(1.0, 250.0);
-            let h = height.unwrap_or(r * 2.0).clamp(1.0, 500.0);
+        (PrimitiveKind::Cylinder, PrimitiveSize::Radial { radius, radius_y, height }) => {
+            let rx = radius.clamp(1.0, 250.0);
+            let ry = radius_y.unwrap_or(rx).clamp(1.0, 250.0);
+            let r = rx.max(ry);
+            let h = height.unwrap_or(rx + ry).clamp(1.0, 500.0);
             let src = format!(
                 "{head}let {name} = m.cylinder({{radius: {} height: {} segments: 64}})\nobject({name})\n",
                 fmt_mm(r), fmt_mm(h),
             );
-            (src, h * 0.5)
+            (src, h * 0.5, xy_scale(rx, ry, r))
         }
-        (PrimitiveKind::Sphere, PrimitiveSize::Radial { radius, .. }) => {
-            let r = radius.clamp(1.0, 250.0);
+        (PrimitiveKind::Sphere, PrimitiveSize::Radial { radius, radius_y, height }) => {
+            let rx = radius.clamp(1.0, 250.0);
+            let ry = radius_y.unwrap_or(rx).clamp(1.0, 250.0);
+            let rz = height.map_or((rx + ry) * 0.5, |h| h * 0.5).clamp(1.0, 250.0);
+            let r = rx.max(ry).max(rz);
             let src = format!(
                 "{head}let {name} = m.sphere({{radius: {} segments: 64 rings: 32}})\nobject({name})\n",
                 fmt_mm(r),
             );
-            (src, r)
+            let scale = if (rx - r).abs() <= 1e-3 * r && (ry - r).abs() <= 1e-3 * r && (rz - r).abs() <= 1e-3 * r {
+                None
+            } else {
+                let r3 = |v: f64| ((v * 1000.0).round() / 1000.0).clamp(0.01, 100.0);
+                Some([r3(rx / r), r3(ry / r), r3(rz / r)])
+            };
+            (src, rz, scale)
         }
-        (PrimitiveKind::Cone, PrimitiveSize::Radial { radius, height }) => {
-            let r = radius.clamp(1.0, 250.0);
-            let h = height.unwrap_or(r * 2.0).clamp(1.0, 500.0);
+        (PrimitiveKind::Cone, PrimitiveSize::Radial { radius, radius_y, height }) => {
+            let rx = radius.clamp(1.0, 250.0);
+            let ry = radius_y.unwrap_or(rx).clamp(1.0, 250.0);
+            let r = rx.max(ry);
+            let h = height.unwrap_or(rx + ry).clamp(1.0, 500.0);
             let src = format!(
                 "{head}let {name} = m.cylinder({{radius: {} top_radius: 0mm height: {} segments: 64}})\nobject({name})\n",
                 fmt_mm(r), fmt_mm(h),
             );
-            (src, h * 0.5)
+            (src, h * 0.5, xy_scale(rx, ry, r))
         }
-        (PrimitiveKind::Torus, PrimitiveSize::Radial { radius, .. }) => {
-            let (major, tube) = fab::tools::primitive::torus_major_tube(radius.clamp(2.5, 250.0));
+        (PrimitiveKind::Torus, PrimitiveSize::Torus { radius, radius_y, tube }) => {
+            let rx = radius.clamp(1.5, 250.0);
+            let ry = radius_y.unwrap_or(rx).clamp(1.5, 250.0);
+            let major = rx.max(ry);
+            let tube = tube.clamp(0.5, (rx.min(ry) * 0.92).max(0.5));
             let src = format!(
                 "{head}let {name} = m.torus({{radius: {} tube: {} segments: 64 sides: 24}})\nobject({name})\n",
                 fmt_mm(major), fmt_mm(tube),
             );
-            (src, tube)
+            (src, tube, xy_scale(rx, ry, major))
         }
-        (PrimitiveKind::Loft, PrimitiveSize::Radial { radius, height }) => {
-            let r = radius.clamp(2.0, 250.0);
+        (PrimitiveKind::Torus, PrimitiveSize::Radial { radius, radius_y, .. }) => {
+            let rx = radius.clamp(2.5, 250.0);
+            let ry = radius_y.unwrap_or(rx).clamp(2.5, 250.0);
+            let r = rx.max(ry);
+            let (major, tube) = fab::tools::primitive::torus_major_tube(r);
+            let src = format!(
+                "{head}let {name} = m.torus({{radius: {} tube: {} segments: 64 sides: 24}})\nobject({name})\n",
+                fmt_mm(major), fmt_mm(tube),
+            );
+            (src, tube, xy_scale(rx, ry, r))
+        }
+        (PrimitiveKind::Loft, PrimitiveSize::Radial { radius, radius_y, height }) => {
+            let rx = radius.clamp(2.0, 250.0);
+            let ry = radius_y.unwrap_or(rx).clamp(2.0, 250.0);
+            let r = rx.max(ry);
             let scale = r / 12.0;
             let r_mid = (7.0 * scale).max(1.0);
             let r_top = (10.0 * scale).max(1.0);
-            let h = height.unwrap_or(24.0 * scale).clamp(4.0, 500.0);
+            let h = height.unwrap_or((rx + ry).max(4.0)).clamp(4.0, 500.0);
             let src = format!(
                 "{head}let bottom_radius = param({}, min: 1mm, label: \"Bottom radius\", kind: \"radius\")\n\
                  let mid_radius = param({}, min: 1mm, label: \"Mid radius\", kind: \"radius\")\n\
@@ -1450,10 +1514,12 @@ fn primitive_source(name: &str, kind: fab::api::PrimitiveKind, size: Option<fab:
                  object({name})\n",
                 fmt_mm(r), fmt_mm(r_mid), fmt_mm(r_top), fmt_mm(h),
             );
-            (src, 0.0)
+            (src, 0.0, xy_scale(rx, ry, r))
         }
-        (PrimitiveKind::Sweep, PrimitiveSize::Radial { radius, height }) => {
-            let r = radius.clamp(2.0, 250.0);
+        (PrimitiveKind::Sweep, PrimitiveSize::Radial { radius, radius_y, height }) => {
+            let rx = radius.clamp(2.0, 250.0);
+            let ry = radius_y.unwrap_or(rx).clamp(2.0, 250.0);
+            let r = rx.max(ry);
             let scale = (r / 10.0).max(0.2);
             let tube = (4.0 * scale).clamp(0.8, 40.0);
             let bend = (6.0 * scale).clamp(1.0, 60.0);
@@ -1469,13 +1535,15 @@ fn primitive_source(name: &str, kind: fab::api::PrimitiveKind, size: Option<fab:
                  object({name})\n",
                 fmt_mm(tube), fmt_mm(bend), fmt_mm(h),
             );
-            (src, 0.0)
+            (src, 0.0, xy_scale(rx, ry, r))
         }
-        (PrimitiveKind::Revolve, PrimitiveSize::Radial { radius, height }) => {
-            let r = radius.clamp(2.0, 250.0);
+        (PrimitiveKind::Revolve, PrimitiveSize::Radial { radius, radius_y, height }) => {
+            let rx = radius.clamp(2.0, 250.0);
+            let ry = radius_y.unwrap_or(rx).clamp(2.0, 250.0);
+            let r = rx.max(ry);
             let scale = r / 12.0;
             let r_top = (9.0 * scale).max(1.0);
-            let h = height.unwrap_or(24.0 * scale).clamp(4.0, 500.0);
+            let h = height.unwrap_or((rx + ry).max(4.0)).clamp(4.0, 500.0);
             let src = format!(
                 "{head}let base_radius = param({}, min: 1mm, label: \"Base radius\", kind: \"radius\")\n\
                  let top_radius = param({}, min: 1mm, label: \"Top radius\", kind: \"radius\")\n\
@@ -1488,11 +1556,11 @@ fn primitive_source(name: &str, kind: fab::api::PrimitiveKind, size: Option<fab:
                  object({name})\n",
                 fmt_mm(r), fmt_mm(r_top), fmt_mm(h),
             );
-            (src, 0.0)
+            (src, 0.0, xy_scale(rx, ry, r))
         }
         _ => {
             let code = fab_model::program::add_preset(kind.shape_id());
-            (format!("{head}let {name} = {code}\nobject({name})\n"), 10.0)
+            (format!("{head}let {name} = {code}\nobject({name})\n"), 10.0, None)
         }
     }
 }
@@ -1530,9 +1598,10 @@ fn to_make(make: &fab::api::SketchMake) -> fab_model::sketch::Make {
     use fab::api::SketchMake as S;
     use fab_model::sketch::Make;
     match make {
-        S::Loft { of, top, bottom, top_chamfer, bottom_chamfer } => Make::Loft {
+        S::Loft { of, top, bottom, top_chamfer, bottom_chamfer, wall } => Make::Loft {
             of: of.clone(), top: *top, bottom: *bottom,
             top_chamfer: *top_chamfer, bottom_chamfer: *bottom_chamfer,
+            wall: wall.map(|w| fab_model::sketch::LoftWall { thickness: w.thickness, outward: w.outward, sheet: w.sheet }),
         },
         S::Extrude { of, height, top, bottom, top_chamfer, bottom_chamfer, taper, twist } => Make::Extrude {
             of: of.clone(), height: *height, top: *top, bottom: *bottom,
@@ -1553,9 +1622,10 @@ fn from_make(make: &fab_model::sketch::Make) -> fab::api::SketchMake {
     use fab::api::SketchMake as S;
     use fab_model::sketch::Make;
     match make {
-        Make::Loft { of, top, bottom, top_chamfer, bottom_chamfer } => S::Loft {
+        Make::Loft { of, top, bottom, top_chamfer, bottom_chamfer, wall } => S::Loft {
             of: of.clone(), top: *top, bottom: *bottom,
             top_chamfer: *top_chamfer, bottom_chamfer: *bottom_chamfer,
+            wall: wall.map(|w| fab::api::LoftWall { thickness: w.thickness, outward: w.outward, sheet: w.sheet }),
         },
         Make::Extrude { of, height, top, bottom, top_chamfer, bottom_chamfer, taper, twist } => S::Extrude {
             of: of.clone(), height: *height, top: *top, bottom: *bottom,
@@ -1846,7 +1916,7 @@ mod tests {
         let object = p.object.clone();
         let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-9);
         let origin_after = |action: PartAction| -> [f64; 3] {
-            let d = moves(&ev, &action).unwrap()[0].delta;
+            let d = moves(&ev, &action, false).unwrap()[0].delta;
             std::array::from_fn(|r| d[r][0] * o[0] + d[r][1] * o[1] + d[r][2] * o[2] + d[r][3])
         };
         let to = origin_after(PartAction::Place { object: object.clone(), at: [o[0] + 10.0, o[1] - 4.0], z: None, rotate: p.rotate });
@@ -1889,7 +1959,7 @@ mod tests {
         for part in &plate.parts {
             assert!(scene.elements.iter().any(|e| e.name == part.object));
             let at = [part.center()[0] + 10.0, part.center()[1]];
-            let moves = moves(&ev, &PartAction::Place { object: part.object.clone(), at, z: None, rotate: 90.0 }).unwrap();
+            let moves = moves(&ev, &PartAction::Place { object: part.object.clone(), at, z: None, rotate: 90.0 }, false).unwrap();
             assert_eq!(moves.len(), 1);
             assert_eq!(moves[0].object, part.object);
         }
@@ -2079,7 +2149,7 @@ mod tests {
         assert!(p.dropped && p.min_mm[2].abs() < 1e-6);
 
         let move_z = PositionAnchor::Corner.place_field_in(p, 2, -25.0, true);
-        assert!(moves(&ev, &move_z).is_none(), "3D Z placement goes through edits to preserve drop: false");
+        assert!(moves(&ev, &move_z, true).is_none(), "3D Z placement goes through edits to preserve drop: false");
         let batch = edits(&c, &ev, &move_z).unwrap();
         let (_, update) = model_.apply(&mut evaluator, "move-z", model_.head(), &batch, None).unwrap();
         let (c, ev) = update.unwrap();
@@ -2112,8 +2182,9 @@ mod tests {
         assert!(!shifted.dropped && (shifted.min_mm[2] - (-25.0)).abs() < 1e-3, "XY move in Design keeps Z=-25mm: {:?}", shifted.min_mm);
 
         // Tilt in Design view while un-dropped preserves the Z center instead of snapping to bed.
-        let tilt = PartAction::Tilt { object: shifted.object.clone(), axis: 0, deg: 45.0 };
-        assert!(moves(&ev, &tilt).is_none(), "un-dropped tilt goes through edits");
+        let tilt = PartAction::Tilt { object: shifted.object.clone(), axis: 0, deg: 45.0, pivot: None };
+        assert!(moves(&ev, &tilt, true).is_none(), "un-dropped tilt goes through edits");
+        assert!(moves(&ev, &tilt, false).is_none(), "un-dropped tilt goes through edits even in Print view");
         let batch = edits(&c, &ev, &tilt).unwrap();
         let (_, update) = model_.apply(&mut evaluator, "tilt", model_.head(), &batch, None).unwrap();
         let (c, ev) = update.unwrap();
@@ -2126,6 +2197,40 @@ mod tests {
         let (c, ev) = update.unwrap();
         let dropped = &plate_info(Some(&c), &ev, 5).parts[0];
         assert!(dropped.dropped && dropped.min_mm[2].abs() < 1e-3, "Drop rests box on Z=0: {:?}", dropped.min_mm);
+
+        // 1b. Rotating a floor-resting tall box (dropped == true) in Design view keeps it rotated
+        //     around its 3D pivot without snapping down to Z = 0, while Print view keeps it on bed.
+        let (mut tall_m, mut tall_eval, tall_c, tall_ev) = model("let body = m.box({size: [40mm 100mm 40mm] at: [0 50mm 0]})\nobject(body)\n");
+        let tall = &plate_info(Some(&tall_c), &tall_ev, 1).parts[0];
+        assert!(tall.dropped && tall.min_mm[2].abs() < 1e-6 && (tall.center()[2] - 50.0).abs() < 1e-3);
+        let pivot1 = tall.center();
+        let tilt_design = PartAction::Tilt { object: tall.object.clone(), axis: 0, deg: 90.0, pivot: Some(pivot1) };
+        assert!(moves(&tall_ev, &tilt_design, false).is_some(), "Print view tilts dropped box via bed-resting PartMove");
+        assert!(moves(&tall_ev, &tilt_design, true).is_none(), "Design view tilts dropped box via edits so it never snaps to floor");
+        let batch = edits(&tall_c, &tall_ev, &tilt_design).unwrap();
+        let (_, update) = tall_m.apply(&mut tall_eval, "design-tilt-1", tall_m.head(), &batch, None).unwrap();
+        let (tall_c, tall_ev) = update.unwrap();
+        let tilted1 = &plate_info(Some(&tall_c), &tall_ev, 2).parts[0];
+        assert!(
+            !tilted1.dropped && (tilted1.min_mm[2] - 30.0).abs() < 1e-2 && (tilted1.center()[2] - 50.0).abs() < 1e-2,
+            "90° X tilt in Design view must stay centered at Z=50 (bottom Z=30) instead of snapping to floor: min={:?} center={:?}",
+            tilted1.min_mm,
+            tilted1.center()
+        );
+        // Second tilt about an explicit off-center gizmo pivot preserves the pivot position exactly.
+        let pivot2 = [tilted1.origin[0], tilted1.origin[1], tilted1.center()[2]];
+        let tilt2 = PartAction::Tilt { object: tilted1.object.clone(), axis: 1, deg: 45.0, pivot: Some(pivot2) };
+        assert!(moves(&tall_ev, &tilt2, true).is_none());
+        let batch2 = edits(&tall_c, &tall_ev, &tilt2).unwrap();
+        let (_, update2) = tall_m.apply(&mut tall_eval, "design-tilt-2", tall_m.head(), &batch2, None).unwrap();
+        let (tall_c, tall_ev) = update2.unwrap();
+        let tilted2 = &plate_info(Some(&tall_c), &tall_ev, 3).parts[0];
+        assert!(
+            !tilted2.dropped && (tilted2.origin[0] - tilted1.origin[0]).abs() < 1e-2 && (tilted2.origin[2] - tilted1.origin[2]).abs() < 1e-2,
+            "second tilt about origin-aligned pivot keeps origin stationary and un-dropped: before={:?} after={:?}",
+            tilted1.origin,
+            tilted2.origin
+        );
 
         // 2. Sketch solid moved below Z = 0 keeps negative Z in both preview and committed edit,
         //    and PartAction::Drop shifts its spline back to Z = 0.
@@ -2183,7 +2288,7 @@ mod tests {
         let sk_part = info.parts.iter().find(|p| p.name == "ex1").unwrap();
         assert!((sk_part.min_mm[2] - (-18.0)).abs() < 0.1, "sketch solid moved below Z=0: {:?}", sk_part.min_mm);
         assert!((info.sketches[0].z - (-18.0)).abs() < 1e-6, "sketch spline at -18mm");
-        let _ = SketchMake::Loft { of: Vec::new(), top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false };
+        let _ = SketchMake::Loft { of: Vec::new(), top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false, wall: None };
 
         let drop_sk = edits(&c, &ev, &PartAction::Drop { object: sk_part.object.clone() }).unwrap();
         let (_, update) = model_.apply(&mut evaluator, "drop-sk", model_.head(), &drop_sk, None).unwrap();
@@ -2693,10 +2798,13 @@ mod tests {
 
         let cases = [
             (PrimitiveKind::Box, Some(PrimitiveSize::Box { width: 42.0, depth: 26.0, height: 34.0 }), 0.0, [42.0, 26.0, 34.0], 4),
-            (PrimitiveKind::Cylinder, Some(PrimitiveSize::Radial { radius: 15.0, height: Some(30.0) }), 0.0, [30.0, 30.0, 30.0], 2),
-            (PrimitiveKind::Sphere, Some(PrimitiveSize::Radial { radius: 14.0, height: None }), 20.0, [28.0, 28.0, 28.0], 1),
+            (PrimitiveKind::Cylinder, Some(PrimitiveSize::Radial { radius: 15.0, radius_y: None, height: Some(30.0) }), 0.0, [30.0, 30.0, 30.0], 2),
+            (PrimitiveKind::Cylinder, Some(PrimitiveSize::Radial { radius: 20.0, radius_y: Some(10.0), height: Some(30.0) }), 0.0, [40.0, 20.0, 30.0], 2),
+            (PrimitiveKind::Sphere, Some(PrimitiveSize::Radial { radius: 14.0, radius_y: None, height: None }), 20.0, [28.0, 28.0, 28.0], 1),
+            (PrimitiveKind::Sphere, Some(PrimitiveSize::Radial { radius: 20.0, radius_y: Some(10.0), height: Some(12.0) }), 0.0, [40.0, 20.0, 12.0], 1),
             (PrimitiveKind::Cone, None, 0.0, [24.0, 24.0, 24.0], 3),
-            (PrimitiveKind::Torus, Some(PrimitiveSize::Radial { radius: 20.0, height: None }), 0.0, [40.0, 40.0, 8.8], 2),
+            (PrimitiveKind::Torus, Some(PrimitiveSize::Torus { radius: 16.0, radius_y: None, tube: 5.0 }), 0.0, [42.0, 42.0, 10.0], 2),
+            (PrimitiveKind::Torus, Some(PrimitiveSize::Torus { radius: 20.0, radius_y: Some(12.0), tube: 4.0 }), 0.0, [48.0, 28.8, 8.0], 2),
             (PrimitiveKind::Loft, None, 0.0, [24.0, 24.0, 24.0], 4),
             (PrimitiveKind::Sweep, None, 0.0, [8.0, 22.5, 37.0], 3),
             (PrimitiveKind::Revolve, None, 0.0, [24.0, 24.0, 24.0], 4),
@@ -2752,7 +2860,7 @@ mod tests {
             kind: PrimitiveKind::Cylinder,
             at: [0.0, 20.0],
             z: 0.0,
-            size: Some(PrimitiveSize::Radial { radius: 10.0, height: Some(20.0) }),
+            size: Some(PrimitiveSize::Radial { radius: 10.0, radius_y: None, height: Some(20.0) }),
             plane: Some(front),
         };
         let changes = edits(&c0, &ev0, &action).unwrap();
@@ -2892,5 +3000,133 @@ mod tests {
         assert_eq!(ev6.plate.parts.len(), before_count + 2);
         let (_, _, ev_undo) = m.history(&mut eval, m.head(), fab_model::HistoryAction::Undo, None).unwrap();
         assert_eq!(ev_undo.plate.parts.len(), before_count, "single Undo reverts entire multi-instance batch");
+    }
+
+    #[test]
+    fn sketch_set_and_preview_on_wall_rim_converts_to_loft_without_snapping_back() {
+        let mut m = FabModel::new("wall-rim-loft");
+        let mut eval = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
+        let init_sk = fab_model::sketch::Sketch {
+            splines: vec![
+                fab_model::sketch::Spline {
+                    name: "curve1".into(),
+                    points: vec![[20.0, 20.0], [40.0, 35.0], [60.0, 20.0]],
+                    z: 0.0,
+                    smooth: true,
+                    closed: false,
+                    handles: Vec::new(),
+                    shape: None,
+                    plane: None,
+                    project: None,
+                },
+                fab_model::sketch::Spline {
+                    name: "rim1".into(),
+                    points: Vec::new(),
+                    z: 0.0,
+                    smooth: true,
+                    closed: false,
+                    handles: Vec::new(),
+                    shape: None,
+                    plane: None,
+                    project: None,
+                },
+            ],
+            solids: vec![fab_model::sketch::Solid {
+                name: "sheet1".into(),
+                make: fab_model::sketch::Make::Wall {
+                    of: "curve1".into(),
+                    rim: "rim1".into(),
+                    height: 20.0,
+                    thickness: 2.0,
+                    outward: true,
+                    sheet: true,
+                    taper: 1.0,
+                },
+            }],
+            tail: Vec::new(),
+        };
+        let init_changes = fab_model::sketch::changes("sk1", "sk1.cad.splash", true, false, &init_sk);
+        let (_, upd) = m.apply(&mut eval, "init-sheet", m.head(), &init_changes, None).unwrap();
+        let (c1, ev1) = upd.unwrap();
+
+        // 1. Live drag preview on top rim converts Wall -> Loft in preview source with the moved vertex.
+        let (_, before_sk, _) = sketch_of(&c1, "sk1").unwrap();
+        let rim_before = before_sk.spline("rim1").unwrap().clone();
+        assert!((rim_before.z - 20.0).abs() < 1e-6);
+        let mut moved_rim = fab::api::SketchSpline {
+            instance: "sk1".into(),
+            name: "rim1".into(),
+            z: rim_before.z,
+            points: rim_before.points.clone(),
+            smooth: rim_before.smooth,
+            closed: rim_before.closed,
+            handles: rim_before.handles.clone(),
+            shape: None,
+            text: None,
+            plane: None,
+            project: None,
+        };
+        moved_rim.points[1] = [42.0, 50.0];
+        let live = fab::api::SketchLive {
+            instance: "sk1".into(),
+            splines: vec![moved_rim.clone()],
+            remake: None,
+        };
+        let (_, preview_src) = sketch_preview(&c1, &live).expect("rim drag yields live loft preview");
+        let preview_parsed = fab_model::sketch::Sketch::parse(&preview_src).expect("preview source parses");
+        assert!(matches!(
+            preview_parsed.solids[0].make,
+            fab_model::sketch::Make::Loft { wall: Some(fab_model::sketch::LoftWall { sheet: true, .. }), .. }
+        ));
+        assert_eq!(preview_parsed.spline("rim1").unwrap().points[1], [42.0, 50.0]);
+
+        // 2. Committing SketchSet on rim1 converts Wall -> Loft and keeps the moved vertex (no snap-back!).
+        let action = PartAction::SketchSet { instance: "sk1".into(), splines: vec![moved_rim] };
+        let ch = edits(&c1, &ev1, &action).unwrap();
+        let (_, upd) = m.apply(&mut eval, "move-rim-vertex", m.head(), &ch, None).unwrap();
+        let (c2, ev2) = upd.unwrap();
+        let (_, after_sk, _) = sketch_of(&c2, "sk1").unwrap();
+        assert_eq!(
+            after_sk.solids[0].make,
+            fab_model::sketch::Make::Loft {
+                of: vec!["curve1".into(), "rim1".into()],
+                top: 0.0,
+                bottom: 0.0,
+                top_chamfer: false,
+                bottom_chamfer: false,
+                wall: Some(fab_model::sketch::LoftWall { thickness: 2.0, outward: true, sheet: true }),
+            }
+        );
+        assert_eq!(after_sk.spline("rim1").unwrap().points[1], [42.0, 50.0], "rim vertex must NOT snap back");
+        assert_eq!(after_sk.spline("curve1").unwrap().points[1], [40.0, 35.0], "base spline stays unchanged");
+        assert!(ev2.plate.excluded.iter().any(|x| x.part.name == "sheet1"), "lofted sheet stays non-printable");
+
+        // 3. Single Undo cleanly restores the original Wall extrusion and original rim vertex.
+        let (_, c_undo, ev_undo) = m.history(&mut eval, m.head(), fab_model::HistoryAction::Undo, None).unwrap();
+        let (_, undone_sk, _) = sketch_of(&c_undo, "sk1").unwrap();
+        assert!(matches!(undone_sk.solids[0].make, fab_model::sketch::Make::Wall { .. }));
+        assert_eq!(undone_sk.spline("rim1").unwrap().points[1], [40.0, 35.0]);
+
+        // 4. Editing the base spline alone keeps it a Wall extrusion and syncs rim1 to match.
+        let mut moved_base = fab::api::SketchSpline {
+            instance: "sk1".into(),
+            name: "curve1".into(),
+            z: 0.0,
+            points: vec![[20.0, 20.0], [40.0, 44.0], [60.0, 20.0]],
+            smooth: true,
+            closed: false,
+            handles: Vec::new(),
+            shape: None,
+            text: None,
+            plane: None,
+            project: None,
+        };
+        let base_ch = edits(&c_undo, &ev_undo, &PartAction::SketchSet { instance: "sk1".into(), splines: vec![moved_base.clone()] }).unwrap();
+        let (_, upd) = m.apply(&mut eval, "move-base-vertex", m.head(), &base_ch, None).unwrap();
+        let (c3, _) = upd.unwrap();
+        let (_, base_sk, _) = sketch_of(&c3, "sk1").unwrap();
+        assert!(matches!(base_sk.solids[0].make, fab_model::sketch::Make::Wall { .. }), "base spline edit stays Wall");
+        moved_base.points[1] = [40.0, 44.0];
+        assert_eq!(base_sk.spline("rim1").unwrap().points[1], moved_base.points[1], "rim follows base spline");
     }
 }

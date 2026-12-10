@@ -222,6 +222,10 @@ struct Drag {
     offset: [f64; 3],
     turn: f64,
     by: [f64; 3],
+    /// Last measured angle (degrees) and continuous unwrapped sweep (degrees) for Turn / Tilt
+    /// drags so passing ±180° never jumps (especially under Shift fine scaling).
+    prev_angle: f64,
+    accum_angle: f64,
     /// The values the pointer sets, fine and snapped ([`Fine`]): X, Y, Z of a move, the turn, a
     /// scale by axis (or the whole part's, in 0).
     fine: [Fine; 3],
@@ -313,10 +317,53 @@ fn pivot(part: &PlatePart) -> [f64; 3] {
     [part.origin[0], part.origin[1], part.min_mm[2]]
 }
 
-/// Where a part turns and scales about: a sketch's solid about the middle of its splines (where
-/// they are drawn, at the part's bottom), any other part about its origin. Revolved Lathes and
-/// solids built on 3D sketch workplanes pivot about the bottom centre of their 3D bounding box so
-/// the gizmo sits directly on the solid's axis rather than in local 2D plane coordinates.
+/// Rotation- and translation-invariant 2D vertex centroid.
+fn centroid_2d(pts: &[[f64; 2]]) -> [f64; 2] {
+    let n = pts.len() as f64;
+    let sum = pts.iter().fold([0.0, 0.0], |a, p| [a[0] + p[0], a[1] + p[1]]);
+    [sum[0] / n, sum[1] / n]
+}
+
+/// Affine-invariant 2D polygon area centroid (falls back to vertex mean if degenerate).
+fn polygon_centroid_2d(pts: &[[f64; 2]]) -> [f64; 2] {
+    if pts.len() < 3 {
+        return centroid_2d(pts);
+    }
+    let mut a2 = 0.0;
+    let mut cx = 0.0;
+    let mut cy = 0.0;
+    for i in 0..pts.len() {
+        let p = pts[i];
+        let q = pts[(i + 1) % pts.len()];
+        let cross = p[0] * q[1] - q[0] * p[1];
+        a2 += cross;
+        cx += (p[0] + q[0]) * cross;
+        cy += (p[1] + q[1]) * cross;
+    }
+    if a2.abs() < 1e-6 {
+        centroid_2d(pts)
+    } else {
+        [cx / (3.0 * a2), cy / (3.0 * a2)]
+    }
+}
+
+/// Shortest signed angle delta `to - from` wrapped into `(-180, 180]` degrees.
+fn angle_delta_deg(from: f64, to: f64) -> f64 {
+    let mut d = to - from;
+    while d > 180.0 {
+        d -= 360.0;
+    }
+    while d < -180.0 {
+        d += 360.0;
+    }
+    d
+}
+
+/// Where a part turns and scales about: a sketch's solid about the rotation-invariant centroid of
+/// its splines (where they are drawn, at the part's bottom), any other part about its origin.
+/// Revolved Lathes and solids built on 3D sketch workplanes pivot about the bottom centre of their
+/// 3D bounding box so the gizmo sits directly on the solid's axis rather than in local 2D plane
+/// coordinates.
 pub(crate) fn pivot_in(state: &AppState, part: &PlatePart) -> [f64; 3] {
     let Some((instance, _, make)) = sketch_solid(state, part) else { return pivot(part) };
     let placed = placement(part);
@@ -327,34 +374,56 @@ pub(crate) fn pivot_in(state: &AppState, part: &PlatePart) -> [f64; 3] {
             part.min_mm[2],
         ];
     }
-    let pts: Vec<[f64; 2]> = if let SketchMake::ExtrudeRegion { z, ref outer, .. } = make {
-        outer
+    if let SketchMake::ExtrudeRegion { z, ref outer, .. } = make {
+        let pts: Vec<[f64; 2]> = outer
             .iter()
             .map(|p| world_mm(pose_apply(&placed, mm_to_world([p[0], p[1], z]))))
             .map(|p| [p[0], p[1]])
-            .collect()
-    } else {
-        let matched: Vec<&SketchSpline> = state.plate.sketches.iter()
-            .filter(|s| s.instance == instance && inputs(&make).contains(&s.name.as_str()))
             .collect();
-        if matched.iter().any(|s| s.plane.is_some()) {
-            return [
-                (part.min_mm[0] + part.max_mm[0]) * 0.5,
-                (part.min_mm[1] + part.max_mm[1]) * 0.5,
-                part.min_mm[2],
-            ];
+        if pts.is_empty() {
+            return pivot(part);
         }
-        matched.into_iter()
-            .flat_map(|s| s.points.iter().map(move |p| world_mm(pose_apply(&placed, mm_to_world([p[0], p[1], s.z])))))
-            .map(|p| [p[0], p[1]])
-            .collect()
-    };
+        let c = polygon_centroid_2d(&pts);
+        return [c[0], c[1], part.min_mm[2]];
+    }
+    let matched: Vec<&SketchSpline> = state.plate.sketches.iter()
+        .filter(|s| s.instance == instance && inputs(&make).contains(&s.name.as_str()))
+        .collect();
+    if matched.iter().any(|s| s.plane.is_some()) {
+        return [
+            (part.min_mm[0] + part.max_mm[0]) * 0.5,
+            (part.min_mm[1] + part.max_mm[1]) * 0.5,
+            part.min_mm[2],
+        ];
+    }
+    let pts: Vec<[f64; 2]> = matched.into_iter()
+        .flat_map(|s| s.points.iter().map(move |p| world_mm(pose_apply(&placed, mm_to_world([p[0], p[1], s.z])))))
+        .map(|p| [p[0], p[1]])
+        .collect();
     if pts.is_empty() {
         return pivot(part);
     }
-    let lo = pts.iter().fold([f64::MAX; 2], |a, p| [a[0].min(p[0]), a[1].min(p[1])]);
-    let hi = pts.iter().fold([f64::MIN; 2], |a, p| [a[0].max(p[0]), a[1].max(p[1])]);
-    [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, part.min_mm[2]]
+    let c = centroid_2d(&pts);
+    [c[0], c[1], part.min_mm[2]]
+}
+
+/// Live `(base, tilt_mid)` pivot of `rest` under its active `SceneState::nudge`: transforms the
+/// rest pivot directly by the rigid/affine preview pose so rotating, tilting, or scaling never
+/// drifts the pivot even for asymmetric geometry or post-release settling.
+fn live_pivot(state: &AppState, rest: &PlatePart, shown_height: f64) -> ([f64; 3], [f64; 3]) {
+    let rest_base = pivot_in(state, rest);
+    let rest_mid = [rest_base[0], rest_base[1], rest_base[2] + rest.size()[2] * 0.5];
+    let nudge = state.scene_state.nudge_of(rest.element);
+    if nudge == POSE_IDENTITY {
+        return (rest_base, [rest_base[0], rest_base[1], rest_base[2] + shown_height * 0.5]);
+    }
+    let is_tilt = nudge[2][0].abs() > 1e-4 || nudge[2][1].abs() > 1e-4;
+    if is_tilt {
+        let mid = world_mm(pose_apply(&nudge, mm_to_world(rest_mid)));
+        return ([mid[0], mid[1], rest_base[2]], mid);
+    }
+    let base = world_mm(pose_apply(&nudge, mm_to_world(rest_base)));
+    (base, [base[0], base[1], base[2] + shown_height * 0.5])
 }
 
 /// The sketch's solid `part` is, if it is one: its sketch, its name and how it is made.
@@ -458,7 +527,7 @@ pub(crate) fn spline_posed(s: &SketchSpline, pose: &Pose) -> SketchSpline {
         ];
         let new_plane = Some(SketchPlane { origin: new_origin, u, v, normal: n });
         let z = ((s.z * sn) * 1000.0).round() / 1000.0;
-        let scaled = (su - 1.0).abs() > 1e-4 || (sv - 1.0).abs() > 1e-4;
+        let scaled = (su - 1.0).abs() > 1e-4 || (sv - 1.0).abs() > 1e-4 || (sn - 1.0).abs() > 1e-4;
         if !scaled {
             return SketchSpline { z, plane: new_plane, ..s.clone() };
         }
@@ -471,16 +540,25 @@ pub(crate) fn spline_posed(s: &SketchSpline, pose: &Pose) -> SketchSpline {
             }
         }
         if let Some(shape) = s.shape {
-            let round = shape.kind != ShapeKind::Rect;
-            if !round || (su - sv).abs() < 1e-4 * su {
+            let uniform_only = !matches!(shape.kind, ShapeKind::Rect | ShapeKind::Circle | ShapeKind::Polygon);
+            if !uniform_only || (su - sv).abs() < 1e-4 * su {
                 let mut out = shape;
                 out.center = [shape.center[0] * su, shape.center[1] * sv];
-                out.size = if shape.kind == ShapeKind::Arc {
-                    [shape.size[0] * su, shape.size[1]]
-                } else {
-                    [shape.size[0] * su, shape.size[1] * sv]
+                out.size = match shape.kind {
+                    ShapeKind::Arc => [shape.size[0] * su, shape.size[1]],
+                    ShapeKind::Circle | ShapeKind::Polygon => {
+                        let (rx, ry) = shape.radii();
+                        let (nx, ny) = (rx * su, ry * sv);
+                        if (nx - ny).abs() <= 1e-4 * nx.max(ny).max(1.0) && shape.size[1] <= 1e-6 {
+                            [nx, 0.0]
+                        } else {
+                            [nx, ny]
+                        }
+                    }
+                    _ => [shape.size[0] * su, shape.size[1] * sv],
                 };
                 out.corner = if shape.kind == ShapeKind::Spiral { shape.corner } else { shape.corner * su.min(sv) };
+                out.height = if shape.kind == ShapeKind::Spiral { shape.height * sn } else { 0.0 };
                 return SketchSpline { z, plane: new_plane, ..crate::tools::sketch::shaped(s, out) };
             }
         }
@@ -515,17 +593,26 @@ pub(crate) fn spline_posed(s: &SketchSpline, pose: &Pose) -> SketchSpline {
         let square = (x[0] * y[0] + x[1] * y[1] + x[2] * y[2]).abs() < 1e-4 * by[0] * by[1]
             && x[2].abs() < 1e-4 * by[0].max(1e-6)
             && y[2].abs() < 1e-4 * by[1].max(1e-6);
-        let round = shape.kind != ShapeKind::Rect;
-        if square && (!round || (by[0] - by[1]).abs() < 1e-4 * by[0]) {
+        let uniform_only = !matches!(shape.kind, ShapeKind::Rect | ShapeKind::Circle | ShapeKind::Polygon);
+        if square && (!uniform_only || (by[0] - by[1]).abs() < 1e-4 * by[0]) {
             let mut out = shape;
             let c = at(shape.center);
             out.center = [c[0], c[1]];
-            out.size = if shape.kind == ShapeKind::Arc {
-                [shape.size[0] * by[0] as f64, shape.size[1]]
-            } else {
-                [shape.size[0] * by[0] as f64, shape.size[1] * by[1] as f64]
+            out.size = match shape.kind {
+                ShapeKind::Arc => [shape.size[0] * by[0] as f64, shape.size[1]],
+                ShapeKind::Circle | ShapeKind::Polygon => {
+                    let (rx, ry) = shape.radii();
+                    let (nx, ny) = (rx * by[0] as f64, ry * by[1] as f64);
+                    if (nx - ny).abs() <= 1e-4 * nx.max(ny).max(1.0) && shape.size[1] <= 1e-6 {
+                        [nx, 0.0]
+                    } else {
+                        [nx, ny]
+                    }
+                }
+                _ => [shape.size[0] * by[0] as f64, shape.size[1] * by[1] as f64],
             };
             out.corner = if shape.kind == ShapeKind::Spiral { shape.corner } else { shape.corner * by[0].min(by[1]) as f64 };
+            out.height = if shape.kind == ShapeKind::Spiral { shape.height * by[2] as f64 } else { 0.0 };
             // `pose_scale_turn` returns the delta rotation about Z; add it to `shape.turn`.
             out.turn = ((shape.turn + heading as f64) * 1000.0).round() / 1000.0;
             return SketchSpline { z, ..crate::tools::sketch::shaped(s, out) };
@@ -581,8 +668,11 @@ pub(crate) fn make_posed(make: &SketchMake, pose: &Pose) -> SketchMake {
             *height *= up;
             (*top, *bottom) = (*top * up.min(across), *bottom * up.min(across));
         }
-        SketchMake::Loft { top, bottom, .. } => {
+        SketchMake::Loft { top, bottom, wall, .. } => {
             (*top, *bottom) = (*top * up.min(across), *bottom * up.min(across));
+            if let Some(w) = wall {
+                w.thickness *= across;
+            }
         }
         SketchMake::Wall { height, thickness, .. } => {
             *height *= up;
@@ -723,7 +813,8 @@ pub(crate) fn shown_part(state: &AppState, part: &PlatePart) -> PlatePart {
     };
     // its factors along its own axes and its turn, from the pose and the part's own turn
     let axes = part_axes(part.turn);
-    let (by, turn) = pose_scale_turn(&pose, &axes);
+    let is_tilt = pose[2][0].abs() > 1e-4 || pose[2][1].abs() > 1e-4;
+    let (by, turn) = if is_tilt { ([1.0; 3], 0.0) } else { pose_scale_turn(&pose, &axes) };
     let mut shown = part.clone();
     // The box moves with its bottom centre and takes the scale, not the turn (it stays the
     // size it is while it turns): the box round its corners stretched about that point.
@@ -1416,11 +1507,17 @@ impl FabPartGizmo {
                 if let Some(b) = feature {
                     // A feature: about its own pivot, from the box it has now.
                     let o = b.pivot();
+                    let start_plate = self.plate_at(cx, state, fe.abs, o[2]).unwrap_or([o[0], o[1]]);
                     let start_z = if let Handle::Tilt(a) = handle {
                         let Some(t) = tilt_angle(&self.projector(cx, state).ray(fe.abs), o, a) else { return };
                         t
                     } else {
                         self.height_at(cx, state, fe.abs, o).unwrap_or(o[2])
+                    };
+                    let prev_angle = match handle {
+                        Handle::Turn => (start_plate[1] - o[1]).atan2(start_plate[0] - o[0]).to_degrees(),
+                        Handle::Tilt(_) => start_z,
+                        _ => 0.0,
                     };
                     let axes = b.axes;
                     self.settling = None;
@@ -1428,7 +1525,7 @@ impl FabPartGizmo {
                         handle,
                         part: i,
                         object: rest.object.clone(),
-                        start_plate: self.plate_at(cx, state, fe.abs, o[2]).unwrap_or([o[0], o[1]]),
+                        start_plate,
                         start_screen: fe.abs,
                         start_z,
                         feature: Some(b),
@@ -1445,6 +1542,8 @@ impl FabPartGizmo {
                         offset: [0.0; 3],
                         turn: 0.0,
                         by: [1.0; 3],
+                        prev_angle,
+                        accum_angle: 0.0,
                         // each value from where it is: the pivot, no turn, a factor of 1
                         fine: match handle {
                             Handle::Turn | Handle::Tilt(_) => [Fine::new(0.0); 3],
@@ -1458,18 +1557,25 @@ impl FabPartGizmo {
                 }
                 let base = state.scene_state.nudge_of(rest.element);
                 let part = shown_part(state, rest);
-                let mut o = pivot_in(state, &part);
-                let start_plate = self.plate_at(cx, state, fe.abs, part.min_mm[2]).unwrap_or([o[0], o[1]]);
+                let (live_base, live_mid) = live_pivot(state, rest, part.size()[2]);
+                let mut o = live_base;
+                let start_min_z = live_base[2];
+                let start_plate = self.plate_at(cx, state, fe.abs, start_min_z).unwrap_or([o[0], o[1]]);
                 // a tilt: about the part's middle, from the angle the press is at (kept in start_z);
                 // a Z move: the height along the vertical through the pivot (allowed below 0 in Design).
                 let mut start_z = 0.0;
                 if handle == Handle::MoveZ {
                     start_z = self.height_at(cx, state, fe.abs, o).unwrap_or(o[2]);
                 } else if let Handle::Tilt(a) = handle {
-                    o[2] = (part.min_mm[2] + part.max_mm[2]) * 0.5;
+                    o = live_mid;
                     let Some(t) = tilt_angle(&self.projector(cx, state).ray(fe.abs), o, a) else { return };
                     start_z = t;
                 }
+                let prev_angle = match handle {
+                    Handle::Turn => (start_plate[1] - o[1]).atan2(start_plate[0] - o[0]).to_degrees(),
+                    Handle::Tilt(_) => start_z,
+                    _ => 0.0,
+                };
                 // each value from where it is: the origin, the turn, the scale (by axis)
                 let fine = match handle {
                     Handle::Turn => [Fine::new(part.rotate); 3],
@@ -1488,7 +1594,7 @@ impl FabPartGizmo {
                     start_z,
                     base,
                     pivot: o,
-                    start_min_z: part.min_mm[2],
+                    start_min_z,
                     origin: part.origin,
                     dropped: part.dropped,
                     rotate: part.rotate,
@@ -1499,6 +1605,8 @@ impl FabPartGizmo {
                     offset: [0.0; 3],
                     turn: 0.0,
                     by: [1.0; 3],
+                    prev_angle,
+                    accum_angle: 0.0,
                     fine,
                     pointer: fe.abs,
                     sent: None,
@@ -1527,16 +1635,21 @@ impl FabPartGizmo {
                     }
                     Handle::Tilt(a) => {
                         if let Some(t) = tilt_angle(&self.projector(cx, state).ray(fe.abs), o, a) {
-                            let mut d = t - drag.start_z;
-                            while d > 180.0 { d -= 360.0; }
-                            while d < -180.0 { d += 360.0; }
-                            drag.turn = drag.fine[0].value(d, mods, SNAP_DEG);
+                            drag.accum_angle += angle_delta_deg(drag.prev_angle, t);
+                            drag.prev_angle = t;
+                            drag.turn = drag.fine[0].value(drag.accum_angle, mods, SNAP_DEG);
                         }
                     }
                     Handle::Turn => {
                         if let Some(b) = self.plate_at(cx, state, fe.abs, o[2]) {
-                            let t = swept_deg(drag.start_plate, b, [o[0], o[1]]);
-                            drag.turn = drag.fine[0].value(t, mods, SNAP_DEG);
+                            let dx = b[0] - o[0];
+                            let dy = b[1] - o[1];
+                            if dx.hypot(dy) > 1e-3 {
+                                let ang = dy.atan2(dx).to_degrees();
+                                drag.accum_angle += angle_delta_deg(drag.prev_angle, ang);
+                                drag.prev_angle = ang;
+                            }
+                            drag.turn = drag.fine[0].value(drag.accum_angle, mods, SNAP_DEG);
                         }
                     }
                     Handle::Scale => {
@@ -1615,17 +1728,22 @@ impl FabPartGizmo {
                         pose_turn_shift(about, 0.0, mm_to_world([0.0, 0.0, dz]))
                     }),
                     Handle::Turn => self.plate_at(cx, state, fe.abs, z).map(|b| {
-                        let t = swept_deg(drag.start_plate, b, [drag.pivot[0], drag.pivot[1]]);
+                        let dx = b[0] - drag.pivot[0];
+                        let dy = b[1] - drag.pivot[1];
+                        if dx.hypot(dy) > 1e-3 {
+                            let ang = dy.atan2(dx).to_degrees();
+                            drag.accum_angle += angle_delta_deg(drag.prev_angle, ang);
+                            drag.prev_angle = ang;
+                        }
                         // the turn it ends at, fine and snapped
-                        drag.turn = drag.fine[0].value(drag.rotate + t, mods, SNAP_DEG) - drag.rotate;
+                        drag.turn = drag.fine[0].value(drag.rotate + drag.accum_angle, mods, SNAP_DEG) - drag.rotate;
                         pose_turn_shift(about, drag.turn as f32, vec3(0.0, 0.0, 0.0))
                     }),
                     // a tilt: the angle swept about the axis through the middle, fine and snapped
                     Handle::Tilt(a) => tilt_angle(&self.projector(cx, state).ray(fe.abs), drag.pivot, a).map(|t| {
-                        let mut d = t - drag.start_z;
-                        while d > 180.0 { d -= 360.0; }
-                        while d < -180.0 { d += 360.0; }
-                        drag.turn = drag.fine[0].value(d, mods, SNAP_DEG);
+                        drag.accum_angle += angle_delta_deg(drag.prev_angle, t);
+                        drag.prev_angle = t;
+                        drag.turn = drag.fine[0].value(drag.accum_angle, mods, SNAP_DEG);
                         pose_tilt(mm_to_world(drag.pivot), a, drag.turn)
                     }),
                     Handle::Scale => {
@@ -1716,7 +1834,7 @@ impl FabPartGizmo {
                     }
                     Handle::Tilt(axis) => {
                         if drag.turn != 0.0 {
-                            cx.action(PartAction::Tilt { object: drag.object, axis, deg: drag.turn });
+                            cx.action(PartAction::Tilt { object: drag.object, axis, deg: drag.turn, pivot: Some(drag.pivot) });
                         } else {
                             Self::restore_part(state, &drag);
                         }
@@ -1773,10 +1891,31 @@ impl FabPartGizmo {
         let part = shown_part(state, rest);
         // the scale handles go along the part's own axes as it rests (a drag's stretch keeps them);
         // in Design view, parts can move freely along Z (including below 0), while Print keeps them on the plate.
+        let active_drag = self.drag.as_ref().filter(|d| d.feature.is_none() && d.part == i);
+        let size = match active_drag.map(|d| d.handle) {
+            Some(Handle::Turn | Handle::Tilt(_)) => rest.size(),
+            _ => part.size(),
+        };
         let axes = part_axes(part.turn);
-        let base = pivot_in(state, &part);
-        let size = part.size();
-        let tilt_mid = [base[0], base[1], base[2] + size[2] * 0.5];
+        // Keep the gizmo pivot rock-steady during rotations, tilts, scales, and post-release
+        // settling: recomputing a bounding box on rotated geometry would drift the pivot.
+        let (base, tilt_mid) = match active_drag {
+            Some(d) => match d.handle {
+                Handle::Turn | Handle::Scale | Handle::ScaleAxis(_) | Handle::ScalePlane(_) => (
+                    d.pivot,
+                    [d.pivot[0], d.pivot[1], d.start_min_z + size[2] * 0.5],
+                ),
+                Handle::Tilt(_) => (
+                    [d.pivot[0], d.pivot[1], d.start_min_z],
+                    d.pivot,
+                ),
+                Handle::MoveX | Handle::MoveY | Handle::MoveZ | Handle::MoveFree | Handle::Ghost => {
+                    let b = [d.pivot[0] + d.offset[0], d.pivot[1] + d.offset[1], d.pivot[2] + d.offset[2]];
+                    (b, [b[0], b[1], b[2] + size[2] * 0.5])
+                }
+            },
+            None => live_pivot(state, rest, size[2]),
+        };
         let Some(mut shapes) = self.build_shapes(cx, state, base, tilt_mid, size, part.max_mm, state.modeling(), Some(&axes)) else { return DrawStep::done() };
         if sketch_solid(state, rest).is_some() && moves_as_sketch(state, rest) {
             shapes.tilt = [Vec::new(), Vec::new()];
@@ -1823,13 +1962,15 @@ impl FabPartGizmo {
                 }
                 self.dot(cx, c, 3.5, RING, false);
                 if let Some(d) = self.drag.clone().filter(|d| d.handle == Handle::Turn) {
-                    // The turn as a spoke from the centre, on the plate.
+                    // The turn as a spoke from the centre, on the plate (matching the ring's radius & Z).
                     let pc = d.pivot;
                     let a0 = (d.start_plate[1] - pc[1]).atan2(d.start_plate[0] - pc[0]);
                     let a = a0 + d.turn.to_radians();
-                    let r = (part.size()[0].hypot(part.size()[1]) * 0.5 + 6.0).max(10.0);
                     let proj = self.projector(cx, state);
-                    if let Some(tip) = proj.project(mm_to_world([pc[0] + r * a.cos(), pc[1] + r * a.sin(), part.min_mm[2]])) {
+                    let ppm = proj.points_per_meter_at(mm_to_world(pc));
+                    let len_mm = if ppm > 0.0 { 90.0 / ppm * 1000.0 } else { 0.0 };
+                    let r = (size[0].hypot(size[1]) * 0.5 + 6.0).max(len_mm * 0.45);
+                    if let Some(tip) = proj.project(mm_to_world([pc[0] + r * a.cos(), pc[1] + r * a.sin(), pc[2]])) {
                         self.line(cx, c, tip, 1.5, HOT);
                     }
                     self.readout(cx, d.pointer, &format!("{:+.1}°  → {:.1}°", d.turn, d.rotate + d.turn));
@@ -2098,5 +2239,130 @@ mod tests {
         assert!(sketch_scaled(&state, &clone, [1.5, 1.5, 1.5]).is_none());
         let piv = pivot_in(&state, &clone);
         assert!((piv[0] - 80.0).abs() < 1e-3 && (piv[1] - 40.0).abs() < 1e-3, "linked sketch pivot sits on cloned solid: {piv:?}");
+    }
+
+    #[test]
+    fn rotation_and_tilt_keep_pivot_stationary_for_asymmetric_splines_and_unwrap_past_180() {
+        let mut state = AppState::default();
+        // Strongly asymmetric curved L/S spline (like a curved lofted sheet): its AABB center
+        // drifts by >30 mm under rotation, while its centroid and live pivot must stay pinned.
+        let pts = vec![[0.0, 0.0], [10.0, 100.0], [200.0, 100.0], [180.0, 75.0]];
+        state.plate.sketches.push(SketchSpline {
+            instance: "sketch1".into(),
+            name: "open1".into(),
+            points: pts.clone(),
+            z: 0.0,
+            smooth: true,
+            closed: false,
+            handles: Vec::new(),
+            shape: None,
+            text: None,
+            plane: None,
+            project: None,
+        });
+        state.plate.sketches.push(SketchSpline {
+            instance: "sketch1".into(),
+            name: "rim1".into(),
+            points: pts,
+            z: 40.0,
+            smooth: true,
+            closed: false,
+            handles: Vec::new(),
+            shape: None,
+            text: None,
+            plane: None,
+            project: None,
+        });
+        let make = SketchMake::Loft {
+            of: vec!["open1".into(), "rim1".into()],
+            top: 0.0,
+            bottom: 0.0,
+            top_chamfer: false,
+            bottom_chamfer: false,
+            wall: Some(LoftWall { thickness: 2.0, outward: true, sheet: true }),
+        };
+        state.plate.sketch_solids.push(("sketch1".into(), "sheet1".into(), make));
+        let rest = PlatePart {
+            object: "sketch1/sheet1".into(),
+            script: "sketch1".into(),
+            name: "sheet1".into(),
+            element: Some(ElementId(5)),
+            origin: [0.0, 0.0, 0.0],
+            min_mm: [0.0, 0.0, 0.0],
+            max_mm: [200.0, 100.0, 40.0],
+            ..Default::default()
+        };
+        state.plate.parts.push(rest.clone());
+
+        let p0 = pivot_in(&state, &rest);
+        let about = mm_to_world(p0);
+        for deg in [15.0_f32, 37.0, 45.0, 90.0, 135.0, 185.0, 270.0] {
+            let nudge = pose_turn_shift(about, deg, vec3(0.0, 0.0, 0.0));
+            state.scene_state.set_nudge(Some((ElementId(5), nudge)));
+            let shown = shown_part(&state, &rest);
+            let (live_base, _) = live_pivot(&state, &rest, shown.size()[2]);
+            let shown_piv = pivot_in(&state, &shown);
+            assert!(
+                (live_base[0] - p0[0]).abs() < 1e-2 && (live_base[1] - p0[1]).abs() < 1e-2 && (live_base[2] - p0[2]).abs() < 1e-2,
+                "live_pivot drifted at {deg}°: {live_base:?} vs {p0:?}"
+            );
+            assert!(
+                (shown_piv[0] - p0[0]).abs() < 1e-2 && (shown_piv[1] - p0[1]).abs() < 1e-2 && (shown_piv[2] - p0[2]).abs() < 1e-2,
+                "pivot_in(shown) drifted at {deg}°: {shown_piv:?} vs {p0:?}"
+            );
+        }
+
+        // Committing a 45° SketchMove keeps the rebuilt spline's pivot pinned to the exact same point.
+        state.scene_state.set_nudge(None);
+        let Some(PartAction::SketchMove { splines, .. }) = sketch_turned(&state, &rest, 45.0) else {
+            panic!("expected SketchMove from sketch_turned");
+        };
+        state.plate.sketches = splines;
+        let p_after = pivot_in(&state, &rest);
+        assert!(
+            (p_after[0] - p0[0]).abs() < 1e-2 && (p_after[1] - p0[1]).abs() < 1e-2,
+            "post-commit pivot jumped after 45° rotation: {p_after:?} vs {p0:?}"
+        );
+
+        // Tilting a non-sketch part keeps its tilt_mid and base pinned and does not corrupt yaw.
+        let box_part = PlatePart {
+            object: "box1/box1".into(),
+            script: "box1".into(),
+            name: "box1".into(),
+            element: Some(ElementId(9)),
+            origin: [100.0, 80.0, 0.0],
+            min_mm: [80.0, 60.0, 0.0],
+            max_mm: [120.0, 100.0, 40.0],
+            ..Default::default()
+        };
+        let mid0 = [100.0, 80.0, 20.0];
+        state.scene_state.set_nudge(Some((ElementId(9), pose_tilt(mm_to_world(mid0), 0, 50.0))));
+        let shown_box = shown_part(&state, &box_part);
+        let (tilt_base, tilt_mid) = live_pivot(&state, &box_part, shown_box.size()[2]);
+        assert!(
+            (tilt_mid[0] - mid0[0]).abs() < 1e-2 && (tilt_mid[1] - mid0[1]).abs() < 1e-2 && (tilt_mid[2] - mid0[2]).abs() < 1e-2,
+            "tilt_mid drifted under 50° X tilt: {tilt_mid:?}"
+        );
+        assert!(
+            (tilt_base[0] - 100.0).abs() < 1e-2 && (tilt_base[1] - 80.0).abs() < 1e-2 && tilt_base[2].abs() < 1e-2,
+            "tilt base drifted under 50° X tilt: {tilt_base:?}"
+        );
+        assert!(shown_box.rotate.abs() < 1e-6, "X tilt should not corrupt Z rotate: {}", shown_box.rotate);
+
+        // Continuous unwrapped rotation crosses ±180° smoothly even with Shift fine scaling.
+        let mut prev = 170.0;
+        let mut accum = 0.0;
+        let mut fine = Fine::new(0.0);
+        // Prime fine mode at the drag start (accum = 0), then sweep smoothly past ±180°.
+        let mut last_v = fine.value_with(0.0, true, false, SNAP_DEG);
+        for ang in [175.0, 179.0, -177.0, -170.0] {
+            accum += angle_delta_deg(prev, ang);
+            prev = ang;
+            let v = fine.value_with(accum, true, false, SNAP_DEG);
+            assert!(v > last_v && v <= 2.5, "fine unwrapped angle jumped across ±180°: accum={accum}, v={v}, last_v={last_v}");
+            last_v = v;
+        }
+        assert!((accum - 20.0).abs() < 1e-9, "expected continuous +20° sweep across ±180°, got {accum}");
+        assert!((last_v - 2.0).abs() < 1e-9, "expected 10% fine angle +2.0°, got {last_v}");
     }
 }

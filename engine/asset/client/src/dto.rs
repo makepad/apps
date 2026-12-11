@@ -3136,6 +3136,8 @@ pub enum ChatProviderKind {
     /// tool-less: the game runs the tool calls). Reached over the fleet,
     /// but the model runs at Anthropic: cloud.
     FleetClaude,
+    /// Codex shared by a fleet hub.
+    FleetCodex,
     OpenAi,
     Grok,
     /// Vendor CLIs logged in on the SERVER host; no key ever reaches a
@@ -3151,6 +3153,7 @@ impl ChatProviderKind {
         match self {
             Self::FleetQwen => "fleet-qwen",
             Self::FleetClaude => "fleet-claude",
+            Self::FleetCodex => "fleet-codex",
             Self::OpenAi => "openai",
             Self::Grok => "grok",
             Self::ClaudeCli => "claude-cli",
@@ -3164,6 +3167,7 @@ impl ChatProviderKind {
         match s {
             "fleet-qwen" => Some(Self::FleetQwen),
             "fleet-claude" => Some(Self::FleetClaude),
+            "fleet-codex" => Some(Self::FleetCodex),
             "openai" => Some(Self::OpenAi),
             "grok" => Some(Self::Grok),
             "claude-cli" => Some(Self::ClaudeCli),
@@ -3179,6 +3183,7 @@ impl ChatProviderKind {
         match self {
             Self::FleetQwen => "Qwen · ai-hub fleet",
             Self::FleetClaude => "Claude · ai-hub fleet",
+            Self::FleetCodex => "Codex · AIHub",
             Self::OpenAi => "OpenAI · API",
             Self::Grok => "Grok · API",
             Self::ClaudeCli => "Claude Code · CLI on server",

@@ -119,7 +119,7 @@ fn settled_camera(app: &TestApp) -> String {
 
 fn tab(app: &TestApp, name: &str) {
     if name == "Parts" {
-        parts_tab::reveal(app);
+        return parts_tab::open(app);
     }
     app.locator(Selector::role(Role::Tab).name(name)).wait_visible().click();
 }

@@ -91,7 +91,7 @@ fn retype(app: &TestApp, code: &str) {
 /// Bring a dock panel forward: a tab of its area's stack (Features shares one with Plates and Parts).
 fn show_tab(app: &TestApp, name: &str) {
     if name == "Parts" {
-        parts_tab::reveal(app);
+        return parts_tab::open(app);
     }
     app.locator(Selector::role(Role::Tab).name(name)).wait_visible().click();
 }

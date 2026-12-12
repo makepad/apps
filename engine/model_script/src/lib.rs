@@ -33,6 +33,14 @@ pub enum Admit {
     Withhold(String),
 }
 
+/// A small, immutable recipe captured when the script records a material.
+/// The content key identifies its maps in the model program. Only a worker
+/// building an uncached model requests pixels.
+pub trait ModelTexture: std::fmt::Debug + Send + Sync {
+    fn key(&self) -> String;
+    fn png(&self, channel: makepad_model::SurfaceChannel) -> Result<Vec<u8>, String>;
+}
+
 /// What the builder needs from the VM's host.
 pub trait ModelHost {
     /// A message for the script's author (a validation warning, an unknown
@@ -47,6 +55,10 @@ pub trait ModelHost {
     /// before it enters the build service. A host with untrusted input may
     /// withhold it under its memory policy; the script carries on either way.
     fn admit_program(&self, _alias: &str, _bytes: usize) -> Admit { Admit::Build }
+    /// Resolve now so a later edit of the alias cannot affect this build.
+    fn texture(&self, alias: &str, _metallic: f64) -> Result<std::sync::Arc<dyn ModelTexture>, String> {
+        Err(format!("texture '{alias}' needs a level texture builder"))
+    }
     /// Run one `m.<method>` call of a builder; a host may time it.
     fn call_method(&self, method: LiveId, call: &mut dyn FnMut() -> ScriptValue) -> ScriptValue {
         let _ = method;

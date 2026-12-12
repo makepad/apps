@@ -469,6 +469,7 @@ fn build_with_limit(request: &ScriptModelRequest, session: Option<StoreSession>,
             let lock = lock.take().expect("a build holds its lock");
             let mut fetcher = None;
             let mut fetch = |alias: &str| -> Result<Vec<u8>, String> {
+                if let Some(image) = request.textures.fetch(alias) { return image; }
                 if let Some(bytes) = host.bundled(alias) { return Ok(bytes.to_vec()); }
                 if fetcher.is_none() { fetcher = Some(host.fetcher(session.clone(), variant.clone())?); }
                 fetcher.as_mut().unwrap()(alias)

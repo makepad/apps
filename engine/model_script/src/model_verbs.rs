@@ -15,7 +15,7 @@
 
 use crate::rig_rest::{rig_rest, RigRest};
 use crate::value::*;
-use crate::{Admit, ModelHost};
+use crate::{Admit, ModelHost, ModelTexture};
 use makepad_csg_math::{portable::PortableFloat, Vec3d};
 use makepad_model::transform::{inverse, matrix_mul, transform_point, Matrix4, IDENTITY_MATRIX};
 use makepad_model::{
@@ -35,6 +35,18 @@ use std::sync::{Arc, Mutex};
 
 pub const SCRIPT_MODEL_PREFIX: &str = "gen/mdl/";
 
+/// Content-addressed image inputs. The graph stays small until a worker
+/// actually needs the corresponding image layer.
+#[derive(Clone, Debug, Default)]
+pub struct ModelTextures(Arc<HashMap<String, (Arc<dyn ModelTexture>, SurfaceChannel)>>);
+
+impl ModelTextures {
+    pub fn fetch(&self, image: &str) -> Option<Result<Vec<u8>, String>> {
+        let (source, channel) = self.0.get(image)?;
+        Some(source.png(*channel))
+    }
+}
+
 /// One compile the app owes the script.
 #[derive(Clone, Debug)]
 pub struct ScriptModelRequest {
@@ -43,6 +55,7 @@ pub struct ScriptModelRequest {
     pub title: String,
     pub class: String,
     pub program: Arc<Vec<ProgramOp>>,
+    pub textures: ModelTextures,
     /// The builder's materials by their bindings (material `i + 1` is `materials[i]`).
     pub materials: Arc<Vec<String>>,
     /// Texture generation before the worker build; excluded from the program hash.
@@ -232,7 +245,7 @@ fn post_builtin_model(host: Option<&dyn ModelHost>, alias: &str, class: &str, pr
             return;
         }
     };
-    let request = ScriptModelRequest { alias: alias.into(), hash: hash.clone(), title: alias.rsplit('/').next().unwrap_or(alias).replace('-', " "), class: class.into(), program: Arc::new(program), materials: Arc::new(Vec::new()), texture_timings: Arc::new(Vec::new()) };
+    let request = ScriptModelRequest { alias: alias.into(), hash: hash.clone(), title: alias.rsplit('/').next().unwrap_or(alias).replace('-', " "), class: class.into(), program: Arc::new(program), textures: ModelTextures::default(), materials: Arc::new(Vec::new()), texture_timings: Arc::new(Vec::new()) };
     let Some(request) = CAPTURE.with(|c| match c.borrow_mut().as_mut() { Some(v) => { v.push(request); None } None => Some(request) }) else { return };
     let rig = rig_rest(&request.program).map(Arc::new);
     if let Some(Admit::Withhold(reason)) = host.map(|host| host.admit_program(alias, bytes)) {
@@ -271,7 +284,7 @@ fn withhold(request: ScriptModelRequest, bounds: Option<[[f64; 3]; 2]>, rig: Opt
         r.program_bytes.remove(&alias);
         r.withheld.insert(alias.clone(), (request.hash.clone(), reason));
         r.withheld_rev += 1;
-        let retired = r.requested.insert(alias, ScriptModelRequest { program: Arc::new(Vec::new()), ..request });
+        let retired = r.requested.insert(alias, ScriptModelRequest { program: Arc::new(Vec::new()), textures: ModelTextures::default(), ..request });
         (retired, old_rig)
     }); // Drop the replaced program outside the registry lock.
 }
@@ -393,6 +406,7 @@ struct ModelBuilder {
     /// The first operation that has no encoding: the build refuses the program.
     op_error: Option<String>,
     materials: Vec<String>,
+    textures: ModelTextures,
     texture_timings: Vec<makepad_model::TextureTiming>,
     /// Texture tile size in metres for materials declared with `tile`.
     tiles: HashMap<String, f64>,
@@ -553,7 +567,7 @@ pub fn v_model_new(vm: &mut ScriptVm, host: &Rc<dyn ModelHost>, args: ScriptObje
         class = "prop".into();
     }
     let ty = builder_type(vm, host);
-    let builder = ModelBuilder { name: slug(&name), class, ops: Arc::new(Vec::new()), op_keys: Vec::new(), op_error: None, materials: Vec::new(), texture_timings: Vec::new(), tiles: HashMap::new(), scene: SceneState::default(), bounds: BTreeMap::new(), decals: BTreeSet::new(), logged_detached_paint: false, rigged: false, rest_hips: None, clip_rest: Vec::new(), selections: 0, lod_models: Vec::new(), habitat, body_names: HashMap::new(), sites: HashMap::new(), looped: HashMap::new(), aspects: HashMap::new() };
+    let builder = ModelBuilder { name: slug(&name), class, ops: Arc::new(Vec::new()), op_keys: Vec::new(), op_error: None, materials: Vec::new(), textures: ModelTextures::default(), texture_timings: Vec::new(), tiles: HashMap::new(), scene: SceneState::default(), bounds: BTreeMap::new(), decals: BTreeSet::new(), logged_detached_paint: false, rigged: false, rest_hips: None, clip_rest: Vec::new(), selections: 0, lod_models: Vec::new(), habitat, body_names: HashMap::new(), sites: HashMap::new(), looped: HashMap::new(), aspects: HashMap::new() };
     vm.bx.heap_mut().new_handle(ty, Box::new(BuilderHandle(builder))).into()
 }
 
@@ -1152,13 +1166,27 @@ impl Recorder<'_, '_> {
             other => return self.fail(format!("m.image channel '{other}': base_color, normal, metallic_roughness, occlusion or emissive")),
         };
         let layer = opt_text(self.vm, o, id!(layer)).unwrap_or_else(|| "image".into());
-        self.push(ProgramOp::ImageLayer { material: index, channel, layer: layer.clone(), image });
-        self.op(Operation::Surface(SurfaceOperation::Mips { material: index, channel, layer }));
+        self.image_layer(index, channel, layer, image);
         NIL
+    }
+    fn image_layer(&mut self, material: u32, channel: SurfaceChannel, layer: String, image: String) {
+        self.push(ProgramOp::ImageLayer { material, channel, layer: layer.clone(), image });
+        self.op(Operation::Surface(SurfaceOperation::Mips { material, channel, layer }));
     }
     fn m_material(&mut self) -> ScriptValue {
         let name = self.new_name();
-        let o = self.opts(0, &["color", "metallic", "roughness", "emissive", "emissive_strength", "alpha", "double_sided", "pattern", "tile", "wind", "clearcoat", "flake", "rim", "crown", "cutoff", "lamp"]);
+        let o = self.opts(0, &["color", "metallic", "roughness", "emissive", "emissive_strength", "alpha", "double_sided", "pattern", "texture", "tile", "wind", "clearcoat", "flake", "rim", "crown", "cutoff", "lamp"]);
+        let metallic = opt_num(self.vm, o, id!(metallic)).unwrap_or(0.).clamp(0., 1.);
+        let texture = opt(self.vm, o, id!(texture));
+        let texture = if texture.is_nil() { None } else {
+            if !texture.is_string_like() { return self.fail("texture needs the alias returned by t.build()"); }
+            if !opt(self.vm, o, id!(pattern)).is_nil() { return self.fail("texture and pattern are mutually exclusive"); }
+            let alias = value_string(self.vm, texture);
+            match self.host.texture(&alias, metallic) {
+                Ok(snapshot) => Some(snapshot),
+                Err(message) => return self.fail(message),
+            }
+        };
         let index = match self.b().materials.iter().position(|m| *m == name) { Some(i) => i, None => { self.b().materials.push(name.clone()); self.b().materials.len() - 1 } } as u32 + 1;
         if index >= 256 { return self.fail("too many materials (255)"); }
         // `tile`: the pattern repeats every this many metres on the parts
@@ -1175,7 +1203,7 @@ impl Recorder<'_, '_> {
         let pattern = opt(self.vm, o, id!(pattern)).as_object();
         let mut surface = SurfaceMaterial {
             base_color: if pattern.is_some() { [1.; 4] } else { [color[0], color[1], color[2], alpha] },
-            metallic: opt_num(self.vm, o, id!(metallic)).unwrap_or(0.).clamp(0., 1.),
+            metallic,
             roughness: opt_num(self.vm, o, id!(roughness)).unwrap_or(0.6).clamp(0., 1.),
             alpha: match alpha_mode { "mask" => SurfaceAlpha::Mask, "blend" => SurfaceAlpha::Blend, _ => SurfaceAlpha::Opaque },
             ..Default::default()
@@ -1206,6 +1234,15 @@ impl Recorder<'_, '_> {
         }
         self.op(Operation::SetMaterial { material: index, value: Material { color: [color[0], color[1], color[2]], base_color_png: Vec::new() } });
         self.op(Operation::Surface(SurfaceOperation::Material { material: index, value: surface }));
+        if let Some(source) = texture {
+            let key = source.key();
+            for channel in [SurfaceChannel::BaseColor, SurfaceChannel::Normal, SurfaceChannel::MetallicRoughness] {
+                // ImageLayer includes this name in the canonical operation key.
+                let image = format!("{key}-{}", channel.name());
+                Arc::make_mut(&mut self.b().textures.0).entry(image.clone()).or_insert_with(|| (source.clone(), channel));
+                self.image_layer(index, channel, "texture".into(), image);
+            }
+        }
         if let Some(p) = pattern {
             let kind = opt_text(self.vm, Some(p), id!(kind)).unwrap_or_else(|| "noise".into());
             let kind = match kind.as_str() {
@@ -1988,7 +2025,7 @@ impl Recorder<'_, '_> {
             };
             keyed.map(|(program, (hash, bytes))| {
                 let alias = format!("{SCRIPT_MODEL_PREFIX}{}", b.name);
-                let request = ScriptModelRequest { alias: alias.clone(), hash: hash.clone(), title: b.name.replace('-', " "), class: b.class.clone(), program, materials: Arc::new(b.materials.clone()), texture_timings: Arc::new(b.texture_timings.clone()) };
+                let request = ScriptModelRequest { alias: alias.clone(), hash: hash.clone(), title: b.name.replace('-', " "), class: b.class.clone(), program, textures: b.textures.clone(), materials: Arc::new(b.materials.clone()), texture_timings: Arc::new(b.texture_timings.clone()) };
                 let bounds = b.bounds.keys().fold(None, |acc, name| merge(acc, b.translated_bounds(name)));
                 (alias, hash, bytes, (request, bounds))
             })

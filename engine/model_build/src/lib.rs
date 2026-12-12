@@ -36,6 +36,9 @@ pub trait BuildHost: Send + Sync + 'static {
     /// An offline host can compile immediately. A connecting host waits
     /// briefly for the cache before repeating builds already in the store.
     fn expects_store(&self) -> bool { true }
+    /// One frame needs only original geometry. A renderer in this mode
+    /// never publishes a partial build as a completed asset.
+    fn preview_only(&self) -> bool { false }
     /// A model the app ships itself, for `m.import` without a store.
     fn bundled(&self, alias: &str) -> Option<&'static [u8]>;
     /// A store fetcher for `m.import` (worker thread; made on first use).
@@ -460,7 +463,7 @@ fn build_with_limit(request: &ScriptModelRequest, session: Option<StoreSession>,
             let document = restored.expect("a detail hit has a decoded document");
             let lock = lock.take().expect("a detail hit holds its build lock");
             let view_model = request.alias.starts_with("gen/mdl/arms-");
-            let plan = FollowUpPlan::new(&document, impostor_request(&request.program), view_model);
+            let plan = if host.preview_only() { None } else { FollowUpPlan::new(&document, impostor_request(&request.program), view_model) };
             log!("script model '{}': full detail from the asset store; distance representations follow", request.alias);
             match plan {
                 Some(plan) => follow_up = Some(BuildLater { document, compiled: makepad_model::CompileCache::default(), glb: None, detail: None, plan, lock, session: session.clone() }),
@@ -498,7 +501,7 @@ fn build_with_limit(request: &ScriptModelRequest, session: Option<StoreSession>,
             }
             // First-person arms only ever draw at arm's length: no LODs.
             let view_model = request.alias.starts_with("gen/mdl/arms-");
-            let plan = FollowUpPlan::new(&built.document, impostor, view_model);
+            let plan = if host.preview_only() { None } else { FollowUpPlan::new(&built.document, impostor, view_model) };
             let base = built.compiled.glb;
             // Images in the load-ready form (UASTC mips), encoded once here.
             let t_images = Instant::now();
@@ -519,7 +522,7 @@ fn build_with_limit(request: &ScriptModelRequest, session: Option<StoreSession>,
     };
     if cancelled() { return Err("superseded by a newer revision".into()); }
     cache::memory_put(&request.hash, glb.clone());
-    let publish = publish.map(|(lock, replaces_detail)| PublishLater { lock, session, glb: glb.clone(), replaces_detail });
+    let publish = publish.filter(|_| !host.preview_only()).map(|(lock, replaces_detail)| PublishLater { lock, session, glb: glb.clone(), replaces_detail });
     if let Some(lookup) = cache::lookup_time(&request.hash) { timing = format!("lookup {} ms, {timing}", lookup.as_millis()); }
     makepad_platform::thread::checkpoint().map_err(|_| "superseded by a newer revision")?;
     let t_prepare = Instant::now();

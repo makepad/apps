@@ -33,6 +33,9 @@ pub trait BuildHost: Send + Sync + 'static {
     /// The store session and asset variant builds use now (UI thread; no
     /// session until the store attaches).
     fn store(&self) -> (Option<StoreSession>, Option<String>);
+    /// An offline host can compile immediately. A connecting host waits
+    /// briefly for the cache before repeating builds already in the store.
+    fn expects_store(&self) -> bool { true }
     /// A model the app ships itself, for `m.import` without a store.
     fn bundled(&self, alias: &str) -> Option<&'static [u8]>;
     /// A store fetcher for `m.import` (worker thread; made on first use).
@@ -968,7 +971,7 @@ pub fn poll() -> (bool, Vec<Finished>) {
         // Until the store attaches (a few seconds after launch) a build cannot
         // look up a cached product; hold new compiles briefly instead of
         // repeating work the store already has.
-        let store_pending = store.is_none() && b.started.elapsed() < std::time::Duration::from_secs(10);
+        let store_pending = store.is_none() && host().expects_store() && b.started.elapsed() < std::time::Duration::from_secs(10);
         while !store_pending && !b.alone && b.running.iter().filter(|r| !r.cached).count() < pool.worker_count().max(1) {
             // Compile slots go to programs the store does not have (probed
             // misses, or anything when there is no store).

@@ -268,6 +268,7 @@ impl App {
                     if stack { (Flow::Down, 2.0) } else { (Flow::right(), 16.0) };
             }
             for (id, min_width) in [(ids!(settings_columns), 690.), (ids!(network_main), 690.), (ids!(replay_columns), 690.),
+                (ids!(pair_columns), 500.),
                 (ids!(logic_pods), 540.), (ids!(system_setup), 710.)] {
                 if let Some(mut body) = self.panel.view(cx, id).borrow_mut() {
                     body.layout.flow = if w < min_width { Flow::Down } else { Flow::right() };

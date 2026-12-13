@@ -69,6 +69,7 @@ mod replay_drive;
 mod replay_panel;
 mod network_admin;
 mod network_panel;
+mod qr_widget;
 mod replay_plot;
 mod replay_record;
 mod fra;
@@ -634,6 +635,7 @@ impl AppMain for App {
         audio_plot::script_mod(vm);
         usb_gadget_widgets::script_mod(vm);
         replay_plot::script_mod(vm);
+        qr_widget::script_mod(vm);
         log_window::script_mod(vm);
         safe_mode::script_mod(vm);
         splash_api::install(vm);

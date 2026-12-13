@@ -235,11 +235,14 @@ the supported workspace controls for fixture and replay operations.
 
 Pair a computer over HTTPS
 
-On the instrument open System → Network & SSH → Pair computer. The pin and
-access key belong to this scope. Run dso-ai.py pair SCOPE_IP on the computer
-and enter both values. Revoke access on the same page to invalidate the key.
-The on-instrument admin commands dso-boot eval --ai-pair and --ai-revoke
-perform the same operations. Store the pairing record privately.
+Run dso-ai.py pair on the computer. It finds the scope (or takes its address),
+shows a 6-digit code and waits. Compare it with the code on the instrument and
+tap Allow there. Each computer gets its own token, which System → Network & SSH
+can revoke. Show QR Code on that page offers a one-time link for
+dso-ai.py pair --qr LINK. Manual key shows a shared pin and access key for
+dso-ai.py pair --manual SCOPE_IP. The on-instrument admin commands dso-boot eval
+--ai-pair prints that manual key and --ai-revoke removes every credential. Store
+the pairing record privately.
 
   dso-ai.py api
   dso-ai.py status
@@ -252,6 +255,9 @@ perform the same operations. Store the pairing record privately.
 
 The app serves HTTPS on its reported Ethernet IPv4 address, port 5560.
 Verify its SHA-256 certificate pin before sending Authorization: Bearer KEY.
+The pairing requests carry no bearer: POST /v1/pair/start, /v1/pair/poll and
+/v1/pair/qr, as libs/device_pair describes them. A client must require the same
+certificate on every connection of one pairing.
 Replies from status, call and eval are JSON values. An accepted setter may
 precede hardware readback; read status to observe what the instrument applied.
 

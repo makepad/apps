@@ -1,0 +1,329 @@
+#!/bin/sh
+# OOS rcS starts "dso-boot run" in the stock supervisor's setsid session.
+# Configuration and release decisions survive a power cut on the OOS partition.
+umask 077
+cfg=/oos/makepad-dso
+data=/mnt/makepad-data/makepad-dso
+root=/tmp/makepad-runtime
+state=/tmp/makepad-dso.boot
+bootlog=/tmp/makepad-dso-boot.log
+uilog=/tmp/makepad-dso-ui.log
+adclog=/tmp/makepad-dso-acquire.log
+
+error() { echo "dso-boot: $*" >&2; }
+log() { printf '[%s] %s\n' "$(cut -d' ' -f1 /proc/uptime)" "$*" >> "$bootlog"; }
+valid_name() {
+    case "$1" in ''|[-.]*|*[!a-zA-Z0-9._-]*) return 1 ;; esac
+    [ "${#1}" -le 128 ]
+}
+read_name() {
+    [ -f "$cfg/$1" ] || return 1
+    value=$(cat "$cfg/$1") && valid_name "$value" && printf '%s\n' "$value"
+}
+put() {
+    printf '%s\n' "$2" > "$cfg/.$1.$$" && mv -f "$cfg/.$1.$$" "$cfg/$1"
+}
+mounted() { awk -v dir="$1" '$5 == dir {ok=1} END {exit !ok}' /proc/self/mountinfo; }
+config_ready() {
+    mounted /oos || { error "/oos is not mounted"; return 1; }
+    mkdir -p "$cfg/failed"
+}
+# Selection commands and short boot decisions share this lock. The long-running
+# supervisor, release checks and health probes never hold it.
+locked() (
+    i=0
+    while ! mkdir /tmp/makepad-dso.config-lock 2>/dev/null; do
+        [ "$i" -lt 10 ] || { error "configuration is busy"; exit 1; }
+        sleep 1
+        i=$((i+1))
+    done
+    trap 'rmdir /tmp/makepad-dso.config-lock' EXIT
+    trap 'exit 1' HUP INT TERM
+    "$@"
+)
+release_ok() (
+    valid_name "$1" && cd "$data/releases/$1" &&
+    [ -f SHA256SUMS ] && [ -d resources ] || exit 1
+    for exe in makepad-dso dsoctl dso-stream; do
+        [ -x "$exe" ] && awk -v exe="$exe" '{
+            path=$2; sub(/^\*/, "", path); sub(/^\.\//, "", path)
+            if(length($1)==64 && $1 ~ /^[[:xdigit:]]+$/ && path==exe) ok=1
+        } END {exit !ok}' SHA256SUMS || exit 1
+    done
+    sha256sum -c SHA256SUMS
+)
+queue_release() {
+    put pending "$1" && : > "$cfg/enabled" && sync
+}
+set_enabled() {
+    if [ "$1" = enable ]; then : > "$cfg/enabled" || return 1
+    else rm -f "$cfg/enabled" || return 1; fi
+    sync
+}
+# A healthy receipt resolves a power cut part way through moving the previous
+# and active pointers. active always names a release that passed all probes.
+finish_promotion() {
+    [ -e "$cfg/healthy" ] || return 0
+    new=$(read_name healthy) || return 1
+    old=$(read_name active) || old=
+    if [ "$old" != "$new" ]; then
+        if [ -n "$old" ] && [ ! -e "$cfg/failed/$old" ]; then
+            put previous "$old" && sync || return 1
+        fi
+        put active "$new" && sync || return 1
+    fi
+    rm -f "$cfg/healthy" && sync
+}
+reject_trial() {
+    [ -e "$cfg/trial" ] || return 0
+    bad=$(read_name trial) || return 1
+    # Rename on the same mount: an interrupted attempt is either still a
+    # trial or is quarantined. Both exclude uncontrolled retries on reboot.
+    mv -f "$cfg/trial" "$cfg/failed/$bad" && sync || return 1
+    log "release $bad failed or was interrupted; explicit try can retry it"
+}
+recover() { finish_promotion && reject_trial; }
+begin_attempt() {
+    [ ! -e "$cfg/trial" ] || return 1
+    if [ "$1" != pending ]; then [ ! -e "$cfg/failed/$2" ]; return; fi
+    [ "$(read_name pending)" = "$2" ] || return 1
+    if [ ! -e "$cfg/failed/$2" ] &&
+        { [ "$(read_name active)" = "$2" ] || [ "$(read_name previous)" = "$2" ]; }; then
+        rm "$cfg/pending" && sync
+    else
+        mv "$cfg/pending" "$cfg/trial" && sync && rm -f "$cfg/failed/$2" && sync
+    fi
+}
+confirm_release() {
+    if [ -e "$cfg/trial" ]; then
+        [ "$(read_name trial)" = "$1" ] && mv "$cfg/trial" "$cfg/healthy" || return 1
+    elif [ "$(read_name active)" = "$1" ]; then
+        return 0
+    else
+        put healthy "$1" || return 1
+    fi
+    sync && finish_promotion
+}
+record_failure() {
+    if [ -e "$cfg/trial" ]; then
+        [ "$(read_name trial)" = "$1" ] && reject_trial
+    else
+        printf '%s\n' "$1" > "$cfg/failed/$1" && sync
+    fi
+}
+alive() {
+    [ -n "$1" ] && kill -0 "$1" 2>/dev/null && ! grep -q '^State:[[:space:]]*Z' "/proc/$1/status"
+}
+query() { printf '%s\n' "$1" | timeout 3 nc -w 2 127.0.0.1 5555 | head -n 1 | tr -d '\r'; }
+hardware_ok() {
+    query '*IDN?;:SYST:STAT?' | grep -Eq '^OOS,DHO924S,[^;]*;.* hw frames [0-9]+([[:space:]]|$)'
+}
+splash_ok() {
+    result=$(timeout 5 chroot "$root" /opt/makepad-dso/dsoctl 'mod.dso.status()') &&
+        printf '%s\n' "$result" | grep -q '"render_mode"'
+}
+stock_ui() {
+    log "starting stock OOS supervisor"
+    exec /bin/sh -c 'while [ ! -e /tmp/oos-ui.off ]; do /bin/oos-ui $(cat /tmp/oos-ui.args) >> /tmp/oos-ui.log 2>&1; sleep 2; done'
+}
+cold_ready() {
+    elapsed=0
+    while [ "$elapsed" -lt 180 ]; do
+        if [ -r /tmp/oos-boot.status ]; then
+            outcome=$(awk -F '\t' '$1 ~ /^[0-9]+([.][0-9]+)?$/ && ($2=="end" || $2=="abort") {s=$2} END {print s}' /tmp/oos-boot.status)
+            case "$outcome" in end) return 0 ;; abort) log "OOS cold boot aborted"; return 1 ;; esac
+        fi
+        sleep 1
+        elapsed=$((elapsed+1))
+    done
+    log "timed out waiting for OOS cold boot"
+    return 1
+}
+# Only unmount paths successfully mounted by this process, in reverse order.
+record_mount() { mounts="$1 $mounts"; }
+bind_at() {
+    [ -d "$1" ] && [ -d "$2" ] && [ ! -L "$2" ] && ! mounted "$2" &&
+        mount -o bind "$1" "$2" && record_mount "$2"
+}
+mount_runtime() {
+    [ -x "$data/runtime/opt/oos-free-run/oos-ui" ] && [ -d "$data/releases/$1" ] || return 1
+    mkdir -p "$root" && [ ! -L "$root" ] || return 1
+    # Avoid covering a leftover or externally managed child mount.
+    awk -v p="$root" '$5==p || index($5,p "/")==1 {found=1} END {exit found}' /proc/self/mountinfo || return 1
+    bind_at "$data/runtime" "$root" || return 1
+    for sub in dev proc sys; do bind_at "/$sub" "$root/$sub" || return 1; done
+    [ -d "$root/tmp" ] && [ ! -L "$root/tmp" ] &&
+        mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs "$root/tmp" && record_mount "$root/tmp" || return 1
+    bind_at "$data/releases/$1" "$root/opt/makepad-dso" && mkdir -p "$root/tmp/dso-home" || return 1
+    # Only user preferences are writable from the chroot. A missing backing
+    # directory still permits a normal acquisition session with a local theme.
+    if ! { [ ! -L "$cfg/preferences" ] && mkdir -p "$cfg/preferences" "$root/tmp/dso-home/preferences" &&
+           bind_at "$cfg/preferences" "$root/tmp/dso-home/preferences"; }; then
+        log "Theme preferences unavailable across boots"
+    fi
+    return 0
+}
+cleanup() {
+    rm -f "$state/running"
+    for pid in "$ui" "$adc" "$net_admin"; do if alive "$pid"; then kill -TERM "$pid" 2>/dev/null || :; fi; done
+    i=0
+    while { alive "$ui" || alive "$adc" || alive "$net_admin"; } && [ "$i" -lt 4 ]; do sleep 1; i=$((i+1)); done
+    for pid in "$ui" "$adc" "$net_admin"; do
+        [ -n "$pid" ] || continue
+        if alive "$pid"; then kill -KILL "$pid" 2>/dev/null || :; fi
+        # Do not start another FPGA owner while this child still holds it.
+        wait "$pid" 2>/dev/null || :
+    done
+    ui= adc= net_admin=
+    if [ -n "$tty_mode" ]; then stty -F /dev/ttyS0 "$tty_mode" || :; tty_mode=; fi
+    for dest in $mounts; do
+        umount "$dest" || { log "detaching busy $dest"; umount -l "$dest" || return 1; }
+    done
+    mounts=
+}
+prepare_startup() {
+    profiles=$cfg
+    [ ! -d "$cfg/power-on" ] || profiles="$cfg/power-on"
+    staged=/tmp/dso-home/startup.splash
+    early_view=0
+    if [ "$(chroot "$root" /opt/makepad-dso/dsoctl --boot-profile-version 2>/dev/null)" = makepad-dso-startup-v1 ]; then
+        early_view=1
+        if [ -s "$profiles/startup.splash" ]; then
+            cp "$profiles/startup.splash" "$root$staged.new" && mv -f "$root$staged.new" "$root$staged" || return 1
+        fi
+    fi
+    [ -r "$profiles/startup.scpi" ] || return 0
+    n=0
+    while IFS= read -r group || [ -n "$group" ]; do
+        case "$group" in ''|'#'*) continue ;; *'?'*) log "startup.scpi expects setter groups; skipped group"; continue ;; esac
+        result=$(query "${group%;};:SYST:ERR?;:TRIG:STAT?")
+        case "$result" in 0,*';STOP'|0,*';TD'|0,*';AUTO'|0,*';WAIT') : ;;
+            *) log "startup.scpi group $((n+1)) failed: $result"; continue ;; esac
+        n=$((n+1))
+    done < "$profiles/startup.scpi"
+    log "applied $n SCPI groups before UI launch"
+}
+# The helper stays on the OOS host. Its only listener is a private Unix socket
+# inside this release's /tmp/dso-home; network management is optional.
+start_network_admin() {
+    ctl=$root/opt/makepad-dso/dsoctl
+    [ "$(timeout 2 "$ctl" --network-admin-version 2>/dev/null)" = makepad-dso-network-v1 ] || return 1
+    "$ctl" --internal-network-admin </dev/null >> "$bootlog" 2>&1 &
+    net_admin=$!
+}
+start_release() {
+    release_ok "$1" >> "$bootlog" 2>&1 || { log "$1 checksum or release layout failed"; return 1; }
+    mount_runtime "$1" || { log "$1 runtime mount failed"; return 1; }
+    [ -r /dev/xdma0_bypass ] && [ -c /dev/ttyS0 ] || { log "missing Rigol hardware nodes"; return 1; }
+    tty_mode=$(stty -F /dev/ttyS0 -g) || return 1
+    "$root/opt/oos-free-run/oos-ui" --serve --hw --afe >> "$adclog" 2>&1 &
+    adc=$!
+    i=0
+    while ! hardware_ok; do
+        alive "$adc" && [ "$i" -lt 10 ] || { log "$1 hardware SCPI unavailable"; return 1; }
+        sleep 1; i=$((i+1))
+    done
+    net_tries=0
+    if start_network_admin; then net_tries=3; fi
+    prepare_startup || { log "$1 startup preparation failed"; return 1; }
+    stty -F /dev/ttyS0 1500000 raw -echo min 1 time 0 || return 1
+    # Rotate by attempt so an old first-frame message cannot pass this probe.
+    [ ! -f "$uilog" ] || mv -f "$uilog" "$uilog.previous" || return 1
+    chroot "$root" /usr/bin/env HOME=/tmp/dso-home MAKEPAD=linux_direct MAKEPAD_HAL_BACKEND=gl \
+        MAKEPAD_DRM_DEVICE=/dev/dri/card0 MAKEPAD_DRM_CONNECTOR=DSI-1 MAKEPAD_DSO_ADDR=127.0.0.1:5555 \
+        MAKEPAD_DSO_SCPI_APPLIED=1 MAKEPAD_DSO_STARTUP_SPLASH="$staged" \
+        MAKEPAD_DSO_PANEL=/dev/ttyS0 MAKEPAD_DSO_LEDS=/dev/ttyS0 /opt/makepad-dso/makepad-dso --remote > "$uilog" 2>&1 &
+    ui=$!
+    i=0
+    while ! { grep -qF '[hal-direct-gl] card0-DSI-1 first frame on scanout' "$uilog" && splash_ok; }; do
+        alive "$ui" && alive "$adc" && [ "$i" -lt 18 ] || { log "$1 scanout or Splash probe failed"; return 1; }
+        sleep 1; i=$((i+1))
+    done
+    if [ "$early_view" = 0 ] && [ -s "$profiles/startup.splash" ]; then
+        timeout 15 chroot "$root" /opt/makepad-dso/dsoctl < "$profiles/startup.splash" >> "$bootlog" 2>&1 ||
+            log "legacy release startup.splash failed"
+    fi
+    if [ -e "$cfg/trial" ]; then
+        i=0
+        while [ "$i" -lt 20 ]; do alive "$ui" && alive "$adc" || return 1; sleep 1; i=$((i+1)); done
+    fi
+    # The sidecar admits eight SCPI clients. Once the UI is connected, verify
+    # its actual acquisition session without competing with it for a ninth slot.
+    # The initial hardware_ok check already verified the model and FPGA status.
+    result=$(timeout 5 chroot "$root" /opt/makepad-dso/dsoctl 'mod.dso.status()') &&
+        printf '%s\n' "$result" | grep -Eq '"connected"[[:space:]]*:[[:space:]]*true' &&
+        alive "$ui" && alive "$adc" || { log "$1 acquisition or UI health check failed"; return 1; }
+    locked confirm_release "$1" || { log "$1 could not persist confirmation"; return 1; }
+    printf '%s\n' "$1" > "$state/running"
+    log "serving confirmed $1 on hardware, KMS and Splash"
+    while alive "$ui" && alive "$adc"; do
+        if [ -n "$net_admin" ] && ! alive "$net_admin"; then
+            wait "$net_admin" 2>/dev/null || :
+            net_admin=
+            if [ "$net_tries" -gt 0 ]; then
+                net_tries=$((net_tries - 1))
+                start_network_admin || log "network settings helper unavailable"
+            else log "network settings helper stopped"; fi
+        fi
+        sleep 2
+    done
+    log "$1 stopped unexpectedly"
+    return 1
+}
+run() {
+    mkdir "$state" 2>/dev/null || { error "boot supervisor already owns $state"; return 1; }
+    [ -e "$cfg/enabled" ] || stock_ui
+    config_ready && locked recover || { log "release state unavailable"; stock_ui; }
+    cold_ready || stock_ui
+    for candidate in $(pidof oos-ui oos-ui.new oos-fpgad makepad-dso 2>/dev/null); do
+        if alive "$candidate"; then log "display/acquisition already owned by PID $candidate"; return 1; fi
+    done
+    /bin/dso-storage mount >> "$bootlog" 2>&1 || { log "internal storage unavailable"; stock_ui; }
+    adc= ui= net_admin= mounts= tty_mode=
+    trap 'cleanup; exit 143' HUP INT TERM
+    tried=' '
+    for pointer in pending active previous; do
+        release=$(read_name "$pointer") || continue
+        case "$tried" in *" $release "*) continue ;; esac
+        tried="$tried$release "
+        [ "$pointer" = pending ] || [ ! -e "$cfg/failed/$release" ] || continue
+        locked begin_attempt "$pointer" "$release" || continue
+        log "starting $pointer release $release"
+        start_release "$release"
+        cleanup || { log "could not detach runtime"; break; }
+        locked record_failure "$release" || { log "could not record failed release"; break; }
+    done
+    trap - HUP INT TERM
+    stock_ui
+}
+status() {
+    if [ -e "$cfg/enabled" ]; then echo 'enabled=yes'; else echo 'enabled=no'; fi
+    for pointer in active previous pending trial; do
+        printf '%s=%s\n' "$pointer" "$(read_name "$pointer" || :)"
+    done
+    if [ -r "$state/running" ]; then printf 'running=%s\n' "$(cat "$state/running")"; fi
+    for file in "$cfg"/failed/*; do [ ! -f "$file" ] || printf 'failed=%s\n' "${file##*/}"; done
+}
+[ "$(id -u)" = 0 ] || { error "root required"; exit 1; }
+case "${1:-}" in
+    run) run ;;
+    status) status ;;
+    eval|stream)
+        action=$1; shift
+        tool=dsoctl; [ "$action" = eval ] || tool=dso-stream
+        [ -x "$root/opt/makepad-dso/$tool" ] || { error "no Makepad runtime"; exit 1; }
+        exec chroot "$root" "/opt/makepad-dso/$tool" "$@" ;;
+    stock|enable) config_ready && locked set_enabled "$1" ;;
+    try|rollback)
+        config_ready || exit 1
+        if [ "$1" = rollback ]; then
+            name=$(read_name previous) || { error "no previous release"; exit 1; }
+        else
+            [ "$#" -eq 2 ] && valid_name "$2" || { error "invalid release name"; exit 2; }
+            name=$2
+        fi
+        /bin/dso-storage mount && release_ok "$name" && locked queue_release "$name" ||
+            { error "could not verify and queue $name"; exit 1; }
+        echo "Queued $name for next boot" ;;
+    *) error 'use run | try NAME | rollback | stock | enable | status | eval [SPLASH] | stream'; exit 2 ;;
+esac

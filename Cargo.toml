@@ -25,6 +25,9 @@ license = "MIT"
 publish = false
 
 [target.'cfg(any())'.dependencies]
+# The oscilloscope app for MakepadOS on the Rigol DHO800/DHO900 (its boot image is `dso_os/`, a
+# workspace of its own).
+makepad-dso = { path = "dso" }
 makepad-asset-data    = { path = "engine/asset/data" }
 makepad-hdri-studio   = { path = "engine/hdri_studio" }
 makepad-hdri-engine   = { path = "engine/hdri" }

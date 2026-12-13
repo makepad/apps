@@ -1,0 +1,208 @@
+#!/bin/sh
+# rcS runs begin after mount-data and before oos-update boot. Replace the
+# original watcher invocation with watch --status /tmp/oos-boot.status.
+# The only selector writer called here is the original disarm on entry.
+umask 077
+cfg=/oos/makepad-dso
+counter=$cfg/boot-attempts
+update_state=/oos/update/state
+build_file=/etc/oos-build
+session=/tmp/dso-boot-retries
+status=/tmp/oos-boot.status
+running=/tmp/makepad-dso.boot/running
+
+say() { echo "dso-boot-retries: $*"; }
+oneshot() { /bin/oos-oneshot; }
+boot_id() { cat /proc/sys/kernel/random/boot_id; }
+uuid_ok() {
+    printf '%s\n' "$1" | awk -F- 'NF==5 && length($1)==8 && length($2)==4 && length($3)==4 &&
+        length($4)==4 && length($5)==12 && $0 !~ /[^0-9a-f-]/ {good=1} END {exit !(NR==1 && good)}'
+}
+data_mounted() {
+    awk '$5=="/oos" && $6 ~ /(^|,)rw(,|$)/ {for(i=7;i<=NF;i++) if($i=="-" && $(i+1)=="ext4") ok=1} END {exit !ok}' /proc/self/mountinfo
+}
+ordinary_start() {
+    command_line=$(cat /proc/cmdline) && [ -n "$command_line" ] && [ ! -e /oos-kexec.oosupd ] || return 1
+    case " $command_line " in *' oos.kexec='*) return 1;; esac
+}
+# Read only four bytes. Every card mutation stays in vendor code.
+selector() (
+    . /etc/oos-board || exit 1
+    [ "$OOS_BOARD" = dho ] && [ -b /dev/mmcblk0 ] || exit 1
+    case "$(readlink -f /sys/block/mmcblk0/device)" in *"/$OOS_CARD_CONTROLLER.mmc/"*) ;; *) exit 1;; esac
+    case "$OOS_BOOT_LBA" in ''|*[!0-9]*) exit 1;; esac
+    dd if=/dev/mmcblk0 bs=512 skip="$OOS_BOOT_LBA" count=1 2>/dev/null | head -c 4
+)
+# Parse the vendor v0.1.14 state as data. A partial, duplicate or transitional
+# record does not confer persistent boot privileges. Match the entire build
+# string in the running initramfs, including model suffix and kernel version.
+firmware() {
+    data_mounted && ordinary_start && [ -f "$update_state" ] && [ ! -L "$update_state" ] || return 1
+    build=$(cat "$build_file") && [ -n "$build" ] || return 1
+    awk -v running="$build" '
+        /^#/ || /^$/ {next}
+        {
+            n=index($0," "); if(n<2) {bad=1; next}
+            k=substr($0,1,n-1); v=substr($0,n+1)
+            if(k !~ /^(current\.(build|sha256|len)|previous\.(build|sha256|len)|mode|event|trial|kexec)$/ ||
+                ++seen[k]!=1 || v=="" || v ~ /[[:cntrl:]]/) bad=1
+            values[k]=v
+        }
+        END {
+            split(running,parts," "); short=parts[1]; sha=values["current.sha256"]
+            if(bad || values["current.build"]!=running || length(sha)!=64 || sha !~ /^[a-f0-9]+$/ ||
+               values["current.len"] !~ /^[1-9][0-9]*$/ || values["mode"]!="persist" || seen["kexec"]) exit 1
+            if(seen["previous.build"] || seen["previous.sha256"] || seen["previous.len"]) {
+                prev=values["previous.sha256"]
+                if(!seen["previous.build"] || length(prev)!=64 || prev !~ /^[a-f0-9]+$/ ||
+                   values["previous.len"] !~ /^[1-9][0-9]*$/) exit 1
+            }
+            if(seen["trial"]) {
+                if(values["trial"]!="0") exit 1
+                print "trial",sha; exit
+            }
+            event=values["event"]
+            if(event!="confirmed "short && !(index(event,"rolled back from ")==1 && index(event," to "short":")>0)) exit 1
+            print "ordinary",sha
+        }' "$update_state"
+}
+# Strict single-line record: firmware digest, kernel boot ID, attempts. A
+# count of zero is a healthy receipt for that exact boot, not a fresh attempt.
+record() {
+    [ -f "$counter" ] && [ ! -L "$counter" ] || return 1
+    awk 'NF==3 && length($1)==64 && $1 ~ /^[0-9a-f]+$/ && $3 ~ /^[0123]$/ &&
+        $0==$1" "$2" "$3 && split($2,p,"-")==5 && $2 !~ /[^0-9a-f-]/ &&
+        length(p[1])==8 && length(p[2])==4 && length(p[3])==4 && length(p[4])==4 && length(p[5])==12 {s=$0}
+        END {if(NR!=1 || s=="") exit 1; print s}' "$counter"
+}
+write_record() {
+    [ -d "$cfg" ] && [ ! -L "$cfg" ] && [ ! -L "$counter" ] &&
+        { [ ! -e "$counter" ] || [ -f "$counter" ]; } || return 1
+    temp=$(mktemp "$cfg/.boot-attempts.XXXXXX") || return 1
+    if printf '%s %s %s\n' "$1" "$2" "$3" > "$temp" && sync -f "$temp" &&
+        mv -f "$temp" "$counter" && sync -f "$cfg"; then return 0; fi
+    rm -f "$temp"; return 1
+}
+# /tmp belongs to the current kernel. Serialise duplicate local callbacks;
+# no helper ever takes the vendor updater's lock or arms the card itself.
+with_lock() (
+    i=0
+    while ! mkdir "$session/lock" 2>/dev/null; do
+        [ "$i" -lt 6 ] || { say "local boot decision busy"; exit 1; }
+        i=$((i+1)); sleep 1
+    done
+    trap 'rmdir "$session/lock"' EXIT
+    trap 'exit 1' HUP INT TERM
+    "$@"
+)
+receipt() {
+    printf '%s %s %s\n' "$id" "$1" "$2" > "$session/begin.new" && mv -f "$session/begin.new" "$session/begin"
+}
+begin() {
+    if [ -f "$session/begin" ] && [ "$(cut -d' ' -f1 "$session/begin")" = "$id" ]; then return 0; fi
+    info=$(firmware) || { say 'using vendor boot policy'; oneshot && receipt vendor -; return; }
+    kind=${info%% *}; sha=${info#* }
+    if [ "$kind" = trial ]; then
+        say 'new firmware trial uses vendor one-shot policy'
+        oneshot && receipt trial "$sha"; return
+    fi
+    previous=$(record) || previous=
+    set -- $previous
+    if [ "$#" != 3 ] || [ "$1" != "$sha" ]; then
+        say 'missing or unmatched counter; vendor one-shot until a healthy boot'
+        oneshot && receipt ordinary "$sha"; return
+    fi
+    if [ "$2" = "$id" ]; then receipt ordinary "$sha"; return; fi
+    if [ "$(selector)" != OOSK ]; then
+        say 'OOS was not selected; retaining vendor selector policy'
+        oneshot && receipt vendor -; return
+    fi
+    count=$(( $3 + 1 ))
+    if [ "$count" -ge 3 ]; then
+        count=3
+        # Disarm before saving 3: a power cut between those writes already
+        # lands in the factory OS. The vendor handles its board/BCB checks.
+        say 'attempt 3/3; selecting factory fallback until the healthy verdict'
+        oneshot && [ "$(selector)" = KRNL ] || { say 'could not confirm selector disarm'; return 1; }
+    fi
+    if ! write_record "$sha" "$id" "$count"; then
+        say 'could not durably record this boot; reverting to vendor one-shot'
+        oneshot && receipt ordinary "$sha"; return
+    fi
+    say "ordinary boot attempt $count/3"
+    receipt ordinary "$sha"
+}
+cold_outcome() {
+    awk -F '\t' '$1 ~ /^[0-9]+([.][0-9]+)?$/ {if($2=="end") done=1; if($2=="abort") failed=1}
+        END {print (failed ? "abort" : done ? "end" : "wait")}' "$status" 2>/dev/null
+}
+gui_ready() {
+    [ ! -e "$cfg/enabled" ] || { [ -s "$running" ] && [ -f "$cfg/active" ] && cmp -s "$running" "$cfg/active"; }
+}
+healthy() {
+    [ -s "$session/verdict" ] && [ "$(cat "$session/verdict")" = "$(cat "$session/begin")" ] || return 1
+    read -r seen kind sha < "$session/verdict" || return 1
+    [ "$seen" = "$id" ] && [ "$kind" != vendor ] && [ ! -e /tmp/oos-ui.off ] &&
+        [ "$(cold_outcome)" = end ] && gui_ready && [ "$(firmware)" = "ordinary $sha" ] && [ "$(selector)" = OOSK ] || return 1
+    if [ "$(record)" != "$sha $id 0" ]; then
+        mkdir -p "$cfg" && write_record "$sha" "$id" 0 || return 1
+        say 'healthy firmware and UI; boot attempts reset to 0'
+    fi
+}
+# Isolate stdout/stderr from this one vendor watch invocation. Its exit code
+# alone is insufficient: kexec, manually stopped UI, bad verdict and arm
+# failures all return success too, but each emits its own mandatory message.
+watch() {
+    mkdir "$session/watcher" 2>/dev/null || { say 'watcher already started'; return 1; }
+    # On a confirmed ordinary image the vendor accepts an aborted board
+    # start or a stable headless companion. Gate its selector arm on the actual
+    # configured UI. Leave firmware trial/kexec/update judging to OOS itself.
+    if [ -r "$session/begin" ] && read -r seen kind sha < "$session/begin" &&
+        [ "$seen" = "$id" ] && [ "$kind" = ordinary ]; then
+        i=0
+        while [ ! -e /tmp/oos-ui.off ] && [ "$(firmware)" = "ordinary $sha" ]; do
+            case "$(cold_outcome)" in
+                end) gui_ready && break;;
+                abort) say 'cold boot aborted; retaining current fallback selection'; return 0;;
+            esac
+            if [ "$i" -ge 180 ]; then say 'configured UI was not ready; retaining current fallback selection'; return 0; fi
+            i=$((i+1)); sleep 1
+        done
+    fi
+    /bin/oos-update watch --status "$status" > "$session/watch.log" 2>&1
+    rc=$?
+    cat "$session/watch.log"
+    [ "$rc" = 0 ] || return "$rc"
+    [ -r "$session/begin" ] && read -r seen kind sha < "$session/begin" && [ "$seen" = "$id" ] || return 0
+    case "$kind" in ordinary|trial) ;; *) return 0;; esac
+    build=$(cat "$build_file") || return 0
+    short=${build%% *}
+    # On confirmed persist, empty output is Good + arm_checked Ok(false);
+    # the single arm line is Good + Ok(true). A new firmware trial must
+    # additionally report successful confirmation of this exact build.
+    if ! awk -v kind="$kind" -v confirmed="build $short confirmed (trial passed)" '
+        NR==1 && kind=="trial" && $0==confirmed {trial=1;next}
+        NR==(kind=="trial"?2:1) && $0=="persist mode: OOS armed for the next power-on" {next}
+        {bad=1}
+        END {exit (bad || (kind=="trial" && !trial))}' "$session/watch.log"; then
+        say 'vendor verdict did not qualify for a counter reset'; return 0
+    fi
+    # dso-boot publishes the running receipt after verifying real SCPI, Splash
+    # and first KMS scanout. A release trial also has its own 20-second window.
+    i=0
+    while ! gui_ready && [ "$i" -lt 60 ]; do i=$((i+1)); sleep 1; done
+    cp "$session/begin" "$session/verdict.new" && mv -f "$session/verdict.new" "$session/verdict" &&
+        with_lock healthy || say 'counter retained; firmware, selector or UI readiness changed'
+}
+
+action=${1:-}
+case "$action" in
+    begin|healthy) [ "$#" = 1 ] || exit 2;;
+    watch) [ "$#" = 1 ] || { [ "$#" = 3 ] && [ "$2" = --status ] && [ "$3" = "$status" ]; } || exit 2;;
+    *) say 'use begin | watch [--status /tmp/oos-boot.status] | healthy'; exit 2;;
+esac
+if ! mkdir -p "$session" || [ -L "$session" ] || ! id=$(boot_id) || ! uuid_ok "$id"; then
+    case "$action" in begin) oneshot;; watch) exec /bin/oos-update watch --status "$status";; *) exit 1;; esac
+    exit $?
+fi
+case "$action" in begin) with_lock begin;; watch) watch;; healthy) with_lock healthy;; esac

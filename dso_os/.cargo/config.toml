@@ -1,0 +1,7 @@
+[target.aarch64-unknown-linux-gnu]
+rustflags = [
+    "-C", "target-cpu=generic",
+    "-C", "relocation-model=static",
+    "-Z", "allow-features=",
+    "--cfg", "makepad_os",
+]

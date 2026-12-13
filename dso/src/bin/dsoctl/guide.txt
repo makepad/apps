@@ -1,0 +1,55 @@
+Build a live CH1 voltage tool
+
+In the scope's host shell, dso-boot eval passes its arguments or standard
+input to dsoctl inside the application runtime. In that runtime you can run
+dsoctl directly. Help, the API list and the example are embedded in the
+installed binary and can be read while the UI is offline.
+
+On a host image with the dso command, dso guide opens this guide and dso api
+lists the calls. dso new NAME creates an editable project file and prints its
+path. Use dso preview FILE to load it and dso restore to return to the scope.
+
+1. Read the input
+
+   dso-boot eval 'mod.dso.status().channels.ch1'
+
+   Use enabled, points, coupling and clipped to interpret the reading. dc_volts
+   is the instrument's mean-voltage reading. display_mean_volts and rms_volts
+   describe the transferred waveform. Values use volts. Unavailable fields may
+   be absent in JSON. The panel marks an unavailable DC reading with a dash and
+   gives the reason. A meaningful DC reading needs a DC-coupled, unclipped CH1.
+
+2. Make an editable file
+
+   dso-boot eval --example voltage > my.splash
+
+   Open the file in your editor. The final mod.dso.layout(...) call installs the
+   widget tree. Keep the widget IDs when changing fonts, spacing or order.
+   ch1_dc_digits and ch1_dc_note receive the CH1 reading and its quality text
+   even when another input is selected. plot is the native scope plot showing
+   the enabled inputs with their current display modes. run_state shows the
+   acquisition state. The application updates these widgets from incoming data.
+
+3. Preview with the acquisition running
+
+   dso-boot eval < my.splash
+
+   A successful layout call prints true. Edit and repeat to see each change.
+   The example reads the existing acquisition. It can display a waiting state
+   before a CH1 record arrives. Begin in the regular scope view so a dedicated
+   workspace such as Stereo Audio does not consume the display updates.
+   To capture the on-scope display, use dso-boot eval --screenshot > my-panel.png.
+
+4. Restore the standard interface
+
+   dso-boot eval --restore-ui
+
+   This reloads the bundled panel and the standard front-panel key handler in
+   the running app. Acquisition settings, saved projects and power-on profiles
+   are independent of this operation. To reopen your tool, preview its file.
+
+When working from an existing authorized SSH session, run these same commands
+in that session. Shell redirection writes the file on the machine whose shell
+interprets it. dso-boot eval --api lists the available instrument calls. Use
+the owner's requested acquisition and output settings for tools that drive
+hardware. The voltage example only installs a layout.

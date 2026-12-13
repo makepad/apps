@@ -1,0 +1,268 @@
+Makepad DSO Splash API
+
+Call these methods on mod.dso. The signatures list positional arguments in
+call order. Pass Splash numbers, strings, booleans and widget objects directly.
+A successful queued hardware setter can return before a refreshed readback.
+
+    dso-boot eval 'mod.dso.status().channels.ch1'
+    dso-boot eval 'mod.dso.status().audio'
+
+Read the instrument
+
+status() returns the current snapshot. For CH1 read status().channels.ch1.
+logic_word takes a zero-based sample index. render_passes() reports drawing activity.
+status().panel_render_held reports whether the physical display is retaining its last
+frame. In this state panel_render_hold_reason is "local_gpu_lease". Acquisition,
+waveform streaming, settings, touch and front-panel controls continue to run.
+The screenshot endpoint reports HTTP 503 while the display is held.
+
+A local Rigol worker (UID 1701 or root) can claim the GPU through a Linux abstract
+Unix stream socket named makepad-rigol-display-lease-v1. Send D immediately and
+at least once per second throughout the claim. Wait for P before starting GPU work.
+B means another process has the lease. Close the socket when finished. The panel
+also resumes after three seconds without a heartbeat. Reconnect after a DSO restart.
+
+  status()
+  logic_word(index)
+  render_passes()
+
+Network settings
+
+network_menu opens or closes the Network page. network_status takes the
+instrument's serial number and reads its public network configuration.
+
+  network_menu(open)
+  network_status(serial)
+
+Install a panel and choose its display
+
+layout takes a registered widget tree. Native label IDs ch1_dc_digits and
+ch1_dc_note display CH1 DC voltage and the reason for an unavailable reading.
+plot receives live redraws. panel(code, delta) is the replaceable physical-key
+callback. A CH key selects a visible input or enables a hidden one. Pressing
+the focused CH key turns that input off. A pane tap selects its channel for
+the vertical knobs. toggle_channel(channel) always toggles visibility.
+themes() lists available names. theme() reads the current theme.
+System → Numbers controls plot readouts. numbers_mode() returns "on" or "off".
+Use numbers_mode("off") or overlays_visible(false) to hide readouts. Single taps
+select the pane for the dials. Double-tapping the same pane opens Settings.
+
+  layout(widget)
+  panel(code, delta)
+  default_panel(code, delta)
+  focus(value)
+  numbers_mode(value)
+  overlays_visible(value)
+  screen_sync(enabled)
+  themes()
+  theme(name)
+  view(value)
+  render_mode(value)
+  channel_layout(value)
+  channel_render_mode(number, value)
+  merge_channels(a, b)
+  unmerge_channel(a)
+  phase_inputs(view, x, y)
+  trace_color(value)
+  trace_weight(width)
+  trace_style(style)
+  graticule(mode)
+  show_scale(on)
+  grid_brightness(percent)
+  trace_intensity(percent)
+  cursor_brightness(percent)
+  window_transparency(percent)
+  color_grade(on)
+  waveform_freeze(on)
+  persistence_time(duration)
+  persistence(value)
+  glow(value)
+  clear_phosphor()
+  waterfall(value)
+  waterfall_depth(value)
+
+Channel and acquisition controls
+
+Analog channel numbers run from 1 to 4. Channel scales use volts/division,
+offsets use volts, and timebase uses seconds/division. These calls can change
+acquisition state. reset_setup() restores hardware defaults. To restore a UI,
+use dsoctl --restore-ui.
+
+  channel(value)
+  focus_channel(number)
+  toggle_channel(number)
+  channel_enabled(number, enabled)
+  enable_pair(a, b)
+  coupling(value)
+  channel_coupling(number, value)
+  volts_div(value)
+  channel_volts_div(number, value)
+  channel_input_scale_step(number, value)
+  offset(value)
+  channel_offset(number, value)
+  channel_probe(number, ratio)
+  channel_bandwidth(number, value)
+  time_div(value)
+  delay(value)
+  running(value)
+  single()
+  autoset()
+  clear_display()
+  reset_setup()
+
+Trigger and digital inputs
+
+Trigger levels and digital thresholds use volts. Trigger sweep accepts free,
+auto, normal or single. Trigger slope accepts rising, falling or either.
+
+  trigger_menu(open)
+  trigger_path(open)
+  trigger_setting(key, value)
+  trigger_sweep(value)
+  trigger_source(value)
+  trigger_slope(value)
+  trigger_level(value)
+  edge_criteria(number, slope, volts)
+  force()
+  logic_enabled(value)
+  logic_line(number, value)
+  logic_threshold(pod, volts)
+
+Analysis and stereo audio
+
+Measurement gates use start and end percentages. The statistics window counts
+acquisitions. Audio views are radar, rta and stereo. The reference is the peak
+voltage corresponding to 0 dBFS. Read results from status().audio.
+
+  measurement_statistics(number, metric, start, end, window)
+  reset_measurement_statistics(number)
+  channel_fft_markers(number, visible)
+  channel_fft_comparison(number, value)
+  clear_fft_comparison(number)
+  audio_menu(open)
+  audio_view(view)
+  audio_reference(volts_peak)
+
+RAW inspection, gates and references
+
+inspect_raw takes an analog channel number. Use raw_point to inspect a sample
+in the frozen record. Reference slots are numbered 1 through 10.
+
+  inspect_raw(number)
+  freeze_full_raw()
+  close_raw()
+  raw_window(factor, center)
+  raw_point(index)
+  raw_tool(name)
+  raw_mask(samples, volts)
+  raw_zone(from, to, low, high)
+  raw_test_run(running)
+  raw_test_reset()
+  raw_failure(age)
+  raw_search(kind, volts, width)
+  raw_search_hit(number)
+  raw_search_csv()
+  search_trigger(direction)
+  histogram_fit(on)
+  histogram_gate(axis, from, to, low, high)
+  histogram_gate_to_signal()
+  histogram_run(on)
+  histogram_size(percent)
+  histogram_zero()
+  raw_reference(slot, action)
+  reference_position(gain, offset)
+  reference_label(text)
+  reference_color(color)
+  reference_subtract(on)
+
+Bus decoding
+
+Read the decoder state from status().bus. Protocol settings refer to the
+recorded bus.
+
+  bus_protocol(name)
+  bus_inputs(source, data, clock, select)
+  bus_threshold(volts)
+  bus_spi(mode, cs_high)
+  bus_uart(baud, bits, parity, stops, idle_low)
+  bus_capture()
+  bus_select(index)
+  bus_find(query)
+  bus_export()
+  bus_event(index)
+
+Frequency response and waveform replay
+
+Read status().fra or status().replay. Replay seek uses a fraction of the
+record. Replay play, pause and rewind control the on-screen transport.
+
+  fra_menu(open)
+  fra_inputs(excitation, response)
+  fra_capture()
+  fra_clear()
+  fra_point(index)
+  fra_export()
+  replay_menu(open)
+  replay_capture(channel)
+  replay_slot(slot)
+  replay_save(replace)
+  replay_load()
+  replay_export()
+  replay_seek(fraction)
+  replay_play(playing)
+  replay_pause()
+  replay_rewind()
+
+Generator and test fixture
+
+Generator settings and armed fixtures can drive AFG OUT. Confirm the bench
+connections and intended output before issuing these commands.
+
+  generator_menu(open)
+  generator_set(key, value, expected)
+  fixture_menu(open)
+  fixture_mode(mode)
+  fixture_arm()
+  fixture_stop()
+
+Runtime-owned hardware operations
+
+These calls belong to the instrument’s lease-managed hardware workers. Use
+the supported workspace controls for fixture and replay operations.
+
+  fixture_lease(token, operation, drive, serial)
+  replay_lease(token, operation, serial, count, frequency, vpp, offset, table, replace)
+
+Pair a computer over HTTPS
+
+On the instrument open System → Network & SSH → Pair computer. The pin and
+access key belong to this scope. Run dso-ai.py pair SCOPE_IP on the computer
+and enter both values. Revoke access on the same page to invalidate the key.
+The on-instrument admin commands dso-boot eval --ai-pair and --ai-revoke
+perform the same operations. Store the pairing record privately.
+
+  dso-ai.py api
+  dso-ai.py status
+  dso-ai.py call channel_render_mode '[1,"spectrum_flyout"]'
+  dso-ai.py eval 'mod.dso.status().channels.ch1'
+  dso-ai.py eval < panel.splash
+  dso-ai.py waveform 1 --raw
+  dso-ai.py screenshot > panel.png
+  dso-ai.py stream > capture.dso
+
+The app serves HTTPS on its reported Ethernet IPv4 address, port 5560.
+Verify its SHA-256 certificate pin before sending Authorization: Bearer KEY.
+Replies from status, call and eval are JSON values. An accepted setter may
+precede hardware readback; read status to observe what the instrument applied.
+
+  GET  /v1/api                   Method signatures and examples (plain text)
+  GET  /v1/status                Current mod.dso.status()
+  POST /v1/call/METHOD           JSON array of positional arguments
+  POST /v1/eval                  UTF-8 Splash, up to 256 KiB
+  GET  /v1/waveform/1            Latest CH1 display samples, volts and seconds
+  GET  /v1/waveform/1?source=raw Uniform timed samples when available
+  GET  /v1/screenshot            Current 1024 x 600 native LCD scanout (PNG)
+  GET  /v1/stream                Continuous dso-stream --all binary format
+
+A paired client has the same instrument and live UI scripting capabilities
+as the local Splash console. HTTP errors include a JSON error message.

@@ -8,8 +8,9 @@
 
 use crate::desk::run::{Answer, ReplyEvaluation};
 use crate::desk::Desk;
+use makepad_ai_services::engine::ModelAudio;
 use makepad_ai_services::port::{AiServicePort, PortEvent};
-use makepad_ai_services::wire::{CardLayout, Risk, ServiceCall, ServiceManifest, ToolDef, ToolResult, MAX_RESULT_IMAGE_BYTES};
+use makepad_ai_services::wire::{CardLayout, Risk, ServiceCall, ServiceManifest, ToolDef, ToolResult, MAX_RESULT_IMAGE_BYTES, MAX_RESULT_WIRE_BYTES};
 use makepad_ai_services::{Attachment, Suggestion, Target};
 use makepad_app_aichat::AiChatPanel;
 use makepad_score_live::{NoSamples, PrepareControl, RenderOpts};
@@ -22,7 +23,7 @@ pub const SERVICE: &str = "synth";
 
 fn brief() -> String {
     "Makepad Synth: live-coded music. A score is a document the app plays; the person hears it while you edit it; each change plays as soon as it loads, and the last good score keeps playing while an edit evaluates. Work only through the tools. \
-First call score_guide once (its sections, such as piano or composing, one at a time when you need them) and read the score with score_read, then build a piece in small steps, a part per tool call (a fugue: subject, answer, then each episode), never planning all of it before the first call. Make focused changes with score_patch (exact old text, new text: small, source-preserving) or score_write (a rewrite), and check each change with score_listen: you cannot hear, so read its levels, band balance, onset grid and notes (and look at the spectrogram it sends, if you see pictures), and fix what is off. \
+First call score_guide once (its sections, such as piano or composing, one at a time when you need them) and read the score with score_read, then build a piece in small steps, a part per tool call (a fugue: subject, answer, then each episode), never planning all of it before the first call. Make focused changes with score_patch (exact old text, new text: small, source-preserving) or score_write (a rewrite), and check each change with score_listen. The shared tool guide assumes text-only listening. In this chat, listen to the attached clip when present for groove, tone, melody and mix balance. Check the spectrogram when available and read the levels, band balance, onset grid and notes. Fix what is off. \
 Check the result with score_check, and when a piece you were asked for is done, start it with score_play so the person hears it. Keep what the person did not ask to change. Answer in one or two short sentences, in plain words a musician uses; never paste source into your reply. \
 The score has one editor panel (a synthesiser UI written into the score): to change it, read score_panel_guide and score_editor_paths, write it with score_editor_write, and check it with score_panel_status; score_editor_make makes the instruments' tweaks at once. \
 To write several songs, learn from the ratings, render to audio or start a new score, call score_batch, score_learn, score_render or score_new: the person gets a settings card first. The batch's songs show beside the code, where the person rates them (score_rate also rates); score_batch_status follows a batch and score_batch_stop ends it. \
@@ -117,8 +118,8 @@ fn suggestions(markers: Vec<String>, rated: bool, busy: bool) -> Vec<Suggestion>
 
 struct PendingCall {
     reply: u64,
-    /// `score_listen`'s spectrogram on its way, and the answer waiting for it.
-    picture: Option<Picture>,
+    /// The render on its way, and the answer waiting for it.
+    render: Option<ListenJob>,
     held: Option<Result<Json, String>>,
     // Stop already answered the chat. Still collect the product's terminal result.
     call_id: Option<String>,
@@ -126,13 +127,22 @@ struct PendingCall {
     shown: Option<u64>,
 }
 
-struct Picture {
-    job: FrameJob<Option<String>>,
+struct ListenJob {
+    job: FrameJob<Option<ListenMedia>>,
     word: PrepareControl,
 }
 
-/// The window a `score_listen` call heard, as a picture (base64 PNG).
-fn listen_picture(source: &str, args: &Json, control: &PrepareControl) -> Option<String> {
+struct ListenMedia {
+    image: Option<String>,
+    audio: String,
+    levels: Json,
+}
+
+/// Use the same pre-roll as the meters. Seeking straight to the bar loses
+/// sustaining notes, delay tails and any control changes before the window.
+fn listen_media(source: &str, args: &Json, control: &PrepareControl) -> Option<ListenMedia> {
+    use makepad_midi_library::sound;
+    use makepad_score_live::held::{node_field, Held};
     let number = |v: &Json| match v {
         Json::Int(n) => Some(*n as f64),
         Json::F64(n) => Some(*n),
@@ -146,9 +156,56 @@ fn listen_picture(source: &str, args: &Json, control: &PrepareControl) -> Option
         Some(Json::Obj(pairs)) => pairs.iter().filter_map(|(k, v)| Some((k.clone(), number(v)? as f32))).collect(),
         _ => Vec::new(),
     };
-    let opts = RenderOpts { seconds: Some(bars * bpb * 60.0 / bpm), start: (from > 0.0).then_some(from * bpb), params, ..RenderOpts::default() };
-    let rendered = makepad_score_live::render::render_loaded(loaded, &opts, &NoSamples, control, &mut |_, _| {}).ok()?;
-    makepad_music_iter::gen::picture_base64(&rendered)
+    let bar_s = bpb * 60.0 / bpm;
+    let held = args.get("held").and_then(Json::as_arr).unwrap_or_default().iter().filter_map(|item| {
+        let (node, field) = node_field(item.get("path")?.as_str()?)?;
+        let value = |v: &Json| number(v).or_else(|| v.as_str()?.trim().parse().ok());
+        Some(Held {
+            node: node.into(), field: field.into(), value: value(item.get("value")?)? as f32,
+            at: item.get("at_bar").and_then(value).unwrap_or(0.0) * bar_s,
+        })
+    }).collect();
+    let seconds_per_beat = 60.0 / bpm;
+    let end = (from + bars) * bpb * seconds_per_beat;
+    let opts = RenderOpts { seconds: Some(end), params, held, ..RenderOpts::default() };
+    let mut mix = makepad_score_live::render::render_loaded(loaded, &opts, &NoSamples, control, &mut |_, _| {}).ok()?;
+    let rate = mix.rate as f64;
+    let first = (from * bpb * seconds_per_beat * rate) as usize;
+    let last = ((end * rate) as usize).min(mix.left.len());
+    if first >= last { return None; }
+    for channel in [&mut mix.left, &mut mix.right] {
+        channel.truncate(last);
+        channel.drain(..first);
+    }
+    for (beat, _) in &mut mix.sections { *beat -= from * bpb; }
+    let image = makepad_music_iter::gen::picture_base64(&mix);
+    if control.is_cancelled() { return None; }
+    // The scorecard's master measurements are for the full-rate window.
+    // The tool already reports the corresponding bus levels in loop_mix.
+    let meter = sound::loudness::measure(&mix.left, &mix.right, rate);
+    let levels = json::obj(vec![
+        ("integrated_lufs", Json::F64(meter.lufs)), ("true_peak_dbtp", Json::F64(meter.true_peak)),
+        ("loudness_range_lu", Json::F64(meter.lra)),
+    ]);
+    if control.is_cancelled() { return None; }
+    // Base64 expands by 4/3. Leave space for the structured measurements.
+    let clip = sound::listen_clip(&mix, first as f64 / rate, MAX_RESULT_WIRE_BYTES * 2 / 3)?;
+    let audio = ModelAudio { label: clip.label, wav: clip.wav }.tool_data();
+    Some(ListenMedia { image, audio, levels })
+}
+
+fn tool_reply(id: &str, mut value: Json, media: Option<ListenMedia>) -> ToolResult {
+    let Some(media) = media else { return ToolResult::ok(id, value.to_json(), "done") };
+    if let Json::Obj(fields) = &mut value { fields.push(("scorecard_v2".into(), media.levels)); }
+    let mut reply = ToolResult::ok(id, value.to_json(), "done");
+    reply.images.extend(media.image.filter(|i| i.len() <= MAX_RESULT_IMAGE_BYTES));
+    if reply.text.len() + media.audio.len() <= MAX_RESULT_WIRE_BYTES {
+        reply.data = media.audio;
+    } else {
+        reply.note = "Audio omitted. Ask for fewer bars to fit the tool reply.".into();
+        log!("score_listen: {}", reply.note);
+    }
+    reply
 }
 
 /// The chat's side of the app.
@@ -201,16 +258,18 @@ impl Ai {
         match answer {
             Answer::Done(result) => self.reply(&call.call_id, result, &call.tool),
             Answer::Later(reply) => {
-                // Held controls move mid-window, which a second render would not show.
-                let picture = (call.tool == "score_listen" && args.get("held").is_none()).then(|| {
+                let render = (call.tool == "score_listen").then(|| {
                     let source = makepad_score_live::tools::source_of(&args, Some(&desk.source)).ok()?;
                     let word = PrepareControl::default();
                     let (args, control) = (args.clone(), word.clone());
-                    let job = cx.task_pool().submit_frame_job(Class::Visible, move || listen_picture(&source, &args, &control)).ok()?;
-                    Some(Picture { job, word })
+                    let Ok(job) = cx.task_pool().submit_frame_job(Class::Visible, move || listen_media(&source, &args, &control)) else {
+                        log!("score_listen: could not schedule the media render");
+                        return None;
+                    };
+                    Some(ListenJob { job, word })
                 }).flatten();
                 self.pending.push(PendingCall {
-                    reply, picture, held: None, call_id: Some(call.call_id), evaluation: desk.reply_evaluation(reply), shown: None,
+                    reply, render, held: None, call_id: Some(call.call_id), evaluation: desk.reply_evaluation(reply), shown: None,
                 })
             }
         }
@@ -219,9 +278,9 @@ impl Ai {
     fn cancel(&mut self, desk: &mut Desk, call_id: &str) {
         if let Some(call) = self.pending.iter_mut().find(|call| call.call_id.as_deref() == Some(call_id)) {
             desk.cancel_reply(call.reply, "the call was cancelled");
-            if let Some(picture) = call.picture.take() {
-                picture.word.cancel();
-                picture.job.cancel();
+            if let Some(render) = call.render.take() {
+                render.word.cancel();
+                render.job.cancel();
             }
             call.call_id = None;
             call.evaluation = None;
@@ -232,30 +291,27 @@ impl Ai {
         let Some(port) = &self.port else { return };
         self.pending.retain_mut(|call| {
             if let Some(result) = call.held.take().or_else(|| desk.jobs.take(call.reply)) {
-                // A heard window waits for its picture.
-                let mut image = None;
-                if let Some(mut picture) = call.picture.take() {
+                let mut media = None;
+                if let Some(mut render) = call.render.take() {
                     let heard = call.call_id.is_some() && matches!(&result, Ok(value) if matches!(value.get("ok"), Some(Json::Bool(true))));
-                    match picture.job.try_take() {
+                    match render.job.try_take() {
                         _ if !heard => {
-                            picture.word.cancel();
-                            picture.job.cancel();
+                            render.word.cancel();
+                            render.job.cancel();
                         }
-                        Some(done) => image = done.ok().flatten(),
+                        Some(done) => {
+                            media = done.ok().flatten();
+                            if media.is_none() { log!("score_listen: the media render was unavailable"); }
+                        }
                         None => {
-                            (call.picture, call.held) = (Some(picture), Some(result));
+                            (call.render, call.held) = (Some(render), Some(result));
                             return true;
                         }
                     }
                 }
                 if let Some(id) = &call.call_id {
                     port.reply(match result {
-                        Ok(value) => {
-                            let mut reply = ToolResult::ok(id, value.to_json(), "done");
-                            // One past the wire's bound would be dropped by the router.
-                            reply.images.extend(image.filter(|i| i.len() <= MAX_RESULT_IMAGE_BYTES));
-                            reply
-                        }
+                        Ok(value) => tool_reply(id, value, media),
                         Err(reason) => ToolResult::refused(id, reason),
                     });
                 }
@@ -353,14 +409,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_listen_has_a_picture_of_its_window() {
+    fn a_listen_has_audio_a_picture_and_levels_of_its_window() {
         let source = makepad_score_live::templates::template("chiptune").unwrap();
         let args = Json::Obj(vec![("from_bar".into(), Json::Int(4)), ("bars".into(), Json::Int(2))]);
-        let picture = listen_picture(source, &args, &PrepareControl::default()).expect("a picture");
-        assert!(picture.starts_with("iVBOR") && picture.len() <= MAX_RESULT_IMAGE_BYTES, "{}", picture.len());
+        let media = listen_media(source, &args, &PrepareControl::default()).expect("a render");
+        let mut reply = tool_reply("listen", json::obj(vec![("ok", Json::Bool(true))]), Some(media));
+        reply.bound();
+        assert!(reply.images[0].starts_with("iVBOR") && reply.images[0].len() <= MAX_RESULT_IMAGE_BYTES);
+        let audio = json::parse(reply.data.as_bytes()).unwrap();
+        assert!(audio.get("audio_url").unwrap().as_str().unwrap().starts_with("data:audio/wav;base64,UklGR"));
+        let label = audio.get("label").unwrap().as_str().unwrap();
+        assert!(label.contains("24000 Hz stereo") && !label.starts_with("Rendered mix 0.000"), "{label}");
+        assert!(reply.text.contains("integrated_lufs") && reply.text.contains("true_peak_dbtp"));
+        assert!(!reply.text.contains("base64"));
+        let oversized = ListenMedia { image: reply.images.pop(), audio: reply.data, levels: Json::Obj(vec![]) };
+        let large = tool_reply("listen", json::obj(vec![("notes", json::s("a".repeat(MAX_RESULT_WIRE_BYTES - 128)))]), Some(oversized));
+        assert!(large.data.is_empty() && large.note.contains("fewer bars") && !large.images.is_empty());
         let stopped = PrepareControl::default();
         stopped.cancel();
-        assert!(listen_picture(source, &args, &stopped).is_none());
+        assert!(listen_media(source, &args, &stopped).is_none());
     }
 
     #[test]
@@ -412,7 +479,7 @@ mod tests {
         link.down.send(HostedDown { to: None, msg: ServiceDown::Registered { port_tag, endpoint: endpoint.clone() } }).unwrap();
         let mut ai = Ai { port: Some(port), linked: true, ..Ai::default() };
         for (reply, call) in [(request, "turn"), (independent, "outside")] {
-            ai.pending.push(PendingCall { reply, picture: None, held: None, call_id: Some(call.into()), evaluation: desk.reply_evaluation(reply), shown: None });
+            ai.pending.push(PendingCall { reply, render: None, held: None, call_id: Some(call.into()), evaluation: desk.reply_evaluation(reply), shown: None });
         }
         ai.pump_calls(&mut desk, Some(1.0));
         ai.pump_calls(&mut desk, Some(1.19));

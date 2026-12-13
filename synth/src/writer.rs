@@ -4,10 +4,10 @@
 //! local-only lock). The editor panel's makers, the melody variants and the
 //! batch's composers (`music_iter::gen::Writer`) all write through it. The
 //! batch's director may search the song library while it plans, and a
-//! producer's revision is shown its render as a picture.
+//! producer's revision gets the scorecard notes, spectrogram and an audio excerpt.
 
 use makepad_ai_services::engine::models::build_model;
-use makepad_ai_services::engine::{Model, ModelEvent, ModelImage, ToolDefinition};
+use makepad_ai_services::engine::{Model, ModelAudio, ModelEvent, ModelImage, ToolDefinition};
 use makepad_midi_library::tools;
 use makepad_music_iter::gen::{ToolImage, TurnMonitor, Writer};
 use makepad_strict_json::{self as json, Value as Json};
@@ -34,6 +34,7 @@ struct Extras<'a> {
     run: Option<&'a dyn Fn(&str, &Json) -> Result<Json, String>>,
     /// Pictures that go with the ask.
     images: &'a [ToolImage],
+    audio: Option<ModelAudio>,
 }
 
 /// The song library's reading tools, as the chat's model is offered them.
@@ -65,6 +66,13 @@ fn turn_with(mut model: Box<dyn Model>, system: &str, turns: &[String], extras: 
         // A model without vision writes from the words alone.
         if let Err(why) = model.attach_images(images) {
             makepad_widgets::log!("no picture for the model: {why}");
+        }
+    }
+    if let Some(clip) = extras.audio {
+        if model.takes_audio() {
+            if let Err(why) = model.attach_audio(vec![clip]) {
+                makepad_widgets::log!("no audio for the model: {why}");
+            }
         }
     }
     let activity = monitor.begin();
@@ -113,6 +121,44 @@ fn turn_with(mut model: Box<dyn Model>, system: &str, turns: &[String], extras: 
     })
 }
 
+/// The batch hands the writer the PNG and weakest scorecard lines, with the
+/// whole score in the preceding reply. Meter the same buses as the scorecard
+/// in one pass, without retaining full-length stem buffers for a second time.
+fn producer_feedback(turns: &[String], hears: bool, cancel: &dyn Fn() -> bool) -> Option<(String, Option<ModelAudio>)> {
+    use makepad_midi_library::sound;
+    use makepad_score_live::{listen::{ActiveLevel, BusTap}, render::render_loaded, NoSamples, PrepareControl, RenderOpts};
+    let [.., reply, _critique] = turns else { return None };
+    let (_, _, source) = makepad_music_iter::gen::parse_song(reply)?;
+    let control = PrepareControl::default();
+    let loaded = makepad_score_live::load_controlled(&source, &control).ok()?;
+    let loops: Vec<_> = loaded.doc.loops.iter().enumerate().map(|(i, l)| (l.name.clone(), i)).collect();
+    let mut tap = BusTap::new(&loaded.doc, &loops, loops.len());
+    let mut levels = vec![ActiveLevel::default(); loops.len()];
+    let mut bus = ActiveLevel::default();
+    let mix = render_loaded(loaded, &RenderOpts::default(), &NoSamples, &control, &mut |frame, player| {
+        if cancel() { control.cancel(); return; }
+        let pass = tap.observe(frame, player);
+        for i in 0..pass.frames {
+            bus.push(pass.bus[0][i], pass.bus[1][i]);
+            for (level, part) in levels.iter_mut().zip(&pass.parts) {
+                level.push(part[0][i], part[1][i]);
+            }
+        }
+    }).ok()?;
+    if cancel() { return None; }
+    let master = sound::loudness::measure(&mix.left, &mix.right, mix.rate as f64);
+    let whole = bus.db();
+    let stems = loops.iter().zip(levels).filter_map(|((name, _), level)| {
+        let db = level.db();
+        (db > -180.0).then(|| format!("{name} {:+.1}", db - whole))
+    }).collect::<Vec<_>>().join(", ");
+    let text = format!("Scorecard v2 master {:.1} LUFS integrated, {:.1} dBTP true peak, {:.1} LU range. Active loop levels in dB relative to the bus: {stems}.", master.lufs, master.true_peak, master.lra);
+    let audio = if hears && !cancel() {
+        sound::listen_clip(&mix, 0.0, sound::MAX_TOOL_AUDIO_BYTES).map(|clip| ModelAudio { label: clip.label, wav: clip.wav })
+    } else { None };
+    Some((text, audio))
+}
+
 /// The batch's and the learner's writer.
 #[derive(Default)]
 pub struct AiWriter {
@@ -133,7 +179,7 @@ impl Writer for AiWriter {
         if cancel() {
             return Err("stopped".into());
         }
-        let extras = Extras { tools: library_tools(), run: Some(&tools::call_library), images: &[] };
+        let extras = Extras { tools: library_tools(), run: Some(&tools::call_library), ..Extras::default() };
         turn_with(chat_model()?, system, turns, extras, cancel, &self.monitor, &mut |_| {})
     }
 
@@ -141,12 +187,27 @@ impl Writer for AiWriter {
         if cancel() {
             return Err("stopped".into());
         }
-        let seen = turn_with(chat_model()?, system, turns, Extras { images, ..Extras::default() }, cancel, &self.monitor, &mut |_| {});
+        let model = chat_model()?;
+        let hears = model.takes_audio();
+        let mut turns = turns.to_vec();
+        let audio = match producer_feedback(&turns, hears, cancel) {
+            Some((levels, audio)) => {
+                if let Some(ask) = turns.last_mut() {
+                    ask.push_str("\n\n");
+                    ask.push_str(&levels);
+                }
+                audio
+            }
+            None => None,
+        };
+        if cancel() { return Err("stopped".into()); }
+        if hears && audio.is_none() { makepad_widgets::log!("no rendered clip for the producer"); }
+        let seen = turn_with(model, system, &turns, Extras { images, audio, ..Extras::default() }, cancel, &self.monitor, &mut |_| {});
         match seen {
             // A picture the model cannot take costs the picture, not the turn.
             Err(why) if !cancel() => {
                 makepad_widgets::log!("the turn with a picture failed ({why}); asking again in text");
-                self.chat(system, turns, cancel)
+                self.chat(system, &turns, cancel)
             }
             reply => reply,
         }
@@ -168,6 +229,8 @@ mod tests {
     struct Told {
         tools: Vec<String>,
         pictures: usize,
+        hears: bool,
+        audio: Vec<ModelAudio>,
         results: Vec<(String, String, bool)>,
     }
 
@@ -190,10 +253,45 @@ mod tests {
             self.0.lock().unwrap().pictures = images.len();
             Err("this model cannot look at images".into())
         }
+        fn takes_audio(&self) -> bool { self.0.lock().unwrap().hears }
+        fn attach_audio(&mut self, audio: Vec<ModelAudio>) -> Result<(), String> {
+            self.0.lock().unwrap().audio = audio;
+            Ok(())
+        }
         fn cancel(&mut self) {}
         fn reset(&mut self) {}
         fn poll(&mut self) -> Vec<ModelEvent> {
             if self.1.is_empty() { Vec::new() } else { self.1.remove(0) }
+        }
+    }
+
+    #[test]
+    fn the_producer_hears_the_previous_score_only_when_the_model_accepts_audio() {
+        let source = r#"use mod.score.*
+let clock = Clock{bpm: 120}
+let kit = Drums{kit: @chip}
+let kick = Loop{play: kit hits: "x...x...x...x..."}
+let a = Section{bars: 1 loops: [kick] next: @stop}
+Score{clock kit kick a arrange: [a]}"#;
+        let turns = vec!["write".into(), source.into(), "revise".into()];
+        let (levels, audio) = producer_feedback(&turns, true, &|| false).expect("render");
+        let audio = audio.expect("audio of the score");
+        assert!(levels.contains("LUFS") && levels.contains("dBTP") && levels.contains("kick +0.0"), "{levels}");
+        assert_eq!(producer_feedback(&turns, false, &|| false), Some((levels, None)));
+        assert!(audio.wav.starts_with(b"RIFF") && audio.label.contains("24000 Hz stereo"));
+        assert!(audio.wav[44..].iter().any(|b| *b != 0));
+        assert!(producer_feedback(&turns, true, &|| true).is_none());
+        for hears in [false, true] {
+            let told = Arc::new(Mutex::new(Told { hears, ..Told::default() }));
+            let script = vec![vec![ModelEvent::Delta("revision".into()), ModelEvent::TurnDone { tool_calls: 0 }]];
+            let model = Box::new(Script(told.clone(), script));
+            let picture = ToolImage { label: "render".into(), png: vec![1].into() };
+            let extras = Extras { images: &[picture], audio: Some(audio.clone()), ..Extras::default() };
+            let reply = turn_with(model, "s", &turns, extras, &|| false, &TurnMonitor::default(), &mut |_| {});
+            assert_eq!(reply.as_deref(), Ok("revision"));
+            let told = told.lock().unwrap();
+            assert_eq!(told.pictures, 1);
+            assert_eq!(told.audio.len(), usize::from(hears));
         }
     }
 
@@ -207,7 +305,7 @@ mod tests {
         ];
         let run = |name: &str, args: &Json| Ok(json::s(format!("{name} {}", args.get("query").and_then(Json::as_str).unwrap_or(""))));
         let picture = ToolImage { label: "render".into(), png: vec![1].into() };
-        let extras = Extras { tools: library_tools(), run: Some(&run), images: std::slice::from_ref(&picture) };
+        let extras = Extras { tools: library_tools(), run: Some(&run), images: std::slice::from_ref(&picture), audio: None };
         let model = Box::new(Script(told.clone(), script));
         let reply = turn_with(model, "s", &["plan".into()], extras, &|| false, &TurnMonitor::default(), &mut |_| {});
         assert_eq!(reply.as_deref(), Ok("=== CONCEPT 1"));

@@ -102,6 +102,14 @@ impl MatchEvent for App {
 
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
         let ui = self.ui.clone();
+        let chat_uid = ui.widget(cx, ids!(chat_panel)).widget_uid();
+        for action in actions.filter_widget_actions(chat_uid) {
+            if let makepad_app_aichat::AiChatPanelAction::AttachmentRemoved(id) = action.cast() {
+                if self.desk.panel.selected.as_deref() == Some(id.as_str()) {
+                    self.desk.panel.selected = None;
+                }
+            }
+        }
         self.desk.handle_actions(cx, &ui, actions);
         self.resources.handle_actions(cx, &ui, actions);
         about::handle_actions(cx, &ui, actions);

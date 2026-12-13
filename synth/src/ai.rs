@@ -9,9 +9,10 @@
 use crate::desk::run::{Answer, ReplyEvaluation};
 use crate::desk::Desk;
 use makepad_ai_services::port::{AiServicePort, PortEvent};
-use makepad_ai_services::wire::{CardLayout, Risk, ServiceCall, ServiceManifest, ToolDef, ToolResult};
+use makepad_ai_services::wire::{CardLayout, Risk, ServiceCall, ServiceManifest, ToolDef, ToolResult, MAX_RESULT_IMAGE_BYTES};
 use makepad_ai_services::{Attachment, Suggestion, Target};
 use makepad_app_aichat::AiChatPanel;
+use makepad_score_live::{NoSamples, PrepareControl, RenderOpts};
 use makepad_strict_json::{self as json, Value as Json};
 use makepad_widgets::ai_slot::AiSlotRequests;
 use makepad_widgets::*;
@@ -21,7 +22,7 @@ pub const SERVICE: &str = "synth";
 
 fn brief() -> String {
     "Makepad Synth: live-coded music. A score is a document the app plays; the person hears it while you edit it; each change plays as soon as it loads, and the last good score keeps playing while an edit evaluates. Work only through the tools. \
-First call score_guide once (its sections, such as piano or composing, one at a time when you need them) and read the score with score_read, then build a piece in small steps, a part per tool call (a fugue: subject, answer, then each episode), never planning all of it before the first call. Make focused changes with score_patch (exact old text, new text: small, source-preserving) or score_write (a rewrite), and check each change with score_listen: you cannot hear, so read its levels, band balance, onset grid and notes, and fix what is off. \
+First call score_guide once (its sections, such as piano or composing, one at a time when you need them) and read the score with score_read, then build a piece in small steps, a part per tool call (a fugue: subject, answer, then each episode), never planning all of it before the first call. Make focused changes with score_patch (exact old text, new text: small, source-preserving) or score_write (a rewrite), and check each change with score_listen: you cannot hear, so read its levels, band balance, onset grid and notes (and look at the spectrogram it sends, if you see pictures), and fix what is off. \
 Check the result with score_check, and when a piece you were asked for is done, start it with score_play so the person hears it. Keep what the person did not ask to change. Answer in one or two short sentences, in plain words a musician uses; never paste source into your reply. \
 The score has one editor panel (a synthesiser UI written into the score): to change it, read score_panel_guide and score_editor_paths, write it with score_editor_write, and check it with score_panel_status; score_editor_make makes the instruments' tweaks at once. \
 To write several songs, learn from the ratings, render to audio or start a new score, call score_batch, score_learn, score_render or score_new: the person gets a settings card first. The batch's songs show beside the code, where the person rates them (score_rate also rates); score_batch_status follows a batch and score_batch_stop ends it. \
@@ -71,9 +72,9 @@ pub fn manifest() -> ServiceManifest {
         .with_tool(t("score_panel_drive", "Play a control of the score's editor panel as a hand would: hold `path` at each of `values` in turn (one per frame, heard live where the listing says live, nothing written), then let go (the last value written into the source, one undo step) unless `hold` is true.",
             r#"{"type": "object", "properties": {"path": {"type": "string", "minLength": 1, "description": "a path, e.g. mono.cutoff"}, "values": {"type": "array", "items": {"type": "number"}, "minItems": 1, "description": "the values in order"}, "hold": {"type": "boolean", "description": "keep holding after the last value (default false: release)"}}, "required": ["path", "values"]}"#, Risk::Act))
         .with_tool(t("score_panel_status", "The score's editor panel now: mounted or not, the paths it binds, the values a gesture holds, the live settings the playing loops hold, the scores sent to the player, each held step's time to land, the node the person last pointed at.", NO_ARGS, Risk::Read))
-        .with_tool(t("score_generate", "Run a code generator on a loop of the open score: `arp` (root, chord, pattern up/down/updown/downup/random/chord, rate, octaves, gate, swing, repeats, curve, beats, seed), `chords` (root, scale, degrees \"1 5 6 4\", size, voicing close/open/drop2/spread, inversion, rhythm whole/half/stabs/pulse, bars, curve), `euclid` (hits, steps, rotate, rate, repeats, curve), `transpose` (semitones, octaves), `scale` (root, scale), `density` (amount, seed), `velocity` (curve, amount, seed), `humanize` (time, vel), `swing` (amount). Deterministic. Without `write` it renders the loop alone (two bars) to hear; with `write` the loop's code is rewritten, one undo step.",
-            r#"{"type": "object", "properties": {"node": {"type": "string", "minLength": 1, "description": "the Loop"}, "generator": {"type": "string", "enum": ["arp", "chords", "euclid", "transpose", "scale", "density", "velocity", "humanize", "swing"], "description": "which"}, "choices": {"type": "object", "additionalProperties": true, "properties": {}, "description": "its choices by name, e.g. {root: \"a2\", pattern: \"updown\", rate: 4}"}, "write": {"type": "boolean", "description": "write it (default: only hear it)"}}, "required": ["node", "generator"]}"#, Risk::Act))
-        .with_tool(t("score_vary", "Melody variants of a voice (a loop): `action` make (a procedural `kind`: variations, syncopated, simpler, darker, answer, reharmonise, busier, humanise, seeded; or an `ask` in words, written by the model; `n` of them; `bars` [from, to] to change only those, from 1), audition (`card`, 0 the original: the song plays it in place of the written part; no `card`: stop), keep, apply (`card`: the voice plays it, one undo step), merge (`picks`: a card per bar), clear. score_vary_status lists the cards.",
+        .with_tool(t("score_generate", "Run a code generator on a loop of the open score: `arp` (root, chord, pattern up/down/updown/downup/random/chord, rate, octaves, gate, swing, repeats, curve, beats, seed), `chords` (root, scale, degrees \"1 5 6 4\", size, voicing close/open/drop2/spread, inversion, rhythm whole/half/stabs/pulse, bars, curve), `euclid` (hits, steps, rotate, rate, repeats, curve), `transpose` (semitones, octaves), `scale` (root, scale), `density` (amount, seed), `velocity` (curve, amount, seed), `humanize` (time, vel), `swing` (amount), `groove` (template mpc_54/mpc_58/mpc_62/dilla/laid_back/bossa/dnb_shuffle/house_swing, amount, accent, seed; once per loop), `bass` (root, scale, degrees, style offbeat/rolling/octave/syncopated/sub_glide/funk, bars, seed), `fill` (style snare_roll/tom_cascade/kick_drop/ghost_turnaround/amen_chop, bars, intensity, seed), `hook` (root, scale, degrees, bars 4/8, motif_bars, density, contour arch/rise/fall/call_response, seed). `chords` also takes voice_lead on/off (on) and the rhythms syncopated/broken/pads. Deterministic. Without `write` it renders the loop alone (two bars) to hear; with `write` the loop's code is rewritten, one undo step.",
+            r#"{"type": "object", "properties": {"node": {"type": "string", "minLength": 1, "description": "the Loop"}, "generator": {"type": "string", "enum": ["arp", "chords", "euclid", "transpose", "scale", "density", "velocity", "humanize", "swing", "groove", "bass", "fill", "hook"], "description": "which"}, "choices": {"type": "object", "additionalProperties": true, "properties": {}, "description": "its choices by name, e.g. {root: \"a2\", pattern: \"updown\", rate: 4}"}, "write": {"type": "boolean", "description": "write it (default: only hear it)"}}, "required": ["node", "generator"]}"#, Risk::Act))
+        .with_tool(t("score_vary", "Melody variants of a voice (a loop): `action` make (a procedural `kind`: variations, syncopated, simpler, darker, answer, reharmonise, busier, humanise, invert, octave_lift, call_response, seeded; or an `ask` in words, written by the model; `n` of them; `bars` [from, to] to change only those, from 1), audition (`card`, 0 the original: the song plays it in place of the written part; no `card`: stop), keep, apply (`card`: the voice plays it, one undo step), merge (`picks`: a card per bar), clear. score_vary_status lists the cards.",
             r#"{"type": "object", "properties": {"voice": {"type": "string", "minLength": 1, "description": "the loop"}, "action": {"type": "string", "enum": ["make", "audition", "keep", "apply", "merge", "clear"], "description": "what to do (default make)"}, "kind": {"type": "string", "description": "a procedural variant"}, "ask": {"type": "string", "description": "a variant in words, for the model"}, "n": {"type": "integer", "minimum": 1, "maximum": 8, "description": "how many"}, "bars": {"type": "array", "items": {"type": "integer", "description": "a bar, from 1"}, "description": "[from, to]: only these bars change"}, "card": {"type": "integer", "minimum": 0, "description": "a card (0 the original)"}, "picks": {"type": "array", "items": {"type": "integer", "description": "a card"}, "description": "per bar, the card it takes"}}, "required": ["voice"]}"#, Risk::Act))
         .with_tool(t("score_vary_status", "A voice's variant cards (label, kept, its notes as written), what is being made, the region, the card playing, whether the song plays a card in place, the notes the song plays for the voice now and whether they are the playing card's; with `with_source`, the whole score the song plays now.",
             r#"{"type": "object", "properties": {"voice": {"type": "string", "minLength": 1, "description": "the loop"}, "with_source": {"type": "boolean", "description": "include the score the song plays now"}}, "required": ["voice"]}"#, Risk::Read))
@@ -116,10 +117,38 @@ fn suggestions(markers: Vec<String>, rated: bool, busy: bool) -> Vec<Suggestion>
 
 struct PendingCall {
     reply: u64,
+    /// `score_listen`'s spectrogram on its way, and the answer waiting for it.
+    picture: Option<Picture>,
+    held: Option<Result<Json, String>>,
     // Stop already answered the chat. Still collect the product's terminal result.
     call_id: Option<String>,
     evaluation: Option<ReplyEvaluation>,
     shown: Option<u64>,
+}
+
+struct Picture {
+    job: FrameJob<Option<String>>,
+    word: PrepareControl,
+}
+
+/// The window a `score_listen` call heard, as a picture (base64 PNG).
+fn listen_picture(source: &str, args: &Json, control: &PrepareControl) -> Option<String> {
+    let number = |v: &Json| match v {
+        Json::Int(n) => Some(*n as f64),
+        Json::F64(n) => Some(*n),
+        _ => None,
+    };
+    let loaded = makepad_score_live::model::load_controlled(source, control).ok()?;
+    let (bpb, bpm) = (loaded.doc.beats_per_bar(), loaded.doc.clock.bpm.max(1.0));
+    let from = args.get("from_bar").and_then(number).unwrap_or(0.0).clamp(0.0, 10_000.0).floor();
+    let bars = args.get("bars").and_then(number).unwrap_or(4.0).clamp(1.0, 64.0).floor();
+    let params = match args.get("params") {
+        Some(Json::Obj(pairs)) => pairs.iter().filter_map(|(k, v)| Some((k.clone(), number(v)? as f32))).collect(),
+        _ => Vec::new(),
+    };
+    let opts = RenderOpts { seconds: Some(bars * bpb * 60.0 / bpm), start: (from > 0.0).then_some(from * bpb), params, ..RenderOpts::default() };
+    let rendered = makepad_score_live::render::render_loaded(loaded, &opts, &NoSamples, control, &mut |_, _| {}).ok()?;
+    makepad_music_iter::gen::picture_base64(&rendered)
 }
 
 /// The chat's side of the app.
@@ -171,15 +200,29 @@ impl Ai {
         };
         match answer {
             Answer::Done(result) => self.reply(&call.call_id, result, &call.tool),
-            Answer::Later(reply) => self.pending.push(PendingCall {
-                reply, call_id: Some(call.call_id), evaluation: desk.reply_evaluation(reply), shown: None,
-            }),
+            Answer::Later(reply) => {
+                // Held controls move mid-window, which a second render would not show.
+                let picture = (call.tool == "score_listen" && args.get("held").is_none()).then(|| {
+                    let source = makepad_score_live::tools::source_of(&args, Some(&desk.source)).ok()?;
+                    let word = PrepareControl::default();
+                    let (args, control) = (args.clone(), word.clone());
+                    let job = cx.task_pool().submit_frame_job(Class::Visible, move || listen_picture(&source, &args, &control)).ok()?;
+                    Some(Picture { job, word })
+                }).flatten();
+                self.pending.push(PendingCall {
+                    reply, picture, held: None, call_id: Some(call.call_id), evaluation: desk.reply_evaluation(reply), shown: None,
+                })
+            }
         }
     }
 
     fn cancel(&mut self, desk: &mut Desk, call_id: &str) {
         if let Some(call) = self.pending.iter_mut().find(|call| call.call_id.as_deref() == Some(call_id)) {
             desk.cancel_reply(call.reply, "the call was cancelled");
+            if let Some(picture) = call.picture.take() {
+                picture.word.cancel();
+                picture.job.cancel();
+            }
             call.call_id = None;
             call.evaluation = None;
         }
@@ -188,10 +231,31 @@ impl Ai {
     fn pump_calls(&mut self, desk: &mut Desk, now: Option<f64>) {
         let Some(port) = &self.port else { return };
         self.pending.retain_mut(|call| {
-            if let Some(result) = desk.jobs.take(call.reply) {
+            if let Some(result) = call.held.take().or_else(|| desk.jobs.take(call.reply)) {
+                // A heard window waits for its picture.
+                let mut image = None;
+                if let Some(mut picture) = call.picture.take() {
+                    let heard = call.call_id.is_some() && matches!(&result, Ok(value) if matches!(value.get("ok"), Some(Json::Bool(true))));
+                    match picture.job.try_take() {
+                        _ if !heard => {
+                            picture.word.cancel();
+                            picture.job.cancel();
+                        }
+                        Some(done) => image = done.ok().flatten(),
+                        None => {
+                            (call.picture, call.held) = (Some(picture), Some(result));
+                            return true;
+                        }
+                    }
+                }
                 if let Some(id) = &call.call_id {
                     port.reply(match result {
-                        Ok(value) => ToolResult::ok(id, value.to_json(), "done"),
+                        Ok(value) => {
+                            let mut reply = ToolResult::ok(id, value.to_json(), "done");
+                            // One past the wire's bound would be dropped by the router.
+                            reply.images.extend(image.filter(|i| i.len() <= MAX_RESULT_IMAGE_BYTES));
+                            reply
+                        }
                         Err(reason) => ToolResult::refused(id, reason),
                     });
                 }
@@ -227,6 +291,9 @@ impl Ai {
             // Busy desk jobs already request frames. Other events still collect completed replies.
             let now = matches!(event, Event::NextFrame(_)).then(Cx::time_now);
             self.pump_calls(desk, now);
+            if self.pending.iter().any(|call| call.held.is_some()) {
+                cx.new_next_frame();
+            }
         }
         // The bridge's `/ai` routes reach this one panel. The window's F10
         // overlay is never opened: a second engine on the process's registry
@@ -286,6 +353,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_listen_has_a_picture_of_its_window() {
+        let source = makepad_score_live::templates::template("chiptune").unwrap();
+        let args = Json::Obj(vec![("from_bar".into(), Json::Int(4)), ("bars".into(), Json::Int(2))]);
+        let picture = listen_picture(source, &args, &PrepareControl::default()).expect("a picture");
+        assert!(picture.starts_with("iVBOR") && picture.len() <= MAX_RESULT_IMAGE_BYTES, "{}", picture.len());
+        let stopped = PrepareControl::default();
+        stopped.cancel();
+        assert!(listen_picture(source, &args, &stopped).is_none());
+    }
+
+    #[test]
     fn a_stopped_chat_evaluation_has_progress_and_one_terminal_answer() {
         use makepad_widgets::makepad_script::makepad_error_log::{set_log_tap, LogLevel};
         use makepad_score_live::{model::read_document_controlled, LoadError, PrepareControl};
@@ -334,7 +412,7 @@ mod tests {
         link.down.send(HostedDown { to: None, msg: ServiceDown::Registered { port_tag, endpoint: endpoint.clone() } }).unwrap();
         let mut ai = Ai { port: Some(port), linked: true, ..Ai::default() };
         for (reply, call) in [(request, "turn"), (independent, "outside")] {
-            ai.pending.push(PendingCall { reply, call_id: Some(call.into()), evaluation: desk.reply_evaluation(reply), shown: None });
+            ai.pending.push(PendingCall { reply, picture: None, held: None, call_id: Some(call.into()), evaluation: desk.reply_evaluation(reply), shown: None });
         }
         ai.pump_calls(&mut desk, Some(1.0));
         ai.pump_calls(&mut desk, Some(1.19));

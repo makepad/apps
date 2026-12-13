@@ -689,7 +689,7 @@ impl BatchDesk {
                         facts: format!("{}:{:02} · {}{rated}", e.seconds as u32 / 60, e.seconds as u32 % 60, e.card.as_ref().map_or("-".into(), |c| format!("{:.0}", c.total()))),
                     },
                     State::Failed(why) => SongRow { title: format!("{}  failed", i + 1), detail: why.clone(), facts: String::new() },
-                    State::Waiting => SongRow { title: format!("{}  planning…", i + 1), detail: "the director is planning five different songs".into(), facts: String::new() },
+                    State::Waiting => SongRow { title: format!("{}  planning…", i + 1), detail: format!("the director is planning {} different songs", b.songs.len()), facts: String::new() },
                     State::Writing { turn } => SongRow { title: if e.title.is_empty() { format!("{}  writing…", i + 1) } else { format!("{}  {} (writing…)", i + 1, e.title) }, detail: if *turn > 1 { format!("fixing what did not play (turn {turn})") } else { concept_line(&e.concept).unwrap_or_else(|| "the model is writing the score".into()) }, facts: String::new() },
                     State::Revising => SongRow { title: if e.title.is_empty() { format!("{}  revising…", i + 1) } else { format!("{}  {} (revising…)", i + 1, e.title) }, detail: "a producer's notes on the first render: weak mix lines and form".into(), facts: String::new() },
                     State::Rendering => SongRow { title: format!("{}  rendering…", i + 1), detail: "mix, stems and scorecard".into(), facts: String::new() },

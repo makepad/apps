@@ -60,10 +60,11 @@ script_mod! {
 
     let Pane = RoundedView{width: Fill height: Fill flow: Down spacing: 0 padding: 0 show_bg: true
         draw_bg +: {color: stage.panel border_color: stage.separator border_size: 1 border_radius: 6}}
-    let PaneHead = View{width: Fill height: 38 flow: Right spacing: 6 padding: Inset{left: 10 right: 8} align: Align{y: 0.5}}
+    let PaneHead = View{width: Fill height: 40 flow: Right spacing: 6 padding: Inset{left: 10 right: 10} align: Align{y: 0.5}
+        show_bg: true draw_bg +: {color: stage.raised}}
     let Rule = SolidView{width: Fill height: 1 draw_bg +: {color: stage.separator}}
     let Meta = Label{width: Fit text: "" draw_text +: {color: stage.muted text_style: theme.font_regular{font_size: 8}}}
-    let Tool = StageButton{width: Fit height: 24 margin: 0 padding: Inset{left: 9 right: 9} spacing: 6
+    let Tool = StageButton{width: Fit height: 25 margin: 0 padding: Inset{left: 9 right: 9} spacing: 6 align: Align{x: 0.5 y: 0.5}
         draw_text +: {text_style: theme.font_regular{font_size: 8.5}}}
     let GlyphTool = StageButton{width: 26 height: 24 margin: 0 padding: 0 align: Align{x: 0.5 y: 0.5}
         draw_text +: {text_style: theme.font_code{font_size: 8.5}}}
@@ -77,10 +78,10 @@ script_mod! {
         draw_bg +: {color: #0000 color_hover: #0000 color_focus: #0000 border_size: 0.0}
         draw_text +: {text_style: theme.font_regular{font_size: 8.5}}}
 
-    let DeskSplit = Splitter{size: 8 draw_bg +: {color_bg: stage.bg color: stage.border_hi color_hover: stage.accent color_drag: stage.accent splitter_pad: 3 bar_size: 28}}
+    let DeskSplit = Splitter{size: 8 exact_floors: true draw_bg +: {color_bg: stage.bg color: stage.border_hi color_hover: stage.accent color_drag: stage.accent splitter_pad: 3 bar_size: 28}}
 
     // The caption's controls: flat icons that light while on (`lit_flat`).
-    let CapIcon = StageIconButton{width: 28 height: 24 margin: 0 icon_walk: Walk{width: 13 height: Fit}
+    let CapIcon = StageIconButton{width: 28 height: 24 margin: 0 align: Align{x: 0.5 y: 0.5} icon_walk: Walk{width: 13 height: Fit}
         draw_bg +: {color: #0000 color_focus: #0000 color_hover: stage.control_hover color_down: stage.control_down border_size: 0.0 border_radius: 4.0}
         draw_icon +: {color: stage.secondary}}
     let CapDivider = SolidView{width: 1 height: 14 margin: Inset{left: 6 right: 6} draw_bg +: {color: stage.separator}}
@@ -98,18 +99,18 @@ script_mod! {
             Icon{icon_walk: Walk{width: 12 height: Fit} draw_icon +: {color: stage.faint svg: crate_resource("self:resources/icons/note.svg")}}
             score_name := Label{width: Fit text: "" draw_text +: {color: stage.text_hi text_style: theme.font_bold{font_size: 10}}}
             View{width: Fit height: Fit flow: Right spacing: 5 margin: Inset{left: 2} align: Align{y: 0.5}
-                score_dot := RoundedView{visible: false width: 6 height: 6 show_bg: true draw_bg +: {color: stage.amber border_radius: 3.0}}
-                score_status_text := View{width: 166 height: 26 flow: Down clip_x: true
+                score_dot := BadgeFlat{visible: false dot: true size: Tiny intent: Warning}
+                score_status_text := View{width: 166 height: Fit flow: Down clip_x: true
                     View{width: Fill height: 13 flow: Overlay align: Align{y: 0.5}
                         score_state := Meta{height: 13 padding: 0 align: Align{y: 0.5}}
                         score_init := Meta{height: 13 padding: 0 align: Align{y: 0.5} visible: false text: "Still initialising…"}}
-                    score_overruns := Meta{height: 13 padding: 0 align: Align{y: 0.5}}}}
+                    score_overruns := Meta{visible: false height: 13 padding: 0 align: Align{y: 0.5}}}}
         }
         // The transport: play/pause, stop, where it is and its tempo.
         // Seeking and loops are the tracker's.
         score_transport := View{width: Fit height: Fill flow: Right spacing: 1 margin: Inset{left: 12 right: 12} align: Align{y: 0.5}
             Tip{text: "Play the score (Space)"
-                score_play := CapIcon{icon_walk: Walk{width: 10 height: Fit} draw_icon +: {svg: crate_resource("self:resources/icons/play.svg")}}}
+                score_play := CapIcon{draw_bg +: {color: stage.live_a33} icon_walk: Walk{width: 10 height: Fit} draw_icon +: {color: stage.live svg: crate_resource("self:resources/icons/play.svg")}}}
             Tip{text: "Pause: the transport holds its position (Space)"
                 score_pause := CapIcon{visible: false icon_walk: Walk{width: 10 height: Fit} draw_icon +: {svg: crate_resource("self:resources/icons/pause.svg")}}}
             Tip{text: "Rewind: start the piece over from the top, from scratch (Shift+Space)"
@@ -118,11 +119,11 @@ script_mod! {
                 score_stop := CapIcon{icon_walk: Walk{width: 9 height: Fit} draw_icon +: {svg: crate_resource("self:resources/icons/stop.svg")}}}
             RoundedView{width: Fit height: 22 flow: Right spacing: 8 margin: Inset{left: 6} padding: Inset{left: 10 right: 2} align: Align{y: 0.5} show_bg: true
                 draw_bg +: {color: stage.well border_color: stage.line_faint border_size: 1 border_radius: 4}
-                score_pos := Label{width: 30 text: "1.1" draw_text +: {color: stage.text_hi text_style: theme.font_code{font_size: 9}}}
-                score_time := Label{width: Fit text: "0:00" draw_text +: {color: stage.muted text_style: theme.font_code{font_size: 8}}}
+                score_pos := Label{width: Fit padding: 0 align: Align{y: 0.5} text: "1.1" draw_text +: {color: stage.text_hi text_style: theme.font_code{font_size: 9}}}
+                score_time := Label{width: Fit padding: 0 align: Align{y: 0.5} text: "0:00" draw_text +: {color: stage.secondary text_style: theme.font_code{font_size: 8}}}
                 SolidView{width: 1 height: 12 draw_bg +: {color: stage.separator}}
                 Tip{text: "Tempo: drag sideways to change it, click to type (writes the score's clock)"
-                    score_bpm := ValueInput{width: 64 height: 18 min: 20 max: 400 step: 0.5 precision: 0 suffix: " bpm"
+                    score_bpm := ValueInput{width: 84 height: 20 arrow_zone: 9 min: 20 max: 400 step: 0.5 precision: 0 suffix: " bpm"
                         arrow_color: stage.faint
                         draw_bg +: {color: #0000}
                         draw_text +: {color: stage.secondary text_style: theme.font_code{font_size: 8 line_spacing: 1.0}}
@@ -131,10 +132,8 @@ script_mod! {
         }
         // The view toggles, save and the menu.
         View{width: Fill height: Fill flow: Right spacing: 1 align: Align{x: 1.0 y: 0.5}
-            score_fold_code_tip := Tip{text: ""
-                score_fold_code := CapIcon{draw_icon +: {svg: crate_resource("self:resources/icons/fold.svg")}}}
-            score_fold_lens_tip := Tip{text: ""
-                score_fold_lens := CapIcon{draw_icon +: {svg: crate_resource("self:resources/icons/lens.svg")}}}
+            score_tracker_tip := Tip{text: ""
+                score_toggle_tracker := Tool{text: "Tracker" height: 23}}
             score_side_tip := Tip{text: ""
                 score_side := CapIcon{draw_icon +: {svg: crate_resource("self:resources/icons/side.svg")}}}
             CapDivider{}
@@ -149,10 +148,20 @@ script_mod! {
     // the tracker. Every bar drags; the side panel and the tracker fold.
     mod.widgets.SynthDesk = View{width: Fill height: Fill flow: Overlay
       View{width: Fill height: Fill flow: Down spacing: 8 padding: 8
-        tracker_split := DeskSplit{width: Fill height: Fill axis: SplitterAxis.Vertical align: SplitterAlign.FromB(300) fold: SplitterCollapse.B min_horizontal: 240 max_horizontal: 160
+        tracker_split := DeskSplit{width: Fill height: Fill axis: SplitterAxis.Vertical align: SplitterAlign.Weighted(0.64) fold: SplitterCollapse.B min_horizontal: 260 max_horizontal: 200
           a: View{width: Fill height: Fill
-            side_split := DeskSplit{width: Fill height: Fill axis: SplitterAxis.Horizontal align: SplitterAlign.FromB(380) fold: SplitterCollapse.B min_vertical: 420 max_vertical: 300
+            side_split := DeskSplit{width: Fill height: Fill axis: SplitterAxis.Horizontal align: SplitterAlign.Weighted(0.70) fold: SplitterCollapse.B min_vertical: 440 max_vertical: 320
               a: Pane{
+                PaneHead{
+                    score_fold_code_tip := Tip{text: ""
+                        score_fold_code := Tool{text: "Code"}}
+                    score_fold_lens_tip := Tip{text: ""
+                        score_fold_lens := Tool{text: "Controls"}}
+                    View{width: Fill height: 1}
+                    Tip{text: "Score output · left and right sample peaks from −48 to +3 dBFS. The marks hold recent peaks. Clip lights at full scale."
+                        score_meter := mod.widgets.ScoreMeter{}}
+                }
+                Rule{}
                 // A score plays General MIDI programs the machine does not have.
                 score_gm := View{visible: false width: Fill height: Fit flow: Right spacing: 8 padding: Inset{left: 12 right: 8 top: 6 bottom: 6} align: Align{y: 0.5}
                     show_bg: true draw_bg +: {color: stage.well}
@@ -172,9 +181,10 @@ script_mod! {
               // The side panel: the AI chat, the library, the editor panel.
               b: Pane{
                 PaneHead{
-                    side_tabs_tip := Tip{text: "AI: ask it to write or change the score · Library: scores, samples and batches · Panel: the score's own synthesiser panel"
-                        side_tabs := mod.widgets.PaneTabs{labels: ["AI" "Library" "Panel"]}}
+                    side_tabs_tip := Tip{text: ""
+                        side_tabs := mod.widgets.PaneTabs{labels: ["AI Chat" "Library" "Panel"]}}
                     View{width: Fill height: 1}
+                    composer_badge := BadgeFlat{text: "Idle" size: Small appearance: Tint}
                     side_panel_tools := View{visible: false width: Fit height: Fit flow: Right spacing: 4 align: Align{y: 0.5}
                         Tip{text: "Fold the code down to what the editor panel edits (again: unfold)" score_focus := GlyphTool{width: 30 text: "{•}"}}
                         Tip{text: "Have the AI make the editor panel's tweaks" score_make_tool := Tool{text: "Make"}}}
@@ -182,7 +192,13 @@ script_mod! {
                         Tip{text: "Copy audio files and SoundFonts into the samples a score can play" lib_add := Tool{visible: false text: "Add…"}}}
                 }
                 Rule{}
-                side_chat := View{width: Fill height: Fill
+                side_chat := View{width: Fill height: Fill flow: Down
+                    View{width: Fill height: Fit flow: Right padding: Inset{left: 10 right: 10 top: 7 bottom: 7} spacing: 8 align: Align{y: 0.5}
+                        Tip{text: "Measure the first four bars of the written score locally. AI listen results also appear here."
+                            mix_check := Tool{text: "Check mix"}}
+                        mix_readout := Meta{width: Fill height: Fit padding: 0 text: "First 4 bars" draw_text +: {color: stage.secondary}}
+                    }
+                    Rule{}
                     chat_panel := AiChatPanel{width: Fill height: Fill}}
                 side_library := View{visible: false width: Fill height: Fill flow: Down
                     View{width: Fill height: Fit padding: Inset{left: 10 right: 10 top: 8 bottom: 4}
@@ -209,9 +225,13 @@ script_mod! {
                             }
                             Rule{}
                             batch_songs := mod.widgets.MusicSongs{}
+                            batch_audition := View{visible: false width: Fill height: Fit flow: Right spacing: 6 align: Align{y: 0.5}
+                                Tip{text: "Save this take to the score library" batch_keep := Tool{text: "Save take"}}
+                                Tip{text: "Return to the score that was open before auditioning" batch_back := Tool{text: "Back to score"}}
+                            }
                             batch_rating := View{visible: false width: Fill height: Fit flow: Down spacing: 6
                                 Rule{}
-                                batch_card := Meta{width: Fill text: ""}
+                                batch_card := Meta{width: Fill height: Fit text: "" draw_text +: {color: stage.secondary}}
                                 Tip{text: "The selected song's aspects: click once for liked, twice for disliked, again to clear (unrated says nothing)"
                                     batch_aspects := mod.widgets.MusicChips{}}
                                 Well{batch_comment := WellInput{empty_text: "What you liked or did not, about this song"}}
@@ -268,6 +288,7 @@ pub fn register(vm: &mut ScriptVm) {
     makepad_synth_panel::browser::script_mod(vm);
     code::script_mod(vm);
     tabs::script_mod(vm);
+    transport::script_mod(vm);
     tracker::script_mod(vm);
     batch::script_mod(vm);
     script_mod(vm);
@@ -313,6 +334,12 @@ impl LoadCaption {
 /// An audition's render: (what it auditions, the clip and when, or why not).
 type Audition = (String, Result<(Vec<f32>, Vec<f32>, f32, Option<f64>), String>);
 
+#[derive(Clone, Copy)]
+enum Cue {
+    Position(f64),
+    PlayTake,
+}
+
 /// The score the desk plays: its live engine, source and views.
 pub struct Desk {
     pub engine: Engine,
@@ -341,6 +368,8 @@ pub struct Desk {
     retry_played: bool,
     pub doc: Option<ScoreDoc>,
     pub status: Status,
+    /// Position the requested revision once the composer sees a stopped clock.
+    cue: Option<(u64, Cue)>,
     /// The code view's text changed; applied after a short pause.
     typed: bool,
     timer: Timer,
@@ -428,8 +457,9 @@ pub struct Desk {
     /// installs or removes it).
     patches_known: Option<bool>,
     /// The side panel shows, on this tab.
-    side_open: bool,
     side: Side,
+    /// A newly revealed tab first gets a focus area when drawn.
+    focus_after_draw: Option<WidgetRef>,
 }
 
 /// Short evaluations and shader inits finish before their status appears.
@@ -439,12 +469,12 @@ impl Default for Desk {
     fn default() -> Self {
         Desk {
             engine: Engine::default(), live: None, module: None, source: String::new(), revision: 0, music_open_error: None, applied_title: String::new(), load_pool: None, loads: RevisionLoads::default(), loading: None, load_progress: LoadProgress::default(), shown_activity: None, overruns: 0, variant_live: None, variant_shaders: None, played: String::new(), retry_played: false,
-            doc: None, status: Status::default(), typed: false, timer: Timer::default(), frame: NextFrame::default(), midi_stamp: 0, idle: Timer::default(),
+            doc: None, status: Status::default(), cue: None, typed: false, timer: Timer::default(), frame: NextFrame::default(), midi_stamp: 0, idle: Timer::default(),
             started: false, code_shown: 0, slot: audio::slot(), note_version: (0, 0), note_fields: Vec::new(), note_marks: Vec::new(), loops_shown: Vec::new(), folds: Folds::default(), menu: false, arrangement: transport::Arrangement::default(), arranged: 0, looping: None,
             bpm_written: None, bpm_shown: None, bpm_typed_at: f64::NEG_INFINITY, document: Document::default(), gesture: 0, panel: panel::ScorePanel::default(), vary: vary::VaryDesk::default(),
             vary_ai_made: None, batch: batch::BatchDesk::default(), tracker: Default::default(), preview_main: true, audition: None, auditioned: None, audition_job: None, pad_audition: None, index_asked: false, score_runner_set: false, browsers: Default::default(), library_ask: None, index_seen: 0,
             jobs: run::Jobs::default(), lib: lib_pane::LibPane::default(), samples_asked: Default::default(), save_clean: None, gm_known: None, patches_known: None,
-            side_open: true, side: Side::Chat,
+            side: Side::Chat, focus_after_draw: None,
         }
     }
 }
@@ -535,6 +565,10 @@ impl Desk {
         self.open_document(cx, ui, document, source);
         self.show_side(cx, ui, true, self.side);
         self.show_folds(cx, ui);
+        lit(cx, ui, ids!(score_toggle_tracker), true);
+        let key = if matches!(cx.os_type(), OsType::Macos | OsType::Ios(_)) { "⌘" } else { "Ctrl+" };
+        set_tip(cx, ui, ids!(side_tabs_tip), &format!("Code {key}1 · AI chat {key}2 · Library {key}3 · Panel {key}4 · Tracker {key}5"));
+        set_tip(cx, ui, ids!(score_tracker_tip), &format!("Show or hide the tracker · Focus with {key}5"));
         if let Some(mut editor) = ui.widget(cx, ids!(score_code)).borrow_mut::<ScoreEditor>() {
             editor.set_meters(Some(self.engine.meters.clone()));
         }
@@ -544,28 +578,26 @@ impl Desk {
 
     /// Show or fold the side panel, on `side`.
     fn show_side(&mut self, cx: &mut Cx, ui: &WidgetRef, open: bool, side: Side) {
-        self.side_open = open;
         self.side = side;
         ui.splitter(cx, ids!(side_split)).set_collapse(cx, if open { SplitterCollapse::None } else { SplitterCollapse::B });
         for (id, shown) in [(ids!(side_chat), Side::Chat), (ids!(side_library), Side::Library), (ids!(side_editor), Side::Editor)] {
             ui.view(cx, id).set_visible(cx, side == shown);
         }
+        ui.widget(cx, ids!(composer_badge)).set_visible(cx, side == Side::Chat);
         ui.view(cx, ids!(side_panel_tools)).set_visible(cx, side == Side::Editor);
         ui.view(cx, ids!(side_lib_tools)).set_visible(cx, side == Side::Library);
         if let Some(mut tabs) = ui.widget(cx, ids!(side_tabs)).borrow_mut::<PaneTabs>() {
             tabs.set_selected(cx, Side::ALL.iter().position(|s| *s == side).unwrap_or(0));
         }
         lit_flat(cx, ui, ids!(score_side), open);
-        set_tip(cx, ui, ids!(score_side_tip), if open { "Hide the side panel: the AI chat, the library and the editor panel" } else { "Show the side panel: the AI chat, the library and the editor panel" });
+        set_tip(cx, ui, ids!(score_side_tip), "Show or hide the side panel");
         ui.redraw(cx);
     }
 
-    /// The caption's fold-all toggles, as the folds are: the code toggle
-    /// lit while every block's code is folded, the lens toggle while the
-    /// lenses show.
+    /// Each score toggle lights while its layer shows.
     fn show_folds(&mut self, cx: &mut Cx, ui: &WidgetRef) {
-        lit_flat(cx, ui, ids!(score_fold_code), self.folds.code_all);
-        lit_flat(cx, ui, ids!(score_fold_lens), !self.folds.lens_all);
+        lit(cx, ui, ids!(score_fold_code), !self.folds.code_all);
+        lit(cx, ui, ids!(score_fold_lens), !self.folds.lens_all);
         let code = if self.folds.code_all {
             "Unfold the code: every block shows its code again"
         } else {
@@ -646,8 +678,23 @@ impl Desk {
         if ui.button(cx, ids!(score_more)).clicked(actions) {
             self.set_menu(cx, ui, !self.menu);
         }
+        if ui.button(cx, ids!(mix_check)).clicked(actions) {
+            self.flush_typing(cx, ui);
+            self.check_mix(cx, ui);
+        }
+        let tracker = ui.splitter(cx, ids!(tracker_split));
+        if ui.button(cx, ids!(score_toggle_tracker)).clicked(actions) {
+            let open = tracker.collapse() == SplitterCollapse::B;
+            tracker.set_collapse(cx, if open { SplitterCollapse::None } else { SplitterCollapse::B });
+        }
+        if let Some(collapse) = tracker.collapsed(actions) {
+            lit(cx, ui, ids!(score_toggle_tracker), collapse != SplitterCollapse::B);
+        }
+        if let Some(collapse) = ui.splitter(cx, ids!(side_split)).collapsed(actions) {
+            lit_flat(cx, ui, ids!(score_side), collapse != SplitterCollapse::B);
+        }
         if ui.button(cx, ids!(score_side)).clicked(actions) {
-            let open = !self.side_open;
+            let open = ui.splitter(cx, ids!(side_split)).collapse() == SplitterCollapse::B;
             self.show_side(cx, ui, open, self.side);
         }
         if ui.button(cx, ids!(score_fold_code)).clicked(actions) {
@@ -906,7 +953,7 @@ impl Desk {
         let Some(mut editor) = editor_ref.borrow_mut::<ScoreEditor>() else { return };
         editor.refresh_controls(cx, &self.slot);
         let status = &self.status;
-        editor.set_clock(cx, status.playing, status.beat, status.section.as_deref());
+        editor.set_clock(cx, status.playing, status.beat, self.song_beat().unwrap_or(status.beat), status.section.as_deref());
         let cycles: Vec<(u64, u64)> = status.loops.iter().map(|l| (l.key, l.cycle)).collect();
         if cycles != self.loops_shown {
             self.loops_shown = cycles;
@@ -972,11 +1019,13 @@ impl Desk {
         let status = live.status();
         let changed = status.revision != self.status.revision || status.diags != self.status.diags;
         self.status = status;
+        self.pump_cue(cx);
         if changed {
             self.code_shown = 0;
         }
         self.pump_panel(cx, ui);
         self.pump_caption(cx, ui);
+        self.pump_composer(cx, ui);
         self.pump_transport(cx, ui);
         self.pump_code(cx, ui);
         self.pump_browsers(cx);
@@ -995,17 +1044,16 @@ impl Desk {
 
     /// The caption's document: the title, the state, the save button.
     fn pump_caption(&mut self, cx: &mut Cx, ui: &WidgetRef) {
-        let p = makepad_look::palette::get(cx);
         let edited = self.document.edited(&self.source);
         let (dot, state, tip) = match (&self.document.path, edited) {
             _ if !self.status.document_diags(&self.loads).is_empty() => {
                 let n = self.status.document_diags(&self.loads).len();
-                (Some(p.danger), format!("{n} problem{}", if n == 1 { "" } else { "s" }), "The newest change does not load; the last good version plays (the problems are marked in the code)".to_string())
+                (Some(BadgeIntent::Error), format!("{n} problem{}", if n == 1 { "" } else { "s" }), "The newest change does not load; the last good version plays (the problems are marked in the code)".to_string())
             }
-            (None, _) if self.source == blank() => (None, "New".to_string(), "A new score".to_string()),
-            (None, true) => (Some(p.amber), "Not saved".to_string(), "A draft that was never saved: it is kept as you work".to_string()),
+            (None, _) if Some(self.source.as_str()) == makepad_score_live::templates::template("blank") => (None, "New".to_string(), "A new score".to_string()),
+            (None, true) => (Some(BadgeIntent::Warning), "Not saved".to_string(), "A draft that was never saved: it is kept as you work".to_string()),
             (None, false) => (None, "Not saved".to_string(), "Not in the library".to_string()),
-            (Some(_), true) => (Some(p.amber), "Edited".to_string(), "Changed since it was saved".to_string()),
+            (Some(_), true) => (Some(BadgeIntent::Warning), "Edited".to_string(), "Changed since it was saved".to_string()),
             (Some(_), false) => (None, "Saved".to_string(), "As saved in the library".to_string()),
         };
         let state = if self.loads.applied.as_ref().is_some_and(|load| load.revision == self.revision)
@@ -1013,18 +1061,14 @@ impl Desk {
             format!("Loaded · {state}")
         } else { state };
         let (dot, state, tip) = match &self.music_open_error {
-            Some((revision, reason)) if *revision == self.revision => (Some(p.danger), "Not opened".into(), reason.clone()),
+            Some((revision, reason)) if *revision == self.revision => (Some(BadgeIntent::Error), "Not opened".into(), reason.clone()),
             _ => (dot, state, tip),
         };
         let title = if self.document.title.is_empty() { "Untitled".to_string() } else { self.document.title.clone() };
         const TITLE_CHARS: usize = 32;
         let shown = if title.chars().count() > TITLE_CHARS { format!("{}…", title.chars().take(TITLE_CHARS - 1).collect::<String>()) } else { title.clone() };
-        if ui.label(cx, ids!(score_name)).text() != shown {
-            ui.label(cx, ids!(score_name)).set_text(cx, &shown);
-        }
-        if ui.label(cx, ids!(score_state)).text() != state {
-            ui.label(cx, ids!(score_state)).set_text(cx, &state);
-        }
+        ui.label(cx, ids!(score_name)).set_text(cx, &shown);
+        ui.label(cx, ids!(score_state)).set_text(cx, &state);
         // The state's explanation rides on save (the name and the state are
         // the caption's drag area, so they carry no tip of their own).
         let key = if matches!(cx.os_type(), OsType::Macos | OsType::Ios(_)) { "⌘S" } else { "Ctrl+S" };
@@ -1036,14 +1080,16 @@ impl Desk {
         if self.save_clean != Some(clean) {
             self.save_clean = Some(clean);
             ui.button(cx, ids!(score_save)).set_enabled(cx, !clean);
+            let take = ui.button(cx, ids!(batch_keep));
+            take.set_enabled(cx, !clean);
+            take.set_text(cx, if clean { "Saved" } else { "Save take" });
         }
-        if ui.view(cx, ids!(score_dot)).visible() != dot.is_some() {
-            ui.view(cx, ids!(score_dot)).set_visible(cx, dot.is_some());
+        let mark = ui.widget(cx, ids!(score_dot));
+        if mark.visible() != dot.is_some() {
+            mark.set_visible(cx, dot.is_some());
         }
-        if let Some(dot) = dot {
-            let color = Vec4f::from_u32(dot);
-            let mut view = ui.widget(cx, ids!(score_dot));
-            script_apply_eval!(cx, view, {draw_bg +: {color: #(color)}});
+        if let Some(intent) = dot {
+            mark.as_badge().set_intent(cx, intent);
         }
     }
 
@@ -1072,6 +1118,9 @@ impl Desk {
             }
         }
         let playing = self.status.playing;
+        if let Some(mut meter) = ui.widget(cx, ids!(score_meter)).borrow_mut::<transport::ScoreMeter>() {
+            meter.update(cx, &self.slot, playing);
+        }
         if ui.button(cx, ids!(score_play)).visible() == playing {
             ui.button(cx, ids!(score_play)).set_visible(cx, !playing);
             ui.button(cx, ids!(score_pause)).set_visible(cx, playing);
@@ -1081,12 +1130,8 @@ impl Desk {
         let at = self.song_beat().unwrap_or(self.status.beat);
         let pos = transport::bar_beat(at, a.beats_per_bar.max(1.0));
         let time = format!("{} / {}", transport::clock(a.seconds_at(at)), transport::clock(a.seconds_at(a.beats())));
-        if ui.label(cx, ids!(score_pos)).text() != pos {
-            ui.label(cx, ids!(score_pos)).set_text(cx, &pos);
-        }
-        if ui.label(cx, ids!(score_time)).text() != time {
-            ui.label(cx, ids!(score_time)).set_text(cx, &time);
-        }
+        ui.label(cx, ids!(score_pos)).set_text(cx, &pos);
+        ui.label(cx, ids!(score_time)).set_text(cx, &time);
         // The tempo playing, else the score's own.
         let bpm = if self.status.playing && self.status.bpm > 0.0 { self.status.bpm } else { self.bpm_written.unwrap_or(self.status.bpm.max(1.0)) };
         if self.bpm_shown.is_none_or(|b| (b - bpm).abs() > 0.05) {
@@ -1148,10 +1193,25 @@ impl Desk {
         self.music_open_error = Some((self.revision, reason));
     }
 
+    /// Saving or comparing takes can happen during the typing debounce.
+    fn flush_typing(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+        if !self.typed { return; }
+        self.typed = false;
+        cx.stop_timer(self.timer);
+        let text = ui.widget(cx, ids!(score_code)).borrow::<ScoreEditor>().map(|editor| editor.text(cx));
+        if let Some(text) = text.filter(|text| *text != self.source) {
+            self.source = text;
+            self.revision += 1;
+            self.send();
+        }
+    }
+
     /// `document` open in the desk with `source`.
     pub fn open_document(&mut self, cx: &mut Cx, ui: &WidgetRef, document: Document, source: String) {
+        self.flush_typing(cx, ui);
         self.music_open_error = None;
         self.jobs.open_document();
+        self.cue = None;
         self.document = document;
         self.lib.dirty = true;
         self.set_source(cx, ui, source);
@@ -1163,6 +1223,7 @@ impl Desk {
         if self.loads.submit(self.revision, &self.source, |job| job.cancel()) {
             self.loading = None;
             self.tracker.cancel_stale_played(self.revision);
+            self.vary.end_audition();
             self.variant_live = None;
             self.variant_shaders = None;
             self.start_load();
@@ -1197,6 +1258,7 @@ impl Desk {
         let overruns = makepad_widgets::makepad_platform::audio_deadline::audio_overruns();
         if overruns != self.overruns {
             self.overruns = overruns;
+            ui.widget(cx, ids!(score_overruns)).set_visible(cx, overruns > 0);
             ui.label(cx, ids!(score_overruns)).set_text(cx, &format!("Audio overruns {overruns}"));
         }
     }
@@ -1318,6 +1380,7 @@ impl Desk {
 
     /// Play or stop the transport at the score's tempo.
     pub fn transport(&mut self, play: bool) {
+        self.cue = None;
         if play {
             if let Some(doc) = &self.doc {
                 self.engine.set_bpm(makepad_score_live::render::transport_bpm(doc));
@@ -1326,9 +1389,40 @@ impl Desk {
         self.engine.set_playing(play);
     }
 
-    fn stop(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+    fn cue(&mut self, cx: &mut Cx, cue: Cue) {
         self.transport(false);
-        self.seek(0.0, 0.0);
+        self.cue = Some((self.revision, cue));
+        self.frame = cx.new_next_frame();
+    }
+
+    /// The audio callback consumes a stop asynchronously. A seek before it
+    /// does so jumps in the old run and loses the next start position.
+    fn pump_cue(&mut self, cx: &mut Cx) {
+        let Some((revision, cue)) = self.cue else { return };
+        if revision != self.revision || self.loads.stopped(revision)
+            || (matches!(cue, Cue::PlayTake) && self.batch.selected.is_none()) {
+            self.cue = None;
+        } else if !self.loads.pending() && !self.status.document_diags(&self.loads).is_empty() {
+            self.cue = None;
+            if matches!(cue, Cue::PlayTake) {
+                self.batch.note = "Could not play this take. Check the errors in its score.".into();
+                self.batch.shown = false;
+            }
+        } else if !self.status.playing && self.status.document_revision == Some(revision) {
+            match cue {
+                Cue::Position(beat) => self.seek(beat, 0.0),
+                Cue::PlayTake => {
+                    self.seek(0.0, 0.0);
+                    self.transport(true);
+                }
+            }
+        } else {
+            self.frame = cx.new_next_frame();
+        }
+    }
+
+    fn stop(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+        self.cue(cx, Cue::Position(0.0));
         if self.shown_activity == Some(LoadCaption::Running(LoadActivity::Evaluating)) && self.loads.pending() {
             self.loads.stop(|job| job.cancel());
             self.loading = None;
@@ -1339,6 +1433,7 @@ impl Desk {
     /// Start the piece over from scratch at beat 0; playing or stopped it
     /// stays so.
     pub fn rewind(&mut self) {
+        self.cue = None;
         if let Some(live) = &self.live {
             live.rewind(audio::TRANSPORT);
         }
@@ -1347,6 +1442,7 @@ impl Desk {
     /// Play the arrangement from `beat` from the next `quant` boundary
     /// (stopped: the next play starts there).
     pub fn seek(&mut self, beat: f64, quant: f64) {
+        self.cue = None;
         if let Some(live) = &self.live {
             live.seek(beat, quant);
         }
@@ -1379,7 +1475,62 @@ impl Desk {
             return;
         }
         self.browser_windows_event(cx, ui, event);
+        if let Some(target) = &self.focus_after_draw {
+            match event {
+                Event::MouseDown(_) | Event::KeyDown(_) => self.focus_after_draw = None,
+                Event::Draw(_) => self.frame = cx.new_next_frame(),
+                _ if target.area().is_valid(cx) => {
+                    target.set_key_focus(cx);
+                    self.focus_after_draw = None;
+                }
+                _ => {}
+            }
+        }
         match event {
+            Event::KeyDown(ke) if !ke.is_repeat && ke.modifiers.is_primary() && !ke.modifiers.shift && !ke.modifiers.alt
+                && matches!(ke.key_code, KeyCode::Key1 | KeyCode::Key2 | KeyCode::Key3 | KeyCode::Key4 | KeyCode::Key5)
+                && ![ids!(track_browser_modal), ids!(resources_panel), ids!(about_panel), ids!(song_library_panel)]
+                    .into_iter().any(|id| ui.modal(cx, id).is_open()) =>
+            {
+                if self.menu { self.set_menu(cx, ui, false); }
+                let target = match ke.key_code {
+                    KeyCode::Key1 => {
+                        if self.folds.code_all {
+                            self.folds.set_all(true, false);
+                            self.folds_changed(cx, ui);
+                        }
+                        if let Some(code) = ui.widget(cx, ids!(score_code.code)).borrow::<CodeView>() {
+                            cx.set_key_focus(code.editor.area());
+                        }
+                        None
+                    }
+                    KeyCode::Key2 => {
+                        self.show_side(cx, ui, true, Side::Chat);
+                        Some(ui.widget(cx, ids!(chat_panel)).widget(cx, ids!(input)))
+                    }
+                    KeyCode::Key3 => {
+                        self.show_side(cx, ui, true, Side::Library);
+                        let input = if ui.view(cx, ids!(score_batch)).visible() { ids!(batch_prompt) } else { ids!(lib_search) };
+                        Some(ui.widget(cx, input))
+                    }
+                    KeyCode::Key4 => {
+                        self.show_side(cx, ui, true, Side::Editor);
+                        Some(ui.widget(cx, ids!(score_panel)))
+                    }
+                    KeyCode::Key5 => {
+                        ui.splitter(cx, ids!(tracker_split)).set_collapse(cx, SplitterCollapse::None);
+                        Some(ui.widget(cx, ids!(score_tracker)))
+                    }
+                    _ => None,
+                };
+                if let Some(target) = target {
+                    if target.area().is_valid(cx) {
+                        target.set_key_focus(cx);
+                    } else {
+                        self.focus_after_draw = Some(target);
+                    }
+                }
+            }
             // ⌘S saves the score anywhere in the window.
             Event::KeyDown(ke) if ke.key_code == KeyCode::KeyS && (ke.modifiers.logo || ke.modifiers.control) && !ke.modifiers.shift => self.save_now(cx, ui),
             Event::KeyDown(ke) if ke.key_code == KeyCode::Escape && self.menu => self.set_menu(cx, ui, false),
@@ -1418,16 +1569,8 @@ impl Desk {
             }
             _ => {}
         }
-        if self.timer.is_event(event).is_some() && self.typed {
-            self.typed = false;
-            let text = ui.widget(cx, ids!(score_code)).borrow::<ScoreEditor>().map(|editor| editor.text(cx));
-            if let Some(text) = text {
-                if text != self.source {
-                    self.source = text;
-                    self.revision += 1;
-                    self.send();
-                }
-            }
+        if self.timer.is_event(event).is_some() {
+            self.flush_typing(cx, ui);
         }
         if self.frame.is_event(event).is_some() || self.idle.is_event(event).is_some() || self.batch.timer.is_event(event).is_some() || matches!(event, Event::Signal) {
             self.pump(cx, ui);

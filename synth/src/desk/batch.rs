@@ -12,7 +12,8 @@
 use super::tabs::DrawSeg;
 use makepad_music_iter::batch::{self, Batch, Learned, Run, State, ASPECTS};
 use makepad_music_iter::gen::{Request, TurnMonitor};
-use super::Desk;
+use super::{Cue, Desk};
+use crate::library::Document;
 use crate::writer::AiWriter;
 use makepad_strict_json::Value;
 use makepad_widgets::*;
@@ -26,16 +27,16 @@ script_mod! {
 
     mod.widgets.MusicChipsBase = #(MusicChips::register_widget(vm))
     mod.widgets.MusicChips = set_type_default() do mod.widgets.MusicChipsBase{
-        width: Fill height: 20
-        draw_text +: {color: stage.label text_style: theme.font_regular{font_size: 8}}
-        draw_head +: {color: stage.muted text_style: theme.font_bold{font_size: 7}}
+        width: Fill height: Fit
+        draw_text +: {max_lines: 1 text_overflow: TextOverflow.Ellipsis color: stage.label text_style: theme.font_regular{font_size: 8}}
+        draw_head +: {max_lines: 1 text_overflow: TextOverflow.Ellipsis color: stage.secondary text_style: theme.font_bold{font_size: 7.5}}
     }
     mod.widgets.MusicSongsBase = #(MusicSongs::register_widget(vm))
     mod.widgets.MusicSongs = set_type_default() do mod.widgets.MusicSongsBase{
         width: Fill height: 40
-        draw_text +: {color: stage.muted text_style: theme.font_regular{font_size: 8}}
-        draw_title +: {color: stage.text_hi text_style: theme.font_bold{font_size: 9}}
-        empty_text: "No batch yet: describe the songs and Generate."
+        draw_text +: {max_lines: 1 text_overflow: TextOverflow.Ellipsis color: stage.muted text_style: theme.font_regular{font_size: 8}}
+        draw_title +: {max_lines: 1 text_overflow: TextOverflow.Ellipsis color: stage.text_hi text_style: theme.font_bold{font_size: 9}}
+        empty_text: "Describe the songs, then choose Generate."
     }
 }
 
@@ -83,14 +84,12 @@ pub struct MusicChips {
     #[rust]
     hover: Option<usize>,
     #[rust]
-    width: f64,
-    #[rust]
-    height: f64,
-    #[rust]
     area: Area,
 }
 
-const CHIP_H: f64 = 18.0;
+const CHIP_H: f64 = 20.0;
+const LEFT: Align = Align { x: 0.0, y: 0.5 };
+const CENTER: Align = Align { x: 0.5, y: 0.5 };
 const CHIP_GAP: f64 = 4.0;
 const CHIP_PAD: f64 = 6.0;
 
@@ -102,48 +101,6 @@ impl MusicChips {
             self.tri = tri;
             self.redraw(cx);
         }
-    }
-
-    fn label(&self, i: usize) -> String {
-        let label = self.groups.iter().flat_map(|(_, c)| c).nth(i).cloned().unwrap_or_default();
-        match self.states.get(i) {
-            Some(&ON) if self.tri => format!("+ {label}"),
-            Some(&DOWN) => format!("- {label}"),
-            _ => label,
-        }
-    }
-
-    /// Where every chip goes at `width`; the height it takes.
-    fn layout(&self, cx: &mut Cx2d, width: f64) -> (Vec<(Option<(String, DVec2)>, Rect)>, f64) {
-        let mut out = Vec::new();
-        let (mut x, mut y) = (0.0, 0.0);
-        let mut index = 0;
-        for (head, chips) in &self.groups {
-            let mut heading = None;
-            if !head.is_empty() {
-                let w = makepad_widgets::badge::advance(&self.draw_head, cx, head) + CHIP_GAP;
-                if x > 0.0 && x + w > width {
-                    x = 0.0;
-                    y += CHIP_H + CHIP_GAP;
-                }
-                heading = Some((head.clone(), dvec2(x, y + 4.0)));
-                x += w;
-            }
-            for _ in chips {
-                let w = makepad_widgets::badge::advance(&self.draw_text, cx, &self.label(index)) + 2.0 * CHIP_PAD;
-                if x > 0.0 && x + w > width {
-                    x = 0.0;
-                    y += CHIP_H + CHIP_GAP;
-                }
-                out.push((heading.take(), Rect { pos: dvec2(x, y), size: dvec2(w, CHIP_H) }));
-                x += w + CHIP_GAP;
-                index += 1;
-            }
-            // Each group starts on its own line.
-            x = 0.0;
-            y += CHIP_H + CHIP_GAP;
-        }
-        (out, (y - CHIP_GAP).max(CHIP_H))
     }
 }
 
@@ -164,7 +121,7 @@ impl Widget for MusicChips {
                 self.hover = None;
                 self.redraw(cx);
             }
-            Hit::FingerUp(fe) if fe.is_over && !fe.cancelled => {
+            Hit::FingerUp(fe) if fe.is_over && fe.is_primary_hit() && fe.was_tap() => {
                 if let Some(i) = at(&self.rects, fe.abs) {
                     let state = self.states.get(i).copied().unwrap_or(OFF);
                     let next = match (state, self.tri) {
@@ -185,42 +142,51 @@ impl Widget for MusicChips {
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
         let p = makepad_look::palette::get(cx);
-        let width = if self.width > 0.0 { self.width } else { 330.0 };
-        let (layout, height) = self.layout(cx, width);
-        let rect = cx.walk_turtle(Walk { height: Size::Fixed(height), ..walk });
-        // The width is known after the walk; a change lays out again.
-        if (rect.size.x - self.width).abs() > 0.5 || (height - self.height).abs() > 0.5 {
-            self.width = rect.size.x;
-            self.height = height;
-            cx.redraw_all();
-        }
         self.draw_bg.fill = Vec4f::from_u32(p.panel);
-        self.draw_bg.edge = Vec4f::from_u32(p.panel);
-        self.draw_bg.draw_abs(cx, rect);
-        self.area = self.draw_bg.area();
+        self.draw_bg.edge = self.draw_bg.fill;
+        self.draw_bg.begin(cx, walk, Layout { spacing: CHIP_GAP, ..Layout::flow_down() });
+        let inner = cx.turtle().inner_rect();
         self.rects.clear();
-        for (i, (heading, r)) in layout.into_iter().enumerate() {
-            if let Some((head, at)) = heading {
-                self.draw_head.draw_abs(cx, rect.pos + at, &head);
+        // Keep the aspect chips in place while cycling a rating.
+        let prefix = if self.tri { makepad_widgets::badge::advance(&self.draw_text, cx, "+ ") } else { 0.0 };
+        for (head, chips) in &self.groups {
+            cx.begin_turtle(Walk::fill_fit(), Layout { spacing: CHIP_GAP, wrap_spacing: CHIP_GAP, align: LEFT, ..Layout::flow_right_wrap() });
+            if !head.is_empty() {
+                let w = makepad_widgets::badge::advance(&self.draw_head, cx, head) + 2.0;
+                let label = cx.walk_turtle(Walk::fixed(w.min(inner.size.x), CHIP_H));
+                let line = Walk::fixed(label.size.x, 11.0).with_abs_pos(label.pos + dvec2(0.0, 4.5));
+                self.draw_head.draw_walk_with_wrap(cx, line, LEFT, false, head);
             }
-            let state = self.states.get(i).copied().unwrap_or(OFF);
-            let chip = Rect { pos: rect.pos + r.pos, size: r.size };
-            let (fill, ink) = match state {
-                ON if self.tri => (p.accent_wash, p.found),
-                ON => (p.accent_wash, p.accent),
-                DOWN => (p.danger_wash, p.danger),
-                _ if self.hover == Some(i) => (p.control_hover, p.text_hi),
-                _ => (p.well, p.label),
-            };
-            self.draw_box.radius = 3.0;
-            self.draw_box.fill = Vec4f::from_u32(fill);
-            self.draw_box.edge = Vec4f::from_u32(if state == OFF { p.line } else { fill });
-            self.draw_box.draw_abs(cx, chip);
-            self.draw_text.color = Vec4f::from_u32(ink);
-            let label = self.label(i);
-            self.draw_text.draw_abs(cx, chip.pos + dvec2(CHIP_PAD, 3.0), &label);
-            self.rects.push(r);
+            for label in chips {
+                let i = self.rects.len();
+                let state = self.states.get(i).copied().unwrap_or(OFF);
+                let width = makepad_widgets::badge::advance(&self.draw_text, cx, label) + 2.0 * CHIP_PAD + prefix;
+                let chip = cx.walk_turtle(Walk::fixed(width.min(inner.size.x), CHIP_H));
+                let (fill, ink) = match state {
+                    ON if self.tri => (p.accent_wash, p.found),
+                    ON => (p.accent_wash, p.accent),
+                    DOWN => (p.danger_wash, p.danger),
+                    _ if self.hover == Some(i) => (p.control_hover, p.text_hi),
+                    _ => (p.well, p.label),
+                };
+                self.draw_box.radius = 4.0;
+                self.draw_box.fill = Vec4f::from_u32(fill);
+                self.draw_box.edge = Vec4f::from_u32(if self.hover == Some(i) { ink } else if state == OFF { p.line } else { fill });
+                self.draw_box.draw_abs(cx, chip);
+                self.draw_text.color = Vec4f::from_u32(ink);
+                let marked;
+                let text = if self.tri && state != OFF {
+                    marked = format!("{} {label}", if state == ON { "+" } else { "−" });
+                    marked.as_str()
+                } else { label.as_str() };
+                let line = Walk::fixed(chip.size.x, 12.0).with_abs_pos(chip.pos + dvec2(0.0, 4.0));
+                self.draw_text.draw_walk_with_wrap(cx, line, CENTER, false, text);
+                self.rects.push(Rect { pos: chip.pos - inner.pos, size: chip.size });
+            }
+            cx.end_turtle();
         }
+        self.draw_bg.end(cx);
+        self.area = self.draw_bg.area();
         DrawStep::done()
     }
 }
@@ -230,7 +196,7 @@ pub enum SongsAction {
     #[default]
     None,
     Selected(usize),
-    /// A double-click: play it from the start (or stop it, playing).
+    /// Play or Stop, or a double-click on the row.
     Play(usize),
 }
 
@@ -241,6 +207,7 @@ pub struct SongRow {
     pub title: String,
     pub detail: String,
     pub facts: String,
+    pub playable: bool,
 }
 
 /// Rows (the batch's songs, the library's scores and samples), one row
@@ -276,7 +243,11 @@ pub struct MusicSongs {
     area: Area,
 }
 
-const ROW_H: f64 = 34.0;
+const ROW_H: f64 = 40.0;
+
+fn play_button(row: Rect) -> Rect {
+    Rect { pos: row.pos + dvec2(6.0, 8.0), size: dvec2(40.0, 22.0) }
+}
 
 impl MusicSongs {
     pub fn set_rows(&mut self, cx: &mut Cx, rows: Vec<SongRow>, selected: Option<usize>, playing: Option<usize>) {
@@ -291,7 +262,8 @@ impl MusicSongs {
 
 impl Widget for MusicSongs {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
-        let top = self.area.rect(cx).pos.y;
+        let area = self.area.rect(cx);
+        let top = area.pos.y;
         let row = |y: f64, n: usize| {
             let i = ((y - top) / ROW_H).floor();
             (i >= 0.0 && (i as usize) < n).then_some(i as usize)
@@ -309,14 +281,19 @@ impl Widget for MusicSongs {
                 self.hover = None;
                 self.redraw(cx);
             }
-            Hit::FingerDown(fe) if fe.tap_count == 2 => {
+            Hit::FingerDown(fe) if fe.tap_count == 2 && fe.is_primary_hit() => {
                 if let Some(i) = row(fe.abs.y, self.rows.len()) {
-                    cx.widget_action(self.uid, SongsAction::Play(i));
+                    if !self.rows[i].playable {
+                        cx.widget_action(self.uid, SongsAction::Play(i));
+                    }
                 }
             }
-            Hit::FingerUp(fe) if fe.is_over && !fe.cancelled => {
+            Hit::FingerUp(fe) if fe.is_over && fe.is_primary_hit() && fe.was_tap() => {
                 if let Some(i) = row(fe.abs.y, self.rows.len()) {
-                    if self.selected != Some(i) {
+                    let r = Rect { pos: area.pos + dvec2(0.0, i as f64 * ROW_H), size: dvec2(area.size.x, ROW_H) };
+                    if self.rows[i].playable && (play_button(r).contains(fe.abs) || fe.tap_count == 2) {
+                        cx.widget_action(self.uid, SongsAction::Play(i));
+                    } else if self.selected != Some(i) {
                         self.selected = Some(i);
                         self.redraw(cx);
                         cx.widget_action(self.uid, SongsAction::Selected(i));
@@ -337,8 +314,8 @@ impl Widget for MusicSongs {
         self.area = self.draw_bg.area();
         if self.rows.is_empty() {
             self.draw_text.color = Vec4f::from_u32(p.muted);
-            let empty = self.empty_text.clone();
-            self.draw_text.draw_abs(cx, rect.pos + dvec2(8.0, 10.0), &empty);
+            let line = Walk::fixed((rect.size.x - 16.0).max(0.0), 12.0).with_abs_pos(rect.pos + dvec2(8.0, 12.0));
+            self.draw_text.draw_walk(cx, line, LEFT, &self.empty_text);
         }
         for (i, row) in self.rows.iter().enumerate() {
             let r = Rect { pos: rect.pos + dvec2(0.0, i as f64 * ROW_H), size: dvec2(rect.size.x, ROW_H - 2.0) };
@@ -355,15 +332,33 @@ impl Widget for MusicSongs {
                 self.draw_box.edge = self.draw_box.fill;
                 self.draw_box.draw_abs(cx, Rect { pos: r.pos + dvec2(1.0, 4.0), size: dvec2(3.0, r.size.y - 8.0) });
             }
-            let facts_w = makepad_widgets::badge::advance(&self.draw_text, cx, &row.facts);
-            // Long titles and details are cut to the row.
-            let room = ((r.size.x - facts_w - 24.0) / 6.0).max(8.0) as usize;
-            let cut = |s: &str, n: usize| if s.chars().count() > n { format!("{}…", s.chars().take(n.saturating_sub(1)).collect::<String>()) } else { s.to_string() };
-            self.draw_title.draw_abs(cx, r.pos + dvec2(8.0, 3.0), &cut(&row.title, room));
-            self.draw_text.color = Vec4f::from_u32(p.muted);
-            self.draw_text.draw_abs(cx, r.pos + dvec2(8.0, 18.0), &cut(&row.detail, ((r.size.x - 16.0) / 5.0) as usize));
-            self.draw_text.color = Vec4f::from_u32(p.label);
-            self.draw_text.draw_abs(cx, r.pos + dvec2(r.size.x - facts_w - 8.0, 4.0), &row.facts);
+            let mut left = 8.0;
+            if row.playable {
+                let control = play_button(r);
+                let playing = self.playing == Some(i);
+                let look = p.pick(playing, self.hover == Some(i), p.raised);
+                self.draw_box.radius = 4.0;
+                self.draw_box.fill = Vec4f::from_u32(look.fill);
+                self.draw_box.edge = Vec4f::from_u32(look.edge);
+                self.draw_box.draw_abs(cx, control);
+                self.draw_text.color = Vec4f::from_u32(if playing { p.accent } else { look.ink });
+                let line = Walk::fixed(control.size.x, 12.0).with_abs_pos(control.pos + dvec2(0.0, 5.0));
+                self.draw_text.draw_walk(cx, line, CENTER, if playing { "Stop" } else { "Play" });
+                left = control.pos.x - r.pos.x + control.size.x + 8.0;
+            }
+            let width = (r.size.x - left - 8.0).max(0.0);
+            let facts_w = (makepad_widgets::badge::advance(&self.draw_text, cx, &row.facts) + 2.0).min(width * 0.55);
+            let title_w = if row.facts.is_empty() { width } else { (width - facts_w - 8.0).max(0.0) };
+            let title = Walk::fixed(title_w, 14.0).with_abs_pos(r.pos + dvec2(left, 4.0));
+            self.draw_title.draw_walk(cx, title, LEFT, &row.title);
+            self.draw_text.color = Vec4f::from_u32(p.secondary);
+            let detail = Walk::fixed(width, 12.0).with_abs_pos(r.pos + dvec2(left, 21.0));
+            self.draw_text.draw_walk(cx, detail, LEFT, &row.detail);
+            if !row.facts.is_empty() {
+                self.draw_text.color = Vec4f::from_u32(if self.playing == Some(i) { p.accent } else { p.label });
+                let facts = Walk::fixed(facts_w, 12.0).with_abs_pos(r.pos + dvec2(left + width - facts_w, 5.0));
+                self.draw_text.draw_walk(cx, facts, Align { x: 1.0, y: 0.5 }, &row.facts);
+            }
         }
         DrawStep::done()
     }
@@ -458,6 +453,14 @@ fn state_word(state: &State) -> &'static str {
     }
 }
 
+/// One return point across any number of takes, including an unsaved score.
+struct Audition {
+    take: u64,
+    document: Document,
+    source: String,
+    beat: f64,
+}
+
 #[derive(Default)]
 pub struct BatchDesk {
     pub batch: Option<Batch>,
@@ -471,10 +474,9 @@ pub struct BatchDesk {
     monitor: TurnMonitor,
     not_responding: bool,
     pub note: String,
-    /// The song double-clicked to play (it plays while the transport does).
-    pub playing: Option<usize>,
-    /// When it was started: the transport reports playing a moment later.
-    pub play_started: Option<std::time::Instant>,
+    audition: Option<Audition>,
+    /// The take whose Stop button is showing.
+    pub(super) playing: Option<usize>,
     pub timer: Timer,
     pub loaded: bool,
     /// Lines for the chat's transcript (a batch started, a song finished).
@@ -516,7 +518,7 @@ impl BatchDesk {
         self.length = 1;
         self.logged = true;
         if let Some(b) = &self.batch {
-            self.note = format!("Batch b{:03}, from {}", b.id, b.dir.display());
+            self.note = format!("Batch b{:03}  ·  {}", b.id, b.request.prompt);
         }
     }
 
@@ -574,6 +576,8 @@ impl BatchDesk {
                 self.run = Some(run);
                 self.logged = false;
                 self.selected = None;
+                self.audition = None;
+                self.playing = None;
                 Ok(())
             }
             Err(e) => Err(format!("Could not start: {e}")),
@@ -633,14 +637,14 @@ impl BatchDesk {
             changed |= run.poll(b);
             self.reported.resize(b.songs.len(), false);
             for (i, song) in b.songs.iter().enumerate() {
+                if self.reported[i] { continue; }
                 let line = match &song.state {
                     State::Ready => format!("Song {} is ready: {}{}.", i + 1, if song.title.is_empty() { "Untitled" } else { &song.title }, song.card.as_ref().map_or(String::new(), |c| format!(" (scorecard {:.0})", c.total()))),
                     State::Failed(why) => format!("Song {} failed: {why}", i + 1),
                     _ => continue,
                 };
-                if !std::mem::replace(&mut self.reported[i], true) {
-                    self.told.push(line);
-                }
+                self.reported[i] = true;
+                self.told.push(line);
             }
             if run.done() {
                 self.run = None;
@@ -681,18 +685,24 @@ impl BatchDesk {
             .map(|(i, e)| {
                 let ups = e.ratings.iter().filter(|r| **r == Some(true)).count();
                 let downs = e.ratings.iter().filter(|r| **r == Some(false)).count();
-                let rated = if ups + downs > 0 { format!(" · +{ups} -{downs}") } else { String::new() };
                 match &e.state {
                     State::Ready => SongRow {
                         title: format!("{}  {}", i + 1, if e.title.is_empty() { "Untitled" } else { &e.title }),
                         detail: e.idea.clone(),
-                        facts: format!("{}:{:02} · {}{rated}", e.seconds as u32 / 60, e.seconds as u32 % 60, e.card.as_ref().map_or("-".into(), |c| format!("{:.0}", c.total()))),
+                        facts: {
+                            let mut facts = Vec::new();
+                            if e.seconds > 0.0 { facts.push(super::transport::clock(e.seconds)); }
+                            if let Some(card) = e.card.as_ref().filter(|c| !c.metrics.is_empty()) { facts.push(format!("{:.0}/100", card.total())); }
+                            if ups + downs > 0 { facts.push(format!("+{ups} −{downs}")); }
+                            facts.join(" · ")
+                        },
+                        playable: true,
                     },
-                    State::Failed(why) => SongRow { title: format!("{}  failed", i + 1), detail: why.clone(), facts: String::new() },
-                    State::Waiting => SongRow { title: format!("{}  planning…", i + 1), detail: format!("the director is planning {} different songs", b.songs.len()), facts: String::new() },
-                    State::Writing { turn } => SongRow { title: if e.title.is_empty() { format!("{}  writing…", i + 1) } else { format!("{}  {} (writing…)", i + 1, e.title) }, detail: if *turn > 1 { format!("fixing what did not play (turn {turn})") } else { concept_line(&e.concept).unwrap_or_else(|| "the model is writing the score".into()) }, facts: String::new() },
-                    State::Revising => SongRow { title: if e.title.is_empty() { format!("{}  revising…", i + 1) } else { format!("{}  {} (revising…)", i + 1, e.title) }, detail: "a producer's notes on the first render: weak mix lines and form".into(), facts: String::new() },
-                    State::Rendering => SongRow { title: format!("{}  rendering…", i + 1), detail: "mix, stems and scorecard".into(), facts: String::new() },
+                    State::Failed(why) => SongRow { title: format!("{}  failed", i + 1), detail: why.clone(), ..SongRow::default() },
+                    State::Waiting => SongRow { title: format!("{}  planning…", i + 1), detail: format!("the director is planning {} different songs", b.songs.len()), ..SongRow::default() },
+                    State::Writing { turn } => SongRow { title: if e.title.is_empty() { format!("{}  writing…", i + 1) } else { format!("{}  {} (writing…)", i + 1, e.title) }, detail: if *turn > 1 { format!("fixing what did not play (turn {turn})") } else { concept_line(&e.concept).unwrap_or_else(|| "the model is writing the score".into()) }, ..SongRow::default() },
+                    State::Revising => SongRow { title: if e.title.is_empty() { format!("{}  revising…", i + 1) } else { format!("{}  {} (revising…)", i + 1, e.title) }, detail: "a producer's notes on the first render: weak mix lines and form".into(), ..SongRow::default() },
+                    State::Rendering => SongRow { title: format!("{}  rendering…", i + 1), detail: "mix, stems and scorecard".into(), ..SongRow::default() },
                 }
             })
             .collect()
@@ -728,12 +738,21 @@ impl BatchDesk {
         }
     }
 
-    /// The selected song's card, short: the total and its weakest lines.
+    /// The batch render's own readings, independent of later score edits.
     pub fn card_line(&self) -> String {
-        let Some(e) = self.selected.and_then(|i| self.batch.as_ref()?.songs.get(i)) else { return String::new() };
-        let Some(card) = &e.card else { return String::new() };
-        let weak: Vec<String> = card.weakest(3).iter().map(|m| format!("{} {:.0}", m.key, m.score)).collect();
-        format!("Scorecard {:.0}{}", card.total(), if weak.is_empty() { String::new() } else { format!(" · weakest: {}", weak.join(", ")) })
+        let Some(entry) = self.selected.and_then(|i| self.batch.as_ref()?.songs.get(i)) else { return String::new() };
+        let Some(card) = entry.card.as_ref().filter(|c| !c.metrics.is_empty()) else { return String::new() };
+        let mut lines = vec![format!("Render score  ·  {:.0}/100", card.total())];
+        for key in ["loudness", "peaks"] {
+            if let Some(metric) = card.get(key).filter(|m| !m.value.is_empty()) {
+                lines.push(metric.value.clone());
+            }
+        }
+        let weak: Vec<String> = card.weakest(3).iter().map(|m| format!("{} {:.0}", m.key.replace('_', " "), m.score)).collect();
+        if !weak.is_empty() {
+            lines.push(format!("Review  ·  {}", weak.join("  ·  ")));
+        }
+        lines.join("\n")
     }
 }
 
@@ -782,61 +801,77 @@ impl Desk {
                 self.show_batch(cx, ui);
             }
         }
-        let songs = ui.widget(cx, ids!(batch_songs));
-        for action in actions.filter_widget_actions_cast::<SongsAction>(songs.widget_uid()) {
-            match action {
-                SongsAction::Selected(i) => {
-                    self.batch.selected = Some(i);
-                    self.open_batch_song(cx, ui, i);
-                    let comment = self.batch.batch.as_ref().and_then(|b| b.songs.get(i)).map(|e| e.feedback.clone()).unwrap_or_default();
-                    ui.text_input(cx, ids!(batch_comment)).set_text(cx, &comment);
-                    self.show_batch(cx, ui);
-                }
-                // Play it from the start on the transport; the playing
-                // one stops.
-                SongsAction::Play(i) => {
-                    let playing = self.batch.playing == Some(i) && self.status.playing;
-                    self.transport(false);
-                    self.seek(0.0, 0.0);
-                    if playing {
-                        self.batch.playing = None;
-                    } else if !self.open_batch_song(cx, ui, i) {
-                        self.batch.note = match self.batch.batch.as_ref().and_then(|b| b.songs.get(i)).map(|e| &e.state) {
-                            Some(State::Failed(why)) => format!("Song {} did not finish: {why}", i + 1),
-                            _ => format!("Song {} is still being written; it plays once it is ready.", i + 1),
-                        };
-                    } else {
-                        self.batch.selected = Some(i);
-                        let comment = self.batch.batch.as_ref().and_then(|b| b.songs.get(i)).map(|e| e.feedback.clone()).unwrap_or_default();
-                        ui.text_input(cx, ids!(batch_comment)).set_text(cx, &comment);
-                        self.transport(true);
-                        self.batch.playing = Some(i);
-                        self.batch.play_started = Some(std::time::Instant::now());
-                    }
-                    self.show_batch(cx, ui);
-                }
-                SongsAction::None => {}
-            }
-        }
         if let Some(text) = ui.text_input(cx, ids!(batch_comment)).changed(actions) {
             self.batch.comment(text);
         }
+        if self.batch.audition.as_ref().is_some_and(|a| a.take == self.jobs.document) {
+            if ui.button(cx, ids!(batch_keep)).clicked(actions) {
+                self.save_now(cx, ui);
+            }
+            if ui.button(cx, ids!(batch_back)).clicked(actions) {
+                if let Some(previous) = self.batch.audition.take() {
+                    self.open_document(cx, ui, previous.document, previous.source);
+                    self.cue(cx, Cue::Position(previous.beat));
+                    self.batch.selected = None;
+                    self.batch.playing = None;
+                    self.show_batch(cx, ui);
+                }
+            }
+        }
+        let songs = ui.widget(cx, ids!(batch_songs));
+        for action in actions.filter_widget_actions_cast::<SongsAction>(songs.widget_uid()) {
+            let (i, play) = match action {
+                SongsAction::Selected(i) => (i, false),
+                SongsAction::Play(i) => (i, true),
+                SongsAction::None => continue,
+            };
+            let Some(song) = self.batch.batch.as_ref().and_then(|b| b.songs.get(i)) else { continue };
+            if song.state != State::Ready {
+                self.batch.note = match &song.state {
+                    State::Failed(why) => format!("Song {} did not finish: {why}", i + 1),
+                    state => format!("Song {}  ·  {}", i + 1, state_word(state)),
+                };
+            } else if play && self.batch.playing == Some(i) {
+                self.cue(cx, Cue::Position(0.0));
+                self.batch.playing = None;
+            } else {
+                ui.text_input(cx, ids!(batch_comment)).set_text(cx, &song.feedback);
+                let previous = self.jobs.document;
+                self.open_batch_song(cx, ui, i);
+                self.batch.selected = Some(i);
+                if play {
+                    self.cue(cx, Cue::PlayTake);
+                    self.batch.playing = Some(i);
+                } else if previous != self.jobs.document {
+                    self.cue(cx, Cue::Position(0.0));
+                }
+            }
+            self.show_batch(cx, ui);
+        }
     }
 
-    /// A song of the batch in the desk, as its own document: it plays on
-    /// the transport and its code shows, like any score.
-    fn open_batch_song(&mut self, cx: &mut Cx, ui: &WidgetRef, i: usize) -> bool {
-        let Some((id, title, source)) = self.batch.batch.as_ref().and_then(|b| {
-            let e = b.songs.get(i).filter(|e| e.state == State::Ready)?;
-            Some((batch_song_id(b.id, i), e.title.clone(), e.source.clone()))
-        }) else {
-            return false;
-        };
-        if self.document.id == id {
-            return true;
+    /// Keep a single way back, even when comparing several takes. A take
+    /// that already has edits opens its own draft like any library score.
+    fn open_batch_song(&mut self, cx: &mut Cx, ui: &WidgetRef, i: usize) {
+        let Some(b) = &self.batch.batch else { return };
+        let song = &b.songs[i];
+        let id = batch_song_id(b.id, i);
+        if self.document.id == id || (self.batch.selected == Some(i)
+            && self.batch.audition.as_ref().is_some_and(|a| a.take == self.jobs.document)) {
+            return;
         }
-        self.open_document(cx, ui, crate::library::Document::unsaved(id, &title, &source), source);
-        true
+        let (document, source) = Document::draft(&id).unwrap_or_else(|| {
+            (Document::unsaved(id, &song.title, &song.source), song.source.clone())
+        });
+        self.flush_typing(cx, ui);
+        let mut audition = self.batch.audition.take().filter(|a| a.take == self.jobs.document).unwrap_or_else(|| Audition {
+            take: self.jobs.document, document: self.document.clone(), source: self.source.clone(),
+            beat: self.song_beat().unwrap_or(self.status.beat),
+        });
+        self.batch.playing = None;
+        self.open_document(cx, ui, document, source);
+        audition.take = self.jobs.document;
+        self.batch.audition = Some(audition);
     }
 
     pub(super) fn pump_batch(&mut self, cx: &mut Cx, ui: &WidgetRef) {
@@ -845,15 +880,18 @@ impl Desk {
             self.batch.load();
         }
         let mut changed = self.batch.poll();
-        // The highlight follows the transport: stopped, or another score
-        // opened, it goes.
-        if let Some(i) = self.batch.playing {
-            let id = self.batch.batch.as_ref().map(|b| batch_song_id(b.id, i));
-            let settling = self.batch.play_started.is_some_and(|t| t.elapsed().as_secs_f64() < 1.5);
-            if (!self.status.playing && !settling) || id.as_deref() != Some(self.document.id.as_str()) {
-                self.batch.playing = None;
-                changed = true;
-            }
+        // Saving changes the library id but leaves this document open.
+        // Opening another score ends the comparison and any pending start.
+        if self.batch.audition.as_ref().is_some_and(|a| a.take != self.jobs.document) {
+            self.batch.audition = None;
+            self.batch.selected = None;
+            changed = true;
+        }
+        let starting = matches!(self.cue, Some((_, Cue::PlayTake)));
+        let playing = self.batch.selected.filter(|_| starting || self.engine.playing());
+        if self.batch.playing != playing {
+            self.batch.playing = playing;
+            changed = true;
         }
         if changed || !self.batch.shown {
             self.show_batch(cx, ui);
@@ -866,6 +904,7 @@ impl Desk {
     fn show_batch(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         self.batch.shown = true;
         let desk = &self.batch;
+        ui.drop_down(cx, ids!(batch_length)).set_selected_item(cx, desk.length);
         if let Some(mut chips) = ui.widget(cx, ids!(batch_markers)).borrow_mut::<MusicChips>() {
             chips.set_chips(cx, desk.chips.clone(), desk.marker_states.clone(), false);
         }
@@ -880,6 +919,7 @@ impl Desk {
         ui.label(cx, ids!(batch_note)).set_text(cx, if desk.not_responding { "not responding — Stop?" } else { &desk.note });
         ui.button(cx, ids!(batch_stop)).set_visible(cx, desk.busy());
         ui.view(cx, ids!(batch_rating)).set_visible(cx, desk.selected.is_some());
+        ui.view(cx, ids!(batch_audition)).set_visible(cx, desk.audition.is_some());
     }
 }
 
@@ -999,6 +1039,40 @@ mod tests {
     }
 
     #[test]
+    fn take_waits_for_the_stopped_clock_and_the_right_score() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut desk = Desk::default();
+        desk.revision = 3;
+        desk.batch.selected = Some(0);
+        desk.status.document_revision = Some(2);
+        desk.cue(&mut cx, Cue::PlayTake);
+        desk.pump_cue(&mut cx);
+        assert!(!desk.engine.playing());
+        desk.status.document_revision = Some(3);
+        desk.status.playing = true;
+        desk.pump_cue(&mut cx);
+        assert!(!desk.engine.playing());
+        desk.status.playing = false;
+        desk.pump_cue(&mut cx);
+        assert!(desk.engine.playing());
+        assert!(desk.cue.is_none());
+
+        desk.status.playing = true;
+        desk.cue(&mut cx, Cue::Position(0.0));
+        desk.pump_cue(&mut cx);
+        assert!(matches!(desk.cue, Some((3, Cue::Position(beat))) if beat == 0.0));
+        desk.status.playing = false;
+        desk.pump_cue(&mut cx);
+        assert!(desk.cue.is_none());
+        assert!(!desk.engine.playing());
+        desk.cue(&mut cx, Cue::PlayTake);
+        desk.revision += 1;
+        desk.pump_cue(&mut cx);
+        assert!(desk.cue.is_none());
+        assert!(!desk.engine.playing());
+    }
+
+    #[test]
     fn batch_spec_defaults_and_fields() {
         let spec = batch_spec(&args(r#"{"prompt": " night drive "}"#)).unwrap();
         assert_eq!(spec, BatchSpec { prompt: "night drive".into(), markers: vec![], seconds: 30, count: 5 });
@@ -1012,6 +1086,28 @@ mod tests {
         assert!(batch_spec(&args(r#"{"prompt": "x", "seconds": 45}"#)).unwrap_err().contains("seconds"));
         assert!(batch_spec(&args(r#"{"prompt": "x", "count": 0}"#)).unwrap_err().contains("count"));
         assert!(batch_spec(&args(r#"{"prompt": "x", "markers": "house"}"#)).unwrap_err().contains("markers"));
+    }
+
+    #[test]
+    fn only_ready_songs_offer_play_and_only_measured_mixes_show_a_score() {
+        let card = makepad_music_iter::card::Card::from_tsv("loudness\t100\t-12.5 LUFS integrated\t\npeaks\t70\ttrue peak -0.3 dBTP\t\n");
+        let mut desk = BatchDesk::default();
+        desk.batch = Some(Batch {
+            id: 1, dir: Default::default(), request: Request { prompt: String::new(), markers: Vec::new(), seconds: 30 },
+            songs: vec![
+                batch::Entry::default(),
+                batch::Entry { state: State::Ready, card: Some(card), seconds: 32.0, ..Default::default() },
+                batch::Entry { state: State::Ready, ..Default::default() },
+            ],
+        });
+        let rows = desk.rows();
+        assert!(!rows[0].playable);
+        assert!(rows[1].playable && rows[2].playable);
+        assert_eq!(rows[1].facts, "0:32 · 85/100");
+        desk.selected = Some(1);
+        assert_eq!(desk.card_line(), "Render score  ·  85/100\n-12.5 LUFS integrated\ntrue peak -0.3 dBTP\nReview  ·  peaks 70");
+        desk.selected = Some(2);
+        assert!(desk.card_line().is_empty() && rows[2].facts.is_empty());
     }
 
     #[test]

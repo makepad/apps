@@ -167,15 +167,43 @@ fn wav_path(label: &str) -> PathBuf {
     output_path(&crate::paths::renders_dir().join(format!("{stem}.wav")))
 }
 
+struct Listen {
+    request: u64,
+    revision: u64,
+    preview: bool,
+    summary: Option<String>,
+}
+
+impl Listen {
+    fn summarize(&self, result: &JobResult) -> String {
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => return format!("Mix check stopped · {error}"),
+        };
+        let Some(master) = value.get("master") else { return "Check the score for errors".into() };
+        let (Some(peak), Some(rms)) = (f64_arg(master, "peak_db"), f64_arg(master, "rms_db")) else { return "No levels available".into() };
+        let first = value.get("from_bar").and_then(Json::as_u64).unwrap_or(0) + 1;
+        let bars = value.get("bars").and_then(Json::as_u64).unwrap_or(1);
+        let range = if bars == 1 { format!("Bar {first}") } else { format!("Bars {first}–{}", first + bars - 1) };
+        let prefix = if self.preview { "Preview · " } else { "" };
+        let warning = if peak >= 0.0 { " · full scale" } else { "" };
+        format!("{prefix}{range} · Peak {peak:.1} · RMS {rms:.1} dBFS{warning}")
+    }
+}
+
 /// Background work: renders and measurements.
 #[derive(Default)]
 pub struct Jobs {
     next: u64,
+    /// Only the latest listen can update the strip. A local check has no
+    /// chat client to collect the reply.
+    listen: Option<Listen>,
+    local_check: Option<u64>,
     pending: Vec<(u64, RequestJob<JobResult>)>,
     running: Vec<u64>,
     tools: Vec<PendingTool>,
     files: Vec<FileRequest>,
-    document: u64,
+    pub(super) document: u64,
     adopted: u64,
     /// Reads that wait for a pending revision: each is answered from the applied one.
     reads: Vec<(u64, bool)>,
@@ -365,6 +393,17 @@ impl Jobs {
         self.done.insert(id, result);
     }
 
+    pub(super) fn mix_check(&mut self, revision: u64) -> (&str, bool) {
+        if let Some(id) = self.local_check {
+            if self.take(id).is_some() { self.local_check = None; }
+        }
+        let busy = self.local_check.is_some();
+        let Some(listen) = self.listen.as_ref().filter(|l| l.revision == revision) else {
+            return ("First 4 bars · peak and RMS", busy);
+        };
+        (listen.summary.as_deref().unwrap_or("Measuring…"), busy || listen.summary.is_none())
+    }
+
     pub fn busy(&self) -> bool {
         !self.running.is_empty()
     }
@@ -380,7 +419,11 @@ impl Jobs {
 
     pub fn take(&mut self, id: u64) -> Option<JobResult> {
         self.poll();
-        self.done.remove(&id)
+        let result = self.done.remove(&id)?;
+        if let Some(listen) = self.listen.as_mut().filter(|l| l.request == id) {
+            listen.summary = Some(listen.summarize(&result));
+        }
+        Some(result)
     }
 }
 
@@ -683,6 +726,23 @@ mod tests {
         assert!(desk.jobs.files.is_empty(), "a stopped preparation can never hand off to the WAV writer");
         assert_eq!(desk.jobs.take(id).unwrap().unwrap_err(), "render cancelled");
         super::super::tracker_desk::check_replaced_tracker_compile(&cx);
+    }
+
+    #[test]
+    fn only_the_latest_listen_for_this_revision_updates_the_mix_strip() {
+        use super::*;
+        let mut jobs = Jobs::default();
+        jobs.listen = Some(Listen { request: 2, revision: 5, preview: true, summary: None });
+        jobs.panel_answer(1, Err("cancelled".into()));
+        assert!(jobs.take(1).unwrap().is_err());
+        assert_eq!(jobs.mix_check(5), ("Measuring…", true));
+        let master = json::obj(vec![("peak_db", num(-1.2)), ("rms_db", num(-14.3))]);
+        let result = json::obj(vec![("from_bar", Json::Int(4)), ("bars", Json::Int(2)), ("master", master)]);
+        jobs.panel_answer(2, Ok(result));
+        jobs.local_check = Some(2);
+        assert_eq!(jobs.mix_check(5), ("Preview · Bars 5–6 · Peak -1.2 · RMS -14.3 dBFS", false));
+        assert!(jobs.take(2).is_none());
+        assert_eq!(jobs.mix_check(6), ("First 4 bars · peak and RMS", false));
     }
 
     #[test]
@@ -1283,6 +1343,14 @@ impl Desk {
         })
     }
 
+    pub(super) fn check_mix(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+        if self.jobs.local_check.is_none() {
+            if let Answer::Later(id) = self.tool(cx, ui, "score_listen", &Json::Obj(Vec::new())) {
+                self.jobs.local_check = Some(id);
+            }
+        }
+    }
+
     /// A tool of the score, run.
     pub fn tool(&mut self, cx: &mut Cx, ui: &WidgetRef, name: &str, args: &Json) -> Answer {
         let base = args.get("base_revision").and_then(Json::as_i64);
@@ -1416,12 +1484,15 @@ impl Desk {
                     Ok(source) => source,
                     Err(error) => return refused(error),
                 };
+                let preview = source.trim_end() != self.source.trim_end() || args.get("held").is_some() || args.get("params").is_some();
                 let args = args.clone();
                 self.frame = cx.new_next_frame();
-                Answer::Later(self.jobs.start_job(cx, PrepareControl::default(), move |word| async move {
+                let request = self.jobs.start_job(cx, PrepareControl::default(), move |word| async move {
                     let loaded = makepad_score_live::load(&source, &word).await;
                     tools::listen_args_after_load(&args, &source, loaded, &word).map(|(value, _)| value)
-                }))
+                });
+                self.jobs.listen = Some(Listen { request, revision: self.revision, preview, summary: None });
+                Answer::Later(request)
             }
             "score_set" => {
                 let Some(live) = &self.live else { return refused("the score is not loaded") };

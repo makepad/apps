@@ -62,6 +62,76 @@ fn same_notes(a: &Part, b: &Part) -> bool {
     a.notes.len() == b.notes.len() && a.notes.iter().zip(&b.notes).all(|(x, y)| (x.beat - y.beat).abs() < 1e-3 && x.note == y.note && x.hit == y.hit)
 }
 
+/// What the song plays under `voice`, for a variant that locks to it: the
+/// chords and the bass of the voices that sound in its sections, bar by bar
+/// over the longest of their cycles.
+fn harmony_of(tracks: &[Track], voice: &str) -> String {
+    let Some(own) = tracks.iter().find(|t| t.name == voice) else { return String::new() };
+    let together = |t: &&Track| t.name != voice && !t.mute && t.sections.iter().zip(&own.sections).any(|(a, b)| a.2 && b.2);
+    let pitched: Vec<&Track> = tracks.iter().filter(together).filter(|t| t.notes.iter().any(|n| !n.4)).collect();
+    let is_bass = |t: &Track| makepad_score_live::listen::is_bass_line(&t.name, t.notes.iter().filter(|n| !n.4).map(|n| n.1));
+    let beats = pitched.iter().map(|t| t.beats).fold(own.beats, f64::max);
+    let bar = own.beats_per_bar.max(1.0);
+    let name = makepad_score_live::theory::note_name;
+    // Every note of `tracks` from beat `from` to `to`, the cycles repeating.
+    let sounding = |bass: bool, from: f64, to: f64| {
+        let mut notes: Vec<(f64, f32)> = Vec::new();
+        for t in pitched.iter().filter(|t| is_bass(t) == bass) {
+            let mut start = (from / t.beats).floor() * t.beats;
+            while start < to {
+                notes.extend(t.notes.iter().filter(|n| !n.4).filter(|n| start + n.0 < to && start + n.0 + n.2 as f64 > from + 1e-6).map(|n| (start + n.0, n.1)));
+                start += t.beats;
+            }
+        }
+        notes.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        notes
+    };
+    let (mut chords, mut bass) = (Vec::new(), Vec::new());
+    for i in 0..(beats / bar).ceil() as usize {
+        let (from, to) = (i as f64 * bar, (i + 1) as f64 * bar);
+        // The chord: the pitches that sound together in the bar.
+        let notes = sounding(false, from, to);
+        let together: Vec<f32> = notes.iter().filter(|n| notes.iter().any(|m| (m.0 - n.0).abs() < 1e-3 && m.1 != n.1)).map(|n| n.1).collect();
+        let mut classes: Vec<i32> = Vec::new();
+        for note in together {
+            let class = (note.round() as i32).rem_euclid(12);
+            if !classes.contains(&class) {
+                classes.push(class);
+            }
+        }
+        if !classes.is_empty() {
+            let spelled: Vec<String> = classes.iter().map(|c| name(60.0 + *c as f32).trim_end_matches('4').to_string()).collect();
+            chords.push(format!("bar {}: {}", i + 1, spelled.join(" ")));
+        }
+        let low: Vec<String> = sounding(true, from, to).iter().map(|(at, note)| format!("{}@{}", name(*note), makepad_edit_values::number::fmt_num(at - from, 2))).collect();
+        if !low.is_empty() {
+            bass.push(format!("bar {}: {}", i + 1, low.join(" ")));
+        }
+    }
+    let mut out = String::new();
+    if !chords.is_empty() {
+        out.push_str(&format!("\nThe song's chords (the pitches struck together):\n{}", chords.join("\n")));
+    }
+    if !bass.is_empty() {
+        out.push_str(&format!("\nThe song's bass (note@beat of the bar):\n{}", bass.join("\n")));
+    }
+    out
+}
+
+/// The key of the whole song's pitched notes (`fallback` when it has none but
+/// the part's).
+fn song_key(tracks: &[Track], fallback: &Part) -> String {
+    let mut whole = fallback.clone();
+    whole.notes = tracks.iter().flat_map(|t| &t.notes).filter(|n| !n.4)
+        .map(|&(beat, note, dur, vel, hit)| vary::Note { beat, note, dur, vel, hit, expr: Default::default() }).collect();
+    if whole.notes.is_empty() {
+        whole.notes = fallback.notes.clone();
+    }
+    let (root, scale) = vary::key_of(&whole);
+    let mode = if Some(scale) == makepad_score_live::theory::scale_kind("major") { "major" } else { "minor" };
+    format!("{} {mode}", makepad_score_live::theory::note_name(root).trim_end_matches(|c: char| c.is_ascii_digit() || c == '-'))
+}
+
 /// Asks a variant (again).
 fn ask_variant(cx: &Cx, text: String, cancel: Arc<AtomicBool>, monitor: TurnMonitor) -> Result<FrameJob<Result<String, String>>, String> {
     cx.task_pool().submit_frame_job(Class::Visible, move || {
@@ -255,7 +325,8 @@ async fn tracks_of_async(source: &str, shaders: &CompiledShaders, control: &Prep
 const VARY_SYSTEM: &str = "You rewrite one part of a piece of live-coded music: you are given the part's notes for one \
 cycle as `[[beat note dur vel] ...]` (beats from the cycle's start, note names like @a2, drum names like @kick, durations \
 in beats, velocities 0..1), the cycle's length, its key, and how to change it. Answer with only the new notes in the same \
-form, one list, nothing else: no prose, no code fences. Keep the cycle's length, the key, the register and the part's \
+form, one list, nothing else: no prose, no code fences. You may also be given the chords and the bass the song plays \
+under this part: keep to them. Keep the cycle's length, the key, the register and the part's \
 character unless the ask says otherwise; change only the bars you are told to. Make it musical: a phrase that breathes, \
 strong beats where the groove wants them.";
 
@@ -366,6 +437,11 @@ impl Desk {
     }
 
     fn finish_variation(&mut self, cx: &mut Cx, ui: &WidgetRef, node: &str, now: Part, action: PreparedAction, region: Option<(f64, f64)>) -> Result<String, String> {
+        // Read before the voice is borrowed: the ask tells the song around it.
+        let (key, harmony) = match &action {
+            PreparedAction::Controls(VaryAction::Make { ai: true, .. }) => (song_key(&self.vary.tracks, &now), harmony_of(&self.vary.tracks, node)),
+            _ => Default::default(),
+        };
         let voice = self.vary.voices.entry(node.to_owned()).or_default();
         if !voice.original.as_ref().is_some_and(|o| same_notes(o, &now)) {
             voice.original = Some(now.clone());
@@ -388,8 +464,6 @@ impl Desk {
                 Ok(format!("made {}", labels.join(", ")))
             }
             PreparedAction::Controls(VaryAction::Make { kind, ai: true, n }) => {
-                let (root, scale) = vary::key_of(&original);
-                let key = format!("{} {}", makepad_score_live::theory::note_name(root), if scale == makepad_score_live::theory::scale_kind("major").unwrap() { "major" } else { "minor" });
                 let bars = match voice.region {
                     Some((a, b)) => format!("bars {}-{} only (beats {}-{}); the rest exactly as it is", (a / original.beats_per_bar) as usize + 1, (b / original.beats_per_bar) as usize, a, b),
                     None => "the whole part".into(),
@@ -397,7 +471,7 @@ impl Desk {
                 let n = n.clamp(1, 6);
                 let cancel = Arc::new(AtomicBool::new(false));
                 let monitor = TurnMonitor::default();
-                let texts: Vec<String> = (0..n).map(|k| format!("The part ({} beats a cycle, {} beats a bar, in {key}):\n{}\nChange {bars}: {kind}. This is variant {} of {n}: make it different from the others, and change the notes (not only their loudness or length).", original.beats, original.beats_per_bar, original.text(), k + 1)).collect();
+                let texts: Vec<String> = (0..n).map(|k| format!("The part ({} beats a cycle, {} beats a bar, in {key}):\n{}{harmony}\nChange {bars}: {kind}. This is variant {} of {n}: make it different from the others, and change the notes (not only their loudness or length).", original.beats, original.beats_per_bar, original.text(), k + 1)).collect();
                 let jobs = texts.iter().map(|text| ask_variant(cx, text.clone(), cancel.clone(), monitor.clone()).map(Some)).collect::<Result<_, _>>()?;
                 voice.busy = Some(format!("the agent is writing {n} variants: {kind}"));
                 voice.ai = Some(AiAsk { started: Cx::time_now(), kind, jobs, revision: self.revision, tries: vec![1; n], done: (0..n).map(|_| None).collect(), texts, cancel, monitor });
@@ -550,5 +624,30 @@ impl Desk {
                 v.playing = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_variant_is_told_the_songs_key_chords_and_bass() {
+        let track = |name: &str, beats: f64, notes: Vec<(f64, f32, f32, f32, bool)>| Track {
+            name: name.into(), instrument: None, inst_label: String::new(), amp: 1.0, pan: 0.0, mute: false, solo: false,
+            notes, beats, beats_per_bar: 4.0, sections: vec![(0.0, 16.0, true)],
+        };
+        let chord = |at: f64, notes: [f32; 3]| notes.map(|n| (at, n, 3.5, 0.8, false));
+        let tracks = vec![
+            track("lead", 4.0, vec![(0.0, 76.0, 1.0, 0.8, false)]),
+            track("keys", 8.0, [chord(0.0, [57.0, 60.0, 64.0]), chord(4.0, [53.0, 57.0, 60.0])].concat()),
+            track("bass", 4.0, vec![(0.0, 33.0, 0.5, 0.9, false), (2.5, 40.0, 0.5, 0.9, false)]),
+            track("kick", 4.0, vec![(0.0, 0.0, 0.1, 1.0, true)]),
+        ];
+        let told = harmony_of(&tracks, "lead");
+        assert!(told.contains("bar 1: a c e") && told.contains("bar 2: f a c"), "{told}");
+        assert!(told.contains("bar 2: a1@0 e2@2.5"), "the one-bar bass repeats under the chords: {told}");
+        let part = Part { beats: 4.0, beats_per_bar: 4.0, notes: Vec::new(), cycle: 4.0, first: 0, repeats: true };
+        assert_eq!(song_key(&tracks, &part), "a minor");
     }
 }

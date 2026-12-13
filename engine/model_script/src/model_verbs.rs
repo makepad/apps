@@ -19,8 +19,8 @@ use crate::{Admit, ModelHost, ModelTexture};
 use makepad_csg_math::{portable::PortableFloat, Vec3d};
 use makepad_model::transform::{inverse, matrix_mul, transform_point, Matrix4, IDENTITY_MATRIX};
 use makepad_model::{
-    Action as MeshAction, Attachment, BooleanMode, CollisionProxy, Construction,
-    ConstructionOperation, Decal, GlbLamp, GlbShading, LightEmitter, LightKind,
+    Action as MeshAction, Attachment, BooleanMode, BranchSpec, CollisionProxy, Construction,
+    ConstructionOperation, Decal, DisplaceNoise, DisplaceSpec, GlbLamp, GlbOptics, GlbShading, LightEmitter, LightKind, ScatterSpec,
     LodLevel, Material, MeshEditingOperation, MeshPrimitive, Opening, Operation,
     PatternKind, ProgramOp, RgbaImage, Roof, RoofKind, SceneNode, SceneOperation, SceneState,
     SelectionOperation, SelectionQuery, Shape, Socket, SurfaceAlpha, SurfaceChannel,
@@ -435,6 +435,8 @@ struct ModelBuilder {
     looped: HashMap<String, usize>,
     /// Text and sign materials' width / height (`m.aspect(mat)`).
     aspects: HashMap<String, f64>,
+    /// The leaf-card part `m.branch` made under a bark part.
+    leaves: HashMap<String, String>,
 }
 impl ModelBuilder {
     fn translated_bounds(&self, name: &str) -> Option<[[f64; 3]; 2]> {
@@ -567,7 +569,7 @@ pub fn v_model_new(vm: &mut ScriptVm, host: &Rc<dyn ModelHost>, args: ScriptObje
         class = "prop".into();
     }
     let ty = builder_type(vm, host);
-    let builder = ModelBuilder { name: slug(&name), class, ops: Arc::new(Vec::new()), op_keys: Vec::new(), op_error: None, materials: Vec::new(), textures: ModelTextures::default(), texture_timings: Vec::new(), tiles: HashMap::new(), scene: SceneState::default(), bounds: BTreeMap::new(), decals: BTreeSet::new(), logged_detached_paint: false, rigged: false, rest_hips: None, clip_rest: Vec::new(), selections: 0, lod_models: Vec::new(), habitat, body_names: HashMap::new(), sites: HashMap::new(), looped: HashMap::new(), aspects: HashMap::new() };
+    let builder = ModelBuilder { name: slug(&name), class, ops: Arc::new(Vec::new()), op_keys: Vec::new(), op_error: None, materials: Vec::new(), textures: ModelTextures::default(), texture_timings: Vec::new(), tiles: HashMap::new(), scene: SceneState::default(), bounds: BTreeMap::new(), decals: BTreeSet::new(), logged_detached_paint: false, rigged: false, rest_hips: None, clip_rest: Vec::new(), selections: 0, lod_models: Vec::new(), habitat, body_names: HashMap::new(), sites: HashMap::new(), looped: HashMap::new(), aspects: HashMap::new(), leaves: HashMap::new() };
     vm.bx.heap_mut().new_handle(ty, Box::new(BuilderHandle(builder))).into()
 }
 
@@ -947,6 +949,9 @@ impl Recorder<'_, '_> {
     fn dispatch(&mut self, m: &str) -> ScriptValue {
         match m {
             "material" => self.m_material(),
+            "displace" => self.m_displace(),
+            "branch" => self.m_branch(),
+            "scatter" => self.m_scatter(),
             "image" => self.m_image(),
             "box" => {
                 /// Grid-arc chord error in model units (metres): half a pixel of the
@@ -1076,8 +1081,11 @@ impl Recorder<'_, '_> {
             "delete" => {
                 let Some(name) = self.part(0) else { return NIL };
                 if self.known(&name) {
-                    match self.b().detached_paint(&[&name]) {
-                        Ok(moves) => self.remove_nodes(&[&name], None, moves),
+                    // A branch's leaves go with it.
+                    let leaves = self.b().leaves.remove(&name).filter(|l| self.b().scene.nodes.contains_key(l));
+                    let removed: Vec<&str> = leaves.as_deref().into_iter().chain([name.as_str()]).collect();
+                    match self.b().detached_paint(&removed) {
+                        Ok(moves) => self.remove_nodes(&removed, None, moves),
                         Err(error) => return self.fail(makepad_model::describe_error(&error)),
                     }
                 }
@@ -1175,7 +1183,8 @@ impl Recorder<'_, '_> {
     }
     fn m_material(&mut self) -> ScriptValue {
         let name = self.new_name();
-        let o = self.opts(0, &["color", "metallic", "roughness", "emissive", "emissive_strength", "alpha", "double_sided", "pattern", "texture", "tile", "wind", "clearcoat", "flake", "rim", "crown", "cutoff", "lamp"]);
+        let o = self.opts(0, &["color", "metallic", "roughness", "emissive", "emissive_strength", "alpha", "double_sided", "pattern", "texture", "tile", "wind", "clearcoat", "flake", "rim", "crown", "cutoff", "lamp", "transmission", "ior", "thickness", "attenuation_color", "attenuation_distance", "subsurface", "subsurface_color", "clearcoat_roughness"]);
+        let optics = match self.optics(o) { Ok(optics) => optics, Err(e) => return self.fail(format!("material: {e}")) };
         let metallic = opt_num(self.vm, o, id!(metallic)).unwrap_or(0.).clamp(0., 1.);
         let texture = opt(self.vm, o, id!(texture));
         let texture = if texture.is_nil() { None } else {
@@ -1206,6 +1215,7 @@ impl Recorder<'_, '_> {
             metallic,
             roughness: opt_num(self.vm, o, id!(roughness)).unwrap_or(0.6).clamp(0., 1.),
             alpha: match alpha_mode { "mask" => SurfaceAlpha::Mask, "blend" => SurfaceAlpha::Blend, _ => SurfaceAlpha::Opaque },
+            optics,
             ..Default::default()
         };
         let em = opt(self.vm, o, id!(emissive));
@@ -1229,6 +1239,9 @@ impl Recorder<'_, '_> {
             },
             None => None,
         };
+        if clearcoat == 0. && !opt(self.vm, o, id!(clearcoat_roughness)).is_nil() {
+            self.host.log("model.material: clearcoat_roughness needs clearcoat above 0 (ignored)".into());
+        }
         if wind > 0. || clearcoat > 0. || flake > 0. || rim > 0. || crown || lamp.is_some() {
             surface.shading = Some(GlbShading { wind, clearcoat, flake, rim: if rim > 0. { rim } else { 0. }, crown: if crown { 1.0 } else { 0.0 }, lamp, ..Default::default() });
         }
@@ -1285,6 +1298,157 @@ impl Recorder<'_, '_> {
             }
         }
         self.handle_of(&name, true)
+    }
+    /// `m.material`'s glass and subsurface options. Transmission is not
+    /// alpha blending: the material stays opaque.
+    fn optics(&mut self, o: Option<ScriptObject>) -> Result<GlbOptics, &'static str> {
+        let d = GlbOptics::default();
+        let mut color = |key: LiveId, default: [f64; 3]| {
+            let v = opt(self.vm, o, key);
+            if v.is_nil() { default } else { let c = color_linear(self.vm, v); [c[0], c[1], c[2]] }
+        };
+        let (attenuation_color, subsurface_color) = (color(id!(attenuation_color), d.attenuation_color), color(id!(subsurface_color), d.subsurface_color));
+        let mut num = |key: LiveId, default: f64| opt_num(self.vm, o, key).unwrap_or(default);
+        let optics = GlbOptics {
+            transmission: num(id!(transmission), d.transmission),
+            ior: num(id!(ior), d.ior),
+            thickness: num(id!(thickness), d.thickness),
+            attenuation_color,
+            attenuation_distance: num(id!(attenuation_distance), d.attenuation_distance),
+            subsurface: num(id!(subsurface), d.subsurface),
+            subsurface_color,
+            clearcoat_roughness: num(id!(clearcoat_roughness), d.clearcoat_roughness),
+        };
+        match optics.problem() { Some(e) => Err(e), None => Ok(optics) }
+    }
+    /// A whole-number option; a fraction or a negative is an error.
+    fn whole(&mut self, o: Option<ScriptObject>, key: LiveId, default: u32) -> Option<u32> {
+        let v = opt_num(self.vm, o, key).unwrap_or(default as f64);
+        if v.fract() != 0. || !(0.0..=u32::MAX as f64).contains(&v) {
+            self.error = Some(format!("{key} needs a whole number of 0 or more"));
+            return None;
+        }
+        Some(v as u32)
+    }
+    /// `m.displace(part, {noise, scale, octaves, strength, seed, axis, height_min, height_max})`
+    fn m_displace(&mut self) -> ScriptValue {
+        let Some(name) = self.part(0) else { return NIL };
+        let o = self.opts(1, &["noise", "scale", "octaves", "strength", "seed", "axis", "height_min", "height_max"]);
+        let d = DisplaceSpec::default();
+        let noise = match opt_text(self.vm, o, id!(noise)).as_deref() {
+            None | Some("fbm") => DisplaceNoise::Fbm,
+            Some("worley") => DisplaceNoise::Worley,
+            Some(other) => return self.fail(format!("displace noise '{other}': fbm or worley")),
+        };
+        let Some(octaves) = self.whole(o, id!(octaves), d.octaves) else { return NIL };
+        let Some(seed) = self.whole(o, id!(seed), d.seed as u32) else { return NIL };
+        let spec = DisplaceSpec {
+            noise, octaves, seed: seed as u64,
+            scale: opt_num(self.vm, o, id!(scale)).unwrap_or(d.scale),
+            strength: opt_num(self.vm, o, id!(strength)).unwrap_or(d.strength),
+            axis: opt_v3(self.vm, o, id!(axis)),
+            height_min: opt_num(self.vm, o, id!(height_min)),
+            height_max: opt_num(self.vm, o, id!(height_max)),
+        };
+        if let Err(e) = spec.validate() { return self.fail(format!("displace '{name}': {e}")); }
+        if !self.known(&name) { return NIL; }
+        if let Some(b) = self.b().bounds.get_mut(&name) {
+            for d in 0..3 { b[0][d] -= spec.strength; b[1][d] += spec.strength; }
+        }
+        self.push(ProgramOp::Displace { object: name, spec });
+        NIL
+    }
+    /// `m.branch({origin, dir, length, radius, ..})`: the bark part; with
+    /// `leaf_material` its leaf cards are a child part that follows it.
+    fn m_branch(&mut self) -> ScriptValue {
+        let name = self.new_name();
+        let mut allowed = vec!["origin", "dir", "length", "radius", "tip_radius", "generations", "split_angle", "spread", "gnarl", "droop", "twist", "seed", "segments", "radial_segments", "leaf_material", "leaf_size", "leaf_density"];
+        allowed.extend_from_slice(SHAPE_KEYS);
+        let o = self.opts(0, &allowed);
+        if !self.declare(&name) { return NIL; }
+        let d = BranchSpec::default();
+        let material = self.material(o, id!(material)).unwrap_or(0);
+        let leaf_material = self.material(o, id!(leaf_material));
+        let Some(generations) = self.whole(o, id!(generations), d.generations) else { return NIL };
+        let Some(seed) = self.whole(o, id!(seed), d.seed as u32) else { return NIL };
+        let Some(segments) = self.whole(o, id!(segments), d.segments) else { return NIL };
+        let Some(radial_segments) = self.whole(o, id!(radial_segments), d.radial_segments) else { return NIL };
+        let Some(leaf_density) = self.whole(o, id!(leaf_density), d.leaf_density) else { return NIL };
+        let mut num = |key: LiveId, default: f64| opt_num(self.vm, o, key).unwrap_or(default);
+        let radius = num(id!(radius), d.radius);
+        let (length, split_angle, spread, gnarl) = (num(id!(length), d.length), num(id!(split_angle), d.split_angle), num(id!(spread), d.spread), num(id!(gnarl), d.gnarl));
+        let (droop, twist, leaf_size) = (num(id!(droop), d.droop), num(id!(twist), d.twist), num(id!(leaf_size), d.leaf_size));
+        let tip_radius = num(id!(tip_radius), radius * 0.12);
+        let spec = BranchSpec {
+            origin: opt_v3(self.vm, o, id!(origin)).unwrap_or(d.origin),
+            dir: opt_v3(self.vm, o, id!(dir)).unwrap_or(d.dir),
+            length, radius, tip_radius, generations, split_angle, spread, gnarl, droop, twist,
+            seed: seed as u64, segments, radial_segments, material, leaf_material, leaf_size, leaf_density,
+        };
+        if let Err(e) = spec.validate() { return self.fail(format!("branch '{name}': {e}")); }
+        let leaves = format!("{name}.leaves");
+        let leafy = leaf_material.filter(|_| leaf_density > 0);
+        if leafy.is_some() && !self.declare(&leaves) { return NIL; }
+        if let Some(index) = leafy {
+            let one_sided = self.b().ops.iter().any(|op| matches!(op, ProgramOp::Op(Operation::Surface(SurfaceOperation::Material { material, value })) if *material == index && !value.double_sided));
+            if one_sided { self.host.log("model.branch: leaf_material should set double_sided: true, or leaves vanish from behind".into()); }
+        }
+        let local = spec.bounds();
+        self.push(ProgramOp::Branch { object: name.clone(), leaves: leaves.clone(), spec: Box::new(spec) });
+        // The bark keeps its own cylindrical UVs: no `tile` projection.
+        self.finish_shape_bounded(&name, o, None, local);
+        if leafy.is_some() {
+            let rot = opt_v3(self.vm, o, id!(rot));
+            let scale = { let v = opt(self.vm, o, id!(scale)); if v.is_nil() { None } else if let Some(s) = v.as_number() { Some([s; 3]) } else { let p = value_vec3(self.vm, v); Some([p.x as f64, p.y as f64, p.z as f64]) } };
+            if rot.is_some() || scale.is_some() {
+                self.transform_mesh(&leaves, rs_matrix(rot.map_or([0., 0., 0., 1.], quat_euler_deg), scale.unwrap_or([1.; 3])));
+            }
+            self.b().scene.nodes.insert(leaves.clone(), SceneNode { parent: Some(name.clone()), ..SceneNode::default() });
+            self.emit_node(&leaves);
+            self.b().leaves.insert(name.clone(), leaves);
+        }
+        self.handle_of(&name, false)
+    }
+    /// `m.scatter(target, instance, {..})`; `target` may be nil with `volume_box`.
+    fn m_scatter(&mut self) -> ScriptValue {
+        let target = if self.arg(0).is_nil() { None } else { let Some(t) = self.part(0) else { return NIL }; Some(t) };
+        let Some(instance) = self.part(1) else { return NIL };
+        let name = self.new_name();
+        let mut allowed = vec!["count", "seed", "scale_min", "scale_max", "rot_jitter", "align_normal", "slope_max", "height_min", "height_max", "offset", "volume_box"];
+        allowed.extend_from_slice(SHAPE_KEYS);
+        let o = self.opts(2, &allowed);
+        if !self.declare(&name) || !self.known(&instance) { return NIL; }
+        if let Some(t) = &target { if !self.known(t) { return NIL; } }
+        let d = ScatterSpec::default();
+        let Some(count) = self.whole(o, id!(count), d.count) else { return NIL };
+        let Some(seed) = self.whole(o, id!(seed), d.seed as u32) else { return NIL };
+        let material = self.material(o, id!(material));
+        let parent = self.opt_part(o, id!(parent));
+        let mut num = |key: LiveId, default: f64| opt_num(self.vm, o, key).unwrap_or(default);
+        let scale_min = num(id!(scale_min), d.scale_min);
+        let scale_max = num(id!(scale_max), scale_min.max(d.scale_max));
+        let (rot_jitter, align_normal) = (num(id!(rot_jitter), d.rot_jitter), num(id!(align_normal), d.align_normal));
+        let (slope_max, offset) = (num(id!(slope_max), d.slope_max), num(id!(offset), d.offset));
+        let spec = ScatterSpec {
+            target: target.clone(), instance: instance.clone(), parent: parent.clone(), count, seed: seed as u64,
+            scale_min, scale_max, rot_jitter, align_normal, slope_max, offset, material,
+            height_min: opt_num(self.vm, o, id!(height_min)),
+            height_max: opt_num(self.vm, o, id!(height_max)),
+            volume_box: opt_v3(self.vm, o, id!(volume_box)),
+        };
+        if let Err(e) = spec.validate() { return self.fail(format!("scatter '{name}': {e}")); }
+        let local = match (spec.volume_box, &target) {
+            (Some(size), _) => half_box(size.map(|v| v * 0.5)),
+            (None, Some(target)) => {
+                let reach = self.b().bounds.get(&instance).map_or(0., |b| b.iter().flatten().fold(0f64, |m, v| m.max(v.abs()))) * scale_max + offset.abs();
+                let origin = parent.as_ref().and_then(|p| self.b().scene.nodes.get(p)).map_or([0.; 3], |n| n.transform.translation);
+                self.b().translated_bounds(target).map(|b| [std::array::from_fn(|d| b[0][d] - origin[d] - reach), std::array::from_fn(|d| b[1][d] - origin[d] + reach)])
+            }
+            (None, None) => None,
+        };
+        self.push(ProgramOp::Scatter { object: name.clone(), spec: Box::new(spec) });
+        self.finish_shape_bounded(&name, o, None, local);
+        self.handle_of(&name, false)
     }
     fn m_extrude(&mut self) -> ScriptValue {
         let pts = { let v = self.arg(0); points2(self.vm, v) };
@@ -2172,6 +2336,52 @@ m
         let crowns: Vec<_> = surfaces.iter().map(|m| m.extras.as_ref().and_then(|e| e.key("makepadShading")).and_then(|s| s.key("crown")).map(|v| v.as_f64().unwrap())).collect();
         assert_eq!(crowns.iter().filter(|c| **c == Some(1.0)).count(), 1, "the crown flag exports as 1");
         assert_eq!(crowns.iter().filter(|c| c.is_none()).count(), 3, "materials without crown omit the key");
+    }
+
+    #[test]
+    fn organic_verbs_and_glass_materials_build_into_the_glb() {
+        let (ops, messages) = record(r#"
+let bark = m.material({roughness: 0.9})
+let leaf = m.material({color: vec3(0.1, 0.4, 0.1), double_sided: true, subsurface: 0.6, subsurface_color: vec3(0.5, 1, 0.2)})
+let glass = m.material({transmission: 1, ior: 1.45, thickness: 0.01, attenuation_color: vec3(0.9, 1, 0.9), attenuation_distance: 0.5, clearcoat: 1, clearcoat_roughness: 0.02})
+let soil = m.sphere({radius: 0.3, segments: 24, material: bark})
+m.displace(soil, {scale: 6, strength: 0.02, height_min: -0.2})
+let trunk = m.branch({origin: vec3(0, 0.25, 0), length: 0.3, radius: 0.03, generations: 2, material: bark, leaf_material: leaf, leaf_density: 3, pos: vec3(0, 0.1, 0), scale: 2})
+let tuft = m.box({size: vec3(0.01, 0.03, 0.01), material: leaf, pos: vec3(2, 0, 0)})
+let moss = m.scatter(soil, tuft, {count: 20, slope_max: 40, parent: soil})
+let dust = m.scatter(nil, tuft, {count: 10, volume_box: vec3(1, 1, 1), material: glass, pos: vec3(0, 0.5, 0)})
+let vitrine = m.box({size: vec3(1, 1, 1), material: glass})
+"#);
+        assert!(messages.is_empty(), "{messages:?}");
+        let built = makepad_model::build_program(&ops, makepad_model::Limits::default(), &mut |_| Err("no external inputs".into()), None).unwrap_or_else(|e| panic!("{e}"));
+        let names: Vec<&str> = built.document.objects().map(|(n, _)| n).collect();
+        for name in ["soil", "trunk", "trunk.leaves", "tuft", "moss", "dust", "vitrine"] { assert!(names.contains(&name), "{name} in {names:?}"); }
+        assert_eq!(built.document.scene().nodes["trunk.leaves"].parent.as_deref(), Some("trunk"));
+        let glass = &built.document.surface().materials[&3];
+        assert_eq!(glass.alpha, SurfaceAlpha::Opaque, "transmission is not alpha blending");
+        assert_eq!(glass.optics.transmission, 1.0);
+        let glb = makepad_gltf::parse_glb_bytes(&built.compiled.glb).unwrap();
+        let used = glb.document.extensions_used.unwrap();
+        for name in ["KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_volume", "KHR_materials_diffuse_transmission"] {
+            assert!(used.iter().any(|u| u == name), "{name} in {used:?}");
+        }
+
+        // Deleting the bark takes its leaves; bad options say why and add nothing.
+        let (ops, messages) = record(r#"
+let leaf = m.material({double_sided: true})
+let trunk = m.branch({generations: 1, leaf_material: leaf})
+m.delete(trunk)
+let box = m.box({size: 1})
+m.material({ior: 4})
+m.displace(box, {noise: "voronoi"})
+m.branch({generations: 9})
+m.scatter(nil, box, {count: 5})
+"#);
+        for part in ["ior is 1..2.5", "fbm or worley", "generations is 1..5", "needs a target part or a volume_box"] {
+            assert!(messages.iter().any(|m| m.contains(part)), "{part}: {messages:?}");
+        }
+        let built = makepad_model::build_program(&ops, makepad_model::Limits::default(), &mut |_| Err("no external inputs".into()), None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(built.document.objects().map(|(n, _)| n).collect::<Vec<_>>(), ["box"]);
     }
 
     fn record(parts: &str) -> (Vec<ProgramOp>, Vec<String>) {

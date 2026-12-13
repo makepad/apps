@@ -1642,3 +1642,29 @@ mod auto_lod_tests {
         assert_eq!(fresh, with_quad(restored, &mut CompileCache::default()), "the resumed stand-in and its material match the fresh one");
     }
 }
+
+#[cfg(test)]
+mod organic_tests {
+    #[test]
+    fn organic_parts_and_glass_survive_the_distance_levels() {
+        use makepad_model::{BranchSpec, GlbOptics, Material, Operation, ProgramOp, ScatterSpec, SurfaceMaterial, SurfaceOperation};
+        let glass = SurfaceMaterial { optics: GlbOptics { transmission: 1.0, thickness: 0.01, ..Default::default() }, ..Default::default() };
+        let program = [
+            ProgramOp::Op(Operation::SetMaterial { material: 1, value: Material { color: [1.0; 3], base_color_png: Vec::new() } }),
+            ProgramOp::Op(Operation::Surface(SurfaceOperation::Material { material: 1, value: glass })),
+            ProgramOp::Branch { object: "trunk".into(), leaves: "trunk.leaves".into(), spec: Box::new(BranchSpec { generations: 2, material: 1, leaf_material: Some(1), leaf_density: 6, ..Default::default() }) },
+            ProgramOp::Op(Operation::Cube { object: "speck".into(), size: [0.01; 3] }),
+            ProgramOp::Scatter { object: "dust".into(), spec: Box::new(ScatterSpec { instance: "speck".into(), volume_box: Some([1.0; 3]), count: 50, ..Default::default() }) },
+        ];
+        let built = makepad_model::build_program(&program, Default::default(), &mut |_| Err("no inputs".into()), None).unwrap_or_else(|e| panic!("{e}"));
+        let lods = super::auto_lod_ops(&built.document);
+        assert!(!lods.is_empty());
+        let mut work = super::LastCompile::new(built.document, lods);
+        let mut compiled = Default::default();
+        let product = work.compile(&mut compiled, &|| false).unwrap();
+        let used = makepad_gltf::parse_glb_bytes(&product.glb).unwrap().document.extensions_used.unwrap();
+        for name in ["KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_volume"] {
+            assert!(used.iter().any(|u| u == name), "{name} in {used:?}");
+        }
+    }
+}

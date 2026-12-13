@@ -12,8 +12,9 @@ impl Desk {
         let status = &self.status;
         if status.playing {
             let bar = self.doc.as_ref().map_or(4.0, |doc| doc.beats_per_bar());
-            let bars = (status.beat / bar).floor();
-            out.push_str(&format!("Playing at bar {}.{:.0} ({:.0} bpm){}.\n", bars as i64 + 1, status.beat - bars * bar + 1.0, status.bpm, status.section.as_ref().map_or(String::new(), |section| format!(", section {section}"))));
+            let beat = self.song_beat().unwrap_or(status.beat);
+            let bars = (beat / bar).floor();
+            out.push_str(&format!("Playing at bar {}.{:.0} ({:.0} bpm){}.\n", bars as i64 + 1, (beat - bars * bar).floor() + 1.0, status.bpm, status.section.as_ref().map_or(String::new(), |section| format!(", section {section}"))));
         } else {
             out.push_str("Stopped.\n");
         }
@@ -33,5 +34,40 @@ impl Desk {
         self.batch.load();
         let rated = self.batch.batch.as_ref().is_some_and(|batch| batch.songs.iter().any(|song| song.rated()));
         (self.batch.card_markers(), rated, self.batch.busy())
+    }
+}
+
+use makepad_ai_services::state::Status;
+use makepad_app_aichat::AiChatPanel;
+use makepad_widgets::*;
+
+impl Desk {
+    pub(super) fn pump_composer(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+        let (summary, measuring) = self.jobs.mix_check(self.revision);
+        if self.side != super::Side::Chat { return; }
+        ui.label(cx, ids!(mix_readout)).set_text(cx, summary);
+        ui.button(cx, ids!(mix_check)).set_enabled(cx, !measuring && !self.typed);
+        let panel = ui.widget(cx, ids!(chat_panel));
+        let panel = panel.borrow::<AiChatPanel>();
+        let state = panel.as_ref().and_then(|p| p.state());
+        let (text, intent) = match state.map(|s| &s.status) {
+            _ if measuring => ("Measuring", BadgeIntent::Info),
+            _ if self.batch.learning.is_some() => ("Learning", BadgeIntent::Info),
+            _ if self.batch.busy() => ("Composing", BadgeIntent::Info),
+            Some(Status::Loading { .. }) => ("Loading", BadgeIntent::Info),
+            Some(Status::Thinking) => ("Thinking", BadgeIntent::Info),
+            Some(Status::Streaming) => ("Writing", BadgeIntent::Info),
+            Some(Status::WaitingForTool) if self.jobs.busy() => ("Working", BadgeIntent::Info),
+            Some(Status::WaitingForTool) => ("Waiting", BadgeIntent::Warning),
+            Some(Status::Error(_)) => ("Error", BadgeIntent::Error),
+            _ if self.vary.live.is_some() || self.batch.playing.is_some() => ("Audition", BadgeIntent::Success),
+            _ => ("Idle", BadgeIntent::Neutral),
+        };
+        if let Some(mut badge) = ui.widget(cx, ids!(composer_badge)).as_badge().borrow_mut() {
+            if badge.text != text {
+                badge.set_text(cx, text);
+            }
+            badge.set_intent(cx, intent);
+        }
     }
 }

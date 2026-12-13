@@ -9,7 +9,7 @@
 //! envelope and output stay together.
 
 use super::lens::{Graph, Knob, Lens, Module, Pad};
-use super::paint::{alpha, dial_for, response, rgba, GAP, HEAD, KNOB_W};
+use super::paint::{alpha, response, rgba, GAP, HEAD, KNOB_W};
 use super::{Axis, Hot, ScoreEditor};
 use makepad_look::palette::Palette;
 use makepad_widgets::badge::advance;
@@ -20,6 +20,17 @@ const GRAPH_MIN: f64 = 56.0;
 const GRAPH_MAX: f64 = 150.0;
 /// A pad's size, at most.
 const PAD_W: f64 = 58.0;
+
+/// The short legends keep the open hat and all three toms distinct.
+fn pad_legend(name: &str) -> &str {
+    match name {
+        "kick" => "BD", "snare" => "SD", "clap" => "CP", "hat" => "CH",
+        "ohat" => "OH", "rim" => "RS", "tom_lo" => "LT", "tom_mid" => "MT",
+        "tom_hi" => "HT", "crash" => "CR", "ride" => "RD", "shaker" => "SH",
+        "cowbell" => "CB", "conga" => "CG", "snap" => "SN", "zap" => "ZP",
+        _ => name,
+    }
+}
 
 /// A module's width with its picture `gw` wide and its first `n` knobs.
 fn module_w(m: &Module, gw: f64, n: usize, title_w: f64) -> f64 {
@@ -129,6 +140,9 @@ impl ScoreEditor {
         self.well(cx, p, g);
         let inner = Rect { pos: g.pos + dvec2(4.0, 4.0), size: g.size - dvec2(8.0, 8.0) };
         let bottom = inner.pos.y + inner.size.y;
+        for fraction in [0.25, 0.5, 0.75] {
+            self.fill(cx, Rect { pos: inner.pos + dvec2(inner.size.x * fraction, 0.0), size: dvec2(1.0, inner.size.y) }, rgba(p.line_faint));
+        }
         match &m.graph {
             Graph::None => {}
             Graph::Env { attack, decay, sustain, release } => {
@@ -207,7 +221,10 @@ impl ScoreEditor {
                     self.fill(cx, Rect { pos: dvec2(inner.pos.x, inner.pos.y - 2.0), size: dvec2(inner.size.x * dr.norm(), 2.0) }, alpha(p.warm, 0.8));
                 }
                 let x = inner.pos.x + c.norm() * inner.size.x;
-                let y = bottom - r.map_or(0.5, |r| r.norm()) * inner.size.y;
+                let gain = response(c.value as f32, c.value as f32, q, *mode);
+                let db = 20.0 * gain.max(1e-4).log10();
+                let y = bottom - ((db + 30.0) / 42.0).clamp(0.0, 1.0) as f64 * inner.size.y;
+                self.fill(cx, Rect { pos: dvec2(x, inner.pos.y), size: dvec2(1.0, inner.size.y) }, alpha(hue, 0.35));
                 let mut axes = vec![Axis { knob: c.clone(), per: dvec2(1.0 / inner.size.x, 0.0) }];
                 if let Some(r) = r {
                     axes.push(Axis { knob: r.clone(), per: dvec2(0.0, -1.0 / inner.size.y) });
@@ -305,7 +322,8 @@ impl ScoreEditor {
         if under || active {
             self.dot(cx, at, 6.0, alpha(hue, 0.3));
         }
-        self.dot(cx, at, if under || active { 3.5 } else { 3.0 }, rgba(if active { p.accent } else { p.text_bright }));
+        self.dot(cx, at, if under || active { 4.5 } else { 3.5 }, rgba(p.well));
+        self.dot(cx, at, if under || active { 3.5 } else { 2.5 }, rgba(if active { hue } else { p.text_bright }));
         let values: Vec<String> = axes.iter().map(|a| format!("{} {}", a.knob.label().to_lowercase(), a.knob.spec.display(a.knob.value))).collect();
         if let Some(first) = axes.first() {
             // While it is typed, its entry shows beside the point.
@@ -332,7 +350,7 @@ impl ScoreEditor {
         self.module_head(cx, p, "PADS", body.pos.x, body.pos.y, grid_w, body.size.y, true, "");
         // Which pads sound now: the hits of the loops that play this kit.
         let now = self.live.beat;
-        let mut lit = [false; 16];
+        let mut lit = [false; makepad_score_player::presets::SLOTS];
         if self.live.playing {
             let players: Vec<u64> = self.lenses.lenses.iter().filter_map(|l| match &l.kind {
                 super::lens::LensKind::Loop { key, plays: Some(inst), mute: false, .. } if *inst == node => Some(*key),
@@ -363,20 +381,16 @@ impl ScoreEditor {
             } else {
                 rgba(p.raised)
             };
-            let edge = if i == sel { alpha(lens.hue, 1.0) } else { rgba(p.line_faint) };
+            let edge = if i == sel || under { alpha(lens.hue, 1.0) } else { rgba(p.line) };
             self.box_(cx, rect, face, edge, 3.0);
             // Its level as a bar along the bottom.
             let level = (pad.level.value / 2.0).clamp(0.0, 1.0);
             self.fill(cx, Rect { pos: dvec2(rect.pos.x + 3.0, rect.pos.y + rect.size.y - 3.0), size: dvec2((rect.size.x - 6.0) * level, 1.5) }, alpha(lens.hue, if pad.filled { 0.9 } else { 0.3 }));
-            let label: String = pad.name.replace('_', " ").to_uppercase().chars().take(((pw - 4.0) / 5.0).max(2.0) as usize).collect();
-            self.draw_caps.color = rgba(if on { p.on_accent } else if pad.filled { p.text } else { p.dim });
-            let tw = advance(&self.draw_caps, cx, &label);
-            self.draw_caps.draw_abs(cx, dvec2(rect.pos.x + (rect.size.x - tw) * 0.5, rect.pos.y + (rect.size.y - 9.0) * 0.5), &label);
-            if pad.tune.value.abs() > 0.05 && ph > 18.0 {
-                let t = format!("{:+.0}", pad.tune.value);
-                self.draw_caps.color = rgba(p.muted);
-                self.draw_caps.draw_abs(cx, dvec2(rect.pos.x + 3.0, rect.pos.y + 2.0), &t);
-            }
+            let name = pad.name.replace('_', " ").to_uppercase();
+            let label = if advance(&self.draw_caps, cx, &name) <= pw - 5.0 { &name } else { pad_legend(pad.name) };
+            let width = advance(&self.draw_caps, cx, label);
+            self.draw_caps.color = rgba(if on { p.on_accent } else if pad.filled { p.text_hi } else { p.muted });
+            self.draw_caps.draw_abs(cx, rect.pos + dvec2((pw - width) * 0.5, (ph - 12.0) * 0.5), label);
             self.hots.push((rect, Hot::Pad { node: node.clone(), slot: pad.slot, drum: pad.name.to_string() }));
             self.tip(rect, if pad.filled { format!("{}: a click plays it and shows its level and tuning", pad.name.replace('_', " ")) } else { format!("{}: this kit has no sound here", pad.name.replace('_', " ")) });
         }
@@ -386,11 +400,16 @@ impl ScoreEditor {
             self.module_head(cx, p, &pad.name.replace('_', " ").to_uppercase(), kx, body.pos.y, knobs_w, body.size.y, false, "");
             let group = vec![pad.level.clone(), pad.tune.clone()];
             let knobs = self.live_knobs(&node, &group);
-            let d = dial_for(gh);
-            let _ = d;
             self.paint_knob(cx, p, &node, lens.hue, &knobs[0], dvec2(kx, gy), gh, &group);
             self.paint_knob(cx, p, &node, lens.hue, &knobs[1], dvec2(kx + KNOB_W, gy), gh, &group);
         }
         self.live.playing || self.pad_flash.is_some()
     }
+}
+
+#[test]
+fn narrow_kit_keeps_distinct_pad_legends() {
+    let labels = makepad_score_player::presets::DRUM_SLOTS.map(pad_legend);
+    assert!(labels.iter().all(|label| label.len() == 2));
+    assert_eq!(labels.iter().collect::<std::collections::HashSet<_>>().len(), labels.len());
 }

@@ -9,6 +9,7 @@ use super::lens::{Knob, Lens, LensKind};
 use super::{Hot, ScoreEditor};
 use makepad_look::palette::Palette;
 
+use makepad_value_pickers::panel::control::fit_text;
 use makepad_widgets::badge::advance;
 use makepad_widgets::*;
 
@@ -40,7 +41,7 @@ pub(super) fn mix(a: u32, b: u32, t: f32) -> Vec4f {
 
 /// A dial's size for a body `h` high (a label and a value under it).
 pub(super) fn dial_for(h: f64) -> f64 {
-    (h - 19.0).clamp(14.0, 24.0)
+    (h - 21.0).clamp(14.0, 26.0)
 }
 
 impl ScoreEditor {
@@ -92,8 +93,7 @@ impl ScoreEditor {
         };
         self.box_(cx, rect, fill, edge, 3.0);
         self.draw_label.color = ink;
-        let tw = w - 10.0;
-        self.draw_label.draw_abs(cx, dvec2(rect.pos.x + (rect.size.x - tw) * 0.5, rect.pos.y + 2.5), text);
+        self.draw_label.draw_walk_with_wrap(cx, Walk::abs_rect(rect), Align { x: 0.5, y: 0.5 }, false, text);
         rect
     }
 
@@ -115,20 +115,21 @@ impl ScoreEditor {
         // is its picker), and a loop's mute and solo.
         let x0 = card.pos.x + PAD + 2.0;
         self.draw_name.color = rgba(p.text_bright);
-        let name: String = lens.node.chars().take(16).collect();
+        let title_w = (card.size.x - 316.0).clamp(78.0, TITLE_W);
+        let (name, _) = fit_text(&self.draw_name, cx, &lens.node, title_w - 8.0);
         self.draw_name.draw_abs(cx, dvec2(x0, top), &name);
         let name_rect = Rect { pos: dvec2(x0, top), size: dvec2(advance(&self.draw_name, cx, &name), 13.0) };
         self.tip(name_rect, makepad_score_live::assist::type_doc(&lens.ty).map_or_else(|| lens.ty.clone(), |doc| format!("{}: {doc}", lens.ty)));
         match &lens.kind {
             LensKind::Inst { label, engine, .. } => {
-                let pick = self.pick_chip(cx, p, dvec2(x0, top + h - 17.0), engine, label, TITLE_W - 8.0, self.browser.is_open() && self.browser.node == lens.node);
+                let pick = self.pick_chip(cx, p, dvec2(x0, top + h - 17.0), engine, label, title_w - 8.0, self.browser.is_open() && self.browser.node == lens.node);
                 self.hots.push((pick, Hot::Pick { node: lens.node.clone(), at: pick.pos + dvec2(0.0, pick.size.y + 4.0) }));
                 self.tip(pick, "the instrument: a click opens the browser (every engine, its presets and kits)");
             }
             LensKind::Loop { plays, mute, solo, .. } => {
                 if let Some(inst) = plays {
                     self.draw_label.color = rgba(p.muted);
-                    let text: String = format!("plays {inst}").chars().take(20).collect();
+                    let (text, _) = fit_text(&self.draw_label, cx, &format!("plays {inst}"), title_w - 8.0);
                     self.draw_label.draw_abs(cx, dvec2(x0, top + 15.0), &text);
                 }
                 let y = top + h - 16.0;
@@ -147,7 +148,8 @@ impl ScoreEditor {
                     _ => String::new(),
                 };
                 self.draw_label.color = rgba(p.muted);
-                self.draw_label.draw_abs(cx, dvec2(x0, top + h - 14.0), &what.chars().take(20).collect::<String>());
+                let (text, _) = fit_text(&self.draw_label, cx, &what, title_w - 8.0);
+                self.draw_label.draw_abs(cx, dvec2(x0, top + h - 14.0), &text);
             }
         }
         // Its tools, under the pointer or the caret: icons in a column.
@@ -155,7 +157,7 @@ impl ScoreEditor {
         if hovered || selected {
             self.paint_tools(cx, p, lens, dvec2(right + 4.0, top), h);
         }
-        let body = Rect { pos: dvec2(x0 + TITLE_W, top), size: dvec2((right - 6.0 - x0 - TITLE_W).max(20.0), h) };
+        let body = Rect { pos: dvec2(x0 + title_w, top), size: dvec2((right - 6.0 - x0 - title_w).max(20.0), h) };
         match &lens.kind {
             LensKind::Clock { .. } => self.paint_clock(cx, p, lens, body),
             LensKind::Loop { .. } => self.paint_loop(cx, p, lens, body),
@@ -226,7 +228,10 @@ impl ScoreEditor {
         let d = dial_for(h);
         let dial = Rect { pos: dvec2(at.x + (KNOB_W - d) * 0.5, at.y), size: dvec2(d, d) };
         let under = self.mouse.is_some_and(|m| dial.contains(m));
-        self.draw_shape.fill = rgba(if under || dragging.is_some() { p.control_top } else { p.raised });
+        if under || dragging.is_some() {
+            self.dot(cx, dial.pos + dial.size * 0.5, d * 0.5 + 2.0, alpha(hue, 0.2));
+        }
+        self.draw_shape.fill = rgba(if under || dragging.is_some() { p.control_top } else { p.control });
         self.draw_shape.edge = rgba(if driver.is_some() { p.accent } else { hue });
         self.draw_shape.read_only = f32::from(driver.is_some());
         self.draw_shape.stroke_color = rgba(p.text_bright);
@@ -236,21 +241,21 @@ impl ScoreEditor {
         self.draw_shape.draw_abs(cx, dial);
         self.draw_shape.read_only = 0.0;
         let label = knob.label();
-        self.draw_caps.color = rgba(p.muted);
-        let w = advance(&self.draw_caps, cx, &label).min(KNOB_W);
-        self.draw_caps.draw_abs(cx, dvec2(at.x + (KNOB_W - w) * 0.5, at.y + d + 1.0), &label);
-        let value_rect = Rect { pos: dvec2(at.x, at.y + d + 8.0), size: dvec2(KNOB_W, 11.0) };
+        self.draw_caps.color = rgba(if under || dragging.is_some() { p.text_hi } else { p.secondary });
+        let name = Rect { pos: dvec2(at.x, at.y + d), size: dvec2(KNOB_W, 10.0) };
+        let center = Align { x: 0.5, y: 0.5 };
+        self.draw_caps.draw_walk_with_wrap(cx, Walk::abs_rect(name), center, false, &label);
+        let value_rect = Rect { pos: dvec2(at.x, at.y + d + 10.0), size: dvec2(KNOB_W, 11.0) };
         if driver.is_some() || !self.paint_typing(cx, p, node, knob, value_rect, false) {
             let value = knob.readout();
             let over = self.mouse.is_some_and(|m| value_rect.contains(m));
-            self.draw_label.color = rgba(if dragging.is_some() { p.accent } else if over { p.text_hi } else { p.text_soft });
-            let w = advance(&self.draw_label, cx, &value);
-            self.draw_label.draw_abs(cx, dvec2(at.x + (KNOB_W - w) * 0.5, value_rect.pos.y - 1.0), &value);
-            if over && driver.is_none() {
-                self.fill(cx, Rect { pos: dvec2(at.x + (KNOB_W - w) * 0.5, value_rect.pos.y + 10.0), size: dvec2(w, 1.0) }, alpha(p.text_soft, 0.5));
+            if (over || dragging.is_some()) && driver.is_none() {
+                self.box_(cx, value_rect, alpha(hue, 0.18), alpha(hue, 0.4), 2.0);
             }
+            self.draw_label.color = rgba(if dragging.is_some() || over { p.text_hi } else { p.text });
+            self.draw_label.draw_walk_with_wrap(cx, Walk::abs_rect(value_rect), center, false, &value);
         }
-        let slot = Rect { pos: dvec2(at.x, at.y), size: dvec2(KNOB_W, d + 8.0) };
+        let slot = Rect { pos: dvec2(at.x, at.y), size: dvec2(KNOB_W, d + 10.0) };
         if let Some(driver) = driver {
             let tip = format!("Driven by {driver}");
             self.tip(slot, tip.clone());
@@ -304,20 +309,18 @@ impl ScoreEditor {
     /// An instrument's name as its picker: the engine, then what it plays,
     /// with a caret.
     fn pick_chip(&mut self, cx: &mut Cx2d, p: &Palette, at: DVec2, engine: &str, text: &str, max_w: f64, open: bool) -> Rect {
-        let ew = advance(&self.draw_caps, cx, &engine.to_uppercase()) + 6.0;
-        let mut label: String = text.to_string();
-        while label.chars().count() > 3 && advance(&self.draw_label, cx, &label) > max_w - 22.0 - ew {
-            label.pop();
-        }
-        if label.len() < text.len() {
-            label.push('…');
-        }
+        let engine = engine.to_uppercase();
+        let ew = advance(&self.draw_caps, cx, &engine) + 6.0;
+        let ew = if max_w - ew >= 60.0 { ew } else { 0.0 };
+        let (label, _) = fit_text(&self.draw_label, cx, text, max_w - 22.0 - ew);
         let w = advance(&self.draw_label, cx, &label) + 22.0 + ew;
         let rect = Rect { pos: at, size: dvec2(w, 16.0) };
         let under = self.mouse.is_some_and(|m| rect.contains(m));
         self.box_(cx, rect, rgba(if under || open { p.control_hover } else { p.control }), rgba(if open { p.accent } else { p.line }), 3.0);
         self.draw_caps.color = rgba(p.muted);
-        self.draw_caps.draw_abs(cx, dvec2(rect.pos.x + 6.0, rect.pos.y + 4.0), &engine.to_uppercase());
+        if ew > 0.0 {
+            self.draw_caps.draw_abs(cx, dvec2(rect.pos.x + 6.0, rect.pos.y + 4.0), &engine);
+        }
         self.draw_label.color = rgba(p.text);
         self.draw_label.draw_abs(cx, dvec2(rect.pos.x + 6.0 + ew, rect.pos.y + 2.5), &label);
         self.draw_caps.color = rgba(p.muted);
@@ -345,8 +348,8 @@ impl ScoreEditor {
     /// is, and the swing.
     fn paint_clock(&mut self, cx: &mut Cx2d, p: &Palette, lens: &Lens, body: Rect) -> bool {
         let LensKind::Clock { tempo, sig, beats_per_bar, tempo_follows } = &lens.kind else { return false };
-        let live = self.live.clone();
-        let beat = live.beat.max(0.0);
+        let playing = self.live.playing;
+        let beat = self.live.song_beat.max(0.0);
         let bar = (beat / beats_per_bar).floor();
         let in_bar = beat - bar * beats_per_bar;
         let node = lens.node.clone();
@@ -395,40 +398,43 @@ impl ScoreEditor {
         self.tip(t, "tap tempo: tap on the beat; from the second tap the tempo follows");
         // The bar and beat now.
         let readout = format!("bar {}  beat {}", bar as i64 + 1, in_bar.floor() as i64 + 1);
-        self.draw_label.color = rgba(if live.playing { p.text } else { p.muted });
+        self.draw_label.color = rgba(if playing { p.text } else { p.muted });
         self.draw_label.draw_abs(cx, dvec2(x, body.pos.y + body.size.y - 13.0), &readout);
         x += (s.size.x + t.size.x + 4.0).max(advance(&self.draw_label, cx, &readout)) + GAP;
         // The beats of the bar.
-        let n = (*beats_per_bar as usize).clamp(1, 16);
         let room = body.pos.x + body.size.x - x - KNOB_W - GAP;
-        let step = (room / n as f64).clamp(10.0, 22.0);
-        self.module_head(cx, p, "BEATS", x, body.pos.y, step * n as f64, body.size.y, false, "");
-        let ly = body.pos.y + HEAD + 8.0;
-        for i in 0..n {
-            let on = live.playing && in_bar.floor() as usize == i;
-            let color = if on { if i == 0 { rgba(p.led_down) } else { rgba(p.amber) } } else { rgba(p.edge_lo) };
-            let cxy = dvec2(x + i as f64 * step + 6.0, ly);
-            if on {
-                self.dot(cx, cxy, 8.0, alpha(if i == 0 { p.led_down } else { p.amber }, 0.25));
+        let n = (*beats_per_bar as usize).max(1);
+        // Keep the groove control accessible even when the signature is wide.
+        let step = (room / n as f64).min(22.0);
+        if step >= 12.0 {
+            self.module_head(cx, p, "BEATS", x, body.pos.y, room, body.size.y, false, "");
+            let ly = body.pos.y + HEAD + 8.0;
+            for i in 0..n {
+                let on = playing && in_bar.floor() as usize == i;
+                let color = if on { if i == 0 { rgba(p.led_down) } else { rgba(p.amber) } } else { rgba(p.edge_lo) };
+                let cxy = dvec2(x + i as f64 * step + 6.0, ly);
+                if on {
+                    self.dot(cx, cxy, 8.0, alpha(if i == 0 { p.led_down } else { p.amber }, 0.25));
+                }
+                self.dot(cx, cxy, if i == 0 { 5.5 } else { 4.5 }, color);
+                let num = (i + 1).to_string();
+                self.draw_caps.color = rgba(if on { p.text } else { p.dim });
+                let tw = advance(&self.draw_caps, cx, &num);
+                self.draw_caps.draw_abs(cx, dvec2(cxy.x - tw * 0.5, ly + 9.0), &num);
             }
-            self.dot(cx, cxy, if i == 0 { 5.5 } else { 4.5 }, color);
-            let num = (i + 1).to_string();
-            self.draw_caps.color = rgba(if on { p.text } else { p.dim });
-            let tw = advance(&self.draw_caps, cx, &num);
-            self.draw_caps.draw_abs(cx, dvec2(cxy.x - tw * 0.5, ly + 9.0), &num);
         }
-        if let Some(section) = &live.section {
+        if let Some(section) = self.live.section.as_ref().filter(|_| room > 0.0) {
+            let (label, _) = fit_text(&self.draw_label, cx, section, room);
             self.draw_label.color = rgba(p.secondary);
-            self.draw_label.draw_abs(cx, dvec2(x, body.pos.y + body.size.y - 13.0), &format!("section {section}"));
+            self.draw_label.draw_abs(cx, dvec2(x, body.pos.y + body.size.y - 13.0), &label);
         }
-        x += step * n as f64 + GAP;
         // The swing.
         if let Some(swing) = lens.knobs.first() {
             let kx = (body.pos.x + body.size.x - KNOB_W).max(x);
             self.module_head(cx, p, "GROOVE", kx, body.pos.y, KNOB_W, body.size.y, false, "");
             self.paint_knob(cx, p, &node, lens.hue, swing, dvec2(kx, body.pos.y + HEAD), body.size.y - HEAD, &lens.knobs);
         }
-        live.playing
+        playing
     }
 
     /// A loop: its steps (or its roll) across the card, its length, its

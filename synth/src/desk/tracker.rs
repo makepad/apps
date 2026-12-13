@@ -3,7 +3,7 @@
 //! waveform, mix and instrument. One model and one layout in (time,
 //! channel) space; the orientation is the transform to the screen:
 //! - vertical (the default): time flows down, channels are columns; while
-//!   it plays the rows glide under the playhead fixed at the centre;
+//!   it plays the rows glide under the playhead once it reaches the centre;
 //! - horizontal: time to the right, channels are tracks; the play line
 //!   moves across and the view pages when it reaches an edge.
 //!
@@ -28,6 +28,7 @@ use super::tracker_model::{self as tm, Channel, EvKind, Form, Src, TrackModel, V
 use makepad_edit_values::{Change, Edit, Splice};
 use makepad_score_live::node::Slot;
 use makepad_score_player::Meters;
+use makepad_synth_panel::dsp::Ballistics;
 use makepad_widgets::badge::advance;
 use makepad_widgets::*;
 use std::collections::HashMap;
@@ -59,15 +60,15 @@ script_mod! {
                 sdf.circle(c.x, c.y, r - 4.5)
                 sdf.fill(self.body)
                 sdf.arc_round_caps(c.x, c.y, r - 1.5, a0, a0 + span, 2.4)
-                sdf.fill(self.body * vec4(1.6, 1.6, 1.6, 1.0))
+                sdf.fill(mix(self.body, self.fill, 0.24))
                 let from = mix(0.0, 0.5, self.bipolar)
                 let lo = min(from, self.value)
                 let hi = max(from, self.value)
                 sdf.arc_round_caps(c.x, c.y, r - 1.5, a0 + span * lo, a0 + span * max(hi, lo + 0.001), 2.4)
                 sdf.fill(self.fill)
                 let a = a0 + span * self.value
-                sdf.move_to(c.x + cos(a) * (r * 0.15), c.y + sin(a) * (r * 0.15))
-                sdf.line_to(c.x + cos(a) * (r - 6.0), c.y + sin(a) * (r - 6.0))
+                sdf.move_to(c.x, c.y)
+                sdf.line_to(c.x + cos(a) * (r - 3.8), c.y + sin(a) * (r - 3.8))
                 sdf.stroke(vec4(0.95, 0.95, 0.95, 1.0), 1.6)
                 return sdf.result
             }
@@ -99,12 +100,12 @@ script_mod! {
         width: Fill height: Fill
         draw_bg +: {color: stage.wave_bg}
         draw_rect +: {color: stage.wave_rim}
-        draw_cell +: {color: stage.wave_ink text_style: theme.font_code{font_size: 8}}
-        draw_text +: {color: stage.wave_label text_style: theme.font_regular{font_size: 7.5}}
-        draw_bold +: {color: stage.glass_ink text_style: theme.font_bold{font_size: 8}}
+        draw_cell +: {ink_centered: true max_lines: 1 text_overflow: TextOverflow.Ellipsis color: stage.wave_ink text_style: theme.font_code{font_size: 8}}
+        draw_text +: {ink_centered: true max_lines: 1 text_overflow: TextOverflow.Ellipsis color: stage.wave_label text_style: theme.font_regular{font_size: 7.5}}
+        draw_bold +: {ink_centered: true max_lines: 1 text_overflow: TextOverflow.Ellipsis color: stage.glass_ink text_style: theme.font_bold{font_size: 9}}
         pop_rect +: {color: stage.menu}
-        pop_text +: {color: stage.text text_style: theme.font_regular{font_size: 8.5}}
-        pop_bold +: {color: stage.text_hi text_style: theme.font_bold{font_size: 8.5}}
+        pop_text +: {ink_centered: true max_lines: 1 text_overflow: TextOverflow.Ellipsis color: stage.text text_style: theme.font_regular{font_size: 8.5}}
+        pop_bold +: {ink_centered: true max_lines: 1 text_overflow: TextOverflow.Ellipsis color: stage.text_hi text_style: theme.font_bold{font_size: 8.5}}
     }
 }
 
@@ -287,7 +288,7 @@ const CHORDS: [(&str, &[f32]); 6] = [("note", &[0.0]), ("maj", &[0.0, 4.0, 7.0])
 /// The colours a track can take: (atom, palette entry).
 const COLORS: [&str; 8] = ["red", "amber", "green", "teal", "blue", "violet", "pink", "grey"];
 
-const TOOLBAR: f64 = 26.0;
+const TOOL: f64 = 20.0;
 const HEAD_V: f64 = 104.0;
 const HEAD_H: f64 = 264.0;
 const RULER_V: f64 = 44.0;
@@ -368,11 +369,11 @@ impl ProbeView {
 }
 /// A header knob's size, and how far a drag turns it end to end.
 const KNOB: f64 = 24.0;
-const KNOB_DRAG: f64 = 150.0;
+const KNOB_DRAG: f64 = 200.0;
 /// A send's dial, the cell it sits in (with its name under it), how many a
 /// vertical header's row holds and a horizontal header's column.
 const SEND_KNOB: f64 = 18.0;
-const SEND_W: f64 = 24.0;
+const SEND_W: f64 = 34.0;
 const SEND_H: f64 = 30.0;
 const SENDS_PER_ROW: usize = 5;
 const SENDS_PER_COL: usize = 2;
@@ -440,13 +441,16 @@ pub struct ScoreTracker {
     /// The channel axis's length the layout was made for.
     #[rust]
     laid_view: f64,
-    /// The time axis placed once (the start at the centre).
+    /// The time axis placed once around the cursor.
     #[rust]
     placed: bool,
     #[rust]
     scroll_t: f64,
     #[rust]
     scroll_c: f64,
+    /// When mixer strips would take the whole grid, they scroll along the time axis.
+    #[rust]
+    head_scroll: f64,
     /// Where the time axis eases to (stopped: the cursor kept in view).
     #[rust]
     target_t: Option<f64>,
@@ -539,8 +543,14 @@ fn level_text(amp: f32) -> String {
     format!("{:.0}%", amp * 100.0)
 }
 
-fn pan_text(pan: f32) -> String {
-    format!("{pan:.2}")
+fn write_pan(text: &mut String, pan: f32) {
+    use std::fmt::Write;
+    let percent = (pan * 100.0).round() as i32;
+    if percent == 0 {
+        text.push_str("C");
+    } else {
+        let _ = write!(text, "{}{}", if percent < 0 { 'L' } else { 'R' }, percent.abs());
+    }
 }
 
 /// The two piano rows: a key's semitone from the octave's C.
@@ -590,7 +600,11 @@ impl ScoreTracker {
                 self.reset_hist();
             }
             self.rebuild_labels();
-            self.readouts = self.model.channels.iter().map(|c| [level_text(c.amp), pan_text(c.pan)]).collect();
+            self.readouts = self.model.channels.iter().map(|c| {
+                let mut pan = String::new();
+                write_pan(&mut pan, c.pan);
+                [level_text(c.amp), pan]
+            }).collect();
             let n = self.model.channels.len();
             self.cursor.ch = self.cursor.ch.min(n.saturating_sub(1));
             self.cursor.row = self.cursor.row.clamp(0, self.rows().saturating_sub(1).max(0));
@@ -789,15 +803,16 @@ impl ScoreTracker {
     fn head_rect(&self, i: usize) -> Rect {
         let g = self.geo[i];
         if self.vertical() {
-            Rect { pos: dvec2(self.grid.pos.x + g.c0 - self.scroll_c, self.heads.pos.y), size: dvec2(g.size, self.heads.size.y) }
+            Rect { pos: dvec2(self.grid.pos.x + g.c0 - self.scroll_c, self.heads.pos.y - self.head_scroll), size: dvec2(g.size, self.head_v()) }
         } else {
-            Rect { pos: dvec2(self.heads.pos.x, self.grid.pos.y + g.c0 - self.scroll_c), size: dvec2(self.heads.size.x, g.size) }
+            Rect { pos: dvec2(self.heads.pos.x - self.head_scroll, self.grid.pos.y + g.c0 - self.scroll_c), size: dvec2(self.head_h(), g.size) }
         }
     }
 
     /// The channel at content c.
     fn channel_at(&self, c: f64) -> Option<usize> {
-        self.geo.iter().position(|g| c >= g.c0 && c < g.c0 + g.size)
+        let ch = self.geo.partition_point(|g| g.c0 + g.size <= c);
+        self.geo.get(ch).filter(|g| c >= g.c0).map(|_| ch)
     }
 
     /// A pitch's c within its channel (the roll).
@@ -1003,14 +1018,11 @@ impl ScoreTracker {
     /// playhead at its centre, the horizontal one pages; stopped, it eases
     /// to keep the cursor in view.
     fn scroll_frame(&mut self, cx: &mut Cx2d) {
-        let row_px = self.row_px();
         let view = self.view_t();
-        let px_beat = row_px * self.lpb as f64;
         // The view holds still under a hand on the ruler (it would run off
         // following a playhead that follows the hand).
         let on_ruler = matches!(self.drag, Some(Drag::Scrub { .. } | Drag::LoopEdge { .. } | Drag::Ruler { .. }));
-        if let (true, Some(song), true, false) = (self.live.playing, self.song, self.follow, on_ruler) {
-            let play_t = (song + self.unfold) * px_beat;
+        if let (true, Some(play_t), true, false) = (self.live.playing, self.play_time(), self.follow, on_ruler) {
             if self.vertical() {
                 self.scroll_t = play_t - view * 0.5;
                 self.target_t = None;
@@ -1023,6 +1035,7 @@ impl ScoreTracker {
             }
         }
         if let Some(target) = self.target_t {
+            let target = self.bounded_time(target);
             let d = target - self.scroll_t;
             if d.abs() < 0.5 {
                 self.scroll_t = target;
@@ -1528,6 +1541,33 @@ fn put(d: &mut DrawText, cx: &mut Cx2d, pos: Vec2d, s: &str, c: Vec4f) {
     }
 }
 
+/// Keep the caption's ink centred as the typeface changes. A long instrument
+/// or section name elides within its own cell, including proportional text.
+fn put_in(d: &mut DrawText, cx: &mut Cx2d, r: Rect, s: &str, c: Vec4f, x: f64) {
+    if s.is_empty() || r.size.x <= 0.0 {
+        return;
+    }
+    let scale = d.font_scale as f64;
+    let line = d.layout(cx, 0.0, 0.0, Some((r.size.x / scale) as f32), false, Align::default(), s);
+    let width = line.size_in_lpxs.width as f64 * scale;
+    let height = line.size_in_lpxs.height as f64 * scale;
+    let pos = r.pos + dvec2((r.size.x - width) * x, (r.size.y - height) * 0.5);
+    d.color = c;
+    d.draw_walk_laidout(cx, Walk::fixed(width, height).with_abs_pos(pos), &line);
+}
+
+/// Keep both buttons of a stepper with their label.
+fn toolbar_group(r: Rect, at: &mut Vec2d, width: f64) -> Rect {
+    let left = r.pos.x + 8.0;
+    if at.x > left && at.x + width > r.pos.x + r.size.x - 8.0 {
+        at.x = left;
+        at.y += TOOL + 5.0;
+    }
+    let group = Rect { pos: *at, size: dvec2(width, TOOL) };
+    at.x += width + 8.0;
+    group
+}
+
 /// `s` cut to `n` characters (no allocation).
 fn first_chars(s: &str, n: usize) -> &str {
     match s.char_indices().nth(n) {
@@ -1544,7 +1584,7 @@ struct HeadRects {
     mute: Rect,
     solo: Rect,
     view: Rect,
-    tag: Vec2d,
+    tag: Rect,
     /// The knobs, and where their name and value read.
     level: Rect,
     pan: Rect,
@@ -1561,17 +1601,16 @@ fn sends_w(sends: usize) -> f64 {
     }
 }
 
-/// Where send dial `k` of `sends` sits in header `r`.
+/// The send's whole cell, including the name, turns its dial.
 fn send_rect(r: Rect, vertical: bool, sends: usize, k: usize) -> Rect {
-    let size = dvec2(SEND_KNOB, SEND_KNOB);
     if vertical {
-        let cell = (r.size.x - 12.0) / SENDS_PER_ROW as f64;
+        let cell = (r.size.x - 12.0) / sends.min(SENDS_PER_ROW) as f64;
         let (col, row) = (k % SENDS_PER_ROW, k / SENDS_PER_ROW);
-        Rect { pos: r.pos + dvec2(6.0 + col as f64 * cell, HEAD_V - 2.0 + row as f64 * SEND_H), size }
+        Rect { pos: r.pos + dvec2(6.0 + col as f64 * cell, HEAD_V - 2.0 + row as f64 * SEND_H), size: dvec2(cell, SEND_H) }
     } else {
         let (col, row) = (k / SENDS_PER_COL, k % SENDS_PER_COL);
         let x0 = r.pos.x + r.size.x - sends_w(sends);
-        Rect { pos: dvec2(x0 + col as f64 * SEND_W, r.pos.y + 2.0 + row as f64 * SEND_H), size }
+        Rect { pos: dvec2(x0 + col as f64 * SEND_W, r.pos.y + 2.0 + row as f64 * SEND_H), size: dvec2(SEND_W, SEND_H) }
     }
 }
 
@@ -1586,7 +1625,7 @@ fn head_rects(r: Rect, vertical: bool, sends: usize) -> HeadRects {
             mute: rr(x + 7.0, y + 35.0, 17.0, 15.0),
             solo: rr(x + 27.0, y + 35.0, 17.0, 15.0),
             view: rr(x + 47.0, y + 35.0, 30.0, 15.0),
-            tag: dvec2(x + 81.0, y + 37.0),
+            tag: rr(x + 82.0, y + 35.0, w - 88.0, 15.0),
             wave: rr(x + 5.0, y + 53.0, w - 10.0, 20.0),
             level: rr(x + 6.0, y + 76.0, KNOB, KNOB),
             pan: rr(x + 6.0 + (w - 12.0) * 0.5, y + 76.0, KNOB, KNOB),
@@ -1602,7 +1641,7 @@ fn head_rects(r: Rect, vertical: bool, sends: usize) -> HeadRects {
             mute: rr(x + 8.0, y + 35.0, 17.0, 15.0),
             solo: rr(x + 28.0, y + 35.0, 17.0, 15.0),
             view: rr(x + 48.0, y + 35.0, 30.0, 15.0),
-            tag: dvec2(x + 82.0, y + 37.0),
+            tag: rr(x + 83.0, y + 35.0, 51.0, 15.0),
             wave: rr(right, y + 4.0, w - 148.0, (h - KNOB - 10.0).max(8.0)),
             level: rr(right, y + h - KNOB - 3.0, KNOB, KNOB),
             pan: rr(right + (w - 148.0) * 0.5, y + h - KNOB - 3.0, KNOB, KNOB),
@@ -1636,41 +1675,58 @@ impl ScoreTracker {
         })
     }
 
-    fn regions(&mut self, rect: Rect) {
-        let (x, y, w, h) = (rect.pos.x, rect.pos.y, rect.size.x, rect.size.y);
+    fn head_overflow(&self) -> f64 {
+        if self.vertical() { self.head_v() - self.heads.size.y } else { self.head_h() - self.heads.size.x }
+    }
+
+    fn regions(&mut self, rect: Rect, toolbar: f64) {
+        let (x, y, w, h) = (rect.pos.x, rect.pos.y + toolbar, rect.size.x, rect.size.y - toolbar);
         let r = |x: f64, y: f64, w: f64, h: f64| Rect { pos: dvec2(x, y), size: dvec2(w.max(0.0), h.max(0.0)) };
+        // Leave room for notes even when the sends alone fill the pane.
+        let space = if self.vertical() { h } else { w };
+        let room = (space - (self.row_px() * 3.0).min(space * 0.5)).max(0.0);
         if self.vertical() {
-            let head = self.head_v();
-            self.heads = r(x + RULER_V, y + TOOLBAR, w - RULER_V, head);
-            self.ruler = r(x, y + TOOLBAR + head, RULER_V, h - TOOLBAR - head);
-            self.grid = r(x + RULER_V, y + TOOLBAR + head, w - RULER_V, h - TOOLBAR - head);
+            let head = self.head_v().min(room);
+            self.heads = r(x + RULER_V, y, w - RULER_V, head);
+            self.ruler = r(x, y + head, RULER_V, h - head);
+            self.grid = r(x + RULER_V, y + head, w - RULER_V, h - head);
         } else {
-            let head = self.head_h();
-            self.ruler = r(x + head, y + TOOLBAR, w - head, RULER_H);
-            self.heads = r(x, y + TOOLBAR + RULER_H, head, h - TOOLBAR - RULER_H);
-            self.grid = r(x + head, y + TOOLBAR + RULER_H, w - head, h - TOOLBAR - RULER_H);
+            let head = self.head_h().min(room);
+            self.ruler = r(x + head, y, w - head, RULER_H);
+            self.heads = r(x, y + RULER_H, head, h - RULER_H);
+            self.grid = r(x + head, y + RULER_H, w - head, h - RULER_H);
         }
+        self.head_scroll = self.head_scroll.clamp(0.0, self.head_overflow());
+    }
+
+    fn bounded_time(&self, t: f64) -> f64 {
+        if self.model.cycle {
+            return t;
+        }
+        // A finite arrangement has no pre-roll. Let the playhead travel
+        // from the first row to the centre before the rows start moving.
+        if self.vertical() && self.live.playing && self.live.looping.is_some() {
+            return t.max(0.0);
+        }
+        let end = (self.rows() as f64 * self.row_px() - self.view_t()).max(0.0);
+        t.clamp(0.0, end)
     }
 
     fn clamp_scroll(&mut self) {
-        let max_c = (self.total_c - self.view_c()).max(0.0);
-        self.scroll_c = self.scroll_c.clamp(0.0, max_c);
-        if self.live.playing && self.follow {
-            return;
-        }
-        let len = self.rows() as f64 * self.row_px();
-        let view = self.view_t();
-        let (lo, hi) = if self.vertical() { (-view * 0.5, (len - view * 0.5).max(-view * 0.5)) } else { (0.0, (len - view * 0.8).max(0.0)) };
-        if !self.model.cycle {
-            self.scroll_t = self.scroll_t.clamp(lo, hi);
-        }
+        self.scroll_c = self.scroll_c.clamp(0.0, (self.total_c - self.view_c()).max(0.0));
+        self.scroll_t = self.bounded_time(self.scroll_t);
     }
 
     fn visible_channels(&self) -> std::ops::Range<usize> {
         let (a, b) = (self.scroll_c, self.scroll_c + self.view_c());
-        let first = self.geo.iter().position(|g| g.c0 + g.size > a).unwrap_or(self.geo.len());
-        let last = self.geo.iter().rposition(|g| g.c0 < b).map_or(first, |i| i + 1);
-        first..last.max(first)
+        self.geo.partition_point(|g| g.c0 + g.size <= a)..self.geo.partition_point(|g| g.c0 < b)
+    }
+
+    /// The playhead in the grid's time coordinates, also used by the ruler.
+    fn play_time(&self) -> Option<f64> {
+        let song = self.song?;
+        let beat = if self.vertical() { song + self.unfold } else if self.model.cycle { song.rem_euclid(self.model.song_len.max(self.model.bar)) } else { song };
+        Some(beat * self.row_px() * self.lpb as f64)
     }
 
     fn draw_grid(&mut self, cx: &mut Cx2d, p: &makepad_look::palette::Palette) {
@@ -1721,6 +1777,7 @@ impl ScoreTracker {
         let sel = self.sel;
         let cursor = self.cursor;
         let focused = cx.has_key_focus(self.area);
+        let play = self.play_time();
         for r in first..=last {
             let t0 = r as f64 * row_px;
             let Some(song) = self.content_beat(r) else {
@@ -1738,6 +1795,13 @@ impl ScoreTracker {
             if home % bar_rows == 0 || starts_pattern {
                 let line = self.tc(t0, t0 + 1.0, 0.0, total_c);
                 fill(&mut self.draw_rect, cx, line, rgba(if starts_pattern { p.accent } else { p.wave_grid }, if starts_pattern { 0.6 } else { 1.0 }));
+            }
+            // A band behind the notes leaves the full character height clear.
+            // The ruler continues to show the exact position between steps.
+            if vertical && play.is_some_and(|t| t >= t0 && t < t0 + row_px) {
+                let row = self.tc(t0, t0 + row_px, 0.0, total_c);
+                fill(&mut self.draw_rect, cx, row, rgba(p.accent, if self.live.playing { 0.18 } else { 0.07 }));
+                fill(&mut self.draw_rect, cx, Rect { size: dvec2(row.size.x, 1.0), ..row }, rgba(p.accent, if self.live.playing { 0.95 } else { 0.45 }));
             }
             if let Some(s) = sel.filter(|s| home >= s.r0 && home <= s.r1) {
                 if let (Some(a), Some(b)) = (self.geo.get(s.c0), self.geo.get(s.c1)) {
@@ -1770,7 +1834,8 @@ impl ScoreTracker {
                         }
                         put(&mut self.draw_text, cx, at, "rests in", rgba(p.wave_label, 0.8));
                         if let Some((pi, _)) = pattern {
-                            put(&mut self.draw_text, cx, at + dvec2(40.0, 0.0), &self.model.patterns[pi].name, rgba(p.wave_label, 0.8));
+                            let cell = Rect { pos: at + dvec2(40.0, -2.0), size: dvec2(rest.size.x - 48.0, row_px) };
+                            put_in(&mut self.draw_text, cx, cell, &self.model.patterns[pi].name, rgba(p.wave_label, 0.8), 0.0);
                         }
                     }
                 }
@@ -1928,9 +1993,7 @@ impl ScoreTracker {
                 fill(&mut self.draw_rect, cx, r, rgba(p.amber, 0.7));
             }
         }
-        if let Some(song) = self.song {
-            let u = if vertical { song + self.unfold } else if self.model.cycle { song.rem_euclid(self.model.song_len.max(self.model.bar)) } else { song };
-            let t = u * px_beat;
+        if let Some(t) = play.filter(|_| !vertical) {
             let r = self.tc(t, t + 2.0, 0.0, total_c.max(self.view_c() + self.scroll_c));
             fill(&mut self.draw_rect, cx, r, rgba(p.accent, if self.live.playing { 0.95 } else { 0.5 }));
         }
@@ -1946,42 +2009,58 @@ impl ScoreTracker {
         let first = (self.scroll_t / row_px).floor() as i64;
         let last = ((self.scroll_t + self.view_t()) / row_px).ceil() as i64;
         let vertical = self.vertical();
-        let every = if vertical { 1 } else { lpb.max(1) };
+        let bar_rows = (self.model.bar * lpb as f64).round().max(1.0) as i64;
+        let mut next_x = f64::NEG_INFINITY;
         for r in first..=last {
             let Some(home) = self.home_row(r) else { continue };
-            if home % every != 0 {
+            let beat = home % lpb == 0;
+            if !vertical && !beat {
                 continue;
             }
             let t = r as f64 * row_px - self.scroll_t;
-            let pos = if vertical { dvec2(ruler.pos.x + 4.0, self.grid.pos.y + t + 2.0) } else { dvec2(self.grid.pos.x + t + 2.0, ruler.pos.y + 3.0) };
-            let beat = home % lpb == 0;
-            if let Some(label) = self.labels.get(home as usize) {
-                put(&mut self.draw_cell, cx, pos, label, rgba(if beat { p.wave_ink } else { p.wave_label }, if beat { 1.0 } else { 0.7 }));
-            }
-            // A section's name where it starts.
-            if !self.model.cycle && !vertical {
-                let song = home as f64 / lpb as f64;
-                if let Some((pi, s)) = self.pattern_at(song) {
-                    if (s - song).abs() < 1e-9 {
-                        let name = &self.model.patterns[pi].name;
-                        put(&mut self.draw_bold, cx, pos + dvec2(28.0, 0.0), name, rgba(p.accent, 1.0));
-                    }
+            let song = home as f64 / lpb as f64;
+            let section = if !self.model.cycle && beat {
+                self.pattern_at(song).filter(|(_, s)| (*s - song).abs() < 1e-9).map(|(i, _)| &self.model.patterns[i])
+            } else {
+                None
+            };
+            let label = self.labels.get(home as usize).map_or("", String::as_str);
+            if vertical {
+                let row = Rect { pos: dvec2(ruler.pos.x, self.grid.pos.y + t), size: dvec2(ruler.size.x, row_px) };
+                if section.is_some() {
+                    fill(&mut self.draw_rect, cx, Rect { size: dvec2(3.0, row_px), ..row }, rgba(p.accent, 1.0));
                 }
-            } else if !self.model.cycle && vertical && beat {
-                let song = home as f64 / lpb as f64;
-                if let Some((pi, s)) = self.pattern_at(song) {
-                    if (s - song).abs() < 1e-9 {
-                        let name = first_chars(&self.model.patterns[pi].name, 5);
-                        let r = Rect { pos: dvec2(ruler.pos.x, self.grid.pos.y + t), size: dvec2(3.0, row_px) };
-                        fill(&mut self.draw_rect, cx, r, rgba(p.accent, 1.0));
-                        let _ = name;
+                let ink = if home % bar_rows == 0 { p.wave_ink } else if beat { p.wave_label } else { p.wave_muted };
+                let cell = Rect { pos: row.pos + dvec2(4.0, 0.0), size: dvec2(row.size.x - 11.0, row_px) };
+                put_in(&mut self.draw_cell, cx, cell, label, rgba(ink, 1.0), 0.0);
+            } else {
+                // A section takes precedence over beat labels. At low resolutions
+                // skip intermediate labels, keeping the bar divisions legible.
+                let x = self.grid.pos.x + t;
+                let bar = home % bar_rows == 0;
+                let tick = Rect { pos: dvec2(x, ruler.pos.y + if bar { 0.0 } else { 12.0 }), size: dvec2(1.0, if bar { RULER_H } else { RULER_H - 12.0 }) };
+                fill(&mut self.draw_rect, cx, tick, rgba(if bar { p.wave_bar } else { p.wave_grid }, 1.0));
+                if let Some(section) = section {
+                    let width = section.len.min(self.model.bar) * row_px * lpb as f64;
+                    let band = Rect { pos: dvec2(x, ruler.pos.y), size: dvec2(width, RULER_H) };
+                    fill(&mut self.draw_rect, cx, band, rgba(p.accent, 0.16));
+                    let name = Rect { pos: band.pos + dvec2(4.0, 0.0), size: dvec2(width - 8.0, RULER_H) };
+                    put_in(&mut self.draw_bold, cx, name, &section.name, rgba(p.wave_ink, 1.0), 0.0);
+                    next_x = x + width;
+                } else if x >= next_x {
+                    let width = self.cw * label.len() as f64 + 8.0;
+                    let left = (bar_rows - home % bar_rows) as f64 * row_px;
+                    if width <= left {
+                        let cell = Rect { pos: dvec2(x + 4.0, ruler.pos.y), size: dvec2(width, RULER_H) };
+                        put_in(&mut self.draw_cell, cx, cell, label, rgba(if bar { p.wave_ink } else { p.wave_label }, 1.0), 0.0);
+                        next_x = x + width;
                     }
                 }
             }
         }
-        // The fixed time position: the view's centre (vertical).
-        if vertical {
-            let y = self.grid.pos.y + self.view_t() * 0.5;
+        if let Some(t) = self.play_time().filter(|_| vertical) {
+            let y = self.grid.pos.y + t - self.scroll_t;
+            let y = if y >= self.grid.pos.y { y.max(self.grid.pos.y + 5.0) } else { y };
             let mark = Rect { pos: dvec2(ruler.pos.x + ruler.size.x - 7.0, y - 5.0), size: dvec2(7.0, 10.0) };
             block(&mut self.draw_block, cx, mark, 2.0, rgba(p.accent, 1.0), rgba(p.accent, 0.0), 0.0, 0.0);
         }
@@ -1990,12 +2069,31 @@ impl ScoreTracker {
 
     fn draw_heads(&mut self, cx: &mut Cx2d, p: &makepad_look::palette::Palette) {
         let heads = self.heads;
-        fill(&mut self.draw_rect, cx, heads, rgba(p.panel, 1.0));
-        cx.push_clip_rect(heads);
         let vertical = self.vertical();
         let sends = self.model.fx.len();
+        if vertical {
+            let gutter = Rect { pos: dvec2(self.rect.pos.x, heads.pos.y), size: dvec2(RULER_V, heads.size.y) };
+            cx.push_clip_rect(gutter);
+            let section = |y| Rect { pos: gutter.pos + dvec2(0.0, y - self.head_scroll), size: dvec2(RULER_V, KNOB) };
+            put_in(&mut self.draw_text, cx, section(76.0), "Mix", rgba(p.muted, 1.0), 0.5);
+            if sends != 0 {
+                put_in(&mut self.draw_text, cx, section(HEAD_V), "Sends", rgba(p.muted, 1.0), 0.5);
+            }
+            cx.pop_clip_rect();
+        }
+        if self.head_overflow() > 0.0 {
+            let thumb = if vertical {
+                let fraction = heads.size.y / self.head_v();
+                Rect { pos: heads.pos + dvec2(-4.0, self.head_scroll * fraction), size: dvec2(3.0, heads.size.y * fraction) }
+            } else {
+                let fraction = heads.size.x / self.head_h();
+                Rect { pos: heads.pos + dvec2(self.head_scroll * fraction, -4.0), size: dvec2(heads.size.x * fraction, 3.0) }
+            };
+            fill(&mut self.draw_rect, cx, thumb, rgba(p.secondary, 0.7));
+        }
+        cx.push_clip_rect(heads);
         let any_solo = self.model.channels.iter().any(|c| c.solo);
-        let meters = self.meters.clone();
+        let hover = self.hover.and_then(|pos| self.head_hit(pos));
         let cw = self.cw;
         let wave_from = self.content_beat(self.cursor.row).unwrap_or(0.0);
         for ch in self.visible_channels() {
@@ -2007,32 +2105,30 @@ impl ScoreTracker {
             let live_dim = c.mute || (any_solo && !c.solo);
             let bg = Rect { pos: r.pos + dvec2(1.0, 1.0), size: r.size - dvec2(2.0, 2.0) };
             let picked = ch == self.cursor.ch;
-            block(&mut self.draw_block, cx, bg, 0.0, rgba(if picked { p.control_hover } else { p.control }, 1.0), rgba(if picked { p.accent } else { p.line_faint }, 1.0), 1.0, 3.0);
+            let hot = |hit| hover == Some((ch, hit));
+            let surface = if picked { p.control_hover } else if hot(HeadHit::Name) { p.control } else { p.raised };
+            block(&mut self.draw_block, cx, bg, 0.0, rgba(surface, 1.0), rgba(if picked { p.accent } else { p.line_faint }, 1.0), 1.0, 3.0);
             let strip = if vertical { Rect { pos: bg.pos, size: dvec2(bg.size.x, 3.0) } } else { Rect { pos: bg.pos, size: dvec2(3.0, bg.size.y) } };
             fill(&mut self.draw_rect, cx, strip, rgba(col, 1.0));
-            let n = ((h.name.size.x / (cw * 1.15)).floor() as usize).max(1);
-            put(&mut self.draw_bold, cx, h.name.pos, first_chars(&c.label, n), rgba(p.text_hi, if live_dim { 0.5 } else { 1.0 }));
+            put_in(&mut self.draw_bold, cx, h.name, &c.label, rgba(p.text_hi, if live_dim { 0.5 } else { 1.0 }), 0.0);
             // The settings: three dots.
             for k in 0..3 {
                 let d = Rect { pos: h.gear.pos + dvec2(2.0 + k as f64 * 4.5, 6.0), size: dvec2(3.0, 3.0) };
-                block(&mut self.draw_block, cx, d, 0.0, rgba(p.label, 1.0), rgba(p.label, 0.0), 0.0, 1.5);
+                block(&mut self.draw_block, cx, d, 0.0, rgba(if hot(HeadHit::Gear) { p.accent } else { p.label }, 1.0), rgba(p.label, 0.0), 0.0, 1.5);
             }
-            let n = ((h.inst.size.x / (cw * 1.05)).floor() as usize).max(1);
-            put(&mut self.draw_text, cx, h.inst.pos, first_chars(&c.inst_text, n), rgba(p.secondary, 1.0));
-            for (r, on, text, lit) in [(h.mute, c.mute, "M", p.amber), (h.solo, c.solo, "S", p.accent)] {
-                block(&mut self.draw_block, cx, r, 0.0, rgba(if on { lit } else { p.well }, if on { 0.9 } else { 1.0 }), rgba(p.line, 1.0), 1.0, 2.0);
-                put(&mut self.draw_cell, cx, r.pos + dvec2(5.0, 2.0), text, rgba(if on { p.bg } else { p.label }, 1.0));
+            put_in(&mut self.draw_text, cx, h.inst, &c.inst_text, rgba(if hot(HeadHit::Inst) { p.accent } else { p.secondary }, 1.0), 0.0);
+            let mode = if view == View::Roll { "ROLL" } else { "TRK" };
+            for (r, hit, on, text, lit) in [(h.mute, HeadHit::Mute, c.mute, "M", p.amber), (h.solo, HeadHit::Solo, c.solo, "S", p.teal), (h.view, HeadHit::View, false, mode, col)] {
+                let face = if on { lit } else if hot(hit) { p.edge_lo } else { p.well };
+                block(&mut self.draw_block, cx, r, 0.0, rgba(face, 1.0), rgba(if hot(hit) { lit } else { p.line }, 1.0), 1.0, 3.0);
+                put_in(&mut self.draw_cell, cx, r, text, rgba(if on { p.bg } else { p.label }, 1.0), 0.5);
             }
-            block(&mut self.draw_block, cx, h.view, 0.0, rgba(p.well, 1.0), rgba(p.line, 1.0), 1.0, 2.0);
-            put(&mut self.draw_cell, cx, h.view.pos + dvec2(3.0, 2.0), if view == View::Roll { "ROLL" } else { "TRK" }, rgba(p.label, 1.0));
             let tag = match c.form {
                 Form::Hits { .. } => "hits",
                 Form::Notes { .. } => "notes",
                 Form::Fixed(_) => "code",
             };
-            if h.tag.x + cw * 4.0 < r.pos.x + r.size.x {
-                put(&mut self.draw_text, cx, h.tag, tag, rgba(if c.form.editable() { p.muted } else { p.amber }, 1.0));
-            }
+            put_in(&mut self.draw_text, cx, h.tag, tag, rgba(if c.form.editable() { p.secondary } else { p.amber }, 1.0), 0.0);
             // Level and pan: knobs as the lenses have them, the meter a ring
             // round the level, each named with its value.
             let amp = match &self.drag {
@@ -2043,12 +2139,17 @@ impl ScoreTracker {
                 Some(Drag::Fader { ch: d, field: "pan", value, .. }) if *d == ch => *value,
                 _ => c.pan,
             };
-            let peak = meters.as_ref().and_then(|m| m.level(c.key)).map_or(0.0, |l| l.0);
-            let ring = rgba(if peak > 0.99 { p.danger } else { p.text_hi }, 0.85);
-            knob(&mut self.draw_block, cx, h.level, (amp / 2.0).clamp(0.0, 1.0), if c.mute { 0.0 } else { peak }, false, rgba(col, 1.0), ring, rgba(p.well, 1.0));
-            knob(&mut self.draw_block, cx, h.pan, ((pan + 1.0) / 2.0).clamp(0.0, 1.0), 0.0, true, rgba(col, 1.0), ring, rgba(p.well, 1.0));
-            put(&mut self.draw_text, cx, h.level_text, "LEVEL", rgba(p.secondary, 1.0));
-            put(&mut self.draw_text, cx, h.pan_text, "PAN", rgba(p.secondary, 1.0));
+            let peak = if self.live.playing && !live_dim {
+                self.meters.as_ref().and_then(|m| m.level(c.key)).map_or(0.0, |l| l.0)
+            } else { 0.0 };
+            let ring = rgba(if peak >= 1.0 { p.danger } else if peak >= 0.5 { p.amber } else { p.wave_glow }, 1.0);
+            let level_hot = hot(HeadHit::Level) || matches!(self.drag, Some(Drag::Fader { ch: d, field: "amp", .. }) if d == ch);
+            let pan_hot = hot(HeadHit::Pan) || matches!(self.drag, Some(Drag::Fader { ch: d, field: "pan", .. }) if d == ch);
+            let ink = |active| rgba(if active { p.text_hi } else { col }, 1.0);
+            knob(&mut self.draw_block, cx, h.level, (amp / 2.0).clamp(0.0, 1.0), Ballistics::height(peak), false, ink(level_hot), ring, rgba(p.well, 1.0));
+            knob(&mut self.draw_block, cx, h.pan, ((pan + 1.0) / 2.0).clamp(0.0, 1.0), 0.0, true, ink(pan_hot), ring, rgba(p.well, 1.0));
+            put(&mut self.draw_text, cx, h.level_text, "Level", rgba(p.secondary, 1.0));
+            put(&mut self.draw_text, cx, h.pan_text, "Pan", rgba(p.secondary, 1.0));
             let dragged = matches!(&self.drag, Some(Drag::Fader { ch: d, .. }) if *d == ch);
             let (lv, pv) = match (self.readouts.get(ch), dragged, &self.drag) {
                 (_, true, Some(Drag::Fader { field: "amp", .. })) => (self.drag_text.as_str(), self.readouts.get(ch).map_or("", |r| r[1].as_str())),
@@ -2056,17 +2157,20 @@ impl ScoreTracker {
                 (Some(r), _, _) => (r[0].as_str(), r[1].as_str()),
                 _ => ("", ""),
             };
-            put(&mut self.draw_cell, cx, h.level_text + dvec2(0.0, 10.0), lv, rgba(p.text, 1.0));
-            put(&mut self.draw_cell, cx, h.pan_text + dvec2(0.0, 10.0), pv, rgba(p.text, 1.0));
+            put(&mut self.draw_cell, cx, h.level_text + dvec2(0.0, 10.0), lv, rgba(if level_hot { p.accent } else { p.text }, 1.0));
+            put(&mut self.draw_cell, cx, h.pan_text + dvec2(0.0, 10.0), pv, rgba(if pan_hot { p.accent } else { p.text }, 1.0));
             // A dial per send, named under it (in full while hovered).
             for (k, fx) in self.model.fx.iter().enumerate() {
                 let amount = match &self.drag {
                     Some(Drag::Send { ch: d, fx: f, value, .. }) if *d == ch && *f == k => *value,
                     _ => c.sends.iter().find(|(n, _)| n == fx).map_or(0.0, |(_, a)| *a),
                 };
-                let dial = send_rect(r, vertical, sends, k);
-                knob(&mut self.draw_block, cx, dial, (amount / 2.0).clamp(0.0, 1.0), 0.0, false, rgba(col, 1.0), ring, rgba(p.well, 1.0));
-                put(&mut self.draw_text, cx, dial.pos + dvec2(-2.0, SEND_KNOB - 1.0), first_chars(fx, 4), rgba(p.secondary, 1.0));
+                let cell = send_rect(r, vertical, sends, k);
+                let dial = Rect { pos: cell.pos + dvec2((cell.size.x - SEND_KNOB) * 0.5, 0.0), size: dvec2(SEND_KNOB, SEND_KNOB) };
+                let active = hot(HeadHit::Send(k)) || matches!(self.drag, Some(Drag::Send { ch: d, fx: f, .. }) if d == ch && f == k);
+                knob(&mut self.draw_block, cx, dial, (amount / 2.0).clamp(0.0, 1.0), 0.0, false, ink(active), ring, rgba(p.well, 1.0));
+                let label = Rect { pos: cell.pos + dvec2(0.0, SEND_KNOB - 1.0), size: dvec2(cell.size.x, SEND_H - SEND_KNOB) };
+                put_in(&mut self.draw_text, cx, label, fx, rgba(if active { p.text_hi } else { p.secondary }, 1.0), 0.5);
             }
             // The waveform: live while it plays (min/max per column of the
             // audio thread's last pass), else what it played here (the
@@ -2144,21 +2248,17 @@ impl ScoreTracker {
         cx.pop_clip_rect();
     }
 
-    fn draw_toolbar(&mut self, cx: &mut Cx2d, p: &makepad_look::palette::Palette) {
+    /// Lay out related controls together, including when a group goes to the next line.
+    fn draw_toolbar(&mut self, cx: &mut Cx2d, p: &makepad_look::palette::Palette) -> f64 {
         let r = self.rect;
-        let bar = Rect { pos: r.pos, size: dvec2(r.size.x, TOOLBAR) };
-        fill(&mut self.draw_rect, cx, bar, rgba(p.panel, 1.0));
-        fill(&mut self.draw_rect, cx, Rect { pos: dvec2(bar.pos.x, bar.pos.y + TOOLBAR - 1.0), size: dvec2(bar.size.x, 1.0) }, rgba(p.separator, 1.0));
+        let mut at = r.pos + dvec2(8.0, 5.0);
+        let title = toolbar_group(r, &mut at, 58.0);
+        let focus = cx.has_key_focus(self.area);
+        let locked = !self.editable && !self.why.is_empty();
+        let ink = if locked { p.amber } else if focus { p.accent } else { p.label };
+        put_in(&mut self.draw_bold, cx, title, if locked { "Read only" } else { "Tracker" }, rgba(ink, 1.0), 0.0);
         self.tools.clear();
-        let cw = self.cw;
-        let mut x = bar.pos.x + 8.0;
-        let y = bar.pos.y + 4.0;
-        put(&mut self.draw_bold, cx, dvec2(x, y + 2.0), "TRACKER", rgba(p.secondary, 1.0));
-        x += 64.0;
-        let shown = self.pattern_at(self.content_beat((self.cursor.row).max(0)).unwrap_or(0.0)).map(|(i, _)| i);
-        let pattern_name: &str = shown.and_then(|i| self.model.patterns.get(i)).map_or("", |p| p.name.as_str());
-        let looping = self.live.looping.is_some();
-        let orient = if self.vertical() { "Vertical" } else { "Horizontal" };
+        let section = self.pattern_at(self.content_beat(self.cursor.row).unwrap_or(0.0)).map_or("", |(i, _)| self.model.patterns[i].name.as_str());
         let slots = match self.model.channels.get(self.cursor.ch).map(|c| &c.form) {
             Some(Form::Hits { chars, .. }) => Some(chars.len()),
             _ => None,
@@ -2168,64 +2268,65 @@ impl ScoreTracker {
             self.slots_text.clear();
             let _ = write!(self.slots_text, "{n} slots");
         }
-        let items: [(Tool, &str, bool); 14] = [
-            (Tool::PatPrev, "<", false),
-            (Tool::PatNext, ">", false),
-            (Tool::Orient, orient, false),
-            (Tool::Follow, "Follow", self.follow),
-            (Tool::OctDown, "-", false),
-            (Tool::OctUp, "+", false),
-            (Tool::StepDown, "-", false),
-            (Tool::StepUp, "+", false),
-            (Tool::LpbDown, "-", false),
-            (Tool::LpbUp, "+", false),
-            (Tool::SlotsDown, "÷", false),
-            (Tool::SlotsUp, "×", false),
-            (Tool::Chord, "", false),
-            (Tool::Loop, "Loop", looping),
+
+        let groups = [
+            (Tool::PatPrev, section, Some(Tool::PatNext), false),
+            (Tool::Orient, if self.vertical() { "Vertical" } else { "Horizontal" }, None, false),
+            (Tool::Follow, "Follow", None, self.follow),
+            (Tool::Loop, "Loop", None, self.live.looping.is_some()),
+            (Tool::OctDown, &self.texts[0], Some(Tool::OctUp), false),
+            (Tool::StepDown, &self.texts[1], Some(Tool::StepUp), false),
+            (Tool::LpbDown, &self.texts[2], Some(Tool::LpbUp), false),
+            (Tool::SlotsDown, &self.slots_text, Some(Tool::SlotsUp), false),
+            (Tool::Chord, &self.texts[3], None, false),
         ];
-        let texts = &self.texts;
-        for (k, (tool, text, on)) in items.iter().enumerate() {
-            // A hit pattern's slots, for the channel the cursor is on.
-            if slots.is_none() && matches!(tool, Tool::SlotsDown | Tool::SlotsUp) {
+        for (tool, text, pair, on) in groups {
+            if (tool == Tool::SlotsDown && slots.is_none()) || (tool == Tool::PatPrev && self.model.patterns.len() <= 1) {
                 continue;
             }
-            // Labels between the steppers.
-            let label: Option<&str> = match k {
-                1 => Some(pattern_name),
-                4 => Some(texts[0].as_str()),
-                6 => Some(texts[1].as_str()),
-                8 => Some(texts[2].as_str()),
-                10 => Some(self.slots_text.as_str()),
-                _ => None,
+            let w = match tool {
+                Tool::PatPrev => (self.cw * 14.0).min((r.size.x - 16.0 - 2.0 * TOOL).max(0.0)),
+                _ => text.chars().count() as f64 * self.cw + 14.0,
             };
-            if let (Some(label), true) = (label, k != 1) {
-                put(&mut self.draw_cell, cx, dvec2(x, y + 3.0), label, rgba(p.label, 1.0));
-                x += label.chars().count() as f64 * cw + 6.0;
-            }
-            let text: &str = if *tool == Tool::Chord { texts[3].as_str() } else { text };
-            let w = text.chars().count().max(1) as f64 * cw + 12.0;
-            let rr = Rect { pos: dvec2(x, y), size: dvec2(w, TOOLBAR - 8.0) };
-            let hot = self.hover.is_some_and(|h| rr.contains(h));
-            let look = p.pick(*on, hot, p.control);
-            block(&mut self.draw_block, cx, rr, 0.0, rgba(look.fill, 1.0), rgba(look.edge, 1.0), 1.0, 2.5);
-            put(&mut self.draw_cell, cx, rr.pos + dvec2(6.0, 3.0), text, rgba(if *on { p.accent } else { p.text }, 1.0));
-            self.tools.push((*tool, rr));
-            x += w + 3.0;
-            if k == 0 {
-                // The pattern's name between < and >.
-                let n = pattern_name.chars().count().min(14);
-                put(&mut self.draw_bold, cx, dvec2(x + 2.0, y + 2.0), first_chars(pattern_name, 14), rgba(p.text_hi, 1.0));
-                x += n as f64 * cw * 1.1 + 8.0;
-            }
-            if matches!(k, 1 | 3 | 5 | 7 | 9) || (k == 11 && slots.is_some()) {
-                x += 8.0;
+            let group = toolbar_group(r, &mut at, if pair.is_some() { w + TOOL * 2.0 } else { w });
+            let mut button = |cx: &mut Cx2d, tool, rr: Rect, text: &str| {
+                let hot = self.hover.is_some_and(|h| rr.contains(h));
+                let look = p.pick(on, hot, p.control);
+                block(&mut self.draw_block, cx, rr, 0.0, rgba(look.fill, 1.0), rgba(look.edge, 1.0), 1.0, 3.0);
+                put_in(&mut self.draw_cell, cx, rr, text, rgba(look.ink, 1.0), 0.5);
+                self.tools.push((tool, rr));
+            };
+            if let Some(right) = pair {
+                let (lo, hi) = match tool {
+                    Tool::PatPrev => ("‹", "›"),
+                    Tool::SlotsDown => ("÷", "×"),
+                    _ => ("−", "+"),
+                };
+                let step = Rect { pos: group.pos, size: dvec2(TOOL, TOOL) };
+                button(cx, tool, step, lo);
+                button(cx, right, Rect { pos: step.pos + dvec2(TOOL + w, 0.0), ..step }, hi);
+                let label = Rect { pos: group.pos + dvec2(TOOL, 0.0), size: dvec2(w, TOOL) };
+                if tool == Tool::PatPrev {
+                    put_in(&mut self.draw_bold, cx, label, text, rgba(p.text_hi, 1.0), 0.5);
+                } else {
+                    put_in(&mut self.draw_cell, cx, label, text, rgba(p.label, 1.0), 0.5);
+                }
+            } else {
+                button(cx, tool, group, text);
             }
         }
-        if !self.editable && !self.why.is_empty() {
-            let room = ((r.pos.x + r.size.x - x - 12.0) / (cw * 1.1)).floor().max(0.0) as usize;
-            put(&mut self.draw_text, cx, dvec2(x + 8.0, y + 3.0), first_chars(&self.why, room), rgba(p.amber, 1.0));
+        let room = r.pos.x + r.size.x - at.x - 10.0;
+        if room > 0.0 {
+            let hint = if locked { self.why.as_str() } else { "F2  Instrument      F3  Rotate      F4  Roll / tracker" };
+            let width = self.draw_text.layout(cx, 0.0, 0.0, None, false, Align::default(), hint).size_in_lpxs.width as f64;
+            if locked || width < room {
+                let label = Rect { pos: at, size: dvec2(room, TOOL) };
+                put_in(&mut self.draw_text, cx, label, hint, rgba(if locked { p.amber } else { p.muted }, 1.0), 1.0);
+            }
         }
+        let bottom = at.y + TOOL + 5.0;
+        fill(&mut self.draw_rect, cx, Rect { pos: dvec2(r.pos.x, bottom - 1.0), size: dvec2(r.size.x, 1.0) }, rgba(p.separator, 1.0));
+        bottom - r.pos.y
     }
 
     fn draw_popup(&mut self, cx: &mut Cx2d, p: &makepad_look::palette::Palette) {
@@ -2252,10 +2353,11 @@ impl ScoreTracker {
         let name_r = Rect { pos: dvec2(x0 - 4.0, yy - 2.0), size: dvec2(w - 24.0, 20.0) };
         block(&mut self.pop_block, cx, name_r, 0.0, rgba(if pop.name.is_some() { p.well } else { p.menu }, 1.0), rgba(if pop.name.is_some() { p.accent } else { p.line }, 1.0), 1.0, 2.0);
         let name_text = pop.name.as_deref().unwrap_or(&c.label);
-        put(&mut self.pop_bold, cx, dvec2(x0, yy + 1.0), name_text, rgba(p.text_hi, 1.0));
+        let name = Rect { pos: name_r.pos + dvec2(4.0, 0.0), size: name_r.size - dvec2(8.0, 0.0) };
+        put_in(&mut self.pop_bold, cx, name, name_text, rgba(p.text_hi, 1.0), 0.0);
         pop.hits.push((PopHit::Name, name_r));
         let close = Rect { pos: dvec2(x + POP_W - 28.0, yy - 2.0), size: dvec2(18.0, 18.0) };
-        put(&mut self.pop_text, cx, close.pos + dvec2(5.0, 2.0), "x", rgba(p.label, 1.0));
+        put_in(&mut self.pop_text, cx, close, "×", rgba(p.label, 1.0), 0.5);
         pop.hits.push((PopHit::Close, close));
         yy += 26.0;
         // The view and the colour.
@@ -2265,9 +2367,9 @@ impl ScoreTracker {
         for (label, v) in [("Auto", None), ("Tracker", Some(View::Tracker)), ("Roll", Some(View::Roll))] {
             let br = Rect { pos: dvec2(bx, yy), size: dvec2(56.0, 18.0) };
             let on = chosen == v;
-            let look = p.pick(on, false, p.control);
+            let look = p.pick(on, self.hover.is_some_and(|at| br.contains(at)), p.control);
             block(&mut self.pop_block, cx, br, 0.0, rgba(look.fill, 1.0), rgba(look.edge, 1.0), 1.0, 2.0);
-            put(&mut self.pop_text, cx, br.pos + dvec2(8.0, 2.0), label, rgba(if on { p.accent } else { p.text }, 1.0));
+            put_in(&mut self.pop_text, cx, br, label, rgba(look.ink, 1.0), 0.5);
             pop.hits.push((PopHit::View(v), br));
             bx += 60.0;
         }
@@ -2303,13 +2405,13 @@ impl ScoreTracker {
         let amount = value.unwrap_or_else(|| c.sends.iter().find(|(n, _)| n == name).map_or(0.0, |(_, a)| *a));
         let text = format!("{name} {amount:.2}");
         let dial = send_rect(self.head_rect(ch), self.vertical(), self.model.fx.len(), fx);
-        let w = advance(&self.pop_text, cx, &text) + 12.0;
-        let x = dial.pos.x.min(self.rect.pos.x + self.rect.size.x - w - 4.0);
+        let w = (advance(&self.pop_text, cx, &text) + 12.0).min(self.rect.size.x - 8.0);
+        let x = dial.pos.x.min(self.rect.pos.x + self.rect.size.x - w - 4.0).max(self.rect.pos.x + 4.0);
         let r = Rect { pos: dvec2(x, dial.pos.y - 20.0), size: dvec2(w, 18.0) };
         self.pop_block.new_draw_call(cx);
         self.pop_text.new_draw_call(cx);
         block(&mut self.pop_block, cx, r, 0.0, rgba(p.menu, 1.0), rgba(p.border_hi, 1.0), 1.0, 3.0);
-        put(&mut self.pop_text, cx, r.pos + dvec2(6.0, 2.0), &text, rgba(p.text_hi, 1.0));
+        put_in(&mut self.pop_text, cx, r, &text, rgba(p.text_hi, 1.0), 0.5);
     }
 }
 
@@ -2469,7 +2571,8 @@ impl ScoreTracker {
             if let Some(k) = (0..self.model.fx.len()).find(|k| send_rect(r, vertical, self.model.fx.len(), *k).contains(abs)) {
                 return Some((ch, HeadHit::Send(k)));
             }
-            let hit = [(h.gear, HeadHit::Gear), (h.inst, HeadHit::Inst), (h.mute, HeadHit::Mute), (h.solo, HeadHit::Solo), (h.view, HeadHit::View), (h.level, HeadHit::Level), (h.pan, HeadHit::Pan)]
+            let fader = |dial: Rect| Rect { size: dvec2(h.pan.pos.x - h.level.pos.x - 2.0, KNOB), ..dial };
+            let hit = [(h.gear, HeadHit::Gear), (h.inst, HeadHit::Inst), (h.mute, HeadHit::Mute), (h.solo, HeadHit::Solo), (h.view, HeadHit::View), (fader(h.level), HeadHit::Level), (fader(h.pan), HeadHit::Pan)]
                 .into_iter()
                 .find(|(r, _)| Rect { pos: r.pos - dvec2(1.0, 2.0), size: r.size + dvec2(2.0, 4.0) }.contains(abs))
                 .map_or(HeadHit::Name, |(_, k)| k);
@@ -2504,6 +2607,7 @@ impl ScoreTracker {
                 self.orient = if self.vertical() { Orient::Horizontal } else { Orient::Vertical };
                 self.geo_dirty = true;
                 self.scroll_c = 0.0;
+                self.head_scroll = 0.0;
                 self.placed = false;
                 self.target_t = None;
             }
@@ -2890,7 +2994,6 @@ impl ScoreTracker {
         if let Some((ch, hit)) = self.head_hit(abs) {
             let name = self.model.channels[ch].name.clone();
             self.cursor.ch = ch;
-            let h = head_rects(self.head_rect(ch), self.vertical(), self.model.fx.len());
             match hit {
                 HeadHit::Gear => self.open_settings(cx, ch),
                 HeadHit::Inst => {
@@ -2913,7 +3016,6 @@ impl ScoreTracker {
                 }
                 HeadHit::Level | HeadHit::Pan => {
                     // A knob turns with a vertical drag from where it is.
-                    let _ = h;
                     let (field, value) = if hit == HeadHit::Level { ("amp", self.model.channels[ch].amp) } else { ("pan", self.model.channels[ch].pan) };
                     self.drag_text.clear();
                     self.drag_text.push_str(&self.readouts.get(ch).map_or(String::new(), |r| r[(field == "pan") as usize].clone()));
@@ -3056,7 +3158,11 @@ impl ScoreTracker {
                 let v = (base - ((abs.y - from.y) / KNOB_DRAG) as f32 * (hi - lo)).clamp(lo, hi);
                 let v = (v * 100.0).round() / 100.0;
                 self.drag_text.clear();
-                let _ = if field == "amp" { write!(self.drag_text, "{:.0}%", v * 100.0) } else { write!(self.drag_text, "{v:.2}") };
+                if field == "amp" {
+                    let _ = write!(self.drag_text, "{:.0}%", v * 100.0);
+                } else {
+                    write_pan(&mut self.drag_text, v);
+                }
                 let name = self.model.channels[ch].name.clone();
                 cx.widget_action(self.uid, TrackerAction::Hold { channel: name, field, value: v });
                 self.drag = Some(Drag::Fader { ch, field, value: v, from, base });
@@ -3134,9 +3240,11 @@ impl ScoreTracker {
                     }
                 }
             }
-            Drag::Fader { ch, field, value, .. } => {
-                let v = makepad_edit_values::number::fmt_num(value as f64, 2);
-                self.write_field(cx, ch, field, v, field);
+            Drag::Fader { ch, field, value, base, .. } => {
+                if value != base {
+                    let v = makepad_edit_values::number::fmt_num(value as f64, 2);
+                    self.write_field(cx, ch, field, v, field);
+                }
             }
             Drag::Scrub { .. } => {}
             Drag::LoopEdge { range, .. } => cx.widget_action(self.uid, TrackerAction::Loop(Some(range))),
@@ -3202,12 +3310,24 @@ impl Widget for ScoreTracker {
         match event.hits(cx, self.area) {
             Hit::FingerHoverIn(fe) | Hit::FingerHoverOver(fe) => {
                 self.hover = Some(fe.abs);
+                let hit = self.head_hit(fe.abs);
                 let cursor = if self.ruler.contains(fe.abs) && self.loop_edge_at(fe.abs).is_some() {
                     if self.vertical() { MouseCursor::NsResize } else { MouseCursor::EwResize }
-                } else if self.head_hit(fe.abs).is_some_and(|(_, h)| matches!(h, HeadHit::Level | HeadHit::Pan | HeadHit::Send(_))) {
-                    MouseCursor::EwResize
-                } else if self.tools.iter().any(|(_, r)| r.contains(fe.abs)) || self.head_hit(fe.abs).is_some() || self.popup.is_some() {
+                } else if hit.is_some_and(|(_, h)| matches!(h, HeadHit::Level | HeadHit::Pan | HeadHit::Send(_))) {
+                    MouseCursor::NsResize
+                } else if self.tools.iter().any(|(_, r)| r.contains(fe.abs)) || hit.is_some() || self.popup.is_some() || self.ruler.contains(fe.abs) {
                     MouseCursor::Hand
+                } else if self.grid.contains(fe.abs) && !self.geo_dirty {
+                    let note = self.channel_at(self.at(fe.abs).1).and_then(|ch| {
+                        let writable = self.editable && self.model.channels[ch].form.editable();
+                        (writable && (!self.vertical() || self.geo[ch].view == View::Roll)).then(|| self.note_under(ch, fe.abs)).flatten()
+                    });
+                    match note {
+                        Some((_, true)) if self.vertical() => MouseCursor::NsResize,
+                        Some((_, true)) => MouseCursor::EwResize,
+                        Some((_, false)) => MouseCursor::Hand,
+                        None => MouseCursor::Default,
+                    }
                 } else {
                     MouseCursor::Default
                 };
@@ -3241,12 +3361,17 @@ impl Widget for ScoreTracker {
                     if fe.modifiers.shift {
                         std::mem::swap(&mut dt, &mut dc);
                     }
-                    self.scroll_t += dt;
+                    if self.heads.contains(fe.abs) && self.head_overflow() > 0.0 {
+                        self.head_scroll += dt;
+                    } else {
+                        self.scroll_t += dt;
+                    }
                     self.scroll_c += dc;
                     self.target_t = None;
                 }
                 self.redraw(cx);
             }
+            Hit::KeyFocus(_) | Hit::KeyFocusLost(_) => self.redraw(cx),
             Hit::KeyDown(ke) => {
                 self.key(cx, &ke);
                 self.redraw(cx);
@@ -3263,10 +3388,11 @@ impl Widget for ScoreTracker {
             self.cw = advance(&self.draw_cell, cx, "0000000000") / 10.0;
             self.rebuild_labels();
         }
-        self.draw_bg.color = rgba(p.wave_bg, 1.0);
+        self.draw_bg.color = rgba(p.panel, 1.0);
         self.draw_bg.draw_abs(cx, rect);
         self.area = self.draw_bg.area();
-        self.regions(rect);
+        let toolbar = self.draw_toolbar(cx, &p);
+        self.regions(rect, toolbar);
         if self.geo_dirty || self.geo.len() != self.model.channels.len() || (self.view_c() - self.laid_view).abs() > 0.5 {
             self.layout_channels();
         }
@@ -3276,8 +3402,7 @@ impl Widget for ScoreTracker {
             self.scroll_t = if self.vertical() { (row as f64 + 0.5) * self.row_px() - self.view_t() * 0.5 } else { 0.0 };
         }
         if self.model.channels.is_empty() {
-            put(&mut self.draw_text, cx, rect.pos + dvec2(16.0, TOOLBAR + 16.0), "No loops yet: a Loop{…} in the code shows here as a channel.", rgba(p.wave_label, 1.0));
-            self.draw_toolbar(cx, &p);
+            put(&mut self.draw_text, cx, rect.pos + dvec2(16.0, toolbar + 16.0), "Add a Loop{…} to the score to see its channel here.", rgba(p.label, 1.0));
             return DrawStep::done();
         }
         self.pump_live();
@@ -3291,7 +3416,6 @@ impl Widget for ScoreTracker {
         self.draw_grid(cx, &p);
         self.draw_ruler(cx, &p);
         self.draw_heads(cx, &p);
-        self.draw_toolbar(cx, &p);
         self.draw_popup(cx, &p);
         self.draw_send_tip(cx, &p);
         DrawStep::done()
@@ -3302,6 +3426,35 @@ impl Widget for ScoreTracker {
 mod tests {
     use super::*;
     use makepad_score_player::shader::ProbeRecord;
+
+    #[test]
+    fn a_stepper_wraps_with_its_label() {
+        let bar = Rect { pos: dvec2(20.0, 40.0), size: dvec2(200.0, 60.0) };
+        let mut at = bar.pos + dvec2(8.0, 5.0);
+        let a = toolbar_group(bar, &mut at, 100.0);
+        let b = toolbar_group(bar, &mut at, 76.0);
+        let c = toolbar_group(bar, &mut at, 120.0);
+        assert_eq!(a.pos.y, b.pos.y);
+        assert_eq!(b.pos.x + b.size.x, bar.pos.x + bar.size.x - 8.0);
+        assert_eq!(c.pos.x, a.pos.x);
+        assert!(c.pos.y > b.pos.y + b.size.y);
+    }
+
+    #[test]
+    fn sends_share_the_strip_across_rows_and_columns() {
+        let r = Rect { pos: dvec2(12.0, 8.0), size: dvec2(MIN_COL, HEAD_V + 2.0 * SEND_H) };
+        let a = send_rect(r, true, 3, 0);
+        let b = send_rect(r, true, 3, 2);
+        assert!((a.pos.x + b.pos.x + b.size.x - (2.0 * r.pos.x + r.size.x)).abs() < 1e-6);
+        let next = send_rect(r, true, SENDS_PER_ROW + 1, SENDS_PER_ROW);
+        assert_eq!(next.pos.y, a.pos.y + a.size.y);
+        let r = Rect { size: dvec2(HEAD_H + sends_w(3), MIN_TRACK), ..r };
+        let a = send_rect(r, false, 3, 0);
+        let b = send_rect(r, false, 3, 2);
+        assert_eq!(a.pos.x + a.size.x, b.pos.x);
+        assert_eq!(a.pos.y, b.pos.y);
+        assert!(b.pos.x + b.size.x <= r.pos.x + r.size.x);
+    }
 
     #[test]
     fn a_probe_trace_holds_every_voice_over_its_window() {

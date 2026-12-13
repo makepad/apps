@@ -89,11 +89,12 @@ script_mod! {
             }
             if self.shape > 0.5 {
                 // A knob: a face, the track and the value's arc from the
-                // 7 o'clock stop, a pointer dot on the face.
+                // 7 o'clock stop, a radial index on the face.
                 let c = vec2(w * 0.5, h * 0.5)
                 let r = min(w, h) * 0.5 - 1.
                 sdf.circle(c.x, c.y, r - 3.)
-                sdf.fill(self.fill)
+                let light = 1.24 - self.pos.y * 0.52
+                sdf.fill(vec4(self.fill.xyz * light, self.fill.w))
                 let p = self.pos * self.rect_size - c
                 let d = length(p)
                 let a = atan2(p.x, 0.0 - p.y) / 6.2831853 + 0.5
@@ -110,8 +111,10 @@ script_mod! {
                 let dir = vec2(sin(ang), 0.0 - cos(ang))
                 let outer = self.read_only * (1. - smoothstep(0.35, 1.05, abs(d - (r - 3.3))))
                 let face = mix(arc, vec4(self.edge.xyz, 1.), outer)
-                let dot = 1. - smoothstep(1.0, 1.9, length(p - dir * (r - 6.)))
-                return mix(face, vec4(self.stroke_color.xyz, 1.), dot)
+                let reach = max(1.0, r - 4.0)
+                let index = dir * clamp(dot(p, dir), reach * 0.44, reach)
+                let ink = 1. - smoothstep(0.55, 1.3, length(p - index))
+                return mix(face, vec4(self.stroke_color.xyz, 1.), ink)
             }
             sdf.box(0.5, 0.5, w - 1., h - 1., self.radius)
             sdf.fill_keep(self.fill)
@@ -124,7 +127,7 @@ script_mod! {
     mod.widgets.ScoreEditor = set_type_default() do mod.widgets.ScoreEditorBase{
         width: Fill height: Fill
         draw_label +: {color: stage.secondary text_style: theme.font_regular{font_size: 7.5}}
-        draw_caps +: {color: stage.muted text_style: theme.font_bold{font_size: 6}}
+        draw_caps +: {color: stage.secondary text_style: theme.font_bold{font_size: 6.5}}
         draw_name +: {color: stage.text_bright text_style: theme.font_bold{font_size: 8.5}}
         draw_value +: {color: stage.text_bright text_style: theme.font_code{font_size: 8}}
         draw_chip_text +: {color: stage.warm text_style: theme.font_regular{font_size: 8}}
@@ -205,6 +208,8 @@ pub struct LoopLive {
 pub struct Live {
     pub playing: bool,
     pub beat: f64,
+    /// Arrangement position, folded to the cycle shown in the transport.
+    pub song_beat: f64,
     pub section: Option<String>,
     pub loops: Vec<LoopLive>,
 }
@@ -520,11 +525,12 @@ impl ScoreEditor {
     }
 
     /// Where the score is: redrawn while it moves.
-    pub fn set_clock(&mut self, cx: &mut Cx, playing: bool, beat: f64, section: Option<&str>) {
-        let moved = playing != self.live.playing || (playing && beat != self.live.beat) || section != self.live.section.as_deref();
+    pub fn set_clock(&mut self, cx: &mut Cx, playing: bool, beat: f64, song_beat: f64, section: Option<&str>) {
+        let moved = playing != self.live.playing || beat != self.live.beat || song_beat != self.live.song_beat || section != self.live.section.as_deref();
         if moved {
             self.live.playing = playing;
             self.live.beat = beat;
+            self.live.song_beat = song_beat;
             if section != self.live.section.as_deref() {
                 self.live.section = section.map(str::to_string);
             }

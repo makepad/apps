@@ -29,9 +29,26 @@ pub struct VoiceVariants {
     /// variants; a new make, new ones).
     pub seed: u64,
     pub busy: Option<String>,
-    pub playing: Option<usize>,
     /// The AI's variants on their way.
     pub ai: Option<AiAsk>,
+}
+
+impl VoiceVariants {
+    /// Clearing reindexes the cards. Return where the active card moved,
+    /// or None when it was discarded. Card zero is always the original.
+    fn retain_kept(&mut self, playing: usize) -> Option<usize> {
+        let mut next = (playing == 0).then_some(0);
+        let (mut index, mut kept) = (0, 0);
+        self.cards.retain(|card| {
+            index += 1;
+            if card.2 {
+                kept += 1;
+                if index == playing { next = Some(kept); }
+            }
+            card.2
+        });
+        next
+    }
 }
 
 /// An ask of the agent for `n` variants, each its own conversation.
@@ -160,6 +177,8 @@ enum PreparedAction {
 
 fn same_kind(left: &Option<VaryAction>, right: &Option<VaryAction>) -> bool {
     match (left, right) {
+        // Keep is a toggle. Every press counts, even on adjacent cards.
+        (Some(VaryAction::Keep(_)), Some(VaryAction::Keep(_))) => false,
         (Some(VaryAction::Apply(_) | VaryAction::Merge(_)), Some(VaryAction::Apply(_) | VaryAction::Merge(_))) => true,
         (Some(a), Some(b)) => std::mem::discriminant(a) == std::mem::discriminant(b),
         (None, None) => true,
@@ -250,6 +269,12 @@ impl VaryDesk {
         self.tracks_job = None;
     }
 
+    /// Drop the preview, returning whether it started the transport.
+    pub(super) fn end_audition(&mut self) -> bool {
+        self.live = None;
+        std::mem::take(&mut self.started_song)
+    }
+
     pub(super) fn not_responding(&self) -> bool {
         self.voices.values().filter_map(|voice| voice.ai.as_ref()).any(|ask| ask.monitor.not_responding())
     }
@@ -274,7 +299,15 @@ impl VaryDesk {
             cards.push(card("Original", o, true));
         }
         cards.extend(v.cards.iter().map(|(l, p, k)| card(l, p, *k)));
-        Variants { beats: v.original.as_ref().map_or(0.0, |o| o.beats), cards, busy: v.busy.clone().or_else(|| self.requests.iter().any(|r| r.node == node).then(|| "Working…".into())), playing: v.playing, region: v.region }
+        let playing = self.live.as_ref().filter(|(voice, _)| voice == node).map(|(_, i)| *i);
+        let busy = v.busy.clone().or_else(|| self.requests.iter().find(|r| r.node == node).map(|r| match &r.action {
+            Some(VaryAction::Audition(Some(_))) => "Preparing preview…",
+            Some(VaryAction::Audition(None)) => "Restoring original…",
+            Some(VaryAction::Apply(_) | VaryAction::Merge(_)) => "Applying changes…",
+            Some(VaryAction::Make { .. }) => "Making variations…",
+            _ => "Reading phrase…",
+        }.into()));
+        Variants { beats: v.original.as_ref().map_or(0.0, |o| o.beats), cards, busy, playing, region: v.region }
     }
 }
 
@@ -446,7 +479,6 @@ impl Desk {
         if !voice.original.as_ref().is_some_and(|o| same_notes(o, &now)) {
             voice.original = Some(now.clone());
             voice.cards.clear();
-            voice.playing = None;
             voice.ai = None;
             voice.busy = None;
             voice.region = None;
@@ -473,7 +505,7 @@ impl Desk {
                 let monitor = TurnMonitor::default();
                 let texts: Vec<String> = (0..n).map(|k| format!("The part ({} beats a cycle, {} beats a bar, in {key}):\n{}{harmony}\nChange {bars}: {kind}. This is variant {} of {n}: make it different from the others, and change the notes (not only their loudness or length).", original.beats, original.beats_per_bar, original.text(), k + 1)).collect();
                 let jobs = texts.iter().map(|text| ask_variant(cx, text.clone(), cancel.clone(), monitor.clone()).map(Some)).collect::<Result<_, _>>()?;
-                voice.busy = Some(format!("the agent is writing {n} variants: {kind}"));
+                voice.busy = Some(format!("AI composing  ·  0/{n}  ·  {kind}"));
                 voice.ai = Some(AiAsk { started: Cx::time_now(), kind, jobs, revision: self.revision, tries: vec![1; n], done: (0..n).map(|_| None).collect(), texts, cancel, monitor });
                 self.frame = cx.new_next_frame();
                 Ok(format!("asked for {n}"))
@@ -483,28 +515,24 @@ impl Desk {
                 Ok("region set".into())
             }
             PreparedAction::Controls(VaryAction::Keep(i)) => {
-                if let Some(card) = i.checked_sub(1).and_then(|k| voice.cards.get_mut(k)) {
-                    card.2 = !card.2;
-                }
-                Ok("kept".into())
+                let card = i.checked_sub(1).and_then(|k| voice.cards.get_mut(k)).ok_or("choose a variation to keep")?;
+                card.2 = !card.2;
+                Ok(if card.2 { "kept" } else { "unmarked" }.into())
             }
             PreparedAction::Controls(VaryAction::Clear) => {
-                voice.cards.retain(|c| c.2);
+                let playing = self.vary.live.as_mut().filter(|(name, _)| name == node);
+                match voice.retain_kept(playing.as_ref().map_or(0, |(_, i)| *i)) {
+                    Some(index) => if let Some((_, i)) = playing { *i = index; },
+                    None => self.vary_stop(),
+                }
                 Ok("cleared".into())
             }
             PreparedAction::Controls(VaryAction::Audition(None)) => {
-                voice.playing = None;
                 self.vary_stop();
                 Ok("stopped".into())
             }
             PreparedAction::Audition(i, prepared) => {
                 let (next, shaders) = prepared.unzip();
-                for v in self.vary.voices.values_mut() {
-                    v.playing = None;
-                }
-                if let Some(v) = self.vary.voices.get_mut(node) {
-                    v.playing = Some(i);
-                }
                 self.ensure_live();
                 self.send();
                 self.variant_live = next;
@@ -530,11 +558,11 @@ impl Desk {
     /// The audition ends: the composer plays the document again, and the
     /// song stops when the audition started it.
     fn vary_stop(&mut self) {
-        self.vary.live = None;
+        let started = self.vary.end_audition();
         self.variant_live = None;
         self.variant_shaders = None;
         self.send();
-        if std::mem::take(&mut self.vary.started_song) {
+        if started {
             self.transport(false);
         }
     }
@@ -542,16 +570,11 @@ impl Desk {
     /// A voice made to play `part`: one undo step; its variants start from it.
     fn vary_write(&mut self, cx: &mut Cx, ui: &WidgetRef, node: &str, part: &Part, next: String) -> Result<String, String> {
         // What plays in place now is written: the song plays on with it.
-        self.vary.live = None;
-        self.vary.started_song = false;
-        for v in self.vary.voices.values_mut() {
-            v.playing = None;
-        }
+        self.vary.end_audition();
         self.set_source(cx, ui, next);
         if let Some(voice) = self.vary.voices.get_mut(node) {
             voice.original = Some(part.clone());
             voice.cards.retain(|c| c.2);
-            voice.playing = None;
         }
         Ok(format!("{node} plays it now (revision {})", self.revision))
     }
@@ -561,7 +584,7 @@ impl Desk {
         for voice in self.vary.voices.values_mut() {
             if voice.ai.as_ref().is_some_and(|a| a.revision != self.revision) { voice.ai = None; voice.busy = None; }
             let Some(ask) = voice.ai.as_mut() else { continue };
-            let Some(original) = voice.original.clone() else {
+            let Some(original) = voice.original.as_ref() else {
                 voice.ai = None;
                 continue;
             };
@@ -571,9 +594,9 @@ impl Desk {
                 let Some(result) = ask.jobs[k].as_mut().and_then(FrameJob::try_take) else { continue };
                 ask.jobs[k] = None;
                 let answer = result.map_err(|e| e.to_string()).and_then(|r| r);
-                let result = answer.and_then(|text| vary::parse_notes(&text, &original));
+                let result = answer.and_then(|text| vary::parse_notes(&text, original));
                 let repeat = match &result {
-                    Ok(part) => same_notes(part, &original) || voice.cards.iter().any(|c| same_notes(&c.1, part)) || ask.done.iter().flatten().flatten().any(|d| same_notes(d, part)),
+                    Ok(part) => same_notes(part, original) || voice.cards.iter().any(|c| same_notes(&c.1, part)) || ask.done.iter().flatten().flatten().any(|d| same_notes(d, part)),
                     Err(_) => false,
                 };
                 if (repeat || result.is_err()) && ask.tries[k] < 3 {
@@ -588,11 +611,12 @@ impl Desk {
                 ask.done[k] = Some(if repeat { Err("the same notes again".into()) } else { result });
             }
             let n = ask.done.len();
-            if ask.done.iter().any(|d| d.is_none()) {
+            let done = ask.done.iter().flatten().count();
+            if done < n {
                 voice.busy = Some(if ask.monitor.not_responding() {
-                    "not responding — Stop?".into()
+                    format!("AI stalled  ·  {done}/{n}  ·  Stop to cancel")
                 } else {
-                    format!("the agent is writing {n} variants: {} ({:.0} s)", ask.kind, Cx::time_now() - ask.started)
+                    format!("AI composing  ·  {done}/{n}  ·  {:.0} s  ·  {}", Cx::time_now() - ask.started, ask.kind)
                 });
                 self.frame = cx.new_next_frame();
                 continue;
@@ -602,12 +626,11 @@ impl Desk {
             voice.busy = None;
             let mut made = 0;
             let mut why = None;
-            let label: String = ask.kind.chars().take(24).collect();
             for (k, done) in ask.done.drain(..).enumerate() {
                 match done.expect("all done") {
                     Ok(part) => {
                         made += 1;
-                        voice.cards.push((format!("AI: {label} {}", k + 1), part, false));
+                        voice.cards.push((format!("AI {} · {}", k + 1, ask.kind), part, false));
                     }
                     Err(e) => why = Some(e),
                 }
@@ -616,20 +639,28 @@ impl Desk {
             log!("score vary: {made} AI variants in {secs:.1} s ({retries} asked again){}", why.map(|w| format!(" (one failed: {w})")).unwrap_or_default());
             self.vary_ai_made = Some((made, secs));
         }
-        // An edit ended the audition (the composer plays the document).
-        if self.vary.live.as_ref().is_some_and(|(_, card)| *card > 0) && self.variant_live.is_none() {
-            self.vary.live = None;
-            self.vary.started_song = false;
-            for v in self.vary.voices.values_mut() {
-                v.playing = None;
-            }
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_tracks_the_audition_by_card() {
+        let part = Part { beats: 4.0, beats_per_bar: 4.0, notes: Vec::new(), cycle: 4.0, first: 0, repeats: true };
+        let voice = || VoiceVariants {
+            cards: vec![("drop".into(), part.clone(), false), ("keep".into(), part.clone(), true)],
+            ..Default::default()
+        };
+        assert_eq!(voice().retain_kept(0), Some(0));
+        assert_eq!(voice().retain_kept(1), None);
+        let mut active = voice();
+        assert_eq!(active.retain_kept(2), Some(1));
+        assert_eq!(active.cards.len(), 1);
+        assert_eq!(active.cards[0].0, "keep");
+        assert!(!same_kind(&Some(VaryAction::Keep(1)), &Some(VaryAction::Keep(2))));
+    }
 
     #[test]
     fn a_variant_is_told_the_songs_key_chords_and_bass() {

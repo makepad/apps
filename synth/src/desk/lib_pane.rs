@@ -78,16 +78,18 @@ impl LibPane {
                     None => "A draft, never saved".into(),
                 },
                 facts: "draft".into(),
+                ..SongRow::default()
             },
             Row::Score { title, path } => SongRow {
                 title: title.clone(),
                 detail: name(path),
                 facts: if open.path.as_ref() == Some(path) { "open".into() } else { String::new() },
+                ..SongRow::default()
             },
             Row::Sample { path } => SongRow {
                 title: name(path),
                 detail: if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("sf2")) { "a SoundFont: double-click puts it at the cursor".into() } else { "audio: double-click puts it at the cursor".into() },
-                facts: String::new(),
+                ..SongRow::default()
             },
         }
     }
@@ -112,12 +114,12 @@ impl Desk {
                 let batch = index == 2;
                 ui.view(cx, ids!(lib_browse)).set_visible(cx, !batch);
                 ui.view(cx, ids!(score_batch)).set_visible(cx, batch);
+                ui.button(cx, ids!(lib_add)).set_visible(cx, index == 1);
                 if !batch {
                     let lane = if index == 0 { Lane::Scores } else { Lane::Samples };
                     self.lib.lane = lane;
                     self.lib.dirty = true;
                     ui.text_input(cx, ids!(lib_search)).set_empty_text(cx, if lane == Lane::Scores { "Search scores".into() } else { "Search samples".into() });
-                    ui.button(cx, ids!(lib_add)).set_visible(cx, lane == Lane::Samples);
                 }
                 ui.redraw(cx);
             }
@@ -216,6 +218,7 @@ impl Desk {
 
     /// Save the open score (⌘S): its file, or a new one in the library.
     pub(super) fn save_now(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+        self.flush_typing(cx, ui);
         let answer = self.save_file(cx, None, None, false);
         show_error(cx, ui, answer);
     }

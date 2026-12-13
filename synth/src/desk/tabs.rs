@@ -23,9 +23,9 @@ script_mod! {
 
     mod.widgets.PaneTabsBase = #(PaneTabs::register_widget(vm))
     mod.widgets.PaneTabs = set_type_default() do mod.widgets.PaneTabsBase{
-        width: Fit height: 24
-        draw_text +: {color: stage.label text_style: theme.font_regular{font_size: 8.5}}
-        draw_on +: {color: stage.text_hi text_style: theme.font_bold{font_size: 8.5}}
+        width: Fit height: 26
+        draw_text +: {color: stage.label text_style: theme.font_regular{font_size: 9}}
+        draw_on +: {color: stage.text_hi text_style: theme.font_bold{font_size: 9}}
     }
 }
 
@@ -50,7 +50,7 @@ pub enum TabsAction {
 }
 
 /// A segment's padding either side of its label.
-const SEG_PAD: f64 = 11.0;
+const SEG_PAD: f64 = 10.0;
 
 #[derive(Script, ScriptHook, Widget)]
 pub struct PaneTabs {
@@ -123,24 +123,25 @@ impl Widget for PaneTabs {
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
         let p = makepad_look::palette::get(cx);
-        let labels = self.labels.clone();
-        let widths: Vec<f64> = labels.iter().enumerate().map(|(i, label)| {
-            let text = if i == self.selected { &self.draw_on } else { &self.draw_text };
-            SEG_PAD * 2.0 + advance(text, cx, label)
-        }).collect();
-        let total: f64 = widths.iter().sum::<f64>() + 4.0;
+        // A selection never moves the next target under the pointer.
+        self.segs.clear();
+        let mut total = 2.0;
+        for label in &self.labels {
+            let width = SEG_PAD * 2.0 + advance(&self.draw_on, cx, label).max(advance(&self.draw_text, cx, label));
+            self.segs.push(Rect { pos: dvec2(total, 2.0), size: dvec2(width, 0.0) });
+            total += width;
+        }
+        total += 2.0;
         let rect = cx.walk_turtle(Walk { width: Size::Fixed(total), ..walk });
         self.draw_bg.radius = 4.0;
         self.draw_bg.fill = Vec4f::from_u32(p.well);
         self.draw_bg.edge = Vec4f::from_u32(p.line_faint);
         self.draw_bg.draw_abs(cx, rect);
         self.area = self.draw_bg.area();
-        self.segs.clear();
-        let mut x = rect.pos.x + 2.0;
-        for (i, label) in labels.iter().enumerate() {
-            let seg = Rect { pos: dvec2(x, rect.pos.y + 2.0), size: dvec2(widths[i], rect.size.y - 4.0) };
-            x += widths[i];
-            self.segs.push(Rect { pos: dvec2(seg.pos.x - rect.pos.x, 0.0), size: seg.size });
+        for (i, label) in self.labels.iter().enumerate() {
+            let mut seg = self.segs[i];
+            seg.pos += rect.pos;
+            seg.size.y = rect.size.y - 4.0;
             let active = i == self.selected;
             if active || self.hover == Some(i) {
                 self.draw_box.radius = 3.0;
@@ -151,7 +152,11 @@ impl Widget for PaneTabs {
             }
             let text = if active { &mut self.draw_on } else { &mut self.draw_text };
             text.color = Vec4f::from_u32(if active { p.text_hi } else if self.hover == Some(i) { p.text } else { p.secondary });
-            text.draw_abs(cx, dvec2(seg.pos.x + SEG_PAD, seg.pos.y + (seg.size.y - 11.0) * 0.5), label);
+            let line = text.layout(cx, 0.0, 0.0, None, false, Align::default(), label);
+            let scale = text.font_scale as f64;
+            let x = seg.pos.x + (seg.size.x - line.size_in_lpxs.width as f64 * scale) * 0.5;
+            let y = seg.pos.y + (seg.size.y - line.size_in_lpxs.height as f64 * scale) * 0.5 + line.ink_center_offset_in_lpxs() as f64 * scale;
+            text.draw_abs(cx, dvec2(x, y), label);
         }
         DrawStep::done()
     }

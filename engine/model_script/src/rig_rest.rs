@@ -122,7 +122,8 @@ pub fn rig_rest(program: &[ProgramOp]) -> Option<RigRest> {
             ProgramOp::ImportGlb { .. } | ProgramOp::FpsArms(..)
             | ProgramOp::Op(Operation::SoftBody(_) | Operation::SetSkeleton { .. }) => return None,
             ProgramOp::Bind { .. } | ProgramOp::BindAll | ProgramOp::Clip { .. } | ProgramOp::Weathering { .. }
-            | ProgramOp::Impostor { .. } | ProgramOp::Mesh(_) | ProgramOp::ImageLayer { .. } | ProgramOp::TextLayer { .. } => {}
+            | ProgramOp::Impostor { .. } | ProgramOp::Mesh(_) | ProgramOp::ImageLayer { .. } | ProgramOp::TextLayer { .. }
+            | ProgramOp::Displace { .. } | ProgramOp::Branch { .. } | ProgramOp::Scatter { .. } => {}
             // Every other document operation (meshes, materials, scene, clips) leaves the
             // skeleton alone: a wildcard, so one libs/model adds later cannot break this crate.
             ProgramOp::Op(_) => {}

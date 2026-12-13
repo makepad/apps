@@ -290,6 +290,32 @@ let CloseKey = Choice{
 let GalleryRow = View{width: Fill height: 76 flow: Right spacing: 5}
 let Section = View{width: Fill height: Fit flow: Down spacing: 7}
 
+// AI and laptop pairing. The 6-digit code has a box of its own: the device
+// name above it is chosen by whoever asks and must never read as the code.
+let PairCard = RoundedView{width: Fill height: Fit flow: Down spacing: 6
+    padding: Inset{left: 12 right: 12 top: 10 bottom: 12}
+    draw_bg.color: #xffffff12 draw_bg.border_radius: 12.0
+}
+let PairCodeBox = RoundedView{width: Fill height: Fit flow: Down spacing: 2 align: Align{x: 0.5 y: 0.5}
+    padding: Inset{top: 8 bottom: 8}
+    draw_bg +: {color: #x000000d0 border_radius: 10.0 border_size: 1.5 border_color: #xffffff80}
+}
+let PairCountdown = SolidView{width: Fill height: 4 show_bg: true
+    draw_bg +: {left: uniform(1.0) pixel: fn(){
+        let lit = 1.0 - step(self.left, self.pos.x)
+        return mix(vec4(0.16, 0.19, 0.20, 1.0), vec4(0.62, 0.93, 0.76, 1.0), lit)
+    }}
+}
+let PairAnswer = Tab{width: Fill height: 52 padding: 0 draw_text.text_style: theme.font_bold{font_size: 15}}
+// The granting button keeps its own green in every theme.
+let PairAllow = PairAnswer{
+    draw_bg +: {pixel: fn(){
+        return glass_lens(self.pos, self.rect_size, 13.0, 0.0, self.hover, self.down, 0.0, vec4(0.20, 0.72, 0.47, 1.0), self.theme_accent)
+    }}
+}
+let PairRow = Row{visible: false height: 44 spacing: 8}
+let PairName = Ink{width: Fill padding: 0}
+
 let sheet_color = fn(uv: vec2, glass: vec4, accent: vec4) -> vec3 {
     let unicorn = mix(vec3(0.147, 0.106, 0.225), vec3(0.200, 0.114, 0.206), uv.x)
     return mix(glass.rgb * 0.66, unicorn, accent.a)
@@ -699,6 +725,23 @@ mod.dso.layout(SolidView{
                 }
                 network_panel := ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 6
                     ControlGroup{network_back := Key{text: "‹  System"} SectionTitle{width: Fill text: "Network & SSH"} network_refresh := Key{text: "Refresh"}}
+                    pair_section := View{visible: false width: Fill height: Fit flow: Down spacing: 6
+                        SectionTitle{text: "AI & Laptop Pairing"}
+                        network_api_url := Value{width: Fill padding: 0 text: ""}
+                        pair_identity := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
+                        pair_hint := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
+                        pair_actions := Choices{pair_qr_show := Choice{text: "Show QR Code"} network_api_pair := Choice{text: "Manual key"}}
+                        network_api_code := Caption{visible: false width: Fill padding: 0 draw_text.wrap: Words text: ""}
+                        Caption{padding: 0 text: "Paired devices"}
+                        pair_none := Ink{width: Fill padding: 0 text: "None yet"}
+                        pair_row_0 := PairRow{pair_name_0 := PairName{} pair_revoke_0 := Key{text: "Revoke"}}
+                        pair_row_1 := PairRow{pair_name_1 := PairName{} pair_revoke_1 := Key{text: "Revoke"}}
+                        pair_row_2 := PairRow{pair_name_2 := PairName{} pair_revoke_2 := Key{text: "Revoke"}}
+                        pair_row_3 := PairRow{pair_name_3 := PairName{} pair_revoke_3 := Key{text: "Revoke"}}
+                        pair_more := Choice{visible: false text: ""}
+                        network_api_revoke := Choice{visible: false text: "Revoke All"}
+                        Rule{}
+                    }
                     network_main := View{width: Fill height: Fit flow: Right spacing: 14
                     Section{spacing: 4
                     network_login := Value{width: Fill padding: 0 text: "Waiting for the instrument IPv4 address"}
@@ -709,12 +752,6 @@ mod.dso.layout(SolidView{
                     network_lan := Ink{width: Fill padding: 0 draw_text.wrap: Words text: ""}
                     network_pending := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
                     network_edit := Choice{visible: false text: "Edit IPv4 allowlist…"}
-                    Rule{}
-                    Caption{padding: 0 text: "AI instrument API"}
-                    network_api_url := Ink{width: Fill padding: 0 draw_text.wrap: Words text: ""}
-                    network_api_actions := Choices{visible: false network_api_pair := Choice{text: "Pair computer"} network_api_revoke := Choice{text: "Revoke access"}}
-                    network_api_code := Caption{visible: false width: Fill padding: 0 draw_text.wrap: Words text: ""}
-
                     }
                     Section{spacing: 4
                     Caption{padding: 0 text: "SSH access"}
@@ -917,6 +954,36 @@ mod.dso.layout(SolidView{
                     Row{height: 18
                         link_state := Caption{width: Fill padding: 0 text: "Connecting to instrument"}
                         Caption{padding: Inset{right: 6} text: "Ethernet"} ethernet_ip := Caption{padding: 0 text: "—"}
+                    }
+                }
+                pair_stage := View{visible: false width: Fill height: Fill flow: Down align: Center padding: 12
+                    pair_request := PairCard{width: Fill{max: 560} visible: false
+                        SectionTitle{text: "Incoming pairing request"}
+                        pair_from := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
+                        PairCodeBox{
+                            Caption{padding: 0 text: "Verification Code"}
+                            pair_code := Value{padding: 0 text: "000 000" draw_text.text_style.font_size: 40}
+                        }
+                        pair_countdown := PairCountdown{}
+                        pair_expires := Caption{width: Fill padding: 0 text: ""}
+                        View{width: Fill height: 52 flow: Right spacing: 12 align: Align{y: 0.5}
+                            pair_deny := PairAnswer{text: "Deny"}
+                            pair_allow := PairAllow{text: "Allow"}
+                        }
+                    }
+                    pair_qr := PairCard{width: Fill{max: 560} visible: false
+                        pair_columns := View{width: Fill height: Fit flow: Right spacing: 14 align: Align{y: 0.5}
+                            pair_qr_card := RoundedView{width: Fit height: Fit padding: 6
+                                draw_bg.color: #xffffff draw_bg.border_radius: 10.0
+                                pair_qr_view := DsoQrView{width: 196 height: 196}
+                            }
+                            View{width: Fill height: Fit flow: Down spacing: 8
+                                pair_qr_title := SectionTitle{text: ""}
+                                pair_qr_hint := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
+                                pair_qr_expires := Caption{width: Fill padding: 0 text: ""}
+                                Choices{pair_qr_new := Choice{text: "New Code"} pair_qr_hide := Choice{text: "Hide QR"}}
+                            }
+                        }
                     }
                 }
                 View{width: Fill height: Fill new_batch: true

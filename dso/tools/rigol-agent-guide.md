@@ -28,7 +28,7 @@ The timebase is in seconds per division. The waveform tool returns a page of cal
 
 ## Control from a PC over HTTPS
 
-Open **System → Network & SSH → Pair computer** on the Rigol. On the PC run `python3 dso/tools/dso-ai.py pair SCOPE_IP` and enter the two values shown on the scope. Pairing verifies the scope’s TLS certificate before sending the key. The client saves a private credential file for subsequent calls.
+On the PC run `python3 dso/tools/dso-ai.py pair`. It finds the scope (or takes its address) and shows a 6-digit code. Compare it with the code on the scope and tap **Allow** there. The client pins the scope’s TLS certificate and saves a private credential file for subsequent calls. [SCOPE-AGENTS.md](../SCOPE-AGENTS.md) has the QR and manual-key alternatives and a guide for coding agents.
 
 ```sh
 python3 dso/tools/dso-ai.py api
@@ -41,7 +41,7 @@ python3 dso/tools/dso-ai.py screenshot > panel.png
 python3 dso/tools/dso-ai.py stream > acquisition.dso
 ```
 
-The command list includes HTTP routes and wire formats for other clients. **Revoke access** invalidates the scope’s bearer key and ends active streams. The next pairing creates a fresh key.
+The command list includes HTTP routes and wire formats for other clients. **System → Network & SSH** lists paired devices. **Revoke** removes one device and ends its streams; **Revoke All** removes every device and the manual key.
 
 ## Rigol development worker
 

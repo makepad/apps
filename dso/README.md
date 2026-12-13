@@ -2,7 +2,7 @@
 
 Makepad DSO displays enabled inputs on a Rigol DHO924S or a Mac. The scope view draws calibrated samples on a ten-by-eight graticule. The DC meter shows the instrument's sample-average voltage. The Rust plot preserves the minimum and maximum sample within each screen pixel. Samples stay in Rust memory while Splash owns the layout, interaction and instrument controls.
 
-For AI control over Ethernet, pairing, and live Splash examples, see the [instrument agent guide](tools/rigol-agent-guide.md). The [installed API reference](src/bin/dsoctl/api.txt) lists the instrument methods and their arguments.
+To change your scope with an AI coding agent, start with [SCOPE-AGENTS.md](SCOPE-AGENTS.md). For AI control over Ethernet, pairing, and live Splash examples, see the [instrument agent guide](tools/rigol-agent-guide.md). The [installed API reference](src/bin/dsoctl/api.txt) lists the instrument methods and their arguments.
 
 ## Run and connect
 

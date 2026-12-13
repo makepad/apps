@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if std::env::args().skip(1).eq(["--ai-revoke"]) {
-        api_pair::revoke(&api_pair::directory())?;
+        api_pair::revoke_all(&api_pair::directory())?;
         return Ok(());
     }
     if std::env::args().skip(1).eq(["--network-admin-version"]) {

@@ -15,6 +15,8 @@ perf-trace = []
 
 [dependencies]
 makepad-os-dwc3-gadget = { path = "../../../os/platforms/rk3399/drivers/rk3399_dwc3_gadget" }
+makepad-device-pair = { path = "../../../libs/device_pair" }
+makepad-os-net = { path = "../../../os/net" }
 makepad-ai-services = { path = "../../../libs/ai/services" }
 makepad-strict-json = { path = "../../../libs/strict_json" }
 makepad-network = { path = "../../../platform/network" }

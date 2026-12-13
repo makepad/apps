@@ -25,7 +25,8 @@ pub(super) fn request(ip: IpAddr, op: &Op, cancelled: &AtomicBool) -> Result<Str
     let record = parse(&record).map_err(|_|missing())?;
     let field = |key|record.get(key).and_then(Value::as_str).ok_or_else(missing);
     let host=field("host")?; let pin=field("pin")?; let key=field("key")?;
-    if !(pin.len()==64 && key.len()==32 && pin.bytes().chain(key.bytes()).all(|b|b.is_ascii_hexdigit())) { return Err(missing()); }
+    // 64 digits for a paired client token, 32 for a manual access key.
+    if !(pin.len()==64 && matches!(key.len(),32|64) && pin.bytes().chain(key.bytes()).all(|b|b.is_ascii_hexdigit())) { return Err(missing()); }
     if !(host, PORT).to_socket_addrs().map_err(unavailable)?.any(|addr| addr.ip()==ip) {
         return Err((403,"The connected acquisition and the saved scope pairing name different instruments".into()));
     }

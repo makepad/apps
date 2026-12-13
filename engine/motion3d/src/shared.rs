@@ -99,6 +99,7 @@ pub fn to_material(id: scene::MaterialId, m: &MaterialFrame, far: f32, pictures:
                 emissive_map: map_ref(&m.maps.emissive),
                 occlusion_map: map_ref(&m.maps.occlusion),
                 occlusion_strength: m.occlusion_strength.clamp(0.0, 1.0),
+                ..Default::default()
             })
         }
     };

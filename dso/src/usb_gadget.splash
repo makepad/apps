@@ -1,0 +1,80 @@
+use mod.prelude.widgets.*
+use mod.widgets.*
+
+let Ink = Label{padding: 0 margin: 0 draw_text.color: #xdce9e5 draw_text.text_style: theme.font_regular{font_size: 13}}
+let Head = Ink{draw_text.text_style.font_size: 21}
+let Mono = Ink{draw_text.color: #x93afa9 draw_text.text_style: theme.font_code{font_size: 10}}
+let Key = Button{width: Fill height: 42 padding: 0 margin: 0
+    draw_text.color: #xe2efea draw_text.text_style: theme.font_regular{font_size: 12}
+    draw_bg +: {active: instance(0.0) pixel: fn(){
+        let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+        sdf.box(0.5, 0.5, self.rect_size.x-1.0, self.rect_size.y-1.0, 5.0)
+        sdf.fill_keep(mix(mix(#x202e33,#x1e514b,self.active),#x41615b,self.down))
+        sdf.stroke(mix(#x36484c,#x5bc4a7,self.active),1.0)
+        return sdf.result
+    }}
+}
+let Row = View{width: Fill height: Fit flow: Right spacing: 6 align: Align{y: 0.5}}
+let Stage = View{width: Fill height: Fill flow: Down spacing: 10}
+let Card = SolidView{draw_bg.color: #x142023 flow: Down spacing: 8 padding: 12}
+mod.widgets.UsbGadgetWorkspace = SolidView{
+    width: Fill height: Fill flow: Down spacing: 8 padding: 12 draw_bg.color: #x0c1417
+    Row{height: 44
+        usb_back := Key{width: 86 text: "‹  System"}
+        Head{text: "USB Device"}
+        usb_badge := Mono{width: 118 text: "DISCONNECTED" draw_text.color: #x72dab9}
+        View{width: Fill height: 1}
+        usb_counts := Mono{}
+        usb_host := Key{width: 94 text: "Host Sim"}
+        usb_connect := Key{width: 112 text: "Connect"}
+    }
+    Row{
+        usb_keyboard := Key{text: "Keyboard"} usb_midi := Key{text: "MIDI"}
+        usb_mouse := Key{text: "Mouse"} usb_serial := Key{text: "Serial"}
+        usb_composite := Key{text: "Composite"}
+    }
+    usb_notice := Ink{visible: false width: Fill draw_text.color: #xffcb8b}
+    Row{height: Fill spacing: 10
+        Card{width: Fill height: Fill
+            usb_tabs := Row{visible: false usb_tab_k := Key{text: "Kbd"} usb_tab_i := Key{text: "MIDI"} usb_tab_m := Key{text: "Mouse"}}
+            usb_keys := Stage{
+                Row{Head{text: "Keyboard"} View{width: Fill height: 1}
+                    usb_caps := Key{width: 58 height: 30 text: "CAPS"} usb_num := Key{width: 54 height: 30 text: "NUM"} usb_scrl := Key{width: 54 height: 30 text: "SCRL"}
+                }
+                Row{usb_key_1 := Key{text: "1"} usb_key_2 := Key{text: "2"} usb_key_3 := Key{text: "3"} usb_key_4 := Key{text: "4"} usb_key_5 := Key{text: "5"} usb_key_6 := Key{text: "6"} usb_key_7 := Key{text: "7"} usb_key_8 := Key{text: "8"} usb_key_9 := Key{text: "9"} usb_key_0 := Key{text: "0"}}
+                Row{usb_key_q := Key{text: "Q"} usb_key_w := Key{text: "W"} usb_key_e := Key{text: "E"} usb_key_r := Key{text: "R"} usb_key_t := Key{text: "T"} usb_key_y := Key{text: "Y"} usb_key_u := Key{text: "U"} usb_key_i := Key{text: "I"} usb_key_o := Key{text: "O"} usb_key_p := Key{text: "P"}}
+                Row{usb_key_a := Key{text: "A"} usb_key_s := Key{text: "S"} usb_key_d := Key{text: "D"} usb_key_f := Key{text: "F"} usb_key_g := Key{text: "G"} usb_key_h := Key{text: "H"} usb_key_j := Key{text: "J"} usb_key_k := Key{text: "K"} usb_key_l := Key{text: "L"}}
+                Row{usb_key_z := Key{text: "Z"} usb_key_x := Key{text: "X"} usb_key_c := Key{text: "C"} usb_key_v := Key{text: "V"} usb_key_b := Key{text: "B"} usb_key_n := Key{text: "N"} usb_key_m := Key{text: "M"}}
+                Row{usb_ctrl := Key{text: "Ctrl"} usb_shift := Key{text: "Shift"} usb_alt := Key{text: "Alt"} usb_cmd := Key{text: "Cmd"} usb_space := Key{text: "Space"}}
+                Row{usb_hello := Key{text: "Hello"} usb_copy := Key{text: "Ctrl+C"} usb_enter := Key{text: "Enter"} usb_tab := Key{text: "Tab"} usb_arrows := Key{text: "Arrows"}}
+                usb_host_led := Key{width: 142 text: "Test Host LEDs"}
+            }
+            usb_music := Stage{visible: false
+                Row{Head{text: "MIDI keyboard"} View{width: Fill height: 1} usb_note := Mono{}}
+                usb_piano := UsbGadgetSurface{width: Fill height: Fill}
+                Row{usb_oct_less := Key{text: "Oct −"} usb_oct := Mono{width: 36} usb_oct_more := Key{text: "Oct +"}
+                    usb_vel_less := Key{text: "Vel −"} usb_vel := Mono{width: 36} usb_vel_more := Key{text: "Vel +"}}
+                Row{usb_mod := Key{text: "Mod · 0"} usb_cut := Key{text: "Cutoff · 64"} usb_bend := Key{text: "Bend · 0"} usb_sustain := Key{text: "Sustain"}}
+                Row{usb_chord := Key{text: "Chord"} usb_arp := Key{text: "Arpeggio"} usb_host_midi := Key{text: "Host note"}}
+            }
+            usb_pointer := Stage{visible: false
+                Row{Head{text: "Trackpad"} View{width: Fill height: 1} usb_delta := Mono{}}
+                usb_pad := UsbGadgetSurface{trackpad: true width: Fill height: Fill}
+                Row{usb_left := Key{text: "Left"} usb_middle := Key{text: "Middle"} usb_right := Key{text: "Right"}}
+                Row{usb_up := Key{text: "Scroll up"} usb_down := Key{text: "Scroll down"}}
+            }
+            usb_terminal := Stage{visible: false
+                Row{Head{text: "Serial console"} View{width: Fill height: 1} usb_lines := Mono{}}
+                ScrollYView{width: Fill height: Fill flow: Down usb_console := Mono{width: Fill draw_text.wrap: Words}}
+                Row{usb_at := Key{text: "AT"} usb_ping := Key{text: "PING"} usb_idn := Key{text: "*IDN?"} usb_host_serial := Key{text: "Host OUT"}}
+                Row{usb_text := TextInput{width: Fill height: 44 margin: 0 empty_text: "Serial payload"} usb_send := Key{width: 80 text: "Send"}}
+            }
+        }
+        Card{width: 330 height: Fill
+            Head{text: "Bus debugger"}
+            usb_endpoints := Mono{width: Fill draw_text.wrap: Words}
+            Row{usb_all := Key{text: "All"} usb_setup := Key{text: "SETUP"} usb_data := Key{text: "DATA"} usb_clear := Key{text: "Clear"}}
+            ScrollYView{width: Fill height: Fill flow: Down usb_packets := Mono{width: Fill height: Fit draw_text.wrap: Words}}
+        }
+    }
+}

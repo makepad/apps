@@ -1,0 +1,64 @@
+#!/bin/sh
+# Mount the existing DHO924S Android userdata filesystem for DSO releases.
+set -eu
+card=/dev/mmcblk0
+target=/mnt/makepad-data
+config=/oos/makepad-dso
+fail() { echo "dso-storage: $*" >&2; exit 1; }
+action=${1:-mount}
+case "$action" in identify|mount|writable|readonly) ;; *) fail 'use identify, mount, writable or readonly';; esac
+. /etc/oos-board
+[ "$OOS_BOARD" = dho ] && [ "$OOS_PARM_LBA" = 8192 ] || fail 'unsupported board layout'
+case "$(readlink -f /sys/block/mmcblk0/device)" in *"/$OOS_CARD_CONTROLLER.mmc/"*) ;; *) fail 'unexpected card controller';; esac
+# Rockchip PARM offsets are relative to the 8192-sector reserved prefix.
+dd if="$card" bs=512 skip="$OOS_PARM_LBA" count=2 2>/dev/null |
+    tr -d '\000' | grep -Fq -- '-@0x00600000(userdata)' || fail 'userdata layout differs'
+sector=$((0x00600000 + OOS_PARM_LBA))
+offset=$((sector * 512))
+read_super() {
+    dd if="$card" bs=512 skip=$((sector + 2)) count=1 2>/dev/null |
+        od -An -tx1 -j"$1" -N"$2" | tr -d ' \n'
+}
+[ "$(read_super 56 2)" = 53ef ] || fail 'missing ext4 superblock'
+uuid=$(read_super 104 16)
+[ "${#uuid}" = 32 ] || fail 'unreadable filesystem UUID'
+if [ "$action" = identify ]; then echo "$uuid"; exit 0; fi
+[ -r "$config/data.uuid" ] && [ "$uuid" = "$(cat "$config/data.uuid")" ] || fail 'userdata UUID differs from the provisioned filesystem'
+lock=/tmp/makepad-dso-storage.lock
+mkdir "$lock" || fail 'another mount change is in progress'
+loop=
+cleanup() {
+    [ -z "$loop" ] || losetup -d "$loop" || :
+    rmdir "$lock"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+[ ! -L "$target" ] || fail "$target is a symlink"
+mkdir -p "$target"
+existing=$(awk -v t="$target" '$2==t {print $1, $3, $4}' /proc/mounts)
+if [ -n "$existing" ]; then
+    set -- $existing
+    case "$1" in /dev/loop[0-9]*) ;; *) fail "unexpected mount at $target";; esac
+    info=/sys/class/block/${1##*/}/loop
+    [ "$2" = ext4 ] && [ "$(cat "$info/backing_file")" = "$card" ] &&
+        [ "$(cat "$info/offset")" = "$offset" ] || fail "unexpected device at $target"
+    case "$action:,$3," in
+        writable:*,ro,*) mount -o remount,rw,nosuid,nodev,noatime "$target";;
+        readonly:*,rw,*)
+            if awk '$2 == "/mnt/makepad-node" {node=1} END {exit !node}' /proc/mounts; then
+                # The independent worker mount still has live build files.
+                mount -o remount,bind,ro,nosuid,nodev,noatime "$target"
+            else
+                mount -o remount,ro,nosuid,nodev,noatime "$target"
+            fi;;
+    esac
+else
+    [ -z "$(ls -A "$target")" ] || fail "$target is not empty"
+    mode=ro
+    [ "$action" != writable ] || mode=rw
+    chosen=$(losetup -f)
+    losetup -o "$offset" "$chosen" "$card"
+    loop=$chosen
+    mount -t ext4 -o "$mode,nosuid,nodev,noatime" "$loop" "$target"
+    loop=
+fi

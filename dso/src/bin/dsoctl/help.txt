@@ -1,0 +1,12 @@
+Makepad DSO — live Splash control
+
+  dsoctl --guide              Read the quickstart for custom instrument panels
+  dsoctl --api                List this release's mod.dso call signatures
+  dsoctl --example voltage    Print the editable CH1 voltage panel to stdout
+  dsoctl 'EXPRESSION'         Evaluate Splash in the running application
+  dsoctl < panel.splash       Preview a complete panel from standard input
+  dsoctl --restore-ui         Reload the shipping panel and its default key handler
+  dsoctl --screenshot         Write the current on-scope panel to stdout as PNG
+
+In the scope's host shell, use dso-boot eval in place of dsoctl.
+For a first readback, run dso-boot eval 'mod.dso.status().channels.ch1'.

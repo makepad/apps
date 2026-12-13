@@ -1,0 +1,282 @@
+use super::*;
+
+/// A physical display column covers the portion of the piecewise-linear record
+/// between its edges. Keep the positions of both actual extrema inside it.
+struct Interval {
+    a: Vec2d,
+    b: Vec2d,
+    top: Vec2d,
+    bottom: Vec2d,
+}
+
+#[derive(Clone, Copy)]
+struct Projection<'a> {
+    extrema: &'a [(u32,u32)],
+    first: f64,
+    span: f64,
+    scale: f64,
+    offset: f64,
+    pixel: f64,
+}
+
+impl Projection<'_> {
+    fn display(cal: &PlotCalibration) -> Self {
+        let span = cal.seconds_per_div * 10.;
+        Self { extrema: &[], first: (cal.delay_seconds - span*0.5 - cal.x_origin)/cal.x_increment,
+            span: span/cal.x_increment, scale: cal.volts_per_div, offset: cal.offset_volts, pixel: cal.pixel }
+    }
+}
+
+// The block index contains the actual sample positions, including isolated
+// peaks. Reusing it bounds work when a full-memory record spans millions of points.
+fn candidates(mut start: usize, end: usize, extrema: &[(u32, u32)], mut visit: impl FnMut(usize)) {
+    if !extrema.is_empty() {
+        let size = crate::raw_record::PEAK_BLOCK;
+        let aligned = start.next_multiple_of(size).min(end);
+        for i in start..aligned { visit(i); }
+        start = aligned;
+        while start + size <= end {
+            let (min, max) = extrema[start / size];
+            visit(min as usize);
+            visit(max as usize);
+            start += size;
+        }
+    }
+    for i in start..end { visit(i); }
+}
+
+fn intervals(plot: Rect, samples: &[f32], axis: Projection<'_>, mut emit: impl FnMut(usize, Interval)) {
+    if samples.is_empty() || !(axis.span.is_finite() && axis.span > 0. && axis.scale > 0.) { return; }
+    let start = axis.first;
+    let samples_per_px = axis.span / plot.size.x;
+    let last = (samples.len() - 1) as f64;
+    let point = |sample: f64, volts: f64| dvec2((sample - start) / samples_per_px,
+        (0.5 - (volts + axis.offset) / (8.0 * axis.scale)) * plot.size.y);
+    for col in 0..(plot.size.x/axis.pixel).ceil() as usize {
+        let left = start + col as f64 * axis.pixel * samples_per_px;
+        let right = start + ((col + 1) as f64 * axis.pixel).min(plot.size.x) * samples_per_px;
+        if right < 0.0 || left > last { continue; }
+        let a = left.clamp(0.0, last);
+        let b = right.clamp(a, last);
+        let first = sample_at(samples, a);
+        let end = sample_at(samples, b);
+        let mut high = (a, first);
+        let mut low = high;
+        let mut include = |i:usize| {
+            let value = f64::from(samples[i]);
+            if value > high.1 { high = (i as f64, value); }
+            if value < low.1 { low = (i as f64, value); }
+        };
+        candidates(a.ceil() as usize, b.floor() as usize + 1, axis.extrema, &mut include);
+        if end > high.1 { high = (b, end); }
+        if end < low.1 { low = (b, end); }
+        emit(col, Interval { a: point(a, first), b: point(b, end),
+            top: point(high.0, high.1), bottom: point(low.0, low.1) });
+    }
+}
+
+pub(super) fn trace_columns(plot: Rect, frame: &Frame, cal: &PlotCalibration, mut emit: impl FnMut(usize, f64, f64)) {
+    intervals(plot, &frame.samples, Projection::display(cal), |col, r| {
+        let top = (r.top.y - cal.pixel * 0.7).max(0.0);
+        let bottom = (r.bottom.y + cal.pixel * 0.7).min(plot.size.y);
+        if bottom > top { emit(col, top, bottom); }
+    });
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Segment { a: Vec2f, b: Vec2f }
+
+fn sample_dots(plot: Rect, samples: &[f32], axis: Projection<'_>, out: &mut Vec<Segment>) {
+    out.clear();
+    if samples.is_empty() || axis.span <= 0.0 || axis.scale <= 0.0 { return; }
+    let columns = (plot.size.x / axis.pixel).ceil() as usize;
+    if columns == 0 { return; }
+    let bound = |n: f64| (n.max(0.0) as usize).min(samples.len());
+    let mut point = |i: usize| {
+        let y = (0.5 - (f64::from(samples[i]) + axis.offset) / (8.0 * axis.scale)) * plot.size.y;
+        if !(0.0..=plot.size.y).contains(&y) { return; }
+        let x = (i as f64 - axis.first) / axis.span * plot.size.x;
+        let at = vec2f(x as f32, y as f32);
+        out.push(Segment { a: at, b: at });
+    };
+    let end = bound((axis.first + axis.span).floor() + 1.0);
+    if axis.span <= 4.0 * columns as f64 {
+        for i in bound(axis.first.ceil())..end { point(i); }
+        return;
+    }
+    // In a dense column, preserve both true extrema as unconnected samples.
+    // This is also the representation used for the full-record overview.
+    let per_column = axis.span * axis.pixel / plot.size.x;
+    let mut start = bound(axis.first.ceil());
+    for col in 0..columns {
+        let stop = if col + 1 == columns { end } else { bound((axis.first + (col+1) as f64 * per_column).ceil()) };
+        if start >= stop { continue; }
+        let (mut low, mut high) = (start, start);
+        candidates(start, stop, axis.extrema, |i| {
+            if samples[i] < samples[low] { low = i; }
+            if samples[i] > samples[high] { high = i; }
+        });
+        point(low);
+        if high != low { point(high); }
+        start = stop;
+    }
+}
+
+fn trace_segments(plot: Rect, samples: &[f32], axis: Projection<'_>, out: &mut Vec<Segment>) {
+    out.clear();
+    intervals(plot, samples, axis, |_, r| {
+        let mut append = |from: Vec2d, to: Vec2d| {
+            // The measured centerline can lie far off screen. Clip before
+            // converting to GPU precision, allowing the maximum pen radius.
+            let lo = -8.0;
+            let hi = plot.size.y + 8.0;
+            if from.y.max(to.y) < lo || from.y.min(to.y) > hi { return; }
+            let clipped = |p: Vec2d| {
+                let y = p.y.clamp(lo, hi);
+                let x = if y == p.y { p.x } else { from.x + (to.x-from.x) * ((y-from.y)/(to.y-from.y)) };
+                vec2f(x as f32, y as f32)
+            };
+            let a = clipped(from);
+            let b = clipped(to);
+            // Long runs of identical ADC values are exactly one line.
+            if let Some(last) = out.last_mut() {
+                if last.b == a && b.y == a.y && last.a.y == a.y {
+                    last.b = b;
+                    return;
+                }
+            }
+            out.push(Segment { a, b });
+        };
+        let mut prev = r.a;
+        let (first, second) = if r.top.x <= r.bottom.x { (r.top, r.bottom) } else { (r.bottom, r.top) };
+        for p in [first, second] {
+            if p != prev && p != r.b { append(prev, p); prev = p; }
+        }
+        append(prev, r.b);
+    });
+}
+
+pub(super) struct TraceRecord {
+    hardware_id: u64,
+    calibration: PlotCalibration,
+    segments: Vec<Segment>,
+}
+
+impl DrawMeterStroke {
+    pub(super) fn begin_stroke(&mut self, cx: &mut Cx2d, color: Vec4f, weight: f64, pixel: f64) {
+        self.ink = color;
+        self.brush = vec2f((0.5 * weight.max(0.7 * pixel)) as f32, (0.58 * pixel) as f32);
+        self.begin_many_instances(cx);
+    }
+
+    pub(super) fn stroke_segment(&mut self, cx: &mut Cx2d, a: Vec2d, b: Vec2d) {
+        let pad = f64::from(self.brush.x + self.brush.y);
+        let x = a.x.min(b.x) - pad;
+        let y = a.y.min(b.y) - pad;
+        self.segment = vec4f((a.x-x) as f32, (a.y-y) as f32, (b.x-x) as f32, (b.y-y) as f32);
+        self.draw_abs(cx, rectangle(x, y, (a.x-b.x).abs() + 2.0*pad, (a.y-b.y).abs() + 2.0*pad));
+    }
+}
+
+impl DsoPlot {
+    pub(super) fn raw_stroke(&mut self, cx: &mut Cx2d, rect: Rect, samples: &[f32], first: f64,
+        span: f64, scale: f64, offset: f64, weight: f64, ink: Vec4f, pixel: f64, extrema: &[(u32,u32)], dots: bool) {
+        let axis = Projection { first, span, scale, offset, pixel, extrema };
+        if dots { sample_dots(rect, samples, axis, &mut self.raw_segments); }
+        else { trace_segments(rect, samples, axis, &mut self.raw_segments); }
+        cx.push_clip_rect(rect);
+        self.draw_meter_stroke.begin_stroke(cx, ink, weight, pixel);
+        for s in &self.raw_segments {
+            self.draw_meter_stroke.stroke_segment(cx, rect.pos + dvec2(s.a.x.into(), s.a.y.into()),
+                rect.pos + dvec2(s.b.x.into(), s.b.y.into()));
+        }
+        self.draw_meter_stroke.end_many_instances(cx);
+        cx.pop_clip_rect();
+    }
+
+    pub(super) fn line_weight(&self) -> f64 {
+        if self.preview_kind != 0 { self.trace_weight.clamp(0.8, 1.8) }
+        else { self.trace_weight.clamp(0.6, 12.0) }
+    }
+
+    pub(super) fn stroke_front(&mut self, cx: &mut Cx2d, plot: Rect, frame: &Frame, pixel: f64,
+        ink: Vec4f, excitation: Option<f32>) {
+        let weight = self.line_weight();
+        let cal = PlotCalibration::new(plot, pixel, frame, self.wave_zoom);
+        let cache = &mut self.live_records[frame.channel.index()];
+        if cache.as_ref().is_none_or(|r| r.hardware_id != frame.hardware_frames || r.calibration != cal) {
+            let mut segments = cache.take().map(|r| r.segments).unwrap_or_default();
+            trace_segments(plot, &frame.samples, Projection::display(&cal), &mut segments);
+            *cache = Some(TraceRecord { hardware_id: frame.hardware_frames, calibration: cal, segments });
+        }
+        self.draw_rect.end_many_instances(cx);
+        cx.push_clip_rect(plot);
+        let draw = if let Some(t) = excitation {
+            self.draw_fading_stroke.excitation = t;
+            &mut self.draw_fading_stroke.draw_super
+        } else { &mut self.draw_meter_stroke };
+        draw.begin_stroke(cx, ink, weight, pixel);
+        for s in &cache.as_ref().unwrap().segments {
+            draw.stroke_segment(cx, plot.pos + dvec2(f64::from(s.a.x), f64::from(s.a.y)),
+                plot.pos + dvec2(f64::from(s.b.x), f64::from(s.b.y)));
+        }
+        draw.end_many_instances(cx);
+        cx.pop_clip_rect();
+        self.draw_rect.begin_many_instances(cx);
+    }
+
+    pub(super) fn live_trace(&mut self, cx: &mut Cx2d, plot: Rect, frame: &Frame, pixel: f64, ink: Vec4f) {
+        self.stroke_front(cx, plot, frame, pixel, ink, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_dots_are_original_samples_with_no_intermediate_voltages() {
+        let samples = [0.0, 0.5, -0.5, 0.0];
+        let plot = rectangle(0.0, 0.0, 100.0, 80.0);
+        let mut dots = Vec::new();
+        let axis = Projection { first: 0.5, span: 2.0, scale: 0.5, offset: 0.0, pixel: 1.0, extrema: &[] };
+        sample_dots(plot, &samples, axis, &mut dots);
+        assert_eq!(dots.len(), 2);
+        assert_eq!((dots[0].a, dots[1].a), (vec2f(25.0, 30.0), vec2f(75.0, 50.0)));
+        assert!(dots.iter().all(|p| p.a == p.b));
+        let mut dense = vec![0.0; 32768];
+        dense[23733] = -1.0;
+        let peaks = crate::raw_record::block_extrema(&dense);
+        let axis = Projection { first: 0.0, span: 32767.0, extrema: &peaks, ..axis };
+        sample_dots(plot, &dense, axis, &mut dots);
+        assert!(dots.len() <= 200);
+        assert!(dots.iter().any(|s| s.a.y == 60.0 && (s.a.x - 100.0 * 23733.0 / 32767.0).abs() < 1e-5));
+    }
+
+    #[test]
+    fn thick_pen_keeps_adjacent_opposing_subpixel_spikes_in_acquisition_order() {
+        let mut f = test_waveform(30);
+        f.samples.fill(0.0);
+        f.samples[239] = -2.0;
+        f.samples[240] = 2.0;
+        let rect = rectangle(11.0, 22.0, 16.0, 120.0);
+        let cal = PlotCalibration::new(rect, 1.0, &f, false);
+        let mut segments = Vec::new();
+        trace_segments(rect, &f.samples, Projection::display(&cal), &mut segments);
+        let p = |n: usize| {
+            let x = ((f.x_origin + n as f64 * f.x_increment - f.delay_seconds) / (10.0*f.seconds_per_div) + 0.5) * rect.size.x;
+            let y = (0.5 - (f64::from(f.samples[n]) + f.offset_volts) / (8.0*f.volts_per_div)) * rect.size.y;
+            vec2f(x as f32,y as f32)
+        };
+        let (a,b) = (p(239),p(240));
+        assert!((b.x-a.x)>0.0 && (b.x-a.x)<1.0);
+        assert!(segments.iter().any(|s| s.a == a && s.b == b));
+        // The capture ends inside the right edge. Its outlined pen never
+        // extends the underlying centerline beyond the measured data.
+        assert_eq!(segments.last().unwrap().b.x,p(f.samples.len()-1).x);
+        f.samples.fill(0.0);
+        trace_segments(rect,&f.samples,Projection::display(&cal),&mut segments);
+        assert_eq!(segments.len(),1);
+        assert_eq!(segments[0].a.y,segments[0].b.y);
+    }
+}

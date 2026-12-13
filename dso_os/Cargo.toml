@@ -1,0 +1,35 @@
+# Standalone workspace: static MakepadOS ARM64 boot image running `makepad-dso` directly on
+# hardware Mali-T860 MP4 + Zynq FPGA/XDMA + FT5422 touch + front-panel UART0 (Rigol DHO924S).
+# Always build from this directory with `--target aarch64-unknown-linux-gnu` so `.cargo/config.toml`
+# applies `--cfg makepad_os` and static relocation.
+[workspace]
+
+[package]
+name = "makepad-dso-os"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Direct bare-metal MakepadOS ARM64 boot image for Makepad DSO"
+publish = false
+
+[[bin]]
+name = "makepad-dso-os"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+perf-trace = ["makepad-os-jit-host/perf-trace", "makepad-dso/perf-trace"]
+
+[dependencies]
+makepad-dso = { path = "../dso" }
+makepad-os-jit-host = { path = "../../../os/jit_host", default-features = false, features = ["gpu-mali"] }
+
+[profile.release]
+panic = "unwind"
+opt-level = 3
+lto = false
+codegen-units = 16
+debug = false
+strip = "symbols"
+incremental = true

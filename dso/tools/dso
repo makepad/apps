@@ -1,0 +1,49 @@
+#!/bin/sh
+# User-facing commands in the OOS host shell. The UI and its socket live in the application runtime.
+set -eu
+boot=/bin/dso-boot
+projects=/oos/makepad-dso/projects
+usage() {
+    cat <<'HELP'
+Makepad DSO
+  dso guide                 Read the on-instrument developer guide
+  dso api                   List the Splash API in the installed release
+  dso status                Read live acquisition and UI state
+  dso new NAME              Create a persistent, editable CH1 voltmeter
+  dso preview FILE          Load a Splash file into the running UI (or use stdin)
+  dso screenshot            Write a fresh panel PNG to stdout
+  dso restore               Reload the bundled UI
+  dso eval [EXPRESSION]     Evaluate Splash (or use stdin)
+  dso stream                Stream binary samples and instrument state to stdout
+HELP
+}
+case "${1:-help}" in
+    help|--help|-h) usage ;;
+    guide|api) [ "$#" -eq 1 ] || exit 2; exec "$boot" eval "--$1" ;;
+    status) [ "$#" -eq 1 ] || exit 2; exec "$boot" eval 'mod.dso.status()' ;;
+    eval) shift; exec "$boot" eval "$@" ;;
+    screenshot) [ "$#" -eq 1 ] || exit 2; exec "$boot" eval --screenshot ;;
+    restore) [ "$#" -eq 1 ] || exit 2; exec "$boot" eval --restore-ui ;;
+    stream) [ "$#" -eq 1 ] || exit 2; exec "$boot" stream --all ;;
+    new)
+        [ "$#" -eq 2 ] || { echo 'Usage: dso new NAME' >&2; exit 2; }
+        case "$2" in ''|[!a-zA-Z0-9]*|*[!a-zA-Z0-9_-]*) echo 'Use a letter or digit first, then letters, digits, underscores or hyphens.' >&2; exit 2;; esac
+        [ "${#2}" -le 64 ] || { echo 'Project name is longer than 64 characters.' >&2; exit 2; }
+        awk '$2=="/oos" && $3=="ext4" {ok=1} END{exit !ok}' /proc/mounts || { echo 'Persistent OOS storage is unavailable.' >&2; exit 1; }
+        umask 077
+        mkdir -p "$projects"
+        file="$projects/$2.splash"
+        staging=$(mktemp "$projects/.new.XXXXXX")
+        trap 'rm -f "$staging"' EXIT
+        trap 'exit 1' HUP INT TERM
+        "$boot" eval --example voltage > "$staging"
+        [ -s "$staging" ] || { echo 'The installed app has no voltmeter example.' >&2; exit 1; }
+        ln -T "$staging" "$file" || { echo 'Could not create the project. Choose a new name if it already exists.' >&2; exit 1; }
+        printf '%s\n' "$file"
+        ;;
+    preview)
+        if [ "$#" -eq 1 ]; then exec "$boot" eval; fi
+        [ "$#" -eq 2 ] || { echo 'Usage: dso preview [FILE]' >&2; exit 2; }
+        exec "$boot" eval < "$2" ;;
+    *) usage >&2; exit 2 ;;
+esac

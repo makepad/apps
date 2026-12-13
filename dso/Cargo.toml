@@ -1,0 +1,34 @@
+[package]
+name = "makepad-dso"
+default-run = "makepad-dso"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Live waveform and DC voltage instrument for the Rigol DHO924S"
+
+[package.metadata.makepad.desktop]
+name = "Makepad DSO"
+identifier = "nl.makepad.dso"
+
+[features]
+perf-trace = []
+
+[dependencies]
+makepad-os-dwc3-gadget = { path = "../../../os/platforms/rk3399/drivers/rk3399_dwc3_gadget" }
+makepad-ai-services = { path = "../../../libs/ai/services" }
+makepad-strict-json = { path = "../../../libs/strict_json" }
+makepad-network = { path = "../../../platform/network" }
+makepad-bounded-http = { path = "../../../libs/bounded_http" }
+makepad-base64 = { path = "../../../libs/base64" }
+makepad-core-util = { path = "../../../libs/core_util" }
+makepad-remote = { path = "../../../libs/remote" }
+makepad-zune-png = { path = "../../../libs/zune/zune-png" }
+makepad-micro-serde = { path = "../../../libs/micro_serde" }
+makepad-audio-dsp = { path = "../../../libs/audio_dsp" }
+makepad-widgets = { path = "../../../widgets", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+makepad-widgets = { path = "../../../widgets", default-features = false, features = ["data"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }

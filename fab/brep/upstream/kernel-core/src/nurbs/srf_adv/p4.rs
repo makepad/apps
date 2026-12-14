@@ -71,7 +71,6 @@ use crate::nurbs::bezier::{srf_extend_4d, ExtendAt};
 use crate::nurbs::crv_adv::p1::BARE_FLAG_REASON;
 use crate::nurbs::crv_adv::p2::SumDiff;
 use crate::nurbs::crv_basic::{curves_are_compatible, Boundary, Curve};
-use crate::nurbs::crv_fit::p1::approx_knots;
 use crate::nurbs::crv_tool::p2::make_compatible;
 use crate::nurbs::funcs_basic::CurveFunction;
 use crate::nurbs::geom::{
@@ -79,7 +78,7 @@ use crate::nurbs::geom::{
 };
 use crate::nurbs::index::{at, at2, oob, put, put2};
 use crate::nurbs::knots::{KnotVector, Side};
-use crate::nurbs::math::{combine2_pts, float_op_is_bad, CPoint, FloatOp, MODEL_TOL};
+use crate::nurbs::math::{combine2_pts, float_op_is_bad, CPoint, FloatOp, MODEL_TOL, NOW};
 use crate::nurbs::srf_basic::{Direction, Surface, WEIGHT_TOL};
 use crate::nurbs::srf_common::{corner_pts, extrude_crv, ruled_srf};
 use crate::nurbs::srf_tool::p4::make_compatible_uv;
@@ -700,7 +699,6 @@ pub fn sweep_cross_tangent_crv(
     const OP: &str = OP_SWEEP_CT;
     let pc = super::degree(cross_section.degree(), OP)?;
     let (nc, mc) = cross_section.array_sizes();
-    let knt = cross_section.knot_vector()?;
     let uk = cross_section.knots();
     if pc == 0 {
         return Err(SolidError::InvalidInput {
@@ -709,7 +707,7 @@ pub fn sweep_cross_tangent_crv(
         });
     }
 
-    // Count cross_section segments.
+    // Check cross_section has at least one non-zero knot span.
     let mut segment_count = 0usize;
     for i1 in 1..=mc {
         if at(uk, i1, OP)? - at(uk, i1 - 1, OP)? > PTOL {
@@ -722,53 +720,31 @@ pub fn sweep_cross_tangent_crv(
             reason: "cross section without a knot span",
         });
     }
-    let sample_count = pc
-        .checked_mul(segment_count)
-        .and_then(|x| x.checked_add(1))
-        .ok_or_else(|| oob(OP))?;
-    let mut cross_tangents = super::filled(sample_count, Vec3::ZERO, OP)?;
-    let mut params = super::filled(sample_count, 0.0, OP)?;
 
-    let mut sample: Option<Vec3> = None;
-    let mut i_smp = 0usize;
-    let mut i_seg = 0usize;
-    for i1 in 1..=mc {
-        let (k0, k1) = (at(uk, i1 - 1, OP)?, at(uk, i1, OP)?);
-        if k1 - k0 > PTOL {
-            // Sample each segment pc times (last segment gets pc + 1).
-            let cnt = pc + usize::from(i_seg == segment_count - 1);
-            let du = (k1 - k0) / pc as f64;
-            put(&mut params, i_smp, k0, OP)?;
-            for _ in 0..cnt {
-                // Sample the cross section; upstream ignores a failed evaluation (a
-                // parameter rounded past the last knot) and keeps the last sample.
-                match cross_section.eval(at(&params, i_smp, OP)?, Side::Left) {
-                    Ok(s) => sample = Some(s),
-                    Err(e) if sample.is_none() => return Err(e),
-                    Err(_) => {}
-                }
-                let sample = sample.ok_or_else(|| oob(OP))?;
-                // Sv(u,v) = Tv(v) + Mv(v)C(u).
-                let [r0, r1, r2] = *rma;
-                let [d0, d1, d2] = *drma;
-                let ct = Vec3::new(
-                    cross_tangent_row(dtrajectory.x, scale, dscale, d0, r0, sample),
-                    cross_tangent_row(dtrajectory.y, scale, dscale, d1, r1, sample),
-                    cross_tangent_row(dtrajectory.z, scale, dscale, d2, r2, sample),
-                );
-                put(&mut cross_tangents, i_smp, ct, OP)?;
-                i_smp += 1;
-                if i_smp < sample_count {
-                    let prev = at(&params, i_smp - 1, OP)?;
-                    put(&mut params, i_smp, prev + du, OP)?;
-                }
-            }
-            i_seg += 1;
+    // Sv(u, v) = Tv(v) + Mv(v) C(u) is an exact affine map of C(u), so applying it
+    // directly to the Euclidean control points (preserving C's weights and knot vector)
+    // is exact for both polynomial and rational cross sections and preserves C1/G1
+    // continuity across closed seams without least-squares distortion.
+    let [r0, r1, r2] = *rma;
+    let [d0, d1, d2] = *drma;
+    let cpts = cross_section.cpts();
+    let mut pw = Vec::with_capacity(nc + 1);
+    for ii in 0..=nc {
+        let cp = at(cpts, ii, OP)?;
+        let p = cp.to_euclid();
+        let ct = Vec3::new(
+            cross_tangent_row(dtrajectory.x, scale, dscale, d0, r0, p),
+            cross_tangent_row(dtrajectory.y, scale, dscale, d1, r1, p),
+            cross_tangent_row(dtrajectory.z, scale, dscale, d2, r2, p),
+        );
+        if cp.w != NOW {
+            pw.push(CPoint::new(ct.x * cp.w, ct.y * cp.w, ct.z * cp.w, cp.w));
+        } else {
+            pw.push(CPoint::new(ct.x, ct.y, ct.z, NOW));
         }
     }
-
-    // Build cross-tangent curve approximating the sampled cross-tangent values.
-    approx_knots(&cross_tangents, &params, &knt, nc, pc)
+    let knots = uk.get(..=mc).ok_or_else(|| oob(OP))?.to_vec();
+    Curve::new(pw, pc, knots)
 }
 
 /// One coordinate of `Tv + Mv C`: `dt + (sx*dr0 + dsx*rr0)*C.x + ... `.

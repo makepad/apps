@@ -89,13 +89,28 @@ impl StudioSet {
     }
 
     /// Resolve the active studio HDRI for `pane`: Product mode and path-traced Product shot panes
-    /// use `state.view.product_shot.rig`; Design, Print and raster Electronics keep `lighting_for`.
+    /// use `state.view.product_shot.rig`; Design and Print views use the diffuse softbox tent
+    /// (`StudioSet::Diffuse`) under studio lighting, while Electronics 3D keeps `lighting_for`.
     pub(crate) fn active(state: &AppState, pane: PaneId) -> Option<Self> {
         if state.view.uses_product_rig(&state.ui, pane) {
             Self::from_rig(state.view.product_shot.rig)
+        } else if !state.ui.board_lit() {
+            match state.view.lighting_for(&state.ui) {
+                Lighting::Studio => Some(Self::Diffuse),
+                other => Self::from_lighting(other),
+            }
         } else {
             Self::from_lighting(state.view.lighting_for(&state.ui))
         }
+    }
+
+    /// Whether `pane` casts directional shadows (cascaded shadow maps and ground drop shadows).
+    /// Design and Print views stay diffusely lit without cast shadows; Product mode, Electronics
+    /// 3D views, and explicit Sun and Sky daylight keep cast shadows.
+    pub(crate) fn casts_shadows(state: &AppState, pane: PaneId) -> bool {
+        state.view.uses_product_rig(&state.ui, pane)
+            || state.ui.board_lit()
+            || state.view.lighting_for(&state.ui) == Lighting::SunAndSky
     }
 
     /// Additional horizontal rig rotation in degrees (`0.0` outside Product / Traced panes).
@@ -213,10 +228,10 @@ pub(crate) fn studio_params(set: StudioSet) -> StudioSceneParams {
         StudioSet::ThreePoint => StudioSceneParams {
             seed: 31,
             studio: StudioBackdropParams {
-                top: [0.065; 3],
-                horizon: [0.10; 3],
-                floor: [0.055; 3],
-                horizon_softness: 0.32,
+                top: [0.22, 0.23, 0.26],
+                horizon: [0.38, 0.39, 0.42],
+                floor: [0.16, 0.17, 0.19],
+                horizon_softness: 0.38,
             },
             lights: vec![
                 // Classic 45° front-left warm-neutral softbox key (~3:1 ratio over fill).
@@ -235,10 +250,10 @@ pub(crate) fn studio_params(set: StudioSet) -> StudioSceneParams {
         StudioSet::Diffuse => StudioSceneParams {
             seed: 42,
             studio: StudioBackdropParams {
-                top: [0.22; 3],
-                horizon: [0.30; 3],
-                floor: [0.18; 3],
-                horizon_softness: 0.48,
+                top: [0.46, 0.47, 0.49],
+                horizon: [0.62, 0.63, 0.65],
+                floor: [0.36, 0.37, 0.38],
+                horizon_softness: 0.50,
             },
             lights: vec![
                 // Broad overhead light-tent diffusion canopy.
@@ -348,7 +363,7 @@ pub(crate) fn studio_trace_frame_for(camera: &Camera, set: StudioSet, map_key: O
     makepad_raytrace::EnvironmentFrame { world_to_map: [vec3(x.x, y.x, z.x), vec3(x.y, y.y, z.y), vec3(x.z, y.z, z.z)], strength: 1.0 }
 }
 
-fn studio_world(world: &mut World, camera: &Camera, set: StudioSet, extra_turn_deg: f32, studio: Option<StudioKeys>, map_key: Option<EnvSun>) {
+fn studio_world(world: &mut World, camera: &Camera, set: StudioSet, extra_turn_deg: f32, cast_shadows: bool, studio: Option<StudioKeys>, map_key: Option<EnvSun>) {
     let key = studio_key_dir_for(camera, set, extra_turn_deg);
     world.environment = Environment {
         // The composite paints the viewport's own backdrop over every pixel the plate
@@ -367,6 +382,7 @@ fn studio_world(world: &mut World, camera: &Camera, set: StudioSet, extra_turn_d
         // environment's rig, which lights with the map's own key at the map's strength: a
         // colour authored here is read as a legacy one, which the HDR lane triples.
         dir: Some(key),
+        shadow_alpha: (!cast_shadows).then_some(0.0),
         ..SunConfig::default()
     };
 }
@@ -391,7 +407,8 @@ pub(crate) fn stage_world_for(state: &AppState, pane: PaneId, camera: &Camera, s
 
     if let Some(set) = StudioSet::active(state, pane) {
         let extra = StudioSet::extra_turn_deg(state, pane);
-        studio_world(&mut world, camera, set, extra, studio, map_key);
+        let cast_shadows = StudioSet::casts_shadows(state, pane);
+        studio_world(&mut world, camera, set, extra, cast_shadows, studio, map_key);
         world.mark_render_dirty();
         return world;
     }
@@ -520,18 +537,21 @@ mod tests {
         assert!(far_blend > 0.12, "haze at 120 m {far_blend}");
     }
 
-    /// Studio lighting names the built-in studio environment and aims its key from above
-    /// the camera's left, so an orbit carries the key round with the view.
+    /// Default Design and Print studio lighting uses the diffuse softbox tent without cast
+    /// shadows, and aims its overhead canopy from above the camera's left so an orbit carries
+    /// it round with the view.
     #[test]
     fn the_studio_key_follows_the_camera() {
         let state = AppState::default();
         assert_eq!(state.view.lighting_for(&state.ui), Lighting::Studio, "the studio is the default");
+        assert!(!StudioSet::casts_shadows(&state, PaneId::PLATE_ZERO), "Design view disables cast shadows");
         let camera = Camera::default();
         let keys = StudioKeys { sun: None, daylight: None };
         let world = stage_world(&state, &camera, Some(keys), None);
         let ibl = world.environment.ibl.expect("the studio environment");
-        assert_eq!(ibl.source, IblSource::Hdri(STUDIO_ENV));
+        assert_eq!(ibl.source, IblSource::Hdri(DIFFUSE_ENV));
         assert_eq!(ibl.key_reflection, KeyReflection::Map, "the studio asks the map to draw its softbox reflection");
+        assert_eq!(world.sun.shadow_alpha, Some(0.0), "Design view suppresses ground shadow alpha");
         let key = world.sun.dir.expect("the key's aim");
         let back = (to_render(camera.eye) - to_render(camera.target)).normalize();
         assert!(key.y > 0.7, "the key is high: {key:?}");
@@ -540,6 +560,41 @@ mod tests {
         turned.eye = vec3(2.0 * camera.target.x - camera.eye.x, 2.0 * camera.target.y - camera.eye.y, camera.eye.z);
         let other = stage_world(&state, &turned, Some(keys), None).sun.dir.unwrap();
         assert!((other.x + key.x).abs() < 1.0e-4 && (other.z + key.z).abs() < 1.0e-4, "half an orbit turns the key half round: {key:?} {other:?}");
+    }
+
+    /// Design and Print views stay diffusely lit with no cast shadows; Product and Electronics
+    /// views keep their rigs and cast shadows.
+    #[test]
+    fn design_and_print_views_are_diffuse_without_cast_shadows() {
+        let camera = Camera::default();
+        let keys = StudioKeys { sun: None, daylight: None };
+
+        // Design mode
+        let mut state = AppState::default();
+        assert_eq!(StudioSet::active(&state, PaneId::PRIMARY), Some(StudioSet::Diffuse));
+        assert!(!StudioSet::casts_shadows(&state, PaneId::PRIMARY));
+        assert_eq!(stage_world_for(&state, PaneId::PRIMARY, &camera, Some(keys), None).sun.shadow_alpha, Some(0.0));
+
+        // Print -> Plate, Test prints, Monitor, Mechanics
+        state.ui.modeling = false;
+        assert_eq!(StudioSet::active(&state, PaneId::PRIMARY), Some(StudioSet::Diffuse));
+        assert!(!StudioSet::casts_shadows(&state, PaneId::PRIMARY));
+        state.print.test_mode = true;
+        assert_eq!(StudioSet::active(&state, PaneId::PRIMARY), Some(StudioSet::Diffuse));
+        assert!(!StudioSet::casts_shadows(&state, PaneId::PRIMARY));
+        state.print.test_mode = false;
+        for mode in [PlateMode::Monitor, PlateMode::Mechanics] {
+            state.apply_core(&ShellAction::SetPlateMode(mode));
+            assert_eq!(StudioSet::active(&state, PaneId::PRIMARY), Some(StudioSet::Diffuse), "{mode:?} should use Diffuse");
+            assert!(!StudioSet::casts_shadows(&state, PaneId::PRIMARY), "{mode:?} should disable cast shadows");
+            assert_eq!(stage_world_for(&state, PaneId::PRIMARY, &camera, Some(keys), None).sun.shadow_alpha, Some(0.0));
+        }
+
+        // Product mode keeps its rig and cast shadows
+        state.apply_core(&ShellAction::SetPlateMode(PlateMode::Product));
+        assert_eq!(StudioSet::active(&state, PaneId::PRIMARY), Some(StudioSet::ThreePoint));
+        assert!(StudioSet::casts_shadows(&state, PaneId::PRIMARY));
+        assert_eq!(stage_world_for(&state, PaneId::PRIMARY, &camera, Some(keys), None).sun.shadow_alpha, None);
     }
 
     /// From under the bed the studio key hangs under it, on the same side of the camera, so the

@@ -90,7 +90,7 @@ pub fn guide_section(name: Option<&str>) -> Result<String, String> {
         .ok_or_else(|| format!("no guide section '{name}'"))
 }
 
-const BRIEF: &str = "Fab is a 3D modeler for printing. A project places object scripts (name.cad.splash) on the plate; a script is a Splash program that builds parts, one builder call each (m.box, m.extrude, m.subtract, m.blend, SDF fields written as Splash distance functions), each bound by a let in millimetres, Y up, and emits its objects with object(part). Every change rebuilds live in the view. Read fab.guide once, then: fab.inspect for the head, the project and the scripts, fab.script for a new object, fab.apply with edits of a script written as Splash statements, fab.place to move objects and set their print settings and parameter values, fab.render to look, fix, repeat. Fab lays the objects out on a 350 x 320 mm dual-nozzle bed and reports out-of-reach parts. A part that must fit a real product or standard part (a mount, case, adapter, spare): first ask the person which exact one with chat.ask when it comes in versions, then research its mating dimensions online, then build from those numbers with print clearance and pin them with m.expect (fab.guide section fit).";
+const BRIEF: &str = "Fab is a 3D modeler for printing. A project places object scripts (name.cad.splash) on the plate; a script is a Splash program that builds parts, one builder call each (m.box, m.extrude, m.subtract, m.blend, SDF fields written as Splash distance functions), each bound by a let in millimetres, Y up, and emits its objects with object(part). Every change rebuilds live in the view. Read fab.guide once, then: fab.inspect for the head, the project and the scripts, fab.script for a new object, fab.apply with edits of a script written as Splash statements, fab.place to move objects and set their print settings and parameter values, fab.render to look, fix, repeat. Fab lays the objects out on a 350 x 320 mm dual-nozzle bed and reports out-of-reach parts. A part that must fit a real product or standard part (a mount, case, adapter, spare): first ask the person which exact one with chat.ask when it comes in versions, then research its mating dimensions online, then build from those numbers with print clearance and pin them with m.expect (fab.guide section fit). For any articulated, jointed, poseable, or mechanical model (robot, action figure, desk lamp, arm, claw, hinged box, clamp, linkage): read fab.guide section joints and build separate rigid links joined by real named declarative joints (m.hinge, m.ball, m.slider, m.bearing, m.chain, m.anchor) with explicit axes, travel limits, and a grounded root — never fuse moving limbs into one static solid — so the user can trivially pose the model with Fab's FK/IK Pose tool; verify articulation with fab.joints and fab.pose.";
 
 fn schema(props: &str, required: &[&str]) -> String {
     let req: Vec<String> = required.iter().map(|r| format!("\"{r}\"")).collect();
@@ -120,7 +120,7 @@ pub fn manifest() -> ServiceManifest {
         r#"{REQ_PROP},{HEAD_PROP},"edits":{{"type":"string","description":"Project statements: place(\"instance\", object: \"name\", link: 2, at: [x y], rotate:, scale:, drop:, name:, color: \"Blue\", paint: [[#rrggbb \"Yellow\"]], print:, show:, settings:) sets just the arguments it gives (object: default the instance's only one). Use at for the script origin, center for the footprint centre, or corner for its minimum bed X/Y, e.g. center: [200mm 160mm]. Each writes the origin to at. Use at: @free to return that object to the shelf pack. arrange(gap: 5mm) spaces free parts by their as-built slots through shape edits (before placement turns and scales), and arrange() restores the default. settings({{key: value}}) sets the plate's global print settings (nil: back to the profile); color(\"Blue\", rgb: #x2060d0, at: [[\"H2D\" @left \"A2\"]]) defines a print colour and the tray it prints from; a place's settings: is that object's whole set of overrides; params(\"instance\", {{name: value}}) sets the base and all its linked clones' parameter values (nil: the script's); script(\"file.cad.splash\", name: \"other\") places a script again; remove(\"instance~2\") removes a linked placement; measure(points: [[x y z] ...], kind: @distance, name: \"Gap A\") adds a ruler; rename(color: \"Colour 2\", to: \"Eyes\") renames a print colour and all that names it (placements, paint pairs, the scripts' Material{{name}}s), refused when the name is taken. All or nothing."}},"dry_run":{{"type":"boolean"}}"#
     );
     let manifest = ServiceManifest::new(SERVICE, "Fab", BRIEF)
-        .with_tool(ToolDef::new("guide", "The CAD guide: units and frames, the three engines and when to use which, the API by example, error patterns, and a list of sections to ask for by name (project, params, edit, field, workflow, print, find, supports, force, joints, weave, printability, printer, and `vocabulary <group>` for every builder of a group). Read it before the first fab.apply.", schema(r#""section":{"type":"string","description":"A section's name; left out: the core."}"#, &[]), Risk::Read))
+        .with_tool(ToolDef::new("guide", "The CAD guide: units and frames, the three engines and when to use which, the API by example, error patterns, and a list of sections to ask for by name (project, params, edit, field, workflow, print, find, supports, strength, force, joints, weave, printability, printer, and `vocabulary <group>` for every builder of a group). Read it before the first fab.apply.", schema(r#""section":{"type":"string","description":"A section's name; left out: the core."}"#, &[]), Risk::Read))
         .with_tool(ToolDef::new("import", "Import a mesh file as editable parts on this plate, or on a new plate.", schema(r#""path":{"type":"string"},"new_plate":{"type":"boolean","default":false}"#, &["path"]), Risk::Act))
         .with_tool(ToolDef::new(
             "inspect",
@@ -318,6 +318,12 @@ pub fn manifest() -> ServiceManifest {
             "joints",
             "Check every joint (m.hinge, m.ball, m.slider, m.bearing, m.chain) as printed in place: the clearance it was built with, the smallest gap between its parts and where, the in-layer gap, the area printed over the other part by empty layers (one layer or less fuses), the fused-joint risk, the limits where the parts touch, whether a ball is held, and one-line fixes. check: @pass when every joint is free to move, @fail when one is not, @not_checked (with why) when no object has joints.",
             schema("", &[]),
+            Risk::Read,
+        ))
+        .with_tool(ToolDef::new(
+            "pose",
+            "Inspect or pose a jointed model with mechanical Forward Kinematics (FK) or Inverse Kinematics (IK), without rebuilding geometry or altering the print layout. action 'info' lists every movable joint (name, kind, parts, value, limits, locked) and kinematic root/part positions; 'set' applies FK joint values (degrees for hinge/bearing/flex, mm for slider, or [swing_x, swing_y, twist] degrees for ball); 'ik' moves `part` to target `[x, y, z]` (model mm) while holding any `pin` parts fixed; 'reset' restores the rest pose.",
+            schema(r#""action":{"type":"string","enum":["info","set","ik","reset"],"description":"Kinematic operation (default 'info')."},"object":{"type":"string","description":"The jointed object (instance/object; default: the first)."},"joints":{"type":"object","description":"For action 'set': map of joint name to number (degrees, or mm for slider) or [swing_x, swing_y, twist] degrees for a ball joint."},"part":{"type":"string","description":"For action 'ik': part name to move (e.g. 'hand' or 'arm/hand')."},"to":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"For action 'ik': target [x, y, z] position in model mm."},"pin":{"type":"array","items":{"type":"string"},"description":"For action 'ik': optional part names to keep pinned in place while solving."}"#, &[]),
             Risk::Read,
         ))
         .with_tool(ToolDef::new(
@@ -1135,6 +1141,8 @@ pub struct Session {
     last_verify: Option<(String, verify::VerifyThresholds, verify::VerifyReport)>,
     /// The joint checks of `last` (by content hash and instance).
     joint_checks: Option<([u8; 32], String, Arc<Vec<makepad_csg_mech::JointCheck>>)>,
+    /// Persistent headless kinematic pose state for `fab.pose` calls.
+    pose: Option<mech::HeadlessPose>,
     /// The current call's author. Outside a call, direct edits belong to the person.
     author: Option<Author>,
     /// The files of plates' working copies read back this session that were not as Fab wrote
@@ -2030,7 +2038,7 @@ impl Session {
         eval.calibrated = Arc::new(fab_model::colour_sets::load_all(&documents).0);
         let mut model = FabModel::new("Untitled");
         model.set_modelling(modelling);
-        Session { holds_bodies: false, test_mode: false, working_id: Default::default(), test_bed: None, marks: Default::default(), picks: Default::default(), volume_bases: BTreeMap::new(), weak_memo: Arc::default(), strength_before: None, tubes_memo: Arc::default(), plan_memo: Arc::default(), orient_was: None, strength_head: None, model, eval, path: None, documents, last: None, compiled: None, draft: None, serial: 0, params: None, autosaved: autosave::Snapshot::default(), store: None, plate: None, demo: None, thumb: None, thumb_autosaved: false, saved: None, made_waiting: None, made_last: None, plates_rev: 0, demos: Demos::default(), env_for: None, on_model_open: None, switched: 0, kept: Vec::new(), built_of: None, print_setup: None, support_memo: Default::default(), slices: None, last_verify: None, joint_checks: None, author: None, outside_edits: BTreeMap::new() }
+        Session { holds_bodies: false, test_mode: false, working_id: Default::default(), test_bed: None, marks: Default::default(), picks: Default::default(), volume_bases: BTreeMap::new(), weak_memo: Arc::default(), strength_before: None, tubes_memo: Arc::default(), plan_memo: Arc::default(), orient_was: None, strength_head: None, model, eval, path: None, documents, last: None, compiled: None, draft: None, serial: 0, params: None, autosaved: autosave::Snapshot::default(), store: None, plate: None, demo: None, thumb: None, thumb_autosaved: false, saved: None, made_waiting: None, made_last: None, plates_rev: 0, demos: Demos::default(), env_for: None, on_model_open: None, switched: 0, kept: Vec::new(), built_of: None, print_setup: None, support_memo: Default::default(), slices: None, last_verify: None, joint_checks: None, pose: None, author: None, outside_edits: BTreeMap::new() }
     }
 
     /// The accepted build's meshes stay in this session's evaluator; the bed's also tells the
@@ -4411,6 +4419,31 @@ impl Session {
                     ev
                 };
                 Reply::ok(weave::check_value(&ev, &self.eval.profile, self.print_setup.as_ref(), as_printed))
+            }
+            "pose" => {
+                let ev = self.last.clone().unwrap();
+                let wanted = str_arg(args, "object").map(|o| o.split('/').next().unwrap_or(o).to_string());
+                let mech_state = match &wanted {
+                    Some(w) => ev.mech.iter().find(|m| m.instance == *w).cloned(),
+                    None => ev.mech.first().cloned(),
+                };
+                let Some(mech_state) = mech_state else {
+                    if let Some(w) = wanted {
+                        return Reply::err(format!("'{w}' has no joints"));
+                    }
+                    let mut fields = checks::Check::NotChecked("no object has joints: m.hinge, m.ball, m.slider, m.bearing, m.chain".into()).fields();
+                    fields.push(("joints", out::arr(Vec::new())));
+                    return Reply::ok(out::obj(fields));
+                };
+                let stale = self.pose.as_ref().is_none_or(|p| p.content != ev.content || p.instance != mech_state.instance);
+                if stale {
+                    self.pose = Some(mech::HeadlessPose::build(ev.content, &mech_state));
+                }
+                let pose = self.pose.as_mut().unwrap();
+                match mech::apply_headless_pose(pose, args) {
+                    Ok(v) => Reply::ok(v),
+                    Err(e) => Reply::err(e),
+                }
             }
             "joints" | "simulate" => {
                 let ev = self.last.clone().unwrap();

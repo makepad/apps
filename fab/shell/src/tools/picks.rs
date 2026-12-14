@@ -237,6 +237,9 @@ pub struct PickState {
     pub menu: Option<MarkingMenu>,
     /// The last command the person committed on a pick.
     pub repeat: Option<Repeat>,
+    /// True when `GizmoMode::Shape` was entered via a sequential second click on a selected model
+    /// (rather than explicitly choosing a pick filter in the toolbar / pressing E / arming Modify).
+    pub sequential: bool,
 }
 
 /// Where the pointer rests: its ray (plate mm), plate mm per pixel at the eye and per mm of
@@ -285,6 +288,10 @@ pub enum PickAction {
     /// A click: the pointer's ray (plate mm), plate mm per pixel at the eye and per mm of depth,
     /// Shift (adds, or takes off what is picked), a double click (the body).
     At { scene: SceneHit, from: V3, dir: V3, pixel: [f64; 2], add: bool, body: bool },
+    /// A sequential second click on an already-selected model in Select mode: enters sub-element
+    /// selection (`GizmoMode::Shape`, `PickKind::Any`, `sequential: true`) and picks the sub-element
+    /// (face, edge, or vertex) under the pointer.
+    SequentialEnter { scene: SceneHit, from: V3, dir: V3, pixel: [f64; 2] },
     /// The pointer rests; None: it left.
     Hover(Option<Hover>),
     /// Press and hold: Select Other at `at`.
@@ -562,6 +569,24 @@ pub fn menu_hot(menu: &MarkingMenu, layout: &MenuLayout, pointer: DVec2) -> Opti
 /// Picks are made in the Edit shape mode of the Select tool, in Design.
 pub fn active(state: &AppState) -> bool {
     state.ui.gizmo == GizmoMode::Shape && state.tool == Tool::Select && state.ui.in_mode(PlateMode::Design)
+}
+
+/// True when one model is selected in Design Select mode (`GizmoMode::Off`), so hovering over
+/// that selected model previews its sub-elements (face, edge, vertex) and a second click drills
+/// straight into sub-element selection.
+pub fn sequential_ready(state: &AppState) -> bool {
+    state.ui.gizmo == GizmoMode::Off
+        && state.tool == Tool::Select
+        && state.ui.in_mode(PlateMode::Design)
+        && !state.ui.lay_flat
+        && !state.parts_under_slice()
+        && state.scene_state.selection.len() == 1
+}
+
+/// True when sub-element hover feedback should be queried and shown: either in Edit shape mode
+/// (`active`) or while hovering an already-selected model in `sequential_ready`.
+pub fn hover_active(state: &AppState) -> bool {
+    active(state) || sequential_ready(state)
 }
 
 /// True when the user explicitly chose Face, Edge or Vertex selection mode in Edit shape, so

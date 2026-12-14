@@ -636,17 +636,20 @@ pub enum StudioFloor {
     Matte,
     /// Satin-gloss reflective acrylic tabletop.
     Reflective,
+    /// Invisible shadow catcher blending contact shadows directly onto the studio backdrop.
+    ShadowCatcher,
     /// No studio floor (floating product).
     None,
 }
 
 impl StudioFloor {
-    pub const ALL: [Self; 3] = [Self::Matte, Self::Reflective, Self::None];
+    pub const ALL: [Self; 4] = [Self::Matte, Self::Reflective, Self::ShadowCatcher, Self::None];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Matte => "Matte",
             Self::Reflective => "Reflective",
+            Self::ShadowCatcher => "Shadow",
             Self::None => "None",
         }
     }
@@ -655,7 +658,48 @@ impl StudioFloor {
         match self {
             Self::Matte => "matte",
             Self::Reflective => "reflective",
+            Self::ShadowCatcher => "shadow_catcher",
             Self::None => "none",
+        }
+    }
+}
+
+/// Output display pass for the path-traced Product shot (switches live without restarting samples).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum RenderPass {
+    /// Final tonemapped image (denoised when denoising is enabled).
+    #[default]
+    Beauty,
+    /// Raw undenoised path-traced beauty pass.
+    Raw,
+    /// Auxiliary surface albedo AOV.
+    Albedo,
+    /// Auxiliary world-space shading normal AOV.
+    Normal,
+    /// Relative per-pixel Monte Carlo variance / noise heatmap.
+    Noise,
+}
+
+impl RenderPass {
+    pub const ALL: [Self; 5] = [Self::Beauty, Self::Raw, Self::Albedo, Self::Normal, Self::Noise];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Beauty => "Beauty",
+            Self::Raw => "Raw",
+            Self::Albedo => "Albedo",
+            Self::Normal => "Normal",
+            Self::Noise => "Noise",
+        }
+    }
+
+    pub fn view_mode(self) -> u32 {
+        match self {
+            Self::Beauty => 0,
+            Self::Raw => 5,
+            Self::Albedo => 3,
+            Self::Normal => 4,
+            Self::Noise => 2,
         }
     }
 }
@@ -741,6 +785,14 @@ pub struct ProductShotSettings {
     pub dof: DofSettings,
     /// Path-tracing target sample budget (`64`, `128`, `256`, `512`).
     pub samples: u32,
+    /// Maximum ray bounce depth (`4`, `8`, `12`, `16`).
+    pub max_bounces: u32,
+    /// Indirect sample firefly clamp (`0.0` = unbiased / off; `10.0` = clean default).
+    pub clamp_indirect: f32,
+    /// Physical analytical studio softboxes paired with the active studio HDRI rig.
+    pub studio_lights: bool,
+    /// Active display pass / AOV inspection channel (live toggle without restarting samples).
+    pub pass: RenderPass,
     /// Post-trace denoiser toggle.
     pub denoise: bool,
 }
@@ -754,6 +806,10 @@ impl Default for ProductShotSettings {
             floor: StudioFloor::Matte,
             dof: DofSettings::default(),
             samples: 256,
+            max_bounces: 8,
+            clamp_indirect: 10.0,
+            studio_lights: true,
+            pass: RenderPass::Beauty,
             denoise: true,
         }
     }
@@ -772,9 +828,23 @@ impl ProductShotSettings {
             floor: self.floor,
             dof: self.dof.clamped(),
             samples: self.samples.clamp(16, 2048),
+            max_bounces: self.max_bounces.clamp(2, 24),
+            clamp_indirect: hold(self.clamp_indirect, 0.0, 50.0, d.clamp_indirect),
+            studio_lights: self.studio_lights,
+            pass: self.pass,
             denoise: self.denoise,
         }
     }
+}
+
+/// Load and build an importance-sampled equirectangular OpenEXR HDRI environment for Product shots.
+pub fn load_environment_exr(
+    path: &std::path::Path,
+) -> Result<std::sync::Arc<makepad_raytrace::EnvironmentLight>, String> {
+    let map = makepad_raytrace::exr::load_env_exr(path)?;
+    let light = makepad_raytrace::EnvironmentLight::new(map)
+        .ok_or_else(|| "OpenEXR HDRI is empty or malformed".to_string())?;
+    Ok(std::sync::Arc::new(light))
 }
 
 /// Viewport overlay toggles (View › Overlays in the ⋯ menu).
@@ -995,6 +1065,9 @@ pub enum Tool {
     /// Design's interactive 3D primitive placement tool (`tools::primitive`): click in the
     /// viewport to place a default-sized primitive or drag to size its footprint and height.
     Primitive(PrimitiveKind),
+    /// Mechanical Forward & Inverse Kinematics (FK/IK) posing tool (`tools::pose`): articulate
+    /// jointed assemblies directly in the viewport without mesh deformation.
+    Pose,
 }
 
 impl Tool {
@@ -1020,6 +1093,7 @@ impl Tool {
             Tool::Primitive(PrimitiveKind::Loft) => "Add Loft",
             Tool::Primitive(PrimitiveKind::Sweep) => "Add Sweep",
             Tool::Primitive(PrimitiveKind::Revolve) => "Add Revolve",
+            Tool::Pose => "Pose (FK/IK)",
         }
     }
 }
@@ -1064,6 +1138,11 @@ pub struct ViewportState {
     pub board_lighting: Lighting,
     /// Product mode & path-traced Product shot studio lighting, floor, DOF and render settings.
     pub product_shot: ProductShotSettings,
+    /// Optional user-loaded OpenEXR equirectangular HDRI environment for Product shots.
+    pub custom_hdri_path: Option<String>,
+    pub custom_hdri: Option<std::sync::Arc<makepad_raytrace::EnvironmentLight>>,
+    /// Queued Product shot export (`(path, is_exr)`), consumed by the active traced viewport.
+    pub pending_render_export: Option<(PathBuf, bool)>,
     /// View > Overlays: the person's choice, saved on this machine.
     pub overlays: Overlays,
     pub xray: bool,
@@ -1114,6 +1193,9 @@ impl Default for ViewportState {
             lighting: Lighting::default(),
             board_lighting: Lighting::BrightStudio,
             product_shot: ProductShotSettings::default(),
+            custom_hdri_path: None,
+            custom_hdri: None,
+            pending_render_export: None,
             overlays: Overlays::default(),
             xray: false,
             see: SeeThrough::default(),
@@ -1681,8 +1763,63 @@ pub enum PlateMode {
     Mechanics,
     /// The printer's own camera and job: the plate shows what the printer prints.
     Monitor,
+    /// Printability inspection mode: highlights overhangs, thin walls, flimsy details, bed
+    /// stability, narrow gaps, and mesh defects directly on the 3D model.
+    Analysis,
     /// The assembled/kit product view: the device in its case with boards, build steps, and product shot.
     Product,
+}
+
+/// Which printability focus lens is active in [`PlateMode::Analysis`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash, SerRon, DeRon)]
+pub enum AnalysisLens {
+    #[default]
+    All,
+    Overhangs,
+    ThinWalls,
+    Flimsy,
+    Gaps,
+}
+
+impl AnalysisLens {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Overhangs,
+        Self::ThinWalls,
+        Self::Flimsy,
+        Self::Gaps,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Overhangs => "Overhangs",
+            Self::ThinWalls => "Thin walls",
+            Self::Flimsy => "Flimsy",
+            Self::Gaps => "Gaps",
+        }
+    }
+
+    pub fn overlay(self) -> fab_printability::SurfaceOverlay {
+        match self {
+            Self::All => fab_printability::SurfaceOverlay::All,
+            Self::Overhangs => fab_printability::SurfaceOverlay::Overhangs,
+            Self::ThinWalls => fab_printability::SurfaceOverlay::ThinWalls,
+            Self::Flimsy => fab_printability::SurfaceOverlay::Flimsy,
+            Self::Gaps => fab_printability::SurfaceOverlay::Clearance,
+        }
+    }
+
+    pub fn matches_kind(self, kind: &str) -> bool {
+        use fab_printability::IssueCategory;
+        match self {
+            Self::All => true,
+            Self::Overhangs => IssueCategory::of_kind(kind) == IssueCategory::Overhangs,
+            Self::ThinWalls => IssueCategory::of_kind(kind) == IssueCategory::ThinWalls,
+            Self::Flimsy => IssueCategory::of_kind(kind) == IssueCategory::Flimsy,
+            Self::Gaps => matches!(IssueCategory::of_kind(kind), IssueCategory::Clearance | IssueCategory::Setup),
+        }
+    }
 }
 
 /// A workspace is one saved arrangement of the editors a stage of the job needs. Switching it
@@ -2050,6 +2187,10 @@ pub struct UiState {
     pub camera_pip: bool,
     /// The Test prints mode's sidebar of tests shows (the plate toolbar's Tests).
     pub tests_sidebar: bool,
+    /// Active printability analysis lens in [`PlateMode::Analysis`].
+    pub analysis_lens: AnalysisLens,
+    /// Floating Printability sidebar in [`PlateMode::Analysis`]: open by default until minimized.
+    pub analysis_sidebar: bool,
     /// Design's Parts outliner sidebar in the Plate view: open by default until minimized.
     pub parts_sidebar: bool,
     /// Whether the lead Plate view hosts the Parts sidebar. Each frame `FabShell::draw_walk`
@@ -2285,6 +2426,8 @@ impl Default for UiState {
             show_zones: false,
             camera_pip: false,
             tests_sidebar: false,
+            analysis_lens: AnalysisLens::All,
+            analysis_sidebar: true,
             parts_sidebar: true,
             parts_side_offered: false,
             parts_side_shown: false,
@@ -2919,6 +3062,19 @@ impl ComposeOp {
 }
 
 /// A direct edit of the plate's parts. The app turns each into one undoable
+/// Direct-manipulation operation committed by the Face Gizmo on picked face(s).
+#[derive(Clone, Debug, PartialEq)]
+pub enum FaceTransformOp {
+    /// Extrude (`by > 0`) or cut a recessed pocket (`by < 0`) along the face normal by `by` mm.
+    Extrude { by: f64 },
+    /// Translate the face by `delta` mm in plate coordinates.
+    Move { delta: [f64; 3] },
+    /// Rotate the face about unit `axis` (plate coordinates) through `origin` by `deg` degrees.
+    Rotate { axis: [f64; 3], deg: f64 },
+    /// Scale the face about `origin` along local tangent axes `(frame[0], frame[1])` by `[su, sv]`.
+    Scale { factors: [f64; 2] },
+}
+
 /// model transaction (the same `fab.apply` the AI uses).
 #[derive(Clone, Debug, PartialEq)]
 pub enum PartAction {
@@ -3053,6 +3209,10 @@ pub enum PartAction {
     /// end shape (with current taper & twist) as an editable spline while preserving top/bottom
     /// bevel and chamfer properties, one undo step.
     SketchExtrudeToLoft { instance: String, name: String },
+    /// Box-modeling edge loop cut (`Ctrl+R`) on an extruded/lofted/wall solid `name` of sketch
+    /// `instance`, inserting `cuts` evenly spaced horizontal cross-section loops or vertical
+    /// longitudinal edge splits across all sections in one atomic undo step.
+    SketchEdgeLoopCut { instance: String, name: String, axis: EdgeLoopAxis, cuts: usize },
     /// Splines of sketch `instance` as a drag leaves them, shown live with the solids made of
     /// them (evaluated, not committed: only the newest); none, the preview ends.
     SketchPreview(Option<SketchLive>),
@@ -3152,6 +3312,16 @@ pub enum PartAction {
     /// Take a print settings box's setting (its row's `key`, `inst/solid#settings.wall_loops`)
     /// out of its statement: the box prints with its object's again; one undo step.
     ResetAreaSetting { key: String },
+    /// Direct-manipulation Loc / Rot / Scale / Extrude transform committed from the Face Gizmo
+    /// on picked face(s) `picks` of `object`, in one atomic undo step.
+    FaceTransform {
+        object: String,
+        picks: Vec<String>,
+        label: String,
+        origin: [f64; 3],
+        frame: [[f64; 3]; 3],
+        op: FaceTransformOp,
+    },
 }
 
 /// A test print as the views show it: where its box stands on the plate (mm; degrees about the
@@ -3415,13 +3585,14 @@ impl SketchSpline {
     }
 
     /// 3D plate-space position (mm) of control vertex `index` on this spline (accounts for
-    /// linear vertical progression along a 3D spiral's axis from `0` at start to `height` at end).
+    /// linear vertical progression along a 3D spiral's axis from `height` at the inner/center start
+    /// down to `0` at the outer base).
     pub fn point_3d_at(&self, index: usize) -> [f64; 3] {
         let p = self.points.get(index).copied().unwrap_or([0.0, 0.0]);
         let h = self.spiral_height();
         let extra_h = if h.abs() > 1e-6 && self.points.len() >= 2 {
             let u = (index as f64 / (self.points.len() - 1) as f64).clamp(0.0, 1.0);
-            h * u
+            h * (1.0 - u)
         } else {
             0.0
         };
@@ -3522,7 +3693,9 @@ impl SketchShape {
         (outer, inner)
     }
 
-    /// Sample a 3D helical spiral directly in plate 3D millimetres (smooth exact parametric curve).
+    /// Sample a 3D helical spiral directly in plate 3D millimetres (smooth exact parametric curve):
+    /// the inner/center start (`u = 0`) rises to `base_z + height` while the outer rim (`u = 1`)
+    /// stays anchored on `base_z`.
     pub fn spiral_curve_3d(&self, plane: Option<SketchPlane>, base_z: f64, pts_per_turn: usize) -> Vec<[f64; 3]> {
         let (outer, inner) = self.spiral_radii();
         let turns = self.corner.clamp(0.25, 20.0);
@@ -3537,7 +3710,7 @@ impl SketchShape {
                 let r = inner + (outer - inner) * u;
                 let a = a0 + dir * turns * tau * u;
                 let p = [self.center[0] + r * a.cos(), self.center[1] + r * a.sin()];
-                let z = base_z + height * u;
+                let z = base_z + height * (1.0 - u);
                 match plane {
                     Some(pl) => pl.to_plate(p, z),
                     None => [p[0], p[1], z],
@@ -3856,26 +4029,36 @@ pub struct LoftWall {
 }
 
 /// A solid the spline toolbar makes of selected splines (`fab_model::sketch::Make`).
+/// Direction of a box-modeling edge loop cut (`Ctrl+R`) on an extruded or lofted sketch solid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeLoopAxis {
+    /// Horizontal cross-section ring cut(s) between loft/extrusion section `span` and `span + 1`.
+    Horizontal { span: usize },
+    /// Vertical longitudinal loop cut(s) splitting perimeter segment `edge` (and optional opposite
+    /// quad segment `opp_edge`) across every cross-section spline of the solid.
+    Vertical { edge: usize, opp_edge: Option<usize> },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum SketchMake {
     /// Through closed or open splines, bottom to top, with independent top and bottom round/chamfer
     /// bevels. When `wall` is `Some`, lofts an open or hollow sheet/wall of the given thickness.
     Loft { of: Vec<String>, top: f64, bottom: f64, top_chamfer: bool, bottom_chamfer: bool, wall: Option<LoftWall> },
     /// A closed spline raised `height` mm, its top and bottom edges bevelled (mm), each
-    /// independently round (`false`) or chamfered (`true`), with top `taper` scale and `twist`
-    /// rotation (degrees CCW).
-    Extrude { of: String, height: f64, top: f64, bottom: f64, top_chamfer: bool, bottom_chamfer: bool, taper: f64, twist: f64 },
+    /// independently round (`false`) or chamfered (`true`), with top `[scale_x, scale_y]` `taper`
+    /// and `twist` rotation (degrees CCW).
+    Extrude { of: String, height: f64, top: f64, bottom: f64, top_chamfer: bool, bottom_chamfer: bool, taper: [f64; 2], twist: f64 },
     /// A closed planar region (outer boundary + optional holes, in plate mm on plane `z`) raised
-    /// `height` mm, with independent top/bottom round or chamfer bevels, `taper` scale, and `twist`
-    /// rotation (degrees CCW).
-    ExtrudeRegion { z: f64, outer: Vec<[f64; 2]>, holes: Vec<Vec<[f64; 2]>>, height: f64, top: f64, bottom: f64, top_chamfer: bool, bottom_chamfer: bool, taper: f64, twist: f64 },
+    /// `height` mm, with independent top/bottom round or chamfer bevels, `[scale_x, scale_y]`
+    /// `taper`, and `twist` rotation (degrees CCW).
+    ExtrudeRegion { z: f64, outer: Vec<[f64; 2]>, holes: Vec<Vec<[f64; 2]>>, height: f64, top: f64, bottom: f64, top_chamfer: bool, bottom_chamfer: bool, taper: [f64; 2], twist: f64 },
     /// A spline revolved around the vertical `+Z` axis; on open splines `wall` sets the hollow
     /// shell thickness in mm (`> 0` outward, `< 0` inward, `0` closed solid).
     Lathe { of: String, wall: f64 },
     Sweep { profile: String, path: String },
     /// A wall on a closed spline's outline, its top rim spline `rim` (empty: a new one); a
     /// `sheet` is a hair's wall that never prints, to be thickened.
-    Wall { of: String, rim: String, height: f64, thickness: f64, outward: bool, sheet: bool, taper: f64 },
+    Wall { of: String, rim: String, height: f64, thickness: f64, outward: bool, sheet: bool, taper: [f64; 2] },
 }
 
 /// A closed section the sketch tool drew: its points on its sketch plane (plate mm), its plane
@@ -4132,6 +4315,9 @@ pub struct AppState {
     pub ghost_copies: Vec<(ElementId, [f32; 4])>,
     /// The Mechanics workspace: the live sim's state as the panel shows it.
     pub mech: MechView,
+    /// Mechanical FK/IK kinematic posing state (available in Design and Product modes whenever
+    /// the evaluated model declares mechanical joints).
+    pub pose: PoseView,
     /// The Arm workspace (experimental): the arm cell's run as the panel and the cell view show it.
     pub arm: ArmView,
     /// The Scan workspace: a headset scan as the panel and the scan view show it.
@@ -4466,6 +4652,164 @@ pub enum MechAction {
     Dangle { element: ElementId, point: [f64; 3] },
     /// An impulse (printer frame, kg*m/s per kg of the part: a velocity change, m/s) at a point.
     Poke { element: ElementId, point: [f64; 3], dv: [f64; 3] },
+}
+
+// ===========================================================================
+// Kinematic Posing (Forward & Inverse Kinematics)
+// ===========================================================================
+
+/// Interaction mode of Fab's mechanical Pose tool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PoseMode {
+    /// Inverse Kinematics: drag any rigid link in 3D and solve the kinematic chain automatically.
+    #[default]
+    Ik,
+    /// Forward Kinematics: rotate/slide individual mechanical joints via 3D gizmos or sliders.
+    Fk,
+}
+
+/// Mechanical joint category shown in the Pose tool and FK sliders.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PoseJointKind {
+    #[default]
+    Hinge,
+    Bearing,
+    Slider,
+    Ball,
+    Flex,
+}
+
+impl PoseJointKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hinge => "Hinge",
+            Self::Bearing => "Bearing",
+            Self::Slider => "Slider",
+            Self::Ball => "Ball",
+            Self::Flex => "Flex",
+        }
+    }
+
+    pub fn is_linear(self) -> bool {
+        matches!(self, Self::Slider)
+    }
+
+    pub fn is_ball(self) -> bool {
+        matches!(self, Self::Ball)
+    }
+}
+
+/// One movable mechanical joint in Fab's live world frame (printer metres, Z-up) for viewport
+/// FK/IK gizmos and joint scrubbers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PoseJointView {
+    /// Joint index inside the active `KinematicRig`.
+    pub index: usize,
+    pub name: String,
+    pub kind: PoseJointKind,
+    pub parent_element: Option<ElementId>,
+    pub child_element: Option<ElementId>,
+    /// Live joint pivot in printer-frame metres (Z-up).
+    pub pivot: [f32; 3],
+    /// Live unit joint axis in printer-frame Z-up.
+    pub axis: [f32; 3],
+    /// Live unit orthonormal tangent axes completing `(u_axis, v_axis, axis)`.
+    pub u_axis: [f32; 3],
+    pub v_axis: [f32; 3],
+    /// Current scalar value: degrees for Hinge/Bearing/Flex, millimetres for Slider, tilt degrees for Ball.
+    pub value: f32,
+    /// Current 3-DOF ball angles `[swing_x, swing_y, twist]` in degrees.
+    pub ball_angles: [f32; 3],
+    /// Travel bounds in display units (`degrees` for rotational, `mm` for linear).
+    pub lower: f32,
+    pub upper: f32,
+    /// Cone half-angle in degrees for Ball joints.
+    pub cone_deg: f32,
+    /// True for 360° bearings / unbounded hinges.
+    pub turns_freely: bool,
+    /// Locked joints stay stationary during IK solves.
+    pub locked: bool,
+    /// Suggested 3D gizmo ring/track radius in metres.
+    pub gizmo_radius: f32,
+    /// `+1.0` or `-1.0` matching `RigJoint::sign` so clockwise/counterclockwise gizmo drag matches FK.
+    pub sign: f32,
+}
+
+/// One user-pinned rigid link held stationary during Inverse Kinematics dragging.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PosePinView {
+    pub element: ElementId,
+    /// Live pinned world point in printer-frame metres (Z-up).
+    pub point: [f32; 3],
+}
+
+/// Live UI/viewport snapshot of the mechanical Pose controller.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PoseView {
+    /// True when the current model has at least one movable mechanical joint.
+    pub ready: bool,
+    pub mode: PoseMode,
+    /// Currently selected joint index (into `joints` slice, matching `PoseJointView::index`).
+    pub selected_joint: Option<usize>,
+    /// Currently dragged IK target element and live world target (metres, Z-up).
+    pub ik_element: Option<ElementId>,
+    pub ik_target: Option<[f32; 3]>,
+    pub ik_reached: Option<[f32; 3]>,
+    /// All movable joints of the current jointed model(s).
+    pub joints: Vec<PoseJointView>,
+    /// User-pinned links for multi-constraint IK.
+    pub pins: Vec<PosePinView>,
+    /// True when any joint or root is away from rest (`0`).
+    pub posed: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    /// Revision bumped on every pose update so viewport overlays repaint cleanly.
+    pub revision: u64,
+}
+
+impl PoseView {
+    pub fn has_joints(&self) -> bool {
+        self.ready && !self.joints.is_empty()
+    }
+
+    pub fn joint(&self, index: usize) -> Option<&PoseJointView> {
+        self.joints.iter().find(|j| j.index == index)
+    }
+
+    /// True when `element` belongs to any articulated body of the active rig.
+    pub fn contains_element(&self, element: ElementId) -> bool {
+        self.joints
+            .iter()
+            .any(|j| j.parent_element == Some(element) || j.child_element == Some(element))
+    }
+}
+
+/// Commands emitted by the viewport Pose tool, Pose toolbar/sliders, and shortcuts to the app's
+/// kinematic Pose controller.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PoseAction {
+    SetMode(PoseMode),
+    SelectJoint(Option<usize>),
+    /// Forward Kinematics: set scalar joint value (`degrees` for Hinge/Bearing/Flex, `mm` for Slider).
+    /// `preview: true` during continuous drags; `preview: false` commits one undo step.
+    SetJoint { joint: usize, value: f32, preview: bool },
+    /// Forward Kinematics: set 3-DOF Ball joint `[swing_x, swing_y, twist]` in degrees.
+    SetBall { joint: usize, angles: [f32; 3], preview: bool },
+    /// Inverse Kinematics: begin dragging `element` from world hit `point` (printer metres, Z-up).
+    IkBegin { element: ElementId, point: [f32; 3] },
+    /// Inverse Kinematics: solve live chain to move the grabbed point to `target` (printer metres, Z-up).
+    IkDrag { target: [f32; 3] },
+    /// Inverse Kinematics: finish drag and commit one undo step.
+    IkEnd,
+    /// Lock/unlock a joint so IK leaves it stationary.
+    ToggleLock(usize),
+    /// Toggle a pin on `element` at world `point` (printer metres, Z-up).
+    TogglePin { element: ElementId, point: [f32; 3] },
+    ClearPins,
+    ResetJoint(usize),
+    ResetAll,
+    Undo,
+    Redo,
 }
 
 // ===========================================================================
@@ -5314,6 +5658,7 @@ impl Default for AppState {
             steps: Default::default(),
             ghost_copies: Vec::new(),
             mech: Default::default(),
+            pose: Default::default(),
             arm: ArmView::default(),
             scan: ScanView::default(),
             force: ForceView::default(),
@@ -5515,9 +5860,14 @@ impl AppState {
 
     /// Where `element` shows under `poses`, when not at rest. O(1).
     pub fn pose_under(&self, poses: PanePoses, element: ElementId) -> Option<crate::model::state::Pose> {
+        let allow_kinematic = !self.print_mode();
         match poses {
-            PanePoses::Stage => self.scene_state.pose(element),
-            PanePoses::Set(id) => self.pose_set(id).get(element),
+            PanePoses::Stage => self.scene_state.pose(element).or_else(|| {
+                allow_kinematic.then(|| self.scene_state.kinematic_pose(element)).flatten()
+            }),
+            PanePoses::Set(id) => self.pose_set(id).get(element).or_else(|| {
+                allow_kinematic.then(|| self.scene_state.kinematic_pose(element)).flatten()
+            }),
         }
     }
 
@@ -5528,9 +5878,34 @@ impl AppState {
 
     /// Every element `pane` shows away from rest, each once. O(posed).
     pub fn posed_in(&self, pane: PaneId) -> Vec<(ElementId, crate::model::state::Pose)> {
+        let allow_kinematic = !self.print_mode();
         match self.pane_poses(pane) {
-            PanePoses::Stage => self.scene_state.posed(),
-            PanePoses::Set(id) => self.pose_set(id).iter().collect(),
+            PanePoses::Stage => {
+                let mut out = self.scene_state.posed();
+                if allow_kinematic {
+                    if let Some(kin) = &self.scene_state.kinematic {
+                        for (&e, &p) in kin.iter() {
+                            if !out.iter().any(|(id, _)| *id == e) {
+                                out.push((e, p));
+                            }
+                        }
+                    }
+                }
+                out
+            }
+            PanePoses::Set(id) => {
+                let mut out: Vec<_> = self.pose_set(id).iter().collect();
+                if allow_kinematic {
+                    if let Some(kin) = &self.scene_state.kinematic {
+                        for (&e, &p) in kin.iter() {
+                            if !out.iter().any(|(id, _)| *id == e) {
+                                out.push((e, p));
+                            }
+                        }
+                    }
+                }
+                out
+            }
         }
     }
 
@@ -5878,6 +6253,19 @@ impl AppState {
         } else if before == Some(Mechanics) && after != Some(Mechanics) {
             self.print.play.active = self.ui.slice_after_mechanics;
         }
+        // Entering Analysis mode enables the live printability surface heatmap + 3D pins,
+        // leaving slice/test/force overlays and modeling gizmos; leaving clears the heatmap.
+        if after == Some(Analysis) && before != Some(Analysis) {
+            self.print.play.active = false;
+            self.print.play.playing = false;
+            self.print.test_mode = false;
+            self.force.active = false;
+            self.tool = Tool::Select;
+            self.print.hide_markers = false;
+            self.print.overlay = self.ui.analysis_lens.overlay();
+        } else if before == Some(Analysis) && after != Some(Analysis) {
+            self.print.overlay = fab_printability::SurfaceOverlay::None;
+        }
         // Entering Product mode switches the lead Plate view (and same-camera panes) onto device
         // poses and leaves slice/test/force overlays; leaving restores stage poses and raster mode.
         if after == Some(Product) && before != Some(Product) {
@@ -5920,8 +6308,8 @@ impl AppState {
         // Move, turn and scale stay chosen across modes; Shape, Paint, Sculpt and Force are Design's.
         self.ui.gizmo = match (after, self.ui.gizmo) {
             (Some(Monitor), GizmoMode::Paint | GizmoMode::Sculpt | GizmoMode::Force) => GizmoMode::Off,
-            // Mechanics grabs parts with the pointer; Product previews the assembled device: no gizmo.
-            (Some(Mechanics | Product), _) => GizmoMode::Off,
+            // Mechanics grabs parts with the pointer; Analysis inspects printability; Product previews the assembled device: no gizmo.
+            (Some(Mechanics | Analysis | Product), _) => GizmoMode::Off,
             (_, g) => g,
         };
         self.print.follow.monitor = after == Some(Monitor);
@@ -6011,6 +6399,11 @@ impl AppState {
         self.ui.modeling && self.ui.in_mode(PlateMode::Design) && !self.print.test_mode
     }
 
+    /// Whether the 3D editor is in Printability Analysis mode.
+    pub fn analysis_mode(&self) -> bool {
+        self.ui.in_mode(PlateMode::Analysis)
+    }
+
     /// Whether the 3D editor is in Product mode (assembled/kit device view and product shot).
     pub fn product_mode(&self) -> bool {
         self.ui.in_mode(PlateMode::Product)
@@ -6018,7 +6411,7 @@ impl AppState {
 
     /// Whether the 3D editor is in its Print workflow (Plate, Test prints, Monitor or Mechanics).
     pub fn print_mode(&self) -> bool {
-        self.ui.shows(Family::Plate) && !self.modeling() && !self.product_mode()
+        self.ui.shows(Family::Plate) && !self.modeling() && !self.analysis_mode() && !self.product_mode()
     }
 
     pub fn is_drawn(&self, id: ElementId) -> bool {
@@ -6631,6 +7024,24 @@ impl AppState {
                 self.view.product_shot = next;
                 true
             }
+            ExportRenderToPath { path, exr } => {
+                self.view.pending_render_export = Some((path.clone(), *exr));
+                true
+            }
+            SetCustomEnvironmentExr { path, light } => {
+                self.view.custom_hdri_path = Some(path.clone());
+                self.view.custom_hdri = Some(light.clone());
+                true
+            }
+            ClearCustomEnvironmentExr => {
+                if self.view.custom_hdri.is_none() && self.view.custom_hdri_path.is_none() {
+                    return false;
+                }
+                self.view.custom_hdri_path = None;
+                self.view.custom_hdri = None;
+                true
+            }
+            ExportRenderExrDialog | ExportRenderPngDialog | LoadEnvironmentExrDialog => false,
             ShowCode(on) => self.show_code(*on),
             ShowAi(on) => self.show_ai(*on),
             ToggleAi => self.toggle_ai(),
@@ -6667,10 +7078,10 @@ impl AppState {
                     crate::view_prefs::save_look(look);
                 }
                 let slice = *mode == RenderMode::Slice;
-                // slicing is Print's: the 3D editor leaves Design (modelling) or Product for it
+                // slicing is Print's: the 3D editor leaves Design (modelling), Analysis, or Product for it
                 if slice {
                     self.ui.modeling = false;
-                    if self.ui.in_mode(PlateMode::Product) {
+                    if self.ui.in_mode(PlateMode::Product) || self.ui.in_mode(PlateMode::Analysis) {
                         self.switch_workspace(|ui| ui.plate_mode = PlateMode::Design);
                     }
                 }
@@ -6858,6 +7269,18 @@ impl AppState {
                 true
             }
             SetModeling(on) => std::mem::replace(&mut self.ui.modeling, *on) != *on,
+            SetAnalysisLens(lens) => {
+                let changed = std::mem::replace(&mut self.ui.analysis_lens, *lens) != *lens;
+                if self.analysis_mode() {
+                    let target = lens.overlay();
+                    if self.print.overlay != target {
+                        self.print.overlay = target;
+                        return true;
+                    }
+                }
+                changed
+            }
+            AnalysisSidebar(on) => std::mem::replace(&mut self.ui.analysis_sidebar, *on) != *on,
             SetPlateMode(mode) => {
                 if !self.ui.shows(Family::Plate) || self.ui.plate_mode == *mode {
                     return false;
@@ -7317,6 +7740,18 @@ pub enum ShellAction {
     SetLighting(Lighting),
     /// Product mode / Product shot lighting rig, rotation, exposure, studio floor, DOF and render settings.
     SetProductShot(ProductShotSettings),
+    /// Open native save dialog to export the path-traced Product shot as linear HDR OpenEXR (+ AOVs).
+    ExportRenderExrDialog,
+    /// Open native save dialog to export the path-traced Product shot as a tonemapped PNG.
+    ExportRenderPngDialog,
+    /// Queue a path-traced render capture export to `path` (`exr = true` for multi-channel EXR, `false` for PNG).
+    ExportRenderToPath { path: PathBuf, exr: bool },
+    /// Open native file picker to load a custom OpenEXR HDRI environment map for Product shots.
+    LoadEnvironmentExrDialog,
+    /// Install a decoded custom OpenEXR HDRI environment map for Product shots.
+    SetCustomEnvironmentExr { path: String, light: std::sync::Arc<makepad_raytrace::EnvironmentLight> },
+    /// Revert from a custom OpenEXR HDRI back to the built-in studio light rigs.
+    ClearCustomEnvironmentExr,
     SetRenderMode(RenderMode),
     /// An override's row clicked (its id), lit where the overrides are listed.
     PickOverride(Option<String>),
@@ -7408,6 +7843,10 @@ pub enum ShellAction {
     SetModelSource(crate::model_sources::ModelSource, bool),
     /// The plate's mode, set in the workspace shown (the workspace tool's `mode`): the workspace stays.
     SetPlateMode(PlateMode),
+    /// Active printability analysis lens in [`PlateMode::Analysis`].
+    SetAnalysisLens(AnalysisLens),
+    /// Toggle the floating Printability sidebar in [`PlateMode::Analysis`].
+    AnalysisSidebar(bool),
     /// The 3D editor's Design (true) or Print: [`UiState::modeling`].
     SetModeling(bool),
     /// The person accepted EasyEDA's warning: EasyEDA's models are on, and the time is kept.

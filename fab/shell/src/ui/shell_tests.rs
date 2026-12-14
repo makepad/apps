@@ -456,12 +456,12 @@
     #[test]
     fn part_tab_press_in_compact_keeps_its_area_and_selection() {
         fn pick_here(cx: &mut Cx, shell: &mut FabShell, state: &AppState, from: LiveId, area: AreaId) {
-            shell.open_area_menu(cx, from, Rect::default(), Some(&state.ui.workspaces));
-            shell.area_menu_picked(cx, LiveId(area.0 as u64 ^ HERE_ROW), Some(&state.ui.workspaces));
+            shell.open_area_menu(cx, from, Rect::default(), Some(state));
+            shell.area_menu_picked(cx, LiveId(area.0 as u64 ^ HERE_ROW), Some(state));
         }
         fn select(cx: &mut Cx, shell: &mut FabShell, tab: LiveId) {
             shell.view.dock(cx, ids!(main.dock)).select_tab(cx, tab);
-            shell.tab_pressed(cx, tab);
+            shell.tab_pressed(cx, tab, None);
         }
         fn root_tabs(shell: &FabShell) -> (&[LiveId], usize) {
             let DockItem::Tabs { tabs, selected, .. } = &shell.layout[&live_id!(root)] else {
@@ -554,18 +554,12 @@
     }
 
     #[test]
-    fn part_tab_and_analysis_extra_front_are_independent_and_transient() {
+    fn part_tab_transient_stays_independent_without_analysis_dock_tab() {
         use crate::ui::popover::{ui_actions, FabUiAction};
         let (mut cx, mut shell, mut state, _) = electronics_shell();
         show_design_with_parts(&mut cx, &mut shell, &mut state);
-        // Remove the stored Analysis tab so mode_extras exercises transient Analysis hosting.
-        let analysis_area = state.ui.workspaces.current().tree.showing(Editor::Analysis).expect("Design holds Analysis");
-        run(&mut cx, &mut shell, &mut state, |cx, _, _| {
-            cx.action(ShellAction::EditAreas(WorkspaceOp::CloseTab { area: analysis_area, instance: Instance::first(Editor::Analysis) }));
-        });
+        assert!(state.ui.workspaces.current().tree.showing(Editor::Analysis).is_none(), "Design no longer hosts a separate Analysis dock tab");
         shell.width = 1594.0;
-        shell.force_shown = true;
-        shell.mode_changed(&state.ui.workspaces.current().tree, Editor::Slicer, Editor::Analysis, true);
         shell.relayout(&mut cx);
         shell.sync_part_placement(&mut cx, &mut state);
         shell.drag_tab(Editor::Part.tab());
@@ -573,67 +567,43 @@
         let actions = cx.capture_actions(|cx| shell.show_panel(cx, Editor::Part));
         assert!(shell_actions(&actions).next().is_none());
         assert_eq!(front_of(&shell, Editor::Parts), Editor::Part.tab());
-        assert_eq!(front_of(&shell, Editor::Slicer), Editor::Analysis.tab());
-        let menu = cx.capture_actions(|cx| shell.open_area_menu(cx, Editor::Part.tab(), Rect::default(), Some(&state.ui.workspaces)));
+        let menu = cx.capture_actions(|cx| shell.open_area_menu(cx, Editor::Part.tab(), Rect::default(), Some(&state)));
         assert!(ui_actions(&menu).any(|a| matches!(a, FabUiAction::OpenMenu { owner, items, .. }
             if *owner == AREA_MENU
                 && !items.iter().any(|row| matches!(row.id, id if id == TOOLS || id == CLOSE_TAB || id == CLOSE_AREA || id == SPLIT_RIGHT || id == SPLIT_DOWN || id == MAXIMIZE || id == RESTORE))
                 && !items.iter().any(|row| row.label == "Swap with"))));
-        for editor in [Editor::Analysis, Editor::Part] {
-            shell.view.dock(&mut cx, ids!(main.dock)).select_tab(&mut cx, editor.tab());
-            shell.tab_pressed(&mut cx, editor.tab());
-            assert_eq!(front_of(&shell, editor), editor.tab());
-            assert_eq!(front_of(&shell, Editor::Slicer), Editor::Analysis.tab());
-        }
-        // Removing Part must restore the real selected tab in Parts while keeping Analysis front of Slicer.
+        shell.view.dock(&mut cx, ids!(main.dock)).select_tab(&mut cx, Editor::Part.tab());
+        shell.tab_pressed(&mut cx, Editor::Part.tab(), Some(&state));
+        assert_eq!(front_of(&shell, Editor::Part), Editor::Part.tab());
+        // Removing Part restores the real selected tab in Parts cleanly.
         state.ui.part_sidebar = false;
         shell.width = 1654.0;
         shell.sync_part_placement(&mut cx, &mut state);
         assert!(state.ui.part_sidebar);
         assert_eq!(front_of(&shell, Editor::Parts), Editor::Parts.tab());
-        assert_eq!(front_of(&shell, Editor::Slicer), Editor::Analysis.tab());
+        assert!(!shell.layout.contains_key(&Editor::Analysis.tab()));
         check_dock(&mut cx, &shell);
         let actions = cx.capture_actions(|cx| shell.show_panel(cx, Editor::Part));
         assert!(actions.iter().any(|a| matches!(a.downcast_ref::<StageAction>(), Some(StageAction::PartSidebar(true)))));
         assert!(shell_actions(&actions).next().is_none());
-        shell.force_shown = false;
-        shell.mode_changed(&state.ui.workspaces.current().tree, Editor::Slicer, Editor::Analysis, false);
-        shell.relayout(&mut cx);
-        assert!(!shell.layout.contains_key(&Editor::Analysis.tab()));
-        check_dock(&mut cx, &shell);
     }
 
     #[test]
-    fn analysis_joins_plates_when_absent_and_reuses_existing_tab_when_present() {
+    fn analysis_is_3d_viewport_mode_without_dock_tab() {
         let (mut cx, mut shell, mut state, _) = electronics_shell();
         show(&mut cx, &mut shell, &mut state, Origin::Design);
         assert!(state.ui.workspaces.current().tree.showing(Editor::Parts).is_none(), "Design's default holds no Parts");
-        // Default Design already has Analysis stacked with Overrides: Slice mode brings that tab forward without duplicating it.
-        let analysis_area = state.ui.workspaces.current().tree.showing(Editor::Analysis).expect("Design holds Analysis");
-        let overrides_set = shell.set_of_tab(Editor::Overrides.tab()).expect("Overrides stack");
-        assert_eq!(shell.set_of_tab(Editor::Analysis.tab()), Some(overrides_set));
-        shell.slice_shown = true;
-        shell.mode_changed(&state.ui.workspaces.current().tree, slice_beside(&state.ui.workspaces.current().tree), Editor::Analysis, true);
-        shell.relayout(&mut cx);
-        run(&mut cx, &mut shell, &mut state, |cx, shell, _| shell.bring_existing_analysis_forward(cx));
-        assert_eq!(shell.set_of_tab(Editor::Analysis.tab()), Some(overrides_set), "Analysis stays in its existing stack");
-        assert_eq!(front_of(&shell, Editor::Overrides), Editor::Analysis.tab(), "Slice mode brings existing Analysis forward");
-        check_dock(&mut cx, &shell);
+        assert!(state.ui.workspaces.current().tree.showing(Editor::Analysis).is_none(), "Design's default omits retired Analysis dock tab");
+        assert!(!shell.layout.contains_key(&Editor::Analysis.tab()));
 
-        // When Analysis was closed from the layout, Slice mode transiently hosts it in the Plates stack.
-        shell.slice_shown = false;
-        shell.mode_changed(&state.ui.workspaces.current().tree, slice_beside(&state.ui.workspaces.current().tree), Editor::Analysis, false);
-        shell.relayout(&mut cx);
-        run(&mut cx, &mut shell, &mut state, |cx, _, _| {
-            cx.action(ShellAction::EditAreas(WorkspaceOp::CloseTab { area: analysis_area, instance: Instance::first(Editor::Analysis) }));
-        });
-        assert!(state.ui.workspaces.current().tree.showing(Editor::Analysis).is_none());
-        shell.slice_shown = true;
-        shell.mode_changed(&state.ui.workspaces.current().tree, slice_beside(&state.ui.workspaces.current().tree), Editor::Analysis, true);
-        shell.relayout(&mut cx);
-        let set = shell.set_of_tab(Editor::Analysis.tab()).expect("transient Analysis editor shows");
-        assert_eq!(shell.set_of_tab(Editor::Plates.tab()), Some(set), "transient Analysis is in the Plates stack");
-        assert_eq!(front_of(&shell, Editor::Plates), Editor::Analysis.tab(), "in front, from when the slice came on");
+        // Requesting Analysis panel routes directly to the 3D viewport's Analysis mode.
+        let actions = cx.capture_actions(|cx| shell.show_panel(cx, Editor::Analysis));
+        for a in shell_actions(&actions) {
+            state.apply_core(a);
+        }
+        assert!(state.analysis_mode(), "show_panel(Analysis) activates 3D Analysis mode");
+        assert_eq!(state.print.overlay, fab_printability::SurfaceOverlay::All);
+        assert!(state.ui.analysis_sidebar, "floating printability sidebar opens");
         check_dock(&mut cx, &shell);
     }
 
@@ -1165,9 +1135,8 @@
         show(&mut cx, &mut shell, &mut state, Origin::Mechanics);
         let plate = Instance::first(Editor::Viewport);
         let plate_area = area_of(&state.ui.workspaces.current().tree, plate.editor).0;
-        let mechanics_area = area_of(&state.ui.workspaces.current().tree, Editor::Analysis).0;
         // The area menu offers editor switching only (no Tools, Swap, Split, Maximize, or Close entries).
-        let open = cx.capture_actions(|cx| shell.open_area_menu(cx, plate.editor.tab(), Rect::default(), Some(&state.ui.workspaces)));
+        let open = cx.capture_actions(|cx| shell.open_area_menu(cx, plate.editor.tab(), Rect::default(), Some(&state)));
         let rows = ui_actions(&open).find_map(|a| match a {
             FabUiAction::OpenMenu { owner, items, .. } if *owner == AREA_MENU => Some(items),
             _ => None,
@@ -1175,7 +1144,11 @@
         for removed in ["Tools", "Close tab", "Close area", "Swap with", "Split down", "Split right", "Maximize", "Restore", "Area"] {
             assert!(!rows.iter().any(|row| row.label == removed), "area menu must omit '{removed}'");
         }
-        assert!(rows.iter().any(|row| row.label == "3D" && row.current), "active editor is marked current");
+        assert!(rows.iter().any(|row| row.label == "Design"), "3D views lists Design");
+        assert!(rows.iter().any(|row| row.label == "Print" && row.current), "Print is marked current in Mechanics mode");
+        assert!(rows.iter().any(|row| row.label == "Analysis"), "3D views lists Analysis");
+        assert!(rows.iter().any(|row| row.label == "Product"), "3D views lists Product");
+        assert!(!rows.iter().any(|row| row.label == "3D"), "generic 3D entry replaced by Design/Print/Analysis/Product");
 
         let mut probe = state.ui.workspaces.clone();
         // The 3D editor's tool rail cannot be hidden via View options or workspace_tool.
@@ -1188,8 +1161,10 @@
         let edit = |ws: &mut Workspaces, mode: &mut PlateMode, text: String| workspace_tool::run(&text, ws, mode, &|_| true);
         let error = edit(&mut probe, &mut mode, format!("region({plate_area}, tools: off)")).expect_err("the 3D tool rail cannot be folded");
         assert!(error.contains("3D has no foldable tool shelf"), "{error}");
-        let error = edit(&mut probe, &mut mode, format!("region({mechanics_area}, tools: off)")).expect_err("the Analysis panel has no shelf");
-        assert!(error.contains("Analysis has no foldable tool shelf") && error.contains("Schematic"), "{error}");
+        let design_ws = of_origin(&state, Origin::Design);
+        let slicer_area = area_of(&probe.get(design_ws).unwrap().tree, Editor::Slicer).0;
+        let error = edit(&mut probe, &mut mode, format!("switch(\"3D modeling\") region({slicer_area}, tools: off)")).expect_err("the Slicer panel has no shelf");
+        assert!(error.contains("Slicer has no foldable tool shelf") && error.contains("Schematic"), "{error}");
         let schematic = of_origin(&state, Origin::Schematic);
         let sheet_area = area_of(&probe.get(schematic).unwrap().tree, Editor::Circuit).0;
         edit(&mut probe, &mut mode, format!("switch(\"Schematic\") region({sheet_area}, side: left) region({sheet_area}, tools: off)"))
@@ -1332,7 +1307,7 @@
         // Pressing the transient Parts tab and widening back re-expands the Parts sidebar.
         state.ui.parts_sidebar = false;
         shell.view.dock(&mut cx, ids!(main.dock)).select_tab(&mut cx, Editor::Parts.tab());
-        shell.tab_pressed(&mut cx, Editor::Parts.tab());
+        shell.tab_pressed(&mut cx, Editor::Parts.tab(), Some(&state));
         shell.width = 1920.0;
         shell.narrow = false;
         shell.sync_part_placement(&mut cx, &mut state);
@@ -1408,13 +1383,11 @@
         let slicer_body = shell.view.dock(&cx, ids!(main.dock)).item(Editor::Slicer.tab());
         assert!(slicer_body.text_input(&cx, ids!(bar.search.row.input)).visible(), "Cmd/Ctrl+F opens Slicer search");
 
-        // Switching to Analysis (or legacy Slice): Cmd/Ctrl+F opens Analysis's toolbar search.
-        run(&mut cx, &mut shell, &mut state, |cx, shell, _| shell.show_panel(cx, Editor::Slice));
-        assert_eq!(shell.focused_tab(), Some((Editor::Analysis.tab(), Editor::Analysis)));
+        // Switching to Plates (Project browser): Cmd/Ctrl+F opens its search.
+        run(&mut cx, &mut shell, &mut state, |cx, shell, _| shell.show_panel(cx, Editor::Plates));
+        assert_eq!(shell.focused_tab(), Some((Editor::Plates.tab(), Editor::Plates)));
         assert!(shell.has_focused_search(&cx));
-        shell.handle_event(&mut cx, &cmd_f, &mut Scope::with_data(&mut state));
-        let analysis_body = shell.view.dock(&cx, ids!(main.dock)).item(Editor::Analysis.tab());
-        assert!(analysis_body.text_input(&cx, ids!(editor_bar.search.row.input)).visible(), "Cmd/Ctrl+F opens Analysis search");
+        assert!(shell.open_focused_search(&mut cx), "Plates search opens via Cmd/Ctrl+F");
 
         // Switching to Library in Schematic: Cmd/Ctrl+F focuses LibraryPanel's search input.
         show(&mut cx, &mut shell, &mut state, Origin::Schematic);
@@ -1746,4 +1719,90 @@
             let body = shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Ai.tab());
             assert_eq!(body.widget_uid(), ai_body_uid, "reopening Editor::Ai reuses the resident FabAiPanel");
         }
+    }
+
+    #[test]
+    fn editor_browser_flyout_lists_design_print_product_and_opens_3d_tabs_in_mode() {
+        use crate::ui::popover::{ui_actions, FabUiAction};
+
+        let (mut cx, mut shell, mut state, _) = electronics_shell();
+        show(&mut cx, &mut shell, &mut state, Origin::Design);
+        state.apply_core(&ShellAction::SetModeling(true));
+        state.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+
+        let plate = Instance::first(Editor::Viewport);
+
+        // 1. Area editor flyout lists Design, Print, Analysis, Product under "3D views" with Design active.
+        let open = cx.capture_actions(|cx| shell.open_area_menu(cx, plate.tab(), Rect::default(), Some(&state)));
+        let rows = ui_actions(&open).find_map(|a| match a {
+            FabUiAction::OpenMenu { owner, items, .. } if *owner == AREA_MENU => Some(items.clone()),
+            _ => None,
+        }).expect("area menu opens");
+        let v3d_idx = rows.iter().position(|r| r.label == "3D views").expect("3D views section");
+        assert_eq!(rows[v3d_idx + 1].label, "Design");
+        assert_eq!(rows[v3d_idx + 2].label, "Print");
+        assert_eq!(rows[v3d_idx + 3].label, "Analysis");
+        assert_eq!(rows[v3d_idx + 4].label, "Product");
+        assert!(rows[v3d_idx + 1].current && !rows[v3d_idx + 2].current && !rows[v3d_idx + 3].current && !rows[v3d_idx + 4].current);
+
+        // 2. Picking Product from the '+' new-tab menu adds a second 3D tab and enters Product mode.
+        let add_open = cx.capture_actions(|cx| shell.open_add_menu(cx, plate.tab(), Rect::default(), Some(&state)));
+        let add_rows = ui_actions(&add_open).find_map(|a| match a {
+            FabUiAction::OpenMenu { owner, items, .. } if *owner == ADD_MENU => Some(items.clone()),
+            _ => None,
+        }).expect("add menu opens");
+        let add_idx = add_rows.iter().position(|r| r.label == "3D views").expect("3D views in add menu");
+        assert_eq!(add_rows[add_idx + 1].label, "Design");
+        assert_eq!(add_rows[add_idx + 2].label, "Print");
+        assert_eq!(add_rows[add_idx + 3].label, "Analysis");
+        assert_eq!(add_rows[add_idx + 4].label, "Product");
+        assert!(add_rows[add_idx + 1].current && !add_rows[add_idx + 4].current);
+
+        let picked = cx.capture_actions(|cx| shell.add_menu_picked(cx, VIEW_PRODUCT, Some(&state)));
+        for a in shell_actions(&picked) {
+            state.apply_core(a);
+        }
+        shell.sync_with(&mut cx, &mut state);
+        assert!(state.product_mode(), "new 3D tab opened in Product mode");
+        let vp_area = state.ui.workspaces.current().tree.showing(Editor::Viewport).expect("viewport area");
+        let (tabs, selected) = state.ui.workspaces.current().tree.stack_of(vp_area).expect("viewport stack");
+        assert_eq!(tabs.len(), 2, "two 3D tabs now live in the stack");
+        assert_eq!(tabs[selected].editor, Editor::Viewport);
+        let second_plate = tabs[selected];
+        assert_ne!(second_plate, plate);
+
+        // 3. Switching back to the first 3D tab restores Design; switching to the second restores Product.
+        let back = cx.capture_actions(|cx| shell.tab_pressed(cx, plate.tab(), Some(&state)));
+        for a in shell_actions(&back) {
+            state.apply_core(a);
+        }
+        assert!(state.modeling(), "first 3D tab restores Design mode");
+
+        let fwd = cx.capture_actions(|cx| shell.tab_pressed(cx, second_plate.tab(), Some(&state)));
+        for a in shell_actions(&fwd) {
+            state.apply_core(a);
+        }
+        assert!(state.product_mode(), "second 3D tab restores Product mode");
+
+        // 4. Switching a non-3D area (Slicer) to Print via the area menu replaces it with 3D in Print mode.
+        let slicer_open = cx.capture_actions(|cx| shell.open_area_menu(cx, Editor::Slicer.tab(), Rect::default(), Some(&state)));
+        let slicer_rows = ui_actions(&slicer_open).find_map(|a| match a {
+            FabUiAction::OpenMenu { owner, items, .. } if *owner == AREA_MENU => Some(items.clone()),
+            _ => None,
+        }).expect("slicer area menu opens");
+        assert!(slicer_rows.iter().filter(|r| matches!(r.label.as_str(), "Design" | "Print" | "Analysis" | "Product")).all(|r| !r.current));
+        let to_analysis = cx.capture_actions(|cx| shell.area_menu_picked(cx, VIEW_ANALYSIS, Some(&state)));
+        for a in shell_actions(&to_analysis) {
+            state.apply_core(a);
+        }
+        shell.sync_with(&mut cx, &mut state);
+        assert!(state.analysis_mode(), "switching non-3D area to Analysis opens 3D in Analysis mode");
+        assert_eq!(state.print.overlay, fab_printability::SurfaceOverlay::All);
+        let _ = cx.capture_actions(|cx| shell.open_area_menu(cx, Editor::Overrides.tab(), Rect::default(), Some(&state)));
+        let to_print = cx.capture_actions(|cx| shell.area_menu_picked(cx, VIEW_PRINT, Some(&state)));
+        for a in shell_actions(&to_print) {
+            state.apply_core(a);
+        }
+        shell.sync_with(&mut cx, &mut state);
+        assert!(state.print_mode(), "switching non-3D area to Print opens 3D in Print mode");
     }

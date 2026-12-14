@@ -521,6 +521,43 @@ pub fn render_overhang(rm: &fab_plate::RenderMesh, limit: f64) -> Vec<u8> {
     }).collect()
 }
 
+/// One flimsy & stability degree per triangle of a display mesh (printer frame, mm).
+pub fn render_flimsy_for_display(
+    rm: &fab_plate::RenderMesh,
+    thickness_cfg: ThicknessConfig,
+    line_width: f64,
+    first_layer_height: f64,
+    filament_kind: &str,
+) -> Vec<u8> {
+    let tmap = thickness::render_thickness_map(rm, thickness_cfg);
+    crate::flimsy::render_flimsy(rm, &tmap.mm, line_width, first_layer_height, filament_kind)
+}
+
+/// Combined worst-case printability risk degree (`0..=5`) per triangle of a display mesh across
+/// overhangs, thin walls, flimsy/stability, and clearance/mesh defects.
+pub fn render_all_risk(
+    rm: &fab_plate::RenderMesh,
+    overhang_limit: f64,
+    thickness_cfg: ThicknessConfig,
+    line_width: f64,
+    first_layer_height: f64,
+    filament_kind: &str,
+) -> Vec<u8> {
+    let ov = render_overhang(rm, overhang_limit);
+    let tmap = thickness::render_thickness_map(rm, thickness_cfg);
+    let fl = crate::flimsy::render_flimsy(rm, &tmap.mm, line_width, first_layer_height, filament_kind);
+    let cl = crate::clearance::render_clearance(rm, line_width);
+    let n = ov.len();
+    (0..n)
+        .map(|i| {
+            ov[i]
+                .max(tmap.degrees.get(i).copied().unwrap_or(0))
+                .max(fl.get(i).copied().unwrap_or(0))
+                .max(cl.get(i).copied().unwrap_or(0))
+        })
+        .collect()
+}
+
 /// The connected overhang patches of `mesh`, `degrees` holding one degree per triangle.
 pub fn overhang_patches(mesh: &PartMesh, degrees: &[u8]) -> Vec<OverhangPatch> {
     let never = || false;
@@ -725,11 +762,26 @@ pub struct PartAnalysis {
     /// One thickness degree per triangle, and its thin patches (their `part` not yet said).
     thickness: Vec<u8>,
     thin_patches: Vec<ThinPatch>,
+    flimsy: Vec<u8>,
+    clearance: Vec<u8>,
+    all_risk: Vec<u8>,
 }
 
 /// [`analyse_plate`] from its parts' analyses (one per plate part, in order).
 pub fn combine_plate<'a>(machine: &Machine, plate: &Plate, materials: &Materials, parts: impl Iterator<Item = &'a PartAnalysis>) -> Report {
-    let mut report = Report { overhang_limit: materials.overhang_angle_deg, thickness_config: ThicknessConfig::for_line_width(materials.line_width), ..Report::default() };
+    let filament_kind = plate
+        .parts
+        .first()
+        .map(|p| materials.filament(p.filament).kind.clone())
+        .unwrap_or_else(|| "PLA".to_string());
+    let mut report = Report {
+        overhang_limit: materials.overhang_angle_deg,
+        thickness_config: ThicknessConfig::for_line_width(materials.line_width),
+        line_width: materials.line_width,
+        first_layer_height: materials.first_layer_height,
+        filament_kind,
+        ..Report::default()
+    };
     material_issues(machine, plate, materials, &mut report);
     for (part_index, a) in parts.enumerate() {
         report.issues.extend(a.issues.iter().cloned());
@@ -737,6 +789,9 @@ pub fn combine_plate<'a>(machine: &Machine, plate: &Plate, materials: &Materials
         report.overhang.push(a.overhang.clone());
         report.thickness.push(a.thickness.clone());
         report.thin_patches.extend(a.thin_patches.iter().map(|patch| ThinPatch { part: part_index, ..patch.clone() }));
+        report.flimsy.push(a.flimsy.clone());
+        report.clearance.push(a.clearance.clone());
+        report.all_risk.push(a.all_risk.clone());
     }
     report.thin_patches.sort_by(|a, b| a.min_mm.total_cmp(&b.min_mm).then(b.area_mm2.total_cmp(&a.area_mm2)));
     merge_objects(&mut report);
@@ -802,6 +857,8 @@ pub fn analyse_part_with(machine: &Machine, p: &Part, materials: &Materials, exa
         let cfg = ThicknessConfig::for_line_width(materials.line_width);
         let mut thickness = vec![0; mesh.triangles.len()];
         let mut thin_patches = Vec::new();
+        let mut flimsy = vec![0; mesh.triangles.len()];
+        let mut clearance = vec![0; mesh.triangles.len()];
         let (mut open_edges, mut nonmanifold_edges) = (0, 0);
         if !mesh.triangles.is_empty() {
             if stop() {
@@ -839,29 +896,100 @@ pub fn analyse_part_with(machine: &Machine, p: &Part, materials: &Materials, exa
                     issues.push(issue);
                 }
             }
-            // Each ray must start on a valid face and point into the solid.
-            if open_edges == 0 && nonmanifold_edges == 0 && topology.flipped_edges == 0 && !inverted
-                && topology.non_finite_vertices == 0 && topology.invalid_index_triangles == 0
-            {
+            if topology.non_finite_vertices == 0 && topology.invalid_index_triangles == 0 {
                 let bvh = makepad_csg_mesh::bvh::Bvh::build(&tri);
                 if stop() {
                     return None;
                 }
-                let map = thickness::analyze_stoppable(0, &tri, &bvh, cfg, true, stop)?;
-                stats.min_wall_mm = map.min_mm;
-                stats.min_wall_at = map.min_at;
-                stats.thin_area_mm2 = map.patches.iter().map(|patch| patch.area_mm2).sum();
-                if let Some(thinnest) = map.patches.first() {
-                    let at = map.min_at.filter(|_| map.min_mm == Some(thinnest.min_mm)).unwrap_or(thinnest.center);
-                    let mut issue = Issue::new("thin_feature", Severity::Warning, Some(&p.object), at, Footprint::square(at, 10.0 * cfg.warn_mm), thinnest.min_mm,
-                        format!("Wall {:.2} mm thick, under {:.2} mm ({:.1} mm² in {} place{})", thinnest.min_mm, cfg.warn_mm, stats.thin_area_mm2, map.patches.len(), if map.patches.len() == 1 { "" } else { "s" }),
-                        "Make printable strengthens thin mesh features.");
-                    issue.fix = Some("make_printable");
-                    issue.area_mm2 = stats.thin_area_mm2;
-                    issues.push(issue);
+                let mut thickness_mm: Vec<f32> = Vec::new();
+                // Each inward ray starts on an outward-oriented face and points into the solid.
+                if topology.flipped_edges == 0 && !inverted {
+                    let map = thickness::analyze_stoppable(0, &tri, &bvh, cfg, true, stop)?;
+                    stats.min_wall_mm = map.min_mm;
+                    stats.min_wall_at = map.min_at;
+                    stats.thin_area_mm2 = map.patches.iter().map(|patch| patch.area_mm2).sum();
+                    for (idx, patch) in map.patches.iter().take(5).enumerate() {
+                        let at = if idx == 0 {
+                            map.min_at.filter(|_| map.min_mm == Some(patch.min_mm)).unwrap_or(patch.center)
+                        } else {
+                            patch.center
+                        };
+                        let severity = if patch.min_mm < cfg.critical_mm { Severity::Error } else { Severity::Warning };
+                        let message = if idx == 0 && map.patches.len() > 1 {
+                            format!(
+                                "Wall {:.2} mm thick, under {:.2} mm ({:.1} mm² here, {} regions total)",
+                                patch.min_mm, cfg.warn_mm, patch.area_mm2, map.patches.len()
+                            )
+                        } else {
+                            format!(
+                                "Wall {:.2} mm thick, under {:.2} mm ({:.1} mm²)",
+                                patch.min_mm, cfg.warn_mm, patch.area_mm2
+                            )
+                        };
+                        let hint = if patch.min_mm < cfg.critical_mm {
+                            "Thinner than one nozzle line width and may disappear in the slicer: thicken this wall or use a smaller nozzle."
+                        } else {
+                            "Prints as a fragile single perimeter: thicken to at least 2× nozzle width or run Make printable."
+                        };
+                        let mut issue = Issue::new(
+                            "thin_feature",
+                            severity,
+                            Some(&p.object),
+                            at,
+                            Footprint::square(at, 10.0 * cfg.warn_mm),
+                            patch.min_mm,
+                            message,
+                            hint,
+                        );
+                        issue.fix = Some("make_printable");
+                        issue.area_mm2 = patch.area_mm2;
+                        issues.push(issue);
+                    }
+                    thickness = map.degrees;
+                    thickness_mm = map.mm;
+                    thin_patches = map.patches;
                 }
-                thickness = map.degrees;
-                thin_patches = map.patches;
+
+                // Flimsy / slender details, thin necks, bed contact/CoM tipping, warp corners & hanging tips.
+                let filament = materials.filament(p.filament);
+                let filament_kind = filament.kind.as_str();
+                if let Some(fl) = crate::flimsy::analyze_flimsy_and_stability(
+                    Some(&p.object),
+                    &tri,
+                    &bvh,
+                    &thickness_mm,
+                    &degrees,
+                    bounds,
+                    materials,
+                    filament_kind,
+                    stop,
+                ) {
+                    for (d, h) in degrees.iter_mut().zip(&fl.hanging_degrees) {
+                        *d = (*d).max(*h);
+                    }
+                    stats.stability = fl.stability;
+                    if stats.first_layer_area_mm2 == 0.0 {
+                        stats.first_layer_area_mm2 = stats.stability.bed_contact_mm2;
+                    }
+                    flimsy = fl.degrees;
+                    issues.extend(fl.issues);
+                } else {
+                    return None;
+                }
+
+                // Narrow fusing gaps, tight clearances, small holes, and topology defect highlights.
+                if let Some(cl) = crate::clearance::analyze_clearance(
+                    Some(&p.object),
+                    &tri,
+                    &bvh,
+                    materials.line_width,
+                    stop,
+                ) {
+                    clearance = cl.degrees;
+                    issues.extend(cl.issues);
+                } else {
+                    return None;
+                }
             }
         }
         let patches = flood_patches(mesh, &ids, &degrees, stop)?;
@@ -955,7 +1083,15 @@ pub fn analyse_part_with(machine: &Machine, p: &Part, materials: &Materials, exa
             }
         }
         issues.extend(islands(p, materials, stop)?);
-        Some(PartAnalysis { stats, issues, overhang: degrees, thickness, thin_patches })
+        let all_risk: Vec<u8> = (0..mesh.triangles.len())
+            .map(|i| {
+                degrees[i]
+                    .max(thickness[i])
+                    .max(flimsy[i])
+                    .max(clearance[i])
+            })
+            .collect();
+        Some(PartAnalysis { stats, issues, overhang: degrees, thickness, thin_patches, flimsy, clearance, all_risk })
     }
 }
 
@@ -1092,6 +1228,18 @@ fn merge_objects(report: &mut Report) {
                 (o.min_wall_mm, o.min_wall_at) = (s.min_wall_mm, s.min_wall_at);
             }
             o.thin_area_mm2 += s.thin_area_mm2;
+            o.stability.bed_contact_mm2 += s.stability.bed_contact_mm2;
+            if s.stability.bed_hull_xy.len() > o.stability.bed_hull_xy.len() {
+                o.stability.bed_hull_xy = s.stability.bed_hull_xy;
+            }
+            if s.stability.com_margin_mm < o.stability.com_margin_mm {
+                o.stability.com_margin_mm = s.stability.com_margin_mm;
+            }
+            o.stability.aspect_ratio = o.stability.aspect_ratio.max(s.stability.aspect_ratio);
+            o.stability.warp_corners.extend(s.stability.warp_corners);
+            if o.stability.com_mm.is_none() {
+                o.stability.com_mm = s.stability.com_mm;
+            }
         } else {
             indices.insert(s.object.clone(), objects.len());
             objects.push(s);

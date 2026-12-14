@@ -400,6 +400,17 @@ pub const PROTOS: &[Proto] = &[
         o("face", "Face", Kind::Faces, true, "the flat face, by name: body.top"),
         f("by", "By", Kind::Length, true, -500.0 * MM, 500.0 * MM, 0.1 * MM, "out of the material; into it below 0"),
     ], example: "m.brep.pull(body, {face: body.top by: 5mm})" },
+    Proto { name: "BrepTransformFace", call: "transform_face", args: &["source"], group: Group::Brep, help: "Directly translates, rotates/tilts, or scales a face on an exact body while adjacent walls and tangent blends extend or trim to meet it.", fields: &[
+        SOURCE,
+        o("face", "Face", Kind::Faces, true, "the face, by name: body.top"),
+        o("translate", "Translate", Kind::Point, false, "[dx dy dz] offset in model frame"),
+        o("origin", "Origin", Kind::Point, false, "[x y z] pivot point on the face"),
+        o("axis", "Axis", Kind::Point, false, "[ax ay az] unit rotation axis"),
+        f("angle", "Angle", Kind::Angle, false, -85.0, 85.0, 1.0, "rotation angle in degrees"),
+        o("scale", "Scale", Kind::Point, false, "[su sv] face scale factors along u and v"),
+        o("u", "U axis", Kind::Point, false, "[ux uy uz] face tangent U axis"),
+        o("v", "V axis", Kind::Point, false, "[vx vy vz] face tangent V axis"),
+    ], example: "m.brep.transform_face(body, {face: body.top translate: [0 5mm 0]})" },
     Proto { name: "BrepHole", call: "hole", args: &["source"], group: Group::Brep, help: "Drills an exact body at each point, to depth or through. Use @simple, @counterbore or @countersink. With on, each point follows the named face along the drill direction. The narrow wall is h.wall and the bottom of a blind hole is h.floor.", fields: hole_fields!(
         "into the material, default inward from on or [0, -1, 0] without a face",
         o("on", "On", Kind::Faces, false, "the flat face it starts on, by name: body.top (it follows the face)")

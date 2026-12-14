@@ -1612,7 +1612,6 @@ impl GnSectionFsg {
         }
         let gn_law = section_law(law_round.map(|l| l.law), chamfer)?;
         let gn_law = gn_law.as_ref();
-        let leader: &BSplineCurve = law_round.map_or(center, |l| l.leader);
         let n = self.order;
         let exact_circle = n == 1 && self.arcs.is_exact_circle();
         // the chord (#2486): a chamfer, its sizes given
@@ -1624,7 +1623,20 @@ impl GnSectionFsg {
             ));
         }
         let [rail1, rail2] = rails;
-        let (c_min, c_max) = interval(center);
+        // Close a nearly-closed leader curve to machine precision before solving stations so
+        // `ProceduralBlend::evaluate_definition` produces matching seam evaluations at both
+        // ends of the domain and `Surface::is_closed` recognises the periodic seam.
+        let closed_leader: Option<BSplineCurve> = if law_round.is_none() {
+            close_loop_leader(center, rail1, rail2, tol)?
+        } else {
+            None
+        };
+        let leader: &BSplineCurve = match (law_round, closed_leader.as_ref()) {
+            (Some(l), _) => l.leader,
+            (None, Some(c)) => c,
+            (None, None) => center,
+        };
+        let (c_min, c_max) = interval(leader);
         // the stations: the unique knots of the rails and the centre line; with a law, the
         // solver's own stations' t (their feet the seeds) and the leader's and the law's
         // knots between
@@ -1730,7 +1742,7 @@ impl GnSectionFsg {
         let scale = smax(1.0, i_max - i_min);
         // the equal area thumbweight is resolved per station, from its own wedge
         let equal_area = self.thumbweight == GN_THUMBWEIGHT_EQUAL_AREA;
-        for c in [center, &*rail1, &*rail2] {
+        for c in [leader, &*rail1, &*rail2] {
             if law_round.is_some() {
                 break;
             }
@@ -2159,7 +2171,7 @@ impl GnSectionFsg {
         if k.uncertified() {
             blend.mark_uncertified();
         }
-        Ok(Some((Surface::from(blend), new_center)))
+        Ok(Some((Surface::from(blend), new_center.or(closed_leader))))
     }
 
     /// The certificate block of `Build`: a station wherever a foot crosses a knot line of
@@ -2823,6 +2835,86 @@ impl GnSectionFsg {
             n + 2
         })
     }
+}
+
+/// Closes a nearly-closed leader B-spline curve to machine precision so a closed blend's
+/// definition evaluates identically at both ends of its domain (enabling `Surface::is_closed`
+/// to recognise the periodic seam). Returns `Ok(None)` when the curves do not form a closed
+/// loop or the leader is already closed to machine precision.
+fn close_loop_leader(
+    center: &BSplineCurve,
+    rail1: &BSplineCurve,
+    rail2: &BSplineCurve,
+    tol: f64,
+) -> Result<Option<BSplineCurve>> {
+    use crate::nurbs::b_spline_curve::p2::ControlPointForm;
+    if !(tol.is_finite() && tol > 0.0) {
+        return Ok(None);
+    }
+    let degree = center.degree()?;
+    let n_cp = center.number_control_points()?;
+    let (_, mults) = center.knots(None)?;
+    let clamped = mults.first() == Some(&(degree + 1)) && mults.last() == Some(&(degree + 1));
+    if degree < 2 || n_cp < 4 || !clamped {
+        return Ok(None);
+    }
+    let (c_min, c_max) = interval(center);
+    let p0 = center.evaluate_point(c_min)?;
+    let p1 = center.evaluate_point(c_max)?;
+    if p0.distance(p1) > tol {
+        return Ok(None);
+    }
+    // Reject tiny degenerate open curves whose endpoints happen to fall within `tol`.
+    let has_extent = [0.25, 0.5, 0.75]
+        .into_iter()
+        .map(|f| center.evaluate_point(c_min + (c_max - c_min) * f))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .any(|q| p0.distance(q) > 2.0 * tol);
+    if !has_extent {
+        return Ok(None);
+    }
+    for rail in [rail1, rail2] {
+        let (r_min, r_max) = interval(rail);
+        let r0 = rail.evaluate_point(r_min)?;
+        let r1 = rail.evaluate_point(r_max)?;
+        if r0.distance(r1) > tol {
+            return Ok(None);
+        }
+    }
+    let euclid = ControlPointForm::EuclideanRational;
+    let last = n_cp - 1;
+    let (cp0, w0) = center.control_point(euclid, 0)?;
+    let (cpn, wn) = center.control_point(euclid, last)?;
+    if (w0 - wn).abs() > 1.0e-12 * w0.abs().max(1.0) {
+        return Ok(None);
+    }
+    let (cp1, _) = center.control_point(euclid, 1)?;
+    let (cpm, wm) = center.control_point(euclid, last - 1)?;
+    let d0 = cp1 - cp0;
+    let d1 = cpn - cpm;
+    let (l0, l1) = (d0.length(), d1.length());
+    let max_turn = det::sin(crate::geom::tol::ANG_TOL_RAD);
+    let g1 = l0 > 1.0e-12
+        && l1 > 1.0e-12
+        && d0.dot(d1) > 0.0
+        && d0.cross(d1).length() <= max_turn * l0 * l1;
+    let needs_pos = cp0 != cpn || w0 != wn;
+    let needs_tan = g1 && d0.cross(d1).length() > 1.0e-14 * l0 * l1;
+    if !needs_pos && !needs_tan {
+        return Ok(None);
+    }
+    let mut edited = center.clone();
+    if needs_pos {
+        edited.set_control_point(euclid, last, cp0, w0)?;
+    }
+    if needs_tan {
+        let new_cpm = cp0 - d0 * (l1 / l0);
+        if new_cpm.distance(cpm) <= tol {
+            edited.set_control_point(euclid, last - 1, new_cpm, wm)?;
+        }
+    }
+    Ok(Some(edited))
 }
 
 #[cfg(test)]

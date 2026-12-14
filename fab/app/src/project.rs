@@ -850,6 +850,110 @@ pub fn project_extrude_plan(
     })
 }
 
+/// Sample a projected 2D sketch spline (`sp.project == Some(...)`) onto its target 3D object's
+/// surface (`ev`) as plate-space `[x, y, z]` mm points suitable for `Make::Sweep`.
+/// When `sp.closed` is true and the loop hits all the way around, repeats the first hit point at
+/// the end so the B-rep sweep kernel produces a seamless closed periodic loop.
+pub fn sample_projected_path_3d(ev: &Evaluated, sp: &Spline) -> Result<Vec<[f64; 3]>, String> {
+    let Some(proj) = sp.project.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let dlen = (proj.dir[0] * proj.dir[0] + proj.dir[1] * proj.dir[1] + proj.dir[2] * proj.dir[2]).sqrt();
+    if !dlen.is_finite() || dlen < 1e-9 {
+        return Err("Projected rail has an invalid projection direction.".into());
+    }
+    let dir = [proj.dir[0] / dlen, proj.dir[1] / dlen, proj.dir[2] / dlen];
+    let Some(idx) = ev.plate.placed_parts().position(|p| p.object == proj.target) else {
+        return Err(format!("Projection target '{}' is no longer on the plate.", proj.target));
+    };
+    let Some(part) = ev.plate.placed_part(idx) else {
+        return Err(format!("Projection target '{}' has no geometry.", proj.target));
+    };
+    let bounds = part.bounds();
+    if bounds.is_empty() {
+        return Err(format!("Projection target '{}' is empty.", proj.target));
+    }
+    let field = ev.fields.get(idx).and_then(Option::as_ref);
+    let sdf_fn = if part.mesh.triangles.is_empty() {
+        field.and_then(PartField::on_plate)
+    } else {
+        None
+    };
+    if part.mesh.triangles.is_empty() && sdf_fn.is_none() {
+        return Err(format!("Projection target '{}' has no raycastable surface.", proj.target));
+    }
+    let diag = (bounds.max[0] - bounds.min[0])
+        .hypot(bounds.max[1] - bounds.min[1])
+        .hypot(bounds.max[2] - bounds.min[2]);
+    let mc = bounds.center();
+    let sc = sp.point_3d(sp.centre(), 0.0);
+    let back = diag
+        + ((sc[0] - mc[0]).powi(2) + (sc[1] - mc[1]).powi(2) + (sc[2] - mc[2]).powi(2)).sqrt()
+        + 100.0;
+
+    let mut samples: Vec<[f64; 2]> = if sp.smooth || has_custom_handles(&sp.handles, sp.smooth) {
+        let n = sp.points.len().max(1);
+        let sub = if n >= 24 { 1 } else { (48 / n).clamp(4, 12) };
+        let mut pts = curve_with_handles(&sp.points, &sp.handles, sp.smooth, sp.closed, sub);
+        if sp.closed && pts.len() > 2 {
+            pts.pop();
+        }
+        pts
+    } else {
+        let mut pts = sp.edges();
+        if sp.closed && pts.len() > 2 {
+            pts.pop();
+        }
+        pts
+    };
+    if samples.len() < 2 {
+        return Err("Projected rail needs at least two points.".into());
+    }
+
+    let mut hit_pts: Vec<[f64; 3]> = Vec::with_capacity(samples.len() + 1);
+    let mut all_hit = true;
+    for p2 in samples.drain(..) {
+        let p3 = sp.point_3d(p2, 0.0);
+        let orig = [p3[0] - dir[0] * back, p3[1] - dir[1] * back, p3[2] - dir[2] * back];
+        let hits = if !part.mesh.triangles.is_empty() {
+            raycast_mesh_all(&part.mesh, orig, dir)
+        } else if let Some(ref f) = sdf_fn {
+            raycast_sdf_all(f, &bounds, orig, dir)
+        } else {
+            Vec::new()
+        };
+        if let Some(&t_front) = hits.first() {
+            let hp = [
+                orig[0] + dir[0] * t_front,
+                orig[1] + dir[1] * t_front,
+                orig[2] + dir[2] * t_front,
+            ];
+            let dup = hit_pts.last().is_some_and(|prev| {
+                ((hp[0] - prev[0]).powi(2) + (hp[1] - prev[1]).powi(2) + (hp[2] - prev[2]).powi(2)).sqrt() < 0.15
+            });
+            if !dup {
+                hit_pts.push(hp);
+            }
+        } else {
+            all_hit = false;
+        }
+    }
+    if hit_pts.len() < 2 {
+        return Err(format!("Projected rail '{}' does not hit '{}'.", sp.name, part.name));
+    }
+    if sp.closed && all_hit && hit_pts.len() >= 3 {
+        let first = hit_pts[0];
+        if let Some(&last) = hit_pts.last() {
+            let gap = ((last[0] - first[0]).powi(2) + (last[1] - first[1]).powi(2) + (last[2] - first[2]).powi(2)).sqrt();
+            if gap < 0.15 && hit_pts.len() > 3 {
+                hit_pts.pop();
+            }
+        }
+        hit_pts.push(first);
+    }
+    Ok(hit_pts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1076,5 +1180,73 @@ mod tests {
             bb.max[2]
         );
         assert!(bb.min[2] > blob_top - 6.0 && bb.min[2] < blob_top, "emboss bottom rests cleanly on irregular SDF surface: {bb:?}");
+    }
+
+    #[test]
+    fn sweep_circle_along_projected_closed_circle_on_cone_builds_watertight_ring() {
+        let (mut model, mut eval) = empty_model();
+        // Truncated cone (bottom R=40mm, top R=22mm, height=50mm) placed at (120, 100).
+        let cone_src = format!(
+            "{}let cone = m.brep.cylinder({{radius: 40mm top_radius: 22mm height: 50mm}})\nobject(cone)\n",
+            fab_model::program::EMPTY
+        );
+        let (_, _) = apply(
+            &mut model,
+            &mut eval,
+            "add-cone",
+            &[Change::AddInstance {
+                file: "cone1.cad.splash".into(),
+                source: Some(cone_src),
+                name: Some("cone1".into()),
+                at: Some([120.0, 100.0]),
+            }],
+        );
+        // Small circle profile on the left on the floor (radius 2.5mm at x=40, y=100, z=0).
+        let prof = circle_spline("circle1", 40.0, 100.0, 2.5, 0.0, None);
+        // Second circle sitting off the +X side of the cone, projected onto cone1/cone along -X.
+        let side_plane = SketchPlane {
+            origin: [180.0, 100.0, 25.0],
+            u: [0.0, 1.0, 0.0],
+            v: [0.0, 0.0, 1.0],
+            normal: [1.0, 0.0, 0.0],
+        };
+        let mut rail = circle_spline("circle2", 0.0, 0.0, 11.0, 0.0, Some(side_plane));
+        rail.project = Some(SketchProject {
+            target: "cone1/cone".into(),
+            dir: [-1.0, 0.0, 0.0],
+        });
+        let sk1 = Sketch { splines: vec![prof], solids: Vec::new(), tail: Vec::new() };
+        let sk2 = Sketch { splines: vec![rail], solids: Vec::new(), tail: Vec::new() };
+        let (_, _) = apply(
+            &mut model,
+            &mut eval,
+            "add-sk1",
+            &sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sk1),
+        );
+        let (c, ev) = apply(
+            &mut model,
+            &mut eval,
+            "add-sk2",
+            &sketch::changes("sketch2", "sketch2.cad.splash", true, false, &sk2),
+        );
+
+        let action = fab::api::PartAction::SketchSweep {
+            profile: ("sketch1".into(), "circle1".into()),
+            path: ("sketch2".into(), "circle2".into()),
+        };
+        let changes = plate_edit::edits(&c, &ev, &action).expect("projected closed circle sweep edits");
+        let (_, ev1) = apply(&mut model, &mut eval, "do-sweep", &changes);
+        assert!(ev1.warnings.is_empty(), "projected closed sweep must build with zero warnings: {:?}", ev1.warnings);
+        let ring = ev1
+            .plate
+            .placed_parts()
+            .find(|p| p.object.starts_with("sketch1/sweep"))
+            .expect("swept ring placed on plate");
+        let b = ring.bounds();
+        assert_eq!(ring.mesh.open_edges(), 0, "projected closed swept ring is watertight");
+        // Cone wall at z=25mm is around x = 120 + 31 = 151mm; ring spans roughly y=100±13.5, z=25±13.5.
+        assert!((b.max[1] - b.min[1] - 27.0).abs() < 1.5, "ring Y span matches projected circle + tube: {b:?}");
+        assert!((b.max[2] - b.min[2] - 27.0).abs() < 1.5, "ring Z span matches projected circle + tube: {b:?}");
+        assert!(b.min[0] > 138.0 && b.max[0] < 165.0, "ring hugs the cone's +X surface (not the unprojected x=180 plane): {b:?}");
     }
 }

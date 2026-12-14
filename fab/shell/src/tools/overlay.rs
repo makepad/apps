@@ -351,8 +351,8 @@ impl FabToolOverlay {
                     }
                 }
                 if let Some(vp) = under.point.and_then(|p| on_plate(state, &under.object, p)).and_then(at) {
-                    self.marker(cx, vp, 7.2, halo, DISC, true);
-                    self.marker(cx, vp, 5.4, self.color_accent, DISC, false);
+                    self.marker(cx, vp, 7.6, halo, DISC, true);
+                    self.marker(cx, vp, 5.6, self.color_measure, DISC, false);
                 }
             }
         }
@@ -1815,6 +1815,61 @@ impl FabToolOverlay {
             };
             self.halo_text(cx, bg.knob_sc + dvec2(12.0, -14.0), &label, if k_hot { br_hot } else { br_col });
         }
+        // Interactive Edge Loop Cut (`Ctrl+R`) ghost preview: vivid evenly spaced loops over the
+        // hovered extruded/lofted/wall structure + cut-count HUD readout.
+        if let Some(ref el_op) = d.edge_loop_op {
+            let loop_col = vec4(0.98, 0.34, 0.78, 0.96);
+            let loop_glow = vec4(0.98, 0.34, 0.78, 0.34);
+            let edge_col = vec4(0.32, 0.90, 1.00, 0.80);
+            if let Some(ghost) = super::edge_loop::ghost_preview(state, el_op) {
+                if let Some((ea, eb)) = ghost.hovered_edge {
+                    if let (Some(a_sc), Some(b_sc)) = (screen_3d(state, rect, pane, ea), screen_3d(state, rect, pane, eb)) {
+                        self.seg(cx, a_sc, b_sc, halo, 4.2, false);
+                        self.seg(cx, a_sc, b_sc, edge_col, 2.2, true);
+                    }
+                }
+                for gl in &ghost.loops {
+                    let sc: Vec<DVec2> = gl
+                        .points_3d
+                        .iter()
+                        .filter_map(|&p| screen_3d(state, rect, pane, p))
+                        .collect();
+                    if sc.len() >= 2 {
+                        self.polyline(cx, &sc, gl.closed, halo, 5.4, false);
+                        self.polyline(cx, &sc, gl.closed, loop_glow, 4.2, false);
+                        self.polyline(cx, &sc, gl.closed, loop_col, 2.4, false);
+                    }
+                    for &vp in &gl.vertices_3d {
+                        if let Some(vs) = screen_3d(state, rect, pane, vp) {
+                            self.marker(cx, vs, 4.4, halo, DISC, false);
+                            self.marker(cx, vs, 3.1, loop_col, DISC, false);
+                        }
+                    }
+                }
+                let dir_word = match ghost.target.axis {
+                    crate::api::EdgeLoopAxis::Horizontal { .. } => "Horizontal",
+                    crate::api::EdgeLoopAxis::Vertical { .. } => "Vertical",
+                };
+                let cuts_word = if ghost.cuts == 1 { "1 cut".to_string() } else { format!("{} cuts", ghost.cuts) };
+                let title = format!("Edge loop · {cuts_word} · {dir_word}");
+                let hint = "Scroll: cuts · MMB / LMB / Enter: execute · Esc: cancel";
+                let at = el_op
+                    .pointer
+                    .or_else(|| screen_3d(state, rect, pane, ghost.target.anchor_3d))
+                    .unwrap_or(rect.pos + rect.size * 0.5);
+                self.tooltip_box(cx, rect, at, &title, hint, loop_col);
+            } else if let Some(ptr) = el_op.pointer {
+                let cuts_word = if el_op.cuts == 1 { "1 cut".to_string() } else { format!("{} cuts", el_op.cuts) };
+                self.tooltip_box(
+                    cx,
+                    rect,
+                    ptr,
+                    &format!("Edge loop · {cuts_word}"),
+                    "Hover an edge to preview · Scroll: cuts · Esc: cancel",
+                    loop_col,
+                );
+            }
+        }
         // Overlapping clusters: draw individual elementary fill regions and split line/arc segments
         // with hover highlights, additive selection composition, and open-endpoint markers.
         if !arr.clusters.is_empty() {
@@ -1904,23 +1959,40 @@ impl FabToolOverlay {
                 || matches!(d.hover_widget, Some(HoverWidget::Widget { kind: EditKind::Turn, .. }));
             let scale_hot = drag_kind == Some(EditKind::Scale)
                 || matches!(d.hover_widget, Some(HoverWidget::Widget { kind: EditKind::Scale, .. }));
+            let tan_in_hot = drag_kind == Some(EditKind::Tangent { out: false })
+                || matches!(d.hover_widget, Some(HoverWidget::Widget { kind: EditKind::Tangent { out: false }, .. }));
+            let tan_out_hot = drag_kind == Some(EditKind::Tangent { out: true })
+                || matches!(d.hover_widget, Some(HoverWidget::Widget { kind: EditKind::Tangent { out: true }, .. }));
+            let tan_any_hot = tan_in_hot || tan_out_hot;
             let colours = [vec4(0.94, 0.30, 0.33, 1.0), vec4(0.45, 0.80, 0.25, 1.0), vec4(0.25, 0.55, 0.98, 1.0)];
-            // Single-vertex Bezier tangent whiskers: show exact curve orientation & softness live.
+            // Single-vertex Bezier tangent handles: draggable dots that rotate & scale the curve tangent live.
             if let Some(vw) = w.vertex {
                 if let Some((t_in, t_out)) = vw.tangents {
-                    let t_col = if ring_hot || scale_hot {
-                        vec4(widget_hot.x, widget_hot.y, widget_hot.z, 0.94)
+                    let t_col = if ring_hot || scale_hot || tan_any_hot {
+                        vec4(widget_hot.x, widget_hot.y, widget_hot.z, 0.95)
                     } else {
-                        vec4(widget_col.x, widget_col.y, widget_col.z, 0.55)
+                        vec4(widget_col.x, widget_col.y, widget_col.z, 0.82)
                     };
-                    let tw = if ring_hot || scale_hot { 1.8 } else { 1.3 };
-                    for tip in [t_in, t_out] {
+                    let tw = if ring_hot || scale_hot || tan_any_hot { 1.8 } else { 1.35 };
+                    for (tip, hot) in [(t_in, tan_in_hot), (t_out, tan_out_hot)] {
                         if (tip - w.at).length() > 2.0 {
+                            let dot_r = if hot { 5.4 } else { 4.1 };
+                            let dot_col = if hot { widget_hot } else { t_col };
                             self.seg(cx, w.at, tip, halo, tw + 1.6, false);
-                            self.seg(cx, w.at, tip, t_col, tw, true);
-                            self.marker(cx, tip, 3.8, halo, DISC, false);
-                            self.marker(cx, tip, 2.8, t_col, DISC, false);
+                            self.seg(cx, w.at, tip, dot_col, tw, true);
+                            self.marker(cx, tip, dot_r + 1.4, halo, DISC, false);
+                            self.marker(cx, tip, dot_r, dot_col, DISC, false);
                         }
+                    }
+                    if let Some(EditKind::Tangent { out }) = drag_kind {
+                        let tip = if out { t_out } else { t_in };
+                        let sign = if vw.turn > 0.05 { "+" } else { "" };
+                        let label = if vw.scale < 0.01 {
+                            format!("Tangent {sign}{:.0}° · Pointy (0%)", vw.turn)
+                        } else {
+                            format!("Tangent {sign}{:.0}° · {:.0}%", vw.turn, vw.scale * 100.0)
+                        };
+                        self.halo_text(cx, tip + dvec2(14.0, -8.0), &label, widget_hot);
                     }
                 }
                 if let Some((tr_in, tr_out)) = vw.scale_track {
@@ -2304,7 +2376,8 @@ impl FabToolOverlay {
                 let edge = if knob.is_top { "Top" } else { "Bottom" };
                 let kind = if knob.value <= 0.0 { "bevel" } else if knob.chamfer { "chamfer" } else { "fillet" };
                 let text = format!("{edge} {kind} {:.1} mm", knob.value);
-                self.halo_text(cx, knob.at + dvec2(-132.0, -10.0), &text, col);
+                let label_dx = if knob.out.x > 0.25 { 14.0 } else { -132.0 };
+                self.halo_text(cx, knob.at + dvec2(label_dx, -10.0), &text, col);
             }
         }
         // 3D model taper handle: double-headed radial arrow (<===>) on the top rim.
@@ -2318,7 +2391,12 @@ impl FabToolOverlay {
             self.marker(cx, knob.at, 2.8, halo, DISC, false);
             self.marker(cx, knob.at, 2.0, col, DISC, false);
             if dragging_t {
-                self.halo_text(cx, knob.at + dvec2(16.0, -8.0), &format!("Taper {:.0}%", knob.taper * 100.0), col);
+                let text = if (knob.taper[0] - knob.taper[1]).abs() < 1e-4 {
+                    format!("Taper {:.0}% · Shift: non-uniform", knob.taper[0] * 100.0)
+                } else {
+                    format!("Taper {:.0}% × {:.0}%", knob.taper[0] * 100.0, knob.taper[1] * 100.0)
+                };
+                self.halo_text(cx, knob.at + dvec2(16.0, -8.0), &text, col);
             }
         }
         // Open Lathe wall-thickness drag handle right beside the spline + live offset-wall preview.
@@ -2539,8 +2617,12 @@ impl FabToolOverlay {
                             self.tooltip_box(cx, rect, at, &title, hint, accent);
                         }
                         HoverWidget::Taper { taper, at } => {
-                            let title = format!("Taper · {:.0}%", taper * 100.0);
-                            self.tooltip_box(cx, rect, at, &title, "Drag in or out to scale extruded end", model_col);
+                            let title = if (taper[0] - taper[1]).abs() < 1e-4 {
+                                format!("Taper · {:.0}%", taper[0] * 100.0)
+                            } else {
+                                format!("Taper · {:.0}% × {:.0}%", taper[0] * 100.0, taper[1] * 100.0)
+                            };
+                            self.tooltip_box(cx, rect, at, &title, "Drag in or out to scale extruded end · Shift: non-uniform", model_col);
                         }
                         HoverWidget::Twist { twist, at } => {
                             let sign = if twist > 0.0 { "+" } else { "" };
@@ -2615,10 +2697,20 @@ impl FabToolOverlay {
                                     };
                                     (title, "Drag in for pointy · drag out for soft · Shift snaps 25%")
                                 }
+                                (Some([turn, scale]), EditKind::Tangent { .. }, _) => {
+                                    let sign = if turn > 0.05 { "+" } else { "" };
+                                    let title = if scale < 0.01 {
+                                        format!("Spline tangent · {sign}{turn:.0}° · Pointy (0%)")
+                                    } else {
+                                        format!("Spline tangent · {sign}{turn:.0}° · {:.0}%", scale * 100.0)
+                                    };
+                                    (title, "Drag handle to rotate & adjust smoothness · Shift snaps")
+                                }
                                 (None, EditKind::Grab, None) => ("Move 2D shape".to_string(), "Drag to move over sketch plane"),
                                 (None, EditKind::Grab, Some(a)) => (format!("Move shape along {a:?}"), "Drag along axis"),
                                 (None, EditKind::Turn, _) => ("Rotate 2D shape".to_string(), "Drag ring to turn on plane"),
                                 (None, EditKind::Scale, _) => ("Scale 2D shape".to_string(), "Drag square to scale shape"),
+                                (None, EditKind::Tangent { .. }, _) => ("Spline tangent".to_string(), "Drag handle to reshape spline"),
                             };
                             self.tooltip_box(cx, rect, at, &title, hint, widget_col);
                         }
@@ -2639,10 +2731,11 @@ impl FabToolOverlay {
         }
         if let Some(e) = d.change.as_ref().filter(|e| e.started && !e.held) {
             let single_vertex = e.points && d.picked_points.len() == 1;
-            if single_vertex && matches!(e.kind, EditKind::Turn | EditKind::Scale) {
+            if single_vertex && matches!(e.kind, EditKind::Turn | EditKind::Scale | EditKind::Tangent { .. }) {
                 let what = match e.kind {
                     EditKind::Turn => "Rotate vertex · Shift snaps 15°",
                     EditKind::Scale => "Scale vertex (pointy ↔ soft) · Shift snaps 25%",
+                    EditKind::Tangent { .. } => "Spline tangent · Shift snaps",
                     EditKind::Grab => "Move vertex",
                 };
                 self.halo_text(cx, e.to + dvec2(14.0, 10.0), &format!("{what} · click or Enter applies · Esc"), widget_col);
@@ -2653,6 +2746,7 @@ impl FabToolOverlay {
                     (super::sketch::EditKind::Turn, _) => "Turn".to_string(),
                     (super::sketch::EditKind::Scale, None) => "Scale".to_string(),
                     (super::sketch::EditKind::Scale, Some(a)) => format!("Scale along {a:?}"),
+                    (super::sketch::EditKind::Tangent { .. }, _) => "Tangent".to_string(),
                 };
                 self.halo_text(cx, e.to + dvec2(14.0, 10.0), &format!("{what} · X Y Z lock · click or Enter applies · Esc", ), widget_col);
             }
@@ -2696,6 +2790,57 @@ impl FabToolOverlay {
                 if let Some(at) = screen_3d(state, rect, pane, hit_mm) {
                     let short = target_obj.rsplit('/').next().unwrap_or(target_obj);
                     self.tooltip_box(cx, rect, at, &format!("Slice {short}"), "Click to slice · Esc to cancel", proj_sel);
+                }
+            }
+        }
+        // Interactive sweep rail picking preview: highlight the profile and glow the hovered rail
+        // (supporting 2D/3D workplane shapes, 3D spirals, and curves projected onto 3D surfaces).
+        if let Some(ref prof_key) = d.sweep_pick {
+            if let Some(prof) = state.plate.sketches.iter().find(|s| s.instance == prof_key.0 && s.name == prof_key.1) {
+                let ring = super::sketch::curve_with_handles(&prof.points, &prof.handles, prof.smooth, prof.closed, 12);
+                let screen_pts: Vec<DVec2> = ring.iter().filter_map(|p| on_pl(prof.plane, *p, prof.z)).collect();
+                if screen_pts.len() >= 2 {
+                    self.polyline(cx, &screen_pts, prof.closed, halo, 4.8, false);
+                    self.polyline(cx, &screen_pts, prof.closed, widget_col, 2.4, false);
+                }
+            }
+            if let Some(ref rail_key) = d.sweep_hover {
+                if let Some(rail) = state.plate.sketches.iter().find(|s| s.instance == rail_key.0 && s.name == rail_key.1) {
+                    let mut label_at: Option<DVec2> = None;
+                    if rail.project.is_some() {
+                        if let Some(pc) = super::sketch::project_spline_live(state, rail) {
+                            for (seg, nrms) in pc.segments.iter().zip(&pc.normals) {
+                                let close_seg = rail.closed && pc.segments.len() == 1;
+                                let screen_pts: Vec<DVec2> = seg.iter().zip(nrms).filter_map(|(p, n)| {
+                                    screen_3d(state, rect, pane, [p[0] + n[0] * 0.2, p[1] + n[1] * 0.2, p[2] + n[2] * 0.2])
+                                }).collect();
+                                if screen_pts.len() >= 2 {
+                                    self.polyline(cx, &screen_pts, close_seg, halo, 5.4, false);
+                                    self.polyline(cx, &screen_pts, close_seg, proj_sel, 3.0, false);
+                                }
+                            }
+                            label_at = screen_3d(state, rect, pane, pc.center);
+                        }
+                    } else if rail.is_3d_spiral() {
+                        let pts3 = super::sketch::spline_curve_3d(rail, 12);
+                        let screen_pts: Vec<DVec2> = pts3.iter().filter_map(|&p| screen_3d(state, rect, pane, p)).collect();
+                        if screen_pts.len() >= 2 {
+                            self.polyline(cx, &screen_pts, false, halo, 5.4, false);
+                            self.polyline(cx, &screen_pts, false, proj_sel, 3.0, false);
+                            label_at = screen_pts.get(screen_pts.len() / 2).copied();
+                        }
+                    } else {
+                        let ring = super::sketch::curve_with_handles(&rail.points, &rail.handles, rail.smooth, rail.closed, 12);
+                        let screen_pts: Vec<DVec2> = ring.iter().filter_map(|p| on_pl(rail.plane, *p, rail.z)).collect();
+                        if screen_pts.len() >= 2 {
+                            self.polyline(cx, &screen_pts, rail.closed, halo, 5.4, false);
+                            self.polyline(cx, &screen_pts, rail.closed, proj_sel, 3.0, false);
+                            label_at = screen_pts.get(screen_pts.len() / 2).copied();
+                        }
+                    }
+                    if let Some(at) = label_at {
+                        self.tooltip_box(cx, rect, at, &format!("Sweep along {}", rail.name), "Click to sweep · Esc to cancel", proj_sel);
+                    }
                 }
             }
         }
@@ -2888,7 +3033,7 @@ impl FabToolOverlay {
                     ShapeKind::Circle => {
                         if let Some(cs) = on_draw(shape.center) {
                             self.marker(cx, cs, 3.5, widget_col, DISC, true);
-                            match d.circle_mode {
+                            match super::sketch::effective_circle_mode(&d) {
                                 CircleMode::Center => {
                                     if let Some(hs) = d.hover.and_then(on_draw) {
                                         self.seg_dash(cx, cs, hs, guide_col, 1.3, 4.0);
@@ -2942,7 +3087,7 @@ impl FabToolOverlay {
                             self.seg(cx, s0, s1, shape_hot, 1.8, false);
                         }
                     }
-                    ShapeKind::Polygon if d.poly_mode == PolyMode::Edge => {
+                    ShapeKind::Polygon if super::sketch::effective_poly_mode(&d) == PolyMode::Edge => {
                         if let (Some(a), Some(b)) = (d.anchor.or_else(|| d.shape_points.first().copied()).and_then(on_draw), d.hover.and_then(on_draw)) {
                             self.seg(cx, a, b, shape_hot, 2.0, false);
                         }
@@ -2958,8 +3103,8 @@ impl FabToolOverlay {
                             }
                         }
                         if d.spiral_stage2.is_some() || shape.is_3d_spiral() {
-                            let p_outer = super::sketch::spiral_outer_uv(&shape);
-                            if let (Some(b0), Some(t0)) = (on_draw(p_outer), on_pl(draw_pl, p_outer, draw_z + shape.height)) {
+                            let p_inner = super::sketch::spiral_inner_uv(&shape);
+                            if let (Some(b0), Some(t0)) = (on_draw(p_inner), on_pl(draw_pl, p_inner, draw_z + shape.height)) {
                                 if shape.is_3d_spiral() {
                                     self.seg_dash(cx, b0, t0, widget_hot, 1.4, 4.0);
                                 }
@@ -3065,8 +3210,8 @@ impl FabToolOverlay {
             } else if !busy {
                 let anchor_screen = if d.spiral_stage2.is_some() {
                     live.as_ref().and_then(|sh| {
-                        let p_outer = super::sketch::spiral_outer_uv(sh);
-                        on_pl(draw_pl, p_outer, draw_z + sh.spiral_height())
+                        let p_inner = super::sketch::spiral_inner_uv(sh);
+                        on_pl(draw_pl, p_inner, draw_z + sh.spiral_height())
                     })
                 } else {
                     None
@@ -3607,6 +3752,156 @@ impl FabToolOverlay {
             self.marker(cx, c, 8.0, colour, DISC, true);
             self.marker(cx, c, 3.5, colour, DISC, false);
             self.halo_text(cx, c + dvec2(12.0, -9.0), "centre of mass", colour);
+        }
+    }
+
+    // ---- Printability Analysis 3D overlays (CoM stability hull, warp corners, severity pins & callout) ----
+
+    fn draw_analysis(&mut self, cx: &mut Cx2d, state: &AppState, proj: &ViewProjector, rect: Rect) {
+        use fab_printability::Severity;
+        let report = state.print.report();
+        let lens = state.ui.analysis_lens;
+        let mm = |p: [f64; 3]| proj.project(vec3(p[0] as f32 * 0.001, p[1] as f32 * 0.001, p[2] as f32 * 0.001));
+        let halo = vec4(0.05, 0.06, 0.08, 0.85);
+
+        // 1. Bed Contact Convex Hull, Center-of-Mass plumb-line, and sharp warp-corner accents
+        //    (shown in All & Flimsy lenses).
+        if matches!(lens, AnalysisLens::All | AnalysisLens::Flimsy) {
+            for obj in &report.objects {
+                let st = &obj.stability;
+                let hull_col = if st.com_mm.is_some() && st.com_margin_mm < -0.5 {
+                    vec4(0.95, 0.22, 0.24, 0.92)
+                } else if st.com_mm.is_some() && st.com_margin_mm < 2.5 && obj.bounds.max[2] - obj.bounds.min[2] > 15.0 {
+                    vec4(0.98, 0.68, 0.16, 0.88)
+                } else {
+                    vec4(0.32, 0.80, 0.50, 0.72)
+                };
+                if st.bed_hull_xy.len() >= 3 {
+                    let pts: Vec<DVec2> = st
+                        .bed_hull_xy
+                        .iter()
+                        .filter_map(|p| mm([p[0], p[1], st.base_z_mm]))
+                        .collect();
+                    if pts.len() == st.bed_hull_xy.len() {
+                        self.polyline(cx, &pts, true, halo, 3.2, false);
+                        self.polyline(cx, &pts, true, hull_col, 1.8, false);
+                    }
+                }
+                // Center of Mass plumb-line dropping vertically to the build plate.
+                if let Some(com) = st.com_mm {
+                    let foot = [com[0], com[1], st.base_z_mm];
+                    if let (Some(p_com), Some(p_foot)) = (mm(com), mm(foot)) {
+                        self.seg(cx, p_com, p_foot, halo, 3.0, true);
+                        self.seg(cx, p_com, p_foot, hull_col, 1.6, true);
+                        self.marker(cx, p_com, 6.0, halo, DISC, false);
+                        self.marker(cx, p_com, 4.2, hull_col, DISC, false);
+                        self.marker(cx, p_foot, 6.5, halo, DIAMOND, true);
+                        self.marker(cx, p_foot, 5.2, hull_col, DIAMOND, false);
+                        if st.com_margin_mm < -0.5 {
+                            self.halo_text(cx, p_foot + dvec2(9.0, -7.0), "CoM outside base!", hull_col);
+                        } else if lens == AnalysisLens::Flimsy {
+                            self.halo_text(cx, p_com + dvec2(8.0, -7.0), "CoM", hull_col);
+                        }
+                    }
+                }
+                // Subtle corner rings on warp-prone sharp bed corners.
+                for &(pos, _, _) in &st.warp_corners {
+                    if let Some(p) = mm(pos) {
+                        let col = vec4(0.98, 0.62, 0.16, 0.90);
+                        self.marker(cx, p, 7.5, halo, SQUARE, true);
+                        self.marker(cx, p, 5.5, col, SQUARE, true);
+                    }
+                }
+            }
+        }
+
+        // 2. Filtered 2D-projected severity pins + crisp floating callout for hovered/picked issue.
+        let picked = state.print.picked_issue;
+        let hovered = crate::ui::analysis_side::hovered_issue()
+            .or_else(crate::ui::analysis_side::hovered_viewport_issue);
+        let focus_idx = hovered.or(picked);
+
+        if !state.print.hide_markers {
+            for (i, issue) in report.issues.iter().enumerate() {
+                if !lens.matches_kind(issue.kind) {
+                    continue;
+                }
+                let Some(p) = mm(issue.at_mm) else { continue };
+                let col = match issue.severity {
+                    Severity::Error => vec4(0.95, 0.22, 0.28, 0.98),
+                    Severity::Warning => vec4(0.98, 0.66, 0.16, 0.98),
+                    Severity::Info => vec4(0.36, 0.72, 0.96, 0.95),
+                };
+                let hot = focus_idx == Some(i);
+                let shape = match issue.severity {
+                    Severity::Error => DIAMOND,
+                    Severity::Warning => DISC,
+                    Severity::Info => SQUARE,
+                };
+                if hot {
+                    self.marker(cx, p, 12.5, vec4(1.0, 1.0, 1.0, 0.95), shape, true);
+                    self.marker(cx, p, 8.5, halo, shape, false);
+                    self.marker(cx, p, 6.5, col, shape, false);
+                } else {
+                    self.marker(cx, p, 7.0, halo, shape, false);
+                    self.marker(cx, p, 5.0, col, shape, false);
+                }
+            }
+        }
+
+        // Floating callout pill over the hovered or selected issue.
+        if let Some(idx) = focus_idx {
+            if let Some(issue) = report.issues.get(idx).filter(|iss| lens.matches_kind(iss.kind)) {
+                if let Some(p) = mm(issue.at_mm) {
+                    let title = crate::ui::analysis_side::issue_title(issue.kind);
+                    let sev_col = match issue.severity {
+                        Severity::Error => vec4(0.98, 0.36, 0.38, 1.0),
+                        Severity::Warning => vec4(0.99, 0.74, 0.26, 1.0),
+                        Severity::Info => vec4(0.45, 0.78, 0.98, 1.0),
+                    };
+                    let l1 = if let Some(obj) = &issue.object {
+                        if state.plate.parts.len() > 1 {
+                            format!("{title} · {obj}")
+                        } else {
+                            title.to_string()
+                        }
+                    } else {
+                        title.to_string()
+                    };
+                    let trunc = |s: &str, max_c: usize| -> String {
+                        if s.chars().count() > max_c {
+                            let mut out: String = s.chars().take(max_c.saturating_sub(1)).collect();
+                            out.push('…');
+                            out
+                        } else {
+                            s.to_string()
+                        }
+                    };
+                    let l2 = trunc(&issue.message, 64);
+                    let l3 = trunc(&issue.hint, 68);
+                    let lines = vec![l1, l2, l3];
+                    let max_chars = lines.iter().map(|s| s.len()).max().unwrap_or(16);
+                    let w = (max_chars as f64 * 6.4 + 20.0).clamp(160.0, 420.0);
+                    let h = lines.len() as f64 * 14.0 + 10.0;
+                    let mut x = p.x + 14.0;
+                    let mut y = p.y - h - 10.0;
+                    let right_edge = rect.pos.x + rect.size.x - if state.ui.analysis_sidebar { 336.0 } else { 12.0 };
+                    if x + w > right_edge {
+                        x = (p.x - w - 14.0).max(rect.pos.x + 56.0);
+                    }
+                    if y < rect.pos.y + 44.0 {
+                        y = (p.y + 14.0).min(rect.pos.y + rect.size.y - h - 10.0);
+                    }
+                    let pill = Rect { pos: dvec2(x, y), size: dvec2(w, h) };
+                    let prev_panel = self.draw_panel.color;
+                    self.draw_panel.color = vec4(0.08, 0.09, 0.11, 0.93);
+                    self.draw_panel.draw_abs(cx, pill);
+                    self.draw_panel.color = prev_panel;
+                    self.small_text(cx, pill.pos + dvec2(9.0, 4.0), &lines[0], sev_col);
+                    self.small_text(cx, pill.pos + dvec2(9.0, 18.0), &lines[1], vec4(0.92, 0.94, 0.96, 1.0));
+                    self.small_text(cx, pill.pos + dvec2(9.0, 32.0), &lines[2], vec4(0.68, 0.72, 0.78, 1.0));
+                }
+            }
         }
     }
 
@@ -4302,6 +4597,9 @@ impl Widget for FabToolOverlay {
                     }
                     if vs.overlays.section_planes {
                         self.draw_section(cx, state, &proj);
+                    }
+                    if state.analysis_mode() {
+                        self.draw_analysis(cx, state, &proj, rect);
                     }
                     if state.ui.in_mode(PlateMode::Design) {
                         if state.modeling() {

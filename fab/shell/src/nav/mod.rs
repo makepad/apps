@@ -749,7 +749,7 @@ impl Navigator {
                 crate::ui::redraw(cx, &[ids!(tool_overlay)]);
                 InputResponse { consumed: true, cursor: Some(MouseCursor::Crosshair), ..Default::default() }
             }
-            ViewportInputKind::PointerMove { delta, buttons, .. } => {
+            ViewportInputKind::PointerMove { delta, buttons, mods, .. } => {
                 let mut initial_delta = None;
                 if self.drag.is_none() {
                     if let Some((kind, travel, press)) = self.pending.as_mut() {
@@ -759,7 +759,8 @@ impl Navigator {
                             return InputResponse::default();
                         }
                         *travel += delta;
-                        if travel.length() < DRAG_THRESHOLD_PT {
+                        let thresh = if crate::tools::picks::active(state) && mods.shift { 8.0 } else { DRAG_THRESHOLD_PT };
+                        if travel.length() < thresh {
                             return InputResponse::default();
                         }
                         let (kind, press) = (*kind, *press);
@@ -828,8 +829,12 @@ impl Navigator {
                 }
             }
             ViewportInputKind::Scroll { delta, pos, mods, trackpad, began, momentum } => {
-                // The brush takes Shift+scroll (its size) before the camera pans.
-                if crate::tools::paint::owns_scroll(state, &mods) || crate::tools::sculpt::owns_scroll(state, &mods) {
+                // The brush takes Shift+scroll (its size) and edge-loop mode takes scroll (cut count)
+                // before the camera zooms or pans.
+                if crate::tools::paint::owns_scroll(state, &mods)
+                    || crate::tools::sculpt::owns_scroll(state, &mods)
+                    || crate::tools::sketch::owns_scroll(state)
+                {
                     return InputResponse::default();
                 }
                 // Passive OS momentum (e.g. macOS trackpad inertia still draining after a prior
@@ -1040,6 +1045,16 @@ impl Navigator {
                     || (!mods.control && self.orbit_step_for_key(key).is_some()));
             return InputResponse { consumed: handled, ..Default::default() };
         }
+        // Shift+O: orbit around the selection (else the plate) from where the camera is.
+        if key == KeyCode::KeyO && mods.shift && !mods.logo && !mods.alt && !mods.control {
+            self.orbit_around_selection(state);
+            return InputResponse {
+                consumed: true,
+                redraw: true,
+                wants_frames: true,
+                ..Default::default()
+            };
+        }
         if mods.logo || mods.alt || mods.shift {
             return InputResponse::default();
         }
@@ -1085,16 +1100,6 @@ impl Navigator {
             KeyCode::Home => {
                 let b = state.frame_all_bounds_in(self.pane);
                 self.frame(cx, state, b, true);
-                InputResponse {
-                    consumed: true,
-                    redraw: true,
-                    wants_frames: true,
-                    ..Default::default()
-                }
-            }
-            // O: orbit around the selection (else the plate) from where the camera is.
-            KeyCode::KeyO => {
-                self.orbit_around_selection(state);
                 InputResponse {
                     consumed: true,
                     redraw: true,

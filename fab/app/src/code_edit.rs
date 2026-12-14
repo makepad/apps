@@ -499,7 +499,7 @@ fn is_boolean_proto(proto: &str) -> bool {
 fn is_bypassable_modifier_proto(proto: &str) -> bool {
     matches!(
         proto,
-        "BrepFillet" | "BrepChamfer" | "BrepShell" | "BrepPull" | "BrepOffset" | "BrepMirror" | "BrepHole"
+        "BrepFillet" | "BrepChamfer" | "BrepShell" | "BrepPull" | "BrepTransformFace" | "BrepOffset" | "BrepMirror" | "BrepHole"
             | "Fillet" | "Chamfer" | "Hole" | "Mirror" | "Shell" | "Offset"
             | "Twist" | "Bend" | "Taper" | "Fold" | "Texture" | "Voronoi" | "Grow" | "Veins"
     )

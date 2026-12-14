@@ -25,7 +25,7 @@ mod workspace_row;
 mod parts_tab;
 use makepad_script::syntax::{self, Node};
 use makepad_strict_json::Value;
-use makepad_test::{makepad_test, KeyCode, Role, Selector, TestApp};
+use makepad_test::{makepad_test, KeyCode, KeyModifiers, Role, Selector, TestApp};
 use makepad_zune_png::makepad_zune_core::bytestream::ZCursor;
 use makepad_zune_png::PngDecoder;
 use std::time::{Duration, Instant};
@@ -258,8 +258,8 @@ fn the_gizmo_and_the_panel_follow_the_part_through_drags_and_commits(app: TestAp
     parts_tab::open(&app);
     app.locator(Selector::role(Role::TreeItem).name("Bud vase")).wait_visible().click();
 
-    // Turn (R) chosen in Design is still chosen after Monitor; Move (G) switches to the move gizmo.
-    app.press_key(KeyCode::KeyR);
+    // Turn (Shift+R) chosen in Design is still chosen after Monitor; Move (G) switches to the move gizmo.
+    app.press_key_with_modifiers(KeyCode::KeyR, KeyModifiers { shift: true, ..Default::default() });
     app.locator(Selector::all().name("Turn")).wait_visible();
     workspace_row::press(&app, "Monitor");
     workspace_row::press(&app, "3D modeling");

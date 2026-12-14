@@ -140,15 +140,17 @@ script_mod! {
         show_bg: true
         draw_bg +: {
             last: instance(0.0)
+            rule_color: uniform(fab.color_group_border)
             pixel: fn() {
-                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, self.draw_pass.dpi_factor)
                 if self.last < 0.5 {
+                    let c = vec4(self.rule_color.xyz, min(self.rule_color.w * 1.4, 1.0))
                     let left_w = min(#(TABLE_NAME_W), self.rect_size.x)
                     sdf.rect(0.0, self.rect_size.y - 1.0, left_w, 1.0)
-                    sdf.fill(#xffffff14)
+                    sdf.fill(c)
                     if self.rect_size.x > #(TABLE_VALUE_X) {
                         sdf.rect(#(TABLE_VALUE_X), self.rect_size.y - 1.0, self.rect_size.x - #(TABLE_VALUE_X), 1.0)
-                        sdf.fill(#xffffff14)
+                        sdf.fill(c)
                     }
                 }
                 return sdf.result

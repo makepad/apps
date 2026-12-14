@@ -998,3 +998,34 @@
             }
         }
     }
+
+    #[test]
+    fn shift_o_orbits_around_selection_while_bare_o_is_unconsumed() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut state = AppState::default();
+        let mut nav = Navigator::default();
+        let bare = nav.handle(
+            &mut cx,
+            &ViewportInput {
+                rect: TEST_RECT,
+                kind: ViewportInputKind::KeyDown { key: KeyCode::KeyO, mods: KeyModifiers::default(), repeat: false },
+                hit: None,
+            },
+            &mut state,
+        );
+        assert!(!bare.consumed, "bare O must not be consumed by Navigator (reserved for draw circle)");
+        let shifted = nav.handle(
+            &mut cx,
+            &ViewportInput {
+                rect: TEST_RECT,
+                kind: ViewportInputKind::KeyDown {
+                    key: KeyCode::KeyO,
+                    mods: KeyModifiers { shift: true, ..Default::default() },
+                    repeat: false,
+                },
+                hit: None,
+            },
+            &mut state,
+        );
+        assert!(shifted.consumed, "Shift+O must trigger orbit around selection");
+    }

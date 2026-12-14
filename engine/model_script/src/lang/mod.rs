@@ -2351,6 +2351,41 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                     self.skipped(id, BrepOp::Pull { face, by }, source)
                 }
             }
+            "BrepTransformFace" => {
+                let source = brep_child(self, "source", f.need("source")?)?;
+                if is_empty_mesh(self, source) {
+                    return self.placed(&f, source);
+                }
+                if bypassed {
+                    brep_bypass(source)
+                } else {
+                    let face = self.selector_face(&f, "face", f.need("face")?, source)?;
+                    let translate = f.opt_p3("translate")?.unwrap_or([0.0; 3]);
+                    let origin = f.opt_p3("origin")?.unwrap_or([0.0; 3]);
+                    let axis = f.dir("axis", Some([0.0, 1.0, 0.0]))?;
+                    let angle = f.opt_angle("angle")?.unwrap_or(0.0);
+                    let scale = match f.get("scale") {
+                        None => [1.0, 1.0],
+                        Some(v @ V::Num(_)) => {
+                            let s = f.number("scale", v)?;
+                            [s, s]
+                        }
+                        Some(v) => {
+                            let a = f.nums("scale", v, 2)?;
+                            [a[0], a[1]]
+                        }
+                    };
+                    let u = f.dir("u", Some([1.0, 0.0, 0.0]))?;
+                    let v = f.dir("v", Some([0.0, 0.0, 1.0]))?;
+                    let no_move = translate.iter().all(|c| c.abs() <= 1e-9);
+                    let no_rot = angle.abs() <= 1e-9;
+                    let no_scale = (scale[0] - 1.0).abs() <= 1e-9 && (scale[1] - 1.0).abs() <= 1e-9;
+                    if no_move && no_rot && no_scale {
+                        return self.placed(&f, source);
+                    }
+                    self.skipped(id, BrepOp::TransformFace { face, translate, origin, axis, angle, scale, u, v }, source)
+                }
+            }
             "BrepOffset" => {
                 let source = brep_child(self, "source", f.need("source")?)?;
                 if is_empty_mesh(self, source) {

@@ -141,6 +141,7 @@ impl ToolSession {
         self.primitive.clear();
         self.merge = Default::default();
         self.array = Default::default();
+        self.sketch.edge_loop_op = None;
     }
 
     /// True while something wants per-frame updates.

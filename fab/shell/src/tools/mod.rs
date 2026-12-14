@@ -23,6 +23,7 @@ pub mod areas;
 pub mod array;
 pub mod curve_ops;
 pub mod dim_input;
+pub mod edge_loop;
 pub mod fine_drag;
 pub mod fit;
 pub mod force_edit;
@@ -35,6 +36,7 @@ pub mod obj_snap;
 pub mod overlay;
 pub mod paint;
 pub mod picks;
+pub mod pose;
 pub mod primitive;
 pub mod sculpt;
 pub mod section;
@@ -579,7 +581,7 @@ impl ToolController for ToolSet {
                         InputResponse::consumed()
                     }
                     // Out of the Sliced view its tools draw nothing.
-                    Tool::NoTrees | Tool::SettingsHere | Tool::Sketch | Tool::Primitive(_) => InputResponse::default(),
+                    Tool::NoTrees | Tool::SettingsHere | Tool::Sketch | Tool::Primitive(_) | Tool::Pose => InputResponse::default(),
                 }
             }
 
@@ -685,6 +687,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
     transform::script_mod(vm);
     test_cube::script_mod(vm);
     mech_grab::script_mod(vm);
+    pose::script_mod(vm);
     handles::script_mod(vm);
     force_edit::script_mod(vm);
 }
@@ -774,12 +777,18 @@ pub fn apply(cx: &mut Cx, state: &mut AppState, action: &ShellAction) -> bool {
                     s.sketch.hover_close = false;
                     s.sketch.project_pick = false;
                     s.sketch.project_hover = None;
+                    s.sketch.slice_pick = false;
+                    s.sketch.slice_hover = None;
+                    s.sketch.sweep_pick = None;
+                    s.sketch.sweep_hover = None;
                     s.sketch.points.clear();
                     s.sketch.draw_plane = None;
                     s.sketch.draw_z = None;
                     s.sketch.draw_on_surface = false;
                     s.sketch.hover_surface = None;
                     sketch::clear_shape_progress(&mut s.sketch);
+                } else {
+                    s.sketch.edge_loop_op = None;
                 }
                 if !matches!(tool, Tool::Primitive(_)) || s.primitive.dim_input.is_some() {
                     s.primitive.clear();
@@ -789,7 +798,9 @@ pub fn apply(cx: &mut Cx, state: &mut AppState, action: &ShellAction) -> bool {
                 if let Tool::Measure(k) = tool {
                     s.measure.kind = *k;
                 }
-                s.hint.clear();
+                if s.sketch.edge_loop_op.is_none() {
+                    s.hint.clear();
+                }
             });
             true
         }
@@ -798,6 +809,7 @@ pub fn apply(cx: &mut Cx, state: &mut AppState, action: &ShellAction) -> bool {
             session::with(|s| {
                 s.merge.pick = None;
                 s.primitive.clear();
+                s.sketch.edge_loop_op = None;
             });
             true
         }

@@ -863,7 +863,7 @@ mod tests {
                 make: Make::Extrude {
                     of: "spline1".into(),
                     height: 20.0,
-                    taper: 1.0,
+                    taper: [1.0, 1.0],
                     twist: 0.0,
                     top: 3.0,
                     bottom: 0.0,

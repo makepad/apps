@@ -43,14 +43,16 @@ pub fn extrude_mesh(
     bottom: f64,
     top_chamfer: bool,
     bottom_chamfer: bool,
-    taper: f64,
+    taper: [f64; 2],
     twist: f64,
 ) -> Option<RenderMesh> {
     if !spline.closed
         || !height.is_finite()
         || height <= 1e-4
-        || !taper.is_finite()
-        || taper <= 1e-3
+        || !taper[0].is_finite()
+        || !taper[1].is_finite()
+        || taper[0] <= 1e-3
+        || taper[1] <= 1e-3
         || !twist.is_finite()
     {
         return None;
@@ -114,7 +116,7 @@ pub fn extrude_mesh(
     }
 
     let max_bot_inset = safe_max_inset(&base, &miters, c, 1.0);
-    let max_top_inset = safe_max_inset(&base, &miters, c, taper);
+    let max_top_inset = safe_max_inset(&base, &miters, c, taper[0].min(taper[1]));
 
     // Build slots around the loop: sharp corners emit two co-located slots (one per face normal)
     // so flat walls keep razor-sharp creases while staying 100% watertight.
@@ -170,8 +172,7 @@ pub fn extrude_mesh(
         let bl = bx.hypot(by).max(1e-9);
         let bisector = [bx / bl, by / bl];
         let rel = [p[0] - c[0], p[1] - c[1]];
-        let radial = rel[0] * bisector[0] + rel[1] * bisector[1];
-        let slope = radial * (taper - 1.0) / height;
+        let slope = (rel[0] * (taper[0] - 1.0) * bisector[0] + rel[1] * (taper[1] - 1.0) * bisector[1]) / height;
         let inv = 1.0 / (1.0 + slope * slope).sqrt();
         let nz = -slope * inv;
 
@@ -209,7 +210,7 @@ pub fn extrude_mesh(
         };
 
         let bot_cap_xy = [p[0] - mv[0] * d_bot, p[1] - mv[1] * d_bot];
-        let top_rel = rot_xy([rel[0] * taper, rel[1] * taper], tw_sn, tw_cs);
+        let top_rel = rot_xy([rel[0] * taper[0], rel[1] * taper[1]], tw_sn, tw_cs);
         let top_corner = [c[0] + top_rel[0], c[1] + top_rel[1]];
         let top_mv = rot_xy(mv, tw_sn, tw_cs);
         let top_cap_xy = [top_corner[0] - top_mv[0] * d_top, top_corner[1] - top_mv[1] * d_top];
@@ -233,8 +234,7 @@ pub fn extrude_mesh(
         .iter()
         .map(|s| {
             let rel = [s.p[0] - c[0], s.p[1] - c[1]];
-            let radial = rel[0] * s.n_xy[0] + rel[1] * s.n_xy[1];
-            let slope = radial * (taper - 1.0) / height;
+            let slope = (rel[0] * (taper[0] - 1.0) * s.n_xy[0] + rel[1] * (taper[1] - 1.0) * s.n_xy[1]) / height;
             let inv = 1.0 / (1.0 + slope * slope).sqrt();
             (inv, -slope * inv)
         })
@@ -245,7 +245,7 @@ pub fn extrude_mesh(
     let wall_pos = |si: usize, z: f64| -> [f64; 3] {
         let s = &slots[si];
         let u = ((z - z0) / height).clamp(0.0, 1.0);
-        let top_rel = rot_xy([(s.p[0] - c[0]) * taper, (s.p[1] - c[1]) * taper], tw_sn, tw_cs);
+        let top_rel = rot_xy([(s.p[0] - c[0]) * taper[0], (s.p[1] - c[1]) * taper[1]], tw_sn, tw_cs);
         let top_p = [c[0] + top_rel[0], c[1] + top_rel[1]];
         [s.p[0] + (top_p[0] - s.p[0]) * u, s.p[1] + (top_p[1] - s.p[1]) * u, z]
     };
@@ -366,7 +366,7 @@ pub fn extrude_mesh(
                     let inset = w.d_top - w.rt * psi.sin();
                     let dz = w.rt * (1.0 - psi.cos());
                     let rel = [s.p[0] - c[0], s.p[1] - c[1]];
-                    let top_rel = rot_xy([rel[0] * taper, rel[1] * taper], tw_sn, tw_cs);
+                    let top_rel = rot_xy([rel[0] * taper[0], rel[1] * taper[1]], tw_sn, tw_cs);
                     let top_corner = [c[0] + top_rel[0], c[1] + top_rel[1]];
                     let mv_top = rot_xy(s.mv, tw_sn, tw_cs);
                     let n_top = rot_xy(s.n_xy, tw_sn, tw_cs);
@@ -797,7 +797,7 @@ mod tests {
     fn extrude_preview_covers_fillet_chamfer_taper_and_splines() {
         for corner in [0.0, 5.0] {
             let sp = rect_spline(corner);
-            for taper in [1.0, 0.75, 1.25] {
+            for taper in [[1.0, 1.0], [0.75, 0.75], [1.25, 1.25], [0.6, 1.3]] {
                 for (top_chamfer, bottom_chamfer) in [(false, false), (true, true), (false, true), (true, false)] {
                     let m = extrude_mesh(&sp, 20.0, 2.5, 2.0, top_chamfer, bottom_chamfer, taper, 0.0).unwrap();
                     check_mesh(&m, 0.0, 20.0);
@@ -806,7 +806,7 @@ mod tests {
         }
         let blob = spline_blob();
         for (top_chamfer, bottom_chamfer) in [(false, false), (true, true), (false, true), (true, false)] {
-            let m = extrude_mesh(&blob, 15.0, 2.0, 1.5, top_chamfer, bottom_chamfer, 0.8, 25.0).unwrap();
+            let m = extrude_mesh(&blob, 15.0, 2.0, 1.5, top_chamfer, bottom_chamfer, [0.8, 0.8], 25.0).unwrap();
             check_mesh(&m, 2.0, 17.0);
         }
         // Spline with mixed pointy (0.0), rotated (+30 deg), and extra-soft (1.7) vertex handles.
@@ -824,7 +824,7 @@ mod tests {
             project: None,
         };
         for (top_chamfer, bottom_chamfer) in [(false, false), (true, true), (false, true), (true, false)] {
-            let m = extrude_mesh(&shaped, 15.0, 1.5, 1.0, top_chamfer, bottom_chamfer, 0.85, 15.0).unwrap();
+            let m = extrude_mesh(&shaped, 15.0, 1.5, 1.0, top_chamfer, bottom_chamfer, [0.85, 0.85], 15.0).unwrap();
             check_mesh(&m, 0.0, 15.0);
         }
     }
@@ -854,11 +854,11 @@ mod tests {
                 plane: None,
                 project: None,
             };
-            for taper in [1.0, 0.7, 1.25] {
+            for taper in [[1.0, 1.0], [0.7, 0.7], [1.25, 1.25], [0.6, 1.25]] {
                 for twist in [0.0, 30.0, -45.0] {
                     for (top_chamfer, bottom_chamfer) in [(false, false), (true, true), (false, true), (true, false)] {
                         let m = extrude_mesh(&sp, 20.0, 2.5, 2.0, top_chamfer, bottom_chamfer, taper, twist)
-                            .unwrap_or_else(|| panic!("preview mesh failed for {:?} taper={taper} twist={twist} top_ch={top_chamfer} bot_ch={bottom_chamfer}", sh.kind));
+                            .unwrap_or_else(|| panic!("preview mesh failed for {:?} taper={taper:?} twist={twist} top_ch={top_chamfer} bot_ch={bottom_chamfer}", sh.kind));
                         check_mesh(&m, 0.0, 20.0);
                     }
                 }
@@ -867,7 +867,7 @@ mod tests {
         // Negative Z elevation (Design view below Z = 0) produces an identical valid mesh at [z, z + h].
         let mut neg = rect_spline(4.0);
         neg.z = -20.0;
-        let m = extrude_mesh(&neg, 15.0, 2.0, 1.5, false, true, 0.85, 20.0).expect("negative Z preview");
+        let m = extrude_mesh(&neg, 15.0, 2.0, 1.5, false, true, [0.85, 0.85], 20.0).expect("negative Z preview");
         check_mesh(&m, -20.0, -5.0);
     }
 }

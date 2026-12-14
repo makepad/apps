@@ -133,7 +133,8 @@ pub struct PrimitiveDraft {
     pub on_surface: bool,
     /// True once pointer travel exceeded [`DRAG_SLOP`] and plane span >= [`MIN_DRAG_MM`].
     pub dragged: bool,
-    /// True while Alt is held (Box draws center-out around the anchor instead of corner-to-corner).
+    /// True while Alt is held (Box draws center-out around the anchor instead of corner-to-corner,
+    /// and 2-Point radial primitives temporarily switch to Center mode).
     pub centered: bool,
     /// True while Shift is held (locks aspect ratio: square/cube for Box, circle/sphere for radial).
     pub aspect_lock: bool,
@@ -264,6 +265,13 @@ fn footprint_spec(
             }
             PrimRadialMode::TwoPoint => {
                 if pts.len() < 2 { return None; }
+                if alt_center {
+                    if (pts[1][0] - pts[0][0]).hypot(pts[1][1] - pts[0][1]) < MIN_DRAG_MM {
+                        return None;
+                    }
+                    let (at, sz) = drag_spec_ex(kind, pts[0], pts[1], false, lock_aspect);
+                    return Some((at, base_z, base_plane, sz));
+                }
                 let (a, b) = (pts[0], pts[1]);
                 let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
                 if lock_aspect {
@@ -341,6 +349,24 @@ fn radial_size_from_axes(kind: PrimitiveKind, raw_rx: f64, raw_ry: f64) -> Primi
 
 fn radial_size_from_r(kind: PrimitiveKind, raw_r: f64) -> PrimitiveSize {
     radial_size_from_axes(kind, raw_r, raw_r)
+}
+
+/// Effective Box creation mode: holding Alt temporarily switches Corner mode to Center mode.
+pub fn effective_box_mode(d: &PrimitiveDraft) -> PrimBoxMode {
+    if d.centered && d.box_mode == PrimBoxMode::Corner {
+        PrimBoxMode::Center
+    } else {
+        d.box_mode
+    }
+}
+
+/// Effective radial creation mode: holding Alt temporarily switches 2-Point mode to Center mode.
+pub fn effective_radial_mode(d: &PrimitiveDraft) -> PrimRadialMode {
+    if d.centered && d.radial_mode == PrimRadialMode::TwoPoint {
+        PrimRadialMode::Center
+    } else {
+        d.radial_mode
+    }
 }
 
 /// Edit the primitive draft in place (e.g. changing creation mode from `prim_bar` or Space shortcut).
@@ -1005,7 +1031,7 @@ pub fn handle_key_event(
             }
             return true;
         }
-        if matches!(key, KeyCode::ReturnKey | KeyCode::NumpadEnter) && !mods.control && !mods.logo && !mods.alt {
+        if matches!(key, KeyCode::ReturnKey | KeyCode::NumpadEnter) && !mods.control && !mods.logo {
             let (sp_opt, quick_place) = session::with(|s| {
                 let sp = s.primitive.secondary.clone();
                 let qp = if sp.is_none() && s.primitive.base_points.len() == 1 {
@@ -1819,7 +1845,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                 }
                 // 2-point modes (Corner, Center, 2-Point): 2nd click completes Stage 1 base -> enters Stage 2!
                 let pts = [d_now.base_points[0], pt];
-                let centered = mods.alt || d_now.centered || (kind == PrimitiveKind::Box && d_now.box_mode == PrimBoxMode::Center);
+                let centered = mods.alt || d_now.centered;
                 if let Some((at, z, pl, sz)) = footprint_spec(kind, &d_now, &pts, d_now.plane, d_now.z, centered, mods.shift) {
                     return Some(enter_secondary_phase(
                         cx, state, input.rect, pane, kind, at, z, sz, pl, d_now.on_surface,
@@ -1845,7 +1871,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                 s.primitive.z = z;
                 s.primitive.on_surface = on_surface;
                 s.primitive.dragged = false;
-                s.primitive.centered = mods.alt || (kind == PrimitiveKind::Box && s.primitive.box_mode == PrimBoxMode::Center);
+                s.primitive.centered = mods.alt;
                 s.primitive.aspect_lock = mods.shift;
                 s.primitive.box_dir = [1.0, 1.0];
                 s.primitive.dim_input = None;
@@ -1924,7 +1950,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                             s.primitive.current = Some(cur);
                             s.primitive.hover = Some((cur, d_now.z, d_now.plane, s.primitive.on_surface));
                             s.primitive.snapped = sn;
-                            s.primitive.centered = mods.alt || (kind == PrimitiveKind::Box && s.primitive.box_mode == PrimBoxMode::Center);
+                            s.primitive.centered = mods.alt;
                             s.primitive.aspect_lock = mods.shift;
                             if px_moved && mm_moved {
                                 s.primitive.dragged = true;
@@ -1966,7 +1992,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                             s.primitive.current = Some(cur);
                             s.primitive.hover = Some((cur, d_now.z, d_now.plane, d_now.on_surface));
                             s.primitive.snapped = sn;
-                            s.primitive.centered = mods.alt || (kind == PrimitiveKind::Box && s.primitive.box_mode == PrimBoxMode::Center);
+                            s.primitive.centered = mods.alt;
                             s.primitive.aspect_lock = mods.shift;
                             let mut pts = s.primitive.base_points.clone();
                             pts.push(cur);
@@ -2073,7 +2099,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
             // - Drag P0->P1 finishes Stage 1 base and enters Stage 2 (Height / Tube)!
             // - Plain click places P0 and awaits 2nd click for Stage 1 base (click-move-click).
             if is_drag {
-                let centered = mods.alt || d_now.centered || (kind == PrimitiveKind::Box && d_now.box_mode == PrimBoxMode::Center);
+                let centered = mods.alt || d_now.centered;
                 let pts = [anchor, cur];
                 if let Some((at, z, pl, sz)) = footprint_spec(kind, &d_now, &pts, d_now.plane, d_now.z, centered, mods.shift) {
                     return Some(enter_secondary_phase(
@@ -2744,6 +2770,28 @@ mod tests {
                 assert!((*radius - 15.0).abs() <= 1.5, "3pt cyl R={radius}");
             }
             other => panic!("expected 3-Point Cylinder, got {other:?}"),
+        }
+
+        // 4b. Cylinder TwoPoint + Alt: holding Alt switches 2-Point to Center mode (anchor is center!).
+        let alt_mods = KeyModifiers { alt: true, ..Default::default() };
+        session::with(|s| { s.primitive = PrimitiveDraft { radial_mode: PrimRadialMode::TwoPoint, ..Default::default() }; });
+        let (mut cx, mut state, rect, pane) = test_state(PrimitiveKind::Cylinder);
+        let proj = ViewProjector::new(*state.view.camera(pane), rect);
+        let ca = proj.project(crate::tools::transform::mm_to_world([120.0, 120.0, 0.0])).unwrap();
+        let cb = proj.project(crate::tools::transform::mm_to_world([140.0, 130.0, 0.0])).unwrap();
+        let (parts, _) = run_inputs(&mut cx, &mut state, rect, pane, &[
+            (ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: ca, mods: alt_mods, tap_count: 1 }, None),
+            (ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: ca, mods: alt_mods }, None),
+            (ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: cb, mods: alt_mods, tap_count: 1 }, None),
+            (ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: cb, mods: alt_mods }, None),
+            (ViewportInputKind::KeyDown { key: KeyCode::ReturnKey, mods: alt_mods, repeat: false }, None),
+        ]);
+        match parts.as_slice() {
+            [PartAction::AddPrimitive { kind: PrimitiveKind::Cylinder, at, size: Some(PrimitiveSize::Radial { radius, radius_y: Some(ry), .. }), .. }] => {
+                assert!((at[0] - 120.0).abs() <= 1.0 && (at[1] - 120.0).abs() <= 1.0, "Alt 2-Point cyl must center on anchor {at:?}");
+                assert!((*radius - 20.0).abs() <= 1.5 && (*ry - 10.0).abs() <= 1.5, "Alt 2-Point cyl Rx={radius} Ry={ry}");
+            }
+            other => panic!("expected Alt Center Cylinder, got {other:?}"),
         }
 
         // Reset modes back to defaults for subsequent tests.

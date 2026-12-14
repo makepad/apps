@@ -679,7 +679,7 @@ pub fn selector_site(p: &Program, id: &str, index: usize) -> Result<SelectorSite
         Some(None) => {
             let field = match s.proto {
                 "BrepShell" => "open",
-                "BrepPull" => "face",
+                "BrepPull" | "BrepTransformFace" => "face",
                 "BrepHole" => "on",
                 _ => "edges",
             };

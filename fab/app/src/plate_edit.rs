@@ -410,7 +410,7 @@ fn placements(c: &Compiled, objects: &[String], arg: PlaceArg) -> Vec<Change> {
 /// The changes of one direct edit (empty when there is nothing to do), or why it cannot be
 /// made (no free spot for a new object).
 pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction) -> Result<Vec<Change>, String> {
-    if let Some(out) = sketch_edits(c, action) {
+    if let Some(out) = sketch_edits(c, ev, action) {
         return out;
     }
     let place = |object: &str, arg: PlaceArg| Change::place(c, object, arg).into_iter().collect::<Vec<_>>();
@@ -856,10 +856,36 @@ pub fn sketch_preview(c: &Compiled, live: &fab::api::SketchLive) -> Option<(Stri
     Some((file, sketch.source()))
 }
 
+/// Refresh sampled 3D surface paths on any `Make::Sweep` whose rail spline is projected onto a 3D
+/// object (`sp.project == Some(...)`), and clear stale cached paths when unprojected.
+fn resolve_sweep_projected_paths(ev: &Evaluated, sketch: &mut fab_model::sketch::Sketch) -> Result<(), String> {
+    let paths: Vec<(usize, Result<Vec<[f64; 3]>, String>)> = sketch
+        .solids
+        .iter()
+        .enumerate()
+        .filter_map(|(i, solid)| {
+            let fab_model::sketch::Make::Sweep { path, .. } = &solid.make else { return None };
+            let sp = sketch.spline(path)?;
+            if sp.project.is_some() {
+                Some((i, crate::project::sample_projected_path_3d(ev, sp)))
+            } else {
+                Some((i, Ok(Vec::new())))
+            }
+        })
+        .collect();
+    for (i, res) in paths {
+        let pts = res?;
+        if let fab_model::sketch::Make::Sweep { path_3d, .. } = &mut sketch.solids[i].make {
+            *path_3d = pts;
+        }
+    }
+    Ok(())
+}
+
 /// The edits of the sketch tool's actions (a spline added, splines set or taken out, a solid made
 /// of them), each one batch; None for any other action. Preserves all paint/support statements in
 /// the sketch script and atomically warps brush strokes & flood seeds when solid geometry changes.
-fn sketch_edits(c: &Compiled, action: &PartAction) -> Option<Result<Vec<Change>, String>> {
+fn sketch_edits(c: &Compiled, ev: &Evaluated, action: &PartAction) -> Option<Result<Vec<Change>, String>> {
     use fab_model::sketch::{changes_preserving_paint, Sketch, Spline};
     let gone = || Err::<Vec<Change>, String>("That sketch is no longer in the plate.".into());
     Some(match action {
@@ -908,6 +934,9 @@ fn sketch_edits(c: &Compiled, action: &PartAction) -> Option<Result<Vec<Change>,
             if let Err(why) = sketch.promote_edited_wall_rims(&old, &edited_names) {
                 return Some(Err(why));
             }
+            if let Err(why) = resolve_sweep_projected_paths(ev, &mut sketch) {
+                return Some(Err(why));
+            }
             Ok(changes_preserving_paint(&c.strokes, instance, &file, false, renew, Some(&old), &sketch))
         }
         PartAction::SketchDelete { instance, splines } => {
@@ -927,6 +956,9 @@ fn sketch_edits(c: &Compiled, action: &PartAction) -> Option<Result<Vec<Change>,
                 let Some(s) = sketch.splines.iter_mut().find(|s| s.name == *name) else { return Some(gone()) };
                 s.project = Some(fab_model::sketch::SketchProject { target: target.clone(), dir: unit });
             }
+            if let Err(why) = resolve_sweep_projected_paths(ev, &mut sketch) {
+                return Some(Err(why));
+            }
             Ok(changes_preserving_paint(&c.strokes, instance, &file, false, renew, Some(&old), &sketch))
         }
         PartAction::SketchUnproject { instance, splines } => {
@@ -936,12 +968,18 @@ fn sketch_edits(c: &Compiled, action: &PartAction) -> Option<Result<Vec<Change>,
                 let Some(s) = sketch.splines.iter_mut().find(|s| s.name == *name) else { return Some(gone()) };
                 s.project = None;
             }
+            if let Err(why) = resolve_sweep_projected_paths(ev, &mut sketch) {
+                return Some(Err(why));
+            }
             Ok(changes_preserving_paint(&c.strokes, instance, &file, false, renew, Some(&old), &sketch))
         }
         PartAction::SketchMake { instance, make } => {
             let Some((file, mut sketch, renew)) = sketch_of(c, instance) else { return Some(gone()) };
             let old = sketch.clone();
             if let Err(why) = push_sketch_make(&mut sketch, make) {
+                return Some(Err(why));
+            }
+            if let Err(why) = resolve_sweep_projected_paths(ev, &mut sketch) {
                 return Some(Err(why));
             }
             Ok(changes_preserving_paint(&c.strokes, instance, &file, false, renew, Some(&old), &sketch))
@@ -960,6 +998,9 @@ fn sketch_edits(c: &Compiled, action: &PartAction) -> Option<Result<Vec<Change>,
                 if let Err(why) = push_sketch_make(&mut sketch, make) {
                     return Some(Err(why));
                 }
+            }
+            if let Err(why) = resolve_sweep_projected_paths(ev, &mut sketch) {
+                return Some(Err(why));
             }
             Ok(changes_preserving_paint(&c.strokes, instance, &file, new, renew, old.as_ref(), &sketch))
         }
@@ -991,6 +1032,9 @@ fn sketch_edits(c: &Compiled, action: &PartAction) -> Option<Result<Vec<Change>,
                         return Some(Err(why));
                     }
                 }
+                if let Err(why) = resolve_sweep_projected_paths(ev, &mut sketch) {
+                    return Some(Err(why));
+                }
                 out.extend(changes_preserving_paint(&c.strokes, &instance, &file, new, renew, old.as_ref(), &sketch));
             }
             Ok(out)
@@ -1007,10 +1051,19 @@ fn sketch_edits(c: &Compiled, action: &PartAction) -> Option<Result<Vec<Change>,
                 return Some(Ok(Vec::new()));
             }
             solid.make = make;
+            if let Err(why) = resolve_sweep_projected_paths(ev, &mut sketch) {
+                return Some(Err(why));
+            }
             Ok(changes_preserving_paint(&c.strokes, instance, &file, false, renew, Some(&old), &sketch))
         }
         PartAction::SketchExtrudeToLoft { instance, name } => {
             match extrude_to_loft_edits(c, instance, name) {
+                Ok((edits, _)) => Ok(edits),
+                Err(why) => Err(why),
+            }
+        }
+        PartAction::SketchEdgeLoopCut { instance, name, axis, cuts } => {
+            match edge_loop_cut_edits(c, instance, name, *axis, *cuts) {
                 Ok((edits, _)) => Ok(edits),
                 Err(why) => Err(why),
             }
@@ -1071,6 +1124,9 @@ fn sketch_edits(c: &Compiled, action: &PartAction) -> Option<Result<Vec<Change>,
                 wall: None,
             };
             if let Err(why) = push_sketch_make(&mut p_sketch, &make) {
+                return Some(Err(why));
+            }
+            if let Err(why) = resolve_sweep_projected_paths(ev, &mut p_sketch) {
                 return Some(Err(why));
             }
             let mut out = changes_preserving_paint(
@@ -1144,6 +1200,9 @@ fn sketch_edits(c: &Compiled, action: &PartAction) -> Option<Result<Vec<Change>,
                 path: path_name,
             };
             if let Err(why) = push_sketch_make(&mut p_sketch, &make) {
+                return Some(Err(why));
+            }
+            if let Err(why) = resolve_sweep_projected_paths(ev, &mut p_sketch) {
                 return Some(Err(why));
             }
             let mut out = changes_preserving_paint(
@@ -1252,6 +1311,73 @@ pub fn extrude_to_loft_edits(
     let old = sketch.clone();
     let top_name = sketch.convert_extrude_to_loft(name)?;
     Ok((fab_model::sketch::changes_preserving_paint(&c.strokes, instance, &file, false, renew, Some(&old), &sketch), top_name))
+}
+
+/// Apply a box-modeling edge loop cut (`Ctrl+R`) to sketch solid `name` of `instance`, returning
+/// the model changes and the newly created / highlighted loop spline name(s).
+pub fn edge_loop_cut_edits(
+    c: &Compiled,
+    instance: &str,
+    name: &str,
+    axis: fab::api::EdgeLoopAxis,
+    cuts: usize,
+) -> Result<(Vec<fab_model::Change>, Vec<String>), String> {
+    let Some((file, mut sketch, renew)) = sketch_of(c, instance) else {
+        return Err("That sketch is no longer on the plate.".into());
+    };
+    let old = sketch.clone();
+    let model_axis = match axis {
+        fab::api::EdgeLoopAxis::Horizontal { span } => fab_model::sketch::EdgeLoopAxis::Horizontal { span },
+        fab::api::EdgeLoopAxis::Vertical { edge, opp_edge } => fab_model::sketch::EdgeLoopAxis::Vertical { edge, opp_edge },
+    };
+    let select_splines = sketch.apply_edge_loop_cut(name, model_axis, cuts)?;
+    Ok((
+        fab_model::sketch::changes_preserving_paint(&c.strokes, instance, &file, false, renew, Some(&old), &sketch),
+        select_splines,
+    ))
+}
+
+/// Apply a direct-manipulation cap face transform (`Move`, `Rotate`, or `Scale`) to an extruded
+/// or lofted sketch solid `name` in `instance` (`origin`, `frame`, and `op` in sketch-local plate mm).
+/// Returns `(changes, has_post_ops)`.
+pub fn face_cap_edits(
+    c: &Compiled,
+    instance: &str,
+    name: &str,
+    origin: [f64; 3],
+    frame: [[f64; 3]; 3],
+    op: fab_model::sketch::SketchFaceOp,
+) -> Result<Vec<fab_model::Change>, String> {
+    let Some((file, mut sketch, renew)) = sketch_of(c, instance) else {
+        return Err("That sketch is no longer on the plate.".into());
+    };
+    let old = sketch.clone();
+    sketch.transform_face_cap(name, origin, frame, op)?;
+    Ok(fab_model::sketch::changes_preserving_paint(
+        &c.strokes,
+        instance,
+        &file,
+        false,
+        renew,
+        Some(&old),
+        &sketch,
+    ))
+}
+
+/// Inspect whether `(instance, solid_name)` is an editable sketch solid and whether it carries
+/// post-op statements (e.g. per-edge fillets/chamfers or pulls).
+pub fn sketch_solid_info(c: &Compiled, instance: &str, emitted_solid: &str) -> Option<(String, bool)> {
+    let (_, sketch, _) = sketch_of(c, instance)?;
+    let stem = emitted_solid.strip_suffix("_done").unwrap_or(emitted_solid);
+    let solid = sketch.solids.iter().find(|s| s.name == stem || s.name == emitted_solid)?;
+    let supported = matches!(
+        solid.make,
+        fab_model::sketch::Make::Extrude { .. }
+            | fab_model::sketch::Make::Loft { .. }
+            | fab_model::sketch::Make::ExtrudeRegion { .. }
+            | fab_model::sketch::Make::Wall { .. }
+    );
+    supported.then(|| (solid.name.clone(), sketch.has_post_ops(&solid.name)))
 }
 
 /// Predict the `(instance, solid_name)` pair(s) that a `SketchMake`, `SketchMakeMany`,
@@ -1612,7 +1738,7 @@ fn to_make(make: &fab::api::SketchMake) -> fab_model::sketch::Make {
             top_chamfer: *top_chamfer, bottom_chamfer: *bottom_chamfer, taper: *taper, twist: *twist,
         },
         S::Lathe { of, wall } => Make::Lathe { of: of.clone(), wall: *wall },
-        S::Sweep { profile, path } => Make::Sweep { profile: profile.clone(), path: path.clone() },
+        S::Sweep { profile, path } => Make::Sweep { profile: profile.clone(), path: path.clone(), path_3d: Vec::new() },
         S::Wall { of, rim, height, thickness, outward, sheet, taper } => Make::Wall { of: of.clone(), rim: rim.clone(), height: *height, thickness: *thickness, outward: *outward, sheet: *sheet, taper: *taper },
     }
 }
@@ -1636,7 +1762,7 @@ fn from_make(make: &fab_model::sketch::Make) -> fab::api::SketchMake {
             top_chamfer: *top_chamfer, bottom_chamfer: *bottom_chamfer, taper: *taper, twist: *twist,
         },
         Make::Lathe { of, wall } => S::Lathe { of: of.clone(), wall: *wall },
-        Make::Sweep { profile, path } => S::Sweep { profile: profile.clone(), path: path.clone() },
+        Make::Sweep { profile, path, .. } => S::Sweep { profile: profile.clone(), path: path.clone() },
         Make::Wall { of, rim, height, thickness, outward, sheet, taper } => S::Wall { of: of.clone(), rim: rim.clone(), height: *height, thickness: *thickness, outward: *outward, sheet: *sheet, taper: *taper },
     }
 }
@@ -2255,7 +2381,7 @@ mod tests {
                     bottom: 0.0,
                     top_chamfer: false,
                     bottom_chamfer: false,
-                    taper: 1.0,
+                    taper: [1.0, 1.0],
                     twist: 0.0,
                 },
             }],
@@ -2341,7 +2467,7 @@ mod tests {
                         bottom: 0.0,
                         top_chamfer: false,
                         bottom_chamfer: false,
-                        taper: 1.0,
+                        taper: [1.0, 1.0],
                         twist: 0.0,
                     },
                 },
@@ -2354,7 +2480,7 @@ mod tests {
                         bottom: 0.0,
                         top_chamfer: false,
                         bottom_chamfer: false,
-                        taper: 1.0,
+                        taper: [1.0, 1.0],
                         twist: 0.0,
                     },
                 },
@@ -2401,7 +2527,7 @@ mod tests {
                 bottom: 0.0,
                 top_chamfer: false,
                 bottom_chamfer: false,
-                taper: 1.0,
+                taper: [1.0, 1.0],
                 twist: 0.0,
             },
         };
@@ -2438,7 +2564,7 @@ mod tests {
                     bottom: 0.0,
                     top_chamfer: false,
                     bottom_chamfer: false,
-                    taper: 1.0,
+                    taper: [1.0, 1.0],
                     twist: 0.0,
                 },
             }],
@@ -2729,7 +2855,7 @@ mod tests {
                 bottom: 0.0,
                 top_chamfer: false,
                 bottom_chamfer: false,
-                taper: 1.0,
+                taper: [1.0, 1.0],
                 twist: 0.0,
             },
         });
@@ -2745,7 +2871,7 @@ mod tests {
             bottom: 0.0,
             top_chamfer: false,
             bottom_chamfer: false,
-            taper: 1.0,
+            taper: [1.0, 1.0],
             twist: 0.0,
         };
         let noop = edits(&c, &ev, &PartAction::SketchRemake {
@@ -2764,7 +2890,7 @@ mod tests {
             bottom: 2.0,
             top_chamfer: true,
             bottom_chamfer: false,
-            taper: 1.0,
+            taper: [1.0, 1.0],
             twist: 0.0,
         };
         let changes = edits(&c, &ev, &PartAction::SketchRemake {
@@ -2950,7 +3076,7 @@ mod tests {
                         bottom: 0.0,
                         top_chamfer: false,
                         bottom_chamfer: false,
-                        taper: 1.0,
+                        taper: [1.0, 1.0],
                         twist: 0.0,
                     },
                 },
@@ -2963,7 +3089,7 @@ mod tests {
                         bottom: 0.0,
                         top_chamfer: false,
                         bottom_chamfer: false,
-                        taper: 1.0,
+                        taper: [1.0, 1.0],
                         twist: 0.0,
                     },
                 },
@@ -3040,7 +3166,7 @@ mod tests {
                     thickness: 2.0,
                     outward: true,
                     sheet: true,
-                    taper: 1.0,
+                    taper: [1.0, 1.0],
                 },
             }],
             tail: Vec::new(),

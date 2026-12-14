@@ -156,7 +156,7 @@ fn input_splines(make: &Make) -> Vec<&str> {
         Make::Loft { of, .. } => of.iter().map(String::as_str).collect(),
         Make::Extrude { of, .. } | Make::Lathe { of, .. } | Make::Wall { of, .. } => vec![of.as_str()],
         Make::ExtrudeRegion { .. } => Vec::new(),
-        Make::Sweep { profile, path } => vec![profile.as_str(), path.as_str()],
+        Make::Sweep { profile, path, .. } => vec![profile.as_str(), path.as_str()],
     }
 }
 
@@ -753,7 +753,11 @@ impl Clipboard {
                         }
                     }
                     Make::Lathe { of: s, wall } => Make::Lathe { of: map_ref(s)?, wall: *wall },
-                    Make::Sweep { profile, path } => Make::Sweep { profile: map_ref(profile)?, path: map_ref(path)? },
+                    Make::Sweep { profile, path, path_3d } => Make::Sweep {
+                        profile: map_ref(profile)?,
+                        path: map_ref(path)?,
+                        path_3d: path_3d.iter().map(|p| [p[0] + delta[0], p[1] + delta[1], p[2]]).collect(),
+                    },
                     Make::Wall { of, rim, height, thickness, outward, sheet, taper } => {
                         let new_of = map_ref(of)?;
                         let new_rim = if first_cut_paste && name_free(&sketch, rim) {
@@ -1109,7 +1113,7 @@ mod tests {
                         bottom: 3.0,
                         top_chamfer: false,
                         bottom_chamfer: true,
-                        taper: 0.85,
+                        taper: [0.85, 0.85],
                         twist: 0.0,
                     },
                 },
@@ -1122,7 +1126,7 @@ mod tests {
                         bottom: 0.0,
                         top_chamfer: false,
                         bottom_chamfer: false,
-                        taper: 1.0,
+                        taper: [1.0, 1.0],
                         twist: 0.0,
                     },
                 },
@@ -1156,7 +1160,7 @@ mod tests {
                 assert!((*height - 28.0).abs() < 0.01, "param override height baked in: {height}");
                 assert!((*top - 2.0).abs() < 0.01 && !*top_chamfer, "top round bevel preserved");
                 assert!((*bottom - 3.0).abs() < 0.01 && *bottom_chamfer, "bottom chamfer preserved");
-                assert!((*taper - 0.85).abs() < 1e-6, "taper preserved");
+                assert!((taper[0] - 0.85).abs() < 1e-6 && (taper[1] - 0.85).abs() < 1e-6, "taper preserved");
                 let sp = after.spline(of).expect("remapped spline exists");
                 assert!((sp.z - (-5.0)).abs() < 1e-6);
                 let sh = SketchShape::from_text(sp.shape.as_deref().unwrap()).unwrap();
@@ -1202,7 +1206,7 @@ mod tests {
                         thickness: 2.0,
                         outward: true,
                         sheet: false,
-                        taper: 1.0,
+                        taper: [1.0, 1.0],
                     },
                 },
                 Solid {
@@ -1414,7 +1418,7 @@ mod tests {
                         bottom: 1.5,
                         top_chamfer: false,
                         bottom_chamfer: true,
-                        taper: 0.85,
+                        taper: [0.85, 0.85],
                         twist: 0.0,
                     },
                 },
@@ -1429,7 +1433,7 @@ mod tests {
                         bottom: 1.0,
                         top_chamfer: false,
                         bottom_chamfer: true,
-                        taper: 1.0,
+                        taper: [1.0, 1.0],
                         twist: 0.0,
                     },
                 },
@@ -1444,7 +1448,7 @@ mod tests {
                         bottom: 0.0,
                         top_chamfer: false,
                         bottom_chamfer: false,
-                        taper: 0.85,
+                        taper: [0.85, 0.85],
                         twist: 0.0,
                     },
                 },
@@ -1459,7 +1463,7 @@ mod tests {
                         bottom: 0.0,
                         top_chamfer: false,
                         bottom_chamfer: false,
-                        taper: 0.85,
+                        taper: [0.85, 0.85],
                         twist: 0.0,
                     },
                 },
@@ -1478,7 +1482,7 @@ mod tests {
             assert!((*height - 20.0).abs() < 1e-3);
             assert!((*top - 2.0).abs() < 1e-3 && !*top_chamfer);
             assert!((*bottom - 1.5).abs() < 1e-3 && *bottom_chamfer);
-            assert!((*taper - 0.85).abs() < 1e-6);
+            assert!((taper[0] - 0.85).abs() < 1e-6 && (taper[1] - 0.85).abs() < 1e-6);
         } else {
             panic!("expected ExtrudeRegion for extrude1");
         }
@@ -1562,7 +1566,7 @@ mod tests {
         let (_, sk_restored, _) = plate_edit::sketch_of(&c, "sketch1").unwrap();
         let restored = sk_restored.solids.iter().find(|s| s.name == restore.select_objects[0].1).expect("restored ExtrudeRegion");
         if let Make::ExtrudeRegion { z, taper, .. } = &restored.make {
-            assert!((*z - (-10.0)).abs() < 1e-3 && (*taper - 0.85).abs() < 1e-6);
+            assert!((*z - (-10.0)).abs() < 1e-3 && (taper[0] - 0.85).abs() < 1e-6 && (taper[1] - 0.85).abs() < 1e-6);
         } else {
             panic!("expected restored ExtrudeRegion");
         }

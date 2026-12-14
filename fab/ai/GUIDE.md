@@ -86,11 +86,11 @@ Checks answer `check: @pass`, `@fail` or `@not_checked` with `why`; tell the per
 
 Write each number the person states as `m.expect("8 mm hole", hole, {x: 8mm})`; an edit that breaks one is refused. Change one only when they ask, and say so.
 
-`fab.summary` first: the plate, bounded. `fab.apply {verify: true}` says what an edit fixed and broke; `fab.verify` checks alone; `fab.sketch_check` explains a sketch. `fab.render`, `fab.section`, `fab.measure` after big steps; `fab.interference` after a jointed edit; `fab.exact` for exact volume; `fab.check` last. Tune with `set(...)`; `dry_run: true` commits nothing.
+`fab.summary` first: the plate, bounded. `fab.apply {verify: true}` says what an edit fixed and broke; `fab.verify` checks alone; `fab.sketch_check` explains a sketch. `fab.render`, `fab.section`, `fab.measure` after big steps; `fab.interference` and `fab.pose` after a jointed edit; `fab.exact` for exact volume; `fab.check` last. Tune with `set(...)`; `dry_run: true` commits nothing.
 
 ## Sections
 
-`project`, `params`, `edit`, `field`, `plates`, `workflow`, `print`, `paint` (colour, fills, support block and enforce), `find` (a part with no name, by looking), `supports`, `force`, `joints`, `checks` (what an edit built, what each check answers), `threads`, `weave`, `printability`, `printer`, `image`, `compare`, `annotate`, `host` (panels, generated parts, host keys, frames), `embed` (a nut, a magnet or a board printed into a part), `melt` (heat-set inserts melted into a part after the print), `elec` (circuits, boards, routing, checks, fabrication files, the bench), `fit` (a part for a real product: ask which, research its numbers), `names` (other CAD tools' words: patterns, split, helix, hull, gears, mates), `vocabulary` (every builder and its fields, from the code, a group at a time).
+`project`, `params`, `edit`, `field`, `plates`, `workflow`, `print`, `paint` (colour, fills, supports), `find`, `supports`, `strength`, `force`, `joints` (FK/IK rigs), `checks`, `threads`, `weave`, `printability`, `printer`, `image`, `compare`, `annotate`, `host`, `embed` (nuts, magnets, boards), `melt` (heat-set inserts), `elec` (circuits, boards, routing), `fit` (real-product dimensions), `names`, `vocabulary`.
 
 <!-- section: project -->
 ## project
@@ -761,11 +761,36 @@ let back = m.bond(spine, segs)
 
 - Jointed parts are one object: emitting any of them (or none) puts the whole
   assembly on the plate, its bodies as laid out, placed and dropped together.
-- The loop: `fab.joints` (`check: @pass` when every joint is free, fuse risk, gaps, where the parts
-  touch, fixes) -> `fab.interference` (the other parts that collide, at rest or with a joint at an
-  end of its travel: each pair's depth, where and in which pose) -> `fab.simulate` scenario `shake` (`articulates`, `binding`)
-  and `hang` (`hangs_right`) -> fix and repeat. Clearance joints swing
-  freely: they do not hold a pose (`pose` shows `pose_drift`).
+
+### Authoring poseable models for FK / IK kinematics
+
+Every declarative joint (`m.hinge`, `m.ball`, `m.slider`, `m.bearing`, `m.chain`, `m.bond`, `m.anchor`) automatically powers Fab's interactive **Pose (FK/IK)** tool (`J` key / Pose button in Design and Product views) and `fab.pose` — pure mechanical rigid-body kinematics with zero mesh distortion. Whenever the user asks for any articulated, jointed, or poseable model (robot, action figure, desk lamp, robotic arm, hinged enclosure, clamp, camera mount, linkage), ALWAYS build separate rigid links joined by real declarative joints instead of fusing moving limbs into one static solid:
+
+1. **Ground the root explicitly**: attach `m.anchor(base, {at: [...], fixed: true})` to any stationary base (stand, lamp base, arm pedestal, box bottom) so IK dragging moves the links cleanly without sliding the base. For freestanding figures (robots, action figures), join limbs from a central `torso` — the highest-degree trunk is chosen automatically as the kinematic root, and the user can right-click a foot to pin it while crouching or leaning.
+2. **Name every joint clearly**: bind each joint with a descriptive `let` name (`base_swivel`, `shoulder`, `elbow`, `wrist`, `neck`, `hip_l`, `knee_l`, `drawer_slide`). Those names appear directly in the Pose toolbar joint picker, 3D gizmos, and `fab.pose`.
+3. **Choose the right joint per degree of freedom & set limits**:
+   - `m.hinge(a, b, {at: [...], axis: [...], lower: -90°, upper: 90°})` — 1-DOF elbow, knee, lid, jaw, clamp. Always set realistic `lower:` / `upper:` limits so FK/IK never folds links through each other.
+   - `m.ball(socket, ball, {at: [...], radius: 6mm, axis: [...], cone: 45°, twist_lower: -45°, twist_upper: 45°})` — 3-DOF shoulder, hip, neck, lamp head, camera ball head.
+   - `m.slider(rail, carriage, {at: [...], axis: [1 0 0], lower: -20mm, upper: 20mm})` — 1-DOF linear rail, drawer, piston, telescoping stage.
+   - `m.bearing(base, turret, {at: [...]})` — continuous 360° turntable / swivel base.
+   - `m.chain(links)` — multi-link snake, dragon, cable chain, tank tread.
+4. **Holding a pose on printed parts & motorized joints**: clearance joints swing freely under gravity in physics (`fab.simulate`), though Fab's kinematic Pose tool holds any pose for design review and Product shots. When a 3D-printed figure or arm should also resist gravity off the bed, add a TPU friction brake (`shoe: pad, hold: 0.3mm` with a TPU-filled brake part). For motorized mechanisms, pass `motor: @position, torque: 150` (hinge, N mm) or `motor: @position, force: 10` (slider, N).
+5. **Multi-joint poseable arm example** (grounded base + swivel turret + shoulder + elbow + wrist, ready to drag with IK or spin with FK immediately):
+
+```splash
+let base = m.box({size: [36mm 6mm 36mm] at: [0, 3mm, 0]})
+let turret = m.box({size: [18mm 8mm 18mm] at: [0, 10mm, 0]})
+let lower_arm = m.box({size: [8mm 8mm 34mm] at: [0, 10mm, 20mm]})
+let upper_arm = m.box({size: [8mm 8mm 30mm] at: [0, 10mm, 46mm]})
+let tool_head = m.box({size: [10mm 8mm 14mm] at: [0, 10mm, 64mm]})
+let swivel = m.bearing(base, turret, {at: [0, 6mm, 0]})
+let shoulder = m.hinge(turret, lower_arm, {at: [0, 10mm, 7mm], lower: -85°, upper: 85°})
+let elbow = m.hinge(lower_arm, upper_arm, {at: [0, 10mm, 34mm], lower: -120°, upper: 120°})
+let wrist = m.hinge(upper_arm, tool_head, {at: [0, 10mm, 59mm], lower: -90°, upper: 90°})
+m.anchor(base, {at: [0, 3mm, 0], fixed: true})
+```
+
+- **Verification loop**: `fab.joints` (`check: @pass` when every joint is free, fuse risk, gaps, where the parts touch, fixes) -> `fab.interference` (collisions at rest or at travel limits) -> `fab.pose {action: "info"}` and `fab.pose {action: "set", joints: {...}}` or `fab.pose {action: "ik", part: "tool_head", to: [...]}` to verify FK/IK articulation (then `fab.pose {action: "reset"}` when done) -> `fab.simulate` scenario `shake` (`articulates`, `binding`) and `hang` (`hangs_right`) -> fix and repeat. Clearance joints without a TPU brake (`shoe:`) swing freely in gravity (`fab.simulate` scenario `pose` reports `pose_drift`).
 
 <!-- section: checks -->
 ## checks

@@ -835,6 +835,7 @@ pub fn lost_words(proto: &str) -> (&'static str, &'static str, &'static str) {
         "BrepChamfer" => ("chamfer", "edge", "bevel"),
         "BrepShell" => ("shell", "face", "leave open"),
         "BrepPull" => ("pull", "face", "pull"),
+        "BrepTransformFace" => ("transform face", "face", "transform"),
         "BrepHole" => ("hole", "face", "drill"),
         _ => ("fillet", "edge", "round"),
     }
@@ -1799,6 +1800,41 @@ impl Evaluated {
             return self.render.get(i).map(|rm| std::borrow::Cow::Owned(fab_printability::render_thickness(rm, self.printability.thickness_config)));
         }
         self.printability.thickness.get(i).map(|d| std::borrow::Cow::Borrowed(d.as_slice()))
+    }
+
+    /// Plate part `i`'s flimsy & stability degree per triangle of its display mesh.
+    pub fn shown_flimsy(&self, i: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+        if self.is_viewed(i) {
+            let r = &self.printability;
+            let lw = if r.line_width > 0.0 { r.line_width } else { 0.4 };
+            let lh = if r.first_layer_height > 0.0 { r.first_layer_height } else { 0.2 };
+            return self.render.get(i).map(|rm| {
+                std::borrow::Cow::Owned(fab_printability::render_flimsy_for_display(rm, r.thickness_config, lw, lh, &r.filament_kind))
+            });
+        }
+        self.printability.flimsy.get(i).map(|d| std::borrow::Cow::Borrowed(d.as_slice()))
+    }
+
+    /// Plate part `i`'s clearance, narrow-gap, small-hole, & mesh-defect degree per triangle.
+    pub fn shown_clearance(&self, i: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+        if self.is_viewed(i) {
+            let lw = if self.printability.line_width > 0.0 { self.printability.line_width } else { 0.4 };
+            return self.render.get(i).map(|rm| std::borrow::Cow::Owned(fab_printability::render_clearance(rm, lw)));
+        }
+        self.printability.clearance.get(i).map(|d| std::borrow::Cow::Borrowed(d.as_slice()))
+    }
+
+    /// Plate part `i`'s combined worst-case printability risk degree (`0..=5`) per triangle.
+    pub fn shown_all_risk(&self, i: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+        if self.is_viewed(i) {
+            let r = &self.printability;
+            let lw = if r.line_width > 0.0 { r.line_width } else { 0.4 };
+            let lh = if r.first_layer_height > 0.0 { r.first_layer_height } else { 0.2 };
+            return self.render.get(i).map(|rm| {
+                std::borrow::Cow::Owned(fab_printability::render_all_risk(rm, r.overhang_limit, r.thickness_config, lw, lh, &r.filament_kind))
+            });
+        }
+        self.printability.all_risk.get(i).map(|d| std::borrow::Cow::Borrowed(d.as_slice()))
     }
 
     pub fn placed_frame(&self, i: usize) -> Option<&[[f64; 4]; 3]> {
@@ -4430,7 +4466,7 @@ impl Evaluator {
                 let names = match &p.graph.node(node).op {
                     Op::Brep { op: BrepOp::Fillet { edges, .. } | BrepOp::Chamfer { edges, .. }, .. } => !edges.named.is_empty(),
                     Op::Brep { op: BrepOp::BevelVertex { vertices, .. }, .. } => !vertices.named.is_empty(),
-                    Op::Brep { op: BrepOp::Shell { open: Open::Faces(_), .. } | BrepOp::Pull { .. } | BrepOp::Hole { on: Some(_), .. }, .. } => true,
+                    Op::Brep { op: BrepOp::Shell { open: Open::Faces(_), .. } | BrepOp::Pull { .. } | BrepOp::TransformFace { .. } | BrepOp::Hole { on: Some(_), .. }, .. } => true,
                     _ => false,
                 };
                 if !names || seen.contains(&node) {

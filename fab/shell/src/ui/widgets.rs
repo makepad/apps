@@ -1023,6 +1023,29 @@ script_mod! {
                 }
             }
         }
+        branch_analysis := mod.widgets.FabButtonGroupBranch{
+            FabTip{ text: "Analysis: inspect printability — overhangs, thin walls, flimsy details, bed stability, narrow gaps and mesh health"
+                m_analysis := mod.widgets.FabBranchTab{ text: "Analysis" a11y: {label: "Analysis"} }
+            }
+            sub := mod.widgets.FabSubButtonGroup{
+                a11y: {role: "radio_group" label: "Analysis lens"}
+                FabTip{ text: "All: combined printability risk across overhangs, thin walls, flimsy details, stability, gaps and mesh defects"
+                    an_all := mod.widgets.FabSubSegmentTab{ text: "All" a11y: {label: "All"} }
+                }
+                FabTip{ text: "Overhangs: steep downward faces, long bridges, hanging tips and floating islands"
+                    an_overhangs := mod.widgets.FabSubSegmentTab{ text: "Overhangs" a11y: {label: "Overhangs"} }
+                }
+                FabTip{ text: "Thin walls: walls and fine features below nozzle and two-perimeter thickness"
+                    an_thin := mod.widgets.FabSubSegmentTab{ text: "Thin walls" a11y: {label: "Thin walls"} }
+                }
+                FabTip{ text: "Flimsy: slender pins, Z layer-line shear, thin necks, tipping stability and warping corners"
+                    an_flimsy := mod.widgets.FabSubSegmentTab{ text: "Flimsy" a11y: {label: "Flimsy"} }
+                }
+                FabTip{ text: "Gaps: narrow slots that fuse shut, small holes, overlaps and mesh topology errors"
+                    an_gaps := mod.widgets.FabSubSegmentTab{ text: "Gaps" a11y: {label: "Gaps"} }
+                }
+            }
+        }
         branch_product := mod.widgets.FabButtonGroupBranch{
             FabTip{ text: "Product: assembled device, kit layout, build steps and product shot"
                 m_product := mod.widgets.FabBranchTab{ text: "Product" a11y: {label: "Product"} }

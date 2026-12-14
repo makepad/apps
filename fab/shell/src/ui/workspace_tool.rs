@@ -272,6 +272,7 @@ fn mode_word(mode: PlateMode) -> &'static str {
         PlateMode::Design => "design",
         PlateMode::Mechanics => "mechanics",
         PlateMode::Monitor => "monitor",
+        PlateMode::Analysis => "analysis",
         PlateMode::Product => "product",
     }
 }
@@ -594,6 +595,7 @@ fn resolve(name: &str, mut args: Args<'_>, probe: &Workspaces, offered: &dyn Fn(
             Some("design") => PlateMode::Design,
             Some("mechanics") => PlateMode::Mechanics,
             Some("monitor") => PlateMode::Monitor,
+            Some("analysis") => PlateMode::Analysis,
             Some("product") => PlateMode::Product,
             _ => return Err("unknown plate mode".into()),
         }),

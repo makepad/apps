@@ -1518,6 +1518,7 @@ impl Worker {
                             inputs.push(prism);
                         }
                     }
+                    BrepOp::TransformFace { .. } => {}
                     BrepOp::Hole { diameter, depth, at, dir, on, .. } => {
                         let (points, axis) = hole_starts(&k, &mut inputs[0], Some(&lists[0]), on.as_ref(), at, *dir, None)?;
                         let shafts = ops::hole_cutters(&mut k, &inputs[0], HoleKind::Simple, *diameter, *depth, &points, axis)?;
@@ -1537,7 +1538,33 @@ impl Worker {
                     }
                     _ => {}
                 }
-                names::carry(&k, &mut out, &mut inputs, &lists, &rec)?
+                let mut carried = names::carry(&k, &mut out, &mut inputs, &lists, &rec)?;
+                if let BrepOp::TransformFace { face, translate, origin, axis, angle, scale, u, v } = op {
+                    let found = names::faces_named(&lists[0], face);
+                    let order = names::faces_of(&inputs[0])?;
+                    let faces: Vec<FaceId> = found.iter().map(|i| order[*i]).collect();
+                    if let Ok(moved) = ops::transform_face_surfaces(&mut k, &mut inputs[0], &faces, *translate, *origin, *axis, *angle, *scale, *u, *v) {
+                        let out_faces = names::faces_of(&out)?;
+                        for (orig_fid, surf) in moved {
+                            let Some(orig_idx) = order.iter().position(|&id| id == orig_fid) else { continue };
+                            let orig_names = &lists[0][orig_idx];
+                            if orig_names.is_empty() {
+                                continue;
+                            }
+                            for (oi, &of) in out_faces.iter().enumerate() {
+                                if !carried[oi].is_empty() {
+                                    continue;
+                                }
+                                let Ok(pt) = face_internal_point(&k, &mut out, of) else { continue };
+                                let Ok(cp) = makepad_csg_brep::query::api_queries::surface_closest_point(&k, &surf, pt) else { continue };
+                                if cp.closest.distance < 1e-2 {
+                                    carried[oi].extend(orig_names.iter().cloned());
+                                }
+                            }
+                        }
+                    }
+                }
+                carried
             }
         };
         let names = Arc::new(names);
@@ -1768,6 +1795,11 @@ impl Worker {
                 let faces = select_faces(k, &mut b, self.input_names.as_deref().map(Vec::as_slice), face, "pull", Some(&mut self.taken))?;
                 ops::pull(k, b, &faces, *by)
             }
+            BrepOp::TransformFace { face, translate, origin, axis, angle, scale, u, v } => {
+                let mut b = first(self, k)?;
+                let faces = select_faces(k, &mut b, self.input_names.as_deref().map(Vec::as_slice), face, "transform_face", Some(&mut self.taken))?;
+                ops::transform_face(k, b, &faces, *translate, *origin, *axis, *angle, *scale, *u, *v)
+            }
             BrepOp::Hole { kind, diameter, depth, at, dir, on } => {
                 let mut b = first(self, k)?;
                 let (points, dir) = hole_starts(k, &mut b, self.input_names.as_deref().map(Vec::as_slice), on.as_ref(), at, *dir, Some(&mut self.taken))?;
@@ -1989,7 +2021,7 @@ fn names_by(op: &BrepOp) -> bool {
         BrepOp::Fillet { edges, .. } | BrepOp::Chamfer { edges, .. } => !edges.named.is_empty() || edges.any.iter().any(|f| f.seam),
         BrepOp::BevelVertex { vertices, .. } => !vertices.named.is_empty(),
         BrepOp::Shell { open: Open::Faces(_), .. } => true,
-        BrepOp::Pull { .. } | BrepOp::Hole { on: Some(_), .. } => true,
+        BrepOp::Pull { .. } | BrepOp::TransformFace { .. } | BrepOp::Hole { on: Some(_), .. } => true,
         _ => false,
     }
 }
@@ -2154,6 +2186,7 @@ fn op_kind(op: &BrepOp) -> Option<&'static str> {
         BrepOp::Shell { .. } => "shells",
         BrepOp::Offset { .. } => "offsets",
         BrepOp::Pull { .. } => "pulls",
+        BrepOp::TransformFace { .. } => "face transforms",
         BrepOp::Hole { .. } => "drills",
         BrepOp::Place { .. } if identity_place(op) => return None,
         BrepOp::Place { .. } => "placements",
@@ -2180,6 +2213,7 @@ fn op_name(op: &BrepOp) -> &'static str {
         BrepOp::Shell { .. } => "shell",
         BrepOp::Offset { .. } => "offset",
         BrepOp::Pull { .. } => "pull",
+        BrepOp::TransformFace { .. } => "transform_face",
         BrepOp::Hole { .. } => "hole",
         BrepOp::Place { .. } => "placement",
         BrepOp::Mirror { .. } => "mirror",

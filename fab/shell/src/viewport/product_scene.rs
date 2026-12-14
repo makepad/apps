@@ -14,7 +14,7 @@ use fab_elec_view::ElecLive;
 use fab_materials::part_look::PartClass;
 use fab_elec_parts::BodyPort;
 use makepad_raytrace::pack::PackedScene;
-use makepad_raytrace::{Camera as TraceCamera, DisplayCurve, EnvironmentFrame, EnvironmentLight, Material, RayTracer, RenderSettings, SceneInput, Sun};
+use makepad_raytrace::{Camera as TraceCamera, Capture, CaptureKind, DisplayCurve, EnvironmentFrame, EnvironmentLight, Light, Material, RayTracer, RenderSettings, SceneInput, Sun};
 use makepad_widgets_core::makepad_platform::thread::{checkpoint, Class, TaskHandle};
 use makepad_widgets_core::*;
 use std::collections::HashMap;
@@ -92,6 +92,29 @@ impl MeshPart {
                 material.transmission = (1.0 - source.base_color[3]).max(source.transmission);
             }
             material.two_sided = true;
+        } else if let Some(source) = scene.elements[self.element.index()].ranges.first()
+            .and_then(|&(batch, _, _)| scene.batches.get(batch as usize))
+            .and_then(|b| scene.materials.get(b.material.index()))
+        {
+            if source.roughness > 0.0 {
+                material.roughness = source.roughness.clamp(0.04, 1.0);
+            }
+            if source.metallic > 0.01 {
+                material.metal = source.metallic.clamp(0.0, 1.0);
+                if source.metallic > 0.5 && material.roughness > 0.14 && material.roughness < 0.55 {
+                    material.anisotropy = 0.25;
+                }
+            }
+            if source.ior > 1.01 {
+                material.ior = source.ior;
+            }
+            if material.metal < 0.05 && material.transmission <= 0.0 {
+                // Physical satin-molded polymer topcoat so curved surfaces and bevels catch
+                // studio softbox highlights cleanly instead of reading like flat matte clay.
+                material.coat_weight = 0.28;
+                material.coat_roughness = 0.11;
+                material.coat_ior = 1.5;
+            }
         }
         material
     }
@@ -109,8 +132,12 @@ struct BedFace {
 }
 
 impl BedFace {
-    /// The plate face when it is shown. Its mesh and material come with the scene's generation.
+    /// The plate face when it is shown. Product mode replaces the printer build plate with the
+    /// configured studio floor (`StudioFloor`), keeping the build plate only for Print/Plate views.
     fn element(state: &AppState) -> Option<ElementId> {
+        if state.product_mode() {
+            return None;
+        }
         let face = state.scene.elements.iter().find(|e| e.name.strip_prefix(CONTEXT_PREFIX) == Some("plate-face"))?;
         state.is_visible(face.id).then_some(face.id)
     }
@@ -222,30 +249,151 @@ fn studio_floor_material(floor: StudioFloor, rig: LightRig) -> Material {
     match floor {
         StudioFloor::Matte => Material {
             albedo: match rig {
-                LightRig::Diffuse => [0.66, 0.66, 0.67],
-                LightRig::ThreePoint => [0.24, 0.245, 0.26],
-                LightRig::Studio => [0.12, 0.125, 0.135],
-                LightRig::Dramatic => [0.06, 0.062, 0.07],
+                LightRig::Diffuse => [0.72, 0.73, 0.75],
+                LightRig::ThreePoint => [0.12, 0.128, 0.145],
+                LightRig::Studio => [0.065, 0.07, 0.082],
+                LightRig::Dramatic => [0.035, 0.038, 0.045],
                 LightRig::Daylight => [0.38, 0.37, 0.35],
             },
-            roughness: 0.78,
+            roughness: match rig {
+                LightRig::Studio => 0.42,
+                LightRig::Dramatic => 0.36,
+                LightRig::ThreePoint => 0.72,
+                _ => 0.78,
+            },
             metal: 0.0,
+            coat_weight: match rig {
+                LightRig::ThreePoint => 0.08,
+                LightRig::Studio => 0.24,
+                LightRig::Dramatic => 0.28,
+                _ => 0.0,
+            },
+            coat_roughness: match rig {
+                LightRig::Studio | LightRig::Dramatic => 0.14,
+                _ => 0.35,
+            },
+            coat_ior: 1.5,
             ..Default::default()
         },
         StudioFloor::Reflective => Material {
             albedo: match rig {
                 LightRig::Diffuse => [0.55, 0.56, 0.58],
-                LightRig::ThreePoint => [0.16, 0.165, 0.18],
-                LightRig::Studio => [0.07, 0.075, 0.085],
-                LightRig::Dramatic => [0.035, 0.038, 0.045],
-                LightRig::Daylight => [0.26, 0.26, 0.27],
+                LightRig::ThreePoint => [0.08, 0.086, 0.10],
+                LightRig::Studio => [0.04, 0.045, 0.055],
+                LightRig::Dramatic => [0.02, 0.024, 0.032],
+                LightRig::Daylight => [0.24, 0.24, 0.25],
             },
-            roughness: 0.14,
-            metal: 0.04,
+            roughness: match rig {
+                LightRig::Studio | LightRig::Dramatic => 0.07,
+                LightRig::ThreePoint => 0.09,
+                _ => 0.12,
+            },
+            metal: 0.03,
             ior: 1.5,
+            coat_weight: match rig {
+                LightRig::Studio | LightRig::Dramatic => 0.88,
+                LightRig::ThreePoint => 0.82,
+                _ => 0.62,
+            },
+            coat_roughness: 0.025,
+            coat_ior: 1.5,
             ..Default::default()
         },
+        StudioFloor::ShadowCatcher => Material::shadow_catcher([0.5, 0.5, 0.5], 0.8),
         StudioFloor::None => Material::default(),
+    }
+}
+
+/// Physical analytical studio area lights (rectangular softboxes, specular edge strips,
+/// circular beauty dish) matching Fab's Product shot `LightRig`, orbiting with `camera`
+/// and `rig_rotation_deg` around the scene's Z-up bounding volume.
+///
+/// `base_exposure` is the tone-mapper's EV-0 exposure factor (`exposure / 2^exposure_ev`):
+/// each light's physical radiance is calibrated from its solid angle and `base_exposure` so
+/// softbox illumination and specular catchlights stay consistent regardless of scene scale
+/// or HDRI key luminance while still responding naturally to the user's `Exposure (EV)` control.
+pub(super) fn studio_area_lights_for(
+    rig: LightRig,
+    camera: &Camera,
+    rig_rotation_deg: f32,
+    bounds: (Vec3f, Vec3f),
+    base_exposure: f32,
+) -> Vec<Light> {
+    if !rig.is_studio() {
+        return Vec::new();
+    }
+    let exp = base_exposure.clamp(0.01, 10.0);
+    let center = (bounds.0 + bounds.1) * 0.5;
+    let radius = ((bounds.1 - bounds.0).length() * 0.5).clamp(0.06, 20.0);
+    // Horizontal unit vector pointing from target toward camera in Fab Z-up world.
+    let back = camera.eye - camera.target;
+    let mut level = vec3(back.x, back.y, 0.0);
+    if level.length() < 1.0e-5 {
+        level = vec3(-camera.up.x, -camera.up.y, 0.0);
+    }
+    if level.length() < 1.0e-5 {
+        level = vec3(0.0, -1.0, 0.0);
+    }
+    let level = level.normalize();
+    let world_up = vec3(0.0, 0.0, 1.0);
+    // In Z-up right-handed coordinates, `world_up × level` points to camera-right;
+    // `level × world_up` points to camera-left so positive `turn_left_deg` aligns with
+    // `stage::studio_key_dir_for`'s camera-left key hemisphere.
+    let cam_left = Vec3f::cross(level, world_up).normalize();
+    let place = |turn_left_deg: f32, elev_deg: f32, dist_r: f32| -> Vec3f {
+        let ang = (turn_left_deg + rig_rotation_deg).to_radians();
+        let (sa, ca) = ang.sin_cos();
+        let horiz = level * ca + cam_left * sa;
+        let (se, ce) = elev_deg.to_radians().sin_cos();
+        let se = if camera.under_bed() { -se } else { se };
+        let dir = vec3(horiz.x * ce, horiz.y * ce, se).normalize();
+        center + dir * (radius * dist_r)
+    };
+    // Convert desired display-linear white-card diffuse brightness (`target_e_over_pi`) into
+    // physical surface radiance `L = target * pi / (omega * exp)`.
+    let rect = |turn: f32, el: f32, dist: f32, w: f32, h: f32, color: [f32; 3], target_e_over_pi: f32, spread_deg: f32| {
+        let omega = ((w * h) / (dist * dist)).max(0.015);
+        let radiance = (target_e_over_pi * std::f32::consts::PI) / (omega * exp);
+        let mut l = Light::rect_aimed(place(turn, el, dist), center, world_up, radius * w, radius * h, color, radiance);
+        l.spread = spread_deg.to_radians();
+        l.visible_to_camera = false;
+        l.visible_to_glossy = true;
+        l
+    };
+    let disc = |turn: f32, el: f32, dist: f32, rad: f32, color: [f32; 3], target_e_over_pi: f32, spread_deg: f32| {
+        let omega = ((std::f32::consts::PI * rad * rad) / (dist * dist)).max(0.01);
+        let radiance = (target_e_over_pi * std::f32::consts::PI) / (omega * exp);
+        let mut l = Light::disc_aimed(place(turn, el, dist), center, radius * rad, color, radiance);
+        l.spread = spread_deg.to_radians();
+        l.visible_to_camera = false;
+        l.visible_to_glossy = true;
+        l
+    };
+    match rig {
+        LightRig::ThreePoint => vec![
+            // Compact warm hero softbox key (camera-left) with controlled barn-door spread:
+            // carves bright specular ribbons on curves/bevels and grounded soft-feathered shadows.
+            rect(54.0, 34.0, 3.1, 1.15, 0.85, [1.0, 0.95, 0.87], 0.88, 100.0),
+            // Subtle cool fill scrim (~8:1 ratio) keeping shadows rich, sculptural and never muddy.
+            rect(-68.0, 18.0, 4.4, 2.40, 1.60, [0.78, 0.88, 1.0], 0.11, 150.0),
+            // Tight back-right razor rim kicker separating the shaded edge from the dark sweep.
+            rect(-144.0, 22.0, 3.1, 0.50, 1.75, [0.90, 0.95, 1.0], 0.55, 80.0),
+        ],
+        LightRig::Diffuse => vec![
+            rect(30.0, 78.0, 3.6, 4.20, 3.60, [1.0, 0.99, 0.98], 0.60, 175.0),
+            rect(88.0, 24.0, 4.2, 3.20, 2.00, [0.97, 0.99, 1.0], 0.30, 175.0),
+            rect(-82.0, 24.0, 4.2, 3.20, 2.00, [1.0, 0.98, 0.96], 0.24, 175.0),
+        ],
+        LightRig::Studio => vec![
+            rect(58.0, 40.0, 3.2, 0.75, 2.20, [1.0, 0.97, 0.93], 0.95, 95.0),
+            rect(124.0, 18.0, 3.1, 0.36, 2.60, [0.88, 0.94, 1.0], 0.62, 85.0),
+            rect(-72.0, 22.0, 3.6, 0.38, 2.20, [1.0, 0.98, 0.95], 0.18, 95.0),
+        ],
+        LightRig::Dramatic => vec![
+            disc(68.0, 34.0, 3.2, 0.48, [1.0, 0.90, 0.78], 1.15, 62.0),
+            rect(-142.0, 24.0, 3.1, 0.32, 2.40, [0.72, 0.86, 1.0], 0.80, 75.0),
+        ],
+        LightRig::Daylight => Vec::new(),
     }
 }
 
@@ -275,10 +423,10 @@ fn studio_floor_bounds(inputs: &ProductInputs) -> ([f32; 2], f32, f32) {
         hi = [b.max.x, b.max.y, b.max.z];
     }
     if !lo[2].is_finite() {
-        return ([0.0, 0.0], 0.0, 2.0);
+        return ([0.0, 0.0], 0.0, 6.0);
     }
     let center = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1])];
-    let span = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(0.25) * 8.0;
+    let span = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]).max(0.35) * 28.0;
     (center, lo[2] - 0.00015, span)
 }
 
@@ -524,9 +672,22 @@ impl ProductScene {
         }
         for material in &input.materials {
             hash.floats(&material.albedo);
-            hash.floats(&[material.roughness, material.metal, material.ior, material.transmission]);
+            hash.floats(&[
+                material.roughness,
+                material.metal,
+                material.ior,
+                material.transmission,
+                material.transmission_roughness,
+                material.anisotropy,
+                material.coat_weight,
+                material.coat_roughness,
+                material.subsurface_weight,
+                material.subsurface_scale,
+            ]);
             hash.floats(&material.emission);
             hash.word(u64::from(material.two_sided));
+            hash.word(u64::from(material.solid));
+            hash.word(u64::from(material.shadow_catcher));
             hash.word(u64::from(material.light_group));
         }
         checkpoint().ok()?;
@@ -636,9 +797,16 @@ impl ProductScene {
                 checkpoint().ok()?;
                 let board_pose = Mat4f::mul(poses.get(index)?, &xform_mat(&board.pose));
                 let prep = &prepared.boards[index];
-                // One material for each board, shared by its faces and walls.
+                // One material for each board, shared by its faces and walls (with LPI solder-mask clearcoat).
                 let mask = prep.look.mask;
-                let material = Material { albedo: [mask[0], mask[1], mask[2]], roughness: prep.look.laminate[3], ..Default::default() };
+                let material = Material {
+                    albedo: [mask[0], mask[1], mask[2]],
+                    roughness: prep.look.laminate[3],
+                    coat_weight: 0.5,
+                    coat_roughness: (mask[3] * 0.5).clamp(0.05, 0.24),
+                    coat_ior: 1.5,
+                    ..Default::default()
+                };
                 visit(&prep.faces.vertices, &prep.faces.indices, BOARD_VERTEX_FLOATS, &board_pose, 0.001, material.clone(), false, None)?;
                 visit(&prep.edges.vertices, &prep.edges.indices, BOARD_VERTEX_FLOATS, &board_pose, 0.001, material, true, None)?;
                 for (body, meshes) in board.bodies.iter().zip(&prepared.bodies[index]) {
@@ -669,11 +837,30 @@ impl ProductScene {
                         } else {
                             base[3]
                         };
-                        let material = Material {
+                        let mut material = Material {
                             albedo: [base[0], base[1], base[2]], roughness, metal,
                             ior, transmission, two_sided: transmission > 0.0,
                             ..Default::default()
                         };
+                        if let Some(surf) = surface.as_ref() {
+                            let medium = surf.medium();
+                            let mat_def = surf.material.get();
+                            let fname = surf.finish.name();
+                            if mat_def.coat_um.hi > 0.0 || fname.contains("gloss") || fname.contains("lacquer") || fname.contains("clearcoat") {
+                                material.coat_weight = 0.75;
+                                material.coat_roughness = 0.06;
+                                material.coat_ior = 1.5;
+                            }
+                            if metal > 0.5 && (fname.contains("brushed") || fname.contains("machined") || fname.contains("anod")) {
+                                material.anisotropy = 0.45;
+                            }
+                            if metal < 0.1 && transmission < 0.2 && medium.scatter_distance_mm > 0.05 {
+                                material.subsurface_weight = 0.45;
+                                material.subsurface_scale = (medium.scatter_distance_mm * 0.001).clamp(0.0005, 0.015);
+                                material.subsurface_radius = [1.0, 0.72, 0.48];
+                                material.subsurface_anisotropy = 0.2;
+                            }
+                        }
                         visit(&mesh.vertices, &mesh.indices, BODY_VERTEX_FLOATS, &pose, 0.001, material, false, lens)?;
                     }
                 }
@@ -859,6 +1046,15 @@ impl TraceSchedule {
     }
 }
 
+struct PendingExport {
+    path: std::path::PathBuf,
+    exr: bool,
+    want_denoised: bool,
+    beauty: Option<Capture>,
+    albedo: Option<Capture>,
+    normal_depth: Option<Capture>,
+}
+
 /// Each pane retains its own texture, accumulation and scheduling state.
 pub(super) struct TracedPane {
     tracer: RayTracer,
@@ -867,6 +1063,9 @@ pub(super) struct TracedPane {
     sun: Option<Sun>,
     /// The environment map lighting it (its address) and where the map hangs.
     environment: Option<(usize, EnvironmentFrame)>,
+    area_lights: Vec<Light>,
+    base_exposure: f32,
+    export_job: Option<PendingExport>,
     size: (usize, usize),
     // An owned pass anchors the tracer's private pass chain. Detaching it on
     // idle/stale frames prevents retained trace draws from replaying on repaints.
@@ -914,6 +1113,7 @@ impl TracedPane {
         let cx = vm.cx_mut();
         Self {
             tracer, schedule: TraceSchedule::default(), loaded: None, sun: None, environment: None,
+            area_lights: Vec::new(), base_exposure: 1.0, export_job: None,
             size: (0, 0), anchor: DrawPass::new(cx), anchor_list: DrawList::new(cx),
             anchor_texture: Texture::new_with_format(cx, TextureFormat::RenderBGRAu8 {
                 size: TextureSize::Fixed { width: 1, height: 1 }, initial: true,
@@ -966,8 +1166,10 @@ impl TracedPane {
 
     /// The realtime composite's display transform (`display_transform`): the trace shows
     /// exposed, balanced and graded as the realtime picture of the same view does, through the
-    /// same AgX look. Display-only: the samples stay.
-    pub(super) fn set_display(&mut self, exposure: f32, white_balance: [f32; 3], contrast: f32) {
+    /// same AgX look. Display-only: the samples stay. `base_exposure` is the EV-0 studio
+    /// exposure factor used to calibrate analytical studio softboxes consistently.
+    pub(super) fn set_display(&mut self, exposure: f32, base_exposure: f32, white_balance: [f32; 3], contrast: f32) {
+        self.base_exposure = base_exposure.clamp(0.01, 10.0);
         let curve = DisplayCurve::AgxLook { contrast, saturation: 1.0 };
         let s = &self.tracer.settings;
         if s.exposure == exposure && s.white_balance == white_balance && s.curve == curve { return; }
@@ -1012,6 +1214,9 @@ impl TracedPane {
             self.observed_lights = Some((lights, frame_trace::presented_frames()));
         }
         self.note_gain_paint(cx);
+        if self.export_job.is_some() {
+            self.tracer.poll_capture(cx);
+        }
         // A batch must paint before its parent is retired. Subsequent window
         // repaints must not replay the last recorded batch behind the host's count.
         if self.recorded_at.is_some_and(|serial| cx.passes[self.anchor.draw_pass_id()].painted_serial > serial) {
@@ -1040,28 +1245,121 @@ impl TracedPane {
     pub(super) fn draw(&mut self, cx: &mut Cx2d, state: &mut AppState, pane: PaneId, rect: Rect, product: &ProductSceneCache, environment: Option<(Arc<EnvironmentLight>, EnvironmentFrame)>) -> bool {
         let ps = state.view.product_shot.clamped();
         let want_exact = state.view.traced_detail == TracedDetail::Exact;
+        let want_view_mode = ps.pass.view_mode();
+        let want_clamp_indirect = if ps.clamp_indirect > 0.0 {
+            ps.clamp_indirect / self.base_exposure.clamp(0.05, 4.0)
+        } else {
+            0.0
+        };
         if self.tracer.settings.exact != want_exact
             || self.tracer.settings.target_spp != ps.samples
             || self.tracer.settings.denoise != ps.denoise
+            || self.tracer.settings.max_bounces != ps.max_bounces
+            || (self.tracer.settings.clamp_indirect - want_clamp_indirect).abs() > 1.0e-3
+            || self.tracer.settings.view_mode != want_view_mode
         {
-            let exact_changed = self.tracer.settings.exact != want_exact;
-            let denoise_changed = self.tracer.settings.denoise != ps.denoise;
+            let transport_changed = self.tracer.settings.exact != want_exact
+                || self.tracer.settings.max_bounces != ps.max_bounces
+                || (self.tracer.settings.clamp_indirect - want_clamp_indirect).abs() > 1.0e-3;
+            let display_changed = self.tracer.settings.denoise != ps.denoise
+                || self.tracer.settings.view_mode != want_view_mode;
             let mut s = self.tracer.settings.clone();
             s.exact = want_exact;
             s.target_spp = ps.samples;
             s.denoise = ps.denoise;
+            s.max_bounces = ps.max_bounces;
+            s.max_diffuse = (ps.max_bounces / 2).clamp(2, 5);
+            s.max_glossy = ps.max_bounces.max(4);
+            s.max_transmission = (ps.max_bounces + 4).min(24);
+            s.clamp_indirect = want_clamp_indirect;
+            s.view_mode = want_view_mode;
             self.tracer.set_settings(s);
             self.schedule.target = ps.samples;
-            if exact_changed {
-                self.restart(pane, "traced detail");
+            if transport_changed {
+                self.restart(pane, "path tracer settings");
             } else {
                 if self.schedule.samples < ps.samples {
                     self.schedule.done = false;
                 }
-                if denoise_changed {
+                if display_changed {
                     self.display_dirty = true;
                 }
             }
+        }
+        // Drain any finished GPU readback captures for a queued EXR/PNG export.
+        if self.export_job.is_some() {
+            self.tracer.poll_capture(cx.cx);
+        }
+        for cap in self.tracer.take_captures() {
+            if let Some(job) = &mut self.export_job {
+                if !job.exr && cap.kind == CaptureKind::View {
+                    match makepad_raytrace::png::write_bgra8(&job.path, cap.width, cap.height, &cap.bytes) {
+                        Ok(()) => log!("fab product shot PNG saved: {}", job.path.display()),
+                        Err(e) => log!("fab product shot PNG export failed: {e}"),
+                    }
+                    self.export_job = None;
+                } else if job.exr {
+                    let want_beauty = if job.want_denoised { CaptureKind::Denoised } else { CaptureKind::Accum };
+                    if cap.kind == want_beauty {
+                        job.beauty = Some(cap);
+                    } else if cap.kind == CaptureKind::AlbedoAov {
+                        job.albedo = Some(cap);
+                    } else if cap.kind == CaptureKind::NormalDepthAov {
+                        job.normal_depth = Some(cap);
+                    }
+                    if job.beauty.is_some() && job.albedo.is_some() && job.normal_depth.is_some() {
+                        let done = self.export_job.take().unwrap();
+                        let b = done.beauty.unwrap();
+                        let a = done.albedo.unwrap();
+                        let nd = done.normal_depth.unwrap();
+                        let beauty_rgb = makepad_raytrace::exr::rgba32f_to_rgb(&b.as_f32(), !done.want_denoised);
+                        let albedo_rgb = makepad_raytrace::exr::rgba32f_to_rgb(&a.as_f32(), false);
+                        let (normal_rgb, depth_f) = makepad_raytrace::exr::split_normal_depth_rgba32f(&nd.as_f32());
+                        let res = makepad_raytrace::exr::write_aov_exr(
+                            &done.path,
+                            b.width,
+                            b.height,
+                            &makepad_raytrace::exr::AovBuffers {
+                                beauty: &beauty_rgb,
+                                albedo: Some(&albedo_rgb),
+                                normal: Some(&normal_rgb),
+                                depth: Some(&depth_f),
+                            },
+                        );
+                        match res {
+                            Ok(()) => log!("fab product shot EXR (+AOVs) saved: {}", done.path.display()),
+                            Err(e) => log!("fab product shot EXR export failed: {e}"),
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((path, exr)) = state.view.pending_render_export.take() {
+            if exr {
+                let want_denoised = ps.denoise;
+                self.tracer.request_capture(if want_denoised { CaptureKind::Denoised } else { CaptureKind::Accum });
+                self.tracer.request_capture(CaptureKind::AlbedoAov);
+                self.tracer.request_capture(CaptureKind::NormalDepthAov);
+                self.export_job = Some(PendingExport {
+                    path,
+                    exr: true,
+                    want_denoised,
+                    beauty: None,
+                    albedo: None,
+                    normal_depth: None,
+                });
+            } else {
+                self.tracer.request_capture(CaptureKind::View);
+                self.export_job = Some(PendingExport {
+                    path,
+                    exr: false,
+                    want_denoised: false,
+                    beauty: None,
+                    albedo: None,
+                    normal_depth: None,
+                });
+            }
+            self.display_dirty = true;
         }
         let now = cx.time();
         let publication_changed = self.lights != Some(product.live.lights);
@@ -1119,17 +1417,45 @@ impl TracedPane {
                 self.lights = Some(product.live.lights);
             }
         }
+        let area_lights = if ps.studio_lights && state.view.custom_hdri.is_none() {
+            if let Some(scene) = product.scene.as_ref() {
+                studio_area_lights_for(ps.rig, camera, ps.rig_rotation_deg, scene.packed.bounds, self.base_exposure)
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let environment = environment.map(|(light, mut frame)| {
+            if !area_lights.is_empty() {
+                // Physical analytical softboxes carry the primary near-field key, fill, rim, and
+                // specular catchlights; keep the far-field HDRI as subtle negative-fill studio
+                // wrap so cast shadows stay deep and sculptural instead of washing out.
+                let ambient_scale = match ps.rig {
+                    LightRig::ThreePoint => 0.08,
+                    LightRig::Diffuse => 0.35,
+                    LightRig::Studio => 0.06,
+                    LightRig::Dramatic => 0.04,
+                    LightRig::Daylight => 1.0,
+                };
+                frame.strength *= ambient_scale;
+            }
+            (light, frame)
+        });
         let camera_changed = self.schedule.set_camera(trace_camera.clone());
         let environment_key = environment.as_ref().map(|(light, frame)| (Arc::as_ptr(light) as usize, *frame));
-        let light_changed = self.sun.as_ref() != Some(&sun) || self.environment != environment_key;
+        let area_lights_changed = self.area_lights != area_lights;
+        let light_changed = self.sun.as_ref() != Some(&sun) || self.environment != environment_key || area_lights_changed;
         let resized = self.size != size;
         if uploaded || camera_changed || light_changed || resized {
             self.tracer.set_camera(trace_camera.clone());
             self.tracer.set_sun(&sun, vec3(0.0, 0.0, 1.0));
             self.tracer.set_environment(cx.cx, environment);
+            self.tracer.set_lights(cx.cx, &area_lights);
             self.tracer.set_size(size.0, size.1);
             self.sun = Some(sun);
             self.environment = environment_key;
+            self.area_lights = area_lights;
             self.size = size;
             if !camera_changed { self.schedule.restart(); }
             let why = if uploaded { "scene/material upload" } else if camera_changed { "camera" } else if light_changed { "lighting" } else { "size" };
@@ -1209,7 +1535,7 @@ impl TracedPane {
             self.logged_uploads = self.tracer.stats.gain_uploads;
             self.max_latency_frames = 0;
         }
-        gain_upload || gain_pending || self.schedule.wants_frame(self.loaded.is_some(), self.stale)
+        gain_upload || gain_pending || self.export_job.is_some() || self.schedule.wants_frame(self.loaded.is_some(), self.stale)
     }
 }
 
@@ -1463,5 +1789,68 @@ mod tests {
 
         let picked = trace_camera_for(&cam, DofSettings { focus_override: Some(0.32), ..custom });
         assert!((picked.focus_dist - 0.32).abs() < 1e-5, "picked focus_override takes precedence over focus_offset");
+    }
+
+    #[test]
+    fn product_mode_replaces_printer_bed_with_studio_floor_and_calibrates_softboxes() {
+        use crate::model::{Element, ElementRange};
+        let mut state = AppState::default();
+        state.apply_core(&ShellAction::SetPlateMode(PlateMode::Product));
+
+        let mut scene = Scene::empty();
+        // Element 0: printer build plate (`plate-face`)
+        let plate_el = ElementId(0);
+        let mut plate_batch = RenderBatch { material: MaterialId(0), ..Default::default() };
+        for p in [[-0.1, -0.1, 0.0], [0.1, -0.1, 0.0], [0.1, 0.1, 0.0]] {
+            plate_batch.push_vertex(&Vertex { position: p, normal: [0.0, 0.0, 1.0], element: 0.0, ..Default::default() });
+        }
+        plate_batch.indices = vec![0, 1, 2];
+        plate_batch.element_ranges.push(ElementRange { element: plate_el, part: 0, first_index: 0, index_count: 3, draw_priority: 0, coplanar_group: 0 });
+        scene.elements.push(Element { id: plate_el, name: format!("{CONTEXT_PREFIX}plate-face"), bounds: aabb_empty(), ranges: vec![(0, 0, 3)], triangle_count: 1 });
+        scene.materials.push(crate::model::Material {
+            id: MaterialId(0), name: String::new(), base_color: [0.02, 0.02, 0.02, 1.0],
+            metallic: 0.0, roughness: 0.9, emissive: [0.0; 3],
+            ior: 1.5, transmission: 0.0, double_sided: false, transparent: false, texture: None,
+        });
+        scene.batches.push(plate_batch);
+
+        // Element 1: product mesh part
+        let part_el = ElementId(1);
+        let mut part_batch = RenderBatch { material: MaterialId(1), ..Default::default() };
+        for p in [[0.0, 0.0, 0.01], [0.05, 0.0, 0.01], [0.0, 0.05, 0.01]] {
+            part_batch.push_vertex(&Vertex { position: p, normal: [0.0, 0.0, 1.0], element: 1.0, ..Default::default() });
+        }
+        part_batch.indices = vec![0, 1, 2];
+        part_batch.element_ranges.push(ElementRange { element: part_el, part: 1, first_index: 0, index_count: 3, draw_priority: 0, coplanar_group: 0 });
+        scene.elements.push(Element { id: part_el, name: "part0".into(), bounds: aabb_empty(), ranges: vec![(1, 0, 3)], triangle_count: 1 });
+        scene.materials.push(crate::model::Material {
+            id: MaterialId(1), name: String::new(), base_color: [0.7, 0.2, 0.2, 1.0],
+            metallic: 0.0, roughness: FILAMENT_ROUGHNESS, emissive: [0.0; 3],
+            ior: 1.5, transmission: 0.0, double_sided: false, transparent: false, texture: None,
+        });
+        scene.batches.push(part_batch);
+        state.plate.parts.push(PlatePart { printed: true, element: Some(part_el), color: [0.7, 0.2, 0.2, 1.0], ..Default::default() });
+        state.scene = Arc::new(scene);
+
+        assert!(BedFace::element(&state).is_none(), "Product mode suppresses printer build plate");
+        assert!(active_studio_floor(&state).is_some(), "Product mode enables StudioFloor even when plate-face exists");
+
+        // Analytical softbox radiance scales inversely with base_exposure, and the key sits on
+        // camera-left (matching `stage::studio_key_dir_for`'s hemisphere so HDRI and softbox align).
+        let cam = Camera::default();
+        let bounds = (vec3(-0.05, -0.05, 0.0), vec3(0.05, 0.05, 0.1));
+        let l_hi = studio_area_lights_for(LightRig::ThreePoint, &cam, 0.0, bounds, 0.2);
+        let l_lo = studio_area_lights_for(LightRig::ThreePoint, &cam, 0.0, bounds, 0.1);
+        assert_eq!(l_hi.len(), 3);
+        assert_eq!(l_lo.len(), 3);
+        let ratio = l_lo[0].intensity / l_hi[0].intensity;
+        assert!((ratio - 2.0).abs() < 1e-4, "halving base_exposure must double analytical softbox radiance: ratio={ratio}");
+        let center = (bounds.0 + bounds.1) * 0.5;
+        let makepad_raytrace::LightKind::Rect { position: key_pos, .. } = l_hi[0].kind else {
+            panic!("ThreePoint key must be a rectangular softbox");
+        };
+        let key_dir = (key_pos - center).normalize();
+        let stage_key = super::super::pack::from_render(super::super::stage::studio_key_dir_for(&cam, super::super::stage::StudioSet::ThreePoint, 0.0));
+        assert!(key_dir.dot(stage_key) > 0.9, "analytical key {key_dir:?} must align with studio HDRI key {stage_key:?}");
     }
 }

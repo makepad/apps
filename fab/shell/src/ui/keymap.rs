@@ -64,11 +64,11 @@ keymap! {
     OrbitStep => ("Numpad 2 / Numpad 4 / Numpad 6 / Numpad 8", "Orbit 15°", "Navigation", Viewport),
     FrameAll => ("Home", "Frame all", "Navigation", Viewport),
     FrameSelected => (".", "Frame selected", "Navigation", Viewport),
-    OrbitSelection => ("O", "Orbit Around Selection", "Navigation", Viewport),
+    OrbitSelection => ("Shift+O", "Orbit Around Selection", "Navigation", Viewport),
     ViewPie => ("Q", "View pie: the views around the pointer (release Q on one, or click it)", "Navigation", Viewport),
     Select => ("W", "Select", "Design / Monitor", Global),
     Move => ("G", "Move on the plate", "Design / Monitor", Global),
-    Rotate => ("R", "Turn about Z", "Design / Monitor (outside Sculpt)", Global),
+    Rotate => ("Shift+R", "Turn about Z", "Design / Monitor (outside Sculpt)", Global),
     Scale => ("S", "Scale", "Design / Monitor", Global),
     Shape => ("E", "Edit shape: drag the part's handles", "Design / Monitor", Global),
     Paint => ("B", "Paint", "Design / Monitor", Global),
@@ -87,20 +87,21 @@ keymap! {
     Section => ("C", "Clip: a cross-section through the parts", "Design / Monitor (outside Sculpt)", Global),
     SectionBox => ("Shift+C", "Section box", "Design / Monitor", Global),
     SectionClear => ("Alt+C", "Clear section", "Design / Monitor", Global),
-    SliceView => ("L", "Slice render mode on / off", "Design / Monitor (outside Sculpt)", Global),
+    SliceView => ("Shift+L", "Slice render mode on / off", "Design / Monitor (outside Sculpt)", Global),
     Delete => ("Delete / Backspace", "Delete the selected measurement or parts", "Parts list / viewport", ContextFocus),
     Rename => ("F2", "Rename a part, script node or measurement", "Parts list", ContextFocus),
     RenameClick => ("Double-click", "Rename a part, script node or measurement", "Parts list", Global),
     SketchSpline => ("P", "Draw spline", "Drawing", Global),
-    SketchPolyline => ("Shift+L", "Draw polyline", "Drawing", Global),
+    SketchPolyline => ("L", "Draw line / polyline", "Drawing", Global),
     SketchArc => ("A", "Draw arc", "Drawing", Global),
-    SketchRect => ("Shift+R", "Draw rectangle", "Drawing", Global),
-    SketchCircle => ("Shift+O", "Draw circle", "Drawing", Global),
+    SketchRect => ("R", "Draw rectangle", "Drawing", Global),
+    SketchCircle => ("O", "Draw circle", "Drawing", Global),
     SketchPolygon => ("Shift+P", "Draw polygon", "Drawing", Global),
     SketchSpiral => ("Shift+S", "Draw spiral", "Drawing", Global),
     SketchText => ("T", "Place sketch text", "Drawing", Global),
     OffsetCurve => ("Shift+F", "Offset selected curve(s)", "Drawing", Global),
     BridgeSplines => ("Shift+J", "Bridge selected open spline(s)", "Drawing", Global),
+    EdgeLoopCut => ("Ctrl+R", "Edge loop cut (Scroll: cuts, MMB / LMB: execute)", "Design / Monitor", Global),
     CycleCreationMode => ("Space", "Cycle creation mode (Corner / Center / 2-Point / 3-Point)", "Drawing", Global),
     SplineInsertVertex => ("Ctrl+LMB click", "Insert vertex on a spline segment", "Drawing", Viewport),
     PrimBox => ("Alt+1", "Create Box", "3D Primitives", Global),
@@ -155,6 +156,13 @@ keymap! {
     ForceTorque => ("T", "Torque: click the hole or face it turns (N mm)", "Force tool", Global),
     ForceRemove => ("Delete / Backspace", "Remove the selected load", "Force tool", Global),
     ForceFlip => ("Alt", "The other reading: a hole's wall as a face, a face as a hole", "Force tool", Viewport),
+    Pose => ("J", "Pose (FK/IK): move jointed parts with inverse or forward kinematics", "Design / Product", Global),
+    PoseIk => ("I", "Inverse Kinematics (IK): drag links to pose the whole chain", "Pose tool", Global),
+    PoseFk => ("F", "Forward Kinematics (FK): rotate or slide individual joints", "Pose tool", Global),
+    PoseLock => ("L", "Lock / unlock the selected joint during IK", "Pose tool", Global),
+    PoseReset => ("R", "Reset all joints to their rest pose", "Pose tool", Global),
+    PosePin => ("RMB click", "Pin / unpin a link during IK dragging", "Pose tool", Viewport),
+    PoseDepth => ("Wheel", "Move the IK drag plane nearer or farther while dragging", "Pose tool", Viewport),
     PrintPlay => ("Space", "Play / pause the print", "Slice", Global),
     SupportsDeleteBranch => ("Delete / Backspace", "Take the picked branch out of the supports", "Slice", ContextFocus),
     ShowSupports => ("U", "Show supports", "Slice", Global),
@@ -767,7 +775,7 @@ mod tests {
     fn hints_match_routed_mouse_bindings() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         for tool in [
-            Tool::Select, Tool::Section,
+            Tool::Select, Tool::Section, Tool::Pose,
             Tool::Measure(MeasureKind::Distance), Tool::Measure(MeasureKind::Area),
             Tool::Measure(MeasureKind::Angle), Tool::Measure(MeasureKind::EdgeLength),
             Tool::Measure(MeasureKind::Radius), Tool::Measure(MeasureKind::FaceDistance), Tool::MeasureFit,
@@ -818,5 +826,26 @@ mod tests {
         assert!(keys.iter().any(|k| k.contains("RMB drag")), "{keys:?}");
         assert!(keys.iter().any(|k| *k == "Wheel"), "{keys:?}");
         assert!(!keys.iter().any(|k| k.contains("MMB drag")), "{keys:?}");
+    }
+
+    #[test]
+    fn default_drawing_shortcuts_are_o_r_l_without_conflicts() {
+        use ShortcutId as Key;
+        assert_eq!(entry(Key::SketchCircle).chord, "O");
+        assert_eq!(entry(Key::SketchRect).chord, "R");
+        assert_eq!(entry(Key::SketchPolyline).chord, "L");
+        assert_eq!(entry(Key::OrbitSelection).chord, "Shift+O");
+        assert_eq!(entry(Key::Rotate).chord, "Shift+R");
+        assert_eq!(entry(Key::SliceView).chord, "Shift+L");
+        // None of O, R, L may collide with Navigation or Design / Monitor shortcuts.
+        let shared = ["Navigation", "Design / Monitor", "Design / Monitor (outside Sculpt)", "Drawing"];
+        let mut seen: HashSet<&str> = HashSet::new();
+        for e in KEYMAP.iter().filter(|e| shared.contains(&e.context)) {
+            for alt in e.chord.split(" / ") {
+                if matches!(alt, "O" | "R" | "L" | "Shift+O" | "Shift+R" | "Shift+L") {
+                    assert!(seen.insert(alt), "shortcut {alt} collides across shared contexts ({})", e.name);
+                }
+            }
+        }
     }
 }

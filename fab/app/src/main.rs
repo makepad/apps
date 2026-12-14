@@ -42,6 +42,7 @@ mod mech_check;
 mod mech_flex;
 mod mech_loose;
 mod mechanics;
+mod pose;
 mod model_host;
 mod ghost;
 mod sdf_live;
@@ -413,9 +414,12 @@ pub struct App {
     /// The document and layout histories and temporary layout the chat's turn buttons reflect.
     #[rust]
     turn_shown: Option<(Tops, Tops, u64, u64, Option<WorkspaceId>, u64)>,
-    /// The model worker meshes the field parts too (the view shows meshes: Mesh shading).
+    /// The model worker meshes the field parts too (the view shows meshes: Mesh shading or Analysis overlay).
     #[rust]
     meshing_fields: bool,
+    /// Last surface printability heatmap overlay pushed to `self.host`.
+    #[rust]
+    shown_overlay: fab_printability::SurfaceOverlay,
     #[rust]
     modelling: Option<fab::api::Modelling>,
     /// Last `auto_arrange` state pushed to `self.host` (`false` in Design mode, `true` in Print).
@@ -492,6 +496,9 @@ pub struct App {
     /// The Mechanics workspace's live sim.
     #[rust]
     mech: mechanics::MechSim,
+    /// Mechanical Forward & Inverse Kinematics controller (`Tool::Pose`).
+    #[rust]
+    pose: pose::PoseController,
     /// Mechanics' closed box: a board's case closed, running its board.
     #[rust]
     closed_box: closed_box::ClosedBox,
@@ -872,6 +879,7 @@ impl App {
             // Mechanics gives empty-space presses to navigation when the mode changes.
             self.dispatch(cx, &ShellAction::SetTool(Tool::Select));
         }
+
         match action {
             ShellAction::MeasureFit { a, b, turn } => {
                 if self.state.tool != Tool::MeasureFit || !tools::session::with(|s| s.fit.matches(a, b, *turn)) { return false; }
@@ -939,6 +947,24 @@ impl App {
             let dialog = FileDialog::new().set_title("Load a matcap image".into()).set_id(live_id!(fab_load_matcap))
                 .add_filter("Matcap images".into(), fab::matcap::MATCAP_EXTENSIONS.iter().map(|e| e.to_string()).collect());
             cx.open_select_file_dialog(dialog);
+            return true;
+        }
+        if let ShellAction::LoadEnvironmentExrDialog = action {
+            let dialog = FileDialog::new().set_title("Load OpenEXR HDRI environment".into()).set_id(live_id!(fab_load_hdri_exr))
+                .add_filter("OpenEXR HDRI".into(), vec!["exr".into()]);
+            cx.open_select_file_dialog(dialog);
+            return true;
+        }
+        if let ShellAction::ExportRenderExrDialog = action {
+            let dialog = FileDialog::new().set_title("Export HDR OpenEXR (+ AOVs)".into()).set_id(live_id!(fab_export_exr))
+                .add_filter("OpenEXR".into(), vec!["exr".into()]);
+            cx.open_save_file_dialog(dialog);
+            return true;
+        }
+        if let ShellAction::ExportRenderPngDialog = action {
+            let dialog = FileDialog::new().set_title("Export Product Shot PNG".into()).set_id(live_id!(fab_export_png))
+                .add_filter("PNG image".into(), vec!["png".into()]);
+            cx.open_save_file_dialog(dialog);
             return true;
         }
         if let ShellAction::ImportFile(path) = action {
@@ -1025,6 +1051,9 @@ impl App {
         let old_modeling = self.state.modeling();
         let old_overlay = self.state.print.overlay;
         let core_changed = self.state.apply_core(action);
+        if self.state.tool == Tool::Pose && self.state.print_mode() {
+            self.state.tool = Tool::Select;
+        }
         self.sync_modeling_plate_state(cx, old_modeling);
         if self.state.print.overlay != old_overlay {
             if let Some(host) = &mut self.host { host.overlay(self.state.print.overlay); }
@@ -1040,6 +1069,7 @@ impl App {
         }
         changed |= core_changed;
         if let ShellAction::SceneUpdated { scene, .. } = action {
+            self.pose.sync(self.plate.as_ref(), &mut self.state);
             let ready = self.step_view.committed_gen == Some(self.step_view.gen) && self.step_view.scene.as_ref().is_some_and(|s| Arc::ptr_eq(scene, s)) && !self.previewing;
             self.state.steps.installed = ready.then_some(self.state.scene_revision);
             if self.step_view.target.is_some() || self.step_view.leaving.take().is_some() {
@@ -1776,7 +1806,7 @@ impl App {
                     self.export(if m.shift { "stl" } else { "3mf" });
                     return true;
                 }
-                KeyCode::KeyR if m.is_primary() => {
+                KeyCode::KeyR if m.is_primary() && !(m.control && !m.logo && self.state.ui.in_mode(PlateMode::Design)) => {
                     cx.action(ShellAction::SetRenderMode(fab::api::RenderMode::Slice));
                     cx.action(fab::print::PrintAction::Slice);
                     return true;
@@ -1917,6 +1947,35 @@ impl App {
         let model_keys = !self.state.ui.in_mode(PlateMode::Mechanics)
             && !self.state.ui.in_mode(PlateMode::Product)
             && !self.state.ui.shows(Family::Electronics);
+        let pose_keys = !self.state.print_mode()
+            && !self.state.ui.shows(Family::Electronics)
+            && self.state.pose.has_joints();
+        if plain && pose_keys {
+            if ke.key_code == KeyCode::KeyJ {
+                let next = if self.state.tool == Tool::Pose { Tool::Select } else { Tool::Pose };
+                cx.action(ShellAction::SetTool(next));
+                return true;
+            }
+            if self.state.tool == Tool::Pose {
+                if ke.key_code == KeyCode::Escape {
+                    cx.action(ShellAction::SetTool(Tool::Select));
+                    cx.set_cursor(MouseCursor::Default);
+                    fab::ui::redraw(cx, &[ids!(viewport), ids!(pose_tool), ids!(pose_bar), ids!(tab_viewport)]);
+                    return true;
+                }
+                let action = match ke.key_code {
+                    KeyCode::KeyI => Some(fab::api::PoseAction::SetMode(fab::api::PoseMode::Ik)),
+                    KeyCode::KeyF => Some(fab::api::PoseAction::SetMode(fab::api::PoseMode::Fk)),
+                    KeyCode::KeyL => self.state.pose.selected_joint.map(fab::api::PoseAction::ToggleLock),
+                    KeyCode::KeyR => Some(fab::api::PoseAction::ResetAll),
+                    _ => None,
+                };
+                if let Some(a) = action {
+                    cx.action(a);
+                    return true;
+                }
+            }
+        }
         if plain && model_keys && ke.key_code == KeyCode::Escape {
             // Let transient view popups / flyouts close first without touching tools.
             if fab::ui::view_pie::active()
@@ -1934,6 +1993,22 @@ impl App {
                 if self.state.ui.gizmo != GizmoMode::Off {
                     cx.action(StageAction::Gizmo(GizmoMode::Off));
                 }
+                return true;
+            }
+            if fab::tools::sketch::is_sweep_picking() {
+                fab::tools::sketch::cancel_sweep_pick(cx);
+                return true;
+            }
+            if fab::tools::sketch::is_project_picking() {
+                fab::tools::sketch::cancel_project_pick(cx);
+                return true;
+            }
+            if fab::tools::sketch::is_edge_loop_active() {
+                fab::tools::sketch::cancel_edge_loop_op(cx);
+                return true;
+            }
+            if fab::tools::sketch::is_slice_picking() {
+                fab::tools::sketch::cancel_slice_pick(cx);
                 return true;
             }
             if fab::tools::sketch::changing() {
@@ -2043,7 +2118,7 @@ impl App {
                 return true;
             }
         }
-        if ke.key_code == KeyCode::KeyL && plain && model_keys {
+        if ke.key_code == KeyCode::KeyL && m.shift && !m.control && !m.alt && !m.logo && model_keys {
             cx.action(ShellAction::SetRenderMode(self.slice_toggled()));
             return true;
         }
@@ -2185,6 +2260,18 @@ impl App {
             }
             if plain {
                 match ke.key_code {
+                    KeyCode::KeyO => {
+                        fab::tools::sketch::activate_tool(cx, Some(fab::api::ShapeKind::Circle), true, false, None);
+                        return true;
+                    }
+                    KeyCode::KeyR => {
+                        fab::tools::sketch::activate_tool(cx, Some(fab::api::ShapeKind::Rect), true, false, None);
+                        return true;
+                    }
+                    KeyCode::KeyL => {
+                        fab::tools::sketch::activate_tool(cx, None, false, false, None);
+                        return true;
+                    }
                     KeyCode::KeyP => {
                         fab::tools::sketch::activate_tool(cx, None, true, false, None);
                         return true;
@@ -2202,18 +2289,6 @@ impl App {
             }
             if shift_only {
                 match ke.key_code {
-                    KeyCode::KeyL => {
-                        fab::tools::sketch::activate_tool(cx, None, false, false, None);
-                        return true;
-                    }
-                    KeyCode::KeyR => {
-                        fab::tools::sketch::activate_tool(cx, Some(fab::api::ShapeKind::Rect), true, false, None);
-                        return true;
-                    }
-                    KeyCode::KeyO => {
-                        fab::tools::sketch::activate_tool(cx, Some(fab::api::ShapeKind::Circle), true, false, None);
-                        return true;
-                    }
                     KeyCode::KeyP => {
                         fab::tools::sketch::activate_tool(cx, Some(fab::api::ShapeKind::Polygon), true, false, Some(6));
                         return true;
@@ -2236,6 +2311,44 @@ impl App {
                 }
             }
         }
+        // Ctrl+R: toggle box-modeling Edge Loop Cut mode in Design view.
+        if ke.key_code == KeyCode::KeyR
+            && m.control
+            && !m.logo
+            && !m.alt
+            && !m.shift
+            && model_keys
+            && !ke.is_repeat
+        {
+            if fab::tools::sketch::is_edge_loop_active() {
+                fab::tools::sketch::cancel_edge_loop_op(cx);
+            } else {
+                fab::tools::sketch::start_edge_loop_op(cx, &self.state);
+            }
+            return true;
+        }
+        // Active Edge Loop Cut mode keyboard controls (Esc cancels, Enter executes, +/- adjusts count).
+        if fab::tools::sketch::is_edge_loop_active() && !m.control && !m.logo && !m.alt {
+            match ke.key_code {
+                KeyCode::Escape if !ke.is_repeat => {
+                    fab::tools::sketch::cancel_edge_loop_op(cx);
+                    return true;
+                }
+                KeyCode::ReturnKey | KeyCode::NumpadEnter if !ke.is_repeat => {
+                    fab::tools::sketch::commit_edge_loop_op(cx, &self.state);
+                    return true;
+                }
+                KeyCode::Equals | KeyCode::NumpadAdd | KeyCode::ArrowUp => {
+                    fab::tools::sketch::step_edge_loop_cuts(cx, 1);
+                    return true;
+                }
+                KeyCode::Minus | KeyCode::NumpadSubtract | KeyCode::ArrowDown => {
+                    fab::tools::sketch::step_edge_loop_cuts(cx, -1);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         // a part's change after the pointer (G, R, S): X, Y, Z keep it to an axis, Shift and one
         // to the plane across it; Enter applies it, Escape puts it back
         let shifted = m.shift && !m.control && !m.alt && !m.logo;
@@ -2250,18 +2363,20 @@ impl App {
                 cx.action(GizmoModal::Finish(ke.key_code != KeyCode::Escape));
                 return true;
             }
-            if plain && matches!(ke.key_code, KeyCode::KeyG | KeyCode::KeyR | KeyCode::KeyS) {
+            if (plain && matches!(ke.key_code, KeyCode::KeyG | KeyCode::KeyS))
+                || (shifted && ke.key_code == KeyCode::KeyR)
+            {
                 return true;
             }
         }
-        // G, R and S with a spline's control points picked: theirs (after the pointer), not the gizmo's
+        // G, Shift+R and S with a spline's control points picked: theirs (after the pointer), not the gizmo's
         let point_edit = match ke.key_code {
-            KeyCode::KeyG => Some(fab::tools::sketch::EditKind::Grab),
-            KeyCode::KeyR => Some(fab::tools::sketch::EditKind::Turn),
-            KeyCode::KeyS => Some(fab::tools::sketch::EditKind::Scale),
+            KeyCode::KeyG if plain => Some(fab::tools::sketch::EditKind::Grab),
+            KeyCode::KeyR if shifted => Some(fab::tools::sketch::EditKind::Turn),
+            KeyCode::KeyS if plain => Some(fab::tools::sketch::EditKind::Scale),
             _ => None,
         };
-        if let Some(kind) = point_edit.filter(|_| plain && model_keys && !ke.is_repeat) {
+        if let Some(kind) = point_edit.filter(|_| model_keys && !ke.is_repeat) {
             if fab::tools::sketch::changing() {
                 return true;
             }
@@ -2299,12 +2414,22 @@ impl App {
             && !cx.key_focus_takes_text() && fab::tools::sketch::delete_selected(cx, &self.state) {
             return true;
         }
-        // G, R, S with a part selected in Select: its change after the pointer, Blender's way
-        if plain && model_keys && !ke.is_repeat && self.state.tool == Tool::Select
-            && matches!(self.state.ui.gizmo, GizmoMode::Off | GizmoMode::Move | GizmoMode::Rotate | GizmoMode::Scale)
-            && fab::ui::parts::active_part(&self.state).is_some() && !cx.key_focus_takes_text()
+        // G, Shift+R, S with a part (or face pick in Shape mode) selected in Select: modal transform following the pointer
+        let face_gizmo_ready = self.state.ui.gizmo == GizmoMode::Shape
+            && self.state.params.command.is_none()
+            && !self.state.picks.list.is_empty()
+            && self.state.picks.list.iter().all(|p| p.kind == "face");
+        if (plain || shifted) && model_keys && !ke.is_repeat && self.state.tool == Tool::Select
+            && (matches!(self.state.ui.gizmo, GizmoMode::Off | GizmoMode::Move | GizmoMode::Rotate | GizmoMode::Scale) && fab::ui::parts::active_part(&self.state).is_some()
+                || face_gizmo_ready)
+            && !cx.key_focus_takes_text()
         {
-            let kind = match ke.key_code { KeyCode::KeyG => Some(0), KeyCode::KeyR => Some(1), KeyCode::KeyS => Some(2), _ => None };
+            let kind = match ke.key_code {
+                KeyCode::KeyG if plain => Some(0),
+                KeyCode::KeyR if shifted => Some(1),
+                KeyCode::KeyS if plain => Some(2),
+                _ => None,
+            };
             if let Some(kind) = kind {
                 cx.action(fab::tools::transform::GizmoModal::Start(kind));
                 return true;
@@ -2315,7 +2440,7 @@ impl App {
             KeyCode::KeyK if plain && self.state.ui.in_mode(PlateMode::Design) => Some(GizmoMode::Sculpt),
             KeyCode::KeyW if plain && model_keys => Some(GizmoMode::Off),
             KeyCode::KeyG if plain && model_keys => Some(GizmoMode::Move),
-            KeyCode::KeyR if plain && model_keys => Some(GizmoMode::Rotate),
+            KeyCode::KeyR if shifted && model_keys => Some(GizmoMode::Rotate),
             KeyCode::KeyS if plain && model_keys => Some(GizmoMode::Scale),
             KeyCode::KeyE if plain && model_keys => Some(GizmoMode::Shape),
             _ => None,
@@ -2761,6 +2886,14 @@ impl App {
         // Undo removes the last placed anchor/vertex without touching committed model history.
         if undo && fab::tools::undo_drawing_step(cx, &self.state) {
             return;
+        }
+        // While the Pose tool is active, Undo/Redo steps through kinematic pose history first.
+        if self.state.tool == Tool::Pose {
+            let act = if undo { fab::api::PoseAction::Undo } else { fab::api::PoseAction::Redo };
+            if self.pose.apply(&act, &mut self.state) {
+                fab::ui::redraw(cx, &[ids!(viewport), ids!(pose_tool), ids!(pose_bar)]);
+                return;
+            }
         }
         // While the Object Array tool is open, Undo/Redo steps through the in-flow array option
         // and spacing adjustments without disturbing the underlying model's history.
@@ -3476,6 +3609,7 @@ impl App {
             let frame = (!self.framed || (!had_parts && !self.state.plate.parts.is_empty())) && !std::mem::take(&mut self.keep_view);
             self.framed = true;
             self.plate = Some(ev.clone());
+            self.pose.sync(self.plate.as_ref(), &mut self.state);
             if let Some(focus) = self.state.params.focus.clone() {
                 if let Some(obj) = self.part_object_for_feature(&focus) {
                     self.prewarm_subobject_split(&obj, &focus);
@@ -4957,6 +5091,7 @@ impl App {
             return;
         }
         self.plate = Some(ev.clone());
+        self.pose.sync(self.plate.as_ref(), &mut self.state);
         self.model_scene = Some(scene.clone());
         if !self.previewing && !self.showing_bed && self.state.plate.whole.is_none() && !self.subobject_drag.is_active() {
             cx.action(ShellAction::SceneUpdated { scene: scene.clone(), frame: false });
@@ -6138,8 +6273,9 @@ impl App {
         }
         if changed { self.remap(); }
         // Every issue entry point navigates the plate, including from a held Monitor job.
+        // In 3D Analysis mode, stay in Analysis with the live heatmap instead of switching to Slice.
         if let A::SelectIssue(index) = a {
-            if self.state.print.report().issues.get(*index).is_some() {
+            if self.state.print.report().issues.get(*index).is_some() && !self.state.analysis_mode() {
                 if self.state.print.monitor_holds() {
                     self.dispatch(cx, &ShellAction::SetWorkspace(Workspace::Design));
                 }
@@ -6152,14 +6288,17 @@ impl App {
             return changed;
         }
         if let fab::print::PrintAction::SurfaceOverlay(overlay) = a {
+            self.shown_overlay = *overlay;
             if let Some(host) = &mut self.host { host.overlay(*overlay); }
         }
         if let fab::print::PrintAction::SelectIssue(index) = a {
             if let Some(issue) = self.state.print.report().issues.get(*index) {
                 let b = issue.footprint;
-                let z = issue.at_mm[2] as f32 * 0.001;
-                let min = vec3(b.min[0] as f32 * 0.001 - 0.003, b.min[1] as f32 * 0.001 - 0.003, z - 0.003);
-                let max = vec3(b.max[0] as f32 * 0.001 + 0.003, b.max[1] as f32 * 0.001 + 0.003, z + 0.003);
+                let pad = if self.state.analysis_mode() { 0.008 } else { 0.003 };
+                let z_lo = (issue.lowest_z.min(issue.at_mm[2]) as f32) * 0.001 - pad;
+                let z_hi = (issue.highest_z.max(issue.at_mm[2]) as f32) * 0.001 + pad;
+                let min = vec3(b.min[0] as f32 * 0.001 - pad, b.min[1] as f32 * 0.001 - pad, z_lo);
+                let max = vec3(b.max[0] as f32 * 0.001 + pad, b.max[1] as f32 * 0.001 + pad, z_hi);
                 cx.action(ShellAction::FrameBox(fab::Aabb { min, max }));
             }
         }
@@ -6287,26 +6426,48 @@ impl App {
     }
 
     /// File > New Plate: the plate on the bed is saved (it stays in Open Recent), an empty one
-    /// takes its place.
-    /// A new plate, in a fresh workspace: a temporary layout goes back, and the shown
-    /// workspace returns to its own layout and mode (one step its menu's "Undo layout change"
-    /// takes back).
+    /// takes its place. Dismisses any temporary layout (such as a fullscreen Project browser),
+    /// stays on the current Plate workspace (or switches to 3D modeling) in Design mode, and
+    /// ensures Project browser, Slicer, and Printers tabs are not open.
     fn new_plate(&mut self, cx: &mut Cx) {
+        use fab::ui::areas::WorkspaceOp;
+        use fab::ui::editors::Editor;
         self.bed_asked(cx);
         self.send_typing();
         self.model_command("new", &[], false);
-        // a fresh layout has no Program beside the plate (its toggle off, its width kept)
-        let (_, width) = fab::view_prefs::load_code();
-        fab::view_prefs::save_code(false, width);
         let list = &self.state.ui.workspaces;
-        // the new plate in the default workspace (3D modeling, at its own layout), whichever
-        // showed before (the Project browser's, say); none in the row: the shown one
-        let shown = list.of_origin(fab::workspaces::Origin::Design).unwrap_or_else(|| list.after_dismiss());
+        let base = list.after_dismiss();
+        let shown = if list.get(base).is_some_and(|d| d.shows(fab::ui::editors::Family::Plate) && d.mode.is_none()) {
+            base
+        } else {
+            list.of_origin(fab::workspaces::Origin::Design).unwrap_or(base)
+        };
+        let to_close: Vec<_> = list
+            .get(shown)
+            .map(|d| {
+                let all = d.tree.instances();
+                let unwanted: Vec<_> = all
+                    .iter()
+                    .copied()
+                    .filter(|(_, i)| matches!(i.editor, Editor::Plates | Editor::Slicer | Editor::Printer))
+                    .collect();
+                if unwanted.len() < all.len() { unwanted } else { Vec::new() }
+            })
+            .unwrap_or_default();
         if list.temp_shown() {
             cx.action(ShellAction::EditWorkspaces(fab::workspaces::ListOp::Dismiss));
         }
         cx.action(ShellAction::SwitchWorkspace(shown));
-        cx.action(ShellAction::EditWorkspaces(fab::workspaces::ListOp::Reset(shown)));
+        if !self.state.ui.in_mode(PlateMode::Design) {
+            cx.action(ShellAction::SetPlateMode(PlateMode::Design));
+        }
+        if !to_close.is_empty() {
+            cx.action(ShellAction::LayoutGroup(true));
+            for (area, instance) in to_close {
+                cx.action(ShellAction::EditAreas(WorkspaceOp::CloseTab { area, instance }));
+            }
+            cx.action(ShellAction::LayoutGroup(false));
+        }
     }
 
     /// A demo plate, by key ([`demo_part::DEMOS`]).
@@ -6846,7 +7007,10 @@ impl App {
         }
 
         if !built_bevel {
-            let straight = (t0 - 1.0).abs() < 1e-6 && (t1 - 1.0).abs() < 1e-6;
+            let straight = (t0[0] - 1.0).abs() < 1e-6
+                && (t0[1] - 1.0).abs() < 1e-6
+                && (t1[0] - 1.0).abs() < 1e-6
+                && (t1[1] - 1.0).abs() < 1e-6;
             let scale_z = h1 / h0;
             if straight {
                 for p in &mut rm.positions {
@@ -6871,10 +7035,11 @@ impl App {
                 }
             } else {
                 for p in &mut rm.positions {
-                    let k = (p[2] as f64 - z0) / h0;
-                    let f = (1.0 + (t1 - 1.0) * k.clamp(0.0, 1.0)) / (1.0 + (t0 - 1.0) * k.clamp(0.0, 1.0)).max(1e-6);
-                    p[0] = (c[0] + (p[0] as f64 - c[0]) * f) as f32;
-                    p[1] = (c[1] + (p[1] as f64 - c[1]) * f) as f32;
+                    let kc = ((p[2] as f64 - z0) / h0).clamp(0.0, 1.0);
+                    let fx = (1.0 + (t1[0] - 1.0) * kc) / (1.0 + (t0[0] - 1.0) * kc).max(1e-6);
+                    let fy = (1.0 + (t1[1] - 1.0) * kc) / (1.0 + (t0[1] - 1.0) * kc).max(1e-6);
+                    p[0] = (c[0] + (p[0] as f64 - c[0]) * fx) as f32;
+                    p[1] = (c[1] + (p[1] as f64 - c[1]) * fy) as f32;
                     p[2] = (z0 + (p[2] as f64 - z0) * scale_z) as f32;
                 }
                 // the normals again, each vertex's from the faces about it (a shared vertex is a smooth
@@ -7191,6 +7356,51 @@ impl App {
                 Err(msg) => {
                     self.state.ui.notices.say(NoticeView::Plate, msg);
                 }
+            }
+            cx.redraw_all();
+            return;
+        }
+        if let PartAction::SketchEdgeLoopCut { instance, name, axis, cuts } = a {
+            if self.state.ui.in_mode(PlateMode::Mechanics) || self.state.slice_blocks_edits() {
+                self.state.ui.notices.say(NoticeView::Plate, "Switch to Design to cut edge loops.".into());
+                cx.redraw_all();
+                return;
+            }
+            let Some((c, _)) = &self.program else {
+                self.state.ui.notices.say(NoticeView::Plate, "The plate is still being built.".into());
+                cx.redraw_all();
+                return;
+            };
+            match plate_edit::edge_loop_cut_edits(c, instance, name, *axis, *cuts) {
+                Ok((edits, select_splines)) => {
+                    if let Some(host) = &mut self.host {
+                        self.preview_floor = host.cancel_preview();
+                        let job = host.edit(edits);
+                        let keys: Vec<(String, String)> = select_splines
+                            .into_iter()
+                            .map(|sp| (instance.clone(), sp))
+                            .collect();
+                        let count_str = if *cuts == 1 { "1 edge loop".to_string() } else { format!("{cuts} edge loops") };
+                        self.paste_job = Some((job, "Edge loop cut", keys, Vec::new()));
+                        self.state.ui.notices.say(NoticeView::Plate, format!("Cut {count_str} in {name}"));
+                    }
+                }
+                Err(msg) => {
+                    self.state.ui.notices.say(NoticeView::Plate, msg);
+                }
+            }
+            cx.redraw_all();
+            return;
+        }
+        if let PartAction::FaceTransform { object, picks, label, origin, frame, op } = a {
+            if self.state.ui.in_mode(PlateMode::Mechanics) || self.state.slice_blocks_edits() {
+                self.state.ui.notices.say(NoticeView::Plate, "Switch to Design to edit faces.".into());
+                cx.redraw_all();
+                return;
+            }
+            if let Some(host) = &mut self.host {
+                self.preview_floor = host.cancel_preview();
+                host.face_transform(object.clone(), picks.clone(), label.clone(), *origin, *frame, op.clone());
             }
             cx.redraw_all();
             return;
@@ -7878,7 +8088,25 @@ impl MatchEvent for App {
                 fab::ui::redraw_now(cx, &self.ui, redraw.0);
             }
             if let Some(a) = action.downcast_ref::<ShellAction>() {
+                let prev_sel = matches!(
+                    a,
+                    ShellAction::SelectOnly(_)
+                        | ShellAction::SelectToggle(_)
+                        | ShellAction::SelectAdd(_)
+                        | ShellAction::SelectSet(_)
+                        | ShellAction::ClearSelection
+                )
+                .then(|| self.state.scene_state.selection.clone());
                 changed |= self.dispatch(cx, a);
+                if let Some(prev) = prev_sel {
+                    if prev.active != self.state.scene_state.selection.active || prev.set != self.state.scene_state.selection.set {
+                        self.pick_hover_stale = true;
+                        self.pick_hover_next = None;
+                        if self.state.picks.under.take().is_some() {
+                            fab::ui::redraw_now(cx, &self.ui, &[ids!(tool_overlay), ids!(viewport)]);
+                        }
+                    }
+                }
                 follow |= shows_workspace(a);
             }
             follow |= action.downcast_ref::<fab::print::PrintAction>().is_some_and(|a|
@@ -7886,6 +8114,16 @@ impl MatchEvent for App {
             if let Some(FileDialogAction::SaveFileSelected { id, path }) = action.downcast_ref::<FileDialogAction>() {
                 if *id == live_id!(fab_save_as) {
                     self.model_command("save", &[("path", json::s(path.to_string_lossy()))], false);
+                }
+                if *id == live_id!(fab_export_exr) {
+                    let mut p = path.clone();
+                    if p.extension().is_none() { p.set_extension("exr"); }
+                    cx.action(ShellAction::ExportRenderToPath { path: p, exr: true });
+                }
+                if *id == live_id!(fab_export_png) {
+                    let mut p = path.clone();
+                    if p.extension().is_none() { p.set_extension("png"); }
+                    cx.action(ShellAction::ExportRenderToPath { path: p, exr: false });
                 }
             }
             if let Some(FileDialogAction::FileSelected { id, paths }) = action.downcast_ref::<FileDialogAction>() {
@@ -7913,6 +8151,21 @@ impl MatchEvent for App {
                     for path in paths {
                         self.colour_picture(path.clone());
                         changed = true;
+                    }
+                }
+                if *id == live_id!(fab_load_hdri_exr) {
+                    if let Some(path) = paths.first() {
+                        match fab::api::load_environment_exr(path) {
+                            Ok(light) => {
+                                cx.action(ShellAction::SetCustomEnvironmentExr {
+                                    path: path.to_string_lossy().into_owned(),
+                                    light,
+                                });
+                            }
+                            Err(err) => {
+                                log!("fab load EXR HDRI failed: {err}");
+                            }
+                        }
                     }
                 }
                 if *id == live_id!(fab_load_matcap) {
@@ -7972,6 +8225,11 @@ impl MatchEvent for App {
             }
             if let Some(e) = action.downcast_ref::<img2mesh::Img2MeshEvent>() {
                 self.img2mesh_event(cx, e);
+            }
+            if let Some(a) = action.downcast_ref::<fab::api::PoseAction>() {
+                if self.pose.apply(a, &mut self.state) {
+                    fab::ui::redraw(cx, &[ids!(viewport), ids!(pose_tool), ids!(pose_bar), ids!(tab_viewport)]);
+                }
             }
             if let Some(a) = action.downcast_ref::<fab::api::MechAction>() {
                 // the closed box's play, pause, speed and Listen go to its board
@@ -8086,6 +8344,9 @@ impl MatchEvent for App {
             }
             if let Some(a) = action.downcast_ref::<StageAction>() {
                 fab::ui::stage::apply(&mut self.state, a);
+                if matches!(a, StageAction::Gizmo(_)) {
+                    self.state.picks.sequential = false;
+                }
                 if matches!(a, StageAction::Gizmo(m) if *m != GizmoMode::Shape) {
                     if self.round.as_ref().is_some_and(round::RoundCmd::is_passive) {
                         self.round_end(cx);
@@ -8606,14 +8867,22 @@ impl MatchEvent for App {
                 host.auto_arrange(want_auto);
             }
         }
-        // Field parts have meshes only while the view shows meshes, or a pane path-traces the
-        // plate: the tracer takes triangles alone, so without them a field part (a vase, a
-        // lattice) is missing from the shot.
-        let meshes = self.state.view.look == fab::api::PartLook::Mesh || self.state.any_traced();
+        // Field parts have meshes while the view shows meshes, a surface analysis heatmap is active,
+        // or a pane path-traces the plate: all three require per-triangle mesh geometry.
+        let overlay = self.state.print.overlay;
+        let meshes = self.state.view.look == fab::api::PartLook::Mesh
+            || self.state.any_traced()
+            || overlay != fab_printability::SurfaceOverlay::None;
         if meshes != self.meshing_fields {
             if let Some(host) = &mut self.host {
                 self.meshing_fields = meshes;
                 host.mesh_fields(meshes);
+            }
+        }
+        if overlay != self.shown_overlay {
+            if let Some(host) = &mut self.host {
+                self.shown_overlay = overlay;
+                host.overlay(overlay);
             }
         }
         // Exact parts refine as the view closes in, a level at a time, off the UI thread.
@@ -9818,6 +10087,46 @@ fn the_colour_mode_tool_sets_and_reads_the_viewport() {
 }
 
 impl App {
+    fn pose_tool_answer(&mut self, cx: &mut Cx, args: &Value) -> chat::Answer {
+        self.pose.sync(self.plate.as_ref(), &mut self.state);
+        if !self.state.pose.has_joints() {
+            return chat::Answer {
+                ok: true,
+                text: r#"{check: @not_checked, why: "no object has joints: m.hinge, m.ball, m.slider, m.bearing, m.chain", joints: []}"#.into(),
+                images: Vec::new(),
+            };
+        }
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("info");
+        let res: Result<(Option<(String, makepad_csg_mech::kinematics::IkResult)>, bool), String> = match action {
+            "info" => Ok((None, false)),
+            "reset" => {
+                self.pose.apply(&fab::api::PoseAction::ResetAll, &mut self.state);
+                Ok((None, true))
+            }
+            "set" => fab_ai::mech::parse_pose_joints(args)
+                .and_then(|pairs| self.pose.set_joints_by_name(&pairs, &mut self.state))
+                .map(|_| (None, true)),
+            "ik" => fab_ai::mech::parse_pose_ik(args)
+                .and_then(|(part, target, pins)| self.pose.solve_ik_by_name(&part, target, &pins, &mut self.state))
+                .map(|r| (Some(r), true)),
+            other => Err(format!("action is info, set, ik or reset, not '{other}'")),
+        };
+        match res {
+            Ok((ik_res, changed)) => {
+                if changed {
+                    fab::ui::redraw(cx, &[ids!(viewport), ids!(pose_tool), ids!(pose_bar), ids!(tab_viewport)]);
+                }
+                let (Some(rig), Some(st)) = (self.pose.rig(), self.pose.pose_state()) else {
+                    return chat::Answer { ok: false, text: r#"{error: "pose state unavailable"}"#.into(), images: Vec::new() };
+                };
+                let ik_ref = ik_res.as_ref().map(|(n, r)| (n.as_str(), r));
+                let val = fab_ai::mech::pose_value(rig, st, ik_ref);
+                chat::Answer { ok: true, text: fab_ai::out::text(&val), images: Vec::new() }
+            }
+            Err(why) => chat::Answer { ok: false, text: format!("{{error: {}}}", fab_ai::out::quote(&why)), images: Vec::new() },
+        }
+    }
+
     fn dispatch_tool(&mut self, cx: &mut Cx, id: u64, tool: &str, args: Value) {
         let tool = chat::short_tool(tool).to_string();
         if matches!(tool.as_str(), "journal_list" | "journal_read" | "journal_copy" | "journal_replay") {
@@ -9906,6 +10215,12 @@ impl App {
                 }
                 &self.state
             });
+            self.calls.finish(id, answer);
+            return;
+        }
+        if tool == "pose" {
+            self.calls.pending.insert(id, tool);
+            let answer = self.pose_tool_answer(cx, &args);
             self.calls.finish(id, answer);
             return;
         }

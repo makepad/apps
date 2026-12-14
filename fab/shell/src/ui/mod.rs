@@ -7,6 +7,7 @@
 pub mod about;
 pub mod ai_panel;
 pub mod analysis_panel;
+pub mod analysis_side;
 pub mod arm;
 pub mod scan;
 pub mod busy;
@@ -92,6 +93,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
     scan::script_mod(vm);
     force::script_mod(vm);
     mech_actions::script_mod(vm);
+    analysis_side::script_mod(vm);
     progress_card::script_mod(vm);
     view_pie::script_mod(vm);
     stage::script_mod(vm);

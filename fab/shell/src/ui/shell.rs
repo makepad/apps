@@ -16,6 +16,7 @@ use crate::api::*;
 use crate::print::trays::DrawFabChip;
 use crate::ui::review_strip::{ReviewNext, ReviewStrip};
 use fab_elec_view::snapshot::{ElecLive, ProposalId, ProposalView};
+use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use crate::ui::device3d::FabDevice3d;
 use crate::ui::keymap::{self, ShortcutId as Key};
@@ -756,7 +757,88 @@ const RECORDER_H: f64 = 55.0;
 const AREA_MENU: LiveId = live_id!(area_menu);
 /// The owner id of a tab bar's new-tab menu (the editors, by group).
 const ADD_MENU: LiveId = live_id!(area_add_menu);
+const VIEW_DESIGN: LiveId = live_id!(area_view_design);
+const VIEW_PRINT: LiveId = live_id!(area_view_print);
+const VIEW_ANALYSIS: LiveId = live_id!(area_view_analysis);
+const VIEW_PRODUCT: LiveId = live_id!(area_view_product);
 const TOOLS: LiveId = live_id!(area_tools);
+
+/// Top-level 3D viewport modes offered under "3D views" in the editor browser flyout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewportMenuMode {
+    Design,
+    Print,
+    Analysis,
+    Product,
+}
+
+impl ViewportMenuMode {
+    const ALL: [Self; 4] = [Self::Design, Self::Print, Self::Analysis, Self::Product];
+
+    fn id(self) -> LiveId {
+        match self {
+            Self::Design => VIEW_DESIGN,
+            Self::Print => VIEW_PRINT,
+            Self::Analysis => VIEW_ANALYSIS,
+            Self::Product => VIEW_PRODUCT,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Design => "Design",
+            Self::Print => "Print",
+            Self::Analysis => "Analysis",
+            Self::Product => "Product",
+        }
+    }
+
+    fn of_id(id: LiveId) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.id() == id)
+    }
+
+    fn from_state(state: &AppState) -> Self {
+        if state.product_mode() {
+            Self::Product
+        } else if state.analysis_mode() {
+            Self::Analysis
+        } else if state.modeling() {
+            Self::Design
+        } else {
+            Self::Print
+        }
+    }
+
+    fn apply(self, cx: &mut Cx, state: Option<&AppState>) {
+        match self {
+            Self::Design => {
+                cx.action(ShellAction::SetModeling(true));
+                cx.action(ShellAction::SetPlateMode(PlateMode::Design));
+                if state.is_some_and(|s| s.print.test_mode) {
+                    cx.action(crate::print::PrintAction::TestMode(false));
+                }
+                if let Some(s) = state {
+                    if s.render_mode() == RenderMode::Slice {
+                        cx.action(ShellAction::SetRenderMode(s.normal_mode()));
+                    }
+                }
+            }
+            Self::Print => {
+                cx.action(ShellAction::SetModeling(false));
+                cx.action(ShellAction::SetPlateMode(PlateMode::Design));
+                if state.is_some_and(|s| s.print.test_mode) {
+                    cx.action(crate::print::PrintAction::TestMode(false));
+                }
+            }
+            Self::Analysis => {
+                cx.action(ShellAction::SetPlateMode(PlateMode::Analysis));
+            }
+            Self::Product => {
+                cx.action(ShellAction::SetPlateMode(PlateMode::Product));
+            }
+        }
+    }
+}
 const SPLIT_RIGHT: LiveId = live_id!(area_split_right);
 const SPLIT_DOWN: LiveId = live_id!(area_split_down);
 const MAXIMIZE: LiveId = live_id!(area_maximize);
@@ -1031,6 +1113,17 @@ pub struct FabShell {
     /// The area whose new-tab menu is open.
     #[rust]
     add_menu: Option<AreaId>,
+    /// Remembered top-level 3D mode (`Design`, `Print`, `Product`) per `Editor::Viewport` tab
+    /// instance, so opening multiple 3D tabs in different modes preserves each tab's mode.
+    #[rust]
+    viewport_modes: HashMap<Instance, ViewportMenuMode>,
+    /// Mode queued for a 3D tab being added or switched into `area` until `show_workspace` binds it.
+    #[rust]
+    pending_viewport_mode: Option<(AreaId, ViewportMenuMode)>,
+    /// Last 3D viewport mode observed from `AppState`, used to keep toolbar switches synced into
+    /// the active 3D tab's remembered mode.
+    #[rust]
+    last_viewport_mode: Option<ViewportMenuMode>,
     /// The dock's shown editors changed since the state last heard ([`Self::publish_screen`]).
     #[rust]
     screen_stale: bool,
@@ -1448,26 +1541,10 @@ impl FabShell {
         }
     }
 
-    fn analysis_beside(&self, tree: &AreaTree) -> Option<Editor> {
-        if self.slice_shown {
-            Some(slice_beside(tree))
-        } else if self.force_shown {
-            Some(Editor::Slicer)
-        } else {
-            None
-        }
-    }
-
-    /// The modes' transient editor when no area holds Analysis: Analysis joins the parts (else
-    /// the plates, `slice_beside`) while the slice is on, or Slicer while Force is on, in front
-    /// from when its mode came on until another tab of its stack is pressed.
-    fn mode_extras(&self, tree: &AreaTree) -> Vec<(Editor, Editor, bool)> {
-        let mut out = Vec::new();
-        if let Some(beside) = self.analysis_beside(tree) {
-            let forward = tree.showing(beside).is_some_and(|area| self.extra_front.contains(&(area, Editor::Analysis)));
-            out.push((beside, Editor::Analysis, forward));
-        }
-        out
+    fn mode_extras(&self, _tree: &AreaTree) -> Vec<(Editor, Editor, bool)> {
+        // Printability analysis now lives inside the 3D view (`PlateMode::Analysis`), so no
+        // transient `Editor::Analysis` dock tab is injected behind other editors.
+        Vec::new()
     }
 
     fn open_analysis_section(&mut self, cx: &mut Cx, section: crate::ui::analysis_panel::AnalysisSection) {
@@ -1777,6 +1854,11 @@ impl FabShell {
             self.pressed_area = Some((def.id, area));
         }
         self.areas = Some(def.tree.clone());
+        if let Some((area, mode)) = self.pending_viewport_mode.take() {
+            if let Some(inst) = def.tree.instance(area).filter(|i| i.editor == Editor::Viewport) {
+                self.viewport_modes.insert(inst, mode);
+            }
+        }
         self.review_elec = self.shows_elec();
         let map = self.present_now(&def.tree, &[]);
         self.apply_layout(cx, map);
@@ -1830,6 +1912,7 @@ impl FabShell {
             bound.extend(stage.bound_plate().filter(|(i, _)| i.n > 0).map(|(i, pane)| (i.n, pane)));
         }
         bound.sort_unstable_by_key(|(n, _)| *n);
+        self.viewport_modes.retain(|inst, _| held.contains(inst));
         state.view.plate_instances = bound;
         // each later Plate view's link (to its source's pane, free while that is not bound) and
         // mode, as its instance keeps them (View › Underside view, View › Traced view)
@@ -2038,14 +2121,30 @@ impl FabShell {
         self.sync_focus(cx);
     }
 
+    fn active_viewport_instance(&self) -> Option<Instance> {
+        let tree = self.areas.as_ref()?;
+        if let Some((ws, area)) = self.focused_area {
+            if self.shown.is_some_and(|(cur_ws, _)| cur_ws == ws) {
+                if let Some(inst) = tree.instance(area).filter(|i| i.editor == Editor::Viewport) {
+                    return Some(inst);
+                }
+            }
+        }
+        tree.areas().into_iter().find_map(|(_, i)| (i.editor == Editor::Viewport).then_some(i))
+    }
+
     /// Show the offered editor groups in a foldable accordion under the nub. At a phone's width,
     /// where only this area shows, the first section is Areas here (each area by its front editor;
     /// a pick shows that one). O(editors + layout items + tabs + areas) per open.
-    fn open_area_menu(&mut self, cx: &mut Cx, tab: LiveId, anchor: Rect, _workspaces: Option<&Workspaces>) {
+    fn open_area_menu(&mut self, cx: &mut Cx, tab: LiveId, anchor: Rect, state: Option<&AppState>) {
         let Some(area) = self.area_of_shown_tab(tab) else { return };
         let Some(tree) = &self.areas else { return };
         let Some((tabs, selected)) = tree.stack_of(area) else { return };
         let front = tabs.get(selected).copied();
+        let cur_mode = state.map(ViewportMenuMode::from_state).or(self.last_viewport_mode).unwrap_or(ViewportMenuMode::Design);
+        let front_vp_mode = front
+            .filter(|i| i.editor == Editor::Viewport)
+            .map(|i| self.viewport_modes.get(&i).copied().unwrap_or(cur_mode));
         let (arm, scan) = self.experimental;
         let offered = |e: &Editor| match e.family() {
             Some(Family::Arm) => arm,
@@ -2058,9 +2157,16 @@ impl FabShell {
             columns.push(("Areas here".to_owned(), here));
         }
         columns.extend(MENU.iter().filter_map(|(heading, editors)| {
-            let rows: Vec<_> = editors.iter().filter(|e| offered(e))
-                .map(|e| MenuItem::new(e.tab(), e.title()).current(front.is_some_and(|i| i.editor == *e)))
-                .collect();
+            let rows: Vec<_> = if *heading == "3D views" {
+                ViewportMenuMode::ALL
+                    .into_iter()
+                    .map(|m| MenuItem::new(m.id(), m.title()).current(front_vp_mode == Some(m)))
+                    .collect()
+            } else {
+                editors.iter().filter(|e| offered(e))
+                    .map(|e| MenuItem::new(e.tab(), e.title()).current(front.is_some_and(|i| i.editor == *e)))
+                    .collect()
+            };
             (!rows.is_empty()).then(|| ((*heading).to_owned(), rows))
         }));
         self.area_menu = Some(area);
@@ -2068,11 +2174,18 @@ impl FabShell {
     }
 
     /// A tab bar's new-tab menu: every editor the area menu offers, organized in a foldable accordion;
-    /// those the area holds are marked (picking one brings it forward).
-    fn open_add_menu(&mut self, cx: &mut Cx, tab: LiveId, anchor: Rect) {
+    /// those the area holds are marked (picking one brings it forward, or opens a 3D tab in that mode).
+    fn open_add_menu(&mut self, cx: &mut Cx, tab: LiveId, anchor: Rect, state: Option<&AppState>) {
         let Some(area) = self.area_of_shown_tab(tab) else { return };
         let Some(tree) = &self.areas else { return };
         let Some((tabs, _)) = tree.stack_of(area) else { return };
+        let cur_mode = state.map(ViewportMenuMode::from_state).or(self.last_viewport_mode).unwrap_or(ViewportMenuMode::Design);
+        let has_vp_mode = |m: ViewportMenuMode| {
+            tabs.iter().any(|i| {
+                i.editor == Editor::Viewport
+                    && self.viewport_modes.get(i).copied().unwrap_or(cur_mode) == m
+            })
+        };
         let (arm, scan) = self.experimental;
         let offered = |e: &Editor| match e.family() {
             Some(Family::Arm) => arm,
@@ -2080,9 +2193,16 @@ impl FabShell {
             _ => true,
         };
         let columns: Vec<(String, Vec<MenuItem>)> = MENU.iter().filter_map(|(heading, editors)| {
-            let rows: Vec<_> = editors.iter().filter(|e| offered(e))
-                .map(|e| MenuItem::new(e.tab(), e.title()).current(tabs.iter().any(|i| i.editor == *e)))
-                .collect();
+            let rows: Vec<_> = if *heading == "3D views" {
+                ViewportMenuMode::ALL
+                    .into_iter()
+                    .map(|m| MenuItem::new(m.id(), m.title()).current(has_vp_mode(m)))
+                    .collect()
+            } else {
+                editors.iter().filter(|e| offered(e))
+                    .map(|e| MenuItem::new(e.tab(), e.title()).current(tabs.iter().any(|i| i.editor == *e)))
+                    .collect()
+            };
             (!rows.is_empty()).then(|| ((*heading).to_owned(), rows))
         }).collect();
         self.add_menu = Some(area);
@@ -2090,7 +2210,7 @@ impl FabShell {
     }
 
     /// A row of an area menu picked.
-    fn area_menu_picked(&mut self, cx: &mut Cx, id: LiveId, workspaces: Option<&Workspaces>) {
+    fn area_menu_picked(&mut self, cx: &mut Cx, id: LiveId, state: Option<&AppState>) {
         let Some(area) = self.area_menu.take() else { return };
         if let (Ok(here), Some((ws, _))) = (u32::try_from(id.0 ^ HERE_ROW), self.shown) {
             // a phone's Areas here: that area is the one in use
@@ -2103,11 +2223,30 @@ impl FabShell {
         let Some(tree) = &self.areas else { return };
         let front = tree.instance(area);
         if id == TOOLS {
+            let workspaces = state.map(|s| &s.ui.workspaces);
             if let (Some(ws), Some(instance)) = (workspaces, front.filter(|i| i.editor.has_tools())) {
                 cx.action(ShellAction::EditWorkspaces(ListOp::Region {
                     instance, tools: Some(!ws.instance_state(instance).tools), left: None,
                 }));
             }
+            return;
+        }
+        if let Some(mode) = ViewportMenuMode::of_id(id) {
+            self.set_focused_area(cx, Some(area), false, true);
+            if let Some(inst) = front.filter(|i| i.editor == Editor::Viewport) {
+                self.viewport_modes.insert(inst, mode);
+                self.last_viewport_mode = Some(mode);
+                mode.apply(cx, state);
+                return;
+            }
+            let cur = state.map(ViewportMenuMode::from_state).or(self.last_viewport_mode);
+            if let (Some(cur), Some(active)) = (cur, self.active_viewport_instance()) {
+                self.viewport_modes.entry(active).or_insert(cur);
+            }
+            self.pending_viewport_mode = Some((area, mode));
+            self.last_viewport_mode = Some(mode);
+            cx.action(ShellAction::EditAreas(WorkspaceOp::SetEditor { area, editor: Editor::Viewport }));
+            mode.apply(cx, state);
             return;
         }
         let op = if let Some(editor) = Editor::all().find(|e| e.tab() == id) {
@@ -2137,6 +2276,29 @@ impl FabShell {
         cx.action(ShellAction::EditAreas(op));
     }
 
+    /// A row of a tab bar's new-tab menu picked.
+    fn add_menu_picked(&mut self, cx: &mut Cx, id: LiveId, state: Option<&AppState>) {
+        let Some(area) = self.add_menu.take() else { return };
+        if let Some(mode) = ViewportMenuMode::of_id(id) {
+            let cur = state.map(ViewportMenuMode::from_state).or(self.last_viewport_mode);
+            if let Some(cur) = cur {
+                if let Some(front) = self.areas.as_ref().and_then(|t| t.instance(area)).filter(|i| i.editor == Editor::Viewport) {
+                    self.viewport_modes.entry(front).or_insert(cur);
+                } else if let Some(active) = self.active_viewport_instance() {
+                    self.viewport_modes.entry(active).or_insert(cur);
+                }
+            }
+            self.set_focused_area(cx, Some(area), false, true);
+            self.pending_viewport_mode = Some((area, mode));
+            self.last_viewport_mode = Some(mode);
+            cx.action(ShellAction::EditAreas(WorkspaceOp::AddTab { area, editor: Editor::Viewport }));
+            mode.apply(cx, state);
+        } else if let Some(editor) = Editor::all().find(|e| e.tab() == id) {
+            self.set_focused_area(cx, Some(area), false, true);
+            cx.action(ShellAction::EditAreas(WorkspaceOp::AddTab { area, editor }));
+        }
+    }
+
     fn is_transient_tab(&self, tab: LiveId) -> bool {
         [Editor::Parts, Editor::Part, Editor::Analysis].into_iter().any(|e| e.tab() == tab)
             && self.areas.as_ref().is_some_and(|tree| !tree.any_instance(&|i| i.tab() == tab))
@@ -2144,7 +2306,7 @@ impl FabShell {
 
     /// A tab pressed: it is in front of its area (the tree keeps it, the file once the hand lets
     /// go); a mode's editor stays in front until another tab of its stack is pressed.
-    fn tab_pressed(&mut self, cx: &mut Cx, tab: LiveId) {
+    fn tab_pressed(&mut self, cx: &mut Cx, tab: LiveId, state: Option<&AppState>) {
         let prev_front = self.focused_tab().map(|(t, _)| t);
         if let Some(set) = self.set_of_tab(tab) {
             if let Some(DockItem::Tabs { tabs, selected, .. }) = self.layout.get_mut(&set) {
@@ -2155,15 +2317,29 @@ impl FabShell {
         }
         if let Some(area) = self.area_of_shown_tab(tab) {
             self.extra_front.retain(|(a, _)| *a != area);
+            let mut switched_vp_mode: Option<ViewportMenuMode> = None;
             if self.is_transient_tab(tab) {
                 if let Some(editor) = [Editor::Parts, Editor::Part, Editor::Analysis].into_iter().find(|e| e.tab() == tab) {
                     self.front_extra(area, editor);
                 }
             } else if let Some(tree) = &mut self.areas {
+                let prev_inst = tree.instance(area);
                 if let Some(instance) = tree.instance_of_tab(tab) {
+                    if instance.editor == Editor::Viewport && prev_inst != Some(instance) {
+                        if let Some(prev) = prev_inst.filter(|p| p.editor == Editor::Viewport) {
+                            if let Some(cur) = state.map(ViewportMenuMode::from_state).or(self.last_viewport_mode) {
+                                self.viewport_modes.entry(prev).or_insert(cur);
+                            }
+                        }
+                        switched_vp_mode = self.viewport_modes.get(&instance).copied();
+                    }
                     let op = WorkspaceOp::Select { area, instance };
                     if tree.apply(op).is_ok() { cx.action(ShellAction::EditAreas(op)); }
                 }
+            }
+            if let Some(mode) = switched_vp_mode {
+                self.last_viewport_mode = Some(mode);
+                mode.apply(cx, state);
             }
             if prev_front != Some(tab) {
                 cx.set_key_focus(Area::Empty);
@@ -2192,25 +2368,22 @@ impl FabShell {
 
     /// The areas' own actions: the area menus, a nub pressed, the controls header
     /// pressed, a sash moved, a tab pressed.
-    fn area_actions(&mut self, cx: &mut Cx, actions: &Actions, workspaces: Option<&Workspaces>) {
+    fn area_actions(&mut self, cx: &mut Cx, actions: &Actions, state: Option<&AppState>) {
         if let Some(id) = menu_picked(actions, AREA_MENU) {
-            self.area_menu_picked(cx, id, workspaces);
+            self.area_menu_picked(cx, id, state);
         }
         // a tab bar's new-tab menu: the editor picked opens as a new tab of that area
         if let Some(id) = menu_picked(actions, ADD_MENU) {
-            if let (Some(area), Some(editor)) = (self.add_menu.take(), Editor::all().find(|e| e.tab() == id)) {
-                self.set_focused_area(cx, Some(area), false, true);
-                cx.action(ShellAction::EditAreas(WorkspaceOp::AddTab { area, editor }));
-            }
+            self.add_menu_picked(cx, id, state);
         }
         let nubs = self.view.widget(cx, ids!(area_nubs));
         let pressed = nubs.borrow::<FabAreaNotches>().and_then(|n| n.pressed(cx, actions));
         if let Some((tab, chip)) = pressed {
-            self.open_area_menu(cx, tab, chip, workspaces);
+            self.open_area_menu(cx, tab, chip, state);
         }
         let added = nubs.borrow::<FabAreaNotches>().and_then(|n| n.add_pressed(cx, actions));
         if let Some((tab, button)) = added {
-            self.open_add_menu(cx, tab, button);
+            self.open_add_menu(cx, tab, button, state);
         }
         let max_toggled = nubs.borrow::<FabAreaNotches>().and_then(|n| n.max_clicked(cx, actions));
         if let Some(tab) = max_toggled {
@@ -2242,7 +2415,7 @@ impl FabShell {
                         }
                     }
                 }
-                DockAction::TabWasPressed(tab) => self.tab_pressed(cx, tab),
+                DockAction::TabWasPressed(tab) => self.tab_pressed(cx, tab, state),
                 DockAction::TabCloseWasPressed(tab) => {
                     if let Some((area, instance)) = self.areas.as_ref().and_then(|tree| {
                         tree.instances().into_iter().find(|(_, i)| i.tab() == tab)
@@ -2532,9 +2705,16 @@ impl FabShell {
     /// its Reveal puts it in. Part is the exception: only the placement sync puts it on screen
     /// (its sidebar or its transient tab), so it is never revealed into the saved tree.
     pub fn show_panel(&mut self, cx: &mut Cx, panel: Editor) {
+        if matches!(panel, Editor::Analysis | Editor::Strength) {
+            cx.action(ShellAction::SetPlateMode(PlateMode::Analysis));
+            cx.action(ShellAction::AnalysisSidebar(true));
+            if let Some(vp) = self.areas.as_ref().and_then(|t| t.showing(Editor::Viewport)) {
+                self.set_focused_area(cx, Some(vp), true, true);
+            }
+            return;
+        }
         let (panel, analysis_section) = match panel {
             Editor::Slice => (Editor::Analysis, Some(crate::ui::analysis_panel::AnalysisSection::Slice)),
-            Editor::Strength => (Editor::Analysis, Some(crate::ui::analysis_panel::AnalysisSection::Strength)),
             Editor::Force => (Editor::Analysis, Some(crate::ui::analysis_panel::AnalysisSection::Force)),
             Editor::Mechanics => (Editor::Analysis, Some(crate::ui::analysis_panel::AnalysisSection::Mechanics)),
             other => (other, None),
@@ -2563,7 +2743,7 @@ impl FabShell {
         if self.set_of_tab(panel.tab()).is_some() {
             self.view.dock(cx, ids!(main.dock)).select_tab(cx, panel.tab());
             self.screen_stale = true;
-            self.tab_pressed(cx, panel.tab());
+            self.tab_pressed(cx, panel.tab(), None);
             return;
         }
         if matches!(panel, Editor::Parts | Editor::Part) { return; }
@@ -3017,7 +3197,7 @@ impl Widget for FabShell {
             }
             let state = scope.data.get::<AppState>();
             let workspaces = state.map(|s| &s.ui.workspaces);
-            self.area_actions(cx, actions, workspaces);
+            self.area_actions(cx, actions, state);
             self.outside_edits(cx, state, actions);
             for a in actions.iter().filter_map(|a| a.downcast_ref::<ShowPanel>()) {
                 self.show_panel(cx, a.0);
@@ -3197,6 +3377,15 @@ impl Widget for FabShell {
             }
             if self.shown != Some((current.id, current.shape)) {
                 want_ws = Some(current.clone());
+            }
+            let cur_vp_mode = ViewportMenuMode::from_state(state);
+            if self.last_viewport_mode != Some(cur_vp_mode) {
+                self.last_viewport_mode = Some(cur_vp_mode);
+                if want_ws.is_none() && self.pending_viewport_mode.is_none() {
+                    if let Some(inst) = self.active_viewport_instance() {
+                        self.viewport_modes.insert(inst, cur_vp_mode);
+                    }
+                }
             }
         }
         let width = cx.peek_walk_turtle(walk).size.x;

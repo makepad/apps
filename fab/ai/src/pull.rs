@@ -306,4 +306,113 @@ impl Session {
         }
         self.commit(TOOL, plan.template.changes(by))
     }
+
+    /// Face extrude plan for the direct-manipulation Face Gizmo: on flat faces always adds a
+    /// crisp `m.brep.pull(sid, {face: <name>, by: ...})` boss/pocket step from the exact trimmed
+    /// face outline (even on beveled/filleted sketch extrusions), falling back to `pull_plan`
+    /// for curved faces (such as a cylinder wall or sphere).
+    pub fn extrude_face_plan(&mut self, ids: &[String]) -> Result<Plan, String> {
+        let picks = self.chosen_picks(ids)?;
+        let faces: Vec<_> = picks.iter().filter(|p| p.kind == Kind::Face).collect();
+        let p = *faces.last().ok_or(NOTHING)?;
+        let Some(Named::Face(name)) = &p.named else { return Err(NOTHING.into()) };
+        let b = self.exact_body(&p.on)?.ok_or_else(|| format!("`{}` is not an exact part: extrude takes an exact part's face", p.on))?;
+        let params = self.params()?;
+        let (inst, k) = self.build_on(&faces)?;
+        let program = &inst.script.program;
+        let step = &program.solids[k];
+        if !step.named || step.call.is_some() {
+            return self.pull_plan(ids);
+        }
+        let mut own = Own::new(program, b);
+        let (face_id, name) = own.face(name, p.at.map(|(q, _)| q))?;
+        let b = &own.body;
+        let face = b.faces.iter().find(|f| f.id == face_id).expect("own.face found it");
+        if face.normal.is_none() {
+            return self.pull_plan(ids);
+        }
+        let mut plan = Self::pull_step(p, &name, face, inst, step, &params)?;
+        if !own.hoists.is_empty() {
+            plan.template.writes = Writes::Hoisted {
+                hoists: own.hoists.clone(),
+                then: Box::new(plan.template.writes),
+            };
+        }
+        Ok(plan)
+    }
+
+    /// Build model changes applying `m.brep.transform_face` (direct B-rep move, tilt, or scale
+    /// with tangent blend following) on the picked face of an exact body, in the part's model frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transform_face_changes(
+        &mut self,
+        ids: &[String],
+        translate: [f64; 3],
+        origin: [f64; 3],
+        axis: [f64; 3],
+        angle_deg: f64,
+        scale: [f64; 2],
+        u: [f64; 3],
+        v: [f64; 3],
+    ) -> Result<Vec<fab_model::Change>, String> {
+        let picks = self.chosen_picks(ids)?;
+        let faces: Vec<_> = picks.iter().filter(|p| p.kind == Kind::Face).collect();
+        let p = *faces.last().ok_or(NOTHING)?;
+        let Some(Named::Face(name)) = &p.named else { return Err(NOTHING.into()) };
+        let b = self.exact_body(&p.on)?.ok_or_else(|| format!("`{}` is not an exact part", p.on))?;
+        let (inst, k) = self.build_on(&faces)?;
+        let program = &inst.script.program;
+        let step = &program.solids[k];
+        if !step.named || step.call.is_some() {
+            return Err(format!("`{}` has no top-level `let` binding to transform `{name}`", step.id));
+        }
+        let mut own = Own::new(program, b);
+        let (_face_id, resolved_name) = own.face(name, p.at.map(|(q, _)| q))?;
+        let sid = step.id.clone();
+        let file = inst.script.file.clone();
+
+        let fmt_mm = |val: f64| -> String {
+            let r = (val * 1000.0).round() / 1000.0;
+            if r.abs() < 1e-6 {
+                "0".to_string()
+            } else {
+                format!("{}mm", trim_dec(r))
+            }
+        };
+        let fmt_num = |val: f64| -> String {
+            let r = (val * 1_000_000.0).round() / 1_000_000.0;
+            if r.abs() < 1e-9 {
+                "0".to_string()
+            } else {
+                trim_dec(r)
+            }
+        };
+        let fmt_pt = |pt: [f64; 3]| format!("[{}, {}, {}]", fmt_mm(pt[0]), fmt_mm(pt[1]), fmt_mm(pt[2]));
+        let fmt_dir = |d: [f64; 3]| format!("[{}, {}, {}]", fmt_num(d[0]), fmt_num(d[1]), fmt_num(d[2]));
+
+        let mut fields = vec![format!("face: {resolved_name}")];
+        if translate.iter().any(|c| c.abs() > 1e-4) {
+            fields.push(format!("translate: {}", fmt_pt(translate)));
+        }
+        fields.push(format!("origin: {}", fmt_pt(origin)));
+        if angle_deg.abs() > 1e-4 {
+            fields.push(format!("axis: {}", fmt_dir(axis)));
+            fields.push(format!("angle: {}deg", fmt_num((angle_deg * 1000.0).round() / 1000.0)));
+        }
+        if (scale[0] - 1.0).abs() > 1e-4 || (scale[1] - 1.0).abs() > 1e-4 {
+            fields.push(format!("scale: [{}, {}]", fmt_num(scale[0]), fmt_num(scale[1])));
+            fields.push(format!("u: {}", fmt_dir(u)));
+            fields.push(format!("v: {}", fmt_dir(v)));
+        }
+        let code = format!("m.brep.transform_face({sid}, {{{}}})", fields.join(" "));
+        let writes = own.writes(Writes::After { solid: sid, code });
+        let template = Template { file, kind: PKind::Length, writes };
+        Ok(template.changes(0.0))
+    }
+}
+
+fn trim_dec(v: f64) -> String {
+    let s = format!("{v:.6}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" || s.is_empty() { "0".to_string() } else { s.to_string() }
 }

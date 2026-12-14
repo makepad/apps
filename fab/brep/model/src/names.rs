@@ -140,6 +140,98 @@ pub fn classify(k: &Kernel, b: &mut Body, key: Key, op: &BrepOp) -> Result<Vec<N
         }
         _ => None,
     };
+    let sweep_roles: Option<BTreeMap<FaceId, Role>> = match op {
+        BrepOp::Sweep { path, .. } => {
+            let closed = path.len() >= 4 && {
+                let d = sub(path[0], path[path.len() - 1]);
+                dot(d, d) <= 1e-8
+            };
+            let tangents = crate::ops::sweep_end_tangents(path);
+            let mut roles: BTreeMap<FaceId, Role> = BTreeMap::new();
+            let mut start_cap: Option<FaceId> = None;
+            let mut side_faces: Vec<FaceId> = Vec::new();
+            for &f in &faces {
+                let (_, normal) = face_kind(k, b, f)?;
+                let cap = match (normal, tangents) {
+                    (Some(n), Some((t0, t1))) if !closed && path.len() >= 2 => {
+                        let p = p3(face_internal_point(k, b, f)?);
+                        let d_start = dot(sub(p, path[0]), t0).abs();
+                        let d_end = dot(sub(p, path[path.len() - 1]), t1).abs();
+                        if dot(n, t0) < -0.99 && d_start < 1e-2 {
+                            start_cap = Some(f);
+                            Some(Role::Named(Face::Start))
+                        } else if dot(n, t1) > 0.99 && d_end < 1e-2 {
+                            Some(Role::Named(Face::End))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(r) = cap {
+                    roles.insert(f, r);
+                } else {
+                    side_faces.push(f);
+                }
+            }
+            if side_faces.len() == 1 {
+                roles.insert(side_faces[0], Role::Side(0));
+            } else if side_faces.len() > 1 {
+                // Assign deterministic geometric Side(i) indices ordered around the start plane.
+                let origin = path.first().copied().unwrap_or([0.0; 3]);
+                let axis = tangents.map(|(t0, _)| t0).unwrap_or([0.0, 1.0, 0.0]);
+                let ref_up = if axis[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+                let cross = |a: [f64; 3], c: [f64; 3]| [a[1] * c[2] - a[2] * c[1], a[2] * c[0] - a[0] * c[2], a[0] * c[1] - a[1] * c[0]];
+                let u_raw = cross(ref_up, axis);
+                let u_len = dot(u_raw, u_raw).sqrt().max(1e-12);
+                let u_ax = [u_raw[0] / u_len, u_raw[1] / u_len, u_raw[2] / u_len];
+                let v_ax = cross(axis, u_ax);
+                // Prefer midpoint of each side's edge on the start cap so straight and curved
+                // sweeps order their side faces identically at the start profile.
+                let mut start_edge_mid: BTreeMap<FaceId, [f64; 3]> = BTreeMap::new();
+                if let Some(sc) = start_cap {
+                    for info in query::edges(k, b)? {
+                        if info.points.is_empty() {
+                            continue;
+                        }
+                        let efs = edge_faces(b, info.id)?;
+                        if efs.contains(&sc) {
+                            let mid = info.points[info.points.len() / 2];
+                            for ef in efs {
+                                if ef != sc {
+                                    start_edge_mid.entry(ef).or_insert(mid);
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut keyed: Vec<(FaceId, f64, f64)> = Vec::with_capacity(side_faces.len());
+                for f in side_faces {
+                    let pt = match start_edge_mid.get(&f) {
+                        Some(&m) => m,
+                        None => p3(face_internal_point(k, b, f)?),
+                    };
+                    let rel = sub(pt, origin);
+                    let du = dot(rel, u_ax);
+                    let dv = dot(rel, v_ax);
+                    keyed.push((f, dv.atan2(du), du.hypot(dv)));
+                }
+                keyed.sort_by(|a, c| {
+                    let da = (a.1 - c.1).abs();
+                    if da > 1e-4 {
+                        a.1.total_cmp(&c.1)
+                    } else {
+                        a.2.total_cmp(&c.2)
+                    }
+                });
+                for (i, (f, _, _)) in keyed.into_iter().enumerate() {
+                    roles.insert(f, Role::Side(i as u32));
+                }
+            }
+            Some(roles)
+        }
+        _ => None,
+    };
     let mut out = Vec::with_capacity(faces.len());
     for f in faces {
         let (_, normal) = face_kind(k, b, f)?;
@@ -177,17 +269,7 @@ pub fn classify(k: &Kernel, b: &mut Body, key: Key, op: &BrepOp) -> Result<Vec<N
                     _ => Some(Role::Named(Face::End)),
                 }
             }
-            BrepOp::Sweep { sketch, path, .. } => match normal {
-                Some(_) if !path.is_empty() => {
-                    let p = p3(face_internal_point(k, b, f)?);
-                    let (a, z) = (path[0], path[path.len() - 1]);
-                    Some(Role::Named(if dot(sub(p, a), sub(p, a)) < dot(sub(p, z), sub(p, z)) { Face::Start } else { Face::End }))
-                }
-                // A sweep's sides have names only where the sketch is one curve: which segment a
-                // side came from is not kept along a path.
-                None if sketch.shapes.len() == 1 => Some(Role::Side(0)),
-                _ => None,
-            },
+            BrepOp::Sweep { .. } => sweep_roles.as_ref().and_then(|m| m.get(&f).cloned()),
             BrepOp::Loft { .. } => {
                 let Some((w, has_explicit, sec_curves, curves_per_sec, face_edge_pts)) = loft_info.as_ref() else { continue };
                 let cap_role = if *has_explicit {

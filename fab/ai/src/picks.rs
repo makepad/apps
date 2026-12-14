@@ -28,6 +28,15 @@ pub const TOOL: &str = "select";
 
 /// How many pixels from the pointer a crease or an edge still counts as pointed at.
 const NEAR_PX: f64 = 6.0;
+/// Screen-space perpendicular reach (pixels) for picking a sharp edge on an exact body in Any mode.
+const EDGE_ANY_PX: f64 = 9.5;
+/// Screen-space perpendicular reach (pixels) for picking a sharp edge in explicit Edge / Chain mode.
+const EDGE_MODE_PX: f64 = 18.0;
+/// Screen-space perpendicular reach (pixels) for picking a corner vertex in Any mode (tighter than
+/// `EDGE_ANY_PX` so corners snap cleanly without stealing nearby edges).
+const VERTEX_ANY_PX: f64 = 7.0;
+/// Screen-space perpendicular reach (pixels) for picking a corner vertex in explicit Vertex mode.
+const VERTEX_MODE_PX: f64 = 20.0;
 /// How far the surface's normal turns within that distance at an edit's own edge (degrees).
 const EDGE_TURN: f64 = 30.0;
 /// The most values a description lists per solid.
@@ -465,6 +474,63 @@ pub(crate) fn polyline_distance(points: &[P3], p: P3) -> f64 {
         .fold(f64::MAX, f64::min)
 }
 
+/// Closest perpendicular distance from a 3D ray `o + t * d` (`|d| = 1`, `t > 0`) to a polyline,
+/// returning `(perp_dist, t_along_ray, closest_point_on_polyline)`.
+fn ray_to_polyline(o: P3, d: P3, points: &[P3]) -> Option<(f64, f64, P3)> {
+    let eval_pt = |q: P3| -> Option<(f64, f64, P3)> {
+        let pq = sub(q, o);
+        let t = dot(pq, d);
+        if t <= 0.0 {
+            return None;
+        }
+        let perp = sub(pq, [d[0] * t, d[1] * t, d[2] * t]);
+        Some((dot(perp, perp).sqrt(), t, q))
+    };
+    if let [only] = points {
+        return eval_pt(*only);
+    }
+    let mut best: Option<(f64, f64, P3)> = None;
+    for w in points.windows(2) {
+        let a = w[0];
+        let ab = sub(w[1], a);
+        let p0 = sub(a, o);
+        let p0_t = dot(p0, d);
+        let ab_t = dot(ab, d);
+        let p0_perp = sub(p0, [d[0] * p0_t, d[1] * p0_t, d[2] * p0_t]);
+        let ab_perp = sub(ab, [d[0] * ab_t, d[1] * ab_t, d[2] * ab_t]);
+        let ab_perp2 = dot(ab_perp, ab_perp);
+        let cand = if ab_perp2 > 1e-24 {
+            let u = (-dot(p0_perp, ab_perp) / ab_perp2).clamp(0.0, 1.0);
+            eval_pt(add_scaled(a, ab, u))
+        } else {
+            // Segment is parallel to the view ray: pick the nearer visible endpoint.
+            match (eval_pt(a), eval_pt(w[1])) {
+                (Some(ca), Some(cb)) => Some(if ca.1 <= cb.1 { ca } else { cb }),
+                (Some(c), None) | (None, Some(c)) => Some(c),
+                (None, None) => None,
+            }
+        };
+        if let Some(c) = cand {
+            if best.is_none_or(|b| c.0 < b.0 - 1e-9 || ((c.0 - b.0).abs() <= 1e-9 && c.1 < b.1)) {
+                best = Some(c);
+            }
+        }
+    }
+    best
+}
+
+/// Perpendicular distance from a 3D ray `o + t * d` (`|d| = 1`, `t > 0`) to point `q`, returning
+/// `(perp_dist, t_along_ray)`.
+fn ray_to_point(o: P3, d: P3, q: P3) -> Option<(f64, f64)> {
+    let pq = sub(q, o);
+    let t = dot(pq, d);
+    if t <= 0.0 {
+        return None;
+    }
+    let perp = sub(pq, [d[0] * t, d[1] * t, d[2] * t]);
+    Some((dot(perp, perp).sqrt(), t))
+}
+
 fn sub(a: P3, b: P3) -> P3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
@@ -882,7 +948,13 @@ impl Session {
         let Some(root) = self.part_field(hit.part) else {
             // an exact part: its faces and edges by their names
             if kind != Some(Kind::Spot) {
-                if let Some(w) = self.exact_want(&hit.object, &hit.object, hit.point, kind, tol)? {
+                let to_model = fab_model::weave::invert(&to_plate);
+                let ray_model = unit(xf_dir(&to_model, dir)).map(|d| {
+                    let o = xf_point(&to_model, from);
+                    let hit_t = dot(sub(hit.point, o), d);
+                    (o, d, hit_t)
+                });
+                if let Some(w) = self.exact_want(&hit.object, &hit.object, hit.point, ray_model, kind, tol)? {
                     return Ok(Some(w));
                 }
             }
@@ -947,11 +1019,13 @@ impl Session {
         Ok(b)
     }
 
-    /// On exact solid `on`, what model point `p` points at as `kind` asks (`None`:
-    /// as it lands: the edge within `tol` mm, else the face): a face or an edge by its names, its
-    /// chain, or the feature the face comes from. None when the part is not exact, or its faces
-    /// have no names (the pick is then a feature by its box).
-    fn exact_want(&mut self, object: &str, on: &str, p: P3, kind: Option<Kind>, tol: f64) -> Result<Option<Want>, String> {
+    /// On exact solid `on`, what model point `p` (and optional model-space view ray
+    /// `(origin, unit_dir, hit_t)`) points at as `kind` asks (`None`: as it lands: the edge within
+    /// reach, else the face): a face, edge, chain, corner vertex, or the feature the face comes
+    /// from. When `ray` is supplied, edges and vertices are tested by true perpendicular
+    /// screen-space ray distance rather than a 3D sphere around `p`, so oblique foreshortened
+    /// faces never prevent picking their sharp edges.
+    fn exact_want(&mut self, object: &str, on: &str, p: P3, ray: Option<(P3, P3, f64)>, kind: Option<Kind>, tol: f64) -> Result<Option<Want>, String> {
         let Some(b) = self.exact_body(on)? else { return Ok(None) };
         let edgy = matches!(kind, Some(Kind::Edge | Kind::Chain | Kind::Crease | Kind::Edges));
         let reach = if edgy { 3.0 * tol } else { tol };
@@ -969,18 +1043,57 @@ impl Session {
             let blends = e.faces.iter().filter(|&&f| is_blend_face(f)).count();
             Some((blends, pair))
         };
-        let chained = at.chain.len() > 1;
+        // Screen-space ray-perpendicular pick for sharp edges so tilted/oblique faces never hide
+        // their own edges behind 3D foreshortening.
+        let pixel_mm = (tol / NEAR_PX).max(1e-6);
+        let ray_edge = ray.and_then(|(o, d, hit_t)| {
+            let edge_reach = (if edgy { EDGE_MODE_PX } else { EDGE_ANY_PX }) * pixel_mm;
+            let on_face_slack = (edge_reach * 5.0).max(5.0);
+            let other_slack = (edge_reach * 1.25).max(0.5);
+            b.edges
+                .iter()
+                .filter(|e| !e.smooth && edge_of(e.id).is_some())
+                .filter_map(|e| {
+                    let (perp, t_edge, q) = ray_to_polyline(o, d, &e.points)?;
+                    if perp > edge_reach {
+                        return None;
+                    }
+                    let on_hit_face = at.face.is_some_and(|fid| e.faces.contains(&fid));
+                    let depth_slack = if on_hit_face { on_face_slack } else { other_slack };
+                    if t_edge > hit_t + depth_slack {
+                        return None;
+                    }
+                    Some((e.id, perp, t_edge, q))
+                })
+                .min_by(|a, c| a.1.total_cmp(&c.1).then_with(|| a.2.total_cmp(&c.2)))
+        });
+        let (picked_edge_id, edge_chain, edge_at) = if let Some((eid, _, _, q)) = ray_edge {
+            if at.edge == Some(eid) {
+                (Some(eid), at.chain.clone(), q)
+            } else {
+                let chain = self
+                    .eval
+                    .object_exact_at(on, q, 1e-2)?
+                    .map(|a| a.chain)
+                    .filter(|c| c.contains(&eid))
+                    .unwrap_or_else(|| vec![eid]);
+                (Some(eid), chain, q)
+            }
+        } else {
+            (at.edge, at.chain.clone(), p)
+        };
+        let chained = edge_chain.len() > 1;
         let edge = if chained {
             // Canonical anchor for the chain: prefer non-blend faces (so clicking either the
             // straight edge or its beveled continuation yields the same clean selector,
             // deduplicates Shift-clicks, and supplies planar face normals for drag gizmos).
-            at.chain
+            edge_chain
                 .iter()
                 .filter_map(|&id| edge_of(id))
                 .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
                 .map(|(_, pair)| pair)
         } else {
-            at.edge.and_then(|id| edge_of(id)).map(|(_, pair)| pair)
+            picked_edge_id.and_then(|id| edge_of(id)).map(|(_, pair)| pair)
         };
         let edge_kind = if chained { Kind::Chain } else { Kind::Edge };
         let hit_bevel_face = at.face.filter(|&fid| {
@@ -988,9 +1101,35 @@ impl Session {
                 .is_some_and(|(_, sid)| self.existing_bevel_for_solid(on, &sid).is_some())
         });
         let prefer_bevel_face = hit_bevel_face.is_some_and(|fid| {
-            edge.is_none() || at.edge.is_some_and(|eid| is_bevel_face_own_edge(&b, eid, fid))
+            edge.is_none() || picked_edge_id.is_some_and(|eid| is_bevel_face_own_edge(&b, eid, fid))
         });
-        let want = |kind: Kind, named: Named| Some(Want { kind, on: on.to_string(), solids: vec![object.to_string()], at: Some(p), named: Some(named) });
+        let want = |kind: Kind, named: Named| {
+            let at_pt = if matches!(kind, Kind::Edge | Kind::Chain) { edge_at } else { p };
+            Some(Want { kind, on: on.to_string(), solids: vec![object.to_string()], at: Some(at_pt), named: Some(named) })
+        };
+        let nearest_vertex = |v_px: f64, v_sphere: f64| {
+            let verts = inspect::exact_vertices(&b);
+            let best = if let Some((o, d, hit_t)) = ray {
+                let v_reach = v_px * pixel_mm;
+                let v_slack = (v_reach * 3.0).max(3.0);
+                verts
+                    .iter()
+                    .filter_map(|v| {
+                        let (perp, t_v) = ray_to_point(o, d, v.at)?;
+                        (perp <= v_reach && t_v <= hit_t + v_slack).then_some((v, perp))
+                    })
+                    .min_by(|a, c| a.1.total_cmp(&c.1))
+            } else {
+                verts
+                    .iter()
+                    .filter_map(|v| {
+                        let d = dot(sub(v.at, p), sub(v.at, p)).sqrt();
+                        (d <= v_sphere).then_some((v, d))
+                    })
+                    .min_by(|a, c| a.1.total_cmp(&c.1))
+            };
+            best.and_then(|(v, _)| inspect::vertex_faces(&b, v).map(|fs| (v.at, fs)))
+        };
         Ok(match kind {
             Some(Kind::Body) => None,
             Some(Kind::Edit | Kind::Feature) => at.face.and_then(|f| exact_feature(&b, f, on)).map(|f| Want { kind: Kind::Feature, on: on.to_string(), solids: vec![f], at: Some(p), named: None }),
@@ -1006,16 +1145,7 @@ impl Session {
                 if hit_corner_bevel {
                     face.and_then(|f| want(Kind::Face, Named::Face(f)))
                 } else {
-                    let v_reach = 4.0 * tol;
-                    let verts = inspect::exact_vertices(&b);
-                    let best = verts
-                        .iter()
-                        .filter_map(|v| {
-                            let d = dot(sub(v.at, p), sub(v.at, p)).sqrt();
-                            (d <= v_reach).then_some((v, d))
-                        })
-                        .min_by(|a, c| a.1.total_cmp(&c.1));
-                    match best.and_then(|(v, _)| inspect::vertex_faces(&b, v).map(|fs| (v.at, fs))) {
+                    match nearest_vertex(VERTEX_MODE_PX, 4.0 * tol) {
                         Some((vat, fs)) => Some(Want {
                             kind: Kind::Vertex,
                             on: on.to_string(),
@@ -1045,7 +1175,15 @@ impl Session {
                         .iter()
                         .filter(|e| e.smooth)
                         .filter_map(|e| {
-                            let d = polyline_distance(&e.points, p);
+                            let d = if let Some((o, d_ray, hit_t)) = ray {
+                                let (perp, t_e, _) = ray_to_polyline(o, d_ray, &e.points)?;
+                                if t_e > hit_t + (reach * 2.0).max(2.0) {
+                                    return None;
+                                }
+                                perp
+                            } else {
+                                polyline_distance(&e.points, p)
+                            };
                             if d > reach {
                                 return None;
                             }
@@ -1067,10 +1205,22 @@ impl Session {
                 if prefer_bevel_face {
                     face.and_then(|f| want(Kind::Face, Named::Face(f)))
                 } else {
-                    match (edge, face) {
-                        (Some(pair), _) => want(edge_kind, Named::Edge(pair)),
-                        (None, Some(f)) => want(Kind::Face, Named::Face(f)),
-                        _ => None,
+                    // Check sharp corner vertices first (tighter reach than explicit Vertex mode
+                    // and edges so corners snap cleanly without stealing nearby edges).
+                    if let Some((vat, fs)) = nearest_vertex(VERTEX_ANY_PX, 1.8 * tol) {
+                        Some(Want {
+                            kind: Kind::Vertex,
+                            on: on.to_string(),
+                            solids: vec![object.to_string()],
+                            at: Some(vat),
+                            named: Some(Named::Vertex(fs)),
+                        })
+                    } else {
+                        match (edge, face) {
+                            (Some(pair), _) => want(edge_kind, Named::Edge(pair)),
+                            (None, Some(f)) => want(Kind::Face, Named::Face(f)),
+                            _ => None,
+                        }
                     }
                 }
             }
@@ -1393,7 +1543,7 @@ impl Session {
                 if matches!(kind, Kind::Face | Kind::Edge | Kind::Chain | Kind::Vertex) || (!view_row && at.is_some() && v.get("on").is_some() && matches!(kind, Kind::Feature | Kind::Edit)) {
                     let p = at.ok_or("a face, edge, chain or vertex is named by 'select' (as fab.exact writes it), or pointed at with 'at'")?;
                     // a point the AI names has no pixel: an edge within a millimetre
-                    return self.exact_want(&first.object, &on, p, Some(kind), 1.0 / 3.0)?.ok_or_else(|| format!("`{}` is not an exact part with named faces: pick a feature or a spot", short(&on)));
+                    return self.exact_want(&first.object, &on, p, None, Some(kind), 1.0 / 3.0)?.ok_or_else(|| format!("`{}` is not an exact part with named faces: pick a feature or a spot", short(&on)));
                 }
                 Ok(Want { kind, on, solids, at, named: None })
             }
@@ -1643,7 +1793,15 @@ impl Session {
         let kind = Kind::parse(filter);
         let w = match kind {
             Some(k @ (Kind::Body | Kind::Spot)) => Some(want(k)),
-            _ => self.exact_want(&hit.object, &on, hit.at, kind, tol)?,
+            _ => {
+                let dir_len = dot(hit.dir, hit.dir).sqrt();
+                let ray_model = unit(hit.dir).map(|d| {
+                    let hit_t = hit.depth * dir_len;
+                    let o = add_scaled(hit.at, d, -hit_t);
+                    (o, d, hit_t)
+                });
+                self.exact_want(&hit.object, &on, hit.at, ray_model, kind, tol)?
+            }
         };
         self.point_result(w, gesture, Some(hit.normal), false)
     }

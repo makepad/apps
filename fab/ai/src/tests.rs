@@ -3639,7 +3639,7 @@ fn sketch_extrude_bidirectional_edge_bevel_and_preservation() {
             bottom: 0.0,
             top_chamfer: false,
             bottom_chamfer: false,
-            taper: 1.0,
+            taper: [1.0, 1.0],
             twist: 0.0,
         },
     });
@@ -3743,7 +3743,7 @@ fn edge_pick_includes_beveled_continuation_for_fillet_and_chamfer() {
                 bottom,
                 top_chamfer,
                 bottom_chamfer: false,
-                taper: 1.0,
+                taper: [1.0, 1.0],
                 twist: 0.0,
             },
         });
@@ -3849,7 +3849,7 @@ fn beveled_edge_chain_overflow_refuses_fast_with_fit_hint() {
                 bottom,
                 top_chamfer: false,
                 bottom_chamfer: false,
-                taper: 1.0,
+                taper: [1.0, 1.0],
                 twist: 0.0,
             },
         });
@@ -3913,7 +3913,7 @@ fn beveled_edges_can_be_reselected_and_reedited_in_edge_and_any_modes() {
             bottom: 0.0,
             top_chamfer: false,
             bottom_chamfer: false,
-            taper: 1.0,
+            taper: [1.0, 1.0],
             twist: 0.0,
         },
     });
@@ -4368,4 +4368,363 @@ fn vertex_pick_bevel_and_reedit_flow() {
     assert!(src_ch.contains("m.brep.chamfer(block_box, 4mm, {vertices:"), "switched to chamfer:\n{src_ch}");
     let body_ch = s.exact_body(&obj_id).unwrap().unwrap();
     assert_eq!(body_ch.faces.len(), 8, "2 chamfered corners -> 8 faces");
+}
+
+#[test]
+fn any_pick_resolves_vertex_edge_and_face() {
+    use crate::picks::{Gesture, Kind, ViewHit, ViewPick};
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+    s.rebuild().unwrap();
+    let h = head(&s);
+    let source = format!("{PRELUDE}let block = m.brep.box({{size: [20mm 20mm 20mm]}})\nobject(block)\n");
+    tool_ok(&mut s, "script", &[("request_id", "ap"), ("expected", &h), ("script", "anypick.cad.splash"), ("source", &source)]);
+    let obj_id = s
+        .last
+        .as_ref()
+        .unwrap()
+        .plate
+        .parts
+        .iter()
+        .find(|p| p.object.starts_with("anypick/"))
+        .map(|p| p.object.clone())
+        .unwrap();
+    let hit_at = |at: [f64; 3]| ViewHit {
+        object: obj_id.clone(),
+        on: obj_id.clone(),
+        at,
+        normal: [0.0, 1.0, 0.0],
+        dir: [0.0, -1.0, 0.0],
+        depth: 100.0,
+        pixel: 0.2,
+    };
+
+    // 1. Hover + click near corner [10, 10, 10] resolves Vertex with snapped vertex_at.
+    let hv = s.view_pick(ViewPick::Point { hit: Some(hit_at([9.6, 10.0, 9.6])), kind: "any".into(), gesture: Gesture::Hover });
+    assert!(hv.ok && hv.text.contains("kind: \"vertex\"") && hv.text.contains("vertex_at"), "expected vertex hover: {}", hv.text);
+    let cv = s.view_pick(ViewPick::Point { hit: Some(hit_at([9.6, 10.0, 9.6])), kind: "any".into(), gesture: Gesture::Click { add: false } });
+    assert!(cv.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Vertex, "expected vertex pick: {}", cv.text);
+
+    // 2. Hover + click along top-front edge midpoint [0, 10, 10] resolves Edge.
+    let he = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "any".into(), gesture: Gesture::Hover });
+    assert!(he.ok && he.text.contains("kind: \"edge\""), "expected edge hover: {}", he.text);
+    let ce = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "any".into(), gesture: Gesture::Click { add: false } });
+    assert!(ce.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Edge, "expected edge pick: {}", ce.text);
+
+    // 3. Hover + click on top face interior [0, 10, 0] resolves Face.
+    let hf = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "any".into(), gesture: Gesture::Hover });
+    assert!(hf.ok && hf.text.contains("kind: \"face\""), "expected face hover: {}", hf.text);
+    let cf = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "any".into(), gesture: Gesture::Click { add: false } });
+    assert!(cf.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Face, "expected face pick: {}", cf.text);
+
+    // 4. Oblique view grazing a side face near a sharp vertical edge still picks that single edge
+    //    (even when 3D distance along the tilted face exceeds the 6px 3D sphere!), and Shift-clicking
+    //    a second edge adds it for multi-edge beveling.
+    let oblique_dir = [-0.25_f64, 0.0, -0.968_f64];
+    let hit_oblique_e1 = ViewHit {
+        object: obj_id.clone(),
+        on: obj_id.clone(),
+        at: [10.0, 5.0, 8.6], // 1.4 mm back from front vertical edge [10, y, 10], but only ~0.35 mm (~3.5 px) perpendicular to oblique ray!
+        normal: [1.0, 0.0, 0.0],
+        dir: oblique_dir,
+        depth: 100.0,
+        pixel: 0.1,
+    };
+    let e1 = s.view_pick(ViewPick::Point { hit: Some(hit_oblique_e1), kind: "any".into(), gesture: Gesture::Click { add: false } });
+    assert!(e1.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Edge, "oblique grazing click near sharp edge must pick Edge, not Face: {}", e1.text);
+
+    let hit_e2 = ViewHit {
+        object: obj_id.clone(),
+        on: obj_id.clone(),
+        at: [0.0, 10.0, 9.7],
+        normal: [0.0, 1.0, 0.0],
+        dir: [0.0, -1.0, 0.0],
+        depth: 100.0,
+        pixel: 0.1,
+    };
+    let e2 = s.view_pick(ViewPick::Point { hit: Some(hit_e2), kind: "any".into(), gesture: Gesture::Click { add: true } });
+    assert!(e2.ok && s.picks.list.len() == 2 && s.picks.list.iter().all(|p| p.kind == Kind::Edge), "Shift-add must accumulate multiple edges: {}", e2.text);
+    let eb = s.edge_bevel_plan(&[]).expect("multi-edge bevel plan succeeds");
+    assert_eq!(eb.round.picks.len(), 2);
+}
+
+#[test]
+fn pose_tool_fk_and_ik_on_articulated_arm() {
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+    s.rebuild().unwrap();
+    let h = head(&s);
+    let source = format!(
+        "{PRELUDE}\
+let base = m.box({{size: [30mm 8mm 18mm] at: [0, 4mm, 0]}})\n\
+let lower_arm = m.box({{size: [8mm 8mm 34mm] at: [0, 4mm, 22mm]}})\n\
+let upper_arm = m.box({{size: [8mm 8mm 30mm] at: [0, 4mm, 48mm]}})\n\
+let shoulder = m.hinge(base, lower_arm, {{at: [0, 4mm, 8mm], lower: -85°, upper: 85°}})\n\
+let elbow = m.hinge(lower_arm, upper_arm, {{at: [0, 4mm, 36mm], lower: -120°, upper: 120°}})\n\
+m.anchor(base, {{at: [0, 4mm, 0], fixed: true}})\n"
+    );
+    tool_ok(&mut s, "script", &[("request_id", "arm1"), ("expected", &h), ("script", "arm.cad.splash"), ("source", &source)]);
+
+    // 1. Inspect kinematic rig.
+    let info = s.call("pose", &args(r#"{"action":"info"}"#), None);
+    assert!(info.ok, "pose info failed: {}", info.text);
+    assert!(info.text.contains("root: \"arm/base\"") && info.text.contains("joint: \"shoulder\"") && info.text.contains("joint: \"elbow\""), "info: {}", info.text);
+    assert!(info.text.contains("posed: false"), "starts at rest: {}", info.text);
+
+    // 2. Forward Kinematics (`set`).
+    let fk = s.call("pose", &args(r#"{"action":"set","joints":{"shoulder":30,"elbow":-45}}"#), None);
+    assert!(fk.ok, "pose set failed: {}", fk.text);
+    assert!(fk.text.contains("posed: true") && fk.text.contains("30") && fk.text.contains("-45"), "fk: {}", fk.text);
+
+    // 3. Inverse Kinematics (`ik`) targeting a reachable XZ position in the hinge plane.
+    let ik = s.call("pose", &args(r#"{"action":"ik","part":"upper_arm","to":[22, 4, 40]}"#), None);
+    assert!(ik.ok, "pose ik failed: {}", ik.text);
+    assert!(ik.text.contains("converged: true"), "ik should converge: {}", ik.text);
+
+    // 4. Reset back to rest pose.
+    let rst = s.call("pose", &args(r#"{"action":"reset"}"#), None);
+    assert!(rst.ok && rst.text.contains("posed: false"), "reset: {}", rst.text);
+}
+
+#[test]
+fn session_sweep_cap_fillet_and_chamfer() {
+    use fab_model::sketch::{Make, Sketch, Solid, Spline};
+    let ring = |cx: f64, cy: f64, r: f64, n: usize| -> Vec<[f64; 2]> {
+        (0..n)
+            .map(|i| {
+                let a = i as f64 / n as f64 * std::f64::consts::TAU;
+                [cx + r * a.cos(), cy + r * a.sin()]
+            })
+            .collect()
+    };
+    let spiral_pts: Vec<[f64; 2]> = (0..48)
+        .map(|i| {
+            let u = i as f64 / 47.0;
+            let a = u * 2.0 * std::f64::consts::TAU;
+            let r = 18.0 * (0.2 + 0.8 * u);
+            [100.0 + r * a.cos(), 100.0 + r * a.sin()]
+        })
+        .collect();
+    let arc_pts: Vec<[f64; 2]> = (0..13)
+        .map(|i| {
+            let a = i as f64 / 12.0 * std::f64::consts::FRAC_PI_2;
+            [80.0 + 30.0 * a.cos(), 80.0 + 30.0 * a.sin()]
+        })
+        .collect();
+
+    let cases: Vec<(&str, Spline, Spline)> = vec![
+        (
+            "circle_arc_path",
+            Spline {
+                name: "prof".into(),
+                points: ring(40.0, 40.0, 5.0, 12),
+                z: 0.0,
+                smooth: true,
+                closed: true,
+                handles: Vec::new(),
+                shape: Some("circle 40 40 5 0 0 0 0".into()),
+                plane: None,
+                project: None,
+            },
+            Spline {
+                name: "rail".into(),
+                points: arc_pts,
+                z: 5.0,
+                smooth: true,
+                closed: false,
+                handles: Vec::new(),
+                shape: Some("arc 80 80 30 90 0 0 0".into()),
+                plane: None,
+                project: None,
+            },
+        ),
+        (
+            "circle_spiral_3d",
+            Spline {
+                name: "prof".into(),
+                points: ring(40.0, 40.0, 3.0, 12),
+                z: 0.0,
+                smooth: true,
+                closed: true,
+                handles: Vec::new(),
+                shape: Some("circle 40 40 3 0 0 0 0".into()),
+                plane: None,
+                project: None,
+            },
+            Spline {
+                name: "rail".into(),
+                points: spiral_pts,
+                z: 5.0,
+                smooth: true,
+                closed: false,
+                handles: Vec::new(),
+                shape: Some("spiral 100 100 18 3.6 2 0 0 35".into()),
+                plane: None,
+                project: None,
+            },
+        ),
+        (
+            "rect_spline_path",
+            Spline {
+                name: "prof".into(),
+                points: vec![[35.0, 36.0], [45.0, 36.0], [45.0, 44.0], [35.0, 44.0]],
+                z: 0.0,
+                smooth: false,
+                closed: true,
+                handles: Vec::new(),
+                shape: Some("rect 40 40 10 8 0 4 0".into()),
+                plane: None,
+                project: None,
+            },
+            Spline {
+                name: "rail".into(),
+                points: vec![[80.0, 80.0], [100.0, 110.0], [130.0, 95.0], [150.0, 120.0]],
+                z: 5.0,
+                smooth: true,
+                closed: false,
+                handles: Vec::new(),
+                shape: None,
+                plane: None,
+                project: None,
+            },
+        ),
+        (
+            "rrect_spline_path",
+            Spline {
+                name: "prof".into(),
+                points: vec![
+                    [36.5, 36.0],
+                    [43.5, 36.0],
+                    [45.0, 37.5],
+                    [45.0, 42.5],
+                    [43.5, 44.0],
+                    [36.5, 44.0],
+                    [35.0, 42.5],
+                    [35.0, 37.5],
+                ],
+                z: 0.0,
+                smooth: false,
+                closed: true,
+                handles: Vec::new(),
+                shape: Some("rect 40 40 10 8 1.5 4 0".into()),
+                plane: None,
+                project: None,
+            },
+            Spline {
+                name: "rail".into(),
+                points: vec![[80.0, 80.0], [100.0, 110.0], [130.0, 95.0], [150.0, 120.0]],
+                z: 5.0,
+                smooth: true,
+                closed: false,
+                handles: Vec::new(),
+                shape: None,
+                plane: None,
+                project: None,
+            },
+        ),
+        (
+            "ellipse_spline_path",
+            Spline {
+                name: "prof".into(),
+                points: (0..12)
+                    .map(|i| {
+                        let a = i as f64 / 12.0 * std::f64::consts::TAU;
+                        [40.0 + 7.0 * a.cos(), 40.0 + 4.0 * a.sin()]
+                    })
+                    .collect(),
+                z: 0.0,
+                smooth: true,
+                closed: true,
+                handles: Vec::new(),
+                shape: Some("circle 40 40 7 4 0 0 0".into()),
+                plane: None,
+                project: None,
+            },
+            Spline {
+                name: "rail".into(),
+                points: vec![[80.0, 80.0], [100.0, 110.0], [130.0, 95.0], [150.0, 120.0]],
+                z: 5.0,
+                smooth: true,
+                closed: false,
+                handles: Vec::new(),
+                shape: None,
+                plane: None,
+                project: None,
+            },
+        ),
+    ];
+
+    for (label, prof, rail) in cases {
+        let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Fast);
+        s.rebuild().unwrap();
+        let sk = Sketch {
+            splines: vec![prof, rail],
+            solids: vec![Solid {
+                name: "sweep1".into(),
+                make: Make::Sweep {
+                    profile: "prof".into(),
+                    path: "rail".into(),
+                    path_3d: Vec::new(),
+                },
+            }],
+            tail: Vec::new(),
+        };
+        let r = s.commit("add sweep", fab_model::sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sk));
+        assert!(r.ok, "{label}: sweep build failed: {}", r.text);
+
+        let b = s.exact_body("sketch1/sweep1").unwrap().expect("exact body");
+        let start_cap = b
+            .faces
+            .iter()
+            .find(|f| crate::inspect::face_pick(&b, f.id).is_some_and(|n| n.ends_with(".start")))
+            .unwrap_or_else(|| panic!("{label}: missing .start cap face"))
+            .id;
+        let first_edge = b
+            .edges
+            .iter()
+            .find(|e| !e.smooth && e.faces.contains(&start_cap))
+            .unwrap_or_else(|| panic!("{label}: missing sharp start-cap edge"));
+        let pt = first_edge.points[first_edge.points.len() / 2];
+        let req = format!(
+            r#"{{"set":[{{"solid":"sketch1/sweep1","kind":"edge","at":[{},{},{}]}}]}}"#,
+            pt[0], pt[1], pt[2]
+        );
+        let pk = s.call("select", &args(&req), None);
+        assert!(pk.ok, "{label}: select start-cap edge failed: {}", pk.text);
+
+        let eb = s.edge_bevel_plan(&[]).unwrap_or_else(|e| panic!("{label}: edge_bevel_plan failed: {e}"));
+        let rf = s.commit("fillet start cap", eb.round.template.changes(1.2));
+        assert!(rf.ok, "{label}: start cap round failed: {}", rf.text);
+
+        // Fillet the second cap (.end) on top of the first fillet.
+        let b2 = s.exact_body("sketch1/sweep1").unwrap().unwrap();
+        let end_edge = b2
+            .edges
+            .iter()
+            .find(|e| {
+                !e.smooth
+                    && e.faces.iter().any(|&fid| {
+                        crate::inspect::face_pick(&b2, fid).is_some_and(|n| n.ends_with(".end"))
+                    })
+            })
+            .unwrap_or_else(|| panic!("{label}: missing sharp end-cap edge after first fillet"));
+        let pt2 = end_edge.points[end_edge.points.len() / 2];
+        let req2 = format!(
+            r#"{{"set":[{{"solid":"sketch1/sweep1","kind":"edge","at":[{},{},{}]}}]}}"#,
+            pt2[0], pt2[1], pt2[2]
+        );
+        let pk2 = s.call("select", &args(&req2), None);
+        assert!(pk2.ok, "{label}: select end-cap edge failed: {}", pk2.text);
+        let eb2 = s.edge_bevel_plan(&[]).unwrap_or_else(|e| panic!("{label}: end-cap edge_bevel_plan failed: {e}"));
+        let rf2 = s.commit("fillet end cap", eb2.round.template.changes(1.2));
+        assert!(rf2.ok, "{label}: end cap round failed: {}", rf2.text);
+
+        // Undo both fillets and verify chamfer on the start cap edge.
+        let _ = s.undo_redo(fab_model::HistoryAction::Undo);
+        let _ = s.undo_redo(fab_model::HistoryAction::Undo);
+        let pk_ch = s.call("select", &args(&req), None);
+        assert!(pk_ch.ok, "{label}: re-select for chamfer failed: {}", pk_ch.text);
+        let eb_c = s.edge_bevel_plan(&[]).unwrap_or_else(|e| panic!("{label}: chamfer plan failed: {e}"));
+        let ch = eb_c.chamfer.expect("chamfer plan available on sweep cap edge");
+        let rc = s.commit("chamfer start cap", ch.template.changes(1.2));
+        assert!(rc.ok, "{label}: start cap chamfer failed: {}", rc.text);
+    }
 }

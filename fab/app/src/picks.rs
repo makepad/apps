@@ -171,6 +171,22 @@ impl App {
                     self.pick_calls.push(host.view_pick(req));
                 }
             }
+            PickAction::SequentialEnter { scene, from, dir, pixel } => {
+                self.state.picks.sequential = true;
+                self.state.picks.filter = fab::tools::picks::PickKind::Any;
+                if self.state.params.focus.is_some() {
+                    self.state.params.focus = None;
+                }
+                if self.state.ui.gizmo != GizmoMode::Shape {
+                    fab::ui::stage::apply(&mut self.state, &StageAction::Gizmo(GizmoMode::Shape));
+                }
+                let request = self.view_request(*scene, *from, *dir, *pixel, "any", fab_ai::picks::Gesture::Click { add: false });
+                if let (Some(host), Some(req)) = (&mut self.host, request) {
+                    self.pick_calls.push(host.view_pick(req));
+                }
+                fab::ui::redraw(cx, &[ids!(tool_overlay), ids!(viewport)]);
+                cx.redraw_all();
+            }
             PickAction::Hover(None) => {
                 self.pick_hover_stale = true;
                 self.pick_hover_next = None;
@@ -199,6 +215,7 @@ impl App {
                 fab::ui::redraw(cx, &[ids!(tool_overlay)]);
             }
             PickAction::Filter(kind) => {
+                self.state.picks.sequential = false;
                 if self.state.picks.filter != *kind {
                     self.state.picks.filter = *kind;
                     self.pick_hover_stale = true;
@@ -218,6 +235,7 @@ impl App {
             }
             PickAction::Clear => {
                 self.round_end(cx);
+                self.state.picks.sequential = false;
                 self.state.picks.under = None;
                 self.state.picks.other = None;
                 self.state.picks.menu = None;
@@ -236,7 +254,12 @@ impl App {
             return;
         }
         let Some(hover) = self.pick_hover_next.take() else { return };
-        let req = self.view_request(hover.scene, hover.from, hover.dir, hover.pixel, self.state.picks.filter.name(), fab_ai::picks::Gesture::Hover);
+        let filter = if fab::tools::picks::active(&self.state) {
+            self.state.picks.filter.name()
+        } else {
+            "any"
+        };
+        let req = self.view_request(hover.scene, hover.from, hover.dir, hover.pixel, filter, fab_ai::picks::Gesture::Hover);
         if let (Some(host), Some(req)) = (&mut self.host, req) {
             self.pick_hover_stale = false;
             self.pick_hover = Some((host.view_pick(req), hover));
@@ -248,8 +271,12 @@ impl App {
         let parsed = || makepad_script::syntax::parse_value(&done.text).ok();
         if self.pick_hover.is_some_and(|h| h.0 == done.id) {
             let (_, hover) = self.pick_hover.take().unwrap();
-            // still in Edit shape mode and still hovering: what a click would take
-            let under = parsed().filter(|_| done.ok && !self.pick_hover_stale && hover.scene.revision == self.state.scene_revision && fab::tools::picks::active(&self.state)).and_then(|v| {
+            // Still in Edit shape mode or hovering an already-selected model in sequential Select mode.
+            let hover_ok = done.ok
+                && !self.pick_hover_stale
+                && hover.scene.revision == self.state.scene_revision
+                && fab::tools::picks::hover_active(&self.state);
+            let under = parsed().filter(|_| hover_ok).and_then(|v| {
                 let pick = &v.field("hover")?.value;
                 let point = |p: &makepad_script::syntax::Node| -> Option<[f64; 3]> {
                     let xs = p.items()?;
@@ -259,6 +286,16 @@ impl App {
                     lines.iter().filter_map(|l| l.items().map(|ps| ps.iter().filter_map(point).collect::<Vec<_>>())).collect::<Vec<_>>()
                 });
                 let object = words(pick, "object")?;
+                // Outside explicit Edit shape mode (sequential preview or sequential sub-element mode),
+                // only display sub-element hover feedback on a currently selected model.
+                if !fab::tools::picks::active(&self.state) || self.state.picks.sequential {
+                    let on_selected = self.state.plate.parts.iter().any(|p| {
+                        p.object == object && p.element.is_some_and(|e| self.state.scene_state.selection.contains(e))
+                    });
+                    if !on_selected {
+                        return None;
+                    }
+                }
                 let outline = outline.map(|lines| (object.clone(), lines));
                 // a part drawn from its field: the features to tint, a crease's tick
                 let tint = v.field("tint").and_then(|f| f.value.items()).map(|rows| rows.iter().filter_map(|r| Some((r.items()?.first()?.number()? as u32, r.items()?.get(1)?.number()? as f32))).collect()).unwrap_or_default();

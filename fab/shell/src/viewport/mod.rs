@@ -580,7 +580,8 @@ impl Volume {
     /// view), in Design (modelling: no printer shows) or without a printer height.
     fn of(state: &AppState) -> Option<Volume> {
         let p = &state.plate;
-        (state.print_mode() && !state.ui.in_mode(PlateMode::Mechanics) && p.max_height > 0.0).then_some(Volume { min: p.bed_min, max: p.bed_max, height: p.max_height })
+        ((state.print_mode() || state.analysis_mode()) && !state.ui.in_mode(PlateMode::Mechanics) && p.max_height > 0.0)
+            .then_some(Volume { min: p.bed_min, max: p.bed_max, height: p.max_height })
     }
 
     /// Its four uprights and its top's four sides, a quad each: two vertices at each end
@@ -1591,6 +1592,8 @@ struct SceneKey {
     sdf: u64,
     look: PartLook,
     lighting: Lighting,
+    studio_set: Option<stage::StudioSet>,
+    cast_shadows: bool,
     /// Product mode lighting rig, rotation bits, and exposure trim bits (when active on this pane).
     product_light: Option<(LightRig, u32, u32)>,
     volume: Option<Volume>,
@@ -1712,7 +1715,7 @@ impl SceneKey {
         else if self.poses != o.poses { "poses" }
         else if self.ghost_copy != o.ghost_copy { "ghost copy" }
         else if self.camera != o.camera { "camera" }
-        else if self.shading != o.shading || self.overlays != o.overlays || self.xray != o.xray || self.look != o.look || self.lighting != o.lighting || self.product_light != o.product_light || self.volume != o.volume || self.see != o.see || self.glass != o.glass { "view" }
+        else if self.shading != o.shading || self.overlays != o.overlays || self.xray != o.xray || self.look != o.look || self.lighting != o.lighting || self.studio_set != o.studio_set || self.cast_shadows != o.cast_shadows || self.product_light != o.product_light || self.volume != o.volume || self.see != o.see || self.glass != o.glass { "view" }
         else if self.clip != o.clip || self.cut != o.cut || self.caps != o.caps { "section" }
         else if self.sun != o.sun { "sun" }
         else if self.print != o.print || self.markers != o.markers || self.hovered_marker != o.hovered_marker { "print" }
@@ -1767,6 +1770,8 @@ impl SceneKey {
             sdf,
             look: vs.look,
             lighting: vs.lighting_for(&state.ui),
+            studio_set: stage::StudioSet::active(state, pane),
+            cast_shadows: stage::StudioSet::casts_shadows(state, pane),
             product_light: vs.uses_product_rig(&state.ui, pane).then(|| {
                 let ps = vs.product_shot;
                 (ps.rig, ps.rig_rotation_deg.to_bits(), ps.exposure_ev.to_bits())
@@ -2395,7 +2400,8 @@ impl FabViewport {
         let renderer = Self::pane_renderer(scene.host == Some(self.pane), &mut scene.renderer, &mut self.review, &scene.model_id);
         let realtime = state.view.shading == Shading::Realtime;
         renderer.set_pbr_materials_enabled(realtime);
-        let shadows = if self.debug_off as u32 & 64 != 0 { GpuLightmapMode::Off } else { GpuLightmapMode::Realtime };
+        let cast_shadows = stage::StudioSet::casts_shadows(state, self.pane);
+        let shadows = if !cast_shadows || self.debug_off as u32 & 64 != 0 { GpuLightmapMode::Off } else { GpuLightmapMode::Realtime };
         renderer.set_output_dither(self.debug_off as u32 & 512 == 0);
         if renderer.gpu_lightmap_mode() != shadows {
             renderer.set_gpu_lightmap_mode(shadows);
@@ -2428,8 +2434,8 @@ impl FabViewport {
             sky: &mut self.draw_sky,
             sky_analytic: Some(&mut self.draw_sky_analytic),
             terrain: None,
-            // the shadows the renderer lays on the ground: none from under the bed
-            shadow: if state.floor_shown_in(self.pane) { Some(&mut self.draw_shadow) } else { None },
+            // the shadows the renderer lays on the ground: none from under the bed or in shadowless diffuse views
+            shadow: if cast_shadows && state.floor_shown_in(self.pane) { Some(&mut self.draw_shadow) } else { None },
             shadow_sdf: None,
             firework: None,
             flare: None,
@@ -2571,7 +2577,8 @@ impl FabViewport {
                 if stage::StudioSet::active(state, self.pane).is_some() { 1.0 } else { 0.0 },
             ],
         );
-        comp.set_uniform(cx.cx, live_id!(u_flags), &[flags[0], if self.debug_off as u32 & 128 == 0 { flags[1] } else { 0.0 }, if self.debug_off as u32 & 8 != 0 { 1.0 } else { 0.0 }, realtime_edge_light(vs)]);
+        let cast_shadows = stage::StudioSet::casts_shadows(state, self.pane);
+        comp.set_uniform(cx.cx, live_id!(u_flags), &[flags[0], if self.debug_off as u32 & 128 == 0 { flags[1] } else { 0.0 }, if !cast_shadows || self.debug_off as u32 & 8 != 0 { 1.0 } else { 0.0 }, realtime_edge_light(vs)]);
         comp.set_uniform(cx.cx, live_id!(u_hover), &[hover, 0.0, 0.0, 0.0]);
         // about 2 px at the display's scale; searched for only while something can be selected
         let can_select = !state.scene_state.selection.is_empty() || state.print.play.active || !state.elec_selected.is_empty();
@@ -2827,7 +2834,7 @@ impl FabViewport {
             let gid = self.pick_geometry[group].as_ref().unwrap().1.geometry_id();
             // points wide: what a click would take, a pick, the pick whose chip is lit
             let (draw, width) = match group {
-                0 => (&mut self.draw_pick_under, 2.0),
+                0 => (&mut self.draw_pick_under, 2.2),
                 1 => (&mut self.draw_pick_lines, 2.6),
                 _ => (&mut self.draw_pick_lit, 3.2),
             };
@@ -3082,7 +3089,19 @@ impl FabViewport {
             Self::pane_renderer(scene.host == Some(self.pane), &mut scene.renderer, &mut self.review, &scene.model_id).set_host_box(lit_box(state));
         }
         self.bind_cut(cx.cx, cut);
-        let model_markers = if self.role == PaneRole::Plate && !state.product_mode() && print_frame.is_none() && state.plate.whole.is_none() { state.print.markers().cloned() } else { None };
+        // Print mode draws 3D cross markers; Analysis mode draws filtered 2D-projected severity pins
+        // and callout pills in `FabToolOverlay` so markers stay readable across all lenses.
+        let model_markers = if self.role == PaneRole::Plate
+            && !state.product_mode()
+            && !state.modeling()
+            && !state.analysis_mode()
+            && print_frame.is_none()
+            && state.plate.whole.is_none()
+        {
+            state.print.markers().cloned()
+        } else {
+            None
+        };
 
         // Aux supplies depth and normals before the screen AO and lit, then composite and the
         // window. CORTAO parents prepass → main → filter → resolve → lit (no resolve in StillAa);
@@ -3695,14 +3714,37 @@ impl FabViewport {
 
     fn pick_marker(&self, state: &AppState, rect: Rect, pos: DVec2) -> Option<usize> {
         if crate::tools::paint::active(state) || crate::tools::sculpt::active(state) { return None; }
+        if state.modeling() || state.product_mode() { return None; }
+        if state.print.hide_markers { return None; }
+        let analysis = state.analysis_mode();
         let preview = state.slice_shown().is_some_and(|p| p.has_beads());
         if preview && state.print.stale { return None; }
+        let report = state.print.report();
+        if report.issues.is_empty() { return None; }
+        let proj = ViewProjector::new(*state.view.camera(self.pane), rect);
+        if analysis {
+            // In Analysis mode, pick directly against the 2D-projected severity pins for the active lens.
+            let mut best: Option<(f64, usize)> = None;
+            for (i, issue) in report.issues.iter().enumerate() {
+                if !state.ui.analysis_lens.matches_kind(issue.kind) {
+                    continue;
+                }
+                let w = vec3(issue.at_mm[0] as f32 * 0.001, issue.at_mm[1] as f32 * 0.001, issue.at_mm[2] as f32 * 0.001);
+                if let Some(sc) = proj.project(w) {
+                    let d = (sc - pos).length();
+                    if d <= 14.0 && best.map_or(true, |b| d < b.0) {
+                        best = Some((d, i));
+                    }
+                }
+            }
+            return best.map(|b| b.1);
+        }
         let markers = state.print.markers()?;
         if markers.count() == 0 { return None; }
-        let ray = ViewProjector::new(*state.view.camera(self.pane), rect).ray(pos);
+        let ray = proj.ray(pos);
         let mut nearest = self.pick(state, rect, pos).map(|h| h.t).unwrap_or(f32::INFINITY);
         let mut picked = None;
-        for (i, issue) in state.print.report().issues.iter().enumerate() {
+        for (i, issue) in report.issues.iter().enumerate() {
             if preview && issue.layer.is_some_and(|l| l < state.print.play.layer_lo || l > state.print.play.layer_hi) { continue; }
             let [x, y, z] = issue.at_mm.map(|v| v as f32 * 0.001);
             // The two retained cross bars, in metre-space. Picking stays out
@@ -4484,6 +4526,9 @@ impl Widget for FabViewport {
                     | ShellAction::SetOverlays(_)
                     | ShellAction::SetLighting(_)
                     | ShellAction::SetProductShot(_)
+                    | ShellAction::ExportRenderToPath { .. }
+                    | ShellAction::SetCustomEnvironmentExr { .. }
+                    | ShellAction::ClearCustomEnvironmentExr
                     | ShellAction::ToggleXray
                     | ShellAction::ToggleSeeThrough
                     | ShellAction::ToggleGlass
@@ -4933,6 +4978,10 @@ impl Widget for FabViewport {
                 let marker = (self.role == PaneRole::Plate && !state.product_mode()).then(|| self.pick_marker(state, rect, pos)).flatten();
                 let marker_changed = marker != self.hovered_marker;
                 self.hovered_marker = marker;
+                if marker_changed && state.analysis_mode() {
+                    crate::ui::analysis_side::set_hovered_viewport_issue(marker);
+                    crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(model_ui.analysis_side)]);
+                }
                 let branch = if self.role == PaneRole::Plate && !state.product_mode() && marker.is_none() { self.pick_branch(state, rect, pos) } else { None };
                 let branch = branch.and_then(|b| Self::branch_named(state, b));
                 let branch_changed = branch != self.hovered_branch;
@@ -5001,7 +5050,13 @@ impl Widget for FabViewport {
                     self.force_hover(cx, state, None, false);
                 }
                 // Marker hover is drawn only in this viewport.
-                if self.hovered_marker.take().is_some() | self.hovered_branch.take().is_some() { self.area.redraw(cx); }
+                if self.hovered_marker.take().is_some() | self.hovered_branch.take().is_some() {
+                    if state.analysis_mode() {
+                        crate::ui::analysis_side::set_hovered_viewport_issue(None);
+                        crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(model_ui.analysis_side)]);
+                    }
+                    self.area.redraw(cx);
+                }
                 let owns_hover = state.scene_gpu.borrow().hovered_pane == Some(self.pane);
                 if owns_hover { state.scene_gpu.borrow_mut().hovered_pane = None; }
                 if owns_hover && state.view.hover.is_some() {
@@ -5112,7 +5167,7 @@ impl Widget for FabViewport {
             // Configure the host before a second camera can fork it, including a Traced first draw.
             let casters = scene.casters.clone();
             scene.renderer.set_cascade_casters(Some(casters));
-            scene.renderer.set_gpu_lightmap_mode(GpuLightmapMode::Realtime);
+            scene.renderer.set_gpu_lightmap_mode(if stage::StudioSet::casts_shadows(state, self.pane) { GpuLightmapMode::Realtime } else { GpuLightmapMode::Off });
             scene.renderer.set_shadow_budget(DEFAULT_SHADOW_BUDGET);
             scene.renderer.set_hdr_output(cx.gpu_info().float16_blend_targets);
             scene.renderer.set_display_transform(true);
@@ -5263,17 +5318,38 @@ impl Widget for FabViewport {
                 self.force_record = false;
             }
             if let Some(trace) = &mut self.traced {
-                // Traced light is linear: it takes the HDR lane's display transform.
+                // Traced light is linear: it takes the HDR lane's display transform, except when a
+                // user-loaded custom EXR HDRI replaces the built-in studio map (in which case EV-0
+                // exposure is 1.0 with neutral white balance so the EXR's native radiance drives it).
                 let studio_sun = scene.studio_keys(studio_set).and_then(|keys| keys.sun);
-                let (exposure, balance, contrast) = display_transform(&scene.renderer, &state.view, studio_set, studio_sun, product_exposure_ev, true);
-                trace.set_display(exposure, balance, contrast);
+                let (exposure, base_exposure, balance, contrast) = if state.view.custom_hdri.is_some() {
+                    let ev_gain = 2.0_f32.powf(product_exposure_ev);
+                    (ev_gain, 1.0, [1.0; 3], 1.05)
+                } else {
+                    let (base_exp, balance, contrast) = display_transform(&scene.renderer, &state.view, studio_set, studio_sun, 0.0, true);
+                    (base_exp * 2.0_f32.powf(product_exposure_ev), base_exp, balance, contrast)
+                };
+                trace.set_display(exposure, base_exposure, balance, contrast);
                 let product = scene.product_scene.as_ref().unwrap();
-                // Studio lighting traces under the baked studio map, hung and rotated as the realtime studio hangs it.
-                let environment = studio_set.and_then(|set| {
-                    scene.studio_light(Some(set)).map(|light| {
-                        (light, stage::studio_trace_frame_for(state.view.camera(self.pane), set, studio_sun, extra_turn))
+                // Custom EXR HDRI overrides the built-in studio map when loaded; otherwise
+                // trace under the baked studio map, hung and rotated as the realtime studio hangs it.
+                let environment = if let Some(custom_light) = state.view.custom_hdri.clone() {
+                    let to_map = |d: Vec3f| makepad_render::env_map::rotate_y(pack::to_render(d), -extra_turn);
+                    let (x, y, z) = (to_map(vec3(1.0, 0.0, 0.0)), to_map(vec3(0.0, 1.0, 0.0)), to_map(vec3(0.0, 0.0, 1.0)));
+                    Some((
+                        custom_light,
+                        makepad_raytrace::EnvironmentFrame {
+                            world_to_map: [vec3(x.x, y.x, z.x), vec3(x.y, y.y, z.y), vec3(x.z, y.z, z.z)],
+                            strength: 1.0,
+                        },
+                    ))
+                } else {
+                    studio_set.and_then(|set| {
+                        scene.studio_light(Some(set)).map(|light| {
+                            (light, stage::studio_trace_frame_for(state.view.camera(self.pane), set, studio_sun, extra_turn))
+                        })
                     })
-                });
+                };
                 if trace.draw(cx, state, self.pane, rect, product, environment) {
                     self.next_frame = cx.new_next_frame();
                 }
@@ -6263,7 +6339,7 @@ mod pick_overlay_key_tests {
                 thickness: 2.0,
                 outward: true,
                 sheet: true,
-                taper: 1.0,
+                taper: [1.0, 1.0],
             },
         ));
         let poses = state.pane_poses(pane);

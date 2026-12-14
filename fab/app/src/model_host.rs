@@ -119,6 +119,17 @@ pub enum Job {
     /// Commit structured changes of the project and its scripts as one undo step (a direct
     /// plate edit).
     Edit { id: u64, edits: Vec<fab_model::Change> },
+    /// Direct-manipulation Loc / Rot / Scale / Extrude committed from the Face Gizmo on picked
+    /// face(s) of `object`, as one undo step.
+    FaceTransform {
+        id: u64,
+        object: String,
+        picks: Vec<String>,
+        label: String,
+        origin: [f64; 3],
+        frame: [[f64; 3]; 3],
+        op: fab::api::FaceTransformOp,
+    },
     /// A command's value committed as the changes its template writes. Refused, the nearest value
     /// toward `good` (one the drag saw build, or `from`, where the model is) that builds is searched
     /// and committed, as a part's value is: the kernel's own stop. Nothing commits at `from`.
@@ -768,13 +779,14 @@ fn scene_inputs(ev: &Evaluated) -> Vec<SceneInput<'_>> {
         mesh_inputs(&mut inputs, mesh);
         let report = &ev.printability;
         if ev.is_viewed(i) {
-            // The display mesh above and these limits determine both overlays.
+            // The display mesh above and these limits determine all overlays.
             inputs.extend([Bytes(Cow::Borrowed(&[2])), Bytes(Cow::Owned(report.overhang_limit.to_bits().to_le_bytes().to_vec()))]);
             let cfg = report.thickness_config;
-            let limits = [cfg.critical_mm, cfg.warn_mm, cfg.search_max_mm, cfg.opposing_cos];
+            let limits = [cfg.critical_mm, cfg.warn_mm, cfg.search_max_mm, cfg.opposing_cos, report.line_width, report.first_layer_height];
             inputs.extend([Bytes(Cow::Borrowed(&[2])), Bytes(Cow::Owned(limits.into_iter().flat_map(|x| x.to_bits().to_le_bytes()).collect()))]);
+            inputs.push(Bytes(Cow::Borrowed(report.filament_kind.as_bytes())));
         } else {
-            for degrees in [report.overhang.get(i), report.thickness.get(i)] {
+            for degrees in [report.overhang.get(i), report.thickness.get(i), report.flimsy.get(i), report.clearance.get(i), report.all_risk.get(i)] {
                 match degrees {
                     Some(d) => inputs.extend([Bytes(Cow::Borrowed(&[1])), count(d.len()), Bytes(Cow::Borrowed(d))]),
                     None => inputs.push(Bytes(Cow::Borrowed(&[0]))),
@@ -1191,7 +1203,7 @@ fn job_title(job: &Job) -> Option<String> {
         Job::Call { tool, .. } => tool_title(tool),
         Job::ImportMesh { made, .. } => format!("Placing {}", made.name),
         Job::MakePrintable { .. } => "Making it printable".to_string(),
-        Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::SeamBevel { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::ClayPitchReady { .. } | Job::Place { .. } => "Rebuilding the plate".to_string(),
+        Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::FaceTransform { .. } | Job::Command { .. } | Job::SeamBevel { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::ClayPitchReady { .. } | Job::Place { .. } => "Rebuilding the plate".to_string(),
         Job::TestPrints { .. } | Job::LayTest { .. } => "Updating the test prints".to_string(),
         Job::History { undo, .. } => if *undo { "Undoing" } else { "Redoing" }.to_string(),
         Job::Quit { .. } => "Saving the plate before quitting".to_string(),
@@ -1395,7 +1407,7 @@ mod load_hold {
 fn builds_model(job: &Job) -> bool {
     match job {
         Job::Modelling(_) | Job::SetEnv { .. } | Job::SnapshotOpen { .. } => true,
-        Job::ImportFile { .. } | Job::Calibration { .. } | Job::Open { .. } | Job::Demo { .. } | Job::Reload { .. } | Job::DeletePlate { .. } | Job::AddScripts { .. } | Job::ImportMesh { .. } | Job::MakePrintable { .. } | Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::SeamBevel { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::ClayPitchReady { .. } | Job::Place { .. } | Job::History { .. } => true,
+        Job::ImportFile { .. } | Job::Calibration { .. } | Job::Open { .. } | Job::Demo { .. } | Job::Reload { .. } | Job::DeletePlate { .. } | Job::AddScripts { .. } | Job::ImportMesh { .. } | Job::MakePrintable { .. } | Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::FaceTransform { .. } | Job::Command { .. } | Job::SeamBevel { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::ClayPitchReady { .. } | Job::Place { .. } | Job::History { .. } => true,
         Job::Call { tool, .. } => matches!(tool.as_str(), "apply" | "script" | "exact" | "edges" | "weave" | "place" | "lay_flat" | "new" | "plates"),
         _ => false,
     }
@@ -1770,7 +1782,7 @@ pub fn tool_title(tool: &str) -> String {
 fn job_call_id(job: &Job) -> Option<u64> {
     match job {
         Job::SnapshotOpen { id, .. } => Some(*id),
-        Job::ImportFile { id, .. } | Job::Calibration { id, .. } | Job::Call { id, .. } | Job::Open { id, .. } | Job::Demo { id, .. } | Job::Reload { id } | Job::DeletePlate { id, .. } | Job::AddScripts { id, .. } | Job::Place { id, .. } | Job::Param { id, .. } | Job::Link { id, .. } | Job::Source { id, .. } | Job::Edit { id, .. } | Job::Command { id, .. } | Job::SeamBevel { id, .. } | Job::DeleteParts { id, .. } | Job::TestPrints { id, .. } | Job::LayTest { id, .. } | Job::PaintEdit { id, .. } | Job::ClayPitchReady { id, .. } | Job::History { id, .. } | Job::ImportMesh { id, .. } | Job::MakePrintable { id, .. } | Job::ViewPick { id, .. } => Some(*id),
+        Job::ImportFile { id, .. } | Job::Calibration { id, .. } | Job::Call { id, .. } | Job::Open { id, .. } | Job::Demo { id, .. } | Job::Reload { id } | Job::DeletePlate { id, .. } | Job::AddScripts { id, .. } | Job::Place { id, .. } | Job::Param { id, .. } | Job::Link { id, .. } | Job::Source { id, .. } | Job::Edit { id, .. } | Job::FaceTransform { id, .. } | Job::Command { id, .. } | Job::SeamBevel { id, .. } | Job::DeleteParts { id, .. } | Job::TestPrints { id, .. } | Job::LayTest { id, .. } | Job::PaintEdit { id, .. } | Job::ClayPitchReady { id, .. } | Job::History { id, .. } | Job::ImportMesh { id, .. } | Job::MakePrintable { id, .. } | Job::ViewPick { id, .. } => Some(*id),
         _ => None,
     }
 }
@@ -2929,7 +2941,7 @@ fn commit_param_preserving_paint(
             | Job::ExactDetail(_) | Job::Call { .. } | Job::ViewPick { .. } | Job::ServeXr
             | Job::Preview { .. } => Self::handle_preview_and_call(&mut ctx, job, &ticket),
             Job::History { .. } | Job::Source { .. } | Job::Param { .. } | Job::Link { .. }
-            | Job::RoundPlan { .. } | Job::EdgeBevelPlan { .. } | Job::Edit { .. } | Job::Command { .. } | Job::SeamBevel { .. }
+            | Job::RoundPlan { .. } | Job::EdgeBevelPlan { .. } | Job::Edit { .. } | Job::FaceTransform { .. } | Job::Command { .. } | Job::SeamBevel { .. }
             | Job::DeleteParts { .. } | Job::TestPrints { .. } | Job::LayTest { .. } | Job::PaintEdit { .. }
             | Job::ClayPitchReady { .. } | Job::ImportMesh { .. } | Job::MakePrintable { .. }
             | Job::Place { .. } => Self::handle_edits_and_params(&mut ctx, job, &mut completion),
@@ -3629,6 +3641,11 @@ fn commit_param_preserving_paint(
             Job::Edit { id, edits } => {
                 let reply = session.commit("edit", edits);
                 log!("fab: edit: {}", if reply.ok { "committed" } else { reply.text.as_str() });
+                (id, reply)
+            }
+            Job::FaceTransform { id, object, picks, label, origin, frame, op } => {
+                let reply = execute_face_transform(session, &object, &picks, &label, origin, frame, op);
+                log!("fab: face transform: {}", if reply.ok { "committed" } else { reply.text.as_str() });
                 (id, reply)
             }
             Job::Command { id, template, value, from, good, decimals } => {
@@ -4522,6 +4539,22 @@ impl ModelHost {
         id
     }
 
+    /// Commit a direct-manipulation Face Gizmo transform (`Move`, `Rotate`, `Scale`, or `Extrude`)
+    /// on picked face(s) of `object` as one undo step.
+    pub fn face_transform(
+        &mut self,
+        object: String,
+        picks: Vec<String>,
+        label: String,
+        origin: [f64; 3],
+        frame: [[f64; 3]; 3],
+        op: fab::api::FaceTransformOp,
+    ) -> u64 {
+        let id = self.reserve_call_id();
+        self.queue(Job::FaceTransform { id, object, picks, label, origin, frame, op });
+        id
+    }
+
     /// A command's `value` committed, or where the kernel stops short of it ([`Job::Command`]).
     pub fn command(&mut self, template: fab_model::params::Template, value: f64, from: f64, good: f64, decimals: usize) -> u64 {
         let id = self.reserve_call_id();
@@ -5023,6 +5056,186 @@ impl ModelHost {
         self.queue(Job::AddScripts { id, paths });
         id
     }
+}
+
+/// Execute a direct-manipulation Face Gizmo edit (`Extrude`, `Move`, `Rotate`, or `Scale`) on
+/// picked face(s) of `object` as one undoable `Session::commit`.
+fn execute_face_transform(
+    session: &mut Session,
+    object: &str,
+    picks: &[String],
+    label: &str,
+    origin_plate: [f64; 3],
+    frame_plate: [[f64; 3]; 3],
+    op: fab::api::FaceTransformOp,
+) -> fab_ai::Reply {
+    use fab::api::FaceTransformOp;
+    use fab_model::params::{xf_dir, xf_point};
+    use fab_model::sketch::SketchFaceOp;
+
+    if let FaceTransformOp::Extrude { by } = op {
+        if by.abs() <= 1e-4 {
+            return failed("extrude distance is zero".into());
+        }
+        let plan = match session.extrude_face_plan(picks) {
+            Ok(p) => p,
+            Err(e) => return failed(e),
+        };
+        let clamped = by.clamp(plan.min, plan.max);
+        return session.commit("extrude face", plan.template.changes(clamped));
+    }
+
+    // Look up the part's exact plate-to-model matrix (`model_from_printer`) and link state.
+    let (mfp, part_is_linked) = {
+        let Some(ev) = session.last.as_ref() else {
+            return failed("plate is not built yet".into());
+        };
+        let Some(idx) = ev.plate.placed_parts().position(|p| p.object == object) else {
+            return failed(format!("part `{object}` is no longer on the plate"));
+        };
+        let linked = ev.plate.placed_part(idx).is_some_and(|p| p.link.is_some());
+        let mfp = ev
+            .placed_frame(idx)
+            .and_then(crate::paint_edit::inverse)
+            .unwrap_or([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]);
+        (mfp, linked)
+    };
+
+    let det3 = |m: &[[f64; 4]; 3]| -> f64 {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    };
+    let unit3 = |v: [f64; 3]| -> [f64; 3] {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if l > 1e-12 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0, 1.0, 0.0] }
+    };
+    let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let det_sign = if det3(&mfp) < 0.0 { -1.0 } else { 1.0 };
+
+    // Convert plate coordinates -> sketch-local plate coordinates via model_from_printer
+    // followed by canonical model (x, y, z) -> plate (x, -z, y).
+    let to_sketch_pt = |p: [f64; 3]| -> [f64; 3] {
+        let m = xf_point(&mfp, p);
+        [m[0], -m[2], m[1]]
+    };
+    let to_sketch_dir = |d: [f64; 3]| -> [f64; 3] {
+        let m = xf_dir(&mfp, d);
+        [m[0], -m[2], m[1]]
+    };
+
+    let try_brep = |session: &mut Session| -> fab_ai::Reply {
+        let origin_m = xf_point(&mfp, origin_plate);
+        let u_m = unit3(xf_dir(&mfp, frame_plate[0]));
+        let v_m = unit3(xf_dir(&mfp, frame_plate[1]));
+        let (translate, axis, angle_deg, scale) = match op {
+            FaceTransformOp::Move { delta } => (xf_dir(&mfp, delta), [0.0, 1.0, 0.0], 0.0, [1.0, 1.0]),
+            FaceTransformOp::Rotate { axis, deg } => ([0.0; 3], unit3(xf_dir(&mfp, axis)), deg * det_sign, [1.0, 1.0]),
+            FaceTransformOp::Scale { factors } => ([0.0; 3], [0.0, 1.0, 0.0], 0.0, factors),
+            FaceTransformOp::Extrude { .. } => unreachable!(),
+        };
+        match session.transform_face_changes(picks, translate, origin_m, axis, angle_deg, scale, u_m, v_m) {
+            Ok(changes) => session.commit("transform face", changes),
+            Err(e) => failed(e),
+        }
+    };
+
+    let sketch_info = if !part_is_linked {
+        let cap_label = label.ends_with(".top")
+            || label.ends_with(".bottom")
+            || label.ends_with(".start")
+            || label.ends_with(".end");
+        if cap_label {
+            fab_model::program::split_id(object)
+                .and_then(|(inst, solid)| {
+                    let c = session.compiled.as_ref()?;
+                    let (solid_name, has_post) = crate::plate_edit::sketch_solid_info(c, inst, solid)?;
+                    Some((inst.to_string(), solid_name, has_post))
+                })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let try_sketch_cap = |session: &mut Session, inst: &str, solid_name: &str| -> fab_ai::Reply {
+        let Some(c) = session.compiled.as_ref() else {
+            return failed("program is not compiled".into());
+        };
+        let origin_s = to_sketch_pt(origin_plate);
+        let frame_s = [
+            unit3(to_sketch_dir(frame_plate[0])),
+            unit3(to_sketch_dir(frame_plate[1])),
+            unit3(to_sketch_dir(frame_plate[2])),
+        ];
+        let sk_op = match op {
+            FaceTransformOp::Move { delta } => SketchFaceOp::Move { delta: to_sketch_dir(delta) },
+            FaceTransformOp::Rotate { axis, deg } => SketchFaceOp::Rotate {
+                axis: unit3(to_sketch_dir(axis)),
+                deg: deg * det_sign,
+            },
+            FaceTransformOp::Scale { factors } => SketchFaceOp::Scale { factors },
+            FaceTransformOp::Extrude { .. } => unreachable!(),
+        };
+        match crate::plate_edit::face_cap_edits(c, inst, solid_name, origin_s, frame_s, sk_op) {
+            Ok(changes) => session.commit("transform face", changes),
+            Err(e) => failed(e),
+        }
+    };
+
+    // Route between parametric sketch cap transform and direct B-rep face transform:
+    // - Plain sketch cap (no post-ops): sketch cap transform keeps splines & loft fully editable.
+    // - Sketch cap with post-ops (e.g. per-edge fillets): normal move & 3D tilt prefer direct
+    //   B-rep `transform_face` first so tangent blends follow automatically; twist / scale /
+    //   sideways shear try sketch loft conversion (rewriting cap names) first, then B-rep.
+    // - General exact B-rep faces (boxes, cylinders, booleans, pulled bosses, side walls):
+    //   direct B-rep `transform_face`, falling back to `pull_plan` for normal moves on curved faces.
+    if let Some((inst, solid_name, has_post)) = sketch_info {
+        let prefer_brep = has_post
+            && match op {
+                FaceTransformOp::Move { delta } => {
+                    let n = frame_plate[2];
+                    let dn = dot3(delta, n);
+                    let side = [delta[0] - n[0] * dn, delta[1] - n[1] * dn, delta[2] - n[2] * dn];
+                    dn.abs() > 1e-4 && dot3(side, side).sqrt() < 1e-3
+                }
+                FaceTransformOp::Rotate { axis, .. } => dot3(axis, frame_plate[2]).abs() < 0.99,
+                FaceTransformOp::Scale { .. } | FaceTransformOp::Extrude { .. } => false,
+            };
+        if prefer_brep {
+            let r = try_brep(session);
+            if r.ok {
+                return r;
+            }
+            let fallback = try_sketch_cap(session, &inst, &solid_name);
+            return if fallback.ok { fallback } else { r };
+        }
+        let r = try_sketch_cap(session, &inst, &solid_name);
+        if r.ok {
+            return r;
+        }
+        let fallback = try_brep(session);
+        return if fallback.ok { fallback } else { r };
+    }
+
+    let r = try_brep(session);
+    if r.ok {
+        return r;
+    }
+    if let FaceTransformOp::Move { delta } = op {
+        let by = dot3(delta, frame_plate[2]);
+        if by.abs() > 1e-4 {
+            if let Ok(plan) = session.pull_plan(picks) {
+                let clamped = by.clamp(plan.min, plan.max);
+                let pr = session.commit("move face", plan.template.changes(clamped));
+                if pr.ok {
+                    return pr;
+                }
+            }
+        }
+    }
+    r
 }
 
 

@@ -134,11 +134,11 @@ impl Origin {
                 let centre = if code { T::split(Horizontal, FromB(width.unwrap_or(CODE_START_W)), plate, T::area(Editor::Code)) } else { plate };
                 let left = T::area(Editor::Plates);
                 let top = T::stack(&[Editor::Slicer, Editor::Printer], 0);
-                let below = T::stack(&[Editor::Overrides, Editor::Analysis], 0);
+                let below = T::area(Editor::Overrides);
                 let right = T::split(Vertical, Weighted(0.5), top, below);
                 T::split(Horizontal, FromA(250.0), left, T::split(Horizontal, FromB(320.0), centre, right))
             }
-            Origin::Mechanics => T::split(Horizontal, FromB(320.0), plate(), T::area(Editor::Analysis)),
+            Origin::Mechanics => plate(),
             Origin::Monitor => {
                 // (the printer's camera, its calibration: its section in Printers)
                 T::split(Horizontal, FromB(460.0), plate(), T::area(Editor::Printer))
@@ -175,7 +175,7 @@ pub(crate) fn design_with_parts(code: (bool, Option<f64>)) -> AreaTree {
     let plate = if code { T::split(Horizontal, FromB(width.unwrap_or(CODE_START_W)), plate, T::area(Editor::Code)) } else { plate };
     let left = T::stack(&[Editor::Plates, Editor::Parts], 1);
     let top = T::stack(&[Editor::Slicer, Editor::Printer], 0);
-    let below = T::stack(&[Editor::Overrides, Editor::Analysis], 0);
+    let below = T::area(Editor::Overrides);
     let right = T::split(Vertical, Weighted(0.5), top, below);
     T::split(Horizontal, FromA(250.0), left, T::split(Horizontal, FromB(320.0), plate, right)).numbered()
 }
@@ -977,30 +977,10 @@ impl Workspaces {
 }
 
 /// A saved layout without the retired editors' tabs ([`Editor::retired`]: e.g. Parameters is a
-/// section of Part, and Slice/Strength/Force/Mechanics consolidated into Analysis). The first
-/// retired analysis tab migrates in place to [`Editor::Analysis`] when the layout doesn't already
-/// hold one; any remaining retired tabs leave as Close tab takes them, an area they empty with them.
+/// section of Part, Product and Analysis moved into 3D viewport modes). A Device tab migrates in
+/// place to [`Editor::Viewport`] when the layout doesn't already hold one; any remaining retired
+/// tabs leave as Close tab takes them, an area they empty with them.
 fn without_retired(mut tree: AreaTree) -> AreaTree {
-    fn promote_analysis(node: &mut AreaTree, done: &mut bool) {
-        if *done {
-            return;
-        }
-        match node {
-            AreaTree::Area { tabs, .. } => {
-                for inst in tabs.iter_mut() {
-                    if matches!(inst.editor, Editor::Slice | Editor::Strength | Editor::Force | Editor::Mechanics) {
-                        *inst = Instance::first(Editor::Analysis);
-                        *done = true;
-                        return;
-                    }
-                }
-            }
-            AreaTree::Split { a, b, .. } => {
-                promote_analysis(a, done);
-                promote_analysis(b, done);
-            }
-        }
-    }
     fn promote_device(node: &mut AreaTree, done: &mut bool) {
         if *done {
             return;
@@ -1021,10 +1001,6 @@ fn without_retired(mut tree: AreaTree) -> AreaTree {
             }
         }
     }
-    if tree.showing(Editor::Analysis).is_none() {
-        let mut done = false;
-        promote_analysis(&mut tree, &mut done);
-    }
     if tree.showing(Editor::Viewport).is_none() {
         let mut done = false;
         promote_device(&mut tree, &mut done);
@@ -1042,22 +1018,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn without_retired_migrates_legacy_analysis_editors_to_single_analysis_tab() {
-        // Legacy Design right-bottom stack: Overrides + Strength -> Overrides + Analysis.
+    fn without_retired_removes_legacy_analysis_dock_tabs() {
+        // Legacy Design right-bottom stack: Overrides + Strength/Analysis -> Overrides alone.
         let legacy_design = AreaTree::split(
             SplitterAxis::Horizontal,
             SplitterAlign::FromB(320.0),
             AreaTree::area(Editor::Viewport),
-            AreaTree::stack(&[Editor::Overrides, Editor::Strength], 0),
+            AreaTree::stack(&[Editor::Overrides, Editor::Strength, Editor::Analysis], 0),
         )
         .numbered();
         let migrated = without_retired(legacy_design);
         assert!(migrated.showing(Editor::Strength).is_none());
-        let area = migrated.showing(Editor::Analysis).expect("Strength migrated to Analysis");
-        assert_eq!(migrated.showing(Editor::Overrides), Some(area));
+        assert!(migrated.showing(Editor::Analysis).is_none(), "retired Analysis dock tab dropped");
+        let area = migrated.showing(Editor::Overrides).expect("Overrides stays");
         assert_eq!(migrated.instance(area).map(|i| i.editor), Some(Editor::Overrides), "front tab preserved");
 
-        // Legacy Mechanics layout: Viewport + Mechanics -> Viewport + Analysis.
+        // Legacy Mechanics layout: Viewport + Mechanics -> Viewport alone.
         let legacy_mech = AreaTree::split(
             SplitterAxis::Horizontal,
             SplitterAlign::FromB(320.0),
@@ -1067,19 +1043,20 @@ mod tests {
         .numbered();
         let migrated_mech = without_retired(legacy_mech);
         assert!(migrated_mech.showing(Editor::Mechanics).is_none());
-        assert!(migrated_mech.showing(Editor::Analysis).is_some(), "Mechanics right pane kept as Analysis");
+        assert!(migrated_mech.showing(Editor::Analysis).is_none());
+        assert!(migrated_mech.showing(Editor::Viewport).is_some(), "3D Viewport kept");
 
-        // Custom layout with multiple legacy analysis editors collapses to a single Analysis tab.
+        // Custom layout with multiple legacy analysis editors strips all retired tabs cleanly.
         let legacy_multi = AreaTree::split(
             SplitterAxis::Horizontal,
             SplitterAlign::FromB(320.0),
             AreaTree::stack(&[Editor::Viewport, Editor::Slice], 0),
-            AreaTree::stack(&[Editor::Force, Editor::Strength], 0),
+            AreaTree::stack(&[Editor::Force, Editor::Strength, Editor::Analysis], 0),
         )
         .numbered();
         let migrated_multi = without_retired(legacy_multi);
-        let analysis_count = migrated_multi.instances().iter().filter(|(_, i)| i.editor == Editor::Analysis).count();
-        assert_eq!(analysis_count, 1, "multiple legacy analysis tabs consolidate into one");
+        assert!(migrated_multi.showing(Editor::Analysis).is_none());
+        assert!(migrated_multi.showing(Editor::Viewport).is_some());
         assert!(migrated_multi.instances().iter().all(|(_, i)| !i.editor.retired()));
     }
 

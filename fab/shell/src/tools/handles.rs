@@ -177,6 +177,24 @@ fn count_key(object: &str, param: &str, delta: f64) -> u64 {
     (1 << 63) | (LiveId::from_str(object).str_append(param).0 << 1) | u64::from(delta > 0.0)
 }
 
+/// What a primary press in `FabShapeHandles::pick_input` will do if released without dragging.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldKind {
+    /// Normal click inside Edit shape (`GizmoMode::Shape`), optionally Shift-adding or double-clicking.
+    Active { add: bool, body: bool },
+    /// Plain second click on an already-selected model in Select mode: enters sequential sub-element
+    /// mode (`GizmoMode::Shape`, `PickKind::Any`) and selects the face, edge, or vertex under the pointer.
+    SequentialEnter,
+    /// Plain click on an unselected model while in sequential sub-element mode: clears prior sub-element
+    /// picks, exits back to whole-model mode (`GizmoMode::Off`), and previews sub-elements on the new model.
+    SequentialSwitch,
+    /// Plain click on empty space while in sequential sub-element mode: clears picks and returns to `GizmoMode::Off`.
+    SequentialClear,
+    /// Plain first click on an unselected model in `GizmoMode::Off`: `ToolSet` selects the model; on release,
+    /// immediately triggers a sub-element hover preview at the pointer.
+    FirstSelect,
+}
+
 #[derive(Clone, Debug)]
 struct Drag {
     key: String,
@@ -316,11 +334,11 @@ pub struct FabShapeHandles {
     #[rust]
     press: Option<DVec2>,
     /// A press in the Edit shape mode held still opens Select Other ([`super::picks`]): its
-    /// timer, and where it was pressed, with Shift, as a double click.
+    /// timer, and where it was pressed along with what releasing it will do.
     #[rust]
     hold: Timer,
     #[rust]
-    held: Option<(DVec2, bool, bool, super::picks::SceneHit)>,
+    held: Option<(DVec2, HeldKind, super::picks::SceneHit)>,
     /// The right press waiting for the ring, and the latest position within its travel threshold.
     #[rust]
     menu_down: Option<(DVec2, DVec2)>,
@@ -1091,48 +1109,140 @@ impl FabShapeHandles {
         false
     }
 
-    /// The Edit shape mode's picks: hover asks what a click would take, a click picks (Shift
-    /// adds, a double click the body), a press held still opens Select Other. A press on a
-    /// handle is the handle's.
-    fn pick_input(&mut self, cx: &mut Cx, input: &ViewportInput, state: &AppState) {
+    /// Sub-element hover and click picking:
+    /// - In explicit Edit shape mode (`GizmoMode::Shape`, `!sequential`), hovering previews and
+    ///   clicking picks sub-elements on any model (Shift adds/toggles, double-click picks body,
+    ///   press-and-hold opens Select Other).
+    /// - In Design Select mode (`GizmoMode::Off`), first click selects the model (triggering live
+    ///   sub-element hover preview on it) and second click on the already-selected model enters
+    ///   sequential sub-element mode and selects the hovered face, edge, or vertex.
+    /// - In sequential sub-element mode, clicking an unselected model switches back to whole-model
+    ///   selection on that model, and clicking empty space clears back to `GizmoMode::Off`.
+    fn pick_input(&mut self, cx: &mut Cx, input: &ViewportInput, state: &AppState, gizmo_busy: bool) {
         use super::picks::PickAction;
-        if !super::picks::active(state) {
+        use crate::ui::stage::StageAction;
+        let active = super::picks::active(state);
+        let seq_ready = super::picks::sequential_ready(state);
+        let can_select_model = state.ui.gizmo == GizmoMode::Off
+            && state.tool == Tool::Select
+            && state.ui.in_mode(PlateMode::Design)
+            && !state.ui.lay_flat
+            && !state.parts_under_slice();
+        if !active && !can_select_model {
+            if state.picks.under.is_some() {
+                cx.action(PickAction::Hover(None));
+            }
             return;
         }
         let scene = super::picks::SceneHit { revision: state.scene_revision, hit: input.hit };
+        let part_hit = input.hit.filter(|h| state.plate.part_of(h.element).is_some());
         match input.kind {
-            ViewportInputKind::PointerMove { pos, buttons: 0, .. } => {
+            ViewportInputKind::PointerMove { pos, buttons: 0, mods, .. } => {
                 if self.last_pick.is_some_and(|p| (pos - p).length() >= 4.0) {
                     self.last_pick = None;
                 }
                 let on_sketch = super::array::active() || super::sketch::handle_busy() || super::sketch::extrude_handle_at(state, input.rect, self.pane, pos) || super::merge::handle_busy() || super::merge::handle_at(state, input.rect, self.pane, pos);
-                let ray = (self.hover.is_none() && !on_sketch && state.picks.other.is_none()).then(|| self.pick_ray(cx, state, pos));
-                let view = (*state.view.camera(self.pane), self.area.rect(cx));
-                cx.action(PickAction::Hover(ray.map(|(from, dir, pixel)| super::picks::Hover { scene, from, dir, pixel, at: pos, view })));
+                let hover_allowed = if active && !state.picks.sequential {
+                    true
+                } else if active && state.picks.sequential {
+                    part_hit.is_some_and(|h| state.scene_state.selection.contains(h.element))
+                } else if seq_ready {
+                    part_hit.is_some_and(|h| state.scene_state.selection.contains(h.element))
+                } else {
+                    false
+                };
+                // While holding Shift in Edit shape mode to multi-pick edges/faces, keep live
+                // sub-element hover active even near an auto-opened bevel arrow grip.
+                let handle_hot = self.hover.is_some() && !(active && mods.shift);
+                let ray = (hover_allowed && !gizmo_busy && !handle_hot && !on_sketch && state.picks.other.is_none()).then(|| self.pick_ray(cx, state, pos));
+                if ray.is_some() || state.picks.under.is_some() || active {
+                    let view = (*state.view.camera(self.pane), self.area.rect(cx));
+                    cx.action(PickAction::Hover(ray.map(|(from, dir, pixel)| super::picks::Hover { scene, from, dir, pixel, at: pos, view })));
+                }
             }
             ViewportInputKind::PointerMove { pos, .. } => {
-                if self.held.is_some_and(|(at, _, _, _)| (pos - at).length() >= 4.0) {
+                let slop = if matches!(self.held, Some((_, HeldKind::Active { add: true, .. }, _))) { 8.0 } else { 4.0 };
+                if self.held.is_some_and(|(at, _, _)| (pos - at).length() >= slop) {
                     cx.stop_timer(self.hold);
                     self.held = None;
                 }
             }
             ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, mods, tap_count } => {
-                // Select Other open: this press closes it (a row's press is the overlay's); handles take their own presses.
+                // Select Other open: this press closes it (a row's press is the overlay's); handles and gizmos take their own presses.
+                // When Shift-clicking in Edit shape mode, never let a nearby bevel arrow grip swallow the multi-pick.
                 let on_sketch = super::array::active() || super::sketch::handle_busy() || super::sketch::extrude_handle_at(state, input.rect, self.pane, pos) || super::merge::handle_busy() || super::merge::handle_at(state, input.rect, self.pane, pos);
-                if state.picks.other.is_some() || on_sketch || (self.target_at(pos).is_some() && !self.on_last_pick(state, pos)) {
+                let on_handle = self.target_at(pos).is_some() && !self.on_last_pick(state, pos) && !(active && mods.shift);
+                if state.picks.other.is_some() || on_sketch || gizmo_busy || on_handle {
                     self.held = None;
                     return;
                 }
-                self.held = Some((pos, mods.shift, tap_count >= 2, scene));
-                self.hold = cx.start_timeout(HOLD_SECONDS);
+                let plain = !mods.shift && !mods.control && !mods.logo && !mods.alt;
+                let shift_only = mods.shift && !mods.control && !mods.logo && !mods.alt;
+                if active {
+                    if state.picks.sequential && plain {
+                        if part_hit.is_some_and(|h| state.scene_state.selection.contains(h.element)) {
+                            let body = tap_count >= 2 && self.on_last_pick(state, pos);
+                            self.held = Some((pos, HeldKind::Active { add: false, body }, scene));
+                            self.hold = cx.start_timeout(HOLD_SECONDS);
+                        } else if part_hit.is_some() {
+                            self.held = Some((pos, HeldKind::SequentialSwitch, scene));
+                        } else {
+                            self.held = Some((pos, HeldKind::SequentialClear, scene));
+                        }
+                    } else {
+                        // Never promote a Shift-click (even rapid within the double-click window) to a Body pick.
+                        let body = !mods.shift && tap_count >= 2 && (!state.picks.sequential || self.on_last_pick(state, pos));
+                        self.held = Some((pos, HeldKind::Active { add: mods.shift, body }, scene));
+                        self.hold = cx.start_timeout(HOLD_SECONDS);
+                    }
+                } else if plain || shift_only {
+                    if seq_ready && part_hit.is_some_and(|h| state.scene_state.selection.contains(h.element)) {
+                        self.held = Some((pos, HeldKind::SequentialEnter, scene));
+                    } else if plain && part_hit.is_some() {
+                        self.held = Some((pos, HeldKind::FirstSelect, scene));
+                    } else {
+                        self.held = None;
+                    }
+                } else {
+                    self.held = None;
+                }
             }
             ViewportInputKind::PointerUp { button: PointerButton::Primary, pos, .. } => {
                 cx.stop_timer(self.hold);
-                if let Some((at, add, body, down)) = self.held.take() {
-                    if (pos - at).length() < 4.0 && down.revision == scene.revision {
-                        self.last_pick = Some(pos);
-                        let (from, dir, pixel) = self.pick_ray(cx, state, pos);
-                        cx.action(PickAction::At { scene, from, dir, pixel, add, body });
+                if let Some((at, kind, down)) = self.held.take() {
+                    let slop = if matches!(kind, HeldKind::Active { add: true, .. }) { 8.0 } else { 4.0 };
+                    if (pos - at).length() < slop && down.revision == scene.revision {
+                        match kind {
+                            HeldKind::Active { add, body } => {
+                                self.last_pick = Some(pos);
+                                let (from, dir, pixel) = self.pick_ray(cx, state, pos);
+                                cx.action(PickAction::At { scene, from, dir, pixel, add, body });
+                            }
+                            HeldKind::SequentialEnter => {
+                                self.last_pick = Some(pos);
+                                let (from, dir, pixel) = self.pick_ray(cx, state, pos);
+                                cx.action(PickAction::SequentialEnter { scene, from, dir, pixel });
+                            }
+                            HeldKind::SequentialSwitch => {
+                                self.last_pick = None;
+                                cx.action(PickAction::Clear);
+                                cx.action(StageAction::Gizmo(GizmoMode::Off));
+                                let (from, dir, pixel) = self.pick_ray(cx, state, pos);
+                                let view = (*state.view.camera(self.pane), self.area.rect(cx));
+                                cx.action(PickAction::Hover(Some(super::picks::Hover { scene, from, dir, pixel, at: pos, view })));
+                            }
+                            HeldKind::SequentialClear => {
+                                self.last_pick = None;
+                                cx.action(PickAction::Clear);
+                                cx.action(StageAction::Gizmo(GizmoMode::Off));
+                            }
+                            HeldKind::FirstSelect => {
+                                self.last_pick = None;
+                                let (from, dir, pixel) = self.pick_ray(cx, state, pos);
+                                let view = (*state.view.camera(self.pane), self.area.rect(cx));
+                                cx.action(PickAction::Hover(Some(super::picks::Hover { scene, from, dir, pixel, at: pos, view })));
+                            }
+                        }
                     }
                 }
             }
@@ -1186,33 +1296,36 @@ impl FabShapeHandles {
         self.draw_prim.redraw(cx);
     }
 
-    pub(crate) fn handle_viewport_input(&mut self, cx: &mut Cx, input: &ViewportInput, state: &mut AppState) {
+    pub(crate) fn handle_viewport_input(&mut self, cx: &mut Cx, input: &ViewportInput, state: &mut AppState, gizmo_busy: bool) {
         if !design_overlay_active(self.visible, state) { return; }
         if self.menu_input(cx, input, state) { return; }
         if self.drag.is_some() || self.editing.is_some() { return; }
-        self.pick_input(cx, input, state);
+        // Update shape-handle hover first so `pick_input` suppresses sub-element hover on parameter grips.
+        if let ViewportInputKind::PointerMove { pos, buttons: 0, .. } = input.kind {
+            let target = Self::wanted(state).and_then(|_| self.target_at(pos));
+            if target != self.hover {
+                let previous = self.hover.take().map(|t| match t { Target::HandleGrip { key, .. } | Target::Count { key, .. } => key });
+                self.hover = target.clone();
+                let key = target.map(|t| match t { Target::HandleGrip { key, .. } | Target::Count { key, .. } => key });
+                if key.is_some() || state.params.hover == previous { state.params.hover = key; }
+                // Parameter hover and drag values appear in the viewport handles and the part panel.
+                crate::ui::redraw(cx, &[ids!(viewport), ids!(shape_handles), ids!(tab_part), ids!(xr)]);
+            }
+        }
+        self.pick_input(cx, input, state, gizmo_busy);
         match input.kind {
-            ViewportInputKind::PointerMove { pos, buttons: 0, .. } => {
-                let target = Self::wanted(state).and_then(|_| self.target_at(pos));
-                if target != self.hover {
-                    let previous = self.hover.take().map(|t| match t { Target::HandleGrip { key, .. } | Target::Count { key, .. } => key });
-                    self.hover = target.clone();
-                    let key = target.map(|t| match t { Target::HandleGrip { key, .. } | Target::Count { key, .. } => key });
-                    if key.is_some() || state.params.hover == previous { state.params.hover = key; }
-                    // Parameter hover and drag values appear in the viewport handles and the part panel.
-                    crate::ui::redraw(cx, &[ids!(viewport), ids!(shape_handles), ids!(tab_part), ids!(xr)]);
-                }
-                if self.hover.is_some() || (picks::active(state) && state.picks.under.is_some()) {
+            ViewportInputKind::PointerMove { buttons: 0, .. } => {
+                if self.hover.is_some() || (!gizmo_busy && picks::hover_active(state) && state.picks.under.is_some()) {
                     cx.set_cursor(MouseCursor::Hand);
                 }
             }
             ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, .. } => {
                 // Only focus subobject features on viewport clicks when outside sub-element pick mode
-                // or when explicitly picking Features — never hijack Edge/Face/Body/Any clicks with
-                // a subobject ghost.
-                let focus_clicks = !picks::active(state) || state.picks.filter == picks::PickKind::Feature;
+                // or when explicitly picking Features — never hijack sequential/Edge/Face/Vertex/Any
+                // clicks with a subobject ghost.
+                let focus_clicks = self.held.is_none() && (!picks::active(state) || state.picks.filter == picks::PickKind::Feature);
                 let on_sketch = super::array::active() || super::sketch::handle_busy() || super::sketch::extrude_handle_at(state, input.rect, self.pane, pos) || super::merge::handle_busy() || super::merge::handle_at(state, input.rect, self.pane, pos);
-                self.press = Self::wanted(state).filter(|_| focus_clicks && !on_sketch && self.target_at(pos).is_none()).map(|_| pos);
+                self.press = Self::wanted(state).filter(|_| focus_clicks && !gizmo_busy && !on_sketch && self.target_at(pos).is_none()).map(|_| pos);
             }
             ViewportInputKind::PointerUp { button: PointerButton::Primary, pos, .. } => {
                 if self.press.take().is_some_and(|p| (pos - p).length() < 4.0) {
@@ -1384,7 +1497,7 @@ impl Widget for FabShapeHandles {
         let Some(state) = scope.data.get_mut::<AppState>() else { return };
         // A press held still in the Edit shape mode: Select Other at the pointer, and no click.
         if self.hold.is_event(event).is_some() {
-            if let Some((at, add, _, scene)) = self.held.take() {
+            if let Some((at, HeldKind::Active { add, .. }, scene)) = self.held.take() {
                 let (from, dir, pixel) = self.pick_ray(cx, state, at);
                 cx.action(super::picks::PickAction::Other { scene, from, dir, pixel, at, add });
             }
@@ -1448,7 +1561,7 @@ impl Widget for FabShapeHandles {
         // Only a plain left press on a grip is ours: the other buttons and Cmd/Ctrl's dolly are
         // the camera's, over a grip or not.
         if let Event::MouseDown(e) = event {
-            if !e.button.is_primary() || e.modifiers.control || e.modifiers.logo || self.target_at(e.abs).is_none() || self.on_last_pick(state, e.abs) { return; }
+            if !e.button.is_primary() || e.modifiers.control || e.modifiers.logo || (e.modifiers.shift && picks::active(state)) || self.target_at(e.abs).is_none() || self.on_last_pick(state, e.abs) { return; }
         }
         if let Event::TouchUpdate(e) = event {
             if self.drag.is_none() && !e.touches.iter().any(|t| self.target_at(t.abs).is_some()) { return; }
@@ -1901,7 +2014,7 @@ mod tests {
         state.plate.sketch_solids.push((
             "sketch1".into(),
             "extrude1".into(),
-            SketchMake::Extrude { of: "spline1".into(), height: 30.0, top: 4.0, bottom: 2.0, top_chamfer: false, bottom_chamfer: false, taper: 1.0, twist: 0.0 },
+            SketchMake::Extrude { of: "spline1".into(), height: 30.0, top: 4.0, bottom: 2.0, top_chamfer: false, bottom_chamfer: false, taper: [1.0, 1.0], twist: 0.0 },
         ));
 
         let keys: Vec<&str> = desktop_shown_params(&state, &pp).into_iter().map(|p| p.key.as_str()).collect();
@@ -2032,5 +2145,122 @@ mod tests {
         let ParamValue::Num(v_out) = drag_value(h, &ParamValue::Num(0.0), HandleGrip::default(), &outward, [0.0, 1.0, 0.0]).unwrap() else { panic!() };
         assert!((v_in - 3.0).abs() < 1e-6, "inward drag must yield +3 mm fillet, got {v_in}");
         assert!((v_out + 3.0).abs() < 1e-6, "outward drag must yield -3 mm chamfer, got {v_out}");
+    }
+
+    #[test]
+    fn sequential_clicks_select_model_then_subelement_with_hover_feedback() {
+        use crate::model::{ElementId, RayHit};
+        use crate::tools::picks::PickAction;
+        use crate::ui::shell::tests::PartTest;
+        use crate::ui::stage::StageAction;
+
+        let mut test = PartTest::new(|vm| {
+            super::script_mod(vm);
+            let value = vm.eval(script! { use mod.widgets.* FabShapeHandles{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        {
+            let mut state = test.state.borrow_mut();
+            state.ui.enter(Workspace::Design);
+            state.tool = Tool::Select;
+            state.ui.gizmo = GizmoMode::Off;
+            for (i, object) in ["part_a", "part_b"].into_iter().enumerate() {
+                state.plate.parts.push(PlatePart {
+                    element: Some(ElementId(i as u32)),
+                    object: object.into(),
+                    ..Default::default()
+                });
+            }
+        }
+        test.draw();
+
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(800.0, 600.0) };
+        let pos = dvec2(400.0, 300.0);
+        let hit_el = |id: u32| {
+            Some(RayHit {
+                element: ElementId(id),
+                batch: 0,
+                triangle: 0,
+                t: 1.0,
+                bary: [0.0, 0.0],
+                point: vec3(0.0, 0.0, 0.0),
+                normal: vec3(0.0, 0.0, 1.0),
+            })
+        };
+        let send = |test: &mut PartTest, kind: ViewportInputKind, hit: Option<RayHit>, gizmo_busy: bool| {
+            let input = ViewportInput { rect, kind, hit };
+            let mut state = test.state.borrow_mut();
+            test.cx.capture_actions(|cx| {
+                let mut h = test.root.borrow_mut::<FabShapeHandles>().unwrap();
+                h.handle_viewport_input(cx, &input, &mut state, gizmo_busy);
+            })
+        };
+
+        // 1. Nothing selected: hovering part A does NOT trigger sub-element hover.
+        let acts = send(&mut test, ViewportInputKind::PointerMove { pos, delta: dvec2(0.0, 0.0), buttons: 0, mods: Default::default() }, hit_el(0), false);
+        assert!(acts.iter().all(|a| !matches!(a.downcast_ref::<PickAction>(), Some(PickAction::Hover(Some(_))))));
+
+        // 2. First click on unselected part A: does NOT enter sub-element mode; triggers immediate hover preview for 2nd click.
+        let _ = send(&mut test, ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, mods: Default::default(), tap_count: 1 }, hit_el(0), false);
+        let acts = send(&mut test, ViewportInputKind::PointerUp { button: PointerButton::Primary, pos, mods: Default::default() }, hit_el(0), false);
+        assert!(acts.iter().all(|a| !matches!(a.downcast_ref::<PickAction>(), Some(PickAction::SequentialEnter { .. } | PickAction::At { .. }))));
+        assert!(acts.iter().any(|a| matches!(a.downcast_ref::<PickAction>(), Some(PickAction::Hover(Some(_))))));
+
+        // Simulate ToolSet + App applying SelectOnly(A).
+        test.state.borrow_mut().scene_state.select_only(ElementId(0));
+
+        // 3. Part A is now sole-selected: hovering A previews its sub-elements; hovering a gizmo handle or unselected B clears preview.
+        let acts = send(&mut test, ViewportInputKind::PointerMove { pos, delta: dvec2(0.0, 0.0), buttons: 0, mods: Default::default() }, hit_el(0), false);
+        assert!(acts.iter().any(|a| matches!(a.downcast_ref::<PickAction>(), Some(PickAction::Hover(Some(_))))), "hovering selected model previews sub-elements");
+
+        let acts = send(&mut test, ViewportInputKind::PointerMove { pos, delta: dvec2(0.0, 0.0), buttons: 0, mods: Default::default() }, hit_el(0), true);
+        assert!(acts.iter().all(|a| !matches!(a.downcast_ref::<PickAction>(), Some(PickAction::Hover(Some(_))))), "gizmo handle suppresses sub-element hover");
+
+        let acts = send(&mut test, ViewportInputKind::PointerMove { pos, delta: dvec2(0.0, 0.0), buttons: 0, mods: Default::default() }, hit_el(1), false);
+        assert!(acts.iter().all(|a| !matches!(a.downcast_ref::<PickAction>(), Some(PickAction::Hover(Some(_))))), "hovering unselected model B suppresses sub-element hover");
+
+        // 4. Second click on already-selected part A (even a fast double-click tap_count=2) emits SequentialEnter.
+        let _ = send(&mut test, ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, mods: Default::default(), tap_count: 2 }, hit_el(0), false);
+        let acts = send(&mut test, ViewportInputKind::PointerUp { button: PointerButton::Primary, pos, mods: Default::default() }, hit_el(0), false);
+        assert!(acts.iter().any(|a| matches!(a.downcast_ref::<PickAction>(), Some(PickAction::SequentialEnter { .. }))), "second click drills into sub-element selection");
+
+        // Simulate App handling SequentialEnter.
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.gizmo = GizmoMode::Shape;
+            s.picks.sequential = true;
+            s.picks.filter = crate::tools::picks::PickKind::Any;
+        }
+
+        // 5. Clicking another sub-element on A stays in sub-element mode and emits PickAction::At.
+        let pos2 = dvec2(420.0, 310.0);
+        let _ = send(&mut test, ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: pos2, mods: Default::default(), tap_count: 1 }, hit_el(0), false);
+        let acts = send(&mut test, ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: pos2, mods: Default::default() }, hit_el(0), false);
+        assert!(acts.iter().any(|a| matches!(a.downcast_ref::<PickAction>(), Some(PickAction::At { add: false, body: false, .. }))));
+
+        // 5b. Rapid Shift-click (even with tap_count=2 and slight 5 pt hand drift) emits PickAction::At { add: true, body: false }.
+        let shift = KeyModifiers { shift: true, ..Default::default() };
+        let pos3 = dvec2(450.0, 320.0);
+        let pos3_up = dvec2(455.0, 321.0);
+        let _ = send(&mut test, ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: pos3, mods: shift, tap_count: 2 }, hit_el(0), false);
+        let _ = send(&mut test, ViewportInputKind::PointerMove { pos: pos3_up, delta: pos3_up - pos3, buttons: 1, mods: shift }, hit_el(0), false);
+        let acts = send(&mut test, ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: pos3_up, mods: shift }, hit_el(0), false);
+        assert!(
+            acts.iter().any(|a| matches!(a.downcast_ref::<PickAction>(), Some(PickAction::At { add: true, body: false, .. }))),
+            "Shift-click must multi-pick without promoting to Body: {acts:?}"
+        );
+
+        // 6. Clicking unselected part B exits sequential sub-element mode back to whole-model selection on B.
+        let _ = send(&mut test, ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, mods: Default::default(), tap_count: 1 }, hit_el(1), false);
+        let acts = send(&mut test, ViewportInputKind::PointerUp { button: PointerButton::Primary, pos, mods: Default::default() }, hit_el(1), false);
+        assert!(acts.iter().any(|a| matches!(a.downcast_ref::<PickAction>(), Some(PickAction::Clear))));
+        assert!(acts.iter().any(|a| matches!(a.downcast_ref::<StageAction>(), Some(StageAction::Gizmo(GizmoMode::Off)))));
+        assert!(acts.iter().any(|a| matches!(a.downcast_ref::<PickAction>(), Some(PickAction::Hover(Some(_))))));
+
+        // 7. Clicking empty space in sequential sub-element mode clears picks and exits to GizmoMode::Off.
+        let _ = send(&mut test, ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, mods: Default::default(), tap_count: 1 }, None, false);
+        let acts = send(&mut test, ViewportInputKind::PointerUp { button: PointerButton::Primary, pos, mods: Default::default() }, None, false);
+        assert!(acts.iter().any(|a| matches!(a.downcast_ref::<PickAction>(), Some(PickAction::Clear))));
+        assert!(acts.iter().any(|a| matches!(a.downcast_ref::<StageAction>(), Some(StageAction::Gizmo(GizmoMode::Off)))));
     }
 }

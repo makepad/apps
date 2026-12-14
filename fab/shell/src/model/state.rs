@@ -252,6 +252,9 @@ pub struct SceneState {
     pub nudge: Option<(ElementId, Pose)>,
     /// Mechanics: every moving part's rigid pose (row-major 3x4 in Fab's frame, metres, Z up; rest -> now).
     pub moves: Option<std::sync::Arc<std::collections::HashMap<ElementId, [[f32; 4]; 3]>>>,
+    /// Kinematic Pose tool (FK/IK): rigid poses shown in Design and Product modes without affecting
+    /// Print plate layout or slicing (row-major 3x4 in Fab's frame, metres, Z up; rest -> now).
+    pub kinematic: Option<std::sync::Arc<std::collections::HashMap<ElementId, [[f32; 4]; 3]>>>,
     /// A resin printer's slice shows the print where it is: these parts this far up Fab's Z
     /// (metres), on their supports, after any pose above.
     pub lift: Option<(std::sync::Arc<HashSet<ElementId>>, f32)>,
@@ -278,6 +281,19 @@ impl SceneState {
             self.moves = moves;
             self.bump();
         }
+    }
+
+    /// Show parts at these kinematic FK/IK poses (Design / Product modes), or clear back to rest.
+    pub fn set_kinematic(&mut self, kinematic: Option<std::sync::Arc<std::collections::HashMap<ElementId, [[f32; 4]; 3]>>>) {
+        if self.kinematic.is_some() || kinematic.is_some() {
+            self.kinematic = kinematic;
+            self.bump();
+        }
+    }
+
+    /// Kinematic pose of `element`, when posed away from rest.
+    pub fn kinematic_pose(&self, element: ElementId) -> Option<Pose> {
+        self.kinematic.as_ref().and_then(|m| m.get(&element).copied())
     }
 
     /// Show these parts this far up (metres), or where they are.

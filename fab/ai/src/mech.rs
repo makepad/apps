@@ -4,6 +4,7 @@
 //! can model, check, run, read and fix in a loop.
 
 use crate::out::{arr, deg, flag, int, mm, mm3, n, obj, opt, s, S};
+use makepad_csg_mech::kinematics::{IkPin, IkRequest, IkResult, KinematicRig, PoseState, RigJointKind};
 use makepad_csg_mech::sim::{Scenario, SimOptions, SimReport};
 use makepad_csg_mech::{JointCheck, Risk};
 use makepad_model::json::Value;
@@ -148,4 +149,219 @@ pub fn sim_value(r: &SimReport) -> S {
         ("cancelled", flag(r.cancelled)),
         ("ms", n(r.wall_ms.round())),
     ])
+}
+
+/// Persistent kinematic pose state held by a headless `fab_ai::Session` across `fab.pose` calls.
+pub struct HeadlessPose {
+    pub content: [u8; 32],
+    pub instance: String,
+    pub rig: KinematicRig,
+    pub state: PoseState,
+}
+
+impl HeadlessPose {
+    pub fn build(content: [u8; 32], mech: &fab_model::mech::Mech) -> Self {
+        let centers: Vec<[f64; 3]> = (0..mech.names.len())
+            .map(|pi| {
+                mech.finals
+                    .get(pi)
+                    .or_else(|| mech.originals.get(pi))
+                    .map(|mesh| {
+                        let b = mesh.bounding_box();
+                        [0.5 * (b.min.x + b.max.x), 0.5 * (b.min.y + b.max.y), 0.5 * (b.min.z + b.max.z)]
+                    })
+                    .unwrap_or([0.0; 3])
+            })
+            .collect();
+        let rig = KinematicRig::from_plan(&mech.plan, &mech.names, &mech.joint_ids, &centers);
+        let state = PoseState::rest(&rig);
+        Self { content, instance: mech.instance.clone(), rig, state }
+    }
+}
+
+/// Parse `joints` argument for `fab.pose {action: "set", joints: {...}}`.
+pub fn parse_pose_joints(args: &Value) -> Result<Vec<(String, Vec<f64>)>, String> {
+    let Some(Value::Obj(pairs)) = args.get("joints") else {
+        return Err("action 'set' needs joints: {joint_name: deg_or_mm, ...}".into());
+    };
+    if pairs.is_empty() {
+        return Err("joints must name at least one joint".into());
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for (name, val) in pairs {
+        let nums = match val {
+            Value::F64(f) if f.is_finite() => vec![*f],
+            Value::Int(i) => vec![*i as f64],
+            Value::Arr(a) => a
+                .iter()
+                .map(|item| num(item).ok_or_else(|| format!("joint '{name}' array items must be numbers")))
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => return Err(format!("joint '{name}' expects a number (deg or mm) or [swing_x, swing_y, twist] degrees")),
+        };
+        out.push((name.clone(), nums));
+    }
+    Ok(out)
+}
+
+/// Parse `part`, `to`, and optional `pin` arguments for `fab.pose {action: "ik", ...}`.
+pub fn parse_pose_ik(args: &Value) -> Result<(String, [f64; 3], Vec<String>), String> {
+    let Some(part) = args.get("part").and_then(Value::as_str) else {
+        return Err("action 'ik' needs part: \"part_name\"".into());
+    };
+    let to = match args.get("to") {
+        Some(Value::Arr(a)) if a.len() == 3 => [
+            num(&a[0]).ok_or("to must be [x, y, z] in model mm")?,
+            num(&a[1]).ok_or("to must be [x, y, z] in model mm")?,
+            num(&a[2]).ok_or("to must be [x, y, z] in model mm")?,
+        ],
+        _ => return Err("action 'ik' needs to: [x, y, z] in model mm".into()),
+    };
+    let pins = match args.get("pin") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Str(p)) => vec![p.clone()],
+        Some(Value::Arr(a)) => a
+            .iter()
+            .map(|v| v.as_str().map(str::to_string).ok_or_else(|| "pin entries must be part names".to_string()))
+            .collect::<Result<Vec<_>, _>>()?,
+        _ => return Err("pin must be an array of part names".into()),
+    };
+    Ok((part.to_string(), to, pins))
+}
+
+/// Structured Splash answer for `fab.pose` (shared by headless `Session` and the live app).
+pub fn pose_value(rig: &KinematicRig, state: &PoseState, ik: Option<(&str, &IkResult)>) -> S {
+    let frame = rig.solve_fk(state);
+    let root = rig.roots.first().and_then(|&idx| rig.bodies.get(idx)).map(|b| b.name.as_str()).unwrap_or("");
+    let joints = rig.joints.iter().filter(|j| j.in_tree && j.kind.is_movable()).map(|j| {
+        let val = state.values[j.index];
+        let locked = state.locked.get(j.index).copied().unwrap_or(false);
+        let (kind, value_field, limits_field) = match j.kind {
+            RigJointKind::Revolute { lower, upper, continuous } => (
+                if continuous { "bearing" } else { "hinge" },
+                ("value", deg(val.scalar().to_degrees())),
+                ("limits", if continuous { s("continuous") } else { arr([deg(lower.to_degrees()), deg(upper.to_degrees())]) }),
+            ),
+            RigJointKind::Prismatic { lower, upper } => (
+                "slider",
+                ("value", mm(val.scalar())),
+                ("limits", arr([mm(lower), mm(upper)])),
+            ),
+            RigJointKind::Spherical { cone, twist } => {
+                let b = val.ball();
+                let lim = match twist {
+                    Some((tlo, thi)) => obj(vec![("cone", deg(cone.to_degrees())), ("twist", arr([deg(tlo.to_degrees()), deg(thi.to_degrees())]))]),
+                    None => obj(vec![("cone", deg(cone.to_degrees()))]),
+                };
+                (
+                    "ball",
+                    ("angles", arr([deg(b[0].to_degrees()), deg(b[1].to_degrees()), deg(b[2].to_degrees())])),
+                    ("limits", lim),
+                )
+            }
+            RigJointKind::Flex { one_way } => (
+                "flex",
+                if one_way {
+                    ("value", deg(val.scalar().to_degrees()))
+                } else {
+                    let b = val.ball();
+                    ("angles", arr([deg(b[0].to_degrees()), deg(b[1].to_degrees())]))
+                },
+                ("limits", arr([deg(-120.0), deg(120.0)])),
+            ),
+            RigJointKind::Weld => unreachable!(),
+        };
+        obj(vec![
+            ("joint", s(&j.name)),
+            ("kind", s(kind)),
+            ("parts", arr([s(&rig.bodies[j.parent].name), s(&rig.bodies[j.child].name)])),
+            value_field,
+            limits_field,
+            ("locked", flag(locked)),
+        ])
+    });
+    let parts = rig.bodies.iter().enumerate().map(|(i, b)| {
+        let p = frame.bodies[i].apply_point(b.center);
+        obj(vec![("part", s(&b.name)), ("at", mm3(p))])
+    });
+    let mut fields = vec![
+        crate::checks::Check::of(ik.map_or(true, |(_, r)| r.converged || r.residual_mm < 1.0)).fields().remove(0),
+        ("posed", flag(!state.is_rest())),
+        ("root", s(root)),
+        ("joints", arr(joints)),
+        ("parts", arr(parts)),
+    ];
+    if let Some((part, r)) = ik {
+        fields.push((
+            "ik",
+            obj(vec![
+                ("part", s(part)),
+                ("converged", flag(r.converged)),
+                ("error_mm", mm(r.residual_mm)),
+                ("iterations", int(r.iterations as i64)),
+            ]),
+        ));
+    }
+    obj(fields)
+}
+
+/// Execute `fab.pose` against a [`HeadlessPose`].
+pub fn apply_headless_pose(pose: &mut HeadlessPose, args: &Value) -> Result<S, String> {
+    let action = args.get("action").and_then(Value::as_str).unwrap_or("info");
+    match action {
+        "info" => Ok(pose_value(&pose.rig, &pose.state, None)),
+        "reset" => {
+            pose.state.reset(&pose.rig);
+            Ok(pose_value(&pose.rig, &pose.state, None))
+        }
+        "set" => {
+            let pairs = parse_pose_joints(args)?;
+            for (name, nums) in pairs {
+                let ji = pose.rig.joint_by_name(&name).ok_or_else(|| {
+                    let avail: Vec<&str> = pose.rig.joints.iter().filter(|j| j.in_tree && j.kind.is_movable()).map(|j| j.name.as_str()).collect();
+                    format!("unknown joint '{name}'; available joints: {}", avail.join(", "))
+                })?;
+                match pose.rig.joints[ji].kind {
+                    RigJointKind::Prismatic { .. } => pose.state.set_scalar(&pose.rig, ji, nums.first().copied().unwrap_or(0.0)),
+                    RigJointKind::Revolute { .. } | RigJointKind::Flex { one_way: true } => {
+                        pose.state.set_scalar(&pose.rig, ji, nums.first().copied().unwrap_or(0.0).to_radians());
+                    }
+                    RigJointKind::Spherical { .. } | RigJointKind::Flex { one_way: false } => {
+                        let sx = nums.first().copied().unwrap_or(0.0).to_radians();
+                        let sy = nums.get(1).copied().unwrap_or(0.0).to_radians();
+                        let tw = nums.get(2).copied().unwrap_or(0.0).to_radians();
+                        pose.state.set_ball(&pose.rig, ji, [sx, sy, tw]);
+                    }
+                    RigJointKind::Weld => {}
+                }
+            }
+            Ok(pose_value(&pose.rig, &pose.state, None))
+        }
+        "ik" => {
+            let (part_name, target, pin_names) = parse_pose_ik(args)?;
+            let body = pose.rig.body_by_name(&part_name).ok_or_else(|| {
+                let avail: Vec<&str> = pose.rig.bodies.iter().map(|b| b.name.as_str()).collect();
+                format!("unknown part '{part_name}'; available parts: {}", avail.join(", "))
+            })?;
+            let frame = pose.rig.solve_fk(&pose.state);
+            let mut pins = Vec::new();
+            for pn in &pin_names {
+                if let Some(pb) = pose.rig.body_by_name(pn) {
+                    let c = pose.rig.bodies[pb].center;
+                    pins.push(IkPin { body: pb, local_point: c, world_target: frame.bodies[pb].apply_point(c) });
+                }
+            }
+            let req = IkRequest {
+                body,
+                local_point: pose.rig.bodies[body].center,
+                target,
+                pins: &pins,
+                allow_root_translate: true,
+                max_iters: 48,
+            };
+            let res = pose.rig.solve_ik(&mut pose.state, &req);
+            let name = pose.rig.bodies[body].name.clone();
+            Ok(pose_value(&pose.rig, &pose.state, Some((&name, &res))))
+        }
+        other => Err(format!("action is info, set, ik or reset, not '{other}'")),
+    }
 }

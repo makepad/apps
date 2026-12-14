@@ -286,6 +286,359 @@ pub fn pull(k: &mut Kernel, mut b: Body, faces: &[FaceId], by: f64) -> Result<Bo
     Ok(out)
 }
 
+/// Collect adjacent planar walls bounding `faces` (stepping across immediate tangent blend faces
+/// when present so scaling/shearing a filleted cap still finds its bounding walls).
+fn adjacent_planar_walls(
+    k: &Kernel,
+    b: &mut Body,
+    faces: &[FaceId],
+    cap_normal: [f64; 3],
+) -> Result<Vec<(FaceId, [f64; 3], [f64; 3])>, BrepError> {
+    use makepad_csg_brep::query::api_queries::face_internal_point;
+    use makepad_csg_brep::topology::face;
+    let mut visited: Vec<FaceId> = faces.to_vec();
+    let mut walls: Vec<(FaceId, [f64; 3], [f64; 3])> = Vec::new();
+    let mut blends: Vec<FaceId> = Vec::new();
+    for &f in faces {
+        for e in face::p4::edges(b, f, None, false, None)? {
+            for nb in crate::names::edge_faces(b, e)? {
+                if visited.contains(&nb) {
+                    continue;
+                }
+                visited.push(nb);
+                let (_, normal) = crate::tess::face_kind(k, b, nb)?;
+                if let Some(n) = normal {
+                    if dot3(n, cap_normal).abs() < 0.985 {
+                        let pt = face_internal_point(k, b, nb)?;
+                        walls.push((nb, [pt.x, pt.y, pt.z], n));
+                    }
+                } else {
+                    blends.push(nb);
+                }
+            }
+        }
+    }
+    for bf in blends {
+        for e in face::p4::edges(b, bf, None, false, None)? {
+            for nb in crate::names::edge_faces(b, e)? {
+                if visited.contains(&nb) {
+                    continue;
+                }
+                visited.push(nb);
+                let (_, normal) = crate::tess::face_kind(k, b, nb)?;
+                if let Some(n) = normal {
+                    if dot3(n, cap_normal).abs() < 0.985 {
+                        let pt = face_internal_point(k, b, nb)?;
+                        walls.push((nb, [pt.x, pt.y, pt.z], n));
+                    }
+                }
+            }
+        }
+    }
+    Ok(walls)
+}
+
+/// Build replacement tilted plane surfaces for adjacent planar walls so flat face(s) `faces`
+/// undergo an in-plane scale `(su, sv)` around `origin` along `(u, v)` and/or an in-plane shear
+/// translation `shear_uv` while the opposite base edges of the walls stay fixed.
+#[allow(clippy::too_many_arguments)]
+fn planar_wall_hinge_surfaces(
+    k: &Kernel,
+    b: &mut Body,
+    faces: &[FaceId],
+    origin: [f64; 3],
+    cap_normal: [f64; 3],
+    u: [f64; 3],
+    v: [f64; 3],
+    scale: [f64; 2],
+    shear_uv: [f64; 3],
+) -> Result<Vec<(FaceId, makepad_csg_brep::surface::surface::Surface)>, BrepError> {
+    use makepad_csg_brep::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
+    use makepad_csg_brep::topology::{edge, face};
+
+    let walls = adjacent_planar_walls(k, b, faces, cap_normal)?;
+    if walls.is_empty() {
+        return Err(input("this face has no adjacent planar walls to reshape"));
+    }
+    let z_top = dot3(origin, cap_normal);
+    let non_uniform = (scale[0] - scale[1]).abs() > 1e-4;
+    let mut out = Vec::new();
+    for (w, p_w, n_w) in walls {
+        let Some(d) = unit3(cross3(cap_normal, n_w)) else { continue };
+        if non_uniform {
+            // Scaling a diagonal wall non-uniformly twists its top edge relative to its bottom hinge.
+            let du = dot3(d, u);
+            let dv = dot3(d, v);
+            let d_sc = [
+                u[0] * (du * scale[0]) + v[0] * (dv * scale[1]),
+                u[1] * (du * scale[0]) + v[1] * (dv * scale[1]),
+                u[2] * (du * scale[0]) + v[2] * (dv * scale[1]),
+            ];
+            let l_sc = dot3(d_sc, d_sc).sqrt();
+            if l_sc > 1e-9 && dot3(cross3(d, d_sc), cross3(d, d_sc)).sqrt() > 1e-3 * l_sc {
+                return Err(input("non-uniform face scale needs axis-aligned side walls or a loft/sketch cap"));
+            }
+        }
+        let Some(perp) = unit3(cross3(d, cap_normal)) else { continue };
+        let denom = dot3(perp, n_w);
+        if denom.abs() < 1e-6 {
+            continue;
+        }
+        // Find the farthest (base) extent of wall `w` below `z_top` along `cap_normal`.
+        let mut z_far = z_top;
+        for e in face::p4::edges(b, w, None, false, None)? {
+            let Some(curve) = edge::curve(b, e)? else { continue };
+            let interval = edge::interval(b, e)?;
+            for t in [interval.min(), interval.max()] {
+                if let Ok(pt) = curve.evaluate_point(k, t) {
+                    let z = dot3([pt.x, pt.y, pt.z], cap_normal);
+                    if z < z_far {
+                        z_far = z;
+                    }
+                }
+            }
+        }
+        let h = z_top - z_far;
+        if h <= 1e-3 {
+            continue;
+        }
+        let c_w = dot3(p_w, n_w);
+        let s_top = (c_w - dot3(origin, n_w)) / denom;
+        let t0 = [
+            origin[0] + perp[0] * s_top,
+            origin[1] + perp[1] * s_top,
+            origin[2] + perp[2] * s_top,
+        ];
+        let o_bot = [
+            origin[0] - cap_normal[0] * h,
+            origin[1] - cap_normal[1] * h,
+            origin[2] - cap_normal[2] * h,
+        ];
+        let s_bot = (c_w - dot3(o_bot, n_w)) / denom;
+        let b0 = [
+            o_bot[0] + perp[0] * s_bot,
+            o_bot[1] + perp[1] * s_bot,
+            o_bot[2] + perp[2] * s_bot,
+        ];
+        let rel = sub3(t0, origin);
+        let du = dot3(rel, u) * scale[0];
+        let dv = dot3(rel, v) * scale[1];
+        let t1 = [
+            origin[0] + u[0] * du + v[0] * dv + shear_uv[0],
+            origin[1] + u[1] * du + v[1] * dv + shear_uv[1],
+            origin[2] + u[2] * du + v[2] * dv + shear_uv[2],
+        ];
+        let a0 = sub3(t0, b0);
+        let a1 = sub3(t1, b0);
+        let ang0 = dot3(a0, perp).atan2(dot3(a0, cap_normal));
+        let ang1 = dot3(a1, perp).atan2(dot3(a1, cap_normal));
+        let theta = ang1 - ang0;
+        if theta.abs() < 1e-6 {
+            continue;
+        }
+        if theta.abs() >= 1.4 {
+            return Err(input("face transform angle exceeds planar wall limit"));
+        }
+        let motion = FaceMotion::new(Vec3::ZERO, v3d(b0), v3d(d), theta)
+            .map_err(|e| BrepError::Kernel(e.to_string()))?;
+        if let Some(surface) = transformed_face_surface(k, b, w, &motion)? {
+            out.push((w, surface));
+        }
+    }
+    Ok(out)
+}
+
+/// Apply replacement surfaces to `b` via `OffsetFacesExecutive::move_onto` (so tangent blends
+/// follow automatically), falling back to `local_operation_simple` if blend-following refuses.
+fn apply_move_onto(
+    k: &mut Kernel,
+    b: &mut Body,
+    targets: &[FaceId],
+    surfaces: Vec<makepad_csg_brep::surface::surface::Surface>,
+) -> Result<(), BrepError> {
+    use makepad_csg_brep::offset::offset_faces::OffsetFacesExecutive;
+    use makepad_csg_brep::topology::brep::local_operation::local_operation_simple;
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let backup = copy_body(k, b, 77_001)?;
+    let mut backup_surfaces = Vec::with_capacity(surfaces.len());
+    for s in &surfaces {
+        backup_surfaces.push(s.copy(k)?);
+    }
+    let mut exec = OffsetFacesExecutive::new();
+    match exec.move_onto(k, b, targets, surfaces) {
+        Ok(()) if brep_is_manifold_solid(b).unwrap_or(false) => Ok(()),
+        Ok(()) | Err(_) => {
+            *b = backup;
+            local_operation_simple(k, b, targets, backup_surfaces)?;
+            if !brep_is_manifold_solid(b)? {
+                return Err(input("face transform produced a non-manifold or inverted solid"));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Compute the replacement surfaces (for name propagation in `engine::names_of`) of a
+/// `BrepOp::TransformFace` step without mutating `b`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn transform_face_surfaces(
+    k: &mut Kernel,
+    b: &mut Body,
+    faces: &[FaceId],
+    translate: [f64; 3],
+    origin: [f64; 3],
+    axis: [f64; 3],
+    angle_deg: f64,
+    scale: [f64; 2],
+    u: [f64; 3],
+    v: [f64; 3],
+) -> Result<Vec<(FaceId, makepad_csg_brep::surface::surface::Surface)>, BrepError> {
+    use makepad_csg_brep::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
+    let mut out = Vec::new();
+    let cap_normal = faces
+        .first()
+        .and_then(|&f| crate::tess::face_kind(k, b, f).ok().and_then(|(_, n)| n));
+    let has_rot = angle_deg.abs() > 1e-6;
+    let has_scale = (scale[0] - 1.0).abs() > 1e-5 || (scale[1] - 1.0).abs() > 1e-5;
+
+    let mut rigid_trans = translate;
+    let mut shear_uv = [0.0; 3];
+    if let Some(n) = cap_normal {
+        let tn = dot3(translate, n);
+        let t_plane = [translate[0] - n[0] * tn, translate[1] - n[1] * tn, translate[2] - n[2] * tn];
+        if dot3(t_plane, t_plane).sqrt() > 1e-5 && !has_rot {
+            rigid_trans = [n[0] * tn, n[1] * tn, n[2] * tn];
+            shear_uv = t_plane;
+        }
+    }
+
+    if has_rot || dot3(rigid_trans, rigid_trans).sqrt() > 1e-6 {
+        let ax = unit3(axis).unwrap_or([0.0, 1.0, 0.0]);
+        let motion = FaceMotion::new(v3d(rigid_trans), v3d(origin), v3d(ax), angle_deg.to_radians())
+            .map_err(|e| BrepError::Kernel(e.to_string()))?;
+        for &f in faces {
+            if let Some(surf) = transformed_face_surface(k, b, f, &motion)? {
+                out.push((f, surf));
+            }
+        }
+    }
+    if (has_scale || dot3(shear_uv, shear_uv).sqrt() > 1e-5) && !has_rot {
+        if let Some(n) = cap_normal {
+            let shifted_origin = [
+                origin[0] + rigid_trans[0],
+                origin[1] + rigid_trans[1],
+                origin[2] + rigid_trans[2],
+            ];
+            let wall_surfs = planar_wall_hinge_surfaces(k, b, faces, shifted_origin, n, u, v, scale, shear_uv)?;
+            out.extend(wall_surfs);
+        }
+    }
+    Ok(out)
+}
+
+/// Directly translates, rotates/tilts, or scales `faces` on exact solid `b` while adjacent faces
+/// and tangent blends extend or trim to meet the result.
+#[allow(clippy::too_many_arguments)]
+pub fn transform_face(
+    k: &mut Kernel,
+    mut b: Body,
+    faces: &[FaceId],
+    translate: [f64; 3],
+    origin: [f64; 3],
+    axis: [f64; 3],
+    angle_deg: f64,
+    scale: [f64; 2],
+    u: [f64; 3],
+    v: [f64; 3],
+) -> Result<Body, BrepError> {
+    use makepad_csg_brep::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
+    crate::guard::check_entry(k, "transform_face")?;
+    if faces.is_empty() {
+        return Err(input("transform_face needs at least one face"));
+    }
+    if !(scale[0].is_finite() && scale[1].is_finite() && scale[0] > 0.05 && scale[1] > 0.05) {
+        return Err(input("face scale must be finite and greater than 5%"));
+    }
+    let cap_normal = faces
+        .first()
+        .and_then(|&f| crate::tess::face_kind(k, &mut b, f).ok().and_then(|(_, n)| n));
+    let has_rot = angle_deg.abs() > 1e-6;
+    let has_scale = (scale[0] - 1.0).abs() > 1e-5 || (scale[1] - 1.0).abs() > 1e-5;
+
+    let mut rigid_trans = translate;
+    let mut shear_uv = [0.0; 3];
+    if let Some(n) = cap_normal {
+        let tn = dot3(translate, n);
+        let t_plane = [translate[0] - n[0] * tn, translate[1] - n[1] * tn, translate[2] - n[2] * tn];
+        if dot3(t_plane, t_plane).sqrt() > 1e-5 && !has_rot {
+            rigid_trans = [n[0] * tn, n[1] * tn, n[2] * tn];
+            shear_uv = t_plane;
+        }
+    }
+
+    let mut changed = false;
+    if has_rot || dot3(rigid_trans, rigid_trans).sqrt() > 1e-6 {
+        let ax = unit3(axis).unwrap_or([0.0, 1.0, 0.0]);
+        let motion = FaceMotion::new(v3d(rigid_trans), v3d(origin), v3d(ax), angle_deg.to_radians())
+            .map_err(|e| BrepError::Kernel(e.to_string()))?;
+        let mut target_faces = Vec::new();
+        let mut surfaces = Vec::new();
+        for &f in faces {
+            if let Some(surf) = transformed_face_surface(k, &b, f, &motion)? {
+                target_faces.push(f);
+                surfaces.push(surf);
+            }
+        }
+        if !target_faces.is_empty() {
+            apply_move_onto(k, &mut b, &target_faces, surfaces)?;
+            changed = true;
+        }
+    }
+
+    if has_scale || dot3(shear_uv, shear_uv).sqrt() > 1e-5 {
+        let Some(n) = cap_normal else {
+            return Err(input("scaling or shearing a face requires a flat face"));
+        };
+        let shifted_origin = [
+            origin[0] + rigid_trans[0],
+            origin[1] + rigid_trans[1],
+            origin[2] + rigid_trans[2],
+        ];
+        // Re-locate face ids on `b` if a normal move ran first: `faces` are unchanged for pure
+        // scale/shear, and for combined move+shear `apply_move_onto` preserves face handles or
+        // matches the shifted plane.
+        let active_faces: Vec<FaceId> = if changed {
+            let mut matched = Vec::new();
+            for f in crate::names::faces_of(&b)? {
+                if let (_, Some(fnm)) = crate::tess::face_kind(k, &mut b, f)? {
+                    if dot3(fnm, n) > 0.995 {
+                        let p = makepad_csg_brep::query::api_queries::face_internal_point(k, &mut b, f)?;
+                        if (dot3([p.x, p.y, p.z], n) - dot3(shifted_origin, n)).abs() < 1e-2 {
+                            matched.push(f);
+                        }
+                    }
+                }
+            }
+            if matched.is_empty() { faces.to_vec() } else { matched }
+        } else {
+            faces.to_vec()
+        };
+        let wall_surfs = planar_wall_hinge_surfaces(k, &mut b, &active_faces, shifted_origin, n, u, v, scale, shear_uv)?;
+        if !wall_surfs.is_empty() {
+            let (wf, ws): (Vec<_>, Vec<_>) = wall_surfs.into_iter().unzip();
+            apply_move_onto(k, &mut b, &wf, ws)?;
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return Err(input("that transform leaves this face unchanged"));
+    }
+    Ok(b)
+}
+
 pub(super) fn drill_direction(dir: [f64; 3]) -> Result<Vec3, BrepError> {
     let v = v3d(dir);
     if !dir.iter().all(|c| c.is_finite()) || v.max_dimension() == 0.0 {
@@ -391,7 +744,14 @@ pub fn sweep(k: &mut Kernel, sketch: &Sketch, path: &[[f64; 3]], scale: &[f64]) 
     if scale.iter().any(|s| !(s.is_finite() && *s > 0.0)) {
         return Err(input("a sweep's scales must be above zero"));
     }
-    let points: Vec<Point3> = path.iter().map(|p| p3d(*p)).collect();
+    let mut points: Vec<Point3> = path.iter().map(|p| p3d(*p)).collect();
+    let closed = points.len() >= 4 && points[0].distance(*points.last().unwrap()) <= 1e-4;
+    if closed {
+        let first = points[0];
+        if let Some(last) = points.last_mut() {
+            *last = first;
+        }
+    }
     // Centripetal parameters: by the square root of each step, so a short step never loops.
     let mut params = vec![0.0];
     for w in points.windows(2) {
@@ -403,14 +763,14 @@ pub fn sweep(k: &mut Kernel, sketch: &Sketch, path: &[[f64; 3]], scale: &[f64]) 
     }
     let total = params[params.len() - 1];
     params.iter_mut().for_each(|t| *t /= total);
-    let path_curve = Curve::from(through(&points, &params)?);
+    let path_curve = Curve::from(through(&points, &params, closed)?);
     // The kernel sizes the section by how far a rail runs from a reference curve, relative to
     // the rail's start: here the scales as heights over a line, at the path's parameters.
     let rail = match scale.first() {
         Some(first) if scale.iter().any(|s| s != first) => {
             let heights: Vec<Point3> = scale.iter().map(|s| Point3::new(0.0, *s, 0.0)).collect();
             let reference = Curve::from(api_curves::create_line_segment(Point3::new(-1.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0))?);
-            Some((reference, Curve::from(through(&heights, &params)?)))
+            Some((reference, Curve::from(through(&heights, &params, false)?)))
         }
         _ => None,
     };
@@ -430,11 +790,49 @@ pub fn sweep(k: &mut Kernel, sketch: &Sketch, path: &[[f64; 3]], scale: &[f64]) 
     Ok(create_curve_sweep(k, &refs(&curves), Some(&path_curve), reference, rail, Some(&options))?.brep)
 }
 
+/// The unit start and end tangents of a sweep path (matching `sweep`'s exact centripetal curve).
+pub(crate) fn sweep_end_tangents(path: &[[f64; 3]]) -> Option<([f64; 3], [f64; 3])> {
+    if path.len() < 2 {
+        return None;
+    }
+    let mut points: Vec<Point3> = path.iter().map(|p| p3d(*p)).collect();
+    let closed = points.len() >= 4 && points[0].distance(*points.last().unwrap()) <= 1e-4;
+    if closed {
+        let first = points[0];
+        if let Some(last) = points.last_mut() {
+            *last = first;
+        }
+    }
+    let mut params = vec![0.0];
+    for w in points.windows(2) {
+        let step = w[0].distance(w[1]);
+        if !(step > 1e-9) {
+            return None;
+        }
+        params.push(params[params.len() - 1] + step.sqrt());
+    }
+    let total = params[params.len() - 1];
+    params.iter_mut().for_each(|t| *t /= total);
+    let curve = through(&points, &params, closed).ok()?;
+    let iv = curve.natural_interval();
+    let mut d0 = [Vec3::ZERO; 2];
+    let mut d1 = [Vec3::ZERO; 2];
+    curve.evaluate_into(iv.min(), false, false, &mut d0).ok()?;
+    curve.evaluate_into(iv.max(), true, false, &mut d1).ok()?;
+    let u0 = d0[1].unitize().ok()?;
+    let u1 = d1[1].unitize().ok()?;
+    Some(([u0.x, u0.y, u0.z], [u1.x, u1.y, u1.z]))
+}
+
 /// The smooth curve through `points` at `params`: cubic from four points, else of one degree
-/// less than the points.
-fn through(points: &[Point3], params: &[f64]) -> Result<BSplineCurve, BrepError> {
+/// less than the points. When `closed` is true (`points.first() == points.last()`), uses periodic
+/// end derivatives so start and end tangents match cleanly across the loop closure.
+fn through(points: &[Point3], params: &[f64], closed: bool) -> Result<BSplineCurve, BrepError> {
     if points.len() == 2 {
         return Ok(BSplineCurve::create_line_segment(3, points[0], points[1])?);
+    }
+    if closed {
+        return Ok(BSplineCurve::interpolate_points(points, None, 3.min(points.len() - 1), None, None, true, ParamMethod::Centripetal)?);
     }
     Ok(BSplineCurve::interpolate_points(points, Some(params), 3.min(points.len() - 1), None, None, false, ParamMethod::Centripetal)?)
 }
@@ -2551,6 +2949,243 @@ mod seam_blend_tests {
                 assert!(vol_g2_flat < vol_g2_mid - 1.0, "low tension G2 {vol_g2_flat} should be flatter than mid {vol_g2_mid}");
                 assert!(vol_g2_tight > vol_g2_mid + 1.0, "high tension G2 {vol_g2_tight} should be fuller than mid {vol_g2_mid}");
                 assert!(vol_g3_tight > vol_g3_mid + 1.0, "high tension G3 {vol_g3_tight} should be fuller than mid {vol_g3_mid}");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn sweep_caps_fillet_chamfer_and_g2_watertight() {
+        use makepad_csg_brep::surface::surface::SurfaceKind;
+        use makepad_csg_cad::{Seg, Shape, Sketch};
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let mut k = new_kernel(Modelling::Fast);
+                let circle_sk = Sketch::new(vec![Shape::Circle { center: [0.0, 0.0], r: 3.0 }]);
+                let ellipse_sk = {
+                    let pts: Vec<[f64; 2]> = (0..12)
+                        .map(|i| {
+                            let a = i as f64 / 12.0 * std::f64::consts::TAU;
+                            [7.0 * a.cos(), 4.0 * a.sin()]
+                        })
+                        .collect();
+                    let mut through_pts = pts[1..].to_vec();
+                    through_pts.push(pts[0]);
+                    Sketch::new(vec![Shape::Path {
+                        start: pts[0],
+                        segs: vec![Seg::Spline(through_pts)],
+                    }])
+                };
+                let rect_sk = Sketch::new(vec![Shape::Rect {
+                    center: [0.0, 0.0],
+                    size: [8.0, 6.0],
+                    corner: 0.0,
+                    chamfer: 0.0,
+                }]);
+                let rrect_sk = Sketch::new(vec![Shape::Rect {
+                    center: [0.0, 0.0],
+                    size: [8.0, 6.0],
+                    corner: 1.5,
+                    chamfer: 0.0,
+                }]);
+                let hex_sk = {
+                    let pts: Vec<[f64; 2]> = (0..6)
+                        .map(|i| {
+                            let a = i as f64 / 6.0 * std::f64::consts::TAU;
+                            [5.0 * a.cos(), 5.0 * a.sin()]
+                        })
+                        .collect();
+                    Sketch::new(vec![Shape::Polygon { points: pts, fillet: 0.0 }])
+                };
+
+                let spline_origin: Vec<[f64; 3]> = vec![
+                    [0.0, 0.0, 0.0],
+                    [20.0, 0.0, -30.0],
+                    [50.0, 0.0, -15.0],
+                    [70.0, 0.0, -40.0],
+                ];
+                let straight: Vec<[f64; 3]> = vec![[0.0, 0.0, 0.0], [0.0, 30.0, 0.0]];
+                let spiral: Vec<[f64; 3]> = (0..32)
+                    .map(|i| {
+                        let t = i as f64 / 31.0;
+                        let a = t * 2.0 * std::f64::consts::TAU;
+                        let r = 20.0 + 10.0 * t;
+                        [r * a.cos(), 40.0 * t, r * a.sin()]
+                    })
+                    .collect();
+
+                // Verify the rational swept wall has C1-continuous normals across the closed
+                // profile seam right next to both caps (regression guard for sweep cross-tangents).
+                {
+                    let base = sweep(&mut k, &circle_sk, &spline_origin, &[]).unwrap();
+                    let mut checked_wall = false;
+                    for &f in base.face_list() {
+                        let Some(srf) = base.face(f).ok().and_then(|ff| ff.surface.as_ref()) else { continue };
+                        if matches!(srf.kind(), SurfaceKind::BSpline(_)) {
+                            let dom = srf.natural_uv_domain_with_nurb(&k).unwrap();
+                            let u0 = dom.min.x;
+                            let u1 = dom.max.x;
+                            let v0 = dom.min.y;
+                            let v1 = dom.max.y;
+                            for frac in [0.005, 0.02, 0.5, 0.98, 0.995] {
+                                let u = u0 + (u1 - u0) * frac;
+                                let n0 = srf
+                                    .evaluate_normal(
+                                        &k,
+                                        makepad_csg_brep::math::Point2::new(u, v0),
+                                        makepad_csg_brep::nurbs::knots::Side::Right,
+                                        makepad_csg_brep::nurbs::knots::Side::Right,
+                                    )
+                                    .unwrap();
+                                let n1 = srf
+                                    .evaluate_normal(
+                                        &k,
+                                        makepad_csg_brep::math::Point2::new(u, v1),
+                                        makepad_csg_brep::nurbs::knots::Side::Right,
+                                        makepad_csg_brep::nurbs::knots::Side::Left,
+                                    )
+                                    .unwrap();
+                                let gap = (n0 - n1).length();
+                                assert!(
+                                    gap < 1e-11,
+                                    "swept wall seam normal kink at u_frac={frac}: {gap:.3e}"
+                                );
+                            }
+                            checked_wall = true;
+                        }
+                    }
+                    assert!(checked_wall, "expected a B-spline wall face on curved circular sweep");
+                }
+
+                let cases: Vec<(&str, &Sketch, &[[f64; 3]], &[(&str, FilletMode, bool)])> = vec![
+                    (
+                        "circle_origin_spline",
+                        &circle_sk,
+                        &spline_origin,
+                        &[
+                            ("round", FilletMode::Round, false),
+                            ("chamfer", FilletMode::Round, true),
+                            ("chordal", FilletMode::Chordal, false),
+                            ("g2", FilletMode::G2, false),
+                        ],
+                    ),
+                    (
+                        "circle_spiral",
+                        &circle_sk,
+                        &spiral,
+                        &[
+                            ("round", FilletMode::Round, false),
+                            ("chamfer", FilletMode::Round, true),
+                        ],
+                    ),
+                    (
+                        "ellipse_origin_spline",
+                        &ellipse_sk,
+                        &spline_origin,
+                        &[
+                            ("round", FilletMode::Round, false),
+                            ("chamfer", FilletMode::Round, true),
+                            ("g2", FilletMode::G2, false),
+                        ],
+                    ),
+                    (
+                        "rrect_spline",
+                        &rrect_sk,
+                        &spline_origin,
+                        &[
+                            ("round", FilletMode::Round, false),
+                            ("chamfer", FilletMode::Round, true),
+                            ("g2", FilletMode::G2, false),
+                        ],
+                    ),
+                    (
+                        "rect_straight",
+                        &rect_sk,
+                        &straight,
+                        &[
+                            ("round", FilletMode::Round, false),
+                            ("chamfer", FilletMode::Round, true),
+                        ],
+                    ),
+                    (
+                        "rect_spline",
+                        &rect_sk,
+                        &spline_origin,
+                        &[
+                            ("round", FilletMode::Round, false),
+                            ("chamfer", FilletMode::Round, true),
+                        ],
+                    ),
+                    (
+                        "hex_spline",
+                        &hex_sk,
+                        &spline_origin,
+                        &[
+                            ("round", FilletMode::Round, false),
+                            ("chamfer", FilletMode::Round, true),
+                        ],
+                    ),
+                ];
+
+                let dot3 = |a: [f64; 3], c: [f64; 3]| a[0] * c[0] + a[1] * c[1] + a[2] * c[2];
+                let sub3 = |a: [f64; 3], c: [f64; 3]| [a[0] - c[0], a[1] - c[1], a[2] - c[2]];
+
+                for (name, sk, path, ops) in cases {
+                    let mut base = sweep(&mut k, sk, path, &[])
+                        .unwrap_or_else(|e| panic!("{name} sweep failed: {e}"));
+                    let (t0, t1) = sweep_end_tangents(path).unwrap();
+                    let mut cap_faces = Vec::new();
+                    for f in base.face_list().to_vec() {
+                        let (_, normal) = crate::tess::face_kind(&k, &mut base, f).unwrap();
+                        let Some(n) = normal else { continue };
+                        let p = makepad_csg_brep::query::api_queries::face_internal_point(&k, &mut base, f).unwrap();
+                        let pp = [p.x, p.y, p.z];
+                        let is_start = dot3(n, t0) < -0.99 && dot3(sub3(pp, path[0]), t0).abs() < 1e-2;
+                        let is_end = dot3(n, t1) > 0.99 && dot3(sub3(pp, path[path.len() - 1]), t1).abs() < 1e-2;
+                        if is_start || is_end {
+                            cap_faces.push(f);
+                        }
+                    }
+                    assert_eq!(cap_faces.len(), 2, "{name}: expected 2 cap faces");
+
+                    for (cap_idx, &cap_face) in cap_faces.iter().enumerate() {
+                        let cap_edges: Vec<_> = base
+                            .edge_list()
+                            .iter()
+                            .copied()
+                            .filter(|&e| crate::names::edge_faces(&base, e).unwrap_or_default().contains(&cap_face))
+                            .collect();
+                        assert!(!cap_edges.is_empty(), "{name}/cap{cap_idx}: expected cap edges");
+
+                        for &(op_name, mode, is_ch) in ops {
+                            let mut b = makepad_csg_brep::topology::brep::p3::brep_copy(&mut k, &base).unwrap();
+                            let mapped = map_edges_by_index(&base, &b, &cap_edges);
+                            if is_ch {
+                                chamfer(&mut k, &mut b, &mapped, 0.8)
+                                    .unwrap_or_else(|e| panic!("{name}/cap{cap_idx} {op_name} failed: {e}"));
+                            } else {
+                                fillet_with_mode(&mut k, &mut b, &mapped, 0.8, mode, None)
+                                    .unwrap_or_else(|e| panic!("{name}/cap{cap_idx} {op_name} failed: {e}"));
+                            }
+                            let tm = crate::tess::tessellate(&k, &mut b, &crate::tess::TessOptions::default())
+                                .unwrap_or_else(|e| panic!("{name}/cap{cap_idx} {op_name} tess failed: {e}"));
+                            let mut dir = std::collections::HashMap::<(u32, u32), i32>::new();
+                            for tri in &tm.mesh.triangles {
+                                for (a, c) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                                    if a < c {
+                                        *dir.entry((a, c)).or_default() += 1;
+                                    } else {
+                                        *dir.entry((c, a)).or_default() -= 1;
+                                    }
+                                }
+                            }
+                            let open = dir.values().filter(|&&v| v != 0).count();
+                            assert_eq!(open, 0, "{name}/cap{cap_idx} {op_name}: expected watertight mesh, got {open} open edges");
+                        }
+                    }
+                }
             })
             .unwrap()
             .join()

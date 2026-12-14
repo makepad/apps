@@ -439,12 +439,27 @@
 
     #[test]
     fn numpad_emulation_maps_the_top_row() {
-        let nav = Navigator::default();
         let plain = KeyModifiers::default();
         let ctrl = KeyModifiers {
             control: true,
             ..Default::default()
         };
+        // By default, only the dedicated numpad drives camera views/orbit so top-row 1-6 stay
+        // free for selection context shortcuts (Any / Face / Edge / Vertex / Feature / Body).
+        let mut nav = Navigator::default();
+        assert_eq!(nav.preset_for_key(KeyCode::Numpad1, plain), Some(PresetView::Front));
+        assert_eq!(nav.preset_for_key(KeyCode::Numpad1, ctrl), Some(PresetView::Back));
+        assert_eq!(nav.preset_for_key(KeyCode::Numpad3, ctrl), Some(PresetView::Left));
+        assert_eq!(nav.preset_for_key(KeyCode::Numpad7, plain), Some(PresetView::Top));
+        assert!(nav.orbit_step_for_key(KeyCode::Numpad2).is_some());
+        assert_eq!(nav.preset_for_key(KeyCode::Key1, plain), None);
+        assert_eq!(nav.preset_for_key(KeyCode::Key3, plain), None);
+        assert!(nav.orbit_step_for_key(KeyCode::Key2).is_none());
+        assert!(nav.orbit_step_for_key(KeyCode::Key4).is_none());
+        assert!(nav.orbit_step_for_key(KeyCode::Key6).is_none());
+
+        // When numpad emulation is enabled, top-row digits map identically to their numpad twins.
+        nav.emulate_numpad = true;
         assert_eq!(
             nav.preset_for_key(KeyCode::Key1, plain),
             Some(PresetView::Front)

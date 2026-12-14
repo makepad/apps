@@ -2303,22 +2303,22 @@ script_mod! {
                 pick_group := View{
                     width: Fit height: Fit flow: Right align: Align{y: 0.5} spacing: 1
                     a11y: {role: "radio_group" label: "Pick filter"}
-                    FabTip{ text: "Pick any: what lies under the pointer, an edge near it, else the face or feature"
+                    FabTip{ text: #(format!("Pick any ({}): what lies under the pointer, an edge near it, else the face or feature", keymap::shortcut(Key::PickAny)))
                         k_any := ViewToggle{ independent: true a11y: {label: "Pick any"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_any.svg") } }
                     }
-                    FabTip{ text: "Pick faces: a part's face (on a part drawn from its field, the edit)"
+                    FabTip{ text: #(format!("Pick faces ({}): a part's face (on a part drawn from its field, the edit)", keymap::shortcut(Key::PickFace)))
                         k_face := ViewToggle{ independent: true a11y: {label: "Pick faces"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_face.svg") } }
                     }
-                    FabTip{ text: "Pick edges: a part's edge (on a part drawn from its field, a crease or an edit's edges)"
+                    FabTip{ text: #(format!("Pick edges ({}): a part's edge (on a part drawn from its field, a crease or an edit's edges)", keymap::shortcut(Key::PickEdge)))
                         k_edge := ViewToggle{ independent: true a11y: {label: "Pick edges"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_edge.svg") } }
                     }
-                    FabTip{ text: "Pick vertices: a part's corner vertices to round or chamfer"
+                    FabTip{ text: #(format!("Pick vertices ({}): a part's corner vertices to round or chamfer", keymap::shortcut(Key::PickVertex)))
                         k_vertex := ViewToggle{ independent: true a11y: {label: "Pick vertices"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_vertex.svg") } }
                     }
-                    FabTip{ text: "Pick features: a hole, a boss, a fillet, as the model names them"
+                    FabTip{ text: #(format!("Pick features ({}): a hole, a boss, a fillet, as the model names them", keymap::shortcut(Key::PickFeature)))
                         k_feature := ViewToggle{ independent: true a11y: {label: "Pick features"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_feature.svg") } }
                     }
-                    FabTip{ text: "Pick bodies: the whole solid under the pointer"
+                    FabTip{ text: #(format!("Pick bodies ({}): the whole solid under the pointer", keymap::shortcut(Key::PickBody)))
                         k_body := ViewToggle{ independent: true a11y: {label: "Pick bodies"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_body.svg") } }
                     }
                 }

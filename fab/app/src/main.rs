@@ -2259,6 +2259,28 @@ impl App {
                 }
             }
             if plain {
+                let pick_filter = match ke.key_code {
+                    KeyCode::Key1 => Some(fab::tools::picks::PickKind::Any),
+                    KeyCode::Key2 => Some(fab::tools::picks::PickKind::Face),
+                    KeyCode::Key3 => Some(fab::tools::picks::PickKind::Edge),
+                    KeyCode::Key4 => Some(fab::tools::picks::PickKind::Vertex),
+                    KeyCode::Key5 => Some(fab::tools::picks::PickKind::Feature),
+                    KeyCode::Key6 => Some(fab::tools::picks::PickKind::Body),
+                    _ => None,
+                };
+                if let Some(kind) = pick_filter {
+                    if fab::tools::array::active() {
+                        fab::tools::array::cancel(cx);
+                    }
+                    cx.action(fab::tools::picks::PickAction::Filter(kind));
+                    if self.state.tool != Tool::Select {
+                        cx.action(ShellAction::SetTool(Tool::Select));
+                    }
+                    if self.state.ui.gizmo != GizmoMode::Shape {
+                        cx.action(StageAction::Gizmo(GizmoMode::Shape));
+                    }
+                    return true;
+                }
                 match ke.key_code {
                     KeyCode::KeyO => {
                         fab::tools::sketch::activate_tool(cx, Some(fab::api::ShapeKind::Circle), true, false, None);

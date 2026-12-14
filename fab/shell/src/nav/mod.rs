@@ -355,7 +355,7 @@ impl Default for Navigator {
             pivot: None,
             anim: None,
             auto_persp: false,
-            emulate_numpad: true,
+            emulate_numpad: false,
             marquee: None,
             switched: None,
             held_orbit: Vec::new(),

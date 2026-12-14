@@ -1183,8 +1183,10 @@ impl Recorder<'_, '_> {
     }
     fn m_material(&mut self) -> ScriptValue {
         let name = self.new_name();
-        let o = self.opts(0, &["color", "metallic", "roughness", "emissive", "emissive_strength", "alpha", "double_sided", "pattern", "texture", "tile", "wind", "clearcoat", "flake", "rim", "crown", "cutoff", "lamp", "transmission", "ior", "thickness", "attenuation_color", "attenuation_distance", "subsurface", "subsurface_color", "clearcoat_roughness"]);
+        let o = self.opts(0, &["color", "metallic", "roughness", "emissive", "emissive_strength", "alpha", "double_sided", "pattern", "texture", "tile", "wind", "clearcoat", "flake", "rim", "crown", "cutoff", "alpha_cutoff", "lamp", "transmission", "ior", "thickness", "solid", "attenuation_color", "attenuation_distance", "subsurface", "subsurface_color", "clearcoat_roughness"]);
         let optics = match self.optics(o) { Ok(optics) => optics, Err(e) => return self.fail(format!("material: {e}")) };
+        if let Err(e) = self.solid_matches(o, optics.thickness) { return self.fail(format!("material: {e}")); }
+        let cutoff = match self.cutoff(o) { Ok(cutoff) => cutoff, Err(e) => return self.fail(format!("material: {e}")) };
         let metallic = opt_num(self.vm, o, id!(metallic)).unwrap_or(0.).clamp(0., 1.);
         let texture = opt(self.vm, o, id!(texture));
         let texture = if texture.is_nil() { None } else {
@@ -1225,7 +1227,7 @@ impl Recorder<'_, '_> {
             surface.emissive_strength = opt_num(self.vm, o, id!(emissive_strength)).unwrap_or(1.);
         }
         surface.double_sided = o.is_some_and(|o| opt_bool(self.vm, o, id!(double_sided), false));
-        if let Some(c) = opt_num(self.vm, o, id!(cutoff)) { surface.alpha_cutoff = c.clamp(0.05, 0.95); }
+        if let Some(c) = cutoff { surface.alpha_cutoff = c; }
         // Foliage wind and race paint (makepadShading), all 0..1.
         let term = |vm: &mut ScriptVm, key: LiveId| opt_num(vm, o, key).map_or(0., |v: f64| v.clamp(0., 1.));
         let (wind, clearcoat, flake, rim) = (term(self.vm, id!(wind)), term(self.vm, id!(clearcoat)), term(self.vm, id!(flake)), term(self.vm, id!(rim)));
@@ -1320,6 +1322,32 @@ impl Recorder<'_, '_> {
             clearcoat_roughness: num(id!(clearcoat_roughness), d.clearcoat_roughness),
         };
         match optics.problem() { Some(e) => Err(e), None => Ok(optics) }
+    }
+    /// `solid` states what `thickness` already decides: glass with a
+    /// thickness is a closed volume, without one a thin sheet. It is not
+    /// stored, and a thickness is never made up for it.
+    fn solid_matches(&mut self, o: Option<ScriptObject>, thickness: f64) -> Result<(), &'static str> {
+        let v = opt(self.vm, o, id!(solid));
+        if v.is_nil() { return Ok(()); }
+        match v.as_bool() {
+            None => Err("solid is true or false"),
+            Some(true) if thickness <= 0.0 => Err("solid: true needs a thickness above 0"),
+            Some(false) if thickness > 0.0 => Err("solid: false needs thickness 0 (a thin sheet)"),
+            Some(_) => Ok(()),
+        }
+    }
+    /// The mask threshold, spelled `alpha_cutoff` or `cutoff`.
+    fn cutoff(&mut self, o: Option<ScriptObject>) -> Result<Option<f64>, &'static str> {
+        let (short, long) = (opt(self.vm, o, id!(cutoff)), opt(self.vm, o, id!(alpha_cutoff)));
+        if !short.is_nil() && !long.is_nil() && short.as_number() != long.as_number() {
+            return Err("cutoff and alpha_cutoff are the same setting; give one");
+        }
+        let v = if long.is_nil() { short } else { long };
+        if v.is_nil() { return Ok(None); }
+        match v.as_number() {
+            Some(c) if c.is_finite() => Ok(Some(c.clamp(0.05, 0.95))),
+            _ => Err("alpha_cutoff is a number in 0.05..0.95"),
+        }
     }
     /// A whole-number option; a fraction or a negative is an error.
     fn whole(&mut self, o: Option<ScriptObject>, key: LiveId, default: u32) -> Option<u32> {
@@ -2382,6 +2410,39 @@ m.scatter(nil, box, {count: 5})
         }
         let built = makepad_model::build_program(&ops, makepad_model::Limits::default(), &mut |_| Err("no external inputs".into()), None).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(built.document.objects().map(|(n, _)| n).collect::<Vec<_>>(), ["box"]);
+    }
+
+    #[test]
+    fn material_cutoff_alias_and_solid_check_reject_before_recording() {
+        let (ops, messages) = record(r#"
+let card = m.material({alpha: "mask", alpha_cutoff: 0.3, double_sided: true})
+let clamped = m.material({alpha: "mask", cutoff: 4})
+let wall = m.material({transmission: 1, thickness: 0.01, solid: true})
+let sheet = m.material({transmission: 1, solid: false})
+let a = m.box({size: 1, material: card})
+let b = m.box({size: 1, material: clamped})
+let c = m.box({size: 1, material: wall})
+let d = m.box({size: 1, material: sheet})
+"#);
+        assert!(messages.is_empty(), "{messages:?}");
+        let built = makepad_model::build_program(&ops, makepad_model::Limits::default(), &mut |_| Err("no external inputs".into()), None).unwrap_or_else(|e| panic!("{e}"));
+        let materials = &built.document.surface().materials;
+        assert_eq!(materials[&1].alpha_cutoff, 0.3);
+        assert_eq!(materials[&2].alpha_cutoff, 0.95);
+        assert_eq!(materials.len(), 4);
+
+        let (ops, messages) = record(r#"
+m.material({cutoff: 0.2, alpha_cutoff: 0.4})
+m.material({alpha_cutoff: "half"})
+m.material({solid: true})
+m.material({solid: false, thickness: 0.1})
+m.material({solid: 1, thickness: 0.1})
+let box = m.box({size: 1})
+"#);
+        for part in ["give one", "alpha_cutoff is a number", "needs a thickness above 0", "needs thickness 0", "solid is true or false"] {
+            assert!(messages.iter().any(|m| m.contains(part)), "{part}: {messages:?}");
+        }
+        assert!(!ops.iter().any(|op| matches!(op, ProgramOp::Op(Operation::Surface(SurfaceOperation::Material { .. })))), "a rejected material records nothing");
     }
 
     fn record(parts: &str) -> (Vec<ProgramOp>, Vec<String>) {

@@ -395,7 +395,8 @@ impl Page {
         let gpu = crate::environment::gpu(&self.environment.gpu).expect("validated GPU profile");
         let init = ToWasmInit {
             // The GPU profiles carry no texture limit: 8192 is GpuInfo's default.
-            gpu_info: WGpuInfo { min_uniform_vectors: gpu.uniforms, float_color_targets: gpu.float_targets, max_texture_size: 8192,
+            // A full float target set (EXT_color_buffer_float) renders and blends RGBA16F too, as web_gl.js reports it.
+            gpu_info: WGpuInfo { min_uniform_vectors: gpu.uniforms, float_color_targets: gpu.float_targets, float16_blend_targets: gpu.float_targets, max_texture_size: 8192,
                 // WebGL2's usual UNIFORM_BUFFER_OFFSET_ALIGNMENT and MAX_UNIFORM_BLOCK_SIZE (the page's defaults)
                 uniform_buffer_offset_alignment: 256, max_uniform_block_size: 65_536, vendor: gpu.vendor.into(), renderer: gpu.renderer.into() },
             cpu_cores: self.environment.cores,

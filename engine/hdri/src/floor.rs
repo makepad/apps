@@ -1756,7 +1756,7 @@ impl FloorModel {
     fn sea_seen_from(&self, d: Vec3f) -> f32 {
         let (Some(scene), Some(deck)) = (self.meshes.as_deref(), self.deck.as_ref()) else { return 0.0 };
         let table = self.sea_seen.get_or_init(|| {
-            let started = std::time::Instant::now();
+            let started = makepad_draw::monotonic_seconds();
             let eye = self.eye;
             let hull = super::yacht::lights::hull_glow(self.deck_fore);
             let rays = std::sync::atomic::AtomicUsize::new(0);
@@ -1787,7 +1787,7 @@ impl FloorModel {
                     r - SEA_SEEN_STEP_M
                 })
                 .collect();
-            log!("hdri yacht: where the sea shows past the deck, {} azimuths, {} rays, in {} ms", table.len(), rays.into_inner(), started.elapsed().as_millis());
+            log!("hdri yacht: where the sea shows past the deck, {} azimuths, {} rays, in {} ms", table.len(), rays.into_inner(), ((makepad_draw::monotonic_seconds() - started) * 1.0e3) as u128);
             table
         });
         let n = table.len();

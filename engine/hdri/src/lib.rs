@@ -221,7 +221,7 @@ impl NearCity {
         // haze's colour round the horizon. An exact look marches a cloud volume on the CPU, some 3 ms a look under
         // Rooftop's Cumulus and Stratus, 12 s in all; so the outside is read once on a coarse grid, its rows spread by
         // `run`, and the kit reads that grid bilinearly: 0.6 s there)
-        let started = std::time::Instant::now();
+        let started = makepad_draw::monotonic_seconds();
         let at = Sampling::bake(studio::ROOM_SKY_WIDTH, None);
         let rows: Vec<Mutex<Vec<Vec3f>>> = (0..NEAR_SKY_ROWS).map(|_| Mutex::new(Vec::new())).collect();
         run(NEAR_SKY_ROWS, &|j| {
@@ -254,7 +254,7 @@ impl NearCity {
         // `Env::with_skyline_par`)
         let ground_eye = outside.skyline.as_ref().map_or(eye, |(band, _)| if band.eye_m > 0.0 { band.eye_m } else { eye });
         let kit = buildings::Buildings::in_map_unit(kit, Some(viewer), sun, ground_eye, NearCity::reach(room, kit, eye), &sky, elevation);
-        log!("hdri near city: {} parts, {} buildings round the roof, in {:.1} ms", kit.city.parts.len(), kit.city.styles.len(), started.elapsed().as_secs_f64() * 1.0e3);
+        log!("hdri near city: {} parts, {} buildings round the roof, in {:.1} ms", kit.city.parts.len(), kit.city.styles.len(), (makepad_draw::monotonic_seconds() - started) * 1.0e3);
         NearCity { kit, eye: vec3f(ox, eye, oz) }
     }
 

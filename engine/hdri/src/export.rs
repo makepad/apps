@@ -16,6 +16,7 @@ use makepad_half::f16;
 use makepad_openexr::{write_to_vec, Compression, ExrChannel, ExrImage, ExrPart};
 use makepad_render_material::ibl::{self, EnvMap};
 use std::borrow::Cow;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 use super::caster::{rows_by, serial_rows, RowRunner};
 use super::image::{roll_quarter, sanitize_radiance};
@@ -363,6 +364,7 @@ fn face_dir(face: usize, u: f32, v: f32) -> Vec3f {
 
 /// Writes `bytes` to `<path>.tmp`, flushes it to disk, then renames it over `path`. A reader never
 /// sees a half-written file, and a failure leaves no temp file behind.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = stage(path, bytes)?;
     replace_with_staged(&tmp, path)
@@ -370,6 +372,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 /// The first half of `write_atomic`: writes `bytes` to `<path>.tmp` and flushes them to disk, and
 /// returns that path. `path` itself is not touched. A failure removes the temp file.
+#[cfg(not(target_arch = "wasm32"))]
 fn stage(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     let tmp = tmp_path(path);
     let result = (|| -> std::io::Result<()> {
@@ -388,6 +391,7 @@ fn stage(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
 }
 
 /// The second half of `write_atomic`: renames the staged `tmp` over `path`. A failure removes `tmp`.
+#[cfg(not(target_arch = "wasm32"))]
 fn replace_with_staged(tmp: &Path, path: &Path) -> Result<(), String> {
     std::fs::rename(tmp, path).map_err(|error| {
         let _ = std::fs::remove_file(tmp);
@@ -396,6 +400,7 @@ fn replace_with_staged(tmp: &Path, path: &Path) -> Result<(), String> {
 }
 
 /// `<path>.tmp`: the whole file name plus `.tmp`, so `sky.exr` becomes `sky.exr.tmp`.
+#[cfg(not(target_arch = "wasm32"))]
 fn tmp_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".tmp");
@@ -431,6 +436,7 @@ impl Default for ExportOptions {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
 enum Format {
     Exr,
@@ -461,6 +467,7 @@ pub const EXPORT_CANCELLED: &str = "export cancelled";
 ///
 /// Returns the written paths in that order, and the EXR report: the worst clip count among the
 /// EXR files, faces included.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn export_all(
     base: &Path,
     env: &EnvMap,
@@ -477,6 +484,7 @@ pub fn export_all(
 /// every file holds the same bytes as `export_all`'s. The EXRs (their planes and the ZIP of
 /// `makepad_openexr`, which is most of their time), the PNGs' compression, the cube faces'
 /// sampling and the file writes stay on this thread.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn export_all_by(
     base: &Path,
     env: &EnvMap,
@@ -562,6 +570,7 @@ pub fn export_all_by(
 /// The base path without the image extension it may carry. Only `exr`, `hdr` and `png`, in any
 /// case, count as one: any other dot belongs to the name (`sky_45.5`, `hdri_v1.2`), and cutting at
 /// it would write over another export's files.
+#[cfg(not(target_arch = "wasm32"))]
 fn export_stem(base: &Path) -> PathBuf {
     let is_image_extension = base
         .extension()
@@ -574,6 +583,7 @@ fn export_stem(base: &Path) -> PathBuf {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn encode_map(env: &EnvMap, format: Format, opts: &ExportOptions, report: &mut ExrReport, run: RowRunner) -> Result<Vec<u8>, String> {
     match format {
         Format::Exr => {
@@ -587,6 +597,7 @@ fn encode_map(env: &EnvMap, format: Format, opts: &ExportOptions, report: &mut E
 }
 
 /// Faces are EXR or PNG only; `.hdr` never reaches here.
+#[cfg(not(target_arch = "wasm32"))]
 fn encode_face(face: &FaceImage, format: Format, opts: &ExportOptions, report: &mut ExrReport, run: RowRunner) -> Result<Vec<u8>, String> {
     match format {
         Format::Exr => {
@@ -599,6 +610,7 @@ fn encode_face(face: &FaceImage, format: Format, opts: &ExportOptions, report: &
 }
 
 /// Removes the staged files (never the files they were to replace).
+#[cfg(not(target_arch = "wasm32"))]
 fn remove_staged(staged: &[(PathBuf, PathBuf)]) {
     for (tmp, _) in staged {
         let _ = std::fs::remove_file(tmp);

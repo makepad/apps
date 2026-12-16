@@ -516,7 +516,7 @@ impl Studio {
             placed_stands.push((i, at, model.stand_probe_at()));
         }
         let axes = [vec3f(1.0, 0.0, 0.0), vec3f(-1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, -1.0, 0.0), vec3f(0.0, 0.0, 1.0), vec3f(0.0, 0.0, -1.0)];
-        let started = std::time::Instant::now();
+        let started = makepad_draw::monotonic_seconds();
         let probes = placed_stands.iter().map(|(_, _, p)| p.len()).sum::<usize>();
         let lit: Vec<_> = placed_stands
             .into_iter()
@@ -538,7 +538,7 @@ impl Studio {
             })
             .collect();
         if !lit.is_empty() {
-            log!("hdri room: {} stands lit, {probes} chrome probes, in {:.1} ms", lit.len(), started.elapsed().as_secs_f64() * 1.0e3);
+            log!("hdri room: {} stands lit, {probes} chrome probes, in {:.1} ms", lit.len(), (makepad_draw::monotonic_seconds() - started) * 1.0e3);
         }
         for (i, at, cubes, lamps, probes) in lit {
             if let Some(model) = self.models[i].as_mut() {

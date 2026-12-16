@@ -1040,17 +1040,47 @@ fn sketch_edits(c: &Compiled, ev: &Evaluated, action: &PartAction) -> Option<Res
             Ok(out)
         }
         PartAction::SketchRemake { instance, name, make } => {
+            use fab_model::sketch::Make;
             let Some((file, mut sketch, renew)) = sketch_of(c, instance) else { return Some(gone()) };
             let old = sketch.clone();
             let make = to_make(make);
             if let Err(why) = sketch.check(&make) {
                 return Some(Err(why));
             }
-            let Some(solid) = sketch.solids.iter_mut().find(|s| s.name == *name) else { return Some(gone()) };
-            if solid.make == make {
+            let is_loft_extrude = |m: &Make| match m {
+                Make::Extrude { taper, twist, .. } | Make::ExtrudeRegion { taper, twist, .. } => {
+                    (taper[0] - 1.0).abs() > 1e-6 || (taper[1] - 1.0).abs() > 1e-6 || twist.abs() > 1e-6
+                }
+                Make::Loft { .. } => true,
+                _ => false,
+            };
+            let prev_make = match sketch.solids.iter().find(|s| s.name == *name) {
+                Some(s) => s.make.clone(),
+                None => return Some(gone()),
+            };
+            let absorbed_cap = match &make {
+                Make::Extrude { top, bottom, .. } | Make::ExtrudeRegion { top, bottom, .. } => {
+                    sketch.sole_cap_bevel_post_op(name).is_some_and(|cap| {
+                        !cap.has_custom_mode && ((cap.is_top && *top > 1e-4) || (!cap.is_top && *bottom > 1e-4))
+                    })
+                }
+                _ => false,
+            };
+            if prev_make == make && !absorbed_cap {
                 return Some(Ok(Vec::new()));
             }
-            solid.make = make;
+            if absorbed_cap {
+                sketch.drop_post_ops(name);
+            } else if sketch.has_post_ops(name) {
+                let was_loft = is_loft_extrude(&prev_make);
+                let now_loft = is_loft_extrude(&make);
+                if was_loft != now_loft {
+                    sketch.sync_post_ops_cap_names(name, now_loft);
+                }
+            }
+            if let Some(solid) = sketch.solids.iter_mut().find(|s| s.name == *name) {
+                solid.make = make;
+            }
             if let Err(why) = resolve_sweep_projected_paths(ev, &mut sketch) {
                 return Some(Err(why));
             }

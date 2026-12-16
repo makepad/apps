@@ -515,6 +515,13 @@ impl FilletSolver {
             return Ok(());
         }
 
+        // Closed-form wall-and-plane fast path: builds the certified blend surface, centre line,
+        // rails, and UV curves directly from the extruded BSpline profile without running
+        // `c4_trace`, then finishes with `c5_post_process` (handling `split_original_fillet`).
+        if c3_try_wall_plane(ops, &mut cx, &mut st)? {
+            return c5_post_process(ops, &mut cx, &mut st);
+        }
+
         // :2028-2034 domains (and the intersector's surfaces)
         let surfaces = c3_trace_setup(ops, &mut cx, &mut st)?;
         {
@@ -1629,6 +1636,168 @@ fn c3_exact_by_class(
     calc_exact_fillet_geom(
         ops, cx.k, cx.target, cx.fillets, &blend, &tsects, None, false,
     )
+}
+
+/// Closed-form direct builder for a constant round or straight-chord chamfer on a closed smooth
+/// edge between a plane and a straight-extruded cubic B-spline wall. Builds the certified
+/// [`ProceduralBlend`] surface, centre line, rails, and UV curves directly from the profile
+/// without running `c4_trace`. Returns `Ok(false)` to fall through to `c4_trace` on any
+/// non-matching configuration.
+fn c3_try_wall_plane(
+    ops: &mut dyn FilletSolverOps,
+    cx: &mut Cx<'_>,
+    st: &mut CalcState,
+) -> Result<bool> {
+    use super::p1::{FilletSolverType, FilletSurfaceGenerator};
+    use crate::blend::fillet_section::wall_plane::wall_and_plane_direct;
+    use crate::intersect::surface_intersector::p1::SrfIndex;
+    use crate::math::EFF_ZERO;
+    use crate::surface::procedural_blend::chamfer::ChamferDefinition;
+    use crate::topology::edge as edge_unit;
+
+    if st.tsect_pnts.is_empty()
+        || ops.solver().fillet_geoms.len() != 1
+        || !ops.solver().g1_knots.is_empty()
+        || ops.solver().extend_before
+        || ops.solver().extend_after
+        || ops.solver().rolled_edges.iter().any(Option::is_some)
+    {
+        return Ok(false);
+    }
+    if !st.edge_curve.is_closed(cx.k, &st.ivl, 0.0)? {
+        return Ok(false);
+    }
+    let solver_type = ops.solver_type()?;
+    let approx_tol_3d = ops.solver().approx_tol_3d;
+    let (offsets, chamfer) = match ops.solver().fillet_surface_generator() {
+        Some(FilletSurfaceGenerator::Circular(g))
+            if solver_type == FilletSolverType::ConstRadius && !g.approximate_arcs && !g.mirror =>
+        {
+            let Some([r0, r1]) = ops.constant_radii() else {
+                return Ok(false);
+            };
+            if !(r0 > approx_tol_3d && (r1 - r0).abs() <= EFF_ZERO * (1.0 + r0)) {
+                return Ok(false);
+            }
+            ([r0, r0], None)
+        }
+        Some(FilletSurfaceGenerator::Linear) => match solver_type {
+            FilletSolverType::ConstRadius => {
+                let Some(r) = ops.constant_radii() else {
+                    return Ok(false);
+                };
+                if !(r[0] > approx_tol_3d && r[1] > approx_tol_3d) {
+                    return Ok(false);
+                }
+                let sizes = match ops.solver().chamfer {
+                    Some(c) if c.holds(r) => c,
+                    Some(_) => return Ok(false),
+                    None => match ChamferDefinition::of_offsets(r, core::f64::consts::FRAC_PI_2) {
+                        Ok(c) => c,
+                        Err(_) => return Ok(false),
+                    },
+                };
+                (r, Some(sizes))
+            }
+            FilletSolverType::ConstDist if ops.solver().station_setback().is_some() => {
+                let Some(c) = ops.solver().chamfer else {
+                    return Ok(false);
+                };
+                let Ok(sizes) = c.at_every_station() else {
+                    return Ok(false);
+                };
+                let Ok(off) = sizes.offsets() else {
+                    return Ok(false);
+                };
+                (off, Some(sizes))
+            }
+            _ => return Ok(false),
+        },
+        _ => return Ok(false),
+    };
+
+    let tsects = st.store.snapshot(cx.fillets, &st.tsect_pnts)?;
+    let Some(first) = tsects.first() else {
+        return Ok(false);
+    };
+    ops.setup_offset_values(first, None)?;
+    let uv0 = first.uv_pos(SrfIndex::First);
+    let uv1 = first.uv_pos(SrfIndex::Second);
+    let base0 = &st.base_surfaces[0];
+    let base1 = &st.base_surfaces[1];
+    let centre0 = offset_evaluate_point(cx.k, ops, 0, uv0)?;
+    let foot0 = base0.evaluate_point(cx.k, uv0)?;
+    let foot1 = base1.evaluate_point(cx.k, uv1)?;
+    let Ok(n0) = base0
+        .evaluate_normal(cx.k, uv0, Side::Left, Side::Left)?
+        .unitize()
+    else {
+        return Ok(false);
+    };
+    let Ok(n1) = base1
+        .evaluate_normal(cx.k, uv1, Side::Left, Side::Left)?
+        .unitize()
+    else {
+        return Ok(false);
+    };
+    let sides = [
+        if (centre0 - foot0).dot(n0) >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        },
+        if (centre0 - foot1).dot(n1) >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        },
+    ];
+    let Some(built) = (match wall_and_plane_direct(
+        cx.k,
+        approx_tol_3d,
+        [base0, base1],
+        sides,
+        offsets,
+        chamfer,
+        centre0,
+        [foot0, foot1],
+        st.pv_start[1],
+    ) {
+        Ok(b) => b,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(false),
+    }) else {
+        return Ok(false);
+    };
+
+    let geom0 = st.geom0;
+    let [rail0, rail1] = built.rails;
+    let [uv_crv0, uv_crv1] = built.uvs;
+    cx.fillets
+        .geom_mut(geom0)?
+        .set_fillet_surface(Some(built.surface));
+    cx.fillets.geom_mut(geom0)?.center_line_curve = Some(Curve::from(built.center));
+    for (rail_idx, (rail_crv, uv_crv)) in [(rail0, uv_crv0), (rail1, uv_crv1)]
+        .into_iter()
+        .enumerate()
+    {
+        let rail_edge = geom_rail(cx.fillets, geom0, rail_idx)?;
+        let interval = rail_crv.natural_interval();
+        crate::blend::fillet_geom::p1::set_rail_curve(
+            cx.fillets.brep_mut(),
+            rail_edge,
+            Curve::from(rail_crv),
+        )?;
+        edge_unit::set_interval(cx.fillets.brep_mut(), rail_edge, &interval)?;
+        let primary = eu::primary_edgeuse(cx.fillets.brep(), rail_edge)?
+            .ok_or_else(|| invalid("rail without an edge use"))?;
+        let mate = eu::mate(cx.fillets.brep(), primary)?
+            .ok_or_else(|| invalid("rail edge use without a mate"))?;
+        cx.fillets
+            .set_edgeuse_uv_curve(mate, Some(Curve::from(uv_crv)), true, true)?;
+    }
+    st.trace.approx_tol_3d = approx_tol_3d;
+    Ok(true)
 }
 
 /// :1960-1977: `SM_CAST_PTR(SmBSplineSurface, pBaseSrf)`, else (another level of

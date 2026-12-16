@@ -825,11 +825,14 @@ impl App {
     }
 
     /// Instant procedural bevel/chamfer mesh preview while dragging the bidirectional Edge Bevel
-    /// handle on a sketch extrusion's top or bottom rim (both re-editing `SignedParam` and fresh
-    /// full-rim clicks on smooth/closed extrusions like ellipses, circles, and smooth splines).
+    /// handle on a sketch extrusion's top or bottom rim — covering:
+    /// 1. Re-editing `SignedParam` (`extrude1_top` / `extrude1_bottom`),
+    /// 2. Fresh sharp full-cap rim picks on smooth/closed extrusions, and
+    /// 3. Re-editing an already-committed sole top/bottom cap bevel post-op on `extrude1_done`
+    ///    (both right after commit and after clicking the existing bevel face).
     /// Returns `true` when the preview was rendered locally without invoking the B-rep worker.
     fn round_bevel_preview(&mut self, cx: &mut Cx, object: &str, value: &ParamValue, signed_v: f64) -> bool {
-        use fab::api::SketchMake;
+        use fab::api::{ShapeKind, SketchMake};
         let Some(r) = self.round.as_ref() else { return false };
         if !r.bidirectional()
             || r.fillet_mode != FilletMode::Round
@@ -850,137 +853,207 @@ impl App {
             }
             return false;
         }
-        // 2. Fresh sharp full-cap rim pick on an un-post-opped sketch extrusion.
-        if r.committed.is_some() || r.plan.picks.len() != 1 {
-            return false;
-        }
         let Some((inst, obj_solid)) = object.split_once('/') else { return false };
         let Some(solid_name) = obj_solid.strip_suffix("_done") else { return false };
-        let has_post_ops = self
-            .program
-            .as_ref()
-            .and_then(|(c, _)| plate_edit::sketch_of(c, inst))
-            .is_some_and(|(_, sk, _)| sk.has_post_ops(solid_name));
-        if has_post_ops {
-            return false;
-        }
-        let pick_id = r.plan.picks[0].as_str();
-        let Some(pick) = self.state.picks.list.iter().find(|p| p.id == pick_id && p.object == object) else {
-            return false;
-        };
-        if !matches!(pick.kind.as_str(), "edge" | "chain") || pick.outline.is_empty() {
-            return false;
-        }
         let Some((_, _, now_make)) = self
             .state
             .plate
             .sketch_solids
             .iter()
             .find(|(i, n, _)| i == inst && n == solid_name)
+            .cloned()
         else {
             return false;
         };
         let (spline_ref, synth_spline);
-        let (height, cur_top, cur_bot, taper, twist) = match now_make {
-            SketchMake::Extrude { of, height, top, bottom, taper, twist, .. } if *height > 1e-4 => {
+        let (height, cur_top, cur_bot, cur_top_ch, cur_bot_ch, taper, twist) = match &now_make {
+            SketchMake::Extrude { of, height, top, bottom, top_chamfer, bottom_chamfer, taper, twist, .. }
+                if *height > 1e-4 =>
+            {
                 let Some(sp) = self.state.plate.sketches.iter().find(|s| s.instance == inst && s.name == *of) else {
                     return false;
                 };
-                spline_ref = sp;
-                (*height, *top, *bottom, *taper, *twist)
+                spline_ref = sp.clone();
+                (*height, *top, *bottom, *top_chamfer, *bottom_chamfer, *taper, *twist)
             }
-            SketchMake::ExtrudeRegion { z, outer, holes, height, top, bottom, taper, twist, .. }
+            SketchMake::ExtrudeRegion { z, outer, holes, height, top, bottom, top_chamfer, bottom_chamfer, taper, twist, .. }
                 if holes.is_empty() && *height > 1e-4 =>
             {
                 synth_spline = fab::tools::sketch::region_spline(inst, *z, outer);
-                spline_ref = &synth_spline;
-                (*height, *top, *bottom, *taper, *twist)
+                spline_ref = synth_spline;
+                (*height, *top, *bottom, *top_chamfer, *bottom_chamfer, *taper, *twist)
             }
             _ => return false,
         };
         if spline_ref.plane.is_some() || !spline_ref.closed || spline_ref.points.len() < 3 {
             return false;
         }
-        // Confirm every outline point lies on the top cap (y = z1) or bottom cap (y = z0) in model space.
-        let z0 = spline_ref.z;
-        let z1 = z0 + height;
-        let all_top = pick.outline.iter().flatten().all(|p| (p[1] - z1).abs() <= 0.15);
-        let all_bot = !all_top && pick.outline.iter().flatten().all(|p| (p[1] - z0).abs() <= 0.15);
-        if (!all_top && !all_bot) || (all_top && cur_top > 1e-4) || (all_bot && cur_bot > 1e-4) {
-            return false;
-        }
-        // Confirm the outline forms a closed loop covering the full cap bounding box (never a single
-        // straight edge of a rectangle/polygon).
-        let (mut olo, mut ohi) = ([f64::MAX; 2], [f64::MIN; 2]);
-        let mut endpoints: Vec<[f64; 3]> = Vec::new();
-        for poly in pick.outline.iter() {
-            if poly.len() < 2 {
+        let sketch_opt = self
+            .program
+            .as_ref()
+            .and_then(|(c, _)| plate_edit::sketch_of(c, inst))
+            .map(|(_, sk, _)| sk);
+        let (has_post_ops, sole_cap) = sketch_opt
+            .as_ref()
+            .map(|sk| (sk.has_post_ops(solid_name), sk.sole_cap_bevel_post_op(solid_name)))
+            .unwrap_or((false, None));
+
+        // Determine whether this drag targets the full top cap or full bottom cap rim.
+        let all_top = if let Some((bevel, current_style)) = &r.committed {
+            // 3. Re-editing an already-committed sole cap bevel post-op on `extrude1_done`
+            //    (including immediately after clearing back to 0 mm sharp).
+            if bevel.solid != obj_solid {
                 return false;
             }
-            for p in poly {
-                let xy = [p[0], -p[2]];
-                olo[0] = olo[0].min(xy[0]);
-                olo[1] = olo[1].min(xy[1]);
-                ohi[0] = ohi[0].max(xy[0]);
-                ohi[1] = ohi[1].max(xy[1]);
+            let cap_is_top = if let Some(cap) = sole_cap {
+                cap.is_top
+            } else if current_style.is_none() && !has_post_ops {
+                let Some(edges) = bevel.edges_expr.as_deref() else { return false };
+                let Some(sk) = sketch_opt.as_ref() else { return false };
+                let Some(is_top) = sk.cap_side_of_edges_expr(solid_name, edges) else { return false };
+                is_top
+            } else {
+                return false;
+            };
+            if (cap_is_top && cur_top > 1e-4) || (!cap_is_top && cur_bot > 1e-4) {
+                return false;
             }
-            endpoints.push(poly[0]);
-            endpoints.push(poly[poly.len() - 1]);
-        }
-        let closed_loop = endpoints.iter().enumerate().all(|(i, a)| {
-            endpoints.iter().enumerate().any(|(j, b)| {
-                i != j && ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)) <= 0.04
-            })
-        });
-        if !closed_loop {
-            return false;
-        }
-        let c = fab::tools::sketch::centre(&spline_ref.points);
-        let (sn, cs) = if all_top { twist.to_radians().sin_cos() } else { (0.0, 1.0) };
-        let (tx, ty) = if all_top { (taper[0], taper[1]) } else { (1.0, 1.0) };
-        let (mut clo, mut chi) = ([f64::MAX; 2], [f64::MIN; 2]);
-        for p in &spline_ref.points {
-            let dx = (p[0] - c[0]) * tx;
-            let dy = (p[1] - c[1]) * ty;
-            let q = [c[0] + dx * cs - dy * sn, c[1] + dx * sn + dy * cs];
-            clo[0] = clo[0].min(q[0]);
-            clo[1] = clo[1].min(q[1]);
-            chi[0] = chi[0].max(q[0]);
-            chi[1] = chi[1].max(q[1]);
-        }
-        let cap_w = (chi[0] - clo[0]).max(0.0);
-        let cap_h = (chi[1] - clo[1]).max(0.0);
-        let out_w = (ohi[0] - olo[0]).max(0.0);
-        let out_h = (ohi[1] - olo[1]).max(0.0);
-        if cap_w <= 1e-3 || cap_h <= 1e-3 || (out_w - cap_w).abs() > cap_w * 0.1 + 1.0 || (out_h - cap_h).abs() > cap_h * 0.1 + 1.0 {
-            return false;
-        }
-        // Stay within the conservative geometric fit bound so overflowing drags still fall through
-        // to the B-rep worker and engage `DragCap` at the kernel's exact limit.
-        let most = (height * 0.4).min(cap_w.min(cap_h) * 0.4);
+            cap_is_top
+        } else {
+            // 2. Fresh sharp full-cap rim pick on an un-post-opped sketch extrusion.
+            if has_post_ops || r.plan.picks.len() != 1 {
+                return false;
+            }
+            let pick_id = r.plan.picks[0].as_str();
+            let Some(pick) = self.state.picks.list.iter().find(|p| p.id == pick_id && p.object == object) else {
+                return false;
+            };
+            if !matches!(pick.kind.as_str(), "edge" | "chain") || pick.outline.is_empty() {
+                return false;
+            }
+            // Confirm every outline point lies on the top cap (y = z1) or bottom cap (y = z0) in model space.
+            let z0 = spline_ref.z;
+            let z1 = z0 + height;
+            let is_top = pick.outline.iter().flatten().all(|p| (p[1] - z1).abs() <= 0.15);
+            let is_bot = !is_top && pick.outline.iter().flatten().all(|p| (p[1] - z0).abs() <= 0.15);
+            if (!is_top && !is_bot) || (is_top && cur_top > 1e-4) || (is_bot && cur_bot > 1e-4) {
+                return false;
+            }
+            // Confirm the outline forms a closed loop covering the full cap bounding box (never a single
+            // straight edge of a rectangle/polygon).
+            let (mut olo, mut ohi) = ([f64::MAX; 2], [f64::MIN; 2]);
+            let mut endpoints: Vec<[f64; 3]> = Vec::new();
+            for poly in pick.outline.iter() {
+                if poly.len() < 2 {
+                    return false;
+                }
+                for p in poly {
+                    let xy = [p[0], -p[2]];
+                    olo[0] = olo[0].min(xy[0]);
+                    olo[1] = olo[1].min(xy[1]);
+                    ohi[0] = ohi[0].max(xy[0]);
+                    ohi[1] = ohi[1].max(xy[1]);
+                }
+                endpoints.push(poly[0]);
+                endpoints.push(poly[poly.len() - 1]);
+            }
+            let closed_loop = endpoints.iter().enumerate().all(|(i, a)| {
+                endpoints.iter().enumerate().any(|(j, b)| {
+                    i != j && ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)) <= 0.04
+                })
+            });
+            if !closed_loop {
+                return false;
+            }
+            let c = fab::tools::sketch::centre(&spline_ref.points);
+            let (sn, cs) = if is_top { twist.to_radians().sin_cos() } else { (0.0, 1.0) };
+            let (tx, ty) = if is_top { (taper[0], taper[1]) } else { (1.0, 1.0) };
+            let (mut clo, mut chi) = ([f64::MAX; 2], [f64::MIN; 2]);
+            for p in &spline_ref.points {
+                let dx = (p[0] - c[0]) * tx;
+                let dy = (p[1] - c[1]) * ty;
+                let q = [c[0] + dx * cs - dy * sn, c[1] + dx * sn + dy * cs];
+                clo[0] = clo[0].min(q[0]);
+                clo[1] = clo[1].min(q[1]);
+                chi[0] = chi[0].max(q[0]);
+                chi[1] = chi[1].max(q[1]);
+            }
+            let cap_w = (chi[0] - clo[0]).max(0.0);
+            let cap_h = (chi[1] - clo[1]).max(0.0);
+            let out_w = (ohi[0] - olo[0]).max(0.0);
+            let out_h = (ohi[1] - olo[1]).max(0.0);
+            if cap_w <= 1e-3 || cap_h <= 1e-3 || (out_w - cap_w).abs() > cap_w * 0.1 + 1.0 || (out_h - cap_h).abs() > cap_h * 0.1 + 1.0 {
+                return false;
+            }
+            is_top
+        };
+
+        // Stay within the geometric fit bound (including the 12-point spline ellipse curvature cap)
+        // so overflowing drags fall through to the instant B-rep pre-check and engage `DragCap`
+        // right at the kernel's exact limit.
+        let scale = if all_top { taper } else { [1.0, 1.0] };
+        let cap_limit = match spline_ref.shape {
+            Some(sh) if sh.kind == ShapeKind::Circle => {
+                let (rx, ry) = sh.radii();
+                fab_model::sketch::ellipse_bevel_limit(rx * scale[0], ry * scale[1])
+            }
+            Some(sh) if sh.kind == ShapeKind::Rect => {
+                (sh.size[0].abs() * scale[0]).min(sh.size[1].abs() * scale[1]) * 0.4
+            }
+            _ => {
+                let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+                for p in &spline_ref.points {
+                    lo[0] = lo[0].min(p[0]);
+                    lo[1] = lo[1].min(p[1]);
+                    hi[0] = hi[0].max(p[0]);
+                    hi[1] = hi[1].max(p[1]);
+                }
+                (hi[0] - lo[0]).min(hi[1] - lo[1]) * scale[0].min(scale[1]) * 0.4
+            }
+        };
+        let most = (height * 0.4).min(cap_limit);
         if signed_v.abs() > most {
             return false;
         }
-        let mut next_make = now_make.clone();
-        match &mut next_make {
-            SketchMake::Extrude { top, bottom, top_chamfer, bottom_chamfer, .. }
-            | SketchMake::ExtrudeRegion { top, bottom, top_chamfer, bottom_chamfer, .. } => {
-                if all_top {
-                    *top = signed_v.abs();
-                    *top_chamfer = signed_v < 0.0;
-                } else {
-                    *bottom = signed_v.abs();
-                    *bottom_chamfer = signed_v < 0.0;
-                }
-            }
-            _ => return false,
-        }
-        let live = fab::api::SketchLive {
-            instance: inst.to_string(),
-            splines: Vec::new(),
-            remake: Some((solid_name.to_string(), next_make)),
+        let (next_top, next_top_ch, next_bot, next_bot_ch) = if all_top {
+            (signed_v.abs(), signed_v < 0.0, cur_bot, cur_bot_ch)
+        } else {
+            (cur_top, cur_top_ch, signed_v.abs(), signed_v < 0.0)
         };
-        self.taper_preview(cx, &live)
+        let Some(plate) = self.plate.clone() else { return false };
+        let prefix = format!("{inst}/");
+        let mut ev = (*plate).clone();
+        let (to_plate, rm) = if let Some(i) = plate.plate.parts.iter().position(|p| p.name == solid_name && p.object.starts_with(&prefix)) {
+            let to_plate = plate.model_to_plate.get(i).copied();
+            let Some(rm) = ev.render.get_mut(i) else { return false };
+            (to_plate, rm)
+        } else if let Some(i) = plate.plate.excluded.iter().position(|e| e.part.name == solid_name && e.part.object.starts_with(&prefix)) {
+            let to_plate = Some(plate.plate.excluded[i].model_to_plate);
+            let Some(rm) = ev.plate.excluded.get_mut(i).map(|e| &mut e.render) else { return false };
+            (to_plate, rm)
+        } else {
+            return false;
+        };
+        let Some(mut mesh) = bevel_preview::extrude_mesh(
+            &spline_ref,
+            height,
+            next_top,
+            next_bot,
+            next_top_ch,
+            next_bot_ch,
+            taper,
+            twist,
+        ) else {
+            return false;
+        };
+        if let Some(m) = to_plate {
+            bevel_preview::place_mesh(&mut mesh, &m);
+        }
+        *rm = mesh;
+        let scene = plate_scene::build_preview(&ev, &self.status.name, self.model_scene.as_deref());
+        self.taper_shown = true;
+        cx.action(ShellAction::SceneUpdated { scene, frame: false });
+        true
     }
 
     /// A value action of the command's handle or box: previewed or committed here. False: it is

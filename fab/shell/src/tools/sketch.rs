@@ -1830,23 +1830,36 @@ pub fn bevel_knobs(state: &AppState, rect: Rect, pane: PaneId, d: &SketchDraft) 
 }
 
 /// How deep an extrusion's bevels may go: 40 % of its height and of its outline's narrowest side
-/// at that end (scaled by `taper` on the top edge so narrowed tops stay within B-rep limits).
+/// at that end (scaled by `taper` on the top edge, and tightened to the 12-point spline wall's
+/// minimum curvature radius for ellipses so drags never overshoot B-rep curvature limits).
 fn bevel_most(s: &SketchSpline, height: f64, is_top: bool, taper: [f64; 2]) -> f64 {
-    let base_span = match s.shape {
+    let scale = if is_top { taper } else { [1.0, 1.0] };
+    let cap_limit = match s.shape {
         Some(sh) if sh.kind == ShapeKind::Circle => {
+            // Mirrors `fab_model::sketch::ellipse_bevel_limit`: circles allow 40% of diameter;
+            // ellipses are bounded by the 12-point spline wall's minimum radius of curvature.
             let (rx, ry) = sh.radii();
-            rx.min(ry) * 2.0
+            let (sx, sy) = ((rx * scale[0]).abs(), (ry * scale[1]).abs());
+            let (a, b) = (sx.max(sy), sx.min(sy));
+            if a <= 1e-9 || b <= 1e-9 {
+                0.0
+            } else if (a - b) <= 1e-4 * a.max(1.0) {
+                b * 0.8
+            } else {
+                (b * 0.8).min(0.81 * b * b / a)
+            }
         }
-        Some(sh) if sh.kind == ShapeKind::Rect => sh.size[0].abs().min(sh.size[1].abs()),
+        Some(sh) if sh.kind == ShapeKind::Rect => {
+            (sh.size[0].abs() * scale[0]).min(sh.size[1].abs() * scale[1]) * 0.4
+        }
         _ => {
             let (lo, hi) = s.points.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| {
                 ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])])
             });
-            (hi[0] - lo[0]).min(hi[1] - lo[1])
+            (hi[0] - lo[0]).min(hi[1] - lo[1]) * scale[0].min(scale[1]) * 0.4
         }
     };
-    let span = base_span * if is_top { taper[0].min(taper[1]) } else { 1.0 };
-    (height.abs() * 0.4).min(span * 0.4).max(0.0)
+    (height.abs() * 0.4).min(cap_limit).max(0.0)
 }
 
 /// Closest signed coordinate `t` (mm) along the 3D axis line `origin_3d + t * axis_3d` to the

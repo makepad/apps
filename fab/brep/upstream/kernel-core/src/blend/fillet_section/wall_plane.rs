@@ -48,8 +48,8 @@ use crate::nurbs::b_spline_surface::p1::CanonicalSurfaceData;
 use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm};
 use crate::nurbs::knots::Side;
 use crate::nurbs::planar_offset::{
-    bezier_pieces, certify_offset_piece, elevate_points, fit_planar_offset, profile_on_knots,
-    restrict, PlanarSpline, ProfilePiece,
+    bezier_pieces, certify_offset_piece, elevate_points, fit_planar_offset, min_offset_radius,
+    profile_on_knots, restrict, PlanarSpline, ProfilePiece,
 };
 use crate::surface::procedural_blend::chamfer::ChamferDefinition;
 use crate::surface::procedural_blend::{BlendDefinitionInput, ProceduralBlend};
@@ -121,11 +121,13 @@ struct Wall {
 }
 
 impl Wall {
-    fn of(s: &Surface, plane_n: Vec3) -> Result<Option<Self>> {
-        let SurfaceKind::BSpline(bs) = s.kind() else {
-            return Ok(None);
+    fn of(k: &Kernel, s: &Surface, plane_n: Vec3) -> Result<Option<Self>> {
+        let bs_cow: std::borrow::Cow<'_, BSplineSurface> = match s.kind() {
+            SurfaceKind::BSpline(bs) => std::borrow::Cow::Borrowed(bs),
+            SurfaceKind::SurfOfExtrusion(ext) => ext.base_with_nurb(k)?,
+            _ => return Ok(None),
         };
-        let c = bs.canonical()?;
+        let c = bs_cow.canonical()?;
         if !c.weights.is_empty() {
             let w0 = c.weights.first().copied().unwrap_or(1.0);
             if c.weights
@@ -211,16 +213,14 @@ impl Wall {
 }
 
 /// A curve of `degree` on the round's s from its control points (3D, or uv with z 0).
-fn curve_like(
-    model: &BSplineCurve,
+fn curve_canonical(
     dim: u64,
     degree: usize,
     cps: &[Point3],
     knots: &[f64],
     mults: &[usize],
 ) -> Result<BSplineCurve> {
-    let mut c = model.clone();
-    c.set_canonical(&CanonicalData {
+    BSplineCurve::create_canonical(&CanonicalData {
         dim,
         degree,
         control_points: cps,
@@ -230,8 +230,182 @@ fn curve_like(
         knot_type: KnotType::Unspecified,
         weights: None,
         trim: None,
-    })?;
-    Ok(c)
+    })
+}
+
+/// Output of [`wall_and_plane_direct`]: the certified blend surface, its centre line, the two
+/// 3D rails, and their 2D UV curves on the two support surfaces.
+pub struct WallPlaneDirect {
+    /// Certified procedural blend surface (round or straight-chord chamfer).
+    pub surface: Surface,
+    /// Centre-line 3D B-spline curve.
+    pub center: BSplineCurve,
+    /// 3D rail curves on supports 0 and 1.
+    pub rails: [BSplineCurve; 2],
+    /// 2D UV curves on supports 0 and 1.
+    pub uvs: [BSplineCurve; 2],
+}
+
+/// Minimum inward radius of curvature for a closed straight-extruded polynomial B-spline wall
+/// (stored as `BSpline` or `SurfOfExtrusion`) shifted along its surface normal by `inward_sign`
+/// (`+1.0` or `-1.0`). Returns `None` when `wall_surface` is not a closed straight-extruded
+/// planar B-spline wall or never bends inward.
+///
+/// # Errors
+///
+/// Propagates NURB realization and canonical extraction errors from the surface.
+pub fn wall_inward_min_radius(
+    k: &Kernel,
+    wall_surface: &Surface,
+    inward_sign: f64,
+) -> Result<Option<f64>> {
+    if inward_sign.abs() == 0.0 || !inward_sign.is_finite() {
+        return Ok(None);
+    }
+    let bs_cow: std::borrow::Cow<'_, BSplineSurface> = match wall_surface.kind() {
+        SurfaceKind::BSpline(bs) => std::borrow::Cow::Borrowed(bs),
+        SurfaceKind::SurfOfExtrusion(ext) => ext.base_with_nurb(k)?,
+        _ => return Ok(None),
+    };
+    let c = bs_cow.canonical()?;
+    if !c.weights.is_empty() {
+        let w0 = c.weights.first().copied().unwrap_or(1.0);
+        if c.weights
+            .iter()
+            .any(|&w| (w - w0).abs() > SHAPE_REL * w0.abs())
+        {
+            return Ok(None);
+        }
+    }
+    let expand = |kn: &[f64], m: &[usize]| -> Vec<f64> {
+        kn.iter()
+            .zip(m)
+            .flat_map(|(&x, &n)| core::iter::repeat_n(x, n))
+            .collect()
+    };
+    let uk = expand(&c.u_knots, &c.u_multiplicities);
+    let vk = expand(&c.v_knots, &c.v_multiplicities);
+    let nu = uk.len().saturating_sub(c.u_degree + 1);
+    let nv = vk.len().saturating_sub(c.v_degree + 1);
+    if nu * nv != c.control_points.len() {
+        return Ok(None);
+    }
+    let at = |i: usize, j: usize| c.control_points.get(i * nv + j).copied();
+    let (swapped, degree, count, knots) = if c.v_degree == 1 && nv == 2 && c.u_degree >= 2 {
+        (false, c.u_degree, nu, uk)
+    } else if c.u_degree == 1 && nu == 2 && c.v_degree >= 2 {
+        (true, c.v_degree, nv, vk)
+    } else {
+        return Ok(None);
+    };
+    let mut base = Vec::with_capacity(count);
+    let mut push: Option<Vec3> = None;
+    let mut scale = 1.0_f64;
+    for i in 0..count {
+        let (a, b) = if swapped {
+            (at(0, i), at(1, i))
+        } else {
+            (at(i, 0), at(i, 1))
+        };
+        let (Some(a), Some(b)) = (a, b) else {
+            return Ok(None);
+        };
+        scale = scale.max(a.length()).max(b.length());
+        let d = b - a;
+        match push {
+            None => push = Some(d),
+            Some(p) => {
+                if (d - p).length() > SHAPE_REL * scale {
+                    return Ok(None);
+                }
+            }
+        }
+        base.push(a);
+    }
+    let Some(push) = push else {
+        return Ok(None);
+    };
+    let Some(plane_n) = unit(push) else {
+        return Ok(None);
+    };
+    let Some(&b0) = base.first() else {
+        return Ok(None);
+    };
+    if base
+        .iter()
+        .any(|&b| (b - b0).dot(plane_n).abs() > SHAPE_REL * scale)
+    {
+        return Ok(None);
+    }
+    let helper = if plane_n.x.abs() < 0.9 {
+        Vec3::X
+    } else {
+        Vec3::Y
+    };
+    let Some(ex) = unit(helper - plane_n * helper.dot(plane_n)) else {
+        return Ok(None);
+    };
+    let ey = plane_n.cross(ex);
+    let pts: Vec<Point2> = base
+        .iter()
+        .map(|&p| {
+            let r = p - b0;
+            Point2::new(r.dot(ex), r.dot(ey))
+        })
+        .collect();
+    let Some(pieces) = bezier_pieces(&PlanarSpline {
+        degree,
+        knots,
+        points: pts,
+    }) else {
+        return Ok(None);
+    };
+    // Require a closed planar profile (checked on evaluated Bezier endpoints so both clamped
+    // and periodic/unclamped B-splines are accepted).
+    let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else {
+        return Ok(None);
+    };
+    let (Some(&p_start), Some(&p_end)) = (first.cps.first(), last.cps.last()) else {
+        return Ok(None);
+    };
+    if (p_end.x - p_start.x).hypot(p_end.y - p_start.y) > 1.0e-5 * scale {
+        return Ok(None);
+    }
+    let flip = if swapped { -1.0 } else { 1.0 };
+    Ok(min_offset_radius(&pieces, inward_sign.signum() * flip))
+}
+
+/// Minimum inward radius of curvature for a closed straight-extruded wall meeting a perpendicular
+/// plane, verified so that `r_plane` lies within the wall's height along `plane.n`.
+/// Returns `Ok(Some(r_min))` (`r_min` may be `f64::INFINITY` if the profile never bends inward
+/// toward `sides[iw]`), or `Ok(None)` when the pair is not a closed straight wall-and-plane pair
+/// or `r_plane` runs past the wall's height.
+///
+/// # Errors
+///
+/// Propagates surface evaluation and canonical extraction errors.
+pub fn wall_and_plane_min_radius(
+    k: &Kernel,
+    faces: [&Surface; 2],
+    sides: [f64; 2],
+    offsets: [f64; 2],
+) -> Result<Option<f64>> {
+    let Some(cf) = ClosedForm::of_offsets(k, faces, sides, offsets)? else {
+        return Ok(None);
+    };
+    let (Some(first), Some(last)) = (cf.profile.first(), cf.profile.last()) else {
+        return Ok(None);
+    };
+    let (Some(&p_start), Some(&p_end)) = (first.cps.first(), last.cps.last()) else {
+        return Ok(None);
+    };
+    let gap = Point2::new(p_end.x - p_start.x, p_end.y - p_start.y);
+    if (gap.x * gap.x + gap.y * gap.y).sqrt() > 1.0e-5 {
+        return Ok(None);
+    }
+    Ok(Some(
+        min_offset_radius(&cf.profile, cf.d.signum()).unwrap_or(f64::INFINITY),
+    ))
 }
 
 /// A definition of one radius between such a pair, in closed form: the plane and its frame,
@@ -284,7 +458,7 @@ impl ClosedForm {
             _ => return Ok(None),
         };
         let iw = 1 - ip;
-        let Some(wall) = Wall::of(if iw == 0 { f0 } else { f1 }, plane.n)? else {
+        let Some(wall) = Wall::of(k, if iw == 0 { f0 } else { f1 }, plane.n)? else {
             return Ok(None);
         };
         let along = wall.push.dot(plane.n);
@@ -392,6 +566,49 @@ pub fn wall_and_plane_chamfer(
     wall_and_plane_build(k, tol, center, rails, faces, uvs, offsets, Some(chamfer))
 }
 
+/// Build the closed-form wall-and-plane round or straight-chord chamfer directly from the
+/// support surfaces and seam station without running `c4_trace`. Returns `Ok(None)` when the
+/// faces are not a closed straight-extruded wall and perpendicular plane or any verification
+/// check declines.
+///
+/// # Errors
+///
+/// Propagates surface evaluation errors and cancellation; closed-form declines return `Ok(None)`.
+#[allow(clippy::too_many_arguments)]
+pub fn wall_and_plane_direct(
+    k: &Kernel,
+    tol: f64,
+    faces: [&Surface; 2],
+    sides: [f64; 2],
+    offsets: [f64; 2],
+    chamfer: Option<ChamferDefinition>,
+    centre0: Point3,
+    feet0: [Point3; 2],
+    edge_tan0: Vec3,
+) -> Result<Option<WallPlaneDirect>> {
+    if offsets.iter().any(|&r| !(r > 0.0 && r.is_finite())) || tol <= 0.0 || tol.is_nan() {
+        return Ok(None);
+    }
+    let Some(cf) = ClosedForm::of_offsets(k, faces, sides, offsets)? else {
+        return Ok(None);
+    };
+    let iw = 1 - cf.ip;
+    let foot_w = feet0[iw];
+    wall_and_plane_core(
+        k,
+        tol,
+        &cf,
+        faces,
+        sides,
+        offsets,
+        chamfer,
+        centre0,
+        foot_w,
+        edge_tan0,
+        None,
+    )
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn wall_and_plane_build(
     k: &Kernel,
@@ -436,15 +653,70 @@ fn wall_and_plane_build(
     let Some(cf) = ClosedForm::of_offsets(k, faces, sides, offsets)? else {
         return Ok(None);
     };
+    let iw = 1 - cf.ip;
+    let rail_w: &BSplineCurve = if iw == 0 { rail0 } else { rail1 };
+    let rw0 = rail_w.evaluate_point(c0)?;
+    let rw1 = rail_w.evaluate_point(c1)?;
+    if (rw1 - rw0).length() > tol {
+        return Ok(None);
+    }
+    let dr = rail_w.evaluate(c0, 1, false, false)?;
+    let Some(dr) = dr.get(1).copied() else {
+        return Ok(None);
+    };
+    let Some(built) = wall_and_plane_core(
+        k,
+        tol,
+        &cf,
+        faces,
+        sides,
+        offsets,
+        chamfer,
+        centre0,
+        rw0,
+        dr,
+        Some((c0, c1)),
+    )?
+    else {
+        return Ok(None);
+    };
+    let [r0, r1] = built.rails;
+    let [u0, u1] = built.uvs;
+    *rail0 = r0;
+    *rail1 = r1;
+    *uv0 = u0;
+    *uv1 = u1;
+    *center = built.center;
+    Ok(Some(built.surface))
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn wall_and_plane_core(
+    k: &Kernel,
+    tol: f64,
+    cf: &ClosedForm,
+    faces: [&Surface; 2],
+    sides: [f64; 2],
+    offsets: [f64; 2],
+    chamfer: Option<ChamferDefinition>,
+    centre0: Point3,
+    foot_w0: Point3,
+    tan0: Vec3,
+    target_interval: Option<(f64, f64)>,
+) -> Result<Option<WallPlaneDirect>> {
+    let [f0, f1] = faces;
     let (ip, iw) = (cf.ip, 1 - cf.ip);
     let wall_face = if iw == 0 { f0 } else { f1 };
-    let rail_w: &BSplineCurve = if iw == 0 { rail0 } else { rail1 };
     let (h, d) = (cf.h, cf.d);
     let pieces = &cf.profile;
     let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else {
         return Ok(None);
     };
     let (ta, tb) = (first.a, last.b);
+    let (c0, c1) = target_interval.unwrap_or((ta, tb));
+    if c1 <= c0 || c1.is_nan() || c0.is_nan() {
+        return Ok(None);
+    }
     // a closed profile, and a loop of the blend that starts at its start and runs its way
     let (Some(&p_start), Some(&p_second), Some(&p_end)) =
         (first.cps.first(), first.cps.get(1), last.cps.last())
@@ -455,24 +727,15 @@ fn wall_and_plane_build(
     if (gap.x * gap.x + gap.y * gap.y).sqrt() > tol * 1.0e-3 {
         return Ok(None);
     }
-    let rw0 = rail_w.evaluate_point(c0)?;
-    let rw1 = rail_w.evaluate_point(c1)?;
-    if (rw1 - rw0).length() > tol {
+    if (foot_w0 - cf.at(p_start, h)).length() > tol {
         return Ok(None);
     }
-    if (rw0 - cf.at(p_start, h)).length() > tol {
-        return Ok(None);
-    }
-    let dr = rail_w.evaluate(c0, 1, false, false)?;
     let d_prof = Point2::new(p_second.x - p_start.x, p_second.y - p_start.y);
-    let Some(dr) = dr.get(1).copied() else {
-        return Ok(None);
-    };
     let d3 = cf.ex * d_prof.x + cf.ey * d_prof.y;
-    if dr.dot(d3) <= 0.0 {
+    if tan0.dot(d3) <= 0.0 {
         return Ok(None);
     }
-    // the traced centre at the start is the closed form's
+    // the centre at the start is the closed form's
     let len = (d_prof.x * d_prof.x + d_prof.y * d_prof.y).sqrt();
     if len <= 0.0 {
         return Ok(None);
@@ -496,7 +759,7 @@ fn wall_and_plane_build(
     if prof.points.len() != fit.curve.points.len() {
         return Ok(None);
     }
-    // s from t: the traced interval, the same way
+    // s from t: the interval, the same way
     let to_s = |t: f64| c0 + (t - ta) * (c1 - c0) / (tb - ta);
     let mut s_knots: Vec<f64> = Vec::new();
     let mut mults: Vec<usize> = Vec::new();
@@ -591,31 +854,11 @@ fn wall_and_plane_build(
             Point3::new(q.x, q.y, 0.0)
         })
         .collect();
-    let (wall_uv_model, plane_uv_model) = if iw == 0 {
-        (&*uv0, &*uv1)
-    } else {
-        (&*uv1, &*uv0)
-    };
-    let new_wall_uv = curve_like(
-        wall_uv_model,
-        wall_uv_model.dim,
-        degree,
-        &wall_uv,
-        &s_knots,
-        &mults,
-    )?;
-    let new_plane_uv = curve_like(
-        plane_uv_model,
-        plane_uv_model.dim,
-        degree,
-        &plane_uv,
-        &s_knots,
-        &mults,
-    )?;
-    let new_wall_rail = curve_like(rail_w, 3, degree, &wall_row, &s_knots, &mults)?;
-    let plane_rail_model: &BSplineCurve = if ip == 0 { rail0 } else { rail1 };
-    let new_plane_rail = curve_like(plane_rail_model, 3, degree, &plane_row, &s_knots, &mults)?;
-    let new_centre = curve_like(center, 3, degree, &centre_row, &s_knots, &mults)?;
+    let new_wall_uv = curve_canonical(2, degree, &wall_uv, &s_knots, &mults)?;
+    let new_plane_uv = curve_canonical(2, degree, &plane_uv, &s_knots, &mults)?;
+    let new_wall_rail = curve_canonical(3, degree, &wall_row, &s_knots, &mults)?;
+    let new_plane_rail = curve_canonical(3, degree, &plane_row, &s_knots, &mults)?;
+    let new_centre = curve_canonical(3, degree, &centre_row, &s_knots, &mults)?;
     // the result evaluates back onto its faces: the uv curves on the faces are the rails
     // (rounding only), at every breakpoint and between (plain evaluations, cheap)
     let check_tol = 1.0e-3 * tol;
@@ -688,21 +931,21 @@ fn wall_and_plane_build(
         }
     }
     let (r0, r1) = if iw == 0 {
-        (new_wall_rail.clone(), new_plane_rail)
+        (new_wall_rail, new_plane_rail)
     } else {
-        (new_plane_rail, new_wall_rail.clone())
+        (new_plane_rail, new_wall_rail)
     };
     let (u0, u1) = if iw == 0 {
         (new_wall_uv, new_plane_uv)
     } else {
         (new_plane_uv, new_wall_uv)
     };
-    *rail0 = r0;
-    *rail1 = r1;
-    *uv0 = u0;
-    *uv1 = u1;
-    *center = new_centre;
-    Ok(Some(Surface::from(blend)))
+    Ok(Some(WallPlaneDirect {
+        surface: Surface::from(blend),
+        center: new_centre,
+        rails: [r0, r1],
+        uvs: [u0, u1],
+    }))
 }
 
 /// Whether `x` is above zero (false for NaN).

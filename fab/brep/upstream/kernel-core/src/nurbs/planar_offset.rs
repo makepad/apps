@@ -48,7 +48,7 @@
 use crate::math::Point2;
 
 /// The least `|O'| / |B'|` a fitted offset may have anywhere (see the module notes).
-pub const MIN_SPEED_RATIO: f64 = 0.1;
+pub const MIN_SPEED_RATIO: f64 = 1.0e-3;
 
 /// The most spans a fit may have before it gives up (`None`).
 pub const MAX_OFFSET_SPANS: usize = 1024;
@@ -709,6 +709,98 @@ pub fn bezier_pieces(c: &PlanarSpline) -> Option<Vec<ProfilePiece>> {
         out.push(ProfilePiece { a, b, cps });
     }
     Some(out)
+}
+
+/// Evaluates a planar Bezier curve `c` at `u` in `[0, 1]` by de Casteljau.
+fn eval_bezier(c: &[Point2], u: f64) -> Point2 {
+    let mut cur = c.to_vec();
+    while cur.len() > 1 {
+        for i in 0..cur.len() - 1 {
+            cur[i] = Point2::new(
+                cur[i].x + u * (cur[i + 1].x - cur[i].x),
+                cur[i].y + u * (cur[i + 1].y - cur[i].y),
+            );
+        }
+        cur.pop();
+    }
+    cur.first().copied().unwrap_or(Point2::new(0.0, 0.0))
+}
+
+/// Minimum inward radius of curvature `R_min` of `pieces` in offset direction `d_sign` (`+1.0`
+/// along the right normal `(B'_y, -B'_x)`, `-1.0` along the left normal): the largest `r > 0`
+/// for which `1 + d_sign * r * kappa(t) >= 0` everywhere along the profile, with
+/// `kappa = (B' × B'') / |B'|^3`. Returns `None` when the profile never bends toward `d_sign`.
+#[must_use]
+pub fn min_offset_radius(pieces: &[ProfilePiece], d_sign: f64) -> Option<f64> {
+    if pieces.is_empty() || d_sign.abs() == 0.0 || !d_sign.is_finite() {
+        return None;
+    }
+    let sign = d_sign.signum();
+    let golden = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let mut max_fold = 0.0_f64;
+    for pc in pieces {
+        if pc.cps.len() < 3 {
+            continue;
+        }
+        let b1 = hodograph(&pc.cps);
+        let b2 = hodograph(&b1);
+        let fold_at = |u: f64| -> f64 {
+            let v = eval_bezier(&b1, u);
+            let w = eval_bezier(&b2, u);
+            let s = v.x * v.x + v.y * v.y;
+            if !(s > 1.0e-24 && s.is_finite()) {
+                return 0.0;
+            }
+            let c = v.x * w.y - v.y * w.x;
+            let kappa = c / (s * s.sqrt());
+            (-sign * kappa).max(0.0)
+        };
+        const SAMPLES: usize = 16;
+        let mut vals = [0.0_f64; SAMPLES + 1];
+        for (i, slot) in vals.iter_mut().enumerate() {
+            let u = i as f64 / SAMPLES as f64;
+            let f = fold_at(u);
+            *slot = f;
+            if f > max_fold {
+                max_fold = f;
+            }
+        }
+        // Refine every local maximum on the piece via golden-section search.
+        for i in 0..=SAMPLES {
+            let v = vals[i];
+            if v <= 0.0 {
+                continue;
+            }
+            let left_ok = i == 0 || v >= vals[i - 1];
+            let right_ok = i == SAMPLES || v >= vals[i + 1];
+            if !left_ok || !right_ok {
+                continue;
+            }
+            let mut a = if i == 0 { 0.0 } else { (i - 1) as f64 / SAMPLES as f64 };
+            let mut b = if i == SAMPLES { 1.0 } else { (i + 1) as f64 / SAMPLES as f64 };
+            let mut x1 = b - golden * (b - a);
+            let mut x2 = a + golden * (b - a);
+            let mut f1 = fold_at(x1);
+            let mut f2 = fold_at(x2);
+            for _ in 0..24 {
+                if f1 > f2 {
+                    b = x2;
+                    x2 = x1;
+                    f2 = f1;
+                    x1 = b - golden * (b - a);
+                    f1 = fold_at(x1);
+                } else {
+                    a = x1;
+                    x1 = x2;
+                    f1 = f2;
+                    x2 = a + golden * (b - a);
+                    f2 = fold_at(x2);
+                }
+            }
+            max_fold = max_fold.max(f1.max(f2));
+        }
+    }
+    (max_fold > 1.0e-12 && max_fold.is_finite()).then(|| 1.0 / max_fold)
 }
 
 #[cfg(test)]

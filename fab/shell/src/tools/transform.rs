@@ -250,6 +250,10 @@ struct Drag {
 #[derive(Default, Clone)]
 struct Shapes {
     centre: DVec2,
+    /// Projected 3D center of the three orthogonal rotation rings (`tilt_mid` for parts).
+    ring_centre: DVec2,
+    /// Shared radius (mm) of the three orthogonal rotation rings.
+    ring_radius_mm: f64,
     x_tip: Option<DVec2>,
     y_tip: Option<DVec2>,
     z_tip: Option<DVec2>,
@@ -1468,11 +1472,12 @@ impl FabPartGizmo {
         handle.or_else(|| target.feature.as_ref().filter(|f| self.on_ghost(cx, state, f, p)).map(|_| Handle::Ghost))
     }
 
-    /// The handles about `base` (mm) for a box of `size` with its far corner at `corner`, tilt
-    /// rings centered at `tilt_mid`, and per-axis scale handles along `axes`.
+    /// The handles about `base` (mm) for a box of `size` with its far corner at `corner`, all
+    /// three orthogonal rotation rings centered at `tilt_mid`, and per-axis scale handles along `axes`.
     fn build_shapes(&self, cx: &Cx, state: &AppState, base: [f64; 3], tilt_mid: [f64; 3], size: [f64; 3], corner: [f64; 3], with_z: bool, axes: Option<&[[f32; 3]; 3]>) -> Option<Shapes> {
         let proj = self.projector(cx, state);
         let centre = proj.project(mm_to_world(base))?;
+        let ring_centre = proj.project(mm_to_world(tilt_mid)).unwrap_or(centre);
         let ppm = proj.points_per_meter_at(mm_to_world(base));
         if ppm <= 0.0 {
             return None;
@@ -1482,29 +1487,15 @@ impl FabPartGizmo {
         let x_tip = proj.project(mm_to_world([base[0] + len_mm, base[1], base[2]]));
         let y_tip = proj.project(mm_to_world([base[0], base[1] + len_mm, base[2]]));
         let z_tip = if with_z { proj.project(mm_to_world([base[0], base[1], base[2] + len_mm])) } else { None };
-        let r = (size[0].hypot(size[1]) * 0.5 + 6.0).max(len_mm * 0.45);
-        let ring = (0..=64)
-            .filter_map(|i| {
-                let a = i as f64 / 64.0 * std::f64::consts::TAU;
-                proj.project(mm_to_world([base[0] + r * a.cos(), base[1] + r * a.sin(), base[2]]))
-            })
-            .collect();
+        let ring_radius_mm = rotation_ring_radius(size, len_mm);
+        let (ring, tilt) = rotation_rings(&proj, tilt_mid, ring_radius_mm, axes.is_some());
         let scale = proj.project(mm_to_world(corner));
         // A little shorter than the arrows: the corner handle stays clear of them.
         let scale_axes = std::array::from_fn(|k| {
             let a = axes?;
             proj.project(mm_to_world(std::array::from_fn(|i| base[i] + a[i][k] as f64 * len_mm * 0.75)))
         });
-        // tilt rings: upright through `tilt_mid`, across X and across Y
-        let rv = (size[0].max(size[1]).max(size[2]) * 0.5 + 6.0).max(len_mm * 0.4);
-        let tilt = std::array::from_fn(|k| if axes.is_none() { Vec::new() } else {
-            (0..=64).filter_map(|i| {
-                let a = i as f64 / 64.0 * std::f64::consts::TAU;
-                let (u, w) = (rv * a.cos(), rv * a.sin());
-                proj.project(mm_to_world(if k == 0 { [tilt_mid[0], tilt_mid[1] + u, tilt_mid[2] + w] } else { [tilt_mid[0] + u, tilt_mid[1], tilt_mid[2] + w] }))
-            }).collect()
-        });
-        Some(Shapes { centre, x_tip, y_tip, z_tip, ring, tilt, scale, scale_axes, extrude_base: None, extrude_tip: None, is_face: false })
+        Some(Shapes { centre, ring_centre, ring_radius_mm, x_tip, y_tip, z_tip, ring, tilt, scale, scale_axes, extrude_base: None, extrude_tip: None, is_face: false })
     }
 
     /// Screen shapes for a picked face's local Loc / Rot / Scale + offset cyan Extrude gizmo.
@@ -1578,6 +1569,8 @@ impl FabPartGizmo {
         Some((
             Shapes {
                 centre,
+                ring_centre: centre,
+                ring_radius_mm: r,
                 x_tip,
                 y_tip,
                 z_tip,
@@ -1923,7 +1916,7 @@ impl FabPartGizmo {
             for w in shapes.ring.windows(2) {
                 self.line(cx, w[0], w[1], 2.5, col);
             }
-            self.dot(cx, c, 3.5, RING, false);
+            self.dot(cx, shapes.ring_centre, 3.5, RING, false);
         }
         for (k, base) in [AXIS_X, AXIS_Y].into_iter().enumerate() {
             let h = Handle::Tilt(k as u8);
@@ -2404,14 +2397,17 @@ impl FabPartGizmo {
                 let (live_base, live_mid) = live_pivot(state, rest, part.size()[2]);
                 let mut o = live_base;
                 let start_min_z = live_base[2];
-                let start_plate = self.plate_at(cx, state, fe.abs, start_min_z).unwrap_or([o[0], o[1]]);
-                // a tilt: about the part's middle, from the angle the press is at (kept in start_z);
-                // a Z move: the height along the vertical through the pivot (allowed below 0 in Design).
+                // Rotation rings (Turn about Z, Tilt about X/Y) all share `live_mid` so the blue
+                // ring aligns with the red and green rings and tracks clicks in its own plane;
+                // a Z move runs along the vertical through `live_base` (allowed below 0 in Design).
+                if matches!(handle, Handle::Turn | Handle::Tilt(_)) {
+                    o = live_mid;
+                }
+                let start_plate = self.plate_at(cx, state, fe.abs, o[2]).unwrap_or([o[0], o[1]]);
                 let mut start_z = 0.0;
                 if handle == Handle::MoveZ {
                     start_z = self.height_at(cx, state, fe.abs, o).unwrap_or(o[2]);
                 } else if let Handle::Tilt(a) = handle {
-                    o = live_mid;
                     let Some(t) = tilt_angle(&self.projector(cx, state).ray(fe.abs), o, a) else { return };
                     start_z = t;
                 }
@@ -2688,7 +2684,7 @@ impl FabPartGizmo {
                         drag.offset = [0.0, 0.0, dz];
                         pose_turn_shift(about, 0.0, mm_to_world([0.0, 0.0, dz]))
                     }),
-                    Handle::Turn => self.plate_at(cx, state, fe.abs, z).map(|b| {
+                    Handle::Turn => self.plate_at(cx, state, fe.abs, drag.pivot[2]).map(|b| {
                         let dx = b[0] - drag.pivot[0];
                         let dy = b[1] - drag.pivot[1];
                         if dx.hypot(dy) > 1e-3 {
@@ -2994,11 +2990,11 @@ impl FabPartGizmo {
         // settling: recomputing a bounding box on rotated geometry would drift the pivot.
         let (base, tilt_mid) = match active_drag {
             Some(d) => match d.handle {
-                Handle::Turn | Handle::Scale | Handle::ScaleAxis(_) | Handle::ScalePlane(_) => (
+                Handle::Scale | Handle::ScaleAxis(_) | Handle::ScalePlane(_) => (
                     d.pivot,
                     [d.pivot[0], d.pivot[1], d.start_min_z + size[2] * 0.5],
                 ),
-                Handle::Tilt(_) => (
+                Handle::Turn | Handle::Tilt(_) => (
                     [d.pivot[0], d.pivot[1], d.start_min_z],
                     d.pivot,
                 ),
@@ -3053,18 +3049,16 @@ impl FabPartGizmo {
                 for w in pts.windows(2) {
                     self.line(cx, w[0], w[1], 2.5, col);
                 }
-                self.dot(cx, c, 3.5, RING, false);
+                self.dot(cx, shapes.ring_centre, 3.5, RING, false);
                 if let Some(d) = self.drag.clone().filter(|d| d.handle == Handle::Turn) {
-                    // The turn as a spoke from the centre, on the plate (matching the ring's radius & Z).
+                    // The turn as a spoke from the rotation centre, matching the ring's radius & Z.
                     let pc = d.pivot;
                     let a0 = (d.start_plate[1] - pc[1]).atan2(d.start_plate[0] - pc[0]);
                     let a = a0 + d.turn.to_radians();
                     let proj = self.projector(cx, state);
-                    let ppm = proj.points_per_meter_at(mm_to_world(pc));
-                    let len_mm = if ppm > 0.0 { 90.0 / ppm * 1000.0 } else { 0.0 };
-                    let r = (size[0].hypot(size[1]) * 0.5 + 6.0).max(len_mm * 0.45);
+                    let r = shapes.ring_radius_mm;
                     if let Some(tip) = proj.project(mm_to_world([pc[0] + r * a.cos(), pc[1] + r * a.sin(), pc[2]])) {
-                        self.line(cx, c, tip, 1.5, HOT);
+                        self.line(cx, shapes.ring_centre, tip, 1.5, HOT);
                     }
                     self.readout(cx, d.pointer, &format!("{:+.1}°  → {:.1}°", d.turn, d.rotate + d.turn));
                 }
@@ -3114,6 +3108,42 @@ impl FabPartGizmo {
         }
         DrawStep::done()
     }
+}
+
+/// Shared radius (mm) for all three orthogonal rotation rings (X, Y, Z) so they intersect on
+/// one concentric sphere about the part's 3D mid-height pivot.
+fn rotation_ring_radius(size: [f64; 3], len_mm: f64) -> f64 {
+    (size[0].hypot(size[1]).max(size[2]) * 0.5 + 6.0).max(len_mm * 0.45)
+}
+
+/// Projected `(z_ring, [x_tilt_ring, y_tilt_ring])` circles centered on the same 3D `center`
+/// with the same `radius_mm`, forming three mutually orthogonal great circles.
+fn rotation_rings(proj: &ViewProjector, center: [f64; 3], radius_mm: f64, with_tilt: bool) -> (Vec<DVec2>, [Vec<DVec2>; 2]) {
+    let ring = (0..=64)
+        .filter_map(|i| {
+            let a = i as f64 / 64.0 * std::f64::consts::TAU;
+            proj.project(mm_to_world([center[0] + radius_mm * a.cos(), center[1] + radius_mm * a.sin(), center[2]]))
+        })
+        .collect();
+    let tilt = std::array::from_fn(|k| {
+        if !with_tilt {
+            Vec::new()
+        } else {
+            (0..=64)
+                .filter_map(|i| {
+                    let a = i as f64 / 64.0 * std::f64::consts::TAU;
+                    let (u, w) = (radius_mm * a.cos(), radius_mm * a.sin());
+                    let pt = if k == 0 {
+                        [center[0], center[1] + u, center[2] + w]
+                    } else {
+                        [center[0] + u, center[1], center[2] + w]
+                    };
+                    proj.project(mm_to_world(pt))
+                })
+                .collect()
+        }
+    });
+    (ring, tilt)
 }
 
 /// The angle (degrees, -180..180) swept about `c` from `a` to `b` (plate mm).
@@ -3563,5 +3593,39 @@ mod tests {
         assert!((cube - (20.0 / 30.0)).abs() < 1e-9, "XY plane scale should snap square base to cube: {cube}");
         let cube_shift = snap_balanced_plane_factor(2, 0.68, [30.0, 30.0, 20.0], true);
         assert!((cube_shift - 0.68).abs() < 1e-9, "Shift disables plane balanced snap: {cube_shift}");
+    }
+
+    #[test]
+    fn rotation_rings_all_share_mid_pivot_and_concentric_sphere() {
+        let mut state = AppState::default();
+        let pane = PaneId::PLATE_ZERO;
+        state.view.camera_mut(pane).eye = vec3(0.30, -0.30, 0.25);
+        state.view.camera_mut(pane).target = vec3(0.10, 0.08, 0.03);
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(900.0, 650.0) };
+        let proj = ViewProjector::new(*state.view.camera(pane), rect);
+
+        let base = [100.0, 80.0, 0.0];
+        let size = [90.0, 50.0, 60.0];
+        let tilt_mid = [base[0], base[1], base[2] + size[2] * 0.5];
+        let ppm = proj.points_per_meter_at(mm_to_world(base));
+        let len_mm = 90.0 / ppm * 1000.0;
+        let r = rotation_ring_radius(size, len_mm);
+        let (ring, tilt) = rotation_rings(&proj, tilt_mid, r, true);
+        assert_eq!(ring.len(), 65);
+        assert_eq!(tilt[0].len(), 65);
+        assert_eq!(tilt[1].len(), 65);
+
+        // Blue Z ring meets Green Y ring at ±X, Blue Z ring meets Red X ring at ±Y,
+        // and Red X ring meets Green Y ring at ±Z — all on one concentric sphere around `tilt_mid`.
+        assert!((ring[0] - tilt[1][0]).length() < 1e-6, "Z and Y rings must meet at +X");
+        assert!((ring[32] - tilt[1][32]).length() < 1e-6, "Z and Y rings must meet at -X");
+        assert!((ring[16] - tilt[0][0]).length() < 1e-6, "Z and X rings must meet at +Y");
+        assert!((ring[48] - tilt[0][32]).length() < 1e-6, "Z and X rings must meet at -Y");
+        assert!((tilt[0][16] - tilt[1][16]).length() < 1e-6, "X and Y rings must meet at +Z");
+        assert!((tilt[0][48] - tilt[1][48]).length() < 1e-6, "X and Y rings must meet at -Z");
+
+        // Blue ring must sit at `tilt_mid` (z = 30 mm), not locked to the floor (z = 0 mm).
+        let floor_pt = proj.project(mm_to_world([base[0] + r, base[1], base[2]])).unwrap();
+        assert!((ring[0] - floor_pt).length() > 10.0, "blue ring must sit at mid-height, not on the floor");
     }
 }

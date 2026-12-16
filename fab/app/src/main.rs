@@ -7216,8 +7216,13 @@ impl App {
             return false;
         };
 
+        let (has_post_ops, sole_cap) = self.program.as_ref()
+            .and_then(|(c, _)| plate_edit::sketch_of(c, &live.instance))
+            .map(|(_, sk, _)| (sk.has_post_ops(name), sk.sole_cap_bevel_post_op(name)))
+            .unwrap_or((false, None));
+        let usable_cap = sole_cap.filter(|cap| !cap.has_custom_mode);
         let mut built_bevel = false;
-        if bevel_edit || s.plane.is_some() {
+        if bevel_edit || s.plane.is_some() || usable_cap.is_some() {
             let extrude_vals = match make {
                 SketchMake::Extrude { height, top, bottom, top_chamfer, bottom_chamfer, taper, twist, .. } => {
                     Some((*height, *top, *bottom, *top_chamfer, *bottom_chamfer, *taper, *twist))
@@ -7229,12 +7234,27 @@ impl App {
             };
             if let Some((height, top, bottom, top_chamfer, bottom_chamfer, taper, twist)) = extrude_vals {
                 // Use the procedural preview whenever no post-op edge bevels are chained onto the
-                // extrusion; transform through `model_to_plate` so moved/rotated/scaled parts work too.
-                let has_post_ops = self.program.as_ref()
-                    .and_then(|(c, _)| plate_edit::sketch_of(c, &live.instance))
-                    .is_some_and(|(_, sk, _)| sk.has_post_ops(name));
-                if !has_post_ops {
-                    if let Some(mut mesh) = bevel_preview::extrude_mesh(s, height, top, bottom, top_chamfer, bottom_chamfer, taper, twist) {
+                // extrusion OR when the sole post-op is a standard full-cap bevel (which folds into
+                // top/bottom preview or is absorbed when dragging that cap's diamond handle).
+                let eff_bevels = if !has_post_ops {
+                    Some((top, top_chamfer, bottom, bottom_chamfer))
+                } else if let Some(cap) = usable_cap {
+                    if cap.is_top {
+                        if top > 1e-4 {
+                            Some((top, top_chamfer, bottom, bottom_chamfer))
+                        } else {
+                            Some((cap.size, cap.chamfer, bottom, bottom_chamfer))
+                        }
+                    } else if bottom > 1e-4 {
+                        Some((top, top_chamfer, bottom, bottom_chamfer))
+                    } else {
+                        Some((top, top_chamfer, cap.size, cap.chamfer))
+                    }
+                } else {
+                    None
+                };
+                if let Some((eff_top, eff_top_ch, eff_bot, eff_bot_ch)) = eff_bevels {
+                    if let Some(mut mesh) = bevel_preview::extrude_mesh(s, height, eff_top, eff_bot, eff_top_ch, eff_bot_ch, taper, twist) {
                         if let Some(m) = to_plate {
                             bevel_preview::place_mesh(&mut mesh, &m);
                         }
@@ -7386,15 +7406,26 @@ impl App {
             else {
                 return false;
             };
-            let has_post_ops = self
+            let (has_post_ops, sole_cap) = self
                 .program
                 .as_ref()
                 .and_then(|(c, _)| plate_edit::sketch_of(c, &live.instance))
-                .is_some_and(|(_, sk, _)| sk.has_post_ops(name));
-            if has_post_ops {
+                .map(|(_, sk, _)| (sk.has_post_ops(name), sk.sole_cap_bevel_post_op(name)))
+                .unwrap_or((false, None));
+            let (eff_top, eff_top_ch, eff_bot, eff_bot_ch) = if !has_post_ops {
+                (*top, *top_chamfer, *bottom, *bottom_chamfer)
+            } else if let Some(cap) = sole_cap.filter(|c| !c.has_custom_mode) {
+                if cap.is_top && *top <= 1e-4 {
+                    (cap.size, cap.chamfer, *bottom, *bottom_chamfer)
+                } else if !cap.is_top && *bottom <= 1e-4 {
+                    (*top, *top_chamfer, cap.size, cap.chamfer)
+                } else {
+                    return false;
+                }
+            } else {
                 return false;
-            }
-            let Some(mut mesh) = bevel_preview::extrude_mesh(spline, *height, *top, *bottom, *top_chamfer, *bottom_chamfer, *taper, *twist) else {
+            };
+            let Some(mut mesh) = bevel_preview::extrude_mesh(spline, *height, eff_top, eff_bot, eff_top_ch, eff_bot_ch, *taper, *twist) else {
                 return false;
             };
             if let Some(m) = plate.model_to_plate.get(i) {

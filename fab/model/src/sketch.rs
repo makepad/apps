@@ -4768,24 +4768,30 @@ impl Sketch {
                     let c = sp.centre();
                     let edge = sp.points.iter().copied().fold([f64::MIN, 0.0], |a, p| if p[0] > a[0] { p } else { a });
                     let (lo, hi) = sp.points.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
-                    let min_span = sp
-                        .shape
-                        .as_deref()
-                        .and_then(|text| {
+                    let span_cap = |scale: [f64; 2]| -> f64 {
+                        if let Some(cap) = sp.shape.as_deref().and_then(|text| {
                             let mut w = text.split_whitespace();
                             let kind = w.next()?;
                             let nums: Vec<f64> = w.map(|v| v.parse().ok()).collect::<Option<_>>()?;
                             let [_cx, _cy, sx, sy, ..] = nums[..] else { return None };
                             match kind {
-                                "circle" => Some(sx.abs().min(if sy > 1e-6 { sy.abs() } else { sx.abs() }) * 2.0),
-                                "rect" => Some(sx.abs().min(sy.abs())),
+                                "circle" => {
+                                    let rx = sx.abs() * scale[0];
+                                    let ry = (if sy > 1e-6 { sy.abs() } else { sx.abs() }) * scale[1];
+                                    Some(ellipse_bevel_limit(rx, ry))
+                                }
+                                "rect" => Some((sx.abs() * scale[0]).min(sy.abs() * scale[1]) * 0.4),
                                 _ => None,
                             }
-                        })
-                        .unwrap_or_else(|| (hi[0] - lo[0]).min(hi[1] - lo[1]));
+                        }) {
+                            cap
+                        } else {
+                            (hi[0] - lo[0]).min(hi[1] - lo[1]) * scale[0].min(scale[1]) * 0.4
+                        }
+                    };
                     let h_abs = height.abs();
-                    let most_top = (h_abs * 0.4).min(min_span * taper[0].min(taper[1]) * 0.4).max(0.1);
-                    let most_bottom = (h_abs * 0.4).min(min_span * 0.4).max(0.1);
+                    let most_top = (h_abs * 0.4).min(span_cap(*taper)).max(0.1);
+                    let most_bottom = (h_abs * 0.4).min(span_cap([1.0, 1.0])).max(0.1);
                     let (top, bottom) = (&top.min(most_top), &bottom.min(most_bottom));
                     let signed = |v: f64, ch: bool| if ch && v > 0.0 { -v } else { v };
                     out.push_str(&format!("let {n}_height = param({}, min: -400mm, max: 400mm, label: \"Height\", group: \"{n}\")\n", mm(*height)));
@@ -6096,11 +6102,160 @@ impl Sketch {
     }
 }
 
+/// Maximum valid bevel depth (mm) for a circle or 12-point spline ellipse with semi-axes `(rx, ry)`.
+/// True circles keep the standard `40%` of diameter (`0.8 * r`); ellipses are additionally bounded
+/// by the 12-point spline wall's minimum radius of curvature (`~0.81 * b^2 / a`).
+pub fn ellipse_bevel_limit(rx: f64, ry: f64) -> f64 {
+    let (rx, ry) = (rx.abs(), ry.abs());
+    let a = rx.max(ry);
+    let b = rx.min(ry);
+    if a <= 1e-9 || b <= 1e-9 {
+        return 0.0;
+    }
+    let span_cap = b * 2.0 * 0.4;
+    if (a - b) <= 1e-4 * a.max(1.0) {
+        span_cap
+    } else {
+        span_cap.min(0.81 * b * b / a)
+    }
+}
+
+/// Summary of a sole full-cap bevel/chamfer post-op (`m.brep.fillet` or `m.brep.chamfer`
+/// targeting the full top or bottom rim of a sketch extrusion).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CapBevelPostOp {
+    pub is_top: bool,
+    pub size: f64,
+    pub chamfer: bool,
+    pub has_custom_mode: bool,
+}
+
 impl Sketch {
     /// Whether `solid_name` has preserved post-op statements (such as per-edge fillets/chamfers
     /// added via `Edit::After`) chained onto its generated solid variable.
     pub fn has_post_ops(&self, solid_name: &str) -> bool {
         self.post_ops_for(solid_name).is_some()
+    }
+
+    /// If `edges` (the selector inside `{edges: ...}`) addresses the full top (`Some(true)`) or
+    /// full bottom (`Some(false)`) cap rim of `solid_name`, return that cap side.
+    pub fn cap_side_of_edges_expr(&self, solid_name: &str, edges: &str) -> Option<bool> {
+        let edges = edges.trim();
+        if edges == "{top: true}" {
+            return Some(true);
+        }
+        if edges == "{bottom: true}" {
+            return Some(false);
+        }
+        // Single closed smooth wall (`side(0)` paired with `.top`/`.end` or `.bottom`/`.start`),
+        // with or without trailing `{chain: true}` / `{near: [...]}` options.
+        let solid = self.solids.iter().find(|s| s.name == solid_name)?;
+        let single_wall = match &solid.make {
+            Make::Extrude { of, .. } => self.spline(of).is_some_and(|sp| {
+                sp.closed
+                    && (sp.shape.as_deref().is_some_and(|t| t.starts_with("circle "))
+                        || (sp.smooth && !sp.has_custom_handles()))
+            }),
+            _ => false,
+        };
+        if !single_wall {
+            return None;
+        }
+        let body_var = format!("{solid_name}_body");
+        let edge_args = edges.strip_prefix("m.edge(")?.strip_suffix(')')?;
+        let mut args_it = edge_args.split(',');
+        let a = args_it.next()?.trim();
+        let b = args_it.next()?.trim();
+        let side0 = format!("{body_var}.side(0)");
+        let top_sel = format!("{body_var}.top");
+        let end_sel = format!("{body_var}.end");
+        let bot_sel = format!("{body_var}.bottom");
+        let start_sel = format!("{body_var}.start");
+        let is_pair = |x: &str, y: &str| (a == x && b == y) || (a == y && b == x);
+        if is_pair(&side0, &top_sel) || is_pair(&side0, &end_sel) {
+            Some(true)
+        } else if is_pair(&side0, &bot_sel) || is_pair(&side0, &start_sel) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// If `solid_name`'s preserved post-ops consist solely of a single `m.brep.fillet` or
+    /// `m.brep.chamfer` on its full top or bottom cap rim, return its cap side, size, and style.
+    pub fn sole_cap_bevel_post_op(&self, solid_name: &str) -> Option<CapBevelPostOp> {
+        let (_, body) = self.post_ops_for(solid_name)?;
+        let stmts: Vec<&str> = body.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        if stmts.len() != 1 {
+            return None;
+        }
+        let stmt = stmts[0];
+        let done_prefix = format!("let {solid_name}_done = ");
+        let rhs = stmt.strip_prefix(&done_prefix)?.trim();
+        let (chamfer, args) = if let Some(rest) = rhs.strip_prefix("m.brep.fillet(") {
+            (false, rest.strip_suffix(')')?)
+        } else if let Some(rest) = rhs.strip_prefix("m.brep.chamfer(") {
+            (true, rest.strip_suffix(')')?)
+        } else {
+            return None;
+        };
+        let mut parts = args.splitn(3, ',');
+        let _base = parts.next()?.trim();
+        let size_str = parts.next()?.trim();
+        let opts = parts.next()?.trim();
+        let size = size_str
+            .strip_suffix("mm")
+            .unwrap_or(size_str)
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)?;
+        let has_custom_mode = opts.contains("mode:") || opts.contains("tension:");
+        let inner = opts.strip_prefix('{')?.strip_suffix('}')?.trim();
+        let edges_part = inner.strip_prefix("edges:")?.trim();
+        // Trim any trailing `mode: ...` / `tension: ...` options after the edge selector.
+        let edges = edges_part
+            .split(" mode:")
+            .next()
+            .unwrap_or(edges_part)
+            .split(" tension:")
+            .next()
+            .unwrap_or(edges_part)
+            .trim();
+        let is_top = self.cap_side_of_edges_expr(solid_name, edges)?;
+        Some(CapBevelPostOp { is_top, size, chamfer, has_custom_mode })
+    }
+
+    /// Remove preserved post-op statements belonging to `solid_name`. Returns true if any existed.
+    pub fn drop_post_ops(&mut self, solid_name: &str) -> bool {
+        let before = self.tail.len();
+        self.tail.retain(|entry| {
+            decode_post_ops(entry).is_none_or(|(name, _, _)| name != solid_name)
+        });
+        self.tail.len() != before
+    }
+
+    /// Keep preserved post-op cap face selectors synced when a sketch solid switches between
+    /// straight `m.brep.extrude` (`.top`/`.bottom`) and tapered/twisted `m.brep.loft` (`.end`/`.start`).
+    pub fn sync_post_ops_cap_names(&mut self, solid_name: &str, to_loft: bool) {
+        if to_loft {
+            self.rewrite_post_ops_extrude_to_loft(solid_name);
+        } else {
+            let top_from = format!("{solid_name}_body.end");
+            let top_to = format!("{solid_name}_body.top");
+            let bot_from = format!("{solid_name}_body.start");
+            let bot_to = format!("{solid_name}_body.bottom");
+            for entry in &mut self.tail {
+                let Some((name, base, body)) = decode_post_ops(entry) else { continue };
+                if name != solid_name {
+                    continue;
+                }
+                let base = base.to_string();
+                let rewritten = replace_ident_token(&replace_ident_token(body, &top_from, &top_to), &bot_from, &bot_to);
+                let lines: Vec<String> = rewritten.lines().map(str::to_string).collect();
+                *entry = encode_post_ops(solid_name, &base, &lines);
+            }
+        }
     }
 
     fn post_ops_for(&self, solid_name: &str) -> Option<(&str, &str)> {
@@ -6935,5 +7090,77 @@ mod tests {
             max_y = max_y.max(uy);
         }
         assert!((max_x - 10.0).abs() < 0.05 && (max_y - 24.0).abs() < 0.05, "elliptical semi-axes {max_x:.2} x {max_y:.2}");
+    }
+
+    #[test]
+    fn ellipse_bevel_limit_and_cap_post_op_helpers() {
+        // Circle keeps 0.8 * r; elongated ellipse is bounded by 0.81 * b^2 / a.
+        assert!((ellipse_bevel_limit(50.0, 50.0) - 40.0).abs() < 1e-9);
+        let lim = ellipse_bevel_limit(98.45, 43.6);
+        assert!(lim > 15.0 && lim < 15.9, "ellipse limit should sit just inside R_min (~15.88), got {lim}");
+
+        let pts: Vec<[f64; 2]> = (0..12)
+            .map(|i| {
+                let a = i as f64 / 12.0 * std::f64::consts::TAU;
+                [98.45 * a.cos(), 43.6 * a.sin()]
+            })
+            .collect();
+        let mut sk = Sketch {
+            splines: vec![Spline {
+                name: "spline1".into(),
+                points: pts,
+                z: 0.0,
+                smooth: true,
+                closed: true,
+                handles: Vec::new(),
+                shape: Some("circle 0 0 98.45 43.6 0 0 0".into()),
+                plane: None,
+                project: None,
+            }],
+            solids: vec![Solid {
+                name: "extrude1".into(),
+                make: Make::Extrude {
+                    of: "spline1".into(),
+                    height: 120.0,
+                    top: 0.0,
+                    bottom: 0.0,
+                    top_chamfer: false,
+                    bottom_chamfer: false,
+                    taper: [1.0, 1.0],
+                    twist: 0.0,
+                },
+            }],
+            tail: vec![encode_post_ops(
+                "extrude1",
+                "extrude1_done_base",
+                &["let extrude1_done = m.brep.fillet(extrude1_done_base, 12mm, {edges: m.edge(extrude1_body.side(0), extrude1_body.top, {chain: true})})".into()],
+            )],
+        };
+        let src = sk.source();
+        assert!(src.contains("max: 15.6"), "extrude1_top max should use ellipse_bevel_limit:\n{src}");
+
+        let cap = sk.sole_cap_bevel_post_op("extrude1").expect("detects sole cap bevel post-op");
+        assert!(cap.is_top && !cap.chamfer && !cap.has_custom_mode && (cap.size - 12.0).abs() < 1e-9);
+
+        // Switching to loft rewrites `.top` -> `.end` and stays recognized; switching back restores `.top`.
+        sk.sync_post_ops_cap_names("extrude1", true);
+        let cap_loft = sk.sole_cap_bevel_post_op("extrude1").expect("recognized after .top -> .end");
+        assert!(cap_loft.is_top);
+        assert!(sk.source().contains("extrude1_body.end"));
+
+        sk.sync_post_ops_cap_names("extrude1", false);
+        assert!(sk.source().contains("extrude1_body.top"));
+
+        // Custom fillet modes are flagged so procedural preview defers to the exact kernel.
+        sk.tail = vec![encode_post_ops(
+            "extrude1",
+            "extrude1_done_base",
+            &["let extrude1_done = m.brep.fillet(extrude1_done_base, 8mm, {edges: m.edge(extrude1_body.side(0), extrude1_body.bottom) mode: @g2})".into()],
+        )];
+        let cap_g2 = sk.sole_cap_bevel_post_op("extrude1").expect("detects G2 bottom cap bevel");
+        assert!(!cap_g2.is_top && cap_g2.has_custom_mode && (cap_g2.size - 8.0).abs() < 1e-9);
+
+        assert!(sk.drop_post_ops("extrude1"));
+        assert!(!sk.has_post_ops("extrude1"));
     }
 }

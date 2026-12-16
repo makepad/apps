@@ -1420,8 +1420,19 @@ fn blend(
             }
             Err(PassFail { error: BrepError::Cancelled, .. }) => return Err(BrepError::Cancelled),
             Err(fail) => {
-                let worth_linear_fallback = fail.no_room == Some(NoRoomReason::JoinOffsetsDiffer)
-                    || has_curved_or_non_orthogonal_edge(k, b, edges);
+                // Skip redundant `ChamferLinear` fallback when `ChamferEqual` already proved a
+                // curvature / width `NoRoom` limit on an orthogonal edge (where both definitions
+                // have the exact same offset distance).
+                let orthogonal_no_room = matches!(
+                    fail.no_room,
+                    Some(NoRoomReason::BallDoesNotFit | NoRoomReason::OffsetFolds)
+                ) && edges.iter().all(|&e| {
+                    crate::tess::edge_convexity_and_cos(k, b, e)
+                        .map_or(false, |(_, _, cos_n)| cos_n.abs() < 0.05)
+                });
+                let worth_linear_fallback = !orthogonal_no_room
+                    && (fail.no_room == Some(NoRoomReason::JoinOffsetsDiffer)
+                        || has_curved_or_non_orthogonal_edge(k, b, edges));
                 if worth_linear_fallback {
                     let mut fallback = p3::brep_copy(k, b)?;
                     let fb_edges = map_edges_by_index(b, &fallback, edges);
@@ -1677,6 +1688,25 @@ fn convex_support_radius_limit(
             let Ok(outward) = crate::tess::face_outward(b, f) else { continue };
             let Some(surface) = face2::surface(b, f).ok().flatten() else { continue };
             let inward = if outward { -1.0 } else { 1.0 };
+            if matches!(
+                surface.kind(),
+                SurfaceKind::BSpline(_) | SurfaceKind::SurfOfExtrusion(_)
+            ) {
+                if let Ok(Some(r_min)) =
+                    makepad_csg_brep::blend::fillet_section::wall_plane::wall_inward_min_radius(
+                        k,
+                        &surface,
+                        inward,
+                    )
+                {
+                    if test_r >= r_min {
+                        let fit_r = if both_curved { (r_min - 1e-3).max(0.0) } else { r_min };
+                        let fit = (fit_r * scale_back).min(size);
+                        limit = Some(limit.map_or(fit, |prev| prev.min(fit)));
+                    }
+                    continue;
+                }
+            }
             if !surface.offset_collapses(k, inward * test_r, 0.0).unwrap_or(false) {
                 continue;
             }
@@ -3281,6 +3311,87 @@ mod seam_blend_tests {
                                 assert!(found_pb, "{label}: expected ProceduralBlend face");
                             }
                         }
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn ellipse_near_curvature_limit_builds_compact_and_overflow_refuses_instantly() {
+        use makepad_csg_cad::{Seg, Shape, Sketch};
+        std::thread::Builder::new()
+            .stack_size(crate::guard::stack_size())
+            .spawn(|| {
+                let frame = Frame { origin: [0.0, 0.0, 0.0], u: [1.0, 0.0, 0.0], v: [0.0, 0.0, -1.0] };
+                let (rx, ry) = (98.45, 43.6);
+                let tau = std::f64::consts::TAU;
+                let pts12: Vec<[f64; 2]> = (0..12)
+                    .map(|i| {
+                        let a = i as f64 / 12.0 * tau;
+                        [rx * a.cos(), ry * a.sin()]
+                    })
+                    .collect();
+                let mut seg_pts = pts12[1..].to_vec();
+                seg_pts.push(pts12[0]);
+                let sk = Sketch::new(vec![Shape::Path {
+                    start: pts12[0],
+                    segs: vec![Seg::Spline(seg_pts)],
+                }]);
+                for mode in [Modelling::Fast, Modelling::Exact] {
+                    let mut k = new_kernel(mode);
+                    let mut base = extrude(&mut k, &sk, &frame, [0.0, 1.0, 0.0], 120.0).unwrap();
+                    let top_edges: Vec<_> = query::edges(&k, &mut base)
+                        .unwrap()
+                        .into_iter()
+                        .filter(|e| !e.smooth && e.points.iter().all(|p| p[1] > 115.0))
+                        .map(|e| e.id)
+                        .collect();
+                    assert_eq!(top_edges.len(), 1);
+
+                    // 15.0 mm is within 6% of R_min (15.88 mm): must take the compact closed-form
+                    // wall-plane path and pass Exact recertification without falling back to the
+                    // slow traced solver.
+                    for is_ch in [false, true] {
+                        let label = format!("{mode:?} {} 15mm", if is_ch { "chamfer" } else { "fillet" });
+                        let mut b = p3::brep_copy(&mut k, &base).unwrap();
+                        let mapped = map_edges_by_index(&base, &b, &top_edges);
+                        if is_ch {
+                            chamfer(&mut k, &mut b, &mapped, 15.0).unwrap_or_else(|e| panic!("{label} failed: {e}"));
+                        } else {
+                            fillet(&mut k, &mut b, &mapped, 15.0).unwrap_or_else(|e| panic!("{label} failed: {e}"));
+                        }
+                        check_solid(&b, &label).unwrap_or_else(|e| panic!("{label} invalid: {e}"));
+                        let exact_k = new_kernel(Modelling::Exact);
+                        for &f in b.face_list() {
+                            if let Ok(Some(s)) = makepad_csg_brep::topology::face::p2::surface(&b, f) {
+                                if let makepad_csg_brep::surface::surface::SurfaceKind::ProceduralBlend(pb) = s.kind() {
+                                    let c = pb.net().canonical().unwrap();
+                                    assert!(c.control_points.len() < 600, "{label}: compact net expected, got {}", c.control_points.len());
+                                    pb.recertify(&exact_k).unwrap_or_else(|e| panic!("{label}: recertify failed: {e}"));
+                                }
+                            }
+                        }
+                    }
+
+                    // Overflowing sizes (18 mm, 30 mm > R_min = 15.88 mm) must refuse via the
+                    // analytic BSpline/SurfOfExtrusion curvature pre-check with the exact fit hint.
+                    for (is_ch, sz) in [(false, 18.0), (false, 30.0), (true, 20.0), (true, 30.0)] {
+                        let mut b = p3::brep_copy(&mut k, &base).unwrap();
+                        let mapped = map_edges_by_index(&base, &b, &top_edges);
+                        let err = if is_ch {
+                            chamfer(&mut k, &mut b, &mapped, sz).expect_err("expected overflow refusal")
+                        } else {
+                            fillet(&mut k, &mut b, &mapped, sz).expect_err("expected overflow refusal")
+                        };
+                        let msg = err.to_string();
+                        assert!(
+                            msg.contains("fits up to 15.8 mm"),
+                            "{mode:?} {} {sz}mm: expected 15.8 mm fit hint, got: {msg}",
+                            if is_ch { "chamfer" } else { "fillet" }
+                        );
                     }
                 }
             })

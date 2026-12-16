@@ -2030,7 +2030,8 @@ script_mod! {
         draw_outline: mod.draw.DrawFabLines{ color: #x33d9f2ff }
         // The ring round the printing nozzle's tip.
         draw_head_ring: mod.draw.DrawFabLines{ color: #xffffffff }
-        // The picks' outlines: what a click would take, the picks, the one whose chip is lit.
+        // The picks' outlines: mode sub-element topology, what a click would take, the picks, the one whose chip is lit.
+        draw_pick_topo: mod.draw.DrawFabPickLines{ color: #x7ec2ff99 halo: #x0a0a0a66 }
         draw_pick_under: mod.draw.DrawFabPickLines{ color: fab.color_vp_measure halo: #x0a0a0ad9 }
         draw_pick_lines: mod.draw.DrawFabPickLines{ color: fab.color_accent halo: #x0a0a0ad9 }
         draw_pick_lit: mod.draw.DrawFabPickLines{ color: #xffffffff halo: #x0a0a0ad9 }

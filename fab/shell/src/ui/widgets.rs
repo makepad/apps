@@ -958,10 +958,10 @@ script_mod! {
     // blue active pill as sibling main options like Design.
     mod.widgets.FabBranchTab = mod.widgets.FabModeTab{}
 
-    // Text segment inside a nested `FabSubButtonGroup` (18pt tall inside the 20pt sub-group):
+    // Text segment inside a sub-mode `FabButtonGroup` (20pt tall inside the 24pt group):
     // no active pill fill — the selected sub-option is marked solely by its blue label.
     mod.widgets.FabSubSegmentTab = mod.widgets.FabSegmentTab{
-        height: 18
+        height: 20
         padding: Inset{left: 8 right: 8 top: 0 bottom: 0}
         draw_bg +: {
             color_active: vec4(0.0, 0.0, 0.0, 0.0)
@@ -979,7 +979,7 @@ script_mod! {
         }
     }
 
-    // Icon + text segment inside a nested `FabSubButtonGroup` (18pt tall inside the 20pt sub-group):
+    // Icon + text segment inside a sub-mode `FabButtonGroup` (20pt tall inside the 24pt group):
     // shares `FabSubSegmentTab`'s pill-less active look with blue label + icon when active.
     mod.widgets.FabSubIconTab = mod.widgets.FabSubSegmentTab{
         padding: Inset{left: 6 right: 8 top: 0 bottom: 0}
@@ -991,73 +991,59 @@ script_mod! {
         }
     }
 
-    // The 3D editor's mode button group (Design, Print with sub-modes, Product with sub-modes):
-    // shared between the stage toolbar and Mechanics' header strip so the leftmost mode switch
-    // never jumps across modes.
-    mod.widgets.FabViewportModeGroup = mod.widgets.FabButtonGroup{
-        a11y: {role: "radio_group" label: "3D mode"}
-        FabTip{ text: "Design: model parts and sketches free of the printer plate"
-            m_design := mod.widgets.FabModeTab{ text: "Design" a11y: {label: "Design"} }
-        }
-        branch_print := mod.widgets.FabButtonGroupBranch{
+    // The 3D editor's mode button groups: main modes (Design, Print, Analysis, Product) stay
+    // fixed in the leftmost `FabButtonGroup`, while the active mode's sub-modes sit in a
+    // separate sibling `FabButtonGroup` immediately to its right. Shared between the stage
+    // toolbar and Mechanics' header strip so the leftmost mode switch never jumps across modes.
+    mod.widgets.FabViewportModeGroup = View{
+        width: Fit
+        height: Fit
+        flow: Right
+        align: Align{y: 0.5}
+        spacing: 6
+        main := mod.widgets.FabButtonGroup{
+            a11y: {role: "radio_group" label: "3D mode"}
+            FabTip{ text: "Design: model parts and sketches free of the printer plate"
+                m_design := mod.widgets.FabModeTab{ text: "Design" a11y: {label: "Design"} }
+            }
             FabTip{ text: "Print: arrange on the plate, slice, test prints, monitor and mechanics"
-                m_print := mod.widgets.FabBranchTab{ text: "Print" a11y: {label: "Print"} }
+                m_print := mod.widgets.FabModeTab{ text: "Print" a11y: {label: "Print"} }
             }
-            sub := mod.widgets.FabSubButtonGroup{
-                a11y: {role: "radio_group" label: "Print mode"}
-                FabTip{ text: "Plate: arrange the parts on the plate and slice them"
-                    pm_plate := mod.widgets.FabSubSegmentTab{ text: "Plate" a11y: {label: "Plate"} }
-                }
-                FabTip{ text: "Test prints: small prints that try a setting before the whole plate"
-                    pm_tests := mod.widgets.FabSubSegmentTab{ text: "Test prints" a11y: {label: "Test prints"} }
-                }
-                FabTip{ text: "Monitor: the printer's own camera and job"
-                    pm_monitor := mod.widgets.FabSubSegmentTab{ text: "Monitor" a11y: {label: "Monitor"} }
-                }
-                FabTip{ text: "Mechanics: the plate in a physics sim, to put parts on it the way they stand"
-                    pm_mechanics := mod.widgets.FabSubIconTab{
-                        text: "Mechanics"
-                        a11y: {label: "Mechanics"}
-                        draw_icon +: { svg: crate_resource("self://resources/icons/shake.svg") }
-                    }
-                }
-            }
-        }
-        branch_analysis := mod.widgets.FabButtonGroupBranch{
             FabTip{ text: "Analysis: inspect printability — overhangs, thin walls, flimsy details, bed stability, narrow gaps and mesh health"
-                m_analysis := mod.widgets.FabBranchTab{ text: "Analysis" a11y: {label: "Analysis"} }
+                m_analysis := mod.widgets.FabModeTab{ text: "Analysis" a11y: {label: "Analysis"} }
             }
-            sub := mod.widgets.FabSubButtonGroup{
-                a11y: {role: "radio_group" label: "Analysis lens"}
-                FabTip{ text: "All: combined printability risk across overhangs, thin walls, flimsy details, stability, gaps and mesh defects"
-                    an_all := mod.widgets.FabSubSegmentTab{ text: "All" a11y: {label: "All"} }
-                }
-                FabTip{ text: "Overhangs: steep downward faces, long bridges, hanging tips and floating islands"
-                    an_overhangs := mod.widgets.FabSubSegmentTab{ text: "Overhangs" a11y: {label: "Overhangs"} }
-                }
-                FabTip{ text: "Thin walls: walls and fine features below nozzle and two-perimeter thickness"
-                    an_thin := mod.widgets.FabSubSegmentTab{ text: "Thin walls" a11y: {label: "Thin walls"} }
-                }
-                FabTip{ text: "Flimsy: slender pins, Z layer-line shear, thin necks, tipping stability and warping corners"
-                    an_flimsy := mod.widgets.FabSubSegmentTab{ text: "Flimsy" a11y: {label: "Flimsy"} }
-                }
-                FabTip{ text: "Gaps: narrow slots that fuse shut, small holes, overlaps and mesh topology errors"
-                    an_gaps := mod.widgets.FabSubSegmentTab{ text: "Gaps" a11y: {label: "Gaps"} }
+            FabTip{ text: "Product: assembled device, kit layout, build steps and product shot"
+                m_product := mod.widgets.FabModeTab{ text: "Product" a11y: {label: "Product"} }
+            }
+        }
+        sub_print := mod.widgets.FabButtonGroup{
+            visible: false
+            a11y: {role: "radio_group" label: "Print mode"}
+            FabTip{ text: "Plate: arrange the parts on the plate and slice them"
+                pm_plate := mod.widgets.FabSubSegmentTab{ text: "Plate" a11y: {label: "Plate"} }
+            }
+            FabTip{ text: "Test prints: small prints that try a setting before the whole plate"
+                pm_tests := mod.widgets.FabSubSegmentTab{ text: "Test prints" a11y: {label: "Test prints"} }
+            }
+            FabTip{ text: "Monitor: the printer's own camera and job"
+                pm_monitor := mod.widgets.FabSubSegmentTab{ text: "Monitor" a11y: {label: "Monitor"} }
+            }
+            FabTip{ text: "Mechanics: the plate in a physics sim, to put parts on it the way they stand"
+                pm_mechanics := mod.widgets.FabSubIconTab{
+                    text: "Mechanics"
+                    a11y: {label: "Mechanics"}
+                    draw_icon +: { svg: crate_resource("self://resources/icons/shake.svg") }
                 }
             }
         }
-        branch_product := mod.widgets.FabButtonGroupBranch{
-            FabTip{ text: "Product: assembled device, kit layout, build steps and product shot"
-                m_product := mod.widgets.FabBranchTab{ text: "Product" a11y: {label: "Product"} }
+        sub_product := mod.widgets.FabButtonGroup{
+            visible: false
+            a11y: {role: "radio_group" label: "Product view"}
+            FabTip{ text: "Assembled: the finished product with its boards and case together"
+                pr_assembled := mod.widgets.FabSubSegmentTab{ text: "Assembled" a11y: {label: "Assembled"} }
             }
-            sub := mod.widgets.FabSubButtonGroup{
-                a11y: {role: "radio_group" label: "Product view"}
-                FabTip{ text: "Assembled: the finished product with its boards and case together"
-                    pr_assembled := mod.widgets.FabSubSegmentTab{ text: "Assembled" a11y: {label: "Assembled"} }
-                }
-                FabTip{ text: "Kit: the parts and bought boards laid out before assembly"
-                    pr_kit := mod.widgets.FabSubSegmentTab{ text: "Kit" a11y: {label: "Kit"} }
-                }
+            FabTip{ text: "Kit: the parts and bought boards laid out before assembly"
+                pr_kit := mod.widgets.FabSubSegmentTab{ text: "Kit" a11y: {label: "Kit"} }
             }
         }
     }

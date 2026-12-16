@@ -670,7 +670,6 @@ fn op_icon(name: &'static str, g: Group) -> &'static str {
     match name {
         "Fillet" | "BrepFillet" => "self://resources/icons/round.svg",
         "Chamfer" | "BrepChamfer" => "self://resources/icons/chamfer.svg",
-        "Hole" | "BrepHole" => "self://resources/icons/hole.svg",
         "Mirror" | "BrepMirror" => "self://resources/icons/mirror.svg",
         "Split" => "self://resources/icons/split_pins.svg",
         "Shell" | "BrepShell" => "self://resources/icons/shell.svg",
@@ -689,7 +688,11 @@ pub fn add_menu() -> Vec<fab::ui::popover::MenuItem> {
         .flyout(PRIMITIVES.iter().map(|(shape, label)| MenuItem::new(LiveId::from_str(&format!("add_shape_{shape}")), label).svg(icon(shape))).collect())];
     for (g, label) in MENU_GROUPS {
         let svg = group_icon(g);
-        let items: Vec<MenuItem> = PROTOS.iter().filter(|p| p.group == g).map(|p| MenuItem::new(LiveId::from_str(&format!("add_op_{}", p.name)), p.name).svg(op_icon(p.name, g))).collect();
+        let items: Vec<MenuItem> = PROTOS
+            .iter()
+            .filter(|p| p.group == g && !matches!(p.name, "Hole" | "BrepHole"))
+            .map(|p| MenuItem::new(LiveId::from_str(&format!("add_op_{}", p.name)), p.name).svg(op_icon(p.name, g)))
+            .collect();
         if !items.is_empty() {
             menu.push(MenuItem::new(LiveId::from_str(&format!("add_group_{}", g.name())), label).svg(svg).flyout(items));
         }
@@ -881,7 +884,8 @@ mod tests {
         let modify = menu.iter().find(|m| m.id == makepad_widgets::LiveId::from_str("add_group_modify")).expect("modify group");
         let icons: std::collections::HashSet<&str> = modify.submenu.iter().filter_map(|c| c.svg).collect();
         assert_eq!(icons.len(), modify.submenu.len(), "every Modify op in the menu should have its own distinct icon");
-        assert!(modify.submenu.len() >= 7);
+        assert!(modify.submenu.len() >= 6);
+        assert!(!modify.submenu.iter().any(|c| c.label == "Hole"), "Hole must not appear in Modify menu");
         let mut session = fab_ai::Session::new(fab_plate::machine::Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
         session.model = fab_model::FabModel::with_script("t", "t.cad.splash", &format!("{}let body = m.box({{size: [20mm 20mm 20mm]}})\nobject(body)\n", fab_model::program::EMPTY));
         session.rebuild().unwrap();

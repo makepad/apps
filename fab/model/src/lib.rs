@@ -1126,6 +1126,10 @@ impl FabModel {
     }
 
     fn edited_in(&self, changes: &[Change], modelling: Modelling) -> Result<(State, Compiled), ApplyError> {
+        self.edited_state(&self.state, changes, modelling)
+    }
+
+    fn edited_state(&self, base: &State, changes: &[Change], modelling: Modelling) -> Result<(State, Compiled), ApplyError> {
         if changes.is_empty() {
             return Err(ApplyError::Invalid { index: 0, message: "empty batch".into() });
         }
@@ -1135,7 +1139,7 @@ impl FabModel {
         if changes.len() > MAX_BATCH && !deletion && !placement {
             return Err(ApplyError::Invalid { index: MAX_BATCH, message: format!("at most {MAX_BATCH} changes per batch") });
         }
-        let mut state = self.state.clone();
+        let mut state = base.clone();
         let mut placed_at: Vec<(String, [f64; 2])> = Vec::new();
         // Per script, the names this batch's added statements define: each stays before the
         // first statement that reads it, however the batch's later edits use it.
@@ -1685,16 +1689,16 @@ impl FabModel {
         let mut named: Vec<(String, String)> = Vec::new();
         for file in files {
             let Some(source) = state.scripts.get(file) else { continue };
-            let was = self.state.scripts.get(file);
+            let was = base.scripts.get(file);
             let instances: BTreeSet<&str> = state.project.scripts.iter().filter(|r| r.file == file).map(|r| r.name.as_str()).collect();
             let places = |p: &Project| p.places.iter().filter(|p| instances.contains(p.instance.as_str())).cloned().collect::<Vec<_>>();
-            if was == Some(source) && places(&self.state.project) == places(&state.project) {
+            if was == Some(source) && places(&base.project) == places(&state.project) {
                 continue;
             }
             // A script that does not build says so when the state compiles.
             let Ok(after) = self.script(modelling, file, source, None, &[], &state, &[]) else { continue };
             let before = match was {
-                Some(was) if was != source => self.script(modelling, file, was, None, &[], &self.state, &[]).ok(),
+                Some(was) if was != source => self.script(modelling, file, was, None, &[], base, &[]).ok(),
                 _ => None,
             };
             let tool = changes.iter().any(|c| matches!(c, Change::Script { file: f, edit } if f == file && !matches!(edit, Edit::Program { .. })));
@@ -1732,8 +1736,34 @@ impl FabModel {
     /// so in [`Evaluated::lost`]: the view shows what is left to pick the edge or face on. Each
     /// statement is skipped once; a commit of the draft fails at it.
     pub fn preview(&self, eval: &mut Evaluator, changes: &[Change], cancelled: Option<&dyn Fn() -> bool>) -> Result<(State, Compiled, Evaluated), ApplyError> {
+        self.preview_on_state(&self.state, eval, changes, cancelled)
+    }
+
+    /// Preview `changes` applied to the pre-edit snapshot of the top undo step (`expected_seq`),
+    /// leaving the document, head and history untouched. Used for live post-operation Tab previews
+    /// so relative or additive operations never compound on top of the just-committed gesture.
+    pub fn preview_on_undo_base(
+        &self,
+        eval: &mut Evaluator,
+        expected_seq: u64,
+        changes: &[Change],
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<(State, Compiled, Evaluated), ApplyError> {
+        let Some(step) = self.undo.back().filter(|s| s.seq == expected_seq) else {
+            return Err(ApplyError::StaleHead { current: self.head });
+        };
+        self.preview_on_state(&step.state, eval, changes, cancelled)
+    }
+
+    fn preview_on_state(
+        &self,
+        base: &State,
+        eval: &mut Evaluator,
+        changes: &[Change],
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<(State, Compiled, Evaluated), ApplyError> {
         let modelling = eval.modelling();
-        let (state, mut c) = self.edited_in(changes, modelling)?;
+        let (state, mut c) = self.edited_state(base, changes, modelling)?;
         let mut skip: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut lost = Vec::new();
         loop {
@@ -1958,6 +1988,85 @@ impl FabModel {
         Ok((reply, Some((c, ev))))
     }
 
+    /// Fast metadata-only commit for batches that only add, edit, or remove measurements.
+    /// Skips script compilation, B-rep/mesh evaluation, and full-plate printability analysis
+    /// because measurements never alter geometry or placements.
+    pub fn apply_measures_fast(
+        &mut self,
+        request_id: &str,
+        expected: Head,
+        changes: &[Change],
+        label: Option<String>,
+    ) -> Result<Applied, ApplyError> {
+        let fingerprint = Self::fingerprint(expected, changes);
+        if let Some(r) = self.receipts.iter().find(|r| r.request_id == request_id) {
+            if r.fingerprint != fingerprint {
+                return Err(ApplyError::RequestIdReused);
+            }
+            let mut reply = r.reply.clone();
+            reply.replayed = true;
+            return Ok(reply);
+        }
+        if expected != self.head {
+            return Err(ApplyError::StaleHead { current: self.head });
+        }
+        let mut state = self.state.clone();
+        let mut changed: Vec<String> = Vec::new();
+        let mut measures_structural = false;
+        for (index, ch) in changes.iter().enumerate() {
+            let invalid = |message: String| ApplyError::Invalid { index, message };
+            match ch {
+                Change::MeasureAdd { measure } => {
+                    project::validate_measure(measure).map_err(invalid)?;
+                    state.project.measures.push(measure.clone());
+                    measures_structural = true;
+                    if !changed.iter().any(|s| s == "measures") {
+                        changed.push("measures".into());
+                    }
+                }
+                Change::MeasureSet { index: measure_index, points, name } => {
+                    let measure = state
+                        .project
+                        .measures
+                        .get_mut(*measure_index)
+                        .ok_or_else(|| invalid(format!("no measure {measure_index}")))?;
+                    if let Some(points) = points {
+                        measure.points = points.clone();
+                    }
+                    if let Some(name) = name {
+                        measure.name = name.clone();
+                    }
+                    project::validate_measure(measure).map_err(invalid)?;
+                    let tag = format!("measure/{measure_index}");
+                    if !changed.contains(&tag) {
+                        changed.push(tag);
+                    }
+                }
+                Change::MeasureRemove { index: measure_index } => {
+                    if *measure_index >= state.project.measures.len() {
+                        return Err(invalid(format!("no measure {measure_index}")));
+                    }
+                    state.project.measures.remove(*measure_index);
+                    measures_structural = true;
+                    let tag = format!("measure/{measure_index}");
+                    if !changed.contains(&tag) {
+                        changed.push(tag);
+                    }
+                }
+                _ => return Err(invalid("non-measurement change passed to apply_measures_fast".into())),
+            }
+        }
+        if state != self.state {
+            self.commit(state, label.unwrap_or_else(|| label_of(changes)), measures_structural);
+        }
+        let reply = Applied { head: self.head, replayed: false, added: Vec::new(), changed };
+        self.receipts.push_back(Receipt { request_id: request_id.into(), fingerprint, reply: reply.clone() });
+        while self.receipts.len() > MAX_RECEIPTS {
+            self.receipts.pop_front();
+        }
+        Ok(reply)
+    }
+
     fn commit(&mut self, state: State, label: String, measures_structural: bool) {
         if measures_structural { self.measures_structure = next_measures_structure(); }
         let old = std::mem::replace(&mut self.state, state);
@@ -2034,6 +2143,82 @@ impl FabModel {
         }
         Ok((self.head, c, ev))
     }
+
+    /// Begin amending the top undo step (`expected_seq`) in place by temporarily restoring its
+    /// pre-edit state. Follow with [`Self::finish_amend`], passing `ok = true` on success (which
+    /// coalesces the amended edit back into the original undo step) or `ok = false` to roll back.
+    pub fn begin_amend(&mut self, expected_seq: u64) -> Option<AmendGuard> {
+        if self.undo.back().map(|s| s.seq) != Some(expected_seq) {
+            return None;
+        }
+        let saved_step = self.undo.pop_back()?;
+        let undo_len_before = self.undo.len();
+        let saved_state = std::mem::replace(&mut self.state, saved_step.state.clone());
+        let saved_head = self.head;
+        let saved_redo = std::mem::take(&mut self.redo);
+        let saved_journal = self.journal.take();
+        let saved_measures_structure = self.measures_structure;
+        self.advance();
+        Some(AmendGuard {
+            saved_state,
+            saved_step,
+            saved_head,
+            saved_redo,
+            saved_journal,
+            saved_measures_structure,
+            undo_len_before,
+        })
+    }
+
+    /// Complete an in-place amendment started by [`Self::begin_amend`].
+    pub fn finish_amend(&mut self, mut guard: AmendGuard, ok: bool) {
+        if !ok {
+            while self.undo.len() > guard.undo_len_before {
+                self.undo.pop_back();
+            }
+            self.state = guard.saved_state;
+            self.undo.push_back(guard.saved_step);
+            self.head = guard.saved_head;
+            self.redo = guard.saved_redo;
+            self.journal = guard.saved_journal;
+            self.measures_structure = guard.saved_measures_structure;
+            self.cache.get_mut().unwrap().turn();
+            return;
+        }
+        let mut new_structural = false;
+        while self.undo.len() > guard.undo_len_before {
+            if let Some(st) = self.undo.pop_back() {
+                new_structural |= st.measures_structural;
+            }
+        }
+        if new_structural {
+            guard.saved_step.measures_structural = true;
+            self.measures_structure = next_measures_structure();
+        }
+        let seq = guard.saved_step.seq;
+        let label = guard.saved_step.label.clone();
+        self.undo.push_back(guard.saved_step);
+        self.redo.clear();
+        self.head.generation = self.head.generation.max(guard.saved_head.generation);
+        self.advance();
+        self.journal = guard.saved_journal;
+        if self.state != guard.saved_state {
+            if let Some(sink) = &self.journal {
+                sink.receive(JournalEvent::Commit { seq, label: &label }, &guard.saved_state, self);
+            }
+        }
+    }
+}
+
+/// Guard state returned by [`FabModel::begin_amend`] and consumed by [`FabModel::finish_amend`].
+pub struct AmendGuard {
+    saved_state: State,
+    saved_step: Step,
+    saved_head: Head,
+    saved_redo: Vec<Step>,
+    saved_journal: Option<Arc<dyn JournalSink>>,
+    saved_measures_structure: u64,
+    undo_len_before: usize,
 }
 
 /// Display name for a linked clone: keeps custom names intact while stripping an automatic

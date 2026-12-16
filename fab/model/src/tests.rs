@@ -8092,3 +8092,50 @@ object(extrude1_done)
         assert_eq!(ev.plate.parts[0].mesh.open_edges(), 0, "{name}: solid must be watertight");
     }
 }
+
+#[test]
+fn amend_coalesces_into_single_undo_step_and_previews_from_base() {
+    let mut model = mode_test_box();
+    let mut eval = Evaluator::new(Machine::dual_nozzle_350(), Modelling::Exact);
+    let (c0, ev0) = model.evaluate(&mut eval, None).unwrap();
+    assert_eq!(model.undo_top(), None);
+    let obj = ev0.plate.parts[0].object.clone();
+
+    // 1. Initial rotation (0° -> 37.4°) creates 1 undo step.
+    let rot_change = |deg: f64| {
+        vec![Change::place(&c0, &obj, PlaceArg::Rotate([0.0, 0.0, deg])).expect("place change")]
+    };
+    model.apply(&mut eval, "rot-1", model.head(), &rot_change(37.4), None).unwrap();
+    let seq = model.undo_top().expect("one undo step after rotate");
+    assert_eq!(model.state().project.places.first().map_or(0.0, |p| p.rotate[2]), 37.4);
+
+    // 2. Preview on undo base evaluates against S0 and rejects stale seq.
+    let (pv_state, _, _) = model.preview_on_undo_base(&mut eval, seq, &rot_change(90.0), None).unwrap();
+    assert!((pv_state.project.places.first().map_or(0.0, |p| p.rotate[2]) - 90.0).abs() < 1e-6);
+    assert!(model.preview_on_undo_base(&mut eval, seq + 999, &rot_change(90.0), None).is_err());
+
+    // 3. First amend (37.4° -> 90°) replaces the step in place with the same seq.
+    let guard = model.begin_amend(seq).expect("begin first amend");
+    model.apply(&mut eval, "rot-2", model.head(), &rot_change(90.0), None).unwrap();
+    model.finish_amend(guard, true);
+    assert_eq!(model.undo_top(), Some(seq), "amend must keep original undo seq");
+    assert!((model.state().project.places.first().map_or(0.0, |p| p.rotate[2]) - 90.0).abs() < 1e-6);
+
+    // 4. Repeated amend (90° -> 45°) stays on the exact same single undo step.
+    let guard2 = model.begin_amend(seq).expect("begin second amend");
+    model.apply(&mut eval, "rot-3", model.head(), &rot_change(45.0), None).unwrap();
+    model.finish_amend(guard2, true);
+    assert_eq!(model.undo_top(), Some(seq));
+    assert!((model.state().project.places.first().map_or(0.0, |p| p.rotate[2]) - 45.0).abs() < 1e-6);
+
+    // 5. Failed amend rolls back atomically to the previously amended 45° state.
+    let guard3 = model.begin_amend(seq).expect("begin failed amend");
+    model.finish_amend(guard3, false);
+    assert_eq!(model.undo_top(), Some(seq));
+    assert!((model.state().project.places.first().map_or(0.0, |p| p.rotate[2]) - 45.0).abs() < 1e-6);
+
+    // 6. One single Undo reverts both the original drag AND all Tab refinements back to 0°.
+    model.history(&mut eval, model.head(), HistoryAction::Undo, None).unwrap();
+    assert_eq!(model.undo_top(), None);
+    assert!((model.state().project.places.first().map_or(0.0, |p| p.rotate[2]) - 0.0).abs() < 1e-6);
+}

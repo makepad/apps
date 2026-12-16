@@ -2953,8 +2953,16 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
         };
         let exact = matches!(self.graph.node(node).op, Op::Brep { .. });
         // Each exact solid names its faces at its own placement. A hole drilled under
-        // scale or a skipped step already ends in one.
+        // scale or a skipped step already ends in one. An explicit `m.brep.place(source, {})`
+        // wrapping a scoped/fn-call solid (e.g. `m.brep.place(merge_op_1(), {})`) keeps its
+        // own identity `BrepOp::Place` step so it owns a distinct top-level key and promotes
+        // unambiguous ancestor face names cleanly, while top-level pass-throughs like
+        // `m.brep.place(extrude1_body, {})` continue to elide and preserve `extrude1_body.*`.
+        let scoped_brep_place = exact
+            && f.proto.name == "BrepPlace"
+            && self.solids.iter().any(|s| s.node == node && (s.call.is_some() || s.id.contains('.')));
         if at.is_none() && rotate.is_none() && scale.is_none()
+            && !scoped_brep_place
             && (!exact || matches!(self.graph.node(node).op, Op::Brep { op: BrepOp::Place { .. }, .. })) {
             return Ok(node);
         }
@@ -4017,6 +4025,7 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                     "convex" => e.convex = b(x)?,
                     "concave" => e.concave = b(x)?,
                     "seam" => e.seam = b(x)?,
+                    "chain" => e.chain = b(x)?,
                     "y" => {
                         let a = f.nums("edges.y", x, 2)?;
                         e.y = Some((a[0] * unit, a[1] * unit));

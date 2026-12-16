@@ -229,7 +229,7 @@ pub fn install(state: &mut AppState, mut measurements: Vec<Measurement>, structu
 }
 
 /// The feature's dimension line (the circle and face witness line are drawn separately).
-fn dimension(m: &Measurement) -> Option<[Vec3f; 2]> {
+pub(crate) fn dimension(m: &Measurement) -> Option<[Vec3f; 2]> {
     let first = *m.points.first()?;
     if let Some(circle) = m.circle {
         let center = world(circle.center);
@@ -330,18 +330,21 @@ pub(super) fn start_drag(state: &AppState, proj: &ViewProjector, pos: DVec2, ind
     }));
 }
 
-pub(super) fn drag_to(state: &AppState, proj: &ViewProjector, pos: DVec2) {
+pub(super) fn drag_to(state: &AppState, pane: PaneId, proj: &ViewProjector, pos: DVec2) {
     // Snap once per pointer event; drawing never scans the scene's geometry.
-    let options = state.snap;
-    let hit = (options.vertex || options.edge_midpoint || options.edge || options.face)
-        .then(|| super::snap::snap(&state.scene, proj, pos, &options, &|id| state.is_visible(id) && !state.plate.is_context(id)))
-        .flatten().filter(|h| match h.kind {
-            SnapKind::Vertex => options.vertex,
-            SnapKind::EdgeMidpoint => options.edge_midpoint,
-            SnapKind::Edge => options.edge,
-            SnapKind::Face => options.face,
-            SnapKind::Ground => false,
-        });
+    let drag_info = session::with(|s| s.measure_drag.as_ref().map(|d| (d.index, d.point, d.original.kind)));
+    let Some((drag_idx, drag_pt, drag_kind)) = drag_info else { return };
+    let mut options = state.snap;
+    let include_measures = drag_kind != MeasureKind::FaceDistance;
+    if drag_kind == MeasureKind::FaceDistance {
+        options.vertex = false;
+        options.edge_midpoint = false;
+        options.edge = false;
+    }
+    let hit = (options.vertex || options.edge_midpoint || options.edge || options.face || include_measures)
+        .then(|| super::snap::snap_for_measure(state, pane, proj, pos, &options, include_measures, Some((drag_idx, drag_pt)), &[]))
+        .flatten()
+        .filter(|h| h.kind != SnapKind::Ground);
     session::with(|s| {
         let Some(drag) = &mut s.measure_drag else { return };
         if !drag.moved && (pos - drag.start).length() < super::DRAG_SLOP { return; }

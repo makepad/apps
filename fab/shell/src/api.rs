@@ -2193,6 +2193,10 @@ pub struct UiState {
     pub analysis_sidebar: bool,
     /// Design's Parts outliner sidebar in the Plate view: open by default until minimized.
     pub parts_sidebar: bool,
+    /// True while an AI update submitted from the floating object-prompt toolbar is in flight.
+    pub ai_object_busy: bool,
+    /// Object IDs being updated by the in-flight floating AI prompt (keeps the spinner anchored).
+    pub ai_object_targets: Vec<String>,
     /// Whether the lead Plate view hosts the Parts sidebar. Each frame `FabShell::draw_walk`
     /// decides from that view's width before `FabStage::draw_walk` reads the result.
     pub parts_side_offered: bool,
@@ -2429,6 +2433,8 @@ impl Default for UiState {
             analysis_lens: AnalysisLens::All,
             analysis_sidebar: true,
             parts_sidebar: true,
+            ai_object_busy: false,
+            ai_object_targets: Vec::new(),
             parts_side_offered: false,
             parts_side_shown: false,
             part_sidebar: true,
@@ -2731,6 +2737,16 @@ impl PartEngine {
     }
 }
 
+/// Lightweight sharp-edge & corner-vertex topology (in the part's model frame, mm)
+/// used to visualize selectable sub-elements in Any / Face / Edge / Vertex pick modes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PartSubTopology {
+    /// Sharp edges (dihedral > ~28° or boundary) as polylines in model frame (mm).
+    pub edges: Vec<Vec<[f64; 3]>>,
+    /// Sharp corner vertices (where >= 3 sharp edges meet, or 2 bend > ~23°) in model frame (mm).
+    pub vertices: Vec<[f64; 3]>,
+}
+
 /// One placed part of the plate, as the parts list and the part panel
 /// show it. Positions are printer millimetres (Z up, bed origin).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -2814,6 +2830,8 @@ pub struct PlatePart {
     /// (`fab_model::eval::Evaluated::clay_anchors`): `NeedsReanchor` when that face was split
     /// or is gone, and the clay holds the pose it last had. None for a part without such clay.
     pub clay_anchor: Option<makepad_csg_sdf::clay::AnchorStatus>,
+    /// Sharp edges & corner vertices (model frame, mm) for sub-element selection overlays.
+    pub sub_topology: Option<Arc<PartSubTopology>>,
 }
 
 impl PlatePart {
@@ -7853,6 +7871,8 @@ pub enum ShellAction {
     AcceptEasyEda,
     /// Run a named command from the F3 palette (`"view.frame_all"` etc.).
     Command(String),
+    /// Ask the AI assistant to update the selected 3D object(s) from the floating viewport prompt.
+    AiEditSelected { objects: Vec<String>, prompt: String },
     /// The plate parts that glow with a live part's light: replaces the whole list (empty: none).
     SetPartGlows(Arc<[PartGlow]>),
     Quit,

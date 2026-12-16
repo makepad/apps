@@ -2334,6 +2334,25 @@ fn outermost_boolean_key(steps: &[BrepStep], target: Key) -> Option<Key> {
     None
 }
 
+fn polyline_dist_sq(points: &[[f64; 3]], q: [f64; 3]) -> f64 {
+    if let [only] = points {
+        return (0..3).map(|i| (only[i] - q[i]).powi(2)).sum();
+    }
+    points
+        .windows(2)
+        .map(|w| {
+            let ab = [w[1][0] - w[0][0], w[1][1] - w[0][1], w[1][2] - w[0][2]];
+            let aq = [q[0] - w[0][0], q[1] - w[0][1], q[2] - w[0][2]];
+            let ab2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+            let t = if ab2 > 1e-30 { ((aq[0] * ab[0] + aq[1] * ab[1] + aq[2] * ab[2]) / ab2).clamp(0.0, 1.0) } else { 0.0 };
+            let dx = aq[0] - ab[0] * t;
+            let dy = aq[1] - ab[1] * t;
+            let dz = aq[2] - ab[2] * t;
+            dx * dx + dy * dy + dz * dz
+        })
+        .fold(f64::MAX, f64::min)
+}
+
 /// body's face names, `names`, in its face order) among all. What each name took goes in `taken`.
 pub fn select_edges(k: &Kernel, b: &mut Body, sel: &EdgeSel, names: Option<&[Names]>, seam_origin: Option<Key>, taken: &mut Vec<BrepTaken>) -> Result<Vec<makepad_csg_brep::EdgeId>, BrepError> {
     let all = query::edges(k, b)?;
@@ -2345,7 +2364,7 @@ pub fn select_edges(k: &Kernel, b: &mut Body, sel: &EdgeSel, names: Option<&[Nam
             return Err(BrepError::Lost { index, message: format!("no edge between {} and {} is left on this body (the faces no longer meet)", names::describe(&n.a), names::describe(&n.b)) });
         }
         if let Some(q) = n.near {
-            let d = |id: &makepad_csg_brep::EdgeId| all.iter().find(|e| e.id == *id).map_or(f64::MAX, |e| e.points.iter().map(|p| (0..3).map(|i| (p[i] - q[i]).powi(2)).sum::<f64>()).fold(f64::MAX, f64::min));
+            let d = |id: &makepad_csg_brep::EdgeId| all.iter().find(|e| e.id == *id).map_or(f64::MAX, |e| polyline_dist_sq(&e.points, q));
             pieces.sort_by(|a, b| d(a).total_cmp(&d(b)));
             pieces.truncate(1);
         }
@@ -2377,7 +2396,7 @@ pub fn select_edges(k: &Kernel, b: &mut Body, sel: &EdgeSel, names: Option<&[Nam
             }
         }
     }
-    let edges: Vec<EdgeInfo> = all.into_iter().filter(|e| !e.smooth).collect();
+    let edges: Vec<EdgeInfo> = all.iter().filter(|e| !e.smooth).cloned().collect();
     if sel.is_all() {
         return Ok(edges.iter().map(|e| e.id).collect());
     }
@@ -2411,16 +2430,34 @@ pub fn select_edges(k: &Kernel, b: &mut Body, sel: &EdgeSel, names: Option<&[Nam
             .iter()
             .filter(|e| (!f.seam || seam_ids.as_ref().is_some_and(|s| s.contains(&e.id))) && matches_filter(e, f, lo, hi))
             .collect();
-        let picked: Vec<&EdgeInfo> = match f.near {
+        let mut picked_ids: Vec<makepad_csg_brep::EdgeId> = match f.near {
             Some(q) => {
-                let d = |e: &EdgeInfo| e.points.iter().map(|p| (0..3).map(|i| (p[i] - q[i]).powi(2)).sum::<f64>()).fold(f64::MAX, f64::min);
-                hits.iter().copied().min_by(|a, b| d(a).total_cmp(&d(b))).into_iter().collect()
+                let d = |e: &EdgeInfo| polyline_dist_sq(&e.points, q);
+                hits.iter().copied().min_by(|a, b| d(a).total_cmp(&d(b))).map(|e| e.id).into_iter().collect()
             }
-            None => hits,
+            None => hits.iter().map(|e| e.id).collect(),
         };
-        for e in picked {
-            if !out.contains(&e.id) {
-                out.push(e.id);
+        if f.chain && !picked_ids.is_empty() {
+            let body_faces = names::faces_of(b)?;
+            let face_index: HashMap<makepad_csg_brep::FaceId, usize> = body_faces.iter().enumerate().map(|(i, &fid)| (fid, i)).collect();
+            let sampled: Vec<_> = all
+                .iter()
+                .filter(|e| !e.smooth)
+                .map(|e| {
+                    let fnames: Vec<Vec<&makepad_csg_graph::edges::FaceName>> = names::edge_faces(b, e.id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|fid| face_index.get(&fid).and_then(|&i| names.and_then(|ns| ns.get(i))))
+                        .map(|ns| ns.iter().collect())
+                        .collect();
+                    (e.id, &e.points[..], fnames)
+                })
+                .collect();
+            picked_ids = names::bevel_chain(&sampled, &picked_ids);
+        }
+        for id in picked_ids {
+            if !out.contains(&id) {
+                out.push(id);
             }
         }
     }

@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 use makepad_widgets_core::*;
 
 const PART_MENU: LiveId = live_id!(fab_parts_context);
+const SWATCH_TRAY_MENU: LiveId = live_id!(fab_parts_swatch_tray);
 const ORIGIN_FIELD_MAX: f64 = 400.0;
 /// How far a row of the parts tree sits in per level.
 const TREE_STEP: f64 = 12.0;
@@ -519,11 +520,11 @@ script_mod! {
                         default: @off
                         off: AnimatorState{
                             from: {all: Forward {duration: fab.anim_fast}}
-                            apply: { draw_bg: {hover: 0.0} text: {title: {name: {draw_text: {hot: 0.0}}}} }
+                            apply: { draw_bg: {hover: 0.0} text: {title: {title_row: {name: {draw_text: {hot: 0.0}}}}} }
                         }
                         on: AnimatorState{
                             from: {all: Snap}
-                            apply: { draw_bg: {hover: 1.0} text: {title: {name: {draw_text: {hot: 1.0}}}} }
+                            apply: { draw_bg: {hover: 1.0} text: {title: {title_row: {name: {draw_text: {hot: 1.0}}}}} }
                         }
                     }
                 }
@@ -542,16 +543,30 @@ script_mod! {
                     height: Fit
                     flow: Down
                     spacing: 2
-                    // The name and its rename field share one line of fixed height, the field's
-                    // text where the name's was, so renaming moves nothing in the row.
+                    // The name (with its dimmed engine label inline behind it) and its rename field
+                    // share one line of fixed height so renaming moves nothing in the row.
                     title := View{
                         width: Fill
                         height: 16
                         flow: Overlay
                         align: Align{y: 0.5}
-                        // a part's name in bold: the parts stand apart from the features under them
-                        name := mod.widgets.FabLabel{ width: Fill text: "" max_lines: 1 text_overflow: TextOverflow.Ellipsis
-                            draw_text +: { text_style: theme.font_bold{font_size: fab.font_size_ui} row_alpha: instance(1.0) hot: instance(0.0) get_color: fn() { return vec4(mix(self.color.rgb, theme.color_text_hover.rgb, self.hot), self.color.a * self.row_alpha) } }
+                        title_row := View{
+                            width: Fill
+                            height: Fill
+                            flow: Right
+                            align: Align{y: 0.5}
+                            spacing: 6
+                            // a part's name in bold: the parts stand apart from the features under them
+                            name := mod.widgets.FabLabel{ width: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}} text: "" max_lines: 1 text_overflow: TextOverflow.Ellipsis
+                                draw_text +: { text_style: theme.font_bold{font_size: fab.font_size_ui} row_alpha: instance(1.0) hot: instance(0.0) get_color: fn() { return vec4(mix(self.color.rgb, theme.color_text_hover.rgb, self.hot), self.color.a * self.row_alpha) } }
+                            }
+                            // The engine that builds the part (Exact, Field, Mesh) dimmed behind the name (no pill).
+                            engine_tip := FabTip{
+                                engine := mod.widgets.FabLabelSmall{
+                                    width: Fit text: ""
+                                    draw_text +: { color: fab.color_text_dim row_alpha: instance(1.0) get_color: fn() { return vec4(self.color.rgb, self.color.a * 0.55 * self.row_alpha) } }
+                                }
+                            }
                         }
                         rename := mod.widgets.FabInput{
                             width: Fill height: Fill visible: false
@@ -559,37 +574,12 @@ script_mod! {
                             padding: Inset{left: 4 right: 4 top: 0 bottom: 0}
                         }
                     }
-                    // the dimensions, quieter than the name
+                    // the dimensions, clearly dimmed under the name
                     size := mod.widgets.FabLabelSmall{ width: Fill text: "" max_lines: 1 text_overflow: TextOverflow.Ellipsis
-                        draw_text +: { color: fab.color_text_dim row_alpha: instance(1.0) get_color: fn() { return vec4(self.color.rgb, self.color.a * self.row_alpha) } }
+                        draw_text +: { color: fab.color_text_dim row_alpha: instance(1.0) get_color: fn() { return vec4(self.color.rgb, self.color.a * 0.55 * self.row_alpha) } }
                     }
                 }
-                // The engine that builds the part (Exact, Field, Mesh) as an outlined pill with no
-                // solid fill; its tip says what that engine is good at (`PartEngine::tip`).
-                engine_tip := FabTip{
-                    engine := View{
-                        width: Fit
-                        height: 18
-                        padding: Inset{left: 5 right: 5}
-                        align: Align{x: 0.5 y: 0.5}
-                        cursor: MouseCursor.Hand
-                        show_bg: true
-                        draw_bg +: {
-                            outline_color: uniform(fab.color_group_border)
-                            pixel: fn() {
-                                let dpi = self.draw_pass.dpi_factor
-                                let lo = floor(self.rect_pos * dpi + 0.5) / dpi - self.rect_pos + vec2(0.5)
-                                let hi = floor((self.rect_pos + self.rect_size) * dpi + 0.5) / dpi - self.rect_pos - vec2(0.5)
-                                let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, dpi)
-                                sdf.box(lo.x, lo.y, hi.x - lo.x, hi.y - lo.y, fab.radius)
-                                sdf.stroke(self.outline_color, 0.5)
-                                return sdf.result
-                            }
-                        }
-                        label := mod.widgets.FabLabelSmall{ text: "" draw_text +: { color: fab.color_text_dim } }
-                    }
-                }
-                // The part's colour, its edges on device pixels, with its nozzle's letter, left of the eye;
+                // The part's colour, its edges on device pixels, with its nozzle's letter;
                 // its tip says which nozzle and tray that is (`RowDisplay::tip`).
                 swatch_tip := FabTip{
                     swatch := View{
@@ -614,19 +604,11 @@ script_mod! {
                         slot := mod.widgets.FabLabelSmall{ text: "1" draw_text +: { color: #xffffffd0 } }
                     }
                 }
-                eye := EyeIcon{
-                    a11y: {label: "Hide part"}
-                    draw_icon +: {svg: crate_resource("self://resources/icons/eye.svg")}
-                }
-                eye_off := EyeIcon{
-                    visible: false
-                    a11y: {label: "Show part"}
-                    draw_icon +: {svg: crate_resource("self://resources/icons/eye_off.svg")}
-                }
+                // Printability warning left of the visibility toggle so the eye column stays aligned across all rows.
                 // Its tip says what is wrong (`RowDisplay::warn_tip`).
                 warn_tip := FabTip{
+                    visible: false
                     warn := View{
-                        visible: false
                         width: 14
                         height: 14
                         // (a cursor of its own claims the pointer, which the tip around it needs)
@@ -636,6 +618,15 @@ script_mod! {
                             draw_icon +: { color: fab.color_warning svg: crate_resource("self://resources/icons/warning.svg") }
                         }
                     }
+                }
+                eye := EyeIcon{
+                    a11y: {label: "Hide part"}
+                    draw_icon +: {svg: crate_resource("self://resources/icons/eye.svg")}
+                }
+                eye_off := EyeIcon{
+                    visible: false
+                    a11y: {label: "Show part"}
+                    draw_icon +: {svg: crate_resource("self://resources/icons/eye_off.svg")}
                 }
             }
             }
@@ -999,6 +990,8 @@ pub struct FabPartsPanel {
     context_objects: Vec<String>,
     #[rust]
     context_row: Option<u64>,
+    #[rust]
+    swatch_objects: Vec<String>,
 }
 
 impl FabPartsPanel {
@@ -1011,6 +1004,25 @@ impl FabPartsPanel {
             self.filter = text;
             self.view.redraw(cx);
         }
+    }
+
+    fn open_swatch_menu(&mut self, cx: &mut Cx, state: &AppState, row: &Row, anchor: Rect) {
+        if !row.is_part() || state.slice_blocks_edits() || state.ui.in_mode(PlateMode::Mechanics) {
+            return;
+        }
+        let m = &state.print.colors;
+        if m.layout.trays.is_empty() {
+            return;
+        }
+        let objects: Vec<String> = row.parts.iter().filter_map(|&i| state.plate.parts.get(i)).map(|p| p.object.clone()).collect();
+        let Some(part) = state.plate.parts.get(row.rename) else { return };
+        let current = m.row(&part.print_color).and_then(|r| r.pos);
+        let items = crate::print::colours::tray_menu(m, current);
+        if items.is_empty() {
+            return;
+        }
+        self.swatch_objects = objects;
+        open_menu(cx, SWATCH_TRAY_MENU, items, anchor, MenuPlace::Below);
     }
 
     fn focus_row(&mut self, cx: &mut Cx, scope: &mut Scope, key: u64) {
@@ -1313,7 +1325,9 @@ impl Widget for FabPartsPanel {
                 state.ui.on_screen(crate::ui::editors::Editor::Parts)
             }
         });
-        if !active { return; }
+        if !active {
+            return;
+        }
         let stale_measures = scope.data.get::<AppState>().is_some_and(|s| self.published_measures != Some(s.measures_structure));
         if stale_measures { self.forget_measurement_targets(); }
         self.view.handle_event(cx, event, scope);
@@ -1407,6 +1421,17 @@ impl Widget for FabPartsPanel {
                             if let Some(action) = self.tree[i].eye_action(&state.plate) { cx.action(action); }
                         }
                     }
+                } else if let Some(up) = item.view(cx, ids!(swatch)).finger_up(actions) {
+                    if !up.cancelled && up.is_over && !up.is_sweep
+                        && up.device.mouse_button().is_none_or(|b| b.is_primary())
+                        && (up.abs - up.abs_start).length() < crate::nav::DRAG_THRESHOLD_PT
+                    {
+                        let row = self.tree[i].clone();
+                        let anchor = item.view(cx, ids!(swatch)).area().rect(cx);
+                        if let Some(state) = scope.data.get::<AppState>() {
+                            self.open_swatch_menu(cx, state, &row, anchor);
+                        }
+                    }
                 } else if let Some(down) = item.as_view().finger_down(actions).filter(|d| d.device.is_primary_hit()) {
                     // a row is picked as it is pressed
                     let row = self.tree[i].clone();
@@ -1425,6 +1450,16 @@ impl Widget for FabPartsPanel {
         }
         if self.eye_pressed == Some(RELEASED) {
             self.eye_pressed = None;
+        }
+        if let Some(pick) = menu_picked(actions, SWATCH_TRAY_MENU) {
+            let objects = std::mem::take(&mut self.swatch_objects);
+            if !objects.is_empty() {
+                if let Some(state) = scope.data.get::<AppState>() {
+                    if let Some(pos) = crate::print::colours::tray_pick(&state.print.colors, pick) {
+                        cx.action(assign_tray(state, objects, pos, Vec::new()));
+                    }
+                }
+            }
         }
         if let Some(pick) = menu_picked(actions, PART_MENU) {
             if pick == live_id!(part_rename) {
@@ -1654,30 +1689,36 @@ impl Widget for FabPartsPanel {
                     sw.draw_bg.set_dyn_instance(cx, live_id!(color), &[r, g, b, 1.0]);
                 }
                 item.label(cx, ids!(swatch.slot)).set_text(cx, &shown.slot);
-                item.widget(cx, ids!(engine_tip)).set_visible(cx, row.is_part());
-                item.label(cx, ids!(engine.label)).set_text(cx, shown.engine);
-                if let Some(mut tip) = item.widget(cx, ids!(engine_tip)).borrow_mut::<makepad_widgets_core::tip::Tip>() {
+                let engine_tip_w = item.widget(cx, ids!(text.title.title_row.engine_tip));
+                engine_tip_w.set_visible(cx, row.is_part() && !shown.engine.is_empty());
+                item.label(cx, ids!(text.title.title_row.engine_tip.engine)).set_text(cx, shown.engine);
+                if let Some(mut tip) = engine_tip_w.borrow_mut::<makepad_widgets_core::tip::Tip>() {
                     if tip.text != shown.engine_tip { tip.text = shown.engine_tip.to_string(); }
                 }
                 if let Some(mut tip) = item.widget(cx, ids!(swatch_tip)).borrow_mut::<makepad_widgets_core::tip::Tip>() {
                     tip.text.clone_from(&shown.tip);
                 }
                 let alpha = if shown.excluded { 0.4 } else { 1.0 };
-                for path in [ids!(text.name), ids!(text.size)] {
+                for path in [
+            ids!(text.title.title_row.name).as_slice(),
+            ids!(text.title.title_row.engine_tip.engine).as_slice(),
+            ids!(text.size).as_slice(),
+        ] {
                     if let Some(mut label) = item.label(cx, path).borrow_mut() {
                         label.draw_text.set_dyn_instance(cx, live_id!(row_alpha), &[alpha]);
                     }
                 }
-                item.label(cx, ids!(text.name)).set_text(cx, &row.name);
+                item.label(cx, ids!(text.title.title_row.name)).set_text(cx, &row.name);
                 item.label(cx, ids!(text.size)).set_text(cx, &shown.size);
-                item.view(cx, ids!(warn)).set_visible(cx, shown.issue);
-                if let Some(mut tip) = item.widget(cx, ids!(warn_tip)).borrow_mut::<makepad_widgets_core::tip::Tip>() {
+                let warn_tip_w = item.widget(cx, ids!(warn_tip));
+                warn_tip_w.set_visible(cx, shown.issue);
+                if let Some(mut tip) = warn_tip_w.borrow_mut::<makepad_widgets_core::tip::Tip>() {
                     if tip.text != shown.warn_tip { tip.text = shown.warn_tip.to_string(); }
                 }
                 item.widget(cx, ids!(eye)).set_visible(cx, shown.eye == Some(true));
                 item.widget(cx, ids!(eye_off)).set_visible(cx, shown.eye == Some(false));
                 let renaming = self.rename.as_ref().is_some_and(|(key, _, _)| *key == row.key);
-                item.widget(cx, ids!(text.name)).set_visible(cx, !renaming);
+                item.widget(cx, ids!(text.title.title_row)).set_visible(cx, !renaming);
                 if renaming {
                     let input = item.widget(cx, ids!(text.rename));
                     crate::ui::print_settings::name_control(cx, &input, row.rename_label(), "text_field");
@@ -3198,5 +3239,78 @@ mod tree_tests {
         state.apply_core(&ShellAction::SelectSet(vec![element]));
         assert_eq!(state.selected_measure, None);
         assert_eq!(selected_parts(&state), vec![0]);
+    }
+
+    #[test]
+    fn swatch_opens_filament_tray_flyout_directly() {
+        use crate::print::colours::{Position, TrayState, TrayView};
+        use crate::ui::popover::{ui_actions, FabUiAction};
+        use crate::ui::shell::tests::PartTest;
+        use fab_plate::machine::SlotPath;
+
+        let mut test = PartTest::new(|vm| {
+            let panel = FabPartsPanel::register_widget(vm);
+            let template = script! {
+                use mod.widgets.*
+                #(panel){width: Fill height: Fill list := PortalList{width: Fill height: Fill Row := View{width: Fill height: 34}}}
+            };
+            let value = vm.eval(template);
+            WidgetRef::script_from_value(vm, value)
+        });
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.screen = 1u64 << crate::ui::editors::Editor::Parts as u64;
+            let mut p = part("box1", 0, "box1");
+            p.print_color = "Colour 1".into();
+            s.plate.parts.push(p);
+            let heads = vec!["left".to_string()];
+            s.print.colors.layout.trays = vec![
+                TrayView {
+                    pos: Position::parse(&heads, "left", "A1").unwrap(),
+                    unit: "AMS A".into(),
+                    state: TrayState::Loaded,
+                    material: Some("PLA".into()),
+                    colour: Some([0.9, 0.9, 0.9, 1.0]),
+                    name: Some("PLA white".into()),
+                    remain: None,
+                    temps: None,
+                    path: SlotPath::Shared,
+                },
+                TrayView {
+                    pos: Position::parse(&heads, "left", "A2").unwrap(),
+                    unit: "AMS A".into(),
+                    state: TrayState::Loaded,
+                    material: Some("PLA".into()),
+                    colour: Some([0.1, 0.4, 0.9, 1.0]),
+                    name: Some("PLA blue".into()),
+                    remain: None,
+                    temps: None,
+                    path: SlotPath::Shared,
+                },
+            ];
+            s.print.colors.layout.heads = heads;
+        }
+        test.draw();
+        let row = test.root.borrow::<FabPartsPanel>().unwrap().tree.iter().find(|r| r.is_part()).unwrap().clone();
+        let anchor = Rect { pos: dvec2(100.0, 40.0), size: dvec2(14.0, 14.0) };
+        let open_actions = test.cx.capture_actions(|cx| {
+            let s = test.state.borrow();
+            test.root.borrow_mut::<FabPartsPanel>().unwrap().open_swatch_menu(cx, &s, &row, anchor);
+        });
+        let menu_items = ui_actions(&open_actions).find_map(|a| match a {
+            FabUiAction::OpenMenu { owner, items, .. } if *owner == SWATCH_TRAY_MENU => Some(items.clone()),
+            _ => None,
+        }).expect("swatch opens SWATCH_TRAY_MENU filament flyout directly");
+        let pick_id = menu_items.iter().find(|it| it.enabled && !it.separator).expect("filament tray row").id;
+
+        let picked_actions = test.cx.capture_actions(|cx| {
+            cx.action(FabUiAction::MenuPicked { owner: SWATCH_TRAY_MENU, id: pick_id });
+        });
+        let emitted = test.cx.capture_actions(|cx| {
+            let mut s = test.state.borrow_mut();
+            test.root.handle_event(cx, &Event::Actions(picked_actions), &mut Scope::with_data(&mut *s));
+        });
+        assert!(emitted.iter().any(|a| a.downcast_ref::<PartAction>().is_some()),
+            "picking a filament from the swatch flyout dispatches a PartAction");
     }
 }

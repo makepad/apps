@@ -4371,6 +4371,261 @@ fn vertex_pick_bevel_and_reedit_flow() {
 }
 
 #[test]
+fn off_mesh_silhouette_and_nested_merge_vertex_pick_and_bevel() {
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+    s.rebuild().unwrap();
+    let h = head(&s);
+    // Doubly-nested merged exact part (`op1.op1.box1` + `op1.op2` cylinder so inner `top` collides
+    // across boolean operands and leaves the box's top face without a top-level writable name).
+    let source = format!(
+        "{PRELUDE}\
+fn merge_op_1() {{\n\
+    let op1 = m.brep.place(m.brep.box({{size: [30mm 30mm 30mm]}}), {{}})\n\
+    let op2 = m.brep.place(m.brep.cylinder({{radius: 5mm height: 30mm}}), {{at: [-8mm 0mm 0mm]}})\n\
+    let merged_body = m.brep.subtract(op1, op2)\n\
+    return m.brep.place(merged_body, {{}})\n\
+}}\n\
+fn merge_op_2() {{\n\
+    return m.brep.cylinder({{radius: 4mm height: 10mm}})\n\
+}}\n\
+let op1 = m.brep.place(merge_op_1(), {{at: [0mm 0mm 0mm]}})\n\
+let op2 = m.brep.place(merge_op_2(), {{at: [0mm 15mm 0mm]}})\n\
+let merged_body = m.brep.subtract(op1, op2)\n\
+let merged_done = m.brep.place(merged_body, {{}})\n\
+object(merged_done, name: \"merged\")\n"
+    );
+    tool_ok(&mut s, "script", &[("request_id", "nmv"), ("expected", &h), ("script", "nested_merge.cad.splash"), ("source", &source)]);
+    let ev = s.last.as_ref().unwrap().clone();
+    let (idx, _part) = ev
+        .plate
+        .parts
+        .iter()
+        .enumerate()
+        .find(|(_, p)| p.object.starts_with("nested_merge/"))
+        .unwrap();
+    let to_plate = ev.model_to_plate[idx];
+
+    // Top-right-front box corner in model space is [15, 15, 15]; map it into plate frame.
+    let corner_plate = fab_model::params::xf_point(&to_plate, [15.0, 15.0, 15.0]);
+    // Shoot a ray from front-top looking past the right silhouette edge (+1.0 mm in +X, outside the box!).
+    let from = [corner_plate[0], corner_plate[1] - 120.0, corner_plate[2] + 40.0];
+    let aim = [corner_plate[0] + 1.0, corner_plate[1], corner_plate[2] + 1.0];
+    let d = [aim[0] - from[0], aim[1] - from[1], aim[2] - from[2]];
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let dir = [d[0] / len, d[1] / len, d[2] / len];
+    assert!(s.tracer().unwrap().hit(from, dir).is_none(), "ray must graze outside the mesh silhouette");
+
+    let pick_reply = s.view_pick(crate::picks::ViewPick::Select(makepad_model::json::obj(vec![
+        (
+            "ray",
+            makepad_model::json::obj(vec![
+                ("from", makepad_model::json::Value::Arr(from.iter().map(|&x| makepad_model::json::Value::F64(x)).collect())),
+                ("dir", makepad_model::json::Value::Arr(dir.iter().map(|&x| makepad_model::json::Value::F64(x)).collect())),
+            ]),
+        ),
+        ("pixel", makepad_model::json::Value::Arr(vec![makepad_model::json::Value::F64(0.0), makepad_model::json::Value::F64(0.002)])),
+        ("kind", makepad_model::json::s("vertex")),
+    ])));
+    assert!(pick_reply.ok, "off-mesh silhouette vertex pick on nested merge failed: {}", pick_reply.text);
+    assert_eq!(s.picks.list.len(), 1, "must select the silhouette corner vertex");
+    let picked = &s.picks.list[0];
+    assert_eq!(picked.kind, crate::picks::Kind::Vertex);
+    let (vat, _) = picked.at.expect("snapped exact corner position");
+    assert!((vat[0] - 15.0).abs() < 1e-3 && (vat[1] - 15.0).abs() < 1e-3 && (vat[2] - 15.0).abs() < 1e-3, "snapped to [15, 15, 15], got {vat:?}");
+
+    // Verify we can immediately plan & commit a 3 mm Round bevel on that selected corner!
+    let eb = s.edge_bevel_plan(&[]).expect("edge_bevel_plan on nested-merge corner vertex");
+    assert!(eb.chamfer.is_some());
+    let commit = s.commit(crate::round::TOOL, eb.round.template.changes(3.0));
+    assert!(commit.ok, "beveling nested-merge corner failed: {}", commit.text);
+    let src_after = s.model.source("nested_merge.cad.splash").unwrap().to_string();
+    assert!(src_after.contains("m.brep.fillet(merged_done_"), "vertex fillet written cleanly:\n{src_after}");
+}
+
+#[test]
+fn filleted_box_merged_at_identity_keeps_outer_edge_selection_and_bevel() {
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+    s.rebuild().unwrap();
+    let h = head(&s);
+    // Matches the exact structure `merge.rs` writes when cutting a pocket out of a filleted box:
+    // `op1` is placed at `{}` (identity) because the pocket sits inside `op1`'s bounding box.
+    let source = format!(
+        "{PRELUDE}\
+fn merge_op_1() {{\n\
+    let box1 = m.brep.box({{size: [60mm 40mm 60mm]}})\n\
+    let filleted = m.brep.fillet(box1, 10mm, {{edges: m.edge(box1.top, box1.left)}})\n\
+    return filleted\n\
+}}\n\
+fn merge_op_2() {{\n\
+    let box2 = m.brep.box({{size: [20mm 20mm 20mm]}})\n\
+    let filleted2 = m.brep.fillet(box2, 4mm, {{edges: m.edge(box2.bottom, box2.right)}})\n\
+    return filleted2\n\
+}}\n\
+let op1 = m.brep.place(merge_op_1(), {{}})\n\
+let op2 = m.brep.place(merge_op_2(), {{at: [0mm 15mm 0mm]}})\n\
+let merged_body = m.brep.subtract(op1, op2)\n\
+let merged_done = m.brep.place(merged_body, {{}})\n\
+object(merged_done, name: \"merged\")\n"
+    );
+    tool_ok(&mut s, "script", &[("request_id", "fbm"), ("expected", &h), ("script", "filleted_merge.cad.splash"), ("source", &source)]);
+    let ev = s.last.as_ref().unwrap().clone();
+    let (idx, part) = ev
+        .plate
+        .parts
+        .iter()
+        .enumerate()
+        .find(|(_, p)| p.object.starts_with("filleted_merge/"))
+        .unwrap();
+    let to_plate = ev.model_to_plate[idx];
+    let vol_before = s.exact_body(&part.object).unwrap().unwrap().measure.volume;
+
+    // 1. Outer top-back edge midpoint in model space is [0, 20, -30] (tangent chain through left fillet).
+    let back_plate = fab_model::params::xf_point(&to_plate, [0.0, 20.0, -30.0]);
+    let from = [back_plate[0], back_plate[1] - 80.0, back_plate[2] + 80.0];
+    let aim = [back_plate[0], back_plate[1] + 0.5, back_plate[2] - 0.5];
+    let d = [aim[0] - from[0], aim[1] - from[1], aim[2] - from[2]];
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let dir = [d[0] / len, d[1] / len, d[2] / len];
+
+    let pick_reply = s.view_pick(crate::picks::ViewPick::Select(makepad_model::json::obj(vec![
+        (
+            "ray",
+            makepad_model::json::obj(vec![
+                ("from", makepad_model::json::Value::Arr(from.iter().map(|&x| makepad_model::json::Value::F64(x)).collect())),
+                ("dir", makepad_model::json::Value::Arr(dir.iter().map(|&x| makepad_model::json::Value::F64(x)).collect())),
+            ]),
+        ),
+        ("pixel", makepad_model::json::Value::Arr(vec![makepad_model::json::Value::F64(0.0), makepad_model::json::Value::F64(0.002)])),
+        ("kind", makepad_model::json::s("edge")),
+    ])));
+    assert!(pick_reply.ok, "outer top-back edge pick on filleted merged box failed: {}", pick_reply.text);
+    assert_eq!(s.picks.list.len(), 1);
+    let picked = &s.picks.list[0];
+    assert_eq!(picked.kind, crate::picks::Kind::Chain);
+    let sel = picked.selector.as_deref().unwrap_or("");
+    assert!(sel.contains("op1.back") && sel.contains("chain: true"), "expected promoted op1.* outer chain selector, got `{sel}`");
+
+    // 2. Outer top-right sharp edge midpoint in model space is [30, 20, 0] (single sharp edge).
+    let right_plate = fab_model::params::xf_point(&to_plate, [30.0, 20.0, 0.0]);
+    let from_r = [right_plate[0] + 80.0, right_plate[1], right_plate[2] + 80.0];
+    let aim_r = [right_plate[0] - 0.5, right_plate[1], right_plate[2] - 0.5];
+    let d_r = [aim_r[0] - from_r[0], aim_r[1] - from_r[1], aim_r[2] - from_r[2]];
+    let len_r = (d_r[0] * d_r[0] + d_r[1] * d_r[1] + d_r[2] * d_r[2]).sqrt();
+    let dir_r = [d_r[0] / len_r, d_r[1] / len_r, d_r[2] / len_r];
+    let pick_right = s.view_pick(crate::picks::ViewPick::Select(makepad_model::json::obj(vec![
+        (
+            "ray",
+            makepad_model::json::obj(vec![
+                ("from", makepad_model::json::Value::Arr(from_r.iter().map(|&x| makepad_model::json::Value::F64(x)).collect())),
+                ("dir", makepad_model::json::Value::Arr(dir_r.iter().map(|&x| makepad_model::json::Value::F64(x)).collect())),
+            ]),
+        ),
+        ("pixel", makepad_model::json::Value::Arr(vec![makepad_model::json::Value::F64(0.0), makepad_model::json::Value::F64(0.002)])),
+        ("kind", makepad_model::json::s("edge")),
+    ])));
+    assert!(pick_right.ok, "outer top-right edge pick on filleted merged box failed: {}", pick_right.text);
+    assert_eq!(s.picks.list.len(), 1);
+    assert_eq!(s.picks.list[0].kind, crate::picks::Kind::Edge);
+    assert_eq!(s.picks.list[0].selector.as_deref(), Some("m.edge(op1.right, op1.top)"));
+
+    // Verify we can immediately fillet that outer edge and volume decreases cleanly.
+    let eb = s.edge_bevel_plan(&[]).expect("edge_bevel_plan on merged outer edge");
+    let commit = s.commit(crate::round::TOOL, eb.round.template.changes(3.0));
+    assert!(commit.ok, "filleting merged outer edge failed: {}", commit.text);
+    let vol_after = s.exact_body(&part.object).unwrap().unwrap().measure.volume;
+    assert!(vol_after < vol_before - 10.0, "expected outer edge fillet to trim volume: before={vol_before} after={vol_after}");
+}
+
+#[test]
+fn nested_merge_outer_edges_selectable_on_and_off_mesh_and_bevelable() {
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+    s.rebuild().unwrap();
+    let h = head(&s);
+    // Doubly-nested merge where inner `top` collides across boolean operands inside `merge_op_1()`.
+    let source = format!(
+        "{PRELUDE}\
+fn merge_op_1() {{\n\
+    let op1 = m.brep.place(m.brep.box({{size: [30mm 30mm 30mm]}}), {{}})\n\
+    let op2 = m.brep.place(m.brep.cylinder({{radius: 5mm height: 30mm}}), {{at: [-8mm 0mm 0mm]}})\n\
+    let merged_body = m.brep.subtract(op1, op2)\n\
+    return m.brep.place(merged_body, {{}})\n\
+}}\n\
+fn merge_op_2() {{\n\
+    return m.brep.box({{size: [10mm 10mm 10mm]}})\n\
+}}\n\
+let op1 = m.brep.place(merge_op_1(), {{}})\n\
+let op2 = m.brep.place(merge_op_2(), {{at: [0mm 12mm 0mm]}})\n\
+let merged_body = m.brep.subtract(op1, op2)\n\
+let merged_done = m.brep.place(merged_body, {{}})\n\
+object(merged_done, name: \"merged\")\n"
+    );
+    tool_ok(&mut s, "script", &[("request_id", "nme"), ("expected", &h), ("script", "nested_merge_edges.cad.splash"), ("source", &source)]);
+    let ev = s.last.as_ref().unwrap().clone();
+    let (idx, part) = ev
+        .plate
+        .parts
+        .iter()
+        .enumerate()
+        .find(|(_, p)| p.object.starts_with("nested_merge_edges/"))
+        .unwrap();
+    let to_plate = ev.model_to_plate[idx];
+    let vol_before = s.exact_body(&part.object).unwrap().unwrap().measure.volume;
+
+    // 1. On-mesh outer top-right edge midpoint [15, 15, 0].
+    let edge_plate = fab_model::params::xf_point(&to_plate, [15.0, 15.0, 0.0]);
+    let from = [edge_plate[0] + 70.0, edge_plate[1], edge_plate[2] + 70.0];
+    let aim = [edge_plate[0] - 0.5, edge_plate[1], edge_plate[2] - 0.5];
+    let d = [aim[0] - from[0], aim[1] - from[1], aim[2] - from[2]];
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let dir = [d[0] / len, d[1] / len, d[2] / len];
+
+    let on_mesh_reply = s.view_pick(crate::picks::ViewPick::Select(makepad_model::json::obj(vec![
+        (
+            "ray",
+            makepad_model::json::obj(vec![
+                ("from", makepad_model::json::Value::Arr(from.iter().map(|&x| makepad_model::json::Value::F64(x)).collect())),
+                ("dir", makepad_model::json::Value::Arr(dir.iter().map(|&x| makepad_model::json::Value::F64(x)).collect())),
+            ]),
+        ),
+        ("pixel", makepad_model::json::Value::Arr(vec![makepad_model::json::Value::F64(0.0), makepad_model::json::Value::F64(0.002)])),
+        ("kind", makepad_model::json::s("edge")),
+    ])));
+    assert!(on_mesh_reply.ok, "on-mesh nested-merge outer edge pick failed: {}", on_mesh_reply.text);
+    assert_eq!(s.picks.list.len(), 1);
+    assert!(matches!(s.picks.list[0].kind, crate::picks::Kind::Edge | crate::picks::Kind::Chain));
+    assert!(!s.picks.list[0].outline.is_empty(), "picked outer edge must produce outline");
+
+    // 2. Off-mesh silhouette ray passing 1.0 mm outside the outer top-right edge [15, 15, 0] (+X outside the box).
+    let from_out = [edge_plate[0] + 1.0, edge_plate[1], edge_plate[2] + 100.0];
+    let dir_out = [0.0, 0.0, -1.0];
+    assert!(s.tracer().unwrap().hit(from_out, dir_out).is_none(), "ray must graze outside the mesh silhouette");
+
+    for filter in ["any", "edge"] {
+        let off_mesh_reply = s.view_pick(crate::picks::ViewPick::Select(makepad_model::json::obj(vec![
+            (
+                "ray",
+                makepad_model::json::obj(vec![
+                    ("from", makepad_model::json::Value::Arr(from_out.iter().map(|&x| makepad_model::json::Value::F64(x)).collect())),
+                    ("dir", makepad_model::json::Value::Arr(dir_out.iter().map(|&x| makepad_model::json::Value::F64(x)).collect())),
+                ]),
+            ),
+            ("pixel", makepad_model::json::Value::Arr(vec![makepad_model::json::Value::F64(0.0), makepad_model::json::Value::F64(0.002)])),
+            ("kind", makepad_model::json::s(filter)),
+        ])));
+        assert!(off_mesh_reply.ok, "off-mesh silhouette edge pick ({filter}) failed: {}", off_mesh_reply.text);
+        assert_eq!(s.picks.list.len(), 1, "expected 1 pick in {filter} mode");
+        assert!(matches!(s.picks.list[0].kind, crate::picks::Kind::Edge | crate::picks::Kind::Chain), "expected edge in {filter} mode, got {:?}", s.picks.list[0].kind);
+    }
+
+    // 3. Plan & commit a 2.5 mm fillet on that unnamed outer edge (`{near: [...]}` selector).
+    let eb = s.edge_bevel_plan(&[]).expect("edge_bevel_plan on unnamed nested-merge outer edge");
+    let commit = s.commit(crate::round::TOOL, eb.round.template.changes(2.5));
+    assert!(commit.ok, "filleting unnamed outer edge failed: {}", commit.text);
+    let vol_after = s.exact_body(&part.object).unwrap().unwrap().measure.volume;
+    assert!(vol_after < vol_before - 10.0, "expected outer edge fillet to trim volume: before={vol_before} after={vol_after}");
+}
+
+#[test]
 fn any_pick_resolves_vertex_edge_and_face() {
     use crate::picks::{Gesture, Kind, ViewHit, ViewPick};
     let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);

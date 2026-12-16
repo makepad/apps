@@ -191,6 +191,13 @@ pub fn overlap_context(state: &AppState) -> Option<OverlapContext> {
     if !editing(state) {
         return None;
     }
+    overlap_context_parts(state)
+}
+
+fn overlap_context_parts(state: &AppState) -> Option<OverlapContext> {
+    if !state.ui.in_mode(PlateMode::Design) || state.slice_blocks_edits() {
+        return None;
+    }
     let mut selected_parts: Vec<&PlatePart> = Vec::new();
     for el in &state.scene_state.selection.set {
         let Some(i) = state.plate.part_of(*el) else { continue };
@@ -255,8 +262,21 @@ pub fn active_overlap_pick() -> Option<OverlapPick> {
 
 /// Begin interactive target-object picking for `op` on the current overlapping selection, or
 /// execute immediately when 2+ mutually overlapping objects are selected for a symmetric op
-/// (`Combine` / `Intersect`). Returns `true` when target-pick mode was entered.
+/// (`Combine` / `Intersect`). If target-pick mode is already active, switches its operation in
+/// place. Returns `true` when target-pick mode is active afterward.
 pub fn trigger_overlap_op(cx: &mut Cx, state: &AppState, op: ComposeOp) -> bool {
+    let switched = session::with(|s| {
+        if let Some(pick) = &mut s.merge.pick {
+            pick.op = op;
+            true
+        } else {
+            false
+        }
+    });
+    if switched {
+        crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport), ids!(model_ui)]);
+        return true;
+    }
     let Some(ctx) = overlap_context(state) else {
         cancel_overlap_pick(cx);
         return false;
@@ -277,6 +297,7 @@ pub fn trigger_overlap_op(cx: &mut Cx, state: &AppState, op: ComposeOp) -> bool 
             hover: None,
         });
     });
+    crate::ui::redraw(cx, &[ids!(model_ui)]);
     true
 }
 
@@ -286,6 +307,137 @@ pub fn cancel_overlap_pick(cx: &mut Cx) {
     if had {
         crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
     }
+}
+
+/// Next boolean operation in the B-key cycle: Add (Combine) → Subtract → Intersect → Add.
+pub fn next_bool_op(op: ComposeOp) -> ComposeOp {
+    match op {
+        ComposeOp::Combine => ComposeOp::Subtract,
+        ComposeOp::Subtract => ComposeOp::Intersect,
+        ComposeOp::Intersect => ComposeOp::Combine,
+    }
+}
+
+/// Enter boolean mode (`Combine` / Add) for the selected 3D object(s), or cycle through
+/// `Combine` → `Subtract` → `Intersect` → `Combine` when already in boolean mode.
+/// Returns `true` when boolean mode is active afterward.
+pub fn cycle_bool_mode(cx: &mut Cx, state: &AppState) -> bool {
+    if !state.ui.in_mode(PlateMode::Design) || state.slice_blocks_edits() {
+        return false;
+    }
+    let cycling = session::with(|s| {
+        if let Some(pick) = &mut s.merge.pick {
+            pick.op = next_bool_op(pick.op);
+            true
+        } else {
+            false
+        }
+    });
+    if cycling {
+        crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport), ids!(model_ui)]);
+        return true;
+    }
+    let (sources, candidates, pick_from_selected) = if let Some(ctx) = overlap_context_parts(state) {
+        (ctx.selected, ctx.targets, ctx.multi_selected)
+    } else {
+        let mut selected: Vec<String> = Vec::new();
+        for el in &state.scene_state.selection.set {
+            let Some(i) = state.plate.part_of(*el) else { continue };
+            let part = &state.plate.parts[i];
+            if part.hidden || part.insert || part.is_board() {
+                continue;
+            }
+            if !selected.contains(&part.object) {
+                selected.push(part.object.clone());
+            }
+        }
+        if selected.is_empty() {
+            cx.action(ShellAction::Notice {
+                view: NoticeView::Plate,
+                text: "Select a 3D part first, then press B for Boolean (Add / Subtract / Intersect).".into(),
+            });
+            return false;
+        }
+        if selected.len() >= 2 {
+            let cands = selected.clone();
+            (selected, cands, true)
+        } else {
+            let mut others: Vec<String> = Vec::new();
+            for other in &state.plate.parts {
+                if other.hidden || other.insert || other.is_board() {
+                    continue;
+                }
+                if !selected.contains(&other.object) && !others.contains(&other.object) {
+                    others.push(other.object.clone());
+                }
+            }
+            if others.is_empty() {
+                cx.action(ShellAction::Notice {
+                    view: NoticeView::Plate,
+                    text: "Add another 3D part to use Boolean (Add / Subtract / Intersect).".into(),
+                });
+                return false;
+            }
+            (selected, others, false)
+        }
+    };
+    edit(cx, |d| {
+        d.drag = None;
+        d.hover = None;
+        d.pick = Some(OverlapPick {
+            op: ComposeOp::Combine,
+            sources,
+            candidates,
+            pick_from_selected,
+            hover: None,
+        });
+    });
+    crate::ui::redraw(cx, &[ids!(model_ui)]);
+    true
+}
+
+/// Confirm the active boolean pick via Enter when the target is unambiguous (either 2+ objects
+/// are selected together or only one target candidate exists).
+pub fn confirm_overlap_pick(cx: &mut Cx) -> bool {
+    let Some(pick) = active_overlap_pick() else { return false };
+    let objects = if pick.pick_from_selected {
+        if let Some((ref hovered, _)) = pick.hover {
+            let mut list = vec![hovered.clone()];
+            for s in &pick.sources {
+                if *s != *hovered && !list.contains(s) {
+                    list.push(s.clone());
+                }
+            }
+            list
+        } else {
+            pick.sources
+        }
+    } else if pick.candidates.len() == 1 {
+        if pick.op == ComposeOp::Subtract {
+            // Selected object(s) are subtracted FROM the target candidate (`op1 = target, op2.. = selected`).
+            let mut list = vec![pick.candidates[0].clone()];
+            for s in &pick.sources {
+                if !list.contains(s) {
+                    list.push(s.clone());
+                }
+            }
+            list
+        } else {
+            let mut list = pick.sources;
+            if !list.contains(&pick.candidates[0]) {
+                list.push(pick.candidates[0].clone());
+            }
+            list
+        }
+    } else {
+        return false;
+    };
+    cancel_overlap_pick(cx);
+    if objects.len() >= 2 {
+        cx.action(PartAction::Compose { op: pick.op, objects });
+        return true;
+    }
+    false
 }
 
 /// True while dragging a merged seam bevel/chamfer handle in the viewport.
@@ -796,12 +948,26 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                     });
                     return Some(InputResponse { cursor: Some(MouseCursor::Crosshair), ..InputResponse::consumed() });
                 };
-                let mut objects = vec![target.clone()];
-                for s in &pick.sources {
-                    if *s != target && !objects.contains(s) {
-                        objects.push(s.clone());
+                let objects = if pick.pick_from_selected || pick.op == ComposeOp::Subtract {
+                    // For Subtract (1. select cutter -> 2. Subtract -> 3. click target body) and
+                    // multi-selected picks (click the body to keep), the clicked target becomes
+                    // `op1` (kept base) and the selected source object(s) become `op2..` (subtracted).
+                    let mut list = vec![target.clone()];
+                    for s in &pick.sources {
+                        if *s != target && !list.contains(s) {
+                            list.push(s.clone());
+                        }
                     }
-                }
+                    list
+                } else {
+                    // Symmetric ops (Combine / Intersect) from a single selection keep the selected
+                    // source as `op1` (preserving its color) and join/intersect with `target`.
+                    let mut list: Vec<String> = pick.sources.iter().filter(|s| **s != target).cloned().collect();
+                    if !list.contains(&target) {
+                        list.push(target.clone());
+                    }
+                    list
+                };
                 cancel_overlap_pick(cx);
                 if objects.len() >= 2 {
                     cx.action(PartAction::Compose { op: pick.op, objects });
@@ -812,6 +978,12 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
             | ViewportInputKind::KeyDown { key: KeyCode::Escape, .. } => {
                 cancel_overlap_pick(cx);
                 return Some(InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() });
+            }
+            ViewportInputKind::KeyDown { key: KeyCode::ReturnKey | KeyCode::NumpadEnter, .. } => {
+                if confirm_overlap_pick(cx) {
+                    return Some(InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() });
+                }
+                return None;
             }
             ViewportInputKind::HoverOut => {
                 if pick.hover.is_some() {
@@ -1280,5 +1452,58 @@ mod tests {
             // Meanwhile active_seam stays available so the top seam_bar remains usable when nothing is picked.
             assert!(active_seam(&state).is_some(), "active_seam stays available in Shape + {kind:?}");
         }
+    }
+
+    #[test]
+    fn bool_mode_cycles_add_subtract_intersect_and_confirms_with_enter() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cancel_overlap_pick(&mut cx);
+        let mut state = AppState::default();
+        state.ui.enter(Workspace::Design);
+        state.tool = Tool::Select;
+        state.plate.parts.push(make_part(1, "plate/a", [0.0, 0.0, 0.0], [20.0, 20.0, 20.0]));
+        state.plate.parts.push(make_part(2, "plate/b", [10.0, 0.0, 0.0], [30.0, 20.0, 20.0]));
+        state.scene_state.select_only(ElementId(1));
+
+        // 1st press enters bool mode in Add (Combine); subsequent presses cycle Subtract -> Intersect -> Combine.
+        assert!(cycle_bool_mode(&mut cx, &state));
+        assert_eq!(active_overlap_pick().unwrap().op, ComposeOp::Combine);
+        assert!(cycle_bool_mode(&mut cx, &state));
+        assert_eq!(active_overlap_pick().unwrap().op, ComposeOp::Subtract);
+        assert!(cycle_bool_mode(&mut cx, &state));
+        assert_eq!(active_overlap_pick().unwrap().op, ComposeOp::Intersect);
+        assert!(cycle_bool_mode(&mut cx, &state));
+        assert_eq!(active_overlap_pick().unwrap().op, ComposeOp::Combine);
+
+        // Cycle to Subtract and confirm with Enter: selected `plate/a` is subtracted FROM target `plate/b`.
+        assert!(cycle_bool_mode(&mut cx, &state));
+        let acts = cx.capture_actions(|cx| {
+            assert!(confirm_overlap_pick(cx));
+        });
+        assert!(active_overlap_pick().is_none());
+        assert!(acts.iter().any(|a| matches!(
+            a.downcast_ref::<PartAction>(),
+            Some(PartAction::Compose { op: ComposeOp::Subtract, objects })
+                if objects == &vec!["plate/b".to_string(), "plate/a".to_string()]
+        )));
+
+        // Multi-selected overlapping objects also enter cycleable bool mode (not immediate apply).
+        state.scene_state.select_only(ElementId(1));
+        state.scene_state.select_add(ElementId(2));
+        assert!(cycle_bool_mode(&mut cx, &state));
+        let p = active_overlap_pick().unwrap();
+        assert_eq!(p.op, ComposeOp::Combine);
+        assert!(p.pick_from_selected);
+        assert!(cycle_bool_mode(&mut cx, &state));
+        assert_eq!(active_overlap_pick().unwrap().op, ComposeOp::Subtract);
+        assert!(cycle_bool_mode(&mut cx, &state));
+        assert_eq!(active_overlap_pick().unwrap().op, ComposeOp::Intersect);
+        let acts2 = cx.capture_actions(|cx| {
+            assert!(confirm_overlap_pick(cx));
+        });
+        assert!(acts2.iter().any(|a| matches!(
+            a.downcast_ref::<PartAction>(),
+            Some(PartAction::Compose { op: ComposeOp::Intersect, objects }) if objects.len() == 2
+        )));
     }
 }

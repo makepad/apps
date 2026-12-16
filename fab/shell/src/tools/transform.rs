@@ -31,6 +31,7 @@ use crate::api::*;
 use crate::api::PaneId;
 use crate::handle_style::{AXIS_X, AXIS_Y, AXIS_Z, COL_BOX, COL_RADIUS as EXTRUDE, RING, SCALE, COL_HOT as HOT, MOVE_FREE};
 use crate::params::{AreaKind, ObjectBox, ParamAction, PlaceGesture};
+use crate::model::batch::VERTEX_STRIDE;
 use crate::model::state::{part_axes, pose_apply, pose_mul, pose_scale_about, pose_scale_turn, pose_stretch_about, pose_turn_shift, Pose, POSE_IDENTITY};
 use crate::ui::parts::active_part;
 use super::handles::design_overlay_active;
@@ -219,6 +220,8 @@ struct Drag {
     dropped: bool,
     rotate: f64,
     scale: [f64; 3],
+    /// Local extents (mm) along `axes` captured at drag start for balanced-aspect scale snapping.
+    start_size: [f64; 3],
     /// The part's own axes (columns, in the plate's frame): what a scale by axis goes along.
     axes: [[f32; 3]; 3],
     /// The gizmo's centre on screen at the press (it scales about it), and a scale handle's
@@ -773,8 +776,39 @@ pub(crate) fn sketch_scaled(state: &AppState, part: &PlatePart, factors: [f64; 3
     Some(sketch_transformed(state, part, &instance, &name, &make, &delta))
 }
 
+/// Rebuild a `PartAction::SketchMove` from pre-drag splines/make + placement and a new delta pose
+/// (used by post-operation `Tab` numeric adjustments so values never compound).
+pub fn sketch_move_from_base(
+    instance: &str,
+    base_splines: &[SketchSpline],
+    base_make: Option<&(String, SketchMake)>,
+    base_placement: &Pose,
+    delta_pose: &Pose,
+) -> PartAction {
+    let pose = pose_mul(delta_pose, base_placement);
+    if let Some((name, make)) = base_make {
+        if let Some(updated) = region_posed(make, &pose) {
+            return PartAction::SketchMove {
+                instance: instance.to_string(),
+                splines: Vec::new(),
+                remake: Some((name.clone(), updated)),
+            };
+        }
+    }
+    let splines = base_splines.iter().map(|s| spline_posed(s, &pose)).collect();
+    let remake = base_make.and_then(|(name, make)| {
+        let updated = make_posed(make, &pose);
+        (updated != *make).then_some((name.clone(), updated))
+    });
+    PartAction::SketchMove {
+        instance: instance.to_string(),
+        splines,
+        remake,
+    }
+}
+
 /// A turn of `deg` about the printer's X (`axis` 0) or Y (1) through `about`.
-fn pose_tilt(about: Vec3f, axis: u8, deg: f64) -> Pose {
+pub fn pose_tilt(about: Vec3f, axis: u8, deg: f64) -> Pose {
     let (s, c) = (deg.to_radians().sin() as f32, deg.to_radians().cos() as f32);
     let lin: [[f32; 3]; 3] = if axis == 0 { [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]] } else { [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]] };
     let a = [about.x, about.y, about.z];
@@ -825,6 +859,130 @@ pub(crate) fn spline_shown(state: &AppState, s: &SketchSpline) -> Option<SketchS
         .find_map(|p| (state.scene_state.nudge_of(p.element) != POSE_IDENTITY).then(|| matching(p)).flatten())
         .or_else(|| state.plate.parts.iter().find_map(matching))?;
     Some(spline_posed(s, &pose))
+}
+
+/// Magnetic snap band for balanced aspect states (ellipse → circle, rectangle → square,
+/// box → cube, elliptical cylinder/sphere/torus → circular/spherical): ~4% of target, clamped
+/// to `[0.5 mm, 4.0 mm]`. Disabled while `Shift` is held.
+fn balanced_tol(target: f64) -> f64 {
+    (target.abs() * 0.04).clamp(0.5, 4.0)
+}
+
+/// Snap a single-axis scale factor `by_a` toward a balanced state matching another axis's extent
+/// (`start_size[a] * by_a == start_size[other]`), unless `shift` is held. When equal placement
+/// scale (`start_scale[other] / start_scale[a]`) matches the extent ratio within 2% (e.g.
+/// tessellated elliptical cylinders/spheres/cones/tori), snap to exact equal placement scale.
+fn snap_balanced_axis_factor(
+    a: usize,
+    by_a: f64,
+    start_size: [f64; 3],
+    start_scale: [f64; 3],
+    shift: bool,
+) -> f64 {
+    if shift || a >= 3 {
+        return by_a;
+    }
+    let sa = start_size[a];
+    if sa <= 1e-4 {
+        return by_a;
+    }
+    let cur = sa * by_a;
+    let order: [usize; 2] = match a {
+        0 => [1, 2],
+        1 => [0, 2],
+        _ => [0, 1],
+    };
+    let mut best: Option<(f64, f64)> = None;
+    for other in order {
+        let target = start_size[other];
+        if target <= 1e-4 {
+            continue;
+        }
+        let dist = (cur - target).abs();
+        if dist <= balanced_tol(target) {
+            let mut factor = (target / sa).clamp(0.05, 20.0);
+            let k_a = start_scale[a].abs();
+            let k_o = start_scale[other].abs();
+            if k_a > 1e-6 && k_o > 1e-6 {
+                let scale_eq = (k_o / k_a).clamp(0.05, 20.0);
+                if (scale_eq - factor).abs() <= factor * 0.02 {
+                    factor = scale_eq;
+                }
+            }
+            if best.is_none_or(|(bd, _)| dist < bd - 1e-6) {
+                best = Some((dist, factor));
+            }
+        }
+    }
+    best.map_or(by_a, |(_, f)| f)
+}
+
+/// Snap a 2-axis uniform plane scale factor (`ScalePlane(fixed_axis)`) when the two scaled axes
+/// already match each other and approach the 3rd axis (e.g. square-base box → cube).
+fn snap_balanced_plane_factor(
+    fixed_axis: usize,
+    by_pair: f64,
+    start_size: [f64; 3],
+    shift: bool,
+) -> f64 {
+    if shift || fixed_axis >= 3 {
+        return by_pair;
+    }
+    let others: [usize; 2] = match fixed_axis {
+        0 => [1, 2],
+        1 => [0, 2],
+        _ => [0, 1],
+    };
+    let s0 = start_size[others[0]];
+    let s1 = start_size[others[1]];
+    let target = start_size[fixed_axis];
+    if s0 <= 1e-4 || s1 <= 1e-4 || target <= 1e-4 {
+        return by_pair;
+    }
+    if (s0 - s1).abs() > 0.02 * s0.max(s1) {
+        return by_pair;
+    }
+    let avg = 0.5 * (s0 + s1);
+    if (avg * by_pair - target).abs() <= balanced_tol(target) {
+        (target / avg).clamp(0.05, 20.0)
+    } else {
+        by_pair
+    }
+}
+
+/// Measure a part's local extents (mm) along `axes` (applying any active `base` nudge pose),
+/// falling back to `part.size()` when the mesh is unavailable.
+fn part_local_extents(state: &AppState, part: &PlatePart, axes: [[f32; 3]; 3], base: &Pose) -> [f64; 3] {
+    if let Some(el) = part.element.and_then(|id| state.scene.elements.get(id.index())) {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        let mut any = false;
+        let a = axes.map(|ax| [ax[0] as f64, ax[1] as f64, ax[2] as f64]);
+        for &(batch_idx, first_index, index_count) in &el.ranges {
+            let Some(batch) = state.scene.batches.get(batch_idx as usize) else { continue };
+            let start = first_index as usize;
+            let end = (start + index_count as usize).min(batch.indices.len());
+            for &vi in &batch.indices[start..end] {
+                let off = vi as usize * VERTEX_STRIDE;
+                if off + 2 >= batch.vertices.len() {
+                    continue;
+                }
+                let v = vec3(batch.vertices[off], batch.vertices[off + 1], batch.vertices[off + 2]);
+                let p = if *base == POSE_IDENTITY { v } else { pose_apply(base, v) };
+                let q = [p.x as f64 * 1000.0, p.y as f64 * 1000.0, p.z as f64 * 1000.0];
+                for k in 0..3 {
+                    let d = q[0] * a[k][0] + q[1] * a[k][1] + q[2] * a[k][2];
+                    if d < lo[k] { lo[k] = d; }
+                    if d > hi[k] { hi[k] = d; }
+                }
+                any = true;
+            }
+        }
+        if any && lo.iter().all(|v| v.is_finite()) && hi.iter().all(|v| v.is_finite()) {
+            return [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+        }
+    }
+    part.size()
 }
 
 pub(crate) fn mm_to_world(p: [f64; 3]) -> Vec3f {
@@ -2145,6 +2303,7 @@ impl FabPartGizmo {
                         Handle::Scale | Handle::ScaleAxis(_) | Handle::ScalePlane(_) => [Fine::new(1.0); 3],
                         _ => [Fine::new(0.0); 3],
                     };
+                    let face_size = [face.half_uv[0] * 2.0, face.half_uv[1] * 2.0, 0.0];
                     self.settling = None;
                     self.drag = Some(Drag {
                         handle,
@@ -2164,6 +2323,7 @@ impl FabPartGizmo {
                         dropped: false,
                         rotate: 0.0,
                         scale: [1.0; 3],
+                        start_size: face_size,
                         axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
                         centre,
                         along,
@@ -2195,6 +2355,11 @@ impl FabPartGizmo {
                         _ => 0.0,
                     };
                     let axes = b.axes;
+                    let box_size = [
+                        (b.max[0] - b.min[0]).abs(),
+                        (b.max[1] - b.min[1]).abs(),
+                        (b.max[2] - b.min[2]).abs(),
+                    ];
                     self.settling = None;
                     self.drag = Some(Drag {
                         handle,
@@ -2214,6 +2379,7 @@ impl FabPartGizmo {
                         dropped: false,
                         rotate: 0.0,
                         scale: [1.0; 3],
+                        start_size: box_size,
                         axes,
                         centre,
                         along,
@@ -2262,6 +2428,8 @@ impl FabPartGizmo {
                     Handle::ScaleAxis(_) | Handle::ScalePlane(_) => part.scale.map(Fine::new),
                     _ => [Fine::new(part.origin[0]), Fine::new(part.origin[1]), Fine::new(o[2])],
                 };
+                let axes = part_axes(part.turn);
+                let start_size = part_local_extents(state, rest, axes, &base);
                 self.drag = Some(Drag {
                     handle,
                     part: i,
@@ -2280,7 +2448,8 @@ impl FabPartGizmo {
                     dropped: part.dropped,
                     rotate: part.rotate,
                     scale: part.scale,
-                    axes: part_axes(part.turn),
+                    start_size,
+                    axes,
                     centre,
                     along,
                     offset: [0.0; 3],
@@ -2365,7 +2534,8 @@ impl FabPartGizmo {
                         } else {
                             (along(fe.abs) / along(drag.start_screen).max(4.0)).clamp(0.05, 20.0)
                         };
-                        drag.by[a] = drag.fine[a].value(f, mods, SNAP_SCALE).clamp(0.05, 20.0);
+                        let raw_by = drag.fine[a].value(f, mods, SNAP_SCALE).clamp(0.05, 20.0);
+                        drag.by[a] = snap_balanced_axis_factor(a, raw_by, drag.start_size, drag.scale, mods.shift);
                     }
                 }
                 self.drag = Some(drag);
@@ -2450,7 +2620,8 @@ impl FabPartGizmo {
                         let d0 = (drag.start_screen - drag.centre).length().max(4.0);
                         let f = ((fe.abs - drag.centre).length() / d0).clamp(0.05, 20.0);
                         for k in (0..3).filter(|k| *k != a as usize) {
-                            drag.by[k] = drag.fine[k].value(f, mods, SNAP_SCALE).clamp(0.05, 20.0);
+                            let raw_by = drag.fine[k].value(f, mods, SNAP_SCALE).clamp(0.05, 20.0);
+                            drag.by[k] = snap_balanced_plane_factor(a as usize, raw_by, drag.start_size, mods.shift);
                         }
                     }
                     Handle::ScaleAxis(a) => {
@@ -2461,7 +2632,8 @@ impl FabPartGizmo {
                         } else {
                             (along(fe.abs) / along(drag.start_screen).max(4.0)).clamp(0.05, 20.0)
                         };
-                        drag.by[a] = drag.fine[a].value(f, mods, SNAP_SCALE).clamp(0.05, 20.0);
+                        let raw_by = drag.fine[a].value(f, mods, SNAP_SCALE).clamp(0.05, 20.0);
+                        drag.by[a] = snap_balanced_axis_factor(a, raw_by, drag.start_size, drag.scale, mods.shift);
                     }
                 }
                 let g = Self::gesture(&drag);
@@ -2551,14 +2723,15 @@ impl FabPartGizmo {
                         let f = ((fe.abs - drag.centre).length() / d0).clamp(0.05, 20.0);
                         for k in (0..3).filter(|k| *k != a as usize) {
                             let s0 = drag.scale[k].max(1e-6);
-                            drag.by[k] = (drag.fine[k].value(s0 * f, mods, SNAP_SCALE) / s0).clamp(0.05, 20.0);
+                            let raw_by = (drag.fine[k].value(s0 * f, mods, SNAP_SCALE) / s0).clamp(0.05, 20.0);
+                            drag.by[k] = snap_balanced_plane_factor(a as usize, raw_by, drag.start_size, mods.shift);
                         }
                         Some(pose_stretch_about(about, &drag.axes, drag.by.map(|b| b as f32)))
                     }
                     Handle::ScaleAxis(a) => {
                         let a = a as usize;
                         // along the handle's line on screen, against the press's distance along it
-                        // (a key's: the pointer's distance from the middle, as Blender reads it)
+                        // (a key's: the pointer's distance from the middle)
                         let along = |p: DVec2| (p.x - drag.centre.x) * drag.along.x + (p.y - drag.centre.y) * drag.along.y;
                         let f = if self.modal {
                             ((fe.abs - drag.centre).length() / (drag.start_screen - drag.centre).length().max(4.0)).clamp(0.05, 20.0)
@@ -2566,7 +2739,8 @@ impl FabPartGizmo {
                             (along(fe.abs) / along(drag.start_screen).max(4.0)).clamp(0.05, 20.0)
                         };
                         let k = drag.scale[a].max(1e-6);
-                        drag.by[a] = (drag.fine[a].value(k * f, mods, SNAP_SCALE) / k).clamp(0.05, 20.0);
+                        let raw_by = (drag.fine[a].value(k * f, mods, SNAP_SCALE) / k).clamp(0.05, 20.0);
+                        drag.by[a] = snap_balanced_axis_factor(a, raw_by, drag.start_size, drag.scale, mods.shift);
                         Some(pose_stretch_about(about, &drag.axes, drag.by.map(|b| b as f32)))
                     }
                 };
@@ -2598,6 +2772,67 @@ impl FabPartGizmo {
                                 _ => drag.offset != [0.0; 3],
                             };
                             if did {
+                                let names = inputs(&make);
+                                let base_splines: Vec<SketchSpline> = state
+                                    .plate
+                                    .sketches
+                                    .iter()
+                                    .filter(|s| s.instance == instance && names.contains(&s.name.as_str()))
+                                    .cloned()
+                                    .collect();
+                                let anchor_mm = [
+                                    drag.pivot[0] + drag.offset[0],
+                                    drag.pivot[1] + drag.offset[1],
+                                    drag.pivot[2] + drag.offset[2],
+                                ];
+                                let op = match drag.handle {
+                                    Handle::Turn => super::post_op::SketchSolidTransformOp::RotateZ {
+                                        deg: drag.turn,
+                                        pivot: [drag.pivot[0], drag.pivot[1]],
+                                    },
+                                    Handle::Scale | Handle::ScaleAxis(_) | Handle::ScalePlane(_) => {
+                                        let uniform = matches!(drag.handle, Handle::Scale)
+                                            && (drag.by[0] - drag.by[1]).abs() < 1e-4
+                                            && (drag.by[1] - drag.by[2]).abs() < 1e-4;
+                                        let axis_focus = match drag.handle {
+                                            Handle::ScaleAxis(a) => a as usize,
+                                            Handle::ScalePlane(0) => 1,
+                                            _ => 0,
+                                        };
+                                        super::post_op::SketchSolidTransformOp::Scale {
+                                            factor: drag.by,
+                                            uniform,
+                                            axis_focus,
+                                            pivot: [drag.pivot[0], drag.pivot[1]],
+                                        }
+                                    }
+                                    _ => {
+                                        let axis_focus = match drag.handle {
+                                            Handle::MoveY => 1,
+                                            Handle::MoveZ => 2,
+                                            _ => 0,
+                                        };
+                                        super::post_op::SketchSolidTransformOp::Move {
+                                            delta: drag.offset,
+                                            axis_focus,
+                                            allow_z: state.modeling(),
+                                        }
+                                    }
+                                };
+                                if let Some(element) = part.element {
+                                    super::post_op::stage_gesture(super::post_op::GestureHint::SketchSolidTransform {
+                                        instance: instance.clone(),
+                                        object: drag.object.clone(),
+                                        element,
+                                        base_splines,
+                                        base_make: Some((name.clone(), make.clone())),
+                                        base_placement: placement(part),
+                                        op,
+                                        pivot_mm: drag.pivot,
+                                        anchor_mm,
+                                        pane: self.pane,
+                                    });
+                                }
                                 cx.action(sketch_moved(state, part, &instance, &name, &make, &drag));
                             } else {
                                 Self::restore_part(state, &drag);
@@ -2608,6 +2843,7 @@ impl FabPartGizmo {
                     }
                 }
                 let o = drag.origin;
+                let part_el = state.plate.parts.get(drag.part).and_then(|p| p.element);
                 match drag.handle {
                     Handle::MoveX | Handle::MoveY | Handle::MoveZ | Handle::MoveFree | Handle::Ghost | Handle::Extrude => {
                         if drag.offset != [0.0; 3] {
@@ -2616,6 +2852,24 @@ impl FabPartGizmo {
                             } else {
                                 None
                             };
+                            if let Some(element) = part_el {
+                                let axis_focus = match drag.handle {
+                                    Handle::MoveY => 1,
+                                    Handle::MoveZ => 2,
+                                    _ => 0,
+                                };
+                                super::post_op::stage_gesture(super::post_op::GestureHint::PartMove {
+                                    object: drag.object.clone(),
+                                    element,
+                                    base_origin: [o[0], o[1]],
+                                    base_z: z.map(|_| o[2]),
+                                    base_rotate: drag.rotate,
+                                    delta: drag.offset,
+                                    axis_focus,
+                                    anchor_mm: [drag.pivot[0] + drag.offset[0], drag.pivot[1] + drag.offset[1], drag.pivot[2] + drag.offset[2]],
+                                    pane: self.pane,
+                                });
+                            }
                             cx.action(PartAction::Place { object: drag.object, at: [o[0] + drag.offset[0], o[1] + drag.offset[1]], z, rotate: drag.rotate });
                         } else {
                             Self::restore_part(state, &drag);
@@ -2623,6 +2877,17 @@ impl FabPartGizmo {
                     }
                     Handle::Tilt(axis) => {
                         if drag.turn != 0.0 {
+                            if let Some(element) = part_el {
+                                super::post_op::stage_gesture(super::post_op::GestureHint::PartTilt {
+                                    object: drag.object.clone(),
+                                    element,
+                                    axis: axis as usize,
+                                    deg: drag.turn,
+                                    pivot: drag.pivot,
+                                    anchor_mm: drag.pivot,
+                                    pane: self.pane,
+                                });
+                            }
                             cx.action(PartAction::Tilt { object: drag.object, axis, deg: drag.turn, pivot: Some(drag.pivot) });
                         } else {
                             Self::restore_part(state, &drag);
@@ -2642,6 +2907,19 @@ impl FabPartGizmo {
                             let ry = o[1] - drag.pivot[1];
                             let at = [drag.pivot[0] + c * rx - s * ry, drag.pivot[1] + s * rx + c * ry];
                             let z = (state.modeling() && !drag.dropped).then_some(drag.origin[2]);
+                            if let Some(element) = part_el {
+                                super::post_op::stage_gesture(super::post_op::GestureHint::PartRotateZ {
+                                    object: drag.object.clone(),
+                                    element,
+                                    base_origin: [o[0], o[1]],
+                                    base_z: z,
+                                    base_rotate: drag.rotate,
+                                    pivot: [drag.pivot[0], drag.pivot[1]],
+                                    deg: drag.turn,
+                                    anchor_mm: drag.pivot,
+                                    pane: self.pane,
+                                });
+                            }
                             cx.action(PartAction::Place { object: drag.object, at, z, rotate: r });
                         } else {
                             Self::restore_part(state, &drag);
@@ -2649,6 +2927,27 @@ impl FabPartGizmo {
                     }
                     Handle::Scale | Handle::ScaleAxis(_) | Handle::ScalePlane(_) => {
                         if drag.by.iter().any(|b| (b - 1.0).abs() > 1e-4) {
+                            if let Some(element) = part_el {
+                                let uniform = matches!(drag.handle, Handle::Scale)
+                                    && (drag.by[0] - drag.by[1]).abs() < 1e-4
+                                    && (drag.by[1] - drag.by[2]).abs() < 1e-4;
+                                let axis_focus = match drag.handle {
+                                    Handle::ScaleAxis(a) => a as usize,
+                                    Handle::ScalePlane(0) => 1,
+                                    _ => 0,
+                                };
+                                super::post_op::stage_gesture(super::post_op::GestureHint::PartScale {
+                                    object: drag.object.clone(),
+                                    element,
+                                    base_scale: drag.scale,
+                                    factor: drag.by,
+                                    uniform,
+                                    axis_focus,
+                                    pivot_mm: drag.pivot,
+                                    anchor_mm: drag.pivot,
+                                    pane: self.pane,
+                                });
+                            }
                             cx.action(PartAction::Scale { object: drag.object, scale: std::array::from_fn(|k| drag.scale[k] * drag.by[k]) });
                         } else {
                             Self::restore_part(state, &drag);
@@ -3243,5 +3542,26 @@ mod tests {
             tint: Vec::new(),
         }]);
         assert!(FabPartGizmo::wanted(&state).is_none(), "edge pick must not activate face gizmo");
+    }
+
+    #[test]
+    fn balanced_scale_snap_locks_equal_axes_and_shift_deactivates_it() {
+        // Rectangular box (60 x 30 x 20, uniform scale 1): scaling X near 30mm snaps to exact square base (0.5).
+        let snapped = snap_balanced_axis_factor(0, 0.515, [60.0, 30.0, 20.0], [1.0, 1.0, 1.0], false);
+        assert!((snapped - 0.5).abs() < 1e-9, "X should snap to 30/60=0.5, got {snapped}");
+        // Holding Shift disables the balanced-state snap.
+        let free = snap_balanced_axis_factor(0, 0.515, [60.0, 30.0, 20.0], [1.0, 1.0, 1.0], true);
+        assert!((free - 0.515).abs() < 1e-9, "Shift must disable balanced snap, got {free}");
+
+        // Elliptical cylinder (tessellated extents 59.8 x 30.0 x 20.0, scale [1.5, 0.75, 1.0]):
+        // scaling X toward circular snaps to exact equal placement scale (0.75 / 1.5 = 0.5).
+        let cyl = snap_balanced_axis_factor(0, 0.51, [59.8, 30.0, 20.0], [1.5, 0.75, 1.0], false);
+        assert!((cyl - 0.5).abs() < 1e-9, "elliptical cylinder must snap to exact equal scale 0.5, got {cyl}");
+
+        // Square-base box (30 x 30 x 20): scaling XY plane toward 20mm snaps to cube (20/30).
+        let cube = snap_balanced_plane_factor(2, 0.68, [30.0, 30.0, 20.0], false);
+        assert!((cube - (20.0 / 30.0)).abs() < 1e-9, "XY plane scale should snap square base to cube: {cube}");
+        let cube_shift = snap_balanced_plane_factor(2, 0.68, [30.0, 30.0, 20.0], true);
+        assert!((cube_shift - 0.68).abs() < 1e-9, "Shift disables plane balanced snap: {cube_shift}");
     }
 }

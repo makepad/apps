@@ -391,14 +391,53 @@ impl FabPoseTool {
         true
     }
 
-    fn finish_drag(&mut self, cx: &mut Cx) {
+    fn finish_drag(&mut self, cx: &mut Cx, state: &AppState) {
         let Some(drag) = self.drag.take() else { return };
+        let stage_joint = |j: &PoseJointView, val_override: Option<f32>, ball_override: Option<[f32; 3]>| {
+            let anchor_mm = [j.pivot[0] as f64 * 1000.0, j.pivot[1] as f64 * 1000.0, j.pivot[2] as f64 * 1000.0];
+            let kind = if j.kind == PoseJointKind::Ball {
+                let a = ball_override.unwrap_or(j.ball_angles);
+                crate::tools::post_op::PoseGestureKind::Ball {
+                    joint: j.index,
+                    label: j.name.clone(),
+                    angles: [a[0] as f64, a[1] as f64, a[2] as f64],
+                    cone_deg: j.upper.max(5.0) as f64,
+                }
+            } else {
+                let unit = if j.kind == PoseJointKind::Slider { "mm" } else { "°" };
+                let val = val_override.unwrap_or(j.value);
+                crate::tools::post_op::PoseGestureKind::Scalar {
+                    joint: j.index,
+                    label: j.name.clone(),
+                    unit,
+                    value: val as f64,
+                    min: j.lower as f64,
+                    max: j.upper as f64,
+                }
+            };
+            crate::tools::post_op::stage_gesture(crate::tools::post_op::GestureHint::Pose {
+                kind,
+                anchor_mm,
+                pane: self.pane,
+            });
+        };
         match drag {
-            Drag::Ik { .. } => cx.action(PoseAction::IkEnd),
+            Drag::Ik { _element, .. } => {
+                if let Some(j) = state.pose.joints.iter().find(|j| j.child_element == Some(_element)) {
+                    stage_joint(j, None, None);
+                }
+                cx.action(PoseAction::IkEnd);
+            }
             Drag::FkRevolute { joint, last_val, .. } | Drag::FkSlider { joint, last_val, .. } => {
+                if let Some(j) = state.pose.joint(joint) {
+                    stage_joint(j, Some(last_val), None);
+                }
                 cx.action(PoseAction::SetJoint { joint, value: last_val, preview: false });
             }
             Drag::FkBall { joint, last_angles, .. } => {
+                if let Some(j) = state.pose.joint(joint) {
+                    stage_joint(j, None, Some(last_angles));
+                }
                 cx.action(PoseAction::SetBall { joint, angles: last_angles, preview: false });
             }
         }
@@ -422,7 +461,7 @@ impl Widget for FabPoseTool {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         let Some(state) = scope.data.get::<AppState>() else { return };
         if !active(state) || matches!(event, Event::WindowLostFocus(_) | Event::Pause | Event::Background) {
-            self.finish_drag(cx);
+            self.finish_drag(cx, state);
             self.hover_joint = None;
             self.hover_element = None;
             return;
@@ -631,7 +670,7 @@ impl Widget for FabPoseTool {
                 }
             }
             Hit::FingerUp(_) if self.drag.is_some() => {
-                self.finish_drag(cx);
+                self.finish_drag(cx, state);
             }
             _ => {}
         }

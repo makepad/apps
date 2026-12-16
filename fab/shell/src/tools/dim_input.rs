@@ -7,59 +7,72 @@
 //! nudge the focused value, `Enter` commits with exact values, and `Escape` exits textual input.
 
 use makepad_widgets_core::*;
+use std::borrow::Cow;
 
-/// One editable numeric dimension field shown dynamically beside a primitive or sketch object.
+/// One editable numeric dimension field shown dynamically beside a primitive, sketch, or edited object.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DimField {
-    pub label: &'static str,
+    pub label: Cow<'static, str>,
     pub unit: &'static str,
     pub value: f64,
     pub min: f64,
     pub max: f64,
     pub integer: bool,
+    pub precision: u8,
+    pub nudge_step: f64,
     pub text: String,
     pub edited: bool,
 }
 
 impl DimField {
-    pub fn mm(label: &'static str, value: f64, min: f64, max: f64) -> Self {
-        let v = round1(value.clamp(min, max));
+    pub fn mm(label: impl Into<Cow<'static, str>>, value: f64, min: f64, max: f64) -> Self {
+        Self::unit(label, "mm", value, min, max, 1, 1.0)
+    }
+
+    pub fn deg(label: impl Into<Cow<'static, str>>, value: f64, min: f64, max: f64) -> Self {
+        Self::unit(label, "°", value, min, max, 1, 1.0)
+    }
+
+    pub fn factor(label: impl Into<Cow<'static, str>>, value: f64, min: f64, max: f64) -> Self {
+        Self::unit(label, "×", value, min, max, 2, 0.1)
+    }
+
+    pub fn unit(
+        label: impl Into<Cow<'static, str>>,
+        unit: &'static str,
+        value: f64,
+        min: f64,
+        max: f64,
+        precision: u8,
+        nudge_step: f64,
+    ) -> Self {
+        let v = round_prec(value.clamp(min, max), precision);
         Self {
-            label,
-            unit: "mm",
+            label: label.into(),
+            unit,
             value: v,
             min,
             max,
-            integer: false,
-            text: format_value(v, false),
+            integer: precision == 0,
+            precision,
+            nudge_step,
+            text: format_value_prec(v, precision),
             edited: false,
         }
     }
 
-    pub fn deg(label: &'static str, value: f64, min: f64, max: f64) -> Self {
-        let v = round1(value.clamp(min, max));
-        Self {
-            label,
-            unit: "°",
-            value: v,
-            min,
-            max,
-            integer: false,
-            text: format_value(v, false),
-            edited: false,
-        }
-    }
-
-    pub fn count(label: &'static str, value: u32, min: u32, max: u32) -> Self {
+    pub fn count(label: impl Into<Cow<'static, str>>, value: u32, min: u32, max: u32) -> Self {
         let v = (value.clamp(min, max)) as f64;
         Self {
-            label,
+            label: label.into(),
             unit: "",
             value: v,
             min: min as f64,
             max: max as f64,
             integer: true,
-            text: format_value(v, true),
+            precision: 0,
+            nudge_step: 1.0,
+            text: format_value_prec(v, 0),
             edited: false,
         }
     }
@@ -89,7 +102,7 @@ impl DimField {
     /// Commit any valid typed expression and normalize `self.text` to match `self.value`.
     pub fn normalize(&mut self) {
         let _ = self.sync_from_text();
-        self.text = format_value(self.value, self.integer);
+        self.text = format_value_prec(self.value, self.precision);
     }
 }
 
@@ -109,6 +122,30 @@ impl DimInput {
             focus: 0,
             replace_on_type: true,
         }
+    }
+
+    pub fn with_focus(fields: Vec<DimField>, focus: usize) -> Self {
+        let focus = if fields.is_empty() { 0 } else { focus.min(fields.len() - 1) };
+        Self {
+            fields,
+            focus,
+            replace_on_type: true,
+        }
+    }
+
+    pub fn values(&self) -> Vec<f64> {
+        self.fields.iter().map(|f| f.value).collect()
+    }
+
+    pub fn focus_index(&mut self, index: usize) {
+        if index >= self.fields.len() {
+            return;
+        }
+        if let Some(cur) = self.fields.get_mut(self.focus) {
+            cur.normalize();
+        }
+        self.focus = index;
+        self.replace_on_type = true;
     }
 
     pub fn value(&self, index: usize) -> f64 {
@@ -232,19 +269,20 @@ impl DimInput {
     /// Step the focused field up or down with arrow keys.
     pub fn nudge(&mut self, sign: f64, mods: KeyModifiers) -> bool {
         let Some(field) = self.fields.get_mut(self.focus) else { return false };
+        let base = field.nudge_step.max(1e-6);
         let step = if field.integer {
             1.0
         } else if mods.shift {
-            0.1
+            base * 0.1
         } else if mods.alt {
-            5.0
+            base * 5.0
         } else {
-            1.0
+            base
         };
         let next = (field.value + sign * step).clamp(field.min, field.max);
-        let next = if field.integer { next.round() } else { round1(next) };
+        let next = if field.integer { next.round() } else { round_prec(next, field.precision) };
         field.value = next;
-        field.text = format_value(next, field.integer);
+        field.text = format_value_prec(next, field.precision);
         field.edited = true;
         self.replace_on_type = false;
         true
@@ -255,7 +293,7 @@ impl DimInput {
 #[derive(Clone, Debug)]
 pub struct DimPill {
     pub anchor: DVec2,
-    pub label: &'static str,
+    pub label: Cow<'static, str>,
     pub text: String,
     pub unit: &'static str,
     pub active: bool,
@@ -264,19 +302,29 @@ pub struct DimPill {
 }
 
 pub fn round1(v: f64) -> f64 {
-    let r = (v * 10.0).round() / 10.0;
+    round_prec(v, 1)
+}
+
+pub fn round_prec(v: f64, precision: u8) -> f64 {
+    let scale = 10.0_f64.powi(precision as i32);
+    let r = (v * scale).round() / scale;
     if r.abs() < 1e-9 { 0.0 } else { r }
 }
 
 pub fn format_value(v: f64, integer: bool) -> String {
-    if integer {
+    format_value_prec(v, if integer { 0 } else { 1 })
+}
+
+pub fn format_value_prec(v: f64, precision: u8) -> String {
+    if precision == 0 {
         format!("{}", v.round() as i64)
     } else {
-        let r = round1(v);
+        let r = round_prec(v, precision);
         if (r - r.round()).abs() < 1e-6 {
             format!("{}", r.round() as i64)
         } else {
-            format!("{r:.1}")
+            let s = format!("{r:.*}", precision as usize);
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
         }
     }
 }

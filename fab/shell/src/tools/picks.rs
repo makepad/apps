@@ -72,7 +72,7 @@ pub enum PickKind {
 }
 
 impl PickKind {
-    pub const ALL: [PickKind; 6] = [PickKind::Any, PickKind::Face, PickKind::Edge, PickKind::Vertex, PickKind::Feature, PickKind::Body];
+    pub const ALL: [PickKind; 6] = [PickKind::Vertex, PickKind::Edge, PickKind::Face, PickKind::Feature, PickKind::Body, PickKind::Any];
 
     /// As the worker takes it.
     pub fn name(self) -> &'static str {
@@ -142,7 +142,6 @@ pub const PICK_COMMANDS: &[PickCommand] = &[
     PickCommand { command: "round", label: "Round", slot: 2, kinds: &["edge", "chain", "vertex", "crease", "edges"], strip: true },
     PickCommand { command: "chamfer", label: "Chamfer", slot: 3, kinds: &["edge", "chain", "vertex"], strip: true },
     PickCommand { command: "pull", label: "Pull", slot: 1, kinds: &["face"], strip: true },
-    PickCommand { command: "hole", label: "Hole", slot: 6, kinds: &["face"], strip: true },
     PickCommand { command: "shell", label: "Shell", slot: 5, kinds: &["face"], strip: true },
     PickCommand { command: "insert selector", label: "Insert Selector", slot: 4, kinds: &[], strip: false },
 ];
@@ -632,6 +631,110 @@ pub fn on_plate(state: &AppState, object: &str, p: V3) -> Option<V3> {
     on_plate_for(state, object, None, p)
 }
 
+/// Returns whether a projected corner vertex `plate_m` (meters) at screen point `sp` is visible
+/// (not occluded behind another front-facing surface of the scene).
+pub fn vertex_visible(state: &AppState, pane: PaneId, proj: &ViewProjector, plate_m: Vec3f, sp: DVec2) -> bool {
+    let vis_ray = proj.ray(sp);
+    let t_v = (plate_m - vis_ray.origin).dot(vis_ray.dir);
+    if t_v <= 0.0 {
+        return false;
+    }
+    if state.scene.is_empty() {
+        return true;
+    }
+    let visible = |id: ElementId| state.is_visible(id) && !state.plate.is_context(id) && !state.case_hidden_in(pane, id);
+    !state
+        .scene
+        .bvh
+        .raycast(&state.scene.batches, &vis_ray, &visible)
+        .is_some_and(|h| h.t < t_v - 0.0015)
+}
+
+/// If `pos` is within `radius_px` of a visible, unoccluded exact-part corner vertex dot, returns
+/// the owning part's `ElementId`. Used so clicking the outer silhouette half of a vertex dot does
+/// not clear selection before the worker resolves the off-mesh vertex ray pick.
+pub fn vertex_dot_at(state: &AppState, pane: PaneId, proj: &ViewProjector, pos: DVec2, radius_px: f64) -> Option<ElementId> {
+    let has_sel = !state.scene_state.selection.set.is_empty();
+    let mut best: Option<(f64, ElementId)> = None;
+    for part in &state.plate.parts {
+        if part.hidden || part.insert || part.engine != PartEngine::Exact {
+            continue;
+        }
+        let Some(el) = part.element else { continue };
+        if has_sel && !state.scene_state.selection.contains(el) {
+            continue;
+        }
+        let Some(topo) = &part.sub_topology else { continue };
+        for &v in &topo.vertices {
+            let Some(plate_mm) = on_plate(state, &part.object, v) else { continue };
+            let plate_m = vec3(plate_mm[0] as f32 * 0.001, plate_mm[1] as f32 * 0.001, plate_mm[2] as f32 * 0.001);
+            let Some(sp) = proj.project(plate_m) else { continue };
+            let dist = (sp - pos).length();
+            if dist > radius_px {
+                continue;
+            }
+            if best.is_some_and(|(d, _)| dist >= d) {
+                continue;
+            }
+            if !vertex_visible(state, pane, proj, plate_m, sp) {
+                continue;
+            }
+            best = Some((dist, el));
+        }
+    }
+    best.map(|(_, el)| el)
+}
+
+/// If `pos` is within `radius_px` of a visible, unoccluded sharp edge of an exact part, returns
+/// the owning part's `ElementId`. Used so hovering/clicking the outer silhouette half of an outer
+/// edge does not drop hover or clear selection before the worker resolves the off-mesh edge ray.
+pub fn edge_near_at(state: &AppState, pane: PaneId, proj: &ViewProjector, pos: DVec2, radius_px: f64) -> Option<ElementId> {
+    let has_sel = !state.scene_state.selection.set.is_empty();
+    let mut best: Option<(f64, ElementId)> = None;
+    for part in &state.plate.parts {
+        if part.hidden || part.insert || part.engine != PartEngine::Exact {
+            continue;
+        }
+        let Some(el) = part.element else { continue };
+        if has_sel && !state.scene_state.selection.contains(el) {
+            continue;
+        }
+        let Some(topo) = &part.sub_topology else { continue };
+        for poly in &topo.edges {
+            if poly.len() < 2 {
+                continue;
+            }
+            let mut prev: Option<(DVec2, Vec3f)> = None;
+            for &pt in poly {
+                let Some(plate_mm) = on_plate(state, &part.object, pt) else {
+                    prev = None;
+                    continue;
+                };
+                let plate_m = vec3(plate_mm[0] as f32 * 0.001, plate_mm[1] as f32 * 0.001, plate_mm[2] as f32 * 0.001);
+                let Some(sp) = proj.project(plate_m) else {
+                    prev = None;
+                    continue;
+                };
+                if let Some((a2, a3)) = prev {
+                    let ab = sp - a2;
+                    let len2 = ab.x * ab.x + ab.y * ab.y;
+                    let t = if len2 > 1e-9 { (((pos.x - a2.x) * ab.x + (pos.y - a2.y) * ab.y) / len2).clamp(0.0, 1.0) } else { 0.0 };
+                    let q2 = dvec2(a2.x + ab.x * t, a2.y + ab.y * t);
+                    let dist = (q2 - pos).length();
+                    if dist <= radius_px && best.is_none_or(|(d, _)| dist < d) {
+                        let q3 = a3 + (plate_m - a3) * (t as f32);
+                        if vertex_visible(state, pane, proj, q3, q2) {
+                            best = Some((dist, el));
+                        }
+                    }
+                }
+                prev = Some((sp, plate_m));
+            }
+        }
+    }
+    best.map(|(_, el)| el)
+}
+
 fn xf(m: &[[f64; 4]; 3], p: V3) -> V3 {
     std::array::from_fn(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3])
 }
@@ -672,20 +775,20 @@ mod tests {
         assert_eq!(slots(&edge), [(2, "round"), (3, "chamfer"), (4, "insert selector")],
             "an exact edge offers both edge commands and Insert Selector in their fixed slots");
         let face = menu_items(&[pick("face")], Some(&repeat));
-        assert_eq!(slots(&face), [(1, "pull"), (4, "insert selector"), (5, "shell"), (6, "hole")],
-            "a face offers the three face commands and Insert Selector, excluding an edge repeat");
+        assert_eq!(slots(&face), [(1, "pull"), (4, "insert selector"), (5, "shell")],
+            "a face offers Pull, Shell and Insert Selector, excluding an edge repeat");
         let repeated = menu_items(&[pick("edge")], Some(&repeat));
         let north = repeated.iter().find(|item| item.slot == 0).expect("a compatible repeat occupies north");
         assert_eq!((north.command, north.label.as_str(), north.words.as_str()),
             ("repeat last", "Repeat Round 2 mm", "Repeat Round 2 mm on the picks"),
             "Repeat names the last operation and value on the pill and chip");
-        assert_eq!(face.iter().find(|item| item.slot == 6).unwrap().words, "Drill a Hole at the Picked Face", "the Hole chip uses its full palette label");
+        assert_eq!(face.iter().find(|item| item.slot == 5).unwrap().words, "Shell, Open at the Picked Faces", "the Shell chip uses its full palette label");
         assert!(menu_items(&[], Some(&repeat)).is_empty(), "even Insert Selector needs a pick");
 
         let mixed = [pick("edge"), pick("face")];
         let view = Rect { pos: dvec2(20.0, 35.0), size: dvec2(1200.0, 800.0) };
         let strip: Vec<_> = commands(view, &mixed).into_iter().map(|(_, _, command)| command).collect();
-        assert_eq!(strip, ["round", "chamfer", "pull", "hole", "shell"], "mixed picks keep the five strip commands in their original order");
+        assert_eq!(strip, ["round", "chamfer", "pull", "shell"], "mixed picks keep the four strip commands in their order");
         let items = menu_items(&mixed, Some(&repeat));
         let at = view.center();
         let layout = menu_layout(view, at, &items);
@@ -746,8 +849,8 @@ mod tests {
         assert_eq!(menu_hot(&menu, &layout, at + dvec2(10.0, 0.0)), None, "the dead radius leaves the ring idle");
         assert_eq!(menu_hot(&menu, &layout, at + dvec2(40.0, 0.0)), Some(2), "a 40 pt east stroke selects Round");
         assert_eq!(menu_hot(&menu, &layout, at + dvec2(-DIAGONAL, -DIAGONAL) * 40.0), None, "a 40 pt north-west stroke leaves the empty slot idle");
-        let hole = layout.pills.iter().find(|p| p.0 == 6).unwrap().1;
-        assert_eq!(menu_hot(&menu, &layout, hole.center()), Some(6), "pointing at the Hole pill selects Hole");
+        let shell = layout.pills.iter().find(|p| p.0 == 5).unwrap().1;
+        assert_eq!(menu_hot(&menu, &layout, shell.center()), Some(5), "pointing at the Shell pill selects Shell");
         menu.at = right_press;
         let chamfer = right.pills.iter().find(|p| p.0 == 3).unwrap().1;
         assert_eq!(menu_hot(&menu, &right, chamfer.center()), Some(3), "a shifted pill takes precedence over the sector from the press");

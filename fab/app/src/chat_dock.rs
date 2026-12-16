@@ -160,6 +160,8 @@ pub enum ChatOut {
     Propose { app: String, tool: String, prefill: String },
     Say(String),
     SayTracked { receipt: u64, words: String },
+    /// Send a tracked prompt directly to the resident AI engine without popping open the AI tab.
+    SayTrackedQuiet { receipt: u64, words: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +198,12 @@ impl ChatOutbox {
     pub fn say_tracked(&mut self, words: String) -> u64 {
         let receipt = NEXT_RECEIPT.fetch_add(1, Ordering::Relaxed);
         self.0.push(ChatOut::SayTracked { receipt, words });
+        receipt
+    }
+
+    pub fn say_tracked_quiet(&mut self, words: String) -> u64 {
+        let receipt = NEXT_RECEIPT.fetch_add(1, Ordering::Relaxed);
+        self.0.push(ChatOut::SayTrackedQuiet { receipt, words });
         receipt
     }
 
@@ -834,6 +842,14 @@ fn drain_outbox<H: ChatHost>(host: &mut H, cx: &mut Cx, panel: &WidgetRef) {
             }
             ChatOut::SayTracked { receipt, words } => {
                 set_open(host, cx, true);
+                let sent = panel.borrow_mut::<AiChatPanel>().map(|mut chat| chat.send_exact(cx, &words));
+                match sent.unwrap_or(Err("No AI model is connected")) {
+                    Ok(line) => host.chat_dock().tracked.push(Tracked { line, receipt, queued: false }),
+                    Err(why) => host.chat_said(cx, receipt, ChatSaid::Refused(why)),
+                }
+            }
+            ChatOut::SayTrackedQuiet { receipt, words } => {
+                let _ = retarget(host, cx);
                 let sent = panel.borrow_mut::<AiChatPanel>().map(|mut chat| chat.send_exact(cx, &words));
                 match sent.unwrap_or(Err("No AI model is connected")) {
                     Ok(line) => host.chat_dock().tracked.push(Tracked { line, receipt, queued: false }),

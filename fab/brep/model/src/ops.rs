@@ -3191,4 +3191,101 @@ mod seam_blend_tests {
             .join()
             .unwrap();
     }
+
+    #[test]
+    fn ellipse_and_circle_extrude_top_bevel_fast_and_watertight() {
+        use makepad_csg_cad::{Seg, Shape, Sketch};
+        std::thread::Builder::new()
+            .stack_size(crate::guard::stack_size())
+            .spawn(|| {
+                let frame = Frame { origin: [0.0, 0.0, 0.0], u: [1.0, 0.0, 0.0], v: [0.0, 0.0, -1.0] };
+                let (rx, ry) = (98.45, 50.0);
+                let tau = std::f64::consts::TAU;
+                let pts12: Vec<[f64; 2]> = (0..12)
+                    .map(|i| {
+                        let a = i as f64 / 12.0 * tau;
+                        [rx * a.cos(), ry * a.sin()]
+                    })
+                    .collect();
+                let mut seg_pts = pts12[1..].to_vec();
+                seg_pts.push(pts12[0]);
+                let sk_ellipse12 = Sketch::new(vec![Shape::Path {
+                    start: pts12[0],
+                    segs: vec![Seg::Spline(seg_pts)],
+                }]);
+                let sk_circle = Sketch::new(vec![Shape::Circle { center: [0.0, 0.0], r: 70.0 }]);
+
+                let assert_watertight = |label: &str, tm: &crate::tess::TessMesh| {
+                    let mut dir = std::collections::HashMap::<(u32, u32), i32>::new();
+                    for tri in &tm.mesh.triangles {
+                        for (a, c) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                            if a < c {
+                                *dir.entry((a, c)).or_default() += 1;
+                            } else {
+                                *dir.entry((c, a)).or_default() -= 1;
+                            }
+                        }
+                    }
+                    let open = dir.values().filter(|&&v| v != 0).count();
+                    assert_eq!(open, 0, "{label}: expected watertight mesh, got {open} open edges");
+                };
+
+                for (name, sk) in [("ellipse_12pt_spline", &sk_ellipse12), ("exact_circle", &sk_circle)] {
+                    for mode in [Modelling::Fast, Modelling::Exact] {
+                        let mut k = new_kernel(mode);
+                        let mut base = extrude(&mut k, sk, &frame, [0.0, 1.0, 0.0], 100.0).unwrap();
+                        let (base_vol, _) = crate::query::volume_area(&k, &mut base, 1e-4).unwrap();
+                        let top_edges: Vec<_> = query::edges(&k, &mut base)
+                            .unwrap()
+                            .into_iter()
+                            .filter(|e| !e.smooth && e.points.iter().all(|p| p[1] > 95.0))
+                            .map(|e| e.id)
+                            .collect();
+                        assert_eq!(top_edges.len(), 1, "{name} {mode:?}: expected 1 closed top rim edge");
+
+                        for (is_ch, sz) in [(false, 5.0), (true, 5.0), (false, 15.0), (true, 15.0)] {
+                            let label = format!("{name} {mode:?} {} {sz}mm", if is_ch { "chamfer" } else { "fillet" });
+                            let mut b = p3::brep_copy(&mut k, &base).unwrap();
+                            let mapped = map_edges_by_index(&base, &b, &top_edges);
+                            if is_ch {
+                                chamfer(&mut k, &mut b, &mapped, sz).unwrap_or_else(|e| panic!("{label} failed: {e}"));
+                            } else {
+                                fillet(&mut k, &mut b, &mapped, sz).unwrap_or_else(|e| panic!("{label} failed: {e}"));
+                            }
+                            check_solid(&b, &label).unwrap_or_else(|e| panic!("{label} invalid solid: {e}"));
+                            let (vol, _) = crate::query::volume_area(&k, &mut b, 1e-4).unwrap();
+                            assert!(vol < base_vol - 100.0, "{label}: expected volume trim, base={base_vol} now={vol}");
+                            let tm = crate::tess::tessellate(&k, &mut b, &crate::tess::TessOptions::default())
+                                .unwrap_or_else(|e| panic!("{label} tess failed: {e}"));
+                            assert_watertight(&label, &tm);
+
+                            // Verify closed-form wall-plane net compactness and Exact-mode recertification on ellipse chamfers & fillets.
+                            if name == "ellipse_12pt_spline" {
+                                let exact_k = new_kernel(Modelling::Exact);
+                                let mut found_pb = false;
+                                for &f in b.face_list() {
+                                    if let Ok(Some(s)) = makepad_csg_brep::topology::face::p2::surface(&b, f) {
+                                        if let makepad_csg_brep::surface::surface::SurfaceKind::ProceduralBlend(pb) = s.kind() {
+                                            found_pb = true;
+                                            let c = pb.net().canonical().unwrap();
+                                            assert!(
+                                                c.control_points.len() < 600,
+                                                "{label}: expected compact closed-form wall-plane net (<600 cps), got {}",
+                                                c.control_points.len()
+                                            );
+                                            pb.recertify(&exact_k)
+                                                .unwrap_or_else(|e| panic!("{label}: recertify failed: {e}"));
+                                        }
+                                    }
+                                }
+                                assert!(found_pb, "{label}: expected ProceduralBlend face");
+                            }
+                        }
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }

@@ -198,7 +198,10 @@ pub struct SketchDraft {
     pub shift_held: bool,
     pub alt_held: bool,
     pub ctrl_held: bool,
-    /// Live Ctrl-hover preview for inserting a vertex on a spline segment.
+    /// Contextual toolbar toggle: clicking any spline segment inserts a new control vertex
+    /// without needing to hold Ctrl.
+    pub insert_vertex_mode: bool,
+    /// Live Ctrl-hover or insert-vertex-mode preview for inserting a vertex on a spline segment.
     pub hover_insert: Option<InsertPreview>,
     pub snapped: Option<Snapped>,
     pub grab_by: Option<[f64; 3]>,
@@ -298,6 +301,8 @@ pub struct ActiveGrip {
     pub start_screen: DVec2,
     pub px_per_mm: f64,
     pub start_h_offset: f64,
+    /// True while Shift is held (deactivates magnetic snap to balanced square/circle states).
+    pub shift: bool,
 }
 
 /// A 2D spline draped onto an irregular 3D object's surface via BVH raycasting (plate mm).
@@ -673,6 +678,29 @@ pub fn set_alt_held(cx: &mut Cx, held: bool) -> bool {
     changed
 }
 
+/// Whether the spline contextual toolbar's "Insert vertex" mode toggle is active.
+pub fn insert_vertex_mode() -> bool {
+    session::with(|s| s.sketch.insert_vertex_mode)
+}
+
+/// Toggle or set the spline contextual toolbar's "Insert vertex" mode.
+pub fn set_insert_vertex_mode(cx: &mut Cx, on: bool) -> bool {
+    let changed = session::with(|s| {
+        if s.sketch.insert_vertex_mode == on {
+            return false;
+        }
+        s.sketch.insert_vertex_mode = on;
+        if !on && !s.sketch.ctrl_held {
+            s.sketch.hover_insert = None;
+        }
+        true
+    });
+    if changed {
+        crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+    }
+    changed
+}
+
 /// Update the live Ctrl-held modifier state used to show Ctrl+click spline vertex insertion preview.
 pub fn set_ctrl_held(cx: &mut Cx, held: bool) -> bool {
     let changed = session::with(|s| {
@@ -680,7 +708,7 @@ pub fn set_ctrl_held(cx: &mut Cx, held: bool) -> bool {
             return false;
         }
         s.sketch.ctrl_held = held;
-        if !held {
+        if !held && !s.sketch.insert_vertex_mode {
             s.sketch.hover_insert = None;
         }
         true
@@ -1945,7 +1973,7 @@ pub fn selected_part_extrusion(state: &AppState) -> Option<(std::borrow::Cow<'_,
     if crate::ui::test_prints::picked(state).is_some()
         || state.steps.marker.is_some()
         || state.params.command.is_some()
-        || (crate::tools::picks::active(state) && !state.picks.list.is_empty())
+        || (crate::tools::picks::active(state) && state.picks.filter != crate::tools::picks::PickKind::Feature)
         || !editing(state)
         || state.tool != Tool::Select
         || !matches!(state.ui.gizmo, GizmoMode::Off | GizmoMode::Shape)
@@ -3873,7 +3901,7 @@ impl Default for SketchDraft {
             anchor: None, sketch: None,
             selected: Vec::new(), picked: None, picked_points: Vec::new(), change: None, grip: None, lift: None,
             fills: Vec::new(), selected_regions: Vec::new(), selected_segments: Vec::new(), selected_end: None,
-            hover_region: None, hover_segment: None, snap: true, shift_held: false, alt_held: false, ctrl_held: false, hover_insert: None, snapped: None, grab_by: None, hover_widget: None,
+            hover_region: None, hover_segment: None, snap: true, shift_held: false, alt_held: false, ctrl_held: false, insert_vertex_mode: false, hover_insert: None, snapped: None, grab_by: None, hover_widget: None,
             hover_close: false, hover_surface: None, draw_plane: None, draw_z: None,
             draw_on_surface: false, draw_surface_target: None, surface_hosts: std::collections::HashMap::new(),
             draw_label: "Floor", secondary_down: None,
@@ -3937,6 +3965,7 @@ pub fn clear_selection(cx: &mut Cx) {
             || d.offset_op.is_some()
             || d.bridge_op.is_some()
             || d.edge_loop_op.is_some()
+            || d.insert_vertex_mode
             || wall_dim;
         if had {
             d.selected.clear();
@@ -3945,6 +3974,8 @@ pub fn clear_selection(cx: &mut Cx) {
             d.offset_op = None;
             d.bridge_op = None;
             d.edge_loop_op = None;
+            d.insert_vertex_mode = false;
+            d.hover_insert = None;
             d.selected_segments.clear();
             d.selected_end = None;
             d.picked = None;
@@ -4236,9 +4267,23 @@ pub fn spiral_height_grip_screen(
     Some((base_sc, top_sc, handle_sc))
 }
 
+/// Magnetic snap band for balanced aspect states (ellipse → circle, rectangle → square,
+/// stretched polygon → regular polygon, coil → cylindrical): ~4% of target, clamped `[0.5, 4.0] mm`.
+fn balanced_tol(target: f64) -> f64 {
+    (target.abs() * 0.04).clamp(0.5, 4.0)
+}
+
+/// `shape` with handle `grip` moved to `to` (plate mm on its plane), snapping to balanced
+/// aspect states (square / circle / regular polygon / cylindrical coil).
+pub fn gripped(shape: &SketchShape, grip: Grip, to: [f64; 2]) -> SketchShape {
+    gripped_ex(shape, grip, to, false)
+}
+
 /// `shape` with handle `grip` moved to `to` (plate mm on its plane): a corner opposite the fixed
 /// one, the rounding along the top edge, a radius from the middle, or an arc's start/end angle.
-pub fn gripped(shape: &SketchShape, grip: Grip, to: [f64; 2]) -> SketchShape {
+/// When `!shift`, scaling shapes with balanced states snaps to square (`w == h`) / circle (`rx == ry`);
+/// holding Shift (`shift == true`) deactivates that snap behavior.
+pub fn gripped_ex(shape: &SketchShape, grip: Grip, to: [f64; 2], shift: bool) -> SketchShape {
     let (s, c) = shape.turn.to_radians().sin_cos();
     let local = |p: [f64; 2]| {
         let (x, y) = (p[0] - shape.center[0], p[1] - shape.center[1]);
@@ -4252,8 +4297,18 @@ pub fn gripped(shape: &SketchShape, grip: Grip, to: [f64; 2]) -> SketchShape {
             let (hw, hh) = (shape.size[0].abs() * 0.5, shape.size[1].abs() * 0.5);
             let corners = [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]];
             let fixed = corners[(i as usize + 2) % 4];
-            let mid = [(fixed[0] + l[0]) * 0.5, (fixed[1] + l[1]) * 0.5];
-            out.size = [(l[0] - fixed[0]).abs().max(0.5), (l[1] - fixed[1]).abs().max(0.5)];
+            let mut w = (l[0] - fixed[0]).abs().max(0.5);
+            let mut h = (l[1] - fixed[1]).abs().max(0.5);
+            let avg = 0.5 * (w + h);
+            if !shift && (w - h).abs() <= balanced_tol(avg) {
+                w = avg;
+                h = avg;
+            }
+            let sx = if l[0] >= fixed[0] { 1.0 } else { -1.0 };
+            let sy = if l[1] >= fixed[1] { 1.0 } else { -1.0 };
+            let corner = [fixed[0] + sx * w, fixed[1] + sy * h];
+            let mid = [(fixed[0] + corner[0]) * 0.5, (fixed[1] + corner[1]) * 0.5];
+            out.size = [w, h];
             out.center = place(mid);
             out.corner = out.corner.min(out.size[0].min(out.size[1]) * 0.5);
         }
@@ -4263,7 +4318,13 @@ pub fn gripped(shape: &SketchShape, grip: Grip, to: [f64; 2]) -> SketchShape {
         }
         Grip::Radius => {
             if matches!(shape.kind, ShapeKind::Circle | ShapeKind::Polygon) && !shape.is_circular() {
-                out.size[1] = l[1].abs().max(0.5);
+                let rx = shape.size[0].abs().max(0.5);
+                let ry = l[1].abs().max(0.5);
+                if !shift && (ry - rx).abs() <= balanced_tol(rx) {
+                    out.size = [rx, 0.0];
+                } else {
+                    out.size[1] = ry;
+                }
             } else {
                 let r = l[0].hypot(l[1]).max(0.5);
                 out.size[0] = r;
@@ -4281,15 +4342,23 @@ pub fn gripped(shape: &SketchShape, grip: Grip, to: [f64; 2]) -> SketchShape {
             }
         }
         Grip::RadiusX => {
-            let (rx_old, ry_old) = shape.radii();
-            let _ = rx_old;
-            out.size = [l[0].abs().max(0.5), ry_old];
+            let (_, ry_old) = shape.radii();
+            let rx = l[0].abs().max(0.5);
+            if !shift && (rx - ry_old).abs() <= balanced_tol(ry_old) {
+                out.size = [ry_old, 0.0];
+            } else {
+                out.size = [rx, ry_old];
+            }
         }
         Grip::Inner => {
             if shape.kind == ShapeKind::Spiral && shape.height.abs() > 1e-3 {
                 let r = l[0].hypot(l[1]).clamp(0.0, 250.0);
-                // Snap cleanly to outer radius for exact cylindrical coil springs / helices.
-                out.size[1] = if (r - shape.size[0]).abs() <= 1.0 { shape.size[0] } else { r };
+                // Snap cleanly to outer radius for exact cylindrical coil springs / helices unless Shift is held.
+                out.size[1] = if !shift && (r - shape.size[0]).abs() <= balanced_tol(shape.size[0]) {
+                    shape.size[0]
+                } else {
+                    r
+                };
             } else {
                 let min_r = if shape.kind == ShapeKind::Spiral { 0.0 } else { 0.2 };
                 out.size[1] = l[0].hypot(l[1]).clamp(min_r, shape.size[0] * 0.95);
@@ -5285,6 +5354,175 @@ pub fn open_wall_dim_entry(cx: &mut Cx, state: &AppState, focus: usize) -> bool 
     true
 }
 
+/// Fallback `Tab` opener for a selected Sheet/Wall when no fresher post-operation adjustment is active.
+pub fn open_selected_wall_dim(cx: &mut Cx, state: &AppState, _pane: PaneId) -> bool {
+    if !editing(state) {
+        return false;
+    }
+    let d_now = draft();
+    if sheet_target(state, &d_now).is_none() {
+        return false;
+    }
+    let focus = if d_now.lift.as_ref().is_some_and(|l| l.sheet_thickness.is_some())
+        || matches!(d_now.hover_widget, Some(HoverWidget::SheetThickness { .. }))
+    {
+        1
+    } else {
+        0
+    };
+    open_wall_dim_entry(cx, state, focus)
+}
+
+/// Recompute spline(s) for a post-operation `Tab` adjustment of a direct sketch edit
+/// (`Move`, `Rotate`, `Scale`, or single-vertex `VertexTangent`).
+pub fn apply_post_op_direct_edit(
+    base_splines: &[SketchSpline],
+    picked_points: &[usize],
+    mid: [f64; 2],
+    op: &crate::tools::post_op::SketchDirectOp,
+    values: &[f64],
+    modeling: bool,
+) -> Vec<SketchSpline> {
+    use crate::tools::post_op::SketchDirectOp;
+    match op {
+        SketchDirectOp::VertexTangent { point_index, .. } => {
+            let turn_deg = wrap_deg(*values.first().unwrap_or(&0.0));
+            let softness = values.get(1).copied().unwrap_or(1.0).clamp(0.0, VERTEX_SCALE_MAX);
+            base_splines
+                .iter()
+                .map(|s| {
+                    let mut handles: Vec<[f64; 2]> =
+                        (0..s.points.len()).map(|i| vertex_handle_at(&s.handles, s.smooth, i)).collect();
+                    if *point_index < handles.len() {
+                        handles[*point_index] = [if turn_deg.abs() < 1e-6 { 0.0 } else { turn_deg }, softness];
+                    }
+                    let handles = normalize_handles(handles, s.smooth);
+                    SketchSpline { handles, ..s.clone() }
+                })
+                .collect()
+        }
+        SketchDirectOp::Move { allow_z, .. } => {
+            let dx = values.first().copied().unwrap_or(0.0);
+            let dy = values.get(1).copied().unwrap_or(0.0);
+            let dz = if *allow_z { values.get(2).copied().unwrap_or(0.0) } else { 0.0 };
+            let map = |p: [f64; 2]| [p[0] + dx, p[1] + dy];
+            base_splines
+                .iter()
+                .map(|s| {
+                    if !picked_points.is_empty() {
+                        let points = s
+                            .points
+                            .iter()
+                            .enumerate()
+                            .map(|(i, p)| if picked_points.contains(&i) { map(*p) } else { *p })
+                            .collect();
+                        return SketchSpline { points, ..s.clone() };
+                    }
+                    let next_z = s.z + dz;
+                    let z = if modeling || s.plane.is_some() { next_z } else { next_z.max(0.0) };
+                    if let Some(txt) = &s.text {
+                        let mut out = txt.clone();
+                        out.center = map(txt.center);
+                        return SketchSpline { z, ..text_spline(s, out) };
+                    }
+                    if let Some(shape) = s.shape {
+                        let mut out = shape;
+                        out.center = map(shape.center);
+                        return SketchSpline { z, ..shaped(s, out) };
+                    }
+                    SketchSpline { z, points: s.points.iter().map(|p| map(*p)).collect(), ..s.clone() }
+                })
+                .collect()
+        }
+        SketchDirectOp::Rotate { .. } => {
+            let deg = values.first().copied().unwrap_or(0.0);
+            let (sn, cs) = deg.to_radians().sin_cos();
+            let map = |p: [f64; 2]| {
+                let (x, y) = (p[0] - mid[0], p[1] - mid[1]);
+                [mid[0] + x * cs - y * sn, mid[1] + x * sn + y * cs]
+            };
+            base_splines
+                .iter()
+                .map(|s| {
+                    if !picked_points.is_empty() {
+                        let points = s
+                            .points
+                            .iter()
+                            .enumerate()
+                            .map(|(i, p)| if picked_points.contains(&i) { map(*p) } else { *p })
+                            .collect();
+                        return SketchSpline { points, ..s.clone() };
+                    }
+                    if let Some(txt) = &s.text {
+                        let mut out = txt.clone();
+                        out.center = map(txt.center);
+                        out.turn = ((txt.turn + deg) * 1000.0).round() / 1000.0;
+                        return text_spline(s, out);
+                    }
+                    if let Some(shape) = s.shape {
+                        let mut out = shape;
+                        out.center = map(shape.center);
+                        out.turn = shape.turn + deg;
+                        return shaped(s, out);
+                    }
+                    SketchSpline { points: s.points.iter().map(|p| map(*p)).collect(), ..s.clone() }
+                })
+                .collect()
+        }
+        SketchDirectOp::Scale { uniform, .. } => {
+            let sx = values.first().copied().unwrap_or(1.0).clamp(0.02, 50.0);
+            let sy = if *uniform { sx } else { values.get(1).copied().unwrap_or(sx).clamp(0.02, 50.0) };
+            let ratio = sx.min(sy);
+            let map = |p: [f64; 2]| [mid[0] + (p[0] - mid[0]) * sx, mid[1] + (p[1] - mid[1]) * sy];
+            base_splines
+                .iter()
+                .map(|s| {
+                    if !picked_points.is_empty() {
+                        let points = s
+                            .points
+                            .iter()
+                            .enumerate()
+                            .map(|(i, p)| if picked_points.contains(&i) { map(*p) } else { *p })
+                            .collect();
+                        return SketchSpline { points, ..s.clone() };
+                    }
+                    if let Some(txt) = &s.text {
+                        let mut out = txt.clone();
+                        out.center = map(txt.center);
+                        out.size = (txt.size * sx).clamp(2.0, 400.0);
+                        return text_spline(s, out);
+                    }
+                    if let Some(shape) = s.shape {
+                        let mut out = shape;
+                        out.center = map(shape.center);
+                        out.size = match shape.kind {
+                            ShapeKind::Rect => [(shape.size[0] * sx).max(0.5), (shape.size[1] * sy).max(0.5)],
+                            ShapeKind::Circle | ShapeKind::Polygon => {
+                                let (rx0, ry0) = shape.radii();
+                                let rx = (rx0 * sx).max(0.5);
+                                let ry = (ry0 * sy).max(0.5);
+                                if (rx - ry).abs() <= 1e-4 * rx.max(ry).max(1.0) { [rx, 0.0] } else { [rx, ry] }
+                            }
+                            ShapeKind::Arc => [(shape.size[0] * sx).max(0.5), shape.size[1]],
+                            _ => [(shape.size[0] * sx).max(0.5), (shape.size[1] * sy).max(0.5)],
+                        };
+                        out.corner = if shape.kind == ShapeKind::Spiral {
+                            shape.corner
+                        } else {
+                            shape.corner * ratio
+                        };
+                        if shape.kind == ShapeKind::Spiral {
+                            out.height = shape.height * sx;
+                        }
+                        return shaped(s, out);
+                    }
+                    SketchSpline { points: s.points.iter().map(|p| map(*p)).collect(), ..s.clone() }
+                })
+                .collect()
+        }
+    }
+}
+
 /// Activate inline textual dimension input (`Tab`) during sketch creation or Sheet/Wall editing,
 /// or cycle to the next field.
 pub fn enter_or_tab(cx: &mut Cx, state: &AppState, pane: PaneId, reverse: bool) -> bool {
@@ -5471,7 +5709,7 @@ pub fn enter_or_tab(cx: &mut Cx, state: &AppState, pane: PaneId, reverse: bool) 
                     let mut input = DimInput::new(vec![
                         DimField::mm("R", r_out, 1.0, 250.0),
                         DimField::mm("Inner", r_in, 0.0, 250.0),
-                        DimField { label: "Turns", unit: "", value: turns, min: 0.25, max: 20.0, integer: false, text: format!("{turns:.2}"), edited: false },
+                        DimField::unit("Turns", "", turns, 0.25, 20.0, 2, 0.25),
                         DimField::mm("Height", height, -500.0, 500.0),
                     ]);
                     if in_stage2 {
@@ -6264,7 +6502,7 @@ pub fn changed(state: &AppState, d: &SketchDraft) -> Vec<SketchSpline> {
                 let next = if ag.grip == Grip::Height {
                     gripped_height(&ag.base, ag.height)
                 } else {
-                    gripped(&ag.base, ag.grip, ag.to)
+                    gripped_ex(&ag.base, ag.grip, ag.to, ag.shift)
                 };
                 vec![shaped(s, next)]
             })
@@ -6449,10 +6687,39 @@ pub fn changed(state: &AppState, d: &SketchDraft) -> Vec<SketchSpline> {
             out.center = map(shape.center);
             match e.kind {
                 EditKind::Turn => out.turn = shape.turn + turn.to_degrees(),
-                // (a rectangle along the axis a scale keeps to; round shapes alike all round)
+                // Scale along the constrained axis (or uniformly) and snap balanced aspect states
+                // (rect → square, ellipse → circle, stretched polygon → regular) unless Shift is held.
                 EditKind::Scale => {
                     out.size = match shape.kind {
-                        ShapeKind::Rect => [shape.size[0] * scale[0], shape.size[1] * scale[1]],
+                        ShapeKind::Rect => {
+                            let mut w = (shape.size[0] * scale[0]).max(0.5);
+                            let mut h = (shape.size[1] * scale[1]).max(0.5);
+                            if !e.shift {
+                                match e.axis {
+                                    Some(Axis::X) if (w - h).abs() <= balanced_tol(h) => w = h,
+                                    Some(Axis::Y) if (h - w).abs() <= balanced_tol(w) => h = w,
+                                    _ => {}
+                                }
+                            }
+                            [w, h]
+                        }
+                        ShapeKind::Circle | ShapeKind::Polygon => {
+                            let (rx0, ry0) = shape.radii();
+                            let mut rx = (rx0 * scale[0]).max(0.5);
+                            let mut ry = (ry0 * scale[1]).max(0.5);
+                            if !e.shift {
+                                match e.axis {
+                                    Some(Axis::X) if (rx - ry).abs() <= balanced_tol(ry) => rx = ry,
+                                    Some(Axis::Y) if (ry - rx).abs() <= balanced_tol(rx) => ry = rx,
+                                    _ => {}
+                                }
+                            }
+                            if (rx - ry).abs() <= 1e-4 * rx.max(ry).max(1.0) {
+                                [rx, 0.0]
+                            } else {
+                                [rx, ry]
+                            }
+                        }
                         ShapeKind::Arc => [shape.size[0] * ratio, shape.size[1]],
                         _ => [shape.size[0] * ratio, shape.size[1] * ratio],
                     };
@@ -7744,8 +8011,107 @@ pub fn finish(cx: &mut Cx, state: &AppState, apply: bool) {
                 None => by_sketch.push((s.instance.clone(), vec![s])),
             }
         }
-        for (instance, splines) in by_sketch {
-            cx.action(PartAction::SketchSet { instance, splines });
+        if by_sketch.is_empty() {
+            cx.action(PartAction::SketchPreview(None));
+        } else {
+            if by_sketch.len() == 1 && !d.hover_close {
+                if let Some(e) = d.change.as_ref().filter(|e| e.started) {
+                    if let Some((mid, _, _)) = middle(state, &d, e.points) {
+                        let (ref inst, ref new_splines) = by_sketch[0];
+                        let base_splines: Vec<SketchSpline> = new_splines
+                            .iter()
+                            .filter_map(|s| look(state, &d, &key(s)))
+                            .collect();
+                        if !base_splines.is_empty() {
+                            let along = |a: Axis| {
+                                let v = e.per_mm[a as usize];
+                                if v.lengthsquared() < 1e-9 { 0.0 } else { dot(e.to - e.from, v) / v.lengthsquared() }
+                            };
+                            let (a, b) = (e.from - e.pivot, e.to - e.pivot);
+                            let hand = { let (x, y) = (e.per_mm[0], e.per_mm[1]); (x.x * y.y - x.y * y.x).signum() };
+                            let turn_deg = (angle_delta(a, b) * hand).to_degrees();
+                            let ratio = if a.length() > 1.0 { b.length() / a.length() } else { 1.0 };
+                            let direct_op = if e.points
+                                && d.picked_points.len() == 1
+                                && base_splines[0].shape.is_none()
+                                && base_splines[0].points.len() >= 3
+                                && matches!(e.kind, EditKind::Turn | EditKind::Scale | EditKind::Tangent { .. })
+                            {
+                                let idx = d.picked_points[0];
+                                let [t_deg, soft] = vertex_handle_at(&new_splines[0].handles, new_splines[0].smooth, idx);
+                                Some(crate::tools::post_op::SketchDirectOp::VertexTangent {
+                                    point_index: idx,
+                                    turn_deg: t_deg,
+                                    softness: soft,
+                                    focus_softness: matches!(e.kind, EditKind::Scale),
+                                })
+                            } else {
+                                match e.kind {
+                                    EditKind::Grab => {
+                                        let delta = d.grab_by.unwrap_or_else(|| match e.axis {
+                                            Some(Axis::X) => [along(Axis::X), 0.0, 0.0],
+                                            Some(Axis::Y) => [0.0, along(Axis::Y), 0.0],
+                                            Some(Axis::Z) if !e.points => [0.0, 0.0, along(Axis::Z)],
+                                            Some(Axis::Z) => [0.0; 3],
+                                            None => [e.to_plane[0] - e.from_plane[0], e.to_plane[1] - e.from_plane[1], 0.0],
+                                        });
+                                        let axis_focus = match e.axis {
+                                            Some(Axis::Y) => 1,
+                                            Some(Axis::Z) if !e.points => 2,
+                                            _ => 0,
+                                        };
+                                        Some(crate::tools::post_op::SketchDirectOp::Move {
+                                            delta,
+                                            axis_focus,
+                                            allow_z: !e.points,
+                                        })
+                                    }
+                                    EditKind::Turn => Some(crate::tools::post_op::SketchDirectOp::Rotate { deg: turn_deg }),
+                                    EditKind::Scale => {
+                                        let factor = match e.axis {
+                                            Some(Axis::X) => [ratio, 1.0],
+                                            Some(Axis::Y) => [1.0, ratio],
+                                            _ => [ratio, ratio],
+                                        };
+                                        let axis_focus = if e.axis == Some(Axis::Y) { 1 } else { 0 };
+                                        Some(crate::tools::post_op::SketchDirectOp::Scale {
+                                            factor,
+                                            uniform: e.axis.is_none(),
+                                            axis_focus,
+                                        })
+                                    }
+                                    EditKind::Tangent { .. } => None,
+                                }
+                            };
+                            if let Some(op) = direct_op {
+                                let pl = base_splines[0].plane;
+                                let z = new_splines[0].z;
+                                let anchor_2d = if e.points && d.picked_points.len() == 1 {
+                                    new_splines[0].points.get(d.picked_points[0]).copied().unwrap_or(mid)
+                                } else {
+                                    mid
+                                };
+                                let anchor_mm = match pl {
+                                    Some(p) => p.to_plate(anchor_2d, z),
+                                    None => [anchor_2d[0], anchor_2d[1], z],
+                                };
+                                crate::tools::post_op::stage_gesture(crate::tools::post_op::GestureHint::SketchDirectEdit {
+                                    instance: inst.clone(),
+                                    base_splines,
+                                    picked_points: if e.points { d.picked_points.clone() } else { Vec::new() },
+                                    mid,
+                                    op,
+                                    anchor_mm,
+                                    pane: state.view.active_plate(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            for (instance, splines) in by_sketch {
+                cx.action(PartAction::SketchSet { instance, splines });
+            }
         }
     } else {
         cx.action(PartAction::SketchPreview(None));
@@ -8745,14 +9111,17 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                         snap_point(state, input.rect, pane, pl, grip_z, raw_at, &ctx)
                     };
                     edit(cx, |d| {
-                        if let Some(g) = &mut d.grip { g.to = at; }
+                        if let Some(g) = &mut d.grip {
+                            g.to = at;
+                            g.shift = mods.shift;
+                        }
                         d.snapped = sn;
                     });
                     preview(cx, state);
                 }
                 return Some(InputResponse { cursor: Some(drag_cursor), ..InputResponse::consumed() });
             }
-            ViewportInputKind::PointerUp { button: PointerButton::Primary, .. } => {
+            ViewportInputKind::PointerUp { button: PointerButton::Primary, mods, .. } => {
                 // (against the shape as it was: a live preview has the plate's moved already)
                 if let Some(s) = find(state, &ag.key) {
                     let moved = if ag.grip == Grip::Height {
@@ -8760,9 +9129,32 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                         gripped_height(&ag.base, h)
                     } else {
                         let to = d.grip.as_ref().map_or(ag.base.center, |g| g.to);
-                        gripped(&ag.base, ag.grip, to)
+                        let shift = mods.shift || d.grip.as_ref().is_some_and(|g| g.shift);
+                        gripped_ex(&ag.base, ag.grip, to, shift)
                     };
                     if moved != ag.base {
+                        let grip_kind = match ag.grip {
+                            Grip::Corner(_) => crate::tools::post_op::SketchGripKind::Corner,
+                            Grip::Rounding => crate::tools::post_op::SketchGripKind::Rounding,
+                            Grip::Radius => crate::tools::post_op::SketchGripKind::Radius,
+                            Grip::RadiusX => crate::tools::post_op::SketchGripKind::RadiusX,
+                            Grip::Inner => crate::tools::post_op::SketchGripKind::Inner,
+                            Grip::ArcStart => crate::tools::post_op::SketchGripKind::ArcStart,
+                            Grip::ArcEnd => crate::tools::post_op::SketchGripKind::ArcEnd,
+                            Grip::Height => crate::tools::post_op::SketchGripKind::Height,
+                        };
+                        let anchor_mm = match s.plane {
+                            Some(pl) => pl.to_plate(moved.center, s.z),
+                            None => [moved.center[0], moved.center[1], s.z],
+                        };
+                        crate::tools::post_op::stage_gesture(crate::tools::post_op::GestureHint::SketchGrip {
+                            instance: ag.key.0.clone(),
+                            base: shaped(s, ag.base),
+                            shape: moved,
+                            grip: grip_kind,
+                            anchor_mm,
+                            pane,
+                        });
                         cx.action(PartAction::SketchSet { instance: ag.key.0.clone(), splines: vec![shaped(s, moved)] });
                     } else {
                         cx.action(PartAction::SketchPreview(None));
@@ -8781,9 +9173,10 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
             _ => return None,
         }
     }
-    // Inline Tab textual dimension input for selected Sheet/Wall Height & Thickness, or during
-    // sketch creation (shapes, text, spline segments).
-    if active(state) || wall_dim_active() || sheet_target(state, &d).is_some() {
+    // Inline Tab textual dimension input during sketch creation (shapes, text, spline segments)
+    // or while a Sheet/Wall dim entry is already open (opening a fresh Wall dim falls back via
+    // PostOpAction::RequestOpen so fresher post-op adjustments like Rotate/Move take priority).
+    if active(state) || wall_dim_active() {
         if let ViewportInputKind::KeyDown { key, mods, repeat } = input.kind {
             if handle_key_event(cx, state, pane, key, mods, repeat, true) {
                 return Some(InputResponse::consumed());
@@ -9295,14 +9688,15 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                         start_screen: pos,
                         px_per_mm,
                         start_h_offset,
+                        shift: mods.shift,
                     });
                     d.hover_widget = None;
                 });
                 return Some(InputResponse { cursor: Some(cursor), ..InputResponse::consumed() });
             }
-            // Ctrl+click on a spline segment inserts a new control vertex right on the curve
-            // (and immediately lets the user drag it if held).
-            if !drawing && mods.control && !mods.logo && !mods.alt {
+            // Ctrl+click (or plain click while "Insert vertex" toolbar toggle is active) on a spline
+            // segment inserts a new control vertex right on the curve (and lets the user drag it).
+            if !drawing && (mods.control || d.insert_vertex_mode) && !mods.logo && !mods.alt {
                 if let Some(ins) = spline_segment_insert_at(state, input.rect, pane, pos, &d) {
                     if let Some(orig) = find(state, &ins.key) {
                         let (updated, insert_idx) = insert_vertex_into_spline(orig, ins.seg_idx, ins.point_2d);
@@ -9410,34 +9804,41 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                     return Some(InputResponse { cursor: Some(cursor), ..InputResponse::consumed() });
                 }
             }
+            let subpick_yield = super::picks::active(state) && state.picks.filter != super::picks::PickKind::Feature;
             // Clicking the blue extruded top end-shape outline selects it (focusing the top shape
             // for conversion to an editable vector spline); double-clicking converts it directly.
-            if let (false, Some((end, _))) = (drawing, end_shape_at(state, input.rect, pane, pos, &d)) {
-                if tap_count >= 2 && end.can_to_spline {
-                    edit(cx, |d| {
-                        d.selected_end = None;
-                        d.hover_widget = None;
-                    });
-                    cx.action(PartAction::SketchExtrudeToLoft { instance: end.instance, name: end.solid });
-                } else {
-                    edit(cx, |d| {
-                        d.selected_end = Some((end.instance, end.solid));
-                        d.selected.clear();
-                        d.fills.clear();
-                        d.selected_regions.clear();
-                        d.selected_segments.clear();
-                        d.picked = None;
-                        d.picked_points.clear();
-                        d.hover_widget = None;
-                    });
+            if !subpick_yield {
+                if let (false, Some((end, _))) = (drawing, end_shape_at(state, input.rect, pane, pos, &d)) {
+                    if tap_count >= 2 && end.can_to_spline {
+                        edit(cx, |d| {
+                            d.selected_end = None;
+                            d.hover_widget = None;
+                        });
+                        cx.action(PartAction::SketchExtrudeToLoft { instance: end.instance, name: end.solid });
+                    } else {
+                        edit(cx, |d| {
+                            d.selected_end = Some((end.instance, end.solid));
+                            d.selected.clear();
+                            d.fills.clear();
+                            d.selected_regions.clear();
+                            d.selected_segments.clear();
+                            d.picked = None;
+                            d.picked_points.clear();
+                            d.hover_widget = None;
+                        });
+                    }
+                    return Some(InputResponse { cursor: Some(MouseCursor::Hand), ..InputResponse::consumed() });
                 }
-                return Some(InputResponse { cursor: Some(MouseCursor::Hand), ..InputResponse::consumed() });
             }
             // Overlapping line segment, overlapping fill region (both additive toggle), or
             // isolated spline/shape. When a sketch drawing tool (`Tool::Sketch`) is active,
             // primary clicks always draw on the active workplane (allowing both snapped
             // connections onto existing splines and Shift-unsnapped points right beside them).
-            if !active(state) && !drawing && pick_sketch_at(cx, state, input.rect, pane, pos, input.hit, mods, tap_count, true) {
+            let on_vertex_dot = subpick_yield
+                && input.hit.is_none()
+                && matches!(state.picks.filter, crate::tools::picks::PickKind::Vertex | crate::tools::picks::PickKind::Any)
+                && crate::tools::picks::vertex_dot_at(state, pane, &ViewProjector::new(*state.view.camera(pane), input.rect), pos, 18.0).is_some();
+            if !active(state) && !drawing && !(subpick_yield && (input.hit.is_some() || on_vertex_dot)) && pick_sketch_at(cx, state, input.rect, pane, pos, input.hit, mods, tap_count, true) {
                 return Some(InputResponse::consumed());
             }
             if !active(state) {
@@ -9790,7 +10191,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                     (None, None)
                 }
             };
-            let h_ins = if !drawing && (mods.control || d.ctrl_held) && !mods.logo && !mods.alt {
+            let h_ins = if !drawing && (mods.control || d.ctrl_held || d.insert_vertex_mode) && !mods.logo && !mods.alt {
                 spline_segment_insert_at(state, input.rect, pane, pos, &d)
             } else {
                 None
@@ -9934,9 +10335,12 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
             Some(InputResponse::consumed())
         }
         ViewportInputKind::KeyDown { key: KeyCode::Escape, .. }
-            if drawing || d.selected_end.is_some() || !d.selected.is_empty() || !d.selected_regions.is_empty() || !d.selected_segments.is_empty() || active(state) =>
+            if d.insert_vertex_mode || drawing || d.selected_end.is_some() || !d.selected.is_empty() || !d.selected_regions.is_empty() || !d.selected_segments.is_empty() || active(state) =>
         {
-            if shape_busy {
+            if d.insert_vertex_mode {
+                set_insert_vertex_mode(cx, false);
+                return Some(InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() });
+            } else if shape_busy {
                 session::with(|s| clear_shape_progress(&mut s.sketch));
             } else if drawing_spline {
                 session::with(|s| {
@@ -10307,9 +10711,24 @@ pub fn commit_offset_op(cx: &mut Cx, state: &AppState) -> bool {
         return false;
     };
     let mut added = 0usize;
+    let anchor_mm = match op.plane {
+        Some(pl) => pl.to_plate(op.anchor_2d, op.z),
+        None => [op.anchor_2d[0], op.anchor_2d[1], op.z],
+    };
+    let pane = state.view.active_plate();
+    let single = op.keys.len() == 1;
     for k in &op.keys {
         let Some(s) = find(state, k) else { continue };
         if let Some(section) = super::curve_ops::offset_spline(s, op.distance) {
+            if single {
+                crate::tools::post_op::stage_gesture(crate::tools::post_op::GestureHint::SketchOffset {
+                    instance: s.instance.clone(),
+                    base_splines: vec![s.clone()],
+                    dist: op.distance,
+                    anchor_mm,
+                    pane,
+                });
+            }
             cx.action(PartAction::SketchAdd {
                 instance: s.instance.clone(),
                 section,
@@ -10479,15 +10898,41 @@ pub fn commit_bridge_op(cx: &mut Cx, state: &AppState) -> bool {
     let Some(commit) = super::curve_ops::build_bridge_commit(s1, s2, &op) else {
         return false;
     };
+    let pv = super::curve_ops::evaluate_bridge(s1, s2, &op);
+    let anchor_mm = pv
+        .map(|p| match p.plane {
+            Some(pl) => pl.to_plate(p.mid, p.z),
+            None => [p.mid[0], p.mid[1], p.z],
+        })
+        .unwrap_or([0.0, 0.0, s1.z]);
+    let pane = state.view.active_plate();
     match commit {
         super::curve_ops::BridgeCommit::Join { primary, remove } => {
             let keep_key = key(&primary);
             let closed = primary.closed;
+            if remove.is_none() {
+                crate::tools::post_op::stage_gesture(crate::tools::post_op::GestureHint::SketchBridge {
+                    instance: primary.instance.clone(),
+                    spline_a: s1.clone(),
+                    spline_b: s2.clone(),
+                    op: op.clone(),
+                    anchor_mm,
+                    pane,
+                });
+            }
             cx.action(PartAction::SketchSet {
                 instance: primary.instance.clone(),
                 splines: vec![primary],
             });
             if let Some((inst, name)) = remove {
+                crate::tools::post_op::stage_gesture(crate::tools::post_op::GestureHint::SketchBridge {
+                    instance: s1.instance.clone(),
+                    spline_a: s1.clone(),
+                    spline_b: s2.clone(),
+                    op: op.clone(),
+                    anchor_mm,
+                    pane,
+                });
                 cx.action(PartAction::SketchDelete {
                     instance: inst,
                     splines: vec![name],
@@ -10501,6 +10946,14 @@ pub fn commit_bridge_op(cx: &mut Cx, state: &AppState) -> bool {
             });
         }
         super::curve_ops::BridgeCommit::Standalone { instance, section } => {
+            crate::tools::post_op::stage_gesture(crate::tools::post_op::GestureHint::SketchBridge {
+                instance: instance.clone(),
+                spline_a: s1.clone(),
+                spline_b: s2.clone(),
+                op: op.clone(),
+                anchor_mm,
+                pane,
+            });
             cx.action(PartAction::SketchAdd { instance, section });
         }
     }
@@ -13993,7 +14446,7 @@ mod tests {
             input: DimInput::new(vec![
                 DimField::mm("R", 18.0, 1.0, 250.0),
                 DimField::mm("Inner", 18.0, 0.0, 250.0),
-                DimField { label: "Turns", unit: "", value: 4.0, min: 0.25, max: 20.0, integer: false, text: "4.00".into(), edited: false },
+                DimField::unit("Turns", "", 4.0, 0.25, 20.0, 2, 0.25),
                 DimField::mm("Height", -32.0, -500.0, 500.0),
             ]),
         };
@@ -14539,5 +14992,53 @@ mod tests {
                 if profile == &("sk1".to_string(), "prof".to_string())
                 && path == &("sk2".to_string(), "rail".to_string())
         )), "pre-selected projected closed pair picks non-projected profile & projected rail: {acts2:?}");
+    }
+
+    #[test]
+    fn scaling_shapes_snaps_to_balanced_circle_or_square_unless_shift_held() {
+        // 1. Ellipse resized via Radius (ry) near rx snaps to exact circle; Shift disables snap.
+        let ellipse = SketchShape {
+            kind: ShapeKind::Circle,
+            center: [0.0, 0.0],
+            size: [40.0, 20.0],
+            corner: 0.0,
+            sides: 0,
+            turn: 0.0,
+            height: 0.0,
+        };
+        let snapped_c = gripped_ex(&ellipse, Grip::Radius, [0.0, 39.2], false);
+        assert!(snapped_c.is_circular(), "ellipse near ry==rx must snap to circle: {snapped_c:?}");
+        assert_eq!(snapped_c.radii(), (40.0, 40.0));
+        let free_c = gripped_ex(&ellipse, Grip::Radius, [0.0, 39.2], true);
+        assert!(!free_c.is_circular(), "Shift must deactivate ellipse->circle snap: {free_c:?}");
+        assert!((free_c.size[1] - 39.2).abs() < 1e-6);
+
+        // 2. Ellipse resized via RadiusX (rx) near ry snaps to exact circle; Shift disables snap.
+        let snapped_cx = gripped_ex(&ellipse, Grip::RadiusX, [20.5, 0.0], false);
+        assert!(snapped_cx.is_circular(), "ellipse RadiusX near ry must snap to circle: {snapped_cx:?}");
+        assert_eq!(snapped_cx.radii(), (20.0, 20.0));
+        let free_cx = gripped_ex(&ellipse, Grip::RadiusX, [20.5, 0.0], true);
+        assert!(!free_cx.is_circular());
+        assert!((free_cx.size[0] - 20.5).abs() < 1e-6);
+
+        // 3. Rectangle resized via Corner grip near w==h snaps to exact square keeping opposite corner fixed.
+        let rect = SketchShape {
+            kind: ShapeKind::Rect,
+            center: [0.0, 0.0],
+            size: [60.0, 30.0],
+            corner: 0.0,
+            sides: 0,
+            turn: 0.0,
+            height: 0.0,
+        };
+        // Corner(2) is (+30, +15), opposite fixed corner is (-30, -15). Dragging to (+10.5, +24.5) -> w=40.5, h=39.5.
+        let snapped_sq = gripped_ex(&rect, Grip::Corner(2), [10.5, 24.5], false);
+        assert!((snapped_sq.size[0] - snapped_sq.size[1]).abs() < 1e-9, "rect near square snaps w==h: {snapped_sq:?}");
+        assert!((snapped_sq.size[0] - 40.0).abs() < 1e-9);
+        // Opposite fixed corner (-30, -15) stays anchored:
+        assert!((snapped_sq.center[0] - snapped_sq.size[0] * 0.5 - (-30.0)).abs() < 1e-9);
+        assert!((snapped_sq.center[1] - snapped_sq.size[1] * 0.5 - (-15.0)).abs() < 1e-9);
+        let free_sq = gripped_ex(&rect, Grip::Corner(2), [10.5, 24.5], true);
+        assert!((free_sq.size[0] - 40.5).abs() < 1e-9 && (free_sq.size[1] - 39.5).abs() < 1e-9, "Shift disables square snap");
     }
 }

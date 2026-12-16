@@ -648,6 +648,16 @@ fn pick_overlay_key(state: &AppState, pane: PaneId) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut h = DefaultHasher::new();
     let picks = &state.picks;
+    let active = crate::tools::picks::active(state);
+    active.hash(&mut h);
+    (picks.filter as u8).hash(&mut h);
+    if active {
+        state.plate.revision.hash(&mut h);
+        state.scene_state.selection.set.len().hash(&mut h);
+        for el in &state.scene_state.selection.set {
+            el.0.hash(&mut h);
+        }
+    }
     picks.rev.hash(&mut h);
     picks.lit.hash(&mut h);
     picks.other.is_some().hash(&mut h);
@@ -674,10 +684,13 @@ fn pick_overlay_key(state: &AppState, pane: PaneId) -> u64 {
     h.finish()
 }
 
-/// The picks' outlines in the world, by group: what a click would take (in the pane it was
-/// asked in), the picks, the one whose chat chip is under the pointer. O(their points) a frame.
-fn pick_lines(state: &AppState, pane: PaneId) -> [Vec<Vec<Vec3f>>; 3] {
-    use crate::tools::picks::on_plate_for;
+/// The picks' outlines in the world, by group:
+/// 0 = mode sub-element sharp-edge cues (in Any / Face / Edge / Vertex modes),
+/// 1 = what a click would take (in the pane it was asked in),
+/// 2 = the picks,
+/// 3 = the one whose chat chip is under the pointer.
+fn pick_lines(state: &AppState, pane: PaneId) -> [Vec<Vec<Vec3f>>; 4] {
+    use crate::tools::picks::{on_plate_for, PickKind};
     let picks = &state.picks;
     let world = |object: &str, label: Option<&str>, lines: &[Vec<[f64; 3]>], out: &mut Vec<Vec<Vec3f>>| {
         for line in lines {
@@ -690,15 +703,30 @@ fn pick_lines(state: &AppState, pane: PaneId) -> [Vec<Vec<Vec3f>>; 3] {
             }
         }
     };
-    let mut out: [Vec<Vec<Vec3f>>; 3] = Default::default();
+    let mut out: [Vec<Vec<Vec3f>>; 4] = Default::default();
+    if crate::tools::picks::active(state)
+        && matches!(picks.filter, PickKind::Any | PickKind::Face | PickKind::Edge | PickKind::Vertex)
+        && state.params.command.is_none()
+    {
+        let has_sel = !state.scene_state.selection.set.is_empty();
+        for part in &state.plate.parts {
+            if part.hidden || part.insert { continue; }
+            if has_sel && !part.element.is_some_and(|el| state.scene_state.selection.contains(el)) {
+                continue;
+            }
+            if let Some(topo) = &part.sub_topology {
+                world(&part.object, None, &topo.edges, &mut out[0]);
+            }
+        }
+    }
     if let (Some(under), None, None) = (&picks.under, &picks.other, &picks.menu) {
         if let Some((object, lines)) = under.outline.as_ref().filter(|_| under.view.0 == *state.view.camera(pane)) {
-            world(object, None, lines, &mut out[0]);
+            world(object, None, lines, &mut out[1]);
         }
     }
     for pick in picks.list.iter() {
         let lit = picks.lit.as_deref() == Some(pick.id.as_str());
-        world(&pick.object, Some(pick.label.as_str()), &pick.outline, &mut out[if lit { 2 } else { 1 }]);
+        world(&pick.object, Some(pick.label.as_str()), &pick.outline, &mut out[if lit { 3 } else { 2 }]);
     }
     out
 }
@@ -1050,7 +1078,9 @@ pub struct FabViewport {
     /// The ring round the printing nozzle's tip (`print::HEAD_RING_MM`).
     #[live]
     draw_head_ring: DrawFabLines,
-    /// The picks' outlines: what a click would take, the picks, the one whose chat chip is lit.
+    /// The picks' outlines: mode topology, what a click would take, the picks, the one whose chat chip is lit.
+    #[live]
+    draw_pick_topo: DrawFabPickLines,
     #[live]
     draw_pick_under: DrawFabPickLines,
     #[live]
@@ -1336,7 +1366,7 @@ pub struct FabViewport {
     head_ring: Option<([f32; 3], Geometry)>,
     /// The picks' outlines as lines, by [`PickLines`] group: the vertices they were made of.
     #[rust]
-    pick_geometry: [Option<(Vec<f32>, Geometry)>; 3],
+    pick_geometry: [Option<(Vec<f32>, Geometry)>; 4],
     /// The quad a resin layer's image lies on: the stack's footprint on the bed (its pixels and
     /// their pitch), lifted to each layer's top as it draws.
     #[rust]
@@ -2832,15 +2862,25 @@ impl FabViewport {
                 self.pick_geometry[group] = Some((vertices, g));
             }
             let gid = self.pick_geometry[group].as_ref().unwrap().1.geometry_id();
-            // points wide: what a click would take, a pick, the pick whose chip is lit
-            let (draw, width) = match group {
-                0 => (&mut self.draw_pick_under, 2.2),
-                1 => (&mut self.draw_pick_lines, 2.6),
-                _ => (&mut self.draw_pick_lit, 3.2),
+            // points wide: mode topology cues, what a click would take, a pick, the pick whose chip is lit
+            let (draw, width, hidden_alpha) = match group {
+                0 => {
+                    use crate::tools::picks::PickKind;
+                    let (w, a) = match state.picks.filter {
+                        PickKind::Edge => (1.55, 0.28),
+                        PickKind::Any => (1.05, 0.16),
+                        PickKind::Face => (0.95, 0.12),
+                        _ => (0.85, 0.12),
+                    };
+                    (&mut self.draw_pick_topo, w, a)
+                }
+                1 => (&mut self.draw_pick_under, 2.2, 0.5),
+                2 => (&mut self.draw_pick_lines, 2.6, 0.5),
+                _ => (&mut self.draw_pick_lit, 3.2, 0.5),
             };
             draw.draw_vars.set_texture(0, &self.aux_texture);
             draw.draw_vars.set_uniform(cx.cx, live_id!(u_px), &[px[0], px[1], 0.5 * width * px[2], px[2]]);
-            draw.draw_vars.set_uniform(cx.cx, live_id!(u_hidden), &[7.0 * px[2], 0.5, 0.0, 0.0]);
+            draw.draw_vars.set_uniform(cx.cx, live_id!(u_hidden), &[7.0 * px[2], hidden_alpha, 0.0, 0.0]);
             draw.draw_geometry(cx.cx, gid);
             self.draw_calls += 1;
         }

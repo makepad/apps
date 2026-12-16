@@ -107,6 +107,8 @@ pub enum WrittenNames {
     Face(makepad_csg_graph::edges::FaceName),
     /// `m.edge(a, b)`: its two faces, the point near it, the chain.
     Edge([makepad_csg_graph::edges::FaceName; 2], Option<P3>, bool),
+    /// `{near: [x y z]}` (with optional `chain: true`): fallback sharp edge without top-level writable face names.
+    EdgeNear(P3, bool),
     /// `m.vertex(f1, f2, f3)`: its meeting faces and optional disambiguating point.
     Vertex(Vec<makepad_csg_graph::edges::FaceName>, Option<P3>),
 }
@@ -133,6 +135,7 @@ impl Written {
                 origins(a, &mut keys);
                 origins(c, &mut keys);
             }
+            WrittenNames::EdgeNear(..) => {}
             WrittenNames::Vertex(fs, _) => fs.iter().for_each(|f| origins(f, &mut keys)),
         }
         let parts: std::collections::HashMap<_, _> = keys.into_iter().filter_map(|k| Some((k, b.parts.get(&k)?.clone()))).collect();
@@ -159,6 +162,7 @@ impl Written {
                 pair.sort();
                 inspect::edge_text(&pair[0], &pair[1], *near, *chain)
             }
+            WrittenNames::EdgeNear(near, chain) => inspect::edge_near_text(*near, *chain),
             WrittenNames::Vertex(fs, near) => {
                 let mut names: Vec<String> = fs.iter().map(|f| inspect::written(f, &parts, &sides)).collect();
                 names.sort();
@@ -175,6 +179,7 @@ impl Written {
 pub enum Named {
     Face(String),
     Edge([String; 2]),
+    EdgeNear(P3),
     Vertex(Vec<String>),
 }
 
@@ -398,6 +403,16 @@ fn parse_selector(text: &str) -> Result<(Named, bool, Option<P3>), String> {
         args
     }
     let t = text.trim();
+    if t.starts_with('{') && t.ends_with('}') {
+        if let Some(near) = parse_near(t)? {
+            let chain = t
+                .split(|c: char| c == ',' || c == '{' || c == '}' || c.is_whitespace())
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|w| w[0] == "chain:" && w[1] == "true");
+            return Ok((Named::Vertex(Vec::new()), chain, Some(near)));
+        }
+    }
     if let Some(inner) = t.strip_prefix("m.vertex(").and_then(|r| r.strip_suffix(')')) {
         let args = split_args(inner);
         let mut faces: Vec<String> = Vec::new();
@@ -932,10 +947,218 @@ impl Session {
         Ok(Pick { id: String::new(), kind: want.kind, object, on: want.on.clone(), solids, at, bounds: first.bounds, label, write, what, selector: None, written: None, named: None, outline, tint, tick, editable_bevel: false })
     }
 
+    /// Fallback corner-vertex ray pick when the ray grazes outside a silhouette corner (missing
+    /// the mesh) or passes into a background part behind a foreground silhouette corner.
+    fn off_mesh_vertex_at_ray(
+        &mut self,
+        tracer: &crate::surface::Tracer,
+        from: P3,
+        dir: P3,
+        pixel: Option<(f64, f64)>,
+        kind: Option<Kind>,
+        max_depth: Option<f64>,
+    ) -> Result<Option<Want>, String> {
+        let v_px = match kind {
+            Some(Kind::Vertex) => VERTEX_MODE_PX,
+            None => VERTEX_ANY_PX,
+            _ => return Ok(None),
+        };
+        let ev = self.shown_last().ok_or("nothing is built yet")?;
+        let candidates: Vec<(String, [[f64; 4]; 3])> = ev
+            .plate
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                ev.fields.get(*i).and_then(|f| f.as_ref()).is_none()
+                    && !ev.placed_handles(*i).is_some_and(|h| h.hidden)
+            })
+            .map(|(i, p)| (p.object.clone(), ev.model_to_plate[i]))
+            .collect();
+        let ortho = pixel.is_some_and(|(fixed, per_depth)| fixed > 0.0 && per_depth.abs() < 1e-12);
+        let mut best: Option<(f64, f64, Want)> = None;
+        for (object, to_plate) in candidates {
+            let Some(b) = self.exact_body(&object)? else { continue };
+            let scale = frame_scale(&to_plate);
+            let to_model = fab_model::weave::invert(&to_plate);
+            let Some(d_model) = unit(xf_dir(&to_model, dir)) else { continue };
+            let o_model = xf_point(&to_model, from);
+            for v in inspect::exact_vertices(&b) {
+                let Some((perp_m, _t_m)) = ray_to_point(o_model, d_model, v.at) else { continue };
+                let plate_v = xf_point(&to_plate, v.at);
+                let depth = dot(sub(plate_v, from), dir);
+                if depth <= 0.0 {
+                    continue;
+                }
+                if let Some(limit) = max_depth {
+                    if depth > limit {
+                        continue;
+                    }
+                }
+                let tol = tol_of(pixel, depth, scale);
+                let pixel_mm = (tol / NEAR_PX).max(1e-6);
+                let px_err = perp_m / pixel_mm;
+                if px_err > v_px {
+                    continue;
+                }
+                let (sight_from, sight_dir, sight_dist) = if ortho {
+                    (add_scaled(plate_v, dir, -depth), dir, depth)
+                } else {
+                    let to_v = sub(plate_v, from);
+                    let dist_v = dot(to_v, to_v).sqrt();
+                    (from, unit(to_v).unwrap_or(dir), dist_v)
+                };
+                if tracer.hit(sight_from, sight_dir).is_some_and(|h| h.depth < sight_dist - 1.5) {
+                    continue;
+                }
+                let better = best.as_ref().map_or(true, |(b_px, b_d, _)| {
+                    px_err < *b_px - 1e-6 || ((px_err - *b_px).abs() <= 1e-6 && depth < *b_d)
+                });
+                if better {
+                    let faces = inspect::vertex_faces(&b, &v).unwrap_or_default();
+                    let w = Want {
+                        kind: Kind::Vertex,
+                        on: object.clone(),
+                        solids: vec![object.clone()],
+                        at: Some(v.at),
+                        named: Some(Named::Vertex(faces)),
+                    };
+                    best = Some((px_err, depth, w));
+                }
+            }
+        }
+        Ok(best.map(|(_, _, w)| w))
+    }
+
+    /// Fallback sharp-edge ray pick when the ray grazes just outside an outer silhouette edge
+    /// (missing the mesh) or passes into a background part behind a foreground silhouette edge.
+    fn off_mesh_edge_at_ray(
+        &mut self,
+        tracer: &crate::surface::Tracer,
+        from: P3,
+        dir: P3,
+        pixel: Option<(f64, f64)>,
+        kind: Option<Kind>,
+        max_depth: Option<f64>,
+    ) -> Result<Option<Want>, String> {
+        let e_px = match kind {
+            Some(Kind::Edge | Kind::Chain | Kind::Crease | Kind::Edges) => EDGE_MODE_PX,
+            None => EDGE_ANY_PX,
+            _ => return Ok(None),
+        };
+        let ev = self.shown_last().ok_or("nothing is built yet")?;
+        let candidates: Vec<(String, [[f64; 4]; 3])> = ev
+            .plate
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                ev.fields.get(*i).and_then(|f| f.as_ref()).is_none()
+                    && !ev.placed_handles(*i).is_some_and(|h| h.hidden)
+            })
+            .map(|(i, p)| (p.object.clone(), ev.model_to_plate[i]))
+            .collect();
+        let ortho = pixel.is_some_and(|(fixed, per_depth)| fixed > 0.0 && per_depth.abs() < 1e-12);
+        let mut best: Option<(f64, f64, String, u32, P3)> = None;
+        for (object, to_plate) in candidates {
+            let Some(b) = self.exact_body(&object)? else { continue };
+            let scale = frame_scale(&to_plate);
+            let to_model = fab_model::weave::invert(&to_plate);
+            let Some(d_model) = unit(xf_dir(&to_model, dir)) else { continue };
+            let o_model = xf_point(&to_model, from);
+            for e in b.edges.iter().filter(|e| !e.smooth && e.size >= 1e-6 && e.points.len() >= 2) {
+                let Some((perp_m, _t_m, q_model)) = ray_to_polyline(o_model, d_model, &e.points) else { continue };
+                let plate_q = xf_point(&to_plate, q_model);
+                let depth = dot(sub(plate_q, from), dir);
+                if depth <= 0.0 {
+                    continue;
+                }
+                if let Some(limit) = max_depth {
+                    if depth > limit {
+                        continue;
+                    }
+                }
+                let tol = tol_of(pixel, depth, scale);
+                let pixel_mm = (tol / NEAR_PX).max(1e-6);
+                let px_err = perp_m / pixel_mm;
+                if px_err > e_px {
+                    continue;
+                }
+                let (sight_from, sight_dir, sight_dist) = if ortho {
+                    (add_scaled(plate_q, dir, -depth), dir, depth)
+                } else {
+                    let to_q = sub(plate_q, from);
+                    let dist_q = dot(to_q, to_q).sqrt();
+                    (from, unit(to_q).unwrap_or(dir), dist_q)
+                };
+                if tracer.hit(sight_from, sight_dir).is_some_and(|h| h.depth < sight_dist - 1.5) {
+                    continue;
+                }
+                let better = best.as_ref().map_or(true, |(b_px, b_d, ..)| {
+                    px_err < *b_px - 1e-6 || ((px_err - *b_px).abs() <= 1e-6 && depth < *b_d)
+                });
+                if better {
+                    best = Some((px_err, depth, object.clone(), e.id, q_model));
+                }
+            }
+        }
+        let Some((_, _, object, eid, q_model)) = best else { return Ok(None) };
+        let Some(b) = self.exact_body(&object)? else { return Ok(None) };
+        let is_blend_face = |fid: u32| {
+            b.faces
+                .iter()
+                .find(|f| f.id == fid)
+                .is_some_and(|f| f.names.iter().any(|n| matches!(n.role, makepad_csg_graph::edges::Role::Blend(..))))
+        };
+        let edge_of = |id: u32| {
+            let e = b.edges.iter().find(|e| e.id == id)?;
+            let pair = inspect::edge_pair(&b, e)?;
+            let blends = e.faces.iter().filter(|&&f| is_blend_face(f)).count();
+            Some((blends, pair))
+        };
+        let chain = self
+            .eval
+            .object_exact_at(&object, q_model, 1e-2)?
+            .map(|a| a.chain)
+            .filter(|c| c.contains(&eid))
+            .unwrap_or_else(|| vec![eid]);
+        let chained = chain.len() > 1;
+        let edge_pair = if chained {
+            chain
+                .iter()
+                .filter_map(|&id| edge_of(id))
+                .min_by(|a, c| a.0.cmp(&c.0).then_with(|| a.1.cmp(&c.1)))
+                .map(|(_, pair)| pair)
+        } else {
+            edge_of(eid).map(|(_, pair)| pair)
+        };
+        let named = match edge_pair {
+            Some(pair) => Named::Edge(pair),
+            None => {
+                let Some(e) = b.edges.iter().find(|e| e.id == eid) else { return Ok(None) };
+                Named::EdgeNear(e.at)
+            }
+        };
+        let out_kind = if kind == Some(Kind::Chain) || chained { Kind::Chain } else { Kind::Edge };
+        Ok(Some(Want {
+            kind: out_kind,
+            on: object.clone(),
+            solids: vec![object],
+            at: Some(q_model),
+            named: Some(named),
+        }))
+    }
+
     /// What the view's ray (plate frame) points at, as `kind` asks (`None`: as it lands).
     /// `pixel`: plate mm per pixel at the eye and per mm of depth.
     fn want_at_ray(&mut self, from: P3, dir: P3, pixel: Option<(f64, f64)>, kind: Option<Kind>) -> Result<Option<Want>, String> {
-        let Some(hit) = self.tracer()?.hit(from, dir) else { return Ok(None) };
+        let tracer = self.tracer()?;
+        let Some(hit) = tracer.hit(from, dir) else {
+            if let Some(w) = self.off_mesh_vertex_at_ray(&tracer, from, dir, pixel, kind, None)? {
+                return Ok(Some(w));
+            }
+            return self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, kind, None);
+        };
         let ev = self.shown_last().ok_or("nothing is built yet")?;
         let to_plate = ev.fields.get(hit.part).and_then(|f| f.as_ref()).map_or(ev.model_to_plate[hit.part], |f| f.to_printer);
         let tol = tol_of(pixel, hit.depth, frame_scale(&to_plate));
@@ -954,7 +1177,29 @@ impl Session {
                     let hit_t = dot(sub(hit.point, o), d);
                     (o, d, hit_t)
                 });
-                if let Some(w) = self.exact_want(&hit.object, &hit.object, hit.point, ray_model, kind, tol)? {
+                match self.exact_want(&hit.object, &hit.object, hit.point, ray_model, kind, tol) {
+                    Ok(Some(w)) => return Ok(Some(w)),
+                    Ok(None) => {}
+                    Err(e) => {
+                        if kind == Some(Kind::Vertex) {
+                            if let Some(w) = self.off_mesh_vertex_at_ray(&tracer, from, dir, pixel, kind, Some(hit.depth + 1.5))? {
+                                return Ok(Some(w));
+                            }
+                        } else if matches!(kind, Some(Kind::Edge | Kind::Chain | Kind::Crease | Kind::Edges)) {
+                            if let Some(w) = self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, kind, Some(hit.depth + 1.5))? {
+                                return Ok(Some(w));
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            if kind == Some(Kind::Vertex) {
+                if let Some(w) = self.off_mesh_vertex_at_ray(&tracer, from, dir, pixel, kind, Some(hit.depth + 1.5))? {
+                    return Ok(Some(w));
+                }
+            } else if matches!(kind, Some(Kind::Edge | Kind::Chain | Kind::Crease | Kind::Edges)) {
+                if let Some(w) = self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, kind, Some(hit.depth + 1.5))? {
                     return Ok(Some(w));
                 }
             }
@@ -968,6 +1213,15 @@ impl Session {
                 (_, None) => body,
             }));
         };
+        if kind == Some(Kind::Vertex) {
+            if let Some(w) = self.off_mesh_vertex_at_ray(&tracer, from, dir, pixel, kind, Some(hit.depth + 1.5))? {
+                return Ok(Some(w));
+            }
+        } else if matches!(kind, Some(Kind::Edge | Kind::Chain | Kind::Crease | Kind::Edges)) {
+            if let Some(w) = self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, kind, Some(hit.depth + 1.5))? {
+                return Ok(Some(w));
+            }
+        }
         let names = self.tag_names(&hit.object);
         let name = |tag: u32| names.iter().find(|(t, _)| *t == tag).map(|(_, n)| n.clone());
         let reach = if kind == Some(Kind::Crease) { 3.0 * tol } else { tol };
@@ -1052,7 +1306,7 @@ impl Session {
             let other_slack = (edge_reach * 1.25).max(0.5);
             b.edges
                 .iter()
-                .filter(|e| !e.smooth && edge_of(e.id).is_some())
+                .filter(|e| !e.smooth && e.size >= 1e-6 && e.points.len() >= 2)
                 .filter_map(|e| {
                     let (perp, t_edge, q) = ray_to_polyline(o, d, &e.points)?;
                     if perp > edge_reach {
@@ -1083,7 +1337,7 @@ impl Session {
             (at.edge, at.chain.clone(), p)
         };
         let chained = edge_chain.len() > 1;
-        let edge = if chained {
+        let edge_pair = if chained {
             // Canonical anchor for the chain: prefer non-blend faces (so clicking either the
             // straight edge or its beveled continuation yields the same clean selector,
             // deduplicates Shift-clicks, and supplies planar face normals for drag gizmos).
@@ -1095,13 +1349,19 @@ impl Session {
         } else {
             picked_edge_id.and_then(|id| edge_of(id)).map(|(_, pair)| pair)
         };
+        let edge_named = match edge_pair {
+            Some(pair) => Some(Named::Edge(pair)),
+            None => picked_edge_id
+                .and_then(|id| b.edges.iter().find(|e| e.id == id && !e.smooth && e.size >= 1e-6 && e.points.len() >= 2))
+                .map(|e| Named::EdgeNear(e.at)),
+        };
         let edge_kind = if chained { Kind::Chain } else { Kind::Edge };
         let hit_bevel_face = at.face.filter(|&fid| {
             crate::round::bevel_origin_solid(&b, fid)
                 .is_some_and(|(_, sid)| self.existing_bevel_for_solid(on, &sid).is_some())
         });
         let prefer_bevel_face = hit_bevel_face.is_some_and(|fid| {
-            edge.is_none() || picked_edge_id.is_some_and(|eid| is_bevel_face_own_edge(&b, eid, fid))
+            edge_named.is_none() || picked_edge_id.is_some_and(|eid| is_bevel_face_own_edge(&b, eid, fid))
         });
         let want = |kind: Kind, named: Named| {
             let at_pt = if matches!(kind, Kind::Edge | Kind::Chain) { edge_at } else { p };
@@ -1116,9 +1376,10 @@ impl Session {
                     .iter()
                     .filter_map(|v| {
                         let (perp, t_v) = ray_to_point(o, d, v.at)?;
-                        (perp <= v_reach && t_v <= hit_t + v_slack).then_some((v, perp))
+                        (perp <= v_reach && t_v <= hit_t + v_slack).then_some((v, perp, t_v))
                     })
-                    .min_by(|a, c| a.1.total_cmp(&c.1))
+                    .min_by(|a, c| a.1.total_cmp(&c.1).then_with(|| a.2.total_cmp(&c.2)))
+                    .map(|(v, _, _)| v)
             } else {
                 verts
                     .iter()
@@ -1127,8 +1388,9 @@ impl Session {
                         (d <= v_sphere).then_some((v, d))
                     })
                     .min_by(|a, c| a.1.total_cmp(&c.1))
+                    .map(|(v, _)| v)
             };
-            best.and_then(|(v, _)| inspect::vertex_faces(&b, v).map(|fs| (v.at, fs)))
+            best.map(|v| (v.at, inspect::vertex_faces(&b, v).unwrap_or_default()))
         };
         Ok(match kind {
             Some(Kind::Body) => None,
@@ -1143,29 +1405,30 @@ impl Session {
                         .is_some_and(|f| f.names.iter().any(|n| matches!(n.role, makepad_csg_graph::edges::Role::Corner(..))))
                 });
                 if hit_corner_bevel {
-                    face.and_then(|f| want(Kind::Face, Named::Face(f)))
-                } else {
-                    match nearest_vertex(VERTEX_MODE_PX, 4.0 * tol) {
-                        Some((vat, fs)) => Some(Want {
-                            kind: Kind::Vertex,
-                            on: on.to_string(),
-                            solids: vec![object.to_string()],
-                            at: Some(vat),
-                            named: Some(Named::Vertex(fs)),
-                        }),
-                        None => return Err(format!("no corner vertex within {} pixels: point nearer a corner", 4.0 * NEAR_PX)),
+                    if let Some(w) = face.and_then(|f| want(Kind::Face, Named::Face(f))) {
+                        return Ok(Some(w));
                     }
                 }
+                match nearest_vertex(VERTEX_MODE_PX, 4.0 * tol) {
+                    Some((vat, fs)) => Some(Want {
+                        kind: Kind::Vertex,
+                        on: on.to_string(),
+                        solids: vec![object.to_string()],
+                        at: Some(vat),
+                        named: Some(Named::Vertex(fs)),
+                    }),
+                    None => return Err(format!("no corner vertex within {} pixels: point nearer a corner", VERTEX_MODE_PX)),
+                }
             }
-            Some(Kind::Chain) => match edge {
-                Some(pair) => want(Kind::Chain, Named::Edge(pair)),
+            Some(Kind::Chain) => match edge_named {
+                Some(named) => want(Kind::Chain, named),
                 None => return Err(format!("no edge within {} pixels: point nearer an edge", 3.0 * NEAR_PX)),
             },
             Some(_) if edgy => {
                 if prefer_bevel_face {
                     face.and_then(|f| want(Kind::Face, Named::Face(f)))
-                } else if let Some(pair) = edge {
-                    want(edge_kind, Named::Edge(pair))
+                } else if let Some(named) = edge_named {
+                    want(edge_kind, named)
                 } else {
                     // When hovering/clicking near a narrow filleted edge whose tangent boundaries
                     // are smooth, snap to its editable bevel face within `reach` so already-beveled
@@ -1216,8 +1479,8 @@ impl Session {
                             named: Some(Named::Vertex(fs)),
                         })
                     } else {
-                        match (edge, face) {
-                            (Some(pair), _) => want(edge_kind, Named::Edge(pair)),
+                        match (edge_named, face) {
+                            (Some(named), _) => want(edge_kind, named),
                             (None, Some(f)) => want(Kind::Face, Named::Face(f)),
                             _ => None,
                         }
@@ -1314,11 +1577,54 @@ impl Session {
                 let written = named(&pair[0]).zip(named(&pair[1])).map(|(a, c)| Written::new(&b, WrittenNames::Edge([a, c], inspect::edge_near(&b, [pair[0].as_str(), pair[1].as_str()], edge), chain)));
                 Ok((pair.join(", "), write, what, (selector, written), outline, false, None))
             }
+            Named::EdgeNear(near_pt) => {
+                let probe_pt = at.unwrap_or(near_pt);
+                let Some(edge) = inspect::edge_near_point(&b, probe_pt) else {
+                    return Err(format!("edge is no longer present on `{}`", short(&want.on)));
+                };
+                let chain = want.kind == Kind::Chain;
+                let selector = inspect::edge_near_text(edge.at, chain);
+                let edges: Vec<&makepad_csg_graph::BrepEntity> = if chain {
+                    let probe = edge.points.get(edge.points.len() / 2).copied().unwrap_or(edge.at);
+                    let ids = self.eval.object_exact_at(&want.on, probe, 1e-2)?.map(|a| a.chain).unwrap_or_default();
+                    let list: Vec<_> = b.edges.iter().filter(|e| ids.contains(&e.id)).collect();
+                    if list.is_empty() { vec![edge] } else { list }
+                } else {
+                    vec![edge]
+                };
+                let outline = edges.iter().map(|e| e.points.clone()).collect();
+                let comes = edge.faces.first().map_or(String::new(), |f| feature_words(self, *f));
+                let radius = edge.radius.map_or(String::new(), |r| format!(" of radius {r:.2} mm"));
+                let shape = format!("{} {:.1} mm long{radius}, {}", edge.kind, edge.size, if edge.convex { "convex (an outside edge)" } else { "concave (an inside corner)" });
+                let (write, what) = if chain {
+                    let length: f64 = edges.iter().map(|e| e.size).sum();
+                    (
+                        vec![format!("`{selector}`: {} edges of {of} continuing tangent from the picked edge{comes}. Round them all with `m.brep.fillet(<part>, <radius>, {{edges: {selector}}})`", edges.len())],
+                        format!("A chain of {} edges, {:.1} mm in all, near ({:.1}, {:.1}, {:.1}) mm on `{}` ({shape}).", edges.len(), length, edge.at[0], edge.at[1], edge.at[2], short(&want.on)),
+                    )
+                } else {
+                    (
+                        vec![format!("`{selector}`: an edge of {of}{comes}. Round or bevel it with `m.brep.fillet(<part>, <radius>, {{edges: {selector}}})` or `m.brep.chamfer`")],
+                        format!("The edge near ({:.1}, {:.1}, {:.1}) mm on `{}`: {shape}.", edge.at[0], edge.at[1], edge.at[2], short(&want.on)),
+                    )
+                };
+                let written = Some(Written::new(&b, WrittenNames::EdgeNear(edge.at, chain)));
+                let label = format!("edge ({:.1}, {:.1}, {:.1})", edge.at[0], edge.at[1], edge.at[2]);
+                Ok((label, write, what, (selector, written), outline, false, None))
+            }
             Named::Vertex(faces) => {
-                let matches = inspect::vertices_at_faces(&b, &faces);
-                let d = |v: &inspect::ExactVertex| at.map_or(0.0, |p| dot(sub(v.at, p), sub(v.at, p)));
-                let Some(vertex) = matches.into_iter().min_by(|x, y| d(x).total_cmp(&d(y))) else {
-                    return Err(format!("faces ({}) no longer meet at a corner on `{}`", faces.join(", "), short(&want.on)));
+                let vertex = if faces.is_empty() {
+                    let Some(v) = at.and_then(|p| inspect::vertex_near_point(&b, p)) else {
+                        return Err(format!("corner vertex is no longer present on `{}`", short(&want.on)));
+                    };
+                    v
+                } else {
+                    let matches = inspect::vertices_at_faces(&b, &faces);
+                    let d = |v: &inspect::ExactVertex| at.map_or(0.0, |p| dot(sub(v.at, p), sub(v.at, p)));
+                    let Some(vertex) = matches.into_iter().min_by(|x, y| d(x).total_cmp(&d(y))) else {
+                        return Err(format!("faces ({}) no longer meet at a corner on `{}`", faces.join(", "), short(&want.on)));
+                    };
+                    vertex
                 };
                 let selector = inspect::vertex_selector(&b, &faces, &vertex);
                 let outline = inspect::vertex_outline(&b, &vertex);
@@ -1331,13 +1637,23 @@ impl Session {
                 let write = vec![format!(
                     "`{selector}`: a corner vertex of {of}{comes}. Round or chamfer it with `m.brep.fillet(<part>, <radius>, {{vertices: {selector}}})` or `m.brep.chamfer`"
                 )];
-                let what = format!("The corner vertex where {} meet on `{}`: {shape}.", faces.join(", "), short(&want.on));
-                let face_names: Option<Vec<makepad_csg_graph::edges::FaceName>> = faces
-                    .iter()
-                    .map(|nm| vertex.faces.iter().find_map(|&fid| inspect::face_named(&b, fid, nm)).cloned())
-                    .collect();
-                let written = face_names.map(|fs| Written::new(&b, WrittenNames::Vertex(fs, inspect::vertex_near(&b, &faces, &vertex))));
-                let label = if faces.len() <= 3 {
+                let what = if faces.is_empty() {
+                    format!("The corner vertex at ({:.1}, {:.1}, {:.1}) mm on `{}`: {shape}.", vertex.at[0], vertex.at[1], vertex.at[2], short(&want.on))
+                } else {
+                    format!("The corner vertex where {} meet on `{}`: {shape}.", faces.join(", "), short(&want.on))
+                };
+                let written = if faces.is_empty() {
+                    Some(Written::new(&b, WrittenNames::Vertex(Vec::new(), Some(vertex.at))))
+                } else {
+                    let face_names: Option<Vec<makepad_csg_graph::edges::FaceName>> = faces
+                        .iter()
+                        .map(|nm| vertex.faces.iter().find_map(|&fid| inspect::face_named(&b, fid, nm)).cloned())
+                        .collect();
+                    face_names.map(|fs| Written::new(&b, WrittenNames::Vertex(fs, inspect::vertex_near(&b, &faces, &vertex))))
+                };
+                let label = if faces.is_empty() {
+                    format!("corner ({:.1}, {:.1}, {:.1})", vertex.at[0], vertex.at[1], vertex.at[2])
+                } else if faces.len() <= 3 {
                     faces.join(", ")
                 } else {
                     format!("corner ({} faces)", faces.len())
@@ -1429,11 +1745,12 @@ impl Session {
                 if let Some(face) = at.face.and_then(|f| inspect::face_pick(&b, f)) {
                     rows.push(row(Kind::Face, Named::Face(face)));
                 }
-                if let Some(pair) = at.edge.and_then(|id| b.edges.iter().find(|e| e.id == id)).and_then(|e| inspect::edge_pair(&b, e)) {
+                if let Some(edge) = at.edge.and_then(|id| b.edges.iter().find(|e| e.id == id && !e.smooth)) {
+                    let named = inspect::edge_pair(&b, edge).map_or_else(|| Named::EdgeNear(edge.at), Named::Edge);
                     if at.chain.len() > 1 {
-                        rows.push(row(Kind::Chain, Named::Edge(pair.clone())));
+                        rows.push(row(Kind::Chain, named.clone()));
                     }
-                    rows.push(row(Kind::Edge, Named::Edge(pair)));
+                    rows.push(row(Kind::Edge, named));
                 }
                 if let Some((vat, fs)) = inspect::exact_vertices(&b)
                     .iter()
@@ -1442,7 +1759,7 @@ impl Session {
                         (d <= 4.0 * tol).then_some((v, d))
                     })
                     .min_by(|a, c| a.1.total_cmp(&c.1))
-                    .and_then(|(v, _)| inspect::vertex_faces(&b, v).map(|fs| (v.at, fs)))
+                    .map(|(v, _)| (v.at, inspect::vertex_faces(&b, v).unwrap_or_default()))
                 {
                     rows.push((
                         Want { on: on.to_string(), kind: Kind::Vertex, solids: vec![object.to_string()], at: Some(vat), named: Some(Named::Vertex(fs)) },
@@ -1521,11 +1838,18 @@ impl Session {
                 };
                 // an exact part's face, edge or vertex by what a script writes for it
                 if let Some(text) = str_arg(v, "select") {
-                    let (named, chain, near) = parse_selector(text)?;
+                    let (mut named, chain, near) = parse_selector(text)?;
+                    if matches!(&named, Named::Vertex(fs) if fs.is_empty())
+                        && (matches!(kind, Some(Kind::Edge | Kind::Chain)) || (kind.is_none() && chain))
+                    {
+                        if let Some(q) = near {
+                            named = Named::EdgeNear(q);
+                        }
+                    }
                     let kind = match (&named, kind) {
                         (Named::Face(_), None | Some(Kind::Face)) => Kind::Face,
-                        (Named::Edge(_), None) => if chain { Kind::Chain } else { Kind::Edge },
-                        (Named::Edge(_), Some(k @ (Kind::Edge | Kind::Chain))) => k,
+                        (Named::Edge(_) | Named::EdgeNear(_), None) => if chain { Kind::Chain } else { Kind::Edge },
+                        (Named::Edge(_) | Named::EdgeNear(_), Some(k @ (Kind::Edge | Kind::Chain))) => k,
                         (Named::Vertex(_), None | Some(Kind::Vertex)) => Kind::Vertex,
                         (_, Some(k)) => return Err(format!("'select' `{text}` is not a {}", k.name())),
                     };
@@ -1646,6 +1970,7 @@ impl Session {
         Some(match named {
             Named::Face(t) => Named::Face(rename(t)),
             Named::Edge([a, b]) => Named::Edge([rename(a), rename(b)]),
+            Named::EdgeNear(p) => Named::EdgeNear(*p),
             Named::Vertex(fs) => {
                 let mut out: Vec<String> = fs.iter().map(|t| rename(t)).collect();
                 out.sort();

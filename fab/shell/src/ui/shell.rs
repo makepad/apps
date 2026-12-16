@@ -908,9 +908,16 @@ fn side_placement(editor: Editor, tree: &AreaTree, width: f64, narrow: bool, alo
     let design = mode == Some(PlateMode::Design) && page.is_none()
         && !tree.any_instance(&|i| i.editor == editor);
     let threshold = if was_offered { PART_SIDE_MIN_VIEW - PART_SIDE_HYST } else { PART_SIDE_MIN_VIEW };
-    let offered = design && !tests_take_side && tree.lead_plate_area(alone).and_then(|area| {
-        tree.area_width(area, width, narrow, alone, DOCK_SPLITTER_W, (FIRST_PANE_WIDTH, SECOND_PANE_FLOOR))
-    }).is_some_and(|w| w >= threshold);
+    let fits = |area, view_alone| tree.area_width(
+        area, width, narrow, view_alone, DOCK_SPLITTER_W, (FIRST_PANE_WIDTH, SECOND_PANE_FLOOR),
+    ).is_some_and(|w| w >= threshold);
+    let plate_fits = if let Some(area) = tree.lead_plate_area(alone) {
+        fits(area, alone)
+    } else {
+        tree.plate_area(alone).is_some_and(|area| fits(area, alone))
+            || (alone.is_some() && !narrow && tree.plate_area(None).is_some_and(|area| fits(area, None)))
+    };
+    let offered = design && !tests_take_side && plate_fits;
     let want_tab = design && !offered;
     let host = if want_tab { part_host_area(tree, alone) } else { None };
     PartPlacement { offered, want_tab, host, forward: want_tab && forward_on_fall,
@@ -1204,6 +1211,9 @@ pub struct FabShell {
     /// what their drop does rides it ([`UiState::drop_chip`]).
     #[rust]
     file_drag: Option<(Vec<std::path::PathBuf>, DVec2)>,
+    /// Active smooth collapse animation when a docked area is closing.
+    #[rust]
+    collapse_anim: Option<DockCollapseAnim>,
     #[rust]
     chip_list: Option<DrawList2d>,
     #[live]
@@ -1218,6 +1228,104 @@ pub struct FabShell {
 
 /// Below this width a pinned side column keeps at most a third of its split.
 pub const NARROW: f64 = 1100.0;
+
+/// Duration (seconds) of a docked area's smooth collapse when closed.
+const DOCK_COLLAPSE_SECS: f64 = 0.28;
+/// Smooth S-curve ease-in-out for collapsing a closed dock pane (responsive start, fluid glide, soft settle).
+const DOCK_COLLAPSE_EASE: makepad_widgets_core::animator::Ease = makepad_widgets_core::animator::Ease::InOutQuad;
+
+struct ClosedSplit {
+    split_id: AreaId,
+    collapse_a: bool,
+    closing_areas: Vec<AreaId>,
+    closing_tabs: Vec<LiveId>,
+}
+
+struct DockCollapseAnim {
+    target: WorkspaceDef,
+    splitter_dock_id: LiveId,
+    collapse_a: bool,
+    start_pane: f64,
+    closing_areas: Vec<AreaId>,
+    closing_tabs: Vec<LiveId>,
+    elapsed: f64,
+    last_time: Option<f64>,
+    next_frame: NextFrame,
+}
+
+fn collect_area_ids_and_tabs(tree: &AreaTree, areas: &mut Vec<AreaId>, tabs: &mut Vec<LiveId>) {
+    match tree {
+        AreaTree::Area { id, tabs: insts, .. } => {
+            areas.push(*id);
+            for inst in insts {
+                tabs.push(inst.tab());
+            }
+        }
+        AreaTree::Split { a, b, .. } => {
+            collect_area_ids_and_tabs(a, areas, tabs);
+            collect_area_ids_and_tabs(b, areas, tabs);
+        }
+    }
+}
+
+/// Structural equality between two area subtrees: matches area/split ids, axes, and tab lists
+/// while tolerating sash `align` or front-tab `selected` drift on unrelated surviving branches.
+fn same_tree_structure(a: &AreaTree, b: &AreaTree) -> bool {
+    match (a, b) {
+        (AreaTree::Area { id, tabs, .. }, AreaTree::Area { id: id2, tabs: tabs2, .. }) => {
+            id == id2 && tabs == tabs2
+        }
+        (
+            AreaTree::Split { id, axis, a: la, b: lb, .. },
+            AreaTree::Split { id: id2, axis: axis2, a: ra, b: rb, .. },
+        ) => id == id2 && axis == axis2 && same_tree_structure(la, ra) && same_tree_structure(lb, rb),
+        _ => false,
+    }
+}
+
+/// Detects when `new` is produced from `old` by collapsing one side of a single split
+/// (the exact structural diff of closing a docked area), returning that split's id,
+/// which side collapses (`collapse_a`), and all areas/tabs inside the closing side.
+fn diff_closed_split(old: &AreaTree, new: &AreaTree) -> Option<ClosedSplit> {
+    let AreaTree::Split { id, axis, a, b, .. } = old else {
+        return None;
+    };
+    if same_tree_structure(b, new) {
+        let mut closing_areas = Vec::new();
+        let mut closing_tabs = Vec::new();
+        collect_area_ids_and_tabs(a, &mut closing_areas, &mut closing_tabs);
+        return Some(ClosedSplit {
+            split_id: *id,
+            collapse_a: true,
+            closing_areas,
+            closing_tabs,
+        });
+    }
+    if same_tree_structure(a, new) {
+        let mut closing_areas = Vec::new();
+        let mut closing_tabs = Vec::new();
+        collect_area_ids_and_tabs(b, &mut closing_areas, &mut closing_tabs);
+        return Some(ClosedSplit {
+            split_id: *id,
+            collapse_a: false,
+            closing_areas,
+            closing_tabs,
+        });
+    }
+    let AreaTree::Split { id: nid, axis: naxis, a: na, b: nb, .. } = new else {
+        return None;
+    };
+    if id != nid || axis != naxis {
+        return None;
+    }
+    if same_tree_structure(b, nb) {
+        diff_closed_split(a, na)
+    } else if same_tree_structure(a, na) {
+        diff_closed_split(b, nb)
+    } else {
+        None
+    }
+}
 
 const ELECTRONICS_PANELS: &[(Editor, fn(&WidgetRef, &mut Cx))] = &[
     (Editor::Board, |body, cx| { if let Some(mut pane) = body.borrow_mut::<BoardPane>() { pane.release(cx); } }),
@@ -1830,9 +1938,158 @@ impl FabShell {
         self.view.redraw(cx);
     }
 
+    fn is_closing_area(&self, area: AreaId) -> bool {
+        self.collapse_anim.as_ref().is_some_and(|a| a.closing_areas.contains(&area))
+    }
+
+    fn is_closing_tab(&self, tab: LiveId) -> bool {
+        self.collapse_anim.as_ref().is_some_and(|a| a.closing_tabs.contains(&tab))
+    }
+
+    /// Cancels an active dock-collapse animation without committing its target tree,
+    /// restoring normal splitter clamping.
+    fn cancel_collapse(&mut self, cx: &mut Cx) {
+        if let Some(anim) = self.collapse_anim.take() {
+            self.view.dock(cx, ids!(main.dock)).set_splitter_unclamp(cx, anim.splitter_dock_id, false);
+        }
+    }
+
+    /// Starts a smooth eased collapse animation if `def` closes one side of a single split
+    /// that is currently laid out in the dock.
+    fn try_start_collapse(&mut self, cx: &mut Cx, def: &WorkspaceDef) -> bool {
+        let same_ws = self.shown.is_some_and(|(id, _)| id == def.id);
+        let single_area_closed = same_ws
+            && self.areas.as_ref().is_some_and(|old| old.areas().len() == def.tree.areas().len() + 1);
+        if self.compact
+            || self.page.is_some()
+            || self.maximized.is_some()
+            || def.maximized.is_some()
+            || self.drag.is_some()
+            || self.corner.is_some()
+        {
+            return false;
+        }
+        if !same_ws {
+            return false;
+        }
+        let Some(old_tree) = self.areas.as_ref() else {
+            return false;
+        };
+        let Some(mut closed) = diff_closed_split(old_tree, &def.tree) else {
+            if single_area_closed {
+                log!("fab dock collapse skipped: diff_closed_split mismatch");
+            }
+            return false;
+        };
+        let splitter_dock_id = Self::split_dock_id(old_tree, closed.split_id);
+        let dock = self.view.dock(cx, ids!(main.dock));
+        if !dock.contains_item(splitter_dock_id) {
+            if single_area_closed {
+                log!("fab dock collapse skipped: missing splitter item {:?}", splitter_dock_id);
+            }
+            return false;
+        }
+        let Some((_, pos, span)) = dock.splitter_info(splitter_dock_id) else {
+            if single_area_closed {
+                log!("fab dock collapse skipped: splitter not laid out {:?}", splitter_dock_id);
+            }
+            return false;
+        };
+        if span <= 1.0 {
+            return false;
+        }
+        let start_pane = if closed.collapse_a { pos } else { (span - pos).max(0.0) };
+        if start_pane <= 1.0 {
+            return false;
+        }
+        // Include any transient tabs currently attached to the closing area(s).
+        for (set, item) in &self.layout {
+            if let DockItem::Tabs { tabs, .. } = item {
+                if self.area_of_set(*set).is_some_and(|a| closed.closing_areas.contains(&a)) {
+                    for &tab in tabs {
+                        if !closed.closing_tabs.contains(&tab) {
+                            closed.closing_tabs.push(tab);
+                        }
+                    }
+                }
+            }
+        }
+        dock.set_splitter_unclamp(cx, splitter_dock_id, true);
+        self.collapse_anim = Some(DockCollapseAnim {
+            target: def.clone(),
+            splitter_dock_id,
+            collapse_a: closed.collapse_a,
+            start_pane,
+            closing_areas: closed.closing_areas,
+            closing_tabs: closed.closing_tabs,
+            elapsed: 0.0,
+            last_time: None,
+            next_frame: cx.new_next_frame(),
+        });
+        self.screen_stale = true;
+        self.nubs(cx);
+        true
+    }
+
+    /// Commits the target workspace of an active dock-collapse animation immediately.
+    fn finish_collapse(&mut self, cx: &mut Cx, state: Option<&mut AppState>) {
+        let Some(anim) = self.collapse_anim.take() else {
+            return;
+        };
+        self.view.dock(cx, ids!(main.dock)).set_splitter_unclamp(cx, anim.splitter_dock_id, false);
+        if let Some(state) = state {
+            self.update_part_placement(state, Some(&anim.target));
+        }
+        self.show_workspace(cx, &anim.target);
+        let kind = anim.target.kind();
+        if let Some((_, panel)) = self.panel_in.take_if(|(asked, _)| *asked == kind) {
+            self.show_panel(cx, panel);
+        }
+    }
+
+    /// Advances the active dock-collapse animation by one frame along [`DOCK_COLLAPSE_EASE`].
+    fn step_collapse(&mut self, cx: &mut Cx, time: f64, state: Option<&mut AppState>) {
+        let (done, splitter_dock_id, align) = {
+            let Some(anim) = self.collapse_anim.as_mut() else {
+                return;
+            };
+            // Clamp per-frame dt so a heavy 3D viewport resize frame never skips most of the glide.
+            let dt = anim.last_time.map_or(1.0 / 60.0, |t| (time - t).clamp(0.0, 0.025));
+            anim.last_time = Some(time);
+            anim.elapsed = (anim.elapsed + dt).min(DOCK_COLLAPSE_SECS);
+            let t = (anim.elapsed / DOCK_COLLAPSE_SECS).clamp(0.0, 1.0);
+            let eased = DOCK_COLLAPSE_EASE.map(t);
+            let remaining = anim.start_pane * (1.0 - eased);
+            if t >= 1.0 - 1e-4 || remaining <= 0.5 {
+                (true, anim.splitter_dock_id, SplitterAlign::FromA(0.0))
+            } else {
+                anim.next_frame = cx.new_next_frame();
+                let align = if anim.collapse_a {
+                    SplitterAlign::FromA(remaining)
+                } else {
+                    SplitterAlign::FromB(remaining)
+                };
+                (false, anim.splitter_dock_id, align)
+            }
+        };
+        if done {
+            self.finish_collapse(cx, state);
+            return;
+        }
+        if let Some(DockItem::Splitter { align: stored, .. }) = self.layout.get_mut(&splitter_dock_id) {
+            *stored = align;
+        }
+        let dock = self.view.dock(cx, ids!(main.dock));
+        dock.set_splitter_align(cx, splitter_dock_id, align, false);
+        dock.redraw(cx);
+        self.view.widget(cx, ids!(area_nubs)).redraw(cx);
+        self.view.redraw(cx);
+    }
+
     /// The areas laid out again as they are (a mode came or went, the window crossed a width,
     /// a drag ended without a drop). A dock load, bodies kept.
     fn relayout(&mut self, cx: &mut Cx) {
+        self.cancel_collapse(cx);
         if let Some(tree) = self.areas.clone() {
             let map = self.present_now(&tree, &[]);
             self.apply_layout(cx, map);
@@ -1843,6 +2100,7 @@ impl FabShell {
     /// says. Every editor keeps its state (`load_state_preserving_items`). O(areas + tabs) and a
     /// dock load, on a switch or an edit.
     pub fn show_workspace(&mut self, cx: &mut Cx, def: &WorkspaceDef) {
+        self.cancel_collapse(cx);
         self.shown = Some((def.id, def.shape));
         self.kind = Some(def.kind());
         self.maximized = def.maximized;
@@ -2087,17 +2345,22 @@ impl FabShell {
         // a page over the workspace has Back, not an area's nub
         let layout = if self.page.is_some() { &DockMap::new() } else { &self.layout };
         let total_areas = self.areas.as_ref().map_or(0, |tree| tree.areas().len());
+        let closing_count = self.collapse_anim.as_ref().map_or(0, |a| a.closing_areas.len());
+        let remaining_areas = total_areas.saturating_sub(closing_count);
         let maximize = if self.compact {
             None
         } else if self.maximized.is_some() {
             Some(true)
-        } else if total_areas > 1 {
+        } else if remaining_areas > 1 {
             Some(false)
         } else {
             None
         };
         let mut areas: Vec<(LiveId, NotchedArea)> = layout.iter().filter_map(|(set, item)| match item {
             DockItem::Tabs { tabs, selected, hide_tab_bar, .. } => {
+                if self.area_of_set(*set).is_some_and(|a| self.is_closing_area(a)) {
+                    return None;
+                }
                 let tab = *tabs.get(*selected)?;
                 match layout.get(&tab) {
                     Some(DockItem::Tab { kind, .. }) if tab != GHOST_TAB => {
@@ -2138,6 +2401,7 @@ impl FabShell {
     /// a pick shows that one). O(editors + layout items + tabs + areas) per open.
     fn open_area_menu(&mut self, cx: &mut Cx, tab: LiveId, anchor: Rect, state: Option<&AppState>) {
         let Some(area) = self.area_of_shown_tab(tab) else { return };
+        if self.is_closing_area(area) { return; }
         let Some(tree) = &self.areas else { return };
         let Some((tabs, selected)) = tree.stack_of(area) else { return };
         let front = tabs.get(selected).copied();
@@ -2177,6 +2441,7 @@ impl FabShell {
     /// those the area holds are marked (picking one brings it forward, or opens a 3D tab in that mode).
     fn open_add_menu(&mut self, cx: &mut Cx, tab: LiveId, anchor: Rect, state: Option<&AppState>) {
         let Some(area) = self.area_of_shown_tab(tab) else { return };
+        if self.is_closing_area(area) { return; }
         let Some(tree) = &self.areas else { return };
         let Some((tabs, _)) = tree.stack_of(area) else { return };
         let cur_mode = state.map(ViewportMenuMode::from_state).or(self.last_viewport_mode).unwrap_or(ViewportMenuMode::Design);
@@ -2307,6 +2572,9 @@ impl FabShell {
     /// A tab pressed: it is in front of its area (the tree keeps it, the file once the hand lets
     /// go); a mode's editor stays in front until another tab of its stack is pressed.
     fn tab_pressed(&mut self, cx: &mut Cx, tab: LiveId, state: Option<&AppState>) {
+        if self.is_closing_tab(tab) {
+            return;
+        }
         let prev_front = self.focused_tab().map(|(t, _)| t);
         if let Some(set) = self.set_of_tab(tab) {
             if let Some(DockItem::Tabs { tabs, selected, .. }) = self.layout.get_mut(&set) {
@@ -2417,6 +2685,9 @@ impl FabShell {
                 }
                 DockAction::TabWasPressed(tab) => self.tab_pressed(cx, tab, state),
                 DockAction::TabCloseWasPressed(tab) => {
+                    if self.is_closing_tab(tab) {
+                        continue;
+                    }
                     if let Some((area, instance)) = self.areas.as_ref().and_then(|tree| {
                         tree.instances().into_iter().find(|(_, i)| i.tab() == tab)
                     }) {
@@ -2440,8 +2711,11 @@ impl FabShell {
     /// A nub's drag began: the whole area moves, its front editor first on the chip. At a
     /// phone's width there is no other area on screen to drop it by: nothing moves.
     fn drag_area(&mut self, cx: &mut Cx, tab: LiveId) {
-        if self.compact {
+        if self.compact || self.is_closing_tab(tab) {
             return;
+        }
+        if self.collapse_anim.is_some() {
+            self.finish_collapse(cx, None);
         }
         // the chip's press opened the area's menu: a drag moves the area instead
         if let Some(mut layer) = self.view.widget(cx, ids!(menu_layer)).borrow_mut::<crate::ui::menu::FabMenuLayer>() {
@@ -2470,7 +2744,7 @@ impl FabShell {
         let Some(mut gesture) = self.corner.take() else {
             // A maximized leaf fills the dock even after its tree is split. There is no
             // visible sibling or sash in that presentation to preview or commit.
-            if matches!(phase, CornerPhase::Move) && start == at && !self.compact && self.maximized.is_none() {
+            if matches!(phase, CornerPhase::Move) && start == at && !self.compact && self.maximized.is_none() && self.collapse_anim.is_none() {
                 let Some(area) = self.area_of_shown_tab(tab) else { return };
                 let neighbours = self.area_rects(cx);
                 let Some(&(_, rect)) = neighbours.iter().find(|(id, _)| *id == area) else { return };
@@ -2727,6 +3001,11 @@ impl FabShell {
                 cx.action(StageAction::PartsSidebar(true));
                 if let Some(vp) = self.areas.as_ref().and_then(|t| t.showing(Editor::Viewport)) {
                     self.set_focused_area(cx, Some(vp), true, true);
+                } else if let Some((area, instance)) = self.areas.as_ref().and_then(|t| {
+                    t.instances().into_iter().find(|(_, i)| i.editor == Editor::Viewport)
+                }) {
+                    cx.action(ShellAction::EditAreas(WorkspaceOp::Select { area, instance }));
+                    self.set_focused_area(cx, Some(area), true, true);
                 }
             }
             return;
@@ -2736,6 +3015,11 @@ impl FabShell {
                 cx.action(StageAction::PartSidebar(true));
                 if let Some(vp) = self.areas.as_ref().and_then(|t| t.showing(Editor::Viewport)) {
                     self.set_focused_area(cx, Some(vp), true, true);
+                } else if let Some((area, instance)) = self.areas.as_ref().and_then(|t| {
+                    t.instances().into_iter().find(|(_, i)| i.editor == Editor::Viewport)
+                }) {
+                    cx.action(ShellAction::EditAreas(WorkspaceOp::Select { area, instance }));
+                    self.set_focused_area(cx, Some(area), true, true);
                 }
             }
             return;
@@ -2800,7 +3084,7 @@ impl FabShell {
     pub fn focused_area(&self) -> Option<AreaId> {
         let (shown_ws, _) = self.shown?;
         let (ws, area) = self.focused_area?;
-        (ws == shown_ws && self.front_tab_of_area(area).is_some()).then_some(area)
+        (ws == shown_ws && !self.is_closing_area(area) && self.front_tab_of_area(area).is_some()).then_some(area)
     }
 
     /// The front tab and editor of the dock area currently holding dock focus.
@@ -2852,12 +3136,12 @@ impl FabShell {
             }
         }
         let valid = self.focused_area
-            .filter(|(ws, area)| *ws == shown_ws && self.front_tab_of_area(*area).is_some());
+            .filter(|(ws, area)| *ws == shown_ws && !self.is_closing_area(*area) && self.front_tab_of_area(*area).is_some());
         if valid.is_none() {
             // In a single-area layout, focus that sole pane automatically so typing works right away.
             let mut shown_areas = self.layout.iter().filter_map(|(set, item)| match item {
                 DockItem::Tabs { tabs, selected, .. } if tabs.get(*selected).is_some_and(|t| *t != GHOST_TAB) => {
-                    self.area_of_set(*set)
+                    self.area_of_set(*set).filter(|a| !self.is_closing_area(*a))
                 }
                 _ => None,
             });
@@ -2885,12 +3169,17 @@ impl FabShell {
                 return false;
             }
         }
-        let part_side = body.view(cx, ids!(model_ui.part_side));
-        if !part_side.visible() {
-            return false;
-        }
         let part_card = body.view(cx, ids!(model_ui.part_side.part_room.part_card));
-        part_card.area().is_valid(cx) && part_card.area().rect(cx).contains(abs)
+        if body.view(cx, ids!(model_ui.part_side)).visible()
+            && part_card.area().is_valid(cx)
+            && part_card.area().rect(cx).contains(abs)
+        {
+            return true;
+        }
+        let analysis_card = body.view(cx, ids!(model_ui.analysis_side.analysis_card));
+        body.view(cx, ids!(model_ui.analysis_side)).visible()
+            && analysis_card.area().is_valid(cx)
+            && analysis_card.area().rect(cx).contains(abs)
     }
 
     /// Resolves the toolbar search widget for the currently focused dock tab, if that tab has one.
@@ -2919,6 +3208,11 @@ impl FabShell {
                 (!w.is_empty() && w.visible()).then_some(DockSearchTarget::Library(w))
             }
             Editor::Viewport if self.focused_part_sidebar => {
+                if body.view(cx, ids!(model_ui.analysis_side)).visible() {
+                    if let Some(t) = pick_search(ids!(model_ui.analysis_side.analysis_card.analysis_panel.side_bar.search)) {
+                        return Some(t);
+                    }
+                }
                 if !body.view(cx, ids!(model_ui.part_side)).visible() {
                     return None;
                 }
@@ -2975,6 +3269,9 @@ impl FabShell {
                     .and_then(|pos| self.press_area(pos.part(), pos.id()))
             });
         if let Some(area) = area {
+            if self.is_closing_area(area) {
+                return;
+            }
             self.pressed_area = Some((ws, area));
             let part_sidebar = self.point_in_part_sidebar(cx, area, abs);
             self.set_focused_area(cx, Some(area), part_sidebar, true);
@@ -2996,6 +3293,12 @@ impl FabShell {
             self.screen_stale |= matches!(action, DockAction::TabWasPressed(_) | DockAction::Drop(_) | DockAction::TabCloseWasPressed(_));
             match action {
                 DockAction::ShouldTabStartDrag(tab_id) => {
+                    if self.is_closing_tab(tab_id) {
+                        continue;
+                    }
+                    if self.collapse_anim.is_some() {
+                        self.finish_collapse(cx, None);
+                    }
                     self.drag_tab(tab_id);
                     dock.tab_start_drag(cx, tab_id, DragItem::FilePath { path: String::new(), internal_id: Some(tab_id) });
                 }
@@ -3134,6 +3437,12 @@ pub struct LightEditors(pub Vec<Editor>);
 impl Widget for FabShell {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         if matches!(event, Event::Signal) { self.sync_review(cx, false); }
+        if let Event::NextFrame(ne) = event {
+            if self.collapse_anim.as_ref().is_some_and(|a| ne.set.contains(&a.next_frame)) {
+                let state = scope.data.get_mut::<AppState>();
+                self.step_collapse(cx, ne.time, state);
+            }
+        }
         if let Event::Actions(actions) = event {
             if self.nub_actions(cx, actions) {
                 return;
@@ -3172,6 +3481,7 @@ impl Widget for FabShell {
         // Keep the resident AI dock panel's engine pumped on background events even when its tab
         // is closed or stacked behind another editor.
         if matches!(event, Event::Signal | Event::NextFrame(_) | Event::Timer(_) | Event::Actions(_))
+            && !self.is_closing_tab(Editor::Ai.tab())
             && scope.data.get::<AppState>().is_none_or(|s| !s.ui.on_screen(Editor::Ai))
         {
             let resident_ai = {
@@ -3257,11 +3567,14 @@ impl Widget for FabShell {
             if actions.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::ShowPlates))) {
                 self.show_panel(cx, Editor::Plates);
             }
-            if actions.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::ShowAi(true) | ShellAction::ToggleAi))) {
-                if state.is_some_and(|s| s.ui.ai_visible()) {
-                    self.focus_editor = Some(Editor::Ai);
-                    self.focus_ai = true;
-                }
+            if actions.iter().any(|a| match a.downcast_ref::<ShellAction>() {
+                Some(ShellAction::ShowAi(true)) => true,
+                // App::handle_actions already applied ToggleAi before widgets handle Actions.
+                Some(ShellAction::ToggleAi) => state.is_some_and(|s| s.ui.ai_visible()),
+                _ => false,
+            }) {
+                self.focus_editor = Some(Editor::Ai);
+                self.focus_ai = true;
             }
             // An electronics view's focus, plain or from its widget: the board pane answers it.
             for a in actions.iter() {
@@ -3400,31 +3713,53 @@ impl Widget for FabShell {
                 relay = true;
             }
         }
-        if let Some(state) = scope.data.get_mut::<AppState>() {
-            if relay || want_ws.is_some() {
-                self.update_part_placement(state, want_ws.as_ref());
+        let mut animating_collapse = false;
+        if let Some(def) = &want_ws {
+            if !relay
+                && self.collapse_anim.as_ref().is_some_and(|a| a.target.id == def.id && a.target.shape == def.shape)
+            {
+                if let Some(anim) = &mut self.collapse_anim {
+                    anim.target = def.clone();
+                }
+                animating_collapse = true;
             } else {
-                self.sync_part_placement(cx, state);
+                if self.collapse_anim.is_some() {
+                    self.cancel_collapse(cx);
+                }
+                if !relay && self.try_start_collapse(cx, def) {
+                    animating_collapse = true;
+                }
             }
+        } else if self.collapse_anim.is_some() {
+            self.cancel_collapse(cx);
         }
-        if let Some(def) = want_ws {
-            self.show_workspace(cx, &def);
-            let kind = def.kind();
-            if let Some((_, panel)) = self.panel_in.take_if(|(asked, _)| *asked == kind) {
-                self.show_panel(cx, panel);
+        if !animating_collapse {
+            if let Some(state) = scope.data.get_mut::<AppState>() {
+                if relay || want_ws.is_some() {
+                    self.update_part_placement(state, want_ws.as_ref());
+                } else {
+                    self.sync_part_placement(cx, state);
+                }
             }
-        } else if relay {
-            self.drag = None;
-            self.reset_corner(cx);
-            self.relayout(cx);
-        } else if self.narrow && self.width != self.narrow_fit {
-            // resized while narrow: the pinned columns keep their third, no load
-            self.narrow_fit = self.width;
-            if let Some(tree) = &self.areas {
-                let dock = self.view.dock(cx, ids!(main.dock));
-                if self.maximized.is_none() {
-                    for (split, align) in tree.narrow_sizes(self.width) {
-                        dock.set_splitter_align(cx, Self::split_dock_id(tree, split), align, false);
+            if let Some(def) = want_ws {
+                self.show_workspace(cx, &def);
+                let kind = def.kind();
+                if let Some((_, panel)) = self.panel_in.take_if(|(asked, _)| *asked == kind) {
+                    self.show_panel(cx, panel);
+                }
+            } else if relay {
+                self.drag = None;
+                self.reset_corner(cx);
+                self.relayout(cx);
+            } else if self.narrow && self.width != self.narrow_fit {
+                // resized while narrow: the pinned columns keep their third, no load
+                self.narrow_fit = self.width;
+                if let Some(tree) = &self.areas {
+                    let dock = self.view.dock(cx, ids!(main.dock));
+                    if self.maximized.is_none() {
+                        for (split, align) in tree.narrow_sizes(self.width) {
+                            dock.set_splitter_align(cx, Self::split_dock_id(tree, split), align, false);
+                        }
                     }
                 }
             }
@@ -3448,7 +3783,7 @@ impl Widget for FabShell {
         }
         // Fitting the recorder can send a persistent Resize. Its measurements must come from
         // the workspace's own geometry once the corner gesture has settled.
-        if self.corner.is_none() {
+        if self.corner.is_none() && self.collapse_anim.is_none() {
             self.fit_transport(cx);
         }
         self.sync_review(cx, true);
@@ -3518,7 +3853,10 @@ impl FabShell {
             let plate = Editor::Viewport.kind();
             let hidden: Vec<LiveId> = items.iter().filter(|(id, (kind, _))| *kind == plate && !shown.contains(id)).map(|(id, _)| *id).collect();
             let plates: Vec<WidgetRef> = shown.iter().filter_map(|id| items.get(id).filter(|(kind, _)| *kind == plate)).map(|(_, body)| body.clone()).collect();
-            (Editor::screen_bits(shown.iter().filter_map(|id| items.get(id).map(|(kind, _)| *kind))), hidden, plates)
+            let active_kinds = shown.iter()
+                .filter(|id| !self.is_closing_tab(**id))
+                .filter_map(|id| items.get(id).map(|(kind, _)| *kind));
+            (Editor::screen_bits(active_kinds), hidden, plates)
         };
         // the Plate views on screen by instance number: the first leads ([`ViewportState::lead_plate`])
         let mut shown: Vec<(u32, PaneId)> = plates_shown.iter()
@@ -3556,7 +3894,7 @@ impl FabShell {
             // traced field parts) on the device's poses, so a part dragged on the plate would show
             // where it was until the drop.
             let device = 1u64 << Editor::Device as u64;
-            if state.ui.screen & device != 0 && screen & device == 0 {
+            if self.collapse_anim.is_none() && state.ui.screen & device != 0 && screen & device == 0 {
                 for &(panel, park) in ELECTRONICS_PARK {
                     let body = dock.borrow_mut().and_then(|mut dock| dock.items().get(&panel.tab()).map(|(_, body)| body.clone()));
                     if let Some(body) = body { park(&body, cx); }

@@ -131,7 +131,7 @@ fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 /// Apply an element's rigid pose (metres) to a point in mm.
 #[inline]
-fn pose_point_mm(pose: Option<[[f32; 4]; 3]>, p: [f64; 3]) -> [f64; 3] {
+pub(crate) fn pose_point_mm(pose: Option<[[f32; 4]; 3]>, p: [f64; 3]) -> [f64; 3] {
     let Some(m) = pose else { return p };
     let x = p[0] * 0.001;
     let y = p[1] * 0.001;
@@ -145,7 +145,7 @@ fn pose_point_mm(pose: Option<[[f32; 4]; 3]>, p: [f64; 3]) -> [f64; 3] {
 
 /// Apply an element's rigid rotation to a unit normal vector.
 #[inline]
-fn pose_dir(pose: Option<[[f32; 4]; 3]>, n: [f64; 3]) -> [f64; 3] {
+pub(crate) fn pose_dir(pose: Option<[[f32; 4]; 3]>, n: [f64; 3]) -> [f64; 3] {
     let Some(m) = pose else { return n };
     let r = [
         m[0][0] as f64 * n[0] + m[0][1] as f64 * n[1] + m[0][2] as f64 * n[2],

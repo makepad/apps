@@ -74,7 +74,6 @@ pub const COMMANDS: &[(&str, &str, Option<Key>)] = &[
     ("round", "Round the Picked Edges", None),
     ("chamfer", "Chamfer the Picked Edges", None),
     ("pull", "Pull the Picked Face", None),
-    ("hole", "Drill a Hole at the Picked Face", None),
     ("shell", "Shell, Open at the Picked Faces", None),
     ("offset", "Offset the Part's Surface", None),
     ("mirror", "Mirror the Part Across a Plane", None),

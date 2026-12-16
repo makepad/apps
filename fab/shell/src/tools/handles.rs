@@ -213,10 +213,66 @@ struct Drag {
     snapped: bool,
 }
 
+/// Sibling balanced-dimension snap targets for a numeric parameter handle (e.g. box `.size.0`
+/// matching `.size.1`/`.size.2`, cone `.top_radius` matching `.radius`, cylinder `.height`
+/// matching `2 * radius`, or paired `rx`/`ry` / `width`/`depth` parameters).
+fn balanced_targets(p: &ParamView, params: &[ParamView]) -> Vec<f64> {
+    let mut out = Vec::new();
+    let push_unique = |out: &mut Vec<f64>, v: f64| {
+        if v.is_finite() && v > 1e-4 && !out.iter().any(|x| (*x - v).abs() < 1e-6) {
+            out.push(v);
+        }
+    };
+    let num_of = |key: &str| -> Option<f64> {
+        params.iter().find(|q| q.key == key).and_then(|q| q.value.num())
+    };
+    if let Some((prefix, idx)) = p.key.rsplit_once(".size.") {
+        for k in ["0", "1", "2"] {
+            if k != idx {
+                if let Some(v) = num_of(&format!("{prefix}.size.{k}")) {
+                    push_unique(&mut out, v);
+                }
+            }
+        }
+    } else if let Some((prefix, field)) = p.key.rsplit_once('.') {
+        let siblings: &[(&str, f64)] = match field {
+            "top_radius" => &[("radius", 1.0)],
+            "radius" => &[("top_radius", 1.0)],
+            "height" => &[("radius", 2.0), ("width", 1.0), ("depth", 1.0)],
+            "width" => &[("depth", 1.0), ("length", 1.0), ("height", 1.0)],
+            "depth" | "length" => &[("width", 1.0), ("height", 1.0)],
+            "radius_x" => &[("radius_y", 1.0)],
+            "radius_y" => &[("radius_x", 1.0)],
+            "rx" => &[("ry", 1.0)],
+            "ry" => &[("rx", 1.0)],
+            _ => &[],
+        };
+        for &(sib, scale) in siblings {
+            if let Some(v) = num_of(&format!("{prefix}.{sib}")) {
+                push_unique(&mut out, v * scale);
+            }
+        }
+    }
+    out
+}
+
+fn snap_balanced_param(v: f64, targets: &[f64], tol_mm: f64) -> Option<f64> {
+    let mut best: Option<(f64, f64)> = None;
+    for &t in targets {
+        let band = tol_mm.max((t.abs() * 0.04).clamp(0.5, 4.0)).min(6.0);
+        let d = (v - t).abs();
+        if d <= band && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, t));
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
 /// Evaluate one pointer step of an active handle drag against its frozen start frame.
 fn step_drag(
     drag: &mut Drag,
     p: &ParamView,
+    params: &[ParamView],
     boxes: &[ObjectBox],
     ptr: &DragPointer,
     view: V3,
@@ -227,15 +283,35 @@ fn step_drag(
     let h = &drag.start_handle;
     let raw = drag_value(h, &drag.start_value, drag.grip, ptr, view)?;
     let now = drag.start_value.num().unwrap_or(0.0);
-    let (value, snapped) = dragged(p, raw, drag.grip, &mut drag.fine, shift, snap, |v| edge_snap(h, now, v, boxes, &p.objects, tol_mm));
+    let balanced = if shift { Vec::new() } else { balanced_targets(p, params) };
+    let (value, snapped) = dragged(
+        p,
+        raw,
+        drag.grip,
+        &mut drag.fine,
+        shift,
+        snap,
+        |v| edge_snap(h, now, v, boxes, &p.objects, tol_mm),
+        |v| snap_balanced_param(v, &balanced, tol_mm),
+    );
     drag.snapped = snapped;
     Some(value)
 }
 
 /// What a handle's drag sets for the pointer's raw value: continuous, a tenth of the speed
-/// with Shift, and whole steps with Cmd/Ctrl. A nearby face takes priority over a step.
-/// Numbers are held at their label's precision. The bool says whether a face was snapped to.
-fn dragged(p: &ParamView, raw: ParamValue, grip: HandleGrip, fine: &mut [Fine], shift: bool, snap: bool, edge: impl Fn(f64) -> Option<f64>) -> (ParamValue, bool) {
+/// with Shift, and whole steps with Cmd/Ctrl. A nearby face takes priority over a step, and
+/// sibling balanced dimensions (square / cube / cylinder) snap unless Shift is held.
+/// Numbers are held at their label's precision. The bool says whether a snap engaged.
+fn dragged(
+    p: &ParamView,
+    raw: ParamValue,
+    grip: HandleGrip,
+    fine: &mut [Fine],
+    shift: bool,
+    snap: bool,
+    edge: impl Fn(f64) -> Option<f64>,
+    balanced: impl Fn(f64) -> Option<f64>,
+) -> (ParamValue, bool) {
     let step = match p.kind {
         ParamKind::Angle => SNAP_DEG,
         ParamKind::Ratio => SNAP_SCALE,
@@ -248,9 +324,10 @@ fn dragged(p: &ParamView, raw: ParamValue, grip: HandleGrip, fine: &mut [Fine], 
         ParamValue::Num(x) => {
             let v = fine[0].value_with(x, shift, snap, step);
             let face = if snap { edge(v) } else { None };
-            snapped = face.is_some();
+            let bal = if face.is_none() && !shift { balanced(v) } else { None };
+            snapped = face.is_some() || bal.is_some();
             let scale = 10.0_f64.powi(precision(p.kind, p.step) as i32);
-            ParamValue::Num((clamp_value(p, face.unwrap_or(v)) * scale).round() / scale)
+            ParamValue::Num((clamp_value(p, face.or(bal).unwrap_or(v)) * scale).round() / scale)
         }
         ParamValue::Point(mut c) => {
             for (k, x) in c.iter_mut().enumerate() {
@@ -543,6 +620,14 @@ impl FabShapeHandles {
             state.params.command.is_none() || state.pick_tool_block_reason().is_some()
         } else { state.slice_blocks_edits() };
         if blocked || !matches!(state.ui.gizmo, GizmoMode::Off | GizmoMode::Shape) || state.tool != Tool::Select {
+            return None;
+        }
+        // Hide primitive parameter resize arrows in sub-element pick modes (Any / Face / Edge /
+        // Vertex / Body) unless an interactive pick command (e.g. Round / Pull) needs its grip.
+        if super::picks::active(state)
+            && state.picks.filter != super::picks::PickKind::Feature
+            && state.params.command.is_none()
+        {
             return None;
         }
         active_part(state).or_else(|| {
@@ -1142,12 +1227,33 @@ impl FabShapeHandles {
                     self.last_pick = None;
                 }
                 let on_sketch = super::array::active() || super::sketch::handle_busy() || super::sketch::extrude_handle_at(state, input.rect, self.pane, pos) || super::merge::handle_busy() || super::merge::handle_at(state, input.rect, self.pane, pos);
+                let near_sub_el = (part_hit.is_none()
+                    && (active || seq_ready)
+                    && matches!(
+                        state.picks.filter,
+                        super::picks::PickKind::Vertex | super::picks::PickKind::Edge | super::picks::PickKind::Any
+                    ))
+                    .then(|| {
+                        let proj = ViewProjector::new(*state.view.camera(self.pane), input.rect);
+                        let v_el = matches!(state.picks.filter, super::picks::PickKind::Vertex | super::picks::PickKind::Any)
+                            .then(|| super::picks::vertex_dot_at(state, self.pane, &proj, pos, 18.0))
+                            .flatten();
+                        v_el.or_else(|| {
+                            let reach = if state.picks.filter == super::picks::PickKind::Edge { 18.0 } else { 10.0 };
+                            matches!(state.picks.filter, super::picks::PickKind::Edge | super::picks::PickKind::Any)
+                                .then(|| super::picks::edge_near_at(state, self.pane, &proj, pos, reach))
+                                .flatten()
+                        })
+                    })
+                    .flatten();
                 let hover_allowed = if active && !state.picks.sequential {
                     true
                 } else if active && state.picks.sequential {
                     part_hit.is_some_and(|h| state.scene_state.selection.contains(h.element))
+                        || near_sub_el.is_some_and(|el| state.scene_state.selection.contains(el))
                 } else if seq_ready {
                     part_hit.is_some_and(|h| state.scene_state.selection.contains(h.element))
+                        || near_sub_el.is_some_and(|el| state.scene_state.selection.contains(el))
                 } else {
                     false
                 };
@@ -1178,13 +1284,33 @@ impl FabShapeHandles {
                 }
                 let plain = !mods.shift && !mods.control && !mods.logo && !mods.alt;
                 let shift_only = mods.shift && !mods.control && !mods.logo && !mods.alt;
+                let near_sub_el = (part_hit.is_none()
+                    && (active || seq_ready)
+                    && matches!(
+                        state.picks.filter,
+                        super::picks::PickKind::Vertex | super::picks::PickKind::Edge | super::picks::PickKind::Any
+                    ))
+                    .then(|| {
+                        let proj = ViewProjector::new(*state.view.camera(self.pane), input.rect);
+                        let v_el = matches!(state.picks.filter, super::picks::PickKind::Vertex | super::picks::PickKind::Any)
+                            .then(|| super::picks::vertex_dot_at(state, self.pane, &proj, pos, 18.0))
+                            .flatten();
+                        v_el.or_else(|| {
+                            let reach = if state.picks.filter == super::picks::PickKind::Edge { 18.0 } else { 10.0 };
+                            matches!(state.picks.filter, super::picks::PickKind::Edge | super::picks::PickKind::Any)
+                                .then(|| super::picks::edge_near_at(state, self.pane, &proj, pos, reach))
+                                .flatten()
+                        })
+                    })
+                    .flatten();
+                let hit_el = part_hit.map(|h| h.element).or(near_sub_el);
                 if active {
                     if state.picks.sequential && plain {
-                        if part_hit.is_some_and(|h| state.scene_state.selection.contains(h.element)) {
+                        if hit_el.is_some_and(|el| state.scene_state.selection.contains(el)) {
                             let body = tap_count >= 2 && self.on_last_pick(state, pos);
                             self.held = Some((pos, HeldKind::Active { add: false, body }, scene));
                             self.hold = cx.start_timeout(HOLD_SECONDS);
-                        } else if part_hit.is_some() {
+                        } else if hit_el.is_some() {
                             self.held = Some((pos, HeldKind::SequentialSwitch, scene));
                         } else {
                             self.held = Some((pos, HeldKind::SequentialClear, scene));
@@ -1196,9 +1322,9 @@ impl FabShapeHandles {
                         self.hold = cx.start_timeout(HOLD_SECONDS);
                     }
                 } else if plain || shift_only {
-                    if seq_ready && part_hit.is_some_and(|h| state.scene_state.selection.contains(h.element)) {
+                    if seq_ready && hit_el.is_some_and(|el| state.scene_state.selection.contains(el)) {
                         self.held = Some((pos, HeldKind::SequentialEnter, scene));
-                    } else if plain && part_hit.is_some() {
+                    } else if plain && hit_el.is_some() {
                         self.held = Some((pos, HeldKind::FirstSelect, scene));
                     } else {
                         self.held = None;
@@ -1312,6 +1438,7 @@ impl FabShapeHandles {
                 crate::ui::redraw(cx, &[ids!(viewport), ids!(shape_handles), ids!(tab_part), ids!(xr)]);
             }
         }
+        let had_held = self.held.is_some();
         self.pick_input(cx, input, state, gizmo_busy);
         match input.kind {
             ViewportInputKind::PointerMove { buttons: 0, .. } => {
@@ -1323,7 +1450,7 @@ impl FabShapeHandles {
                 // Only focus subobject features on viewport clicks when outside sub-element pick mode
                 // or when explicitly picking Features — never hijack sequential/Edge/Face/Vertex/Any
                 // clicks with a subobject ghost.
-                let focus_clicks = self.held.is_none() && (!picks::active(state) || state.picks.filter == picks::PickKind::Feature);
+                let focus_clicks = !had_held && (!picks::active(state) || state.picks.filter == picks::PickKind::Feature);
                 let on_sketch = super::array::active() || super::sketch::handle_busy() || super::sketch::extrude_handle_at(state, input.rect, self.pane, pos) || super::merge::handle_busy() || super::merge::handle_at(state, input.rect, self.pane, pos);
                 self.press = Self::wanted(state).filter(|_| focus_clicks && !gizmo_busy && !on_sketch && self.target_at(pos).is_none()).map(|_| pos);
             }
@@ -1629,7 +1756,7 @@ impl Widget for FabShapeHandles {
                 let view = Self::view_dir(state, self.pane);
                 let proj = self.projector(cx, state);
                 let tol_mm = 8.0 / (proj.points_per_meter_at(mm(grip_point(&drag.start_handle, drag.grip, view))) / 1000.0).max(1e-6);
-                let Some(value) = step_drag(&mut drag, p, &pp.boxes, &ptr, view, tol_mm, fe.modifiers.shift, fe.modifiers.is_primary()) else { return };
+                let Some(value) = step_drag(&mut drag, p, &pp.params, &pp.boxes, &ptr, view, tol_mm, fe.modifiers.shift, fe.modifiers.is_primary()) else { return };
                 drag.pointer = fe.abs;
                 if value != drag.value {
                     drag.moved = true;
@@ -1649,6 +1776,38 @@ impl Widget for FabShapeHandles {
                 if fe.cancelled && drag.moved {
                     cx.action(ParamAction::Cancel { object: drag.object });
                 } else if drag.moved {
+                    if !drag.key.ends_with("/@round") && !drag.key.ends_with("/merged_seam") {
+                        if let Some(p) = state.params.param_of(&pp, &drag.key) {
+                            let view = Self::view_dir(state, self.pane);
+                            let anchor_mm = grip_point(&drag.start_handle, drag.grip, view);
+                            let (unit, integer, precision) = match p.kind {
+                                ParamKind::Length | ParamKind::Radius | ParamKind::Diameter | ParamKind::Point | ParamKind::Profile => ("mm", false, 1),
+                                ParamKind::Angle => ("°", false, 1),
+                                ParamKind::Count | ParamKind::Seed => ("", true, 0),
+                                ParamKind::Ratio | ParamKind::Number => ("", false, 2),
+                                _ => ("", false, 1),
+                            };
+                            let (min, max) = match p.kind {
+                                ParamKind::Angle => (p.limits[0].unwrap_or(p.min.min(-360.0)), p.limits[1].unwrap_or(p.max.max(360.0))),
+                                ParamKind::Count | ParamKind::Seed => (p.limits[0].unwrap_or(p.min.min(1.0)), p.limits[1].unwrap_or(p.max.max(200.0))),
+                                _ => (p.limits[0].unwrap_or(p.min.min(-1000.0)), p.limits[1].unwrap_or(p.max.max(1000.0))),
+                            };
+                            let point_index = matches!(p.kind, ParamKind::Profile).then_some(drag.grip.point);
+                            super::post_op::stage_gesture(super::post_op::GestureHint::ParamHandle {
+                                object: drag.object.clone(),
+                                key: drag.key.clone(),
+                                label: p.label.clone(),
+                                unit,
+                                min,
+                                max,
+                                integer,
+                                precision,
+                                point_index,
+                                anchor_mm,
+                                pane: self.pane,
+                            });
+                        }
+                    }
                     Self::commit(cx, &drag.object, &drag.key, drag.value);
                 }
                 // Parameter hover and drag values appear in the viewport handles and the part panel.
@@ -1970,14 +2129,34 @@ mod tests {
         let mut fine = [Fine::at(10.0, 10.0)];
         let scale = 10.0_f64.powi(precision(p.kind, p.step) as i32);
         let rounded = |v: f64| ParamValue::Num((v * scale).round() / scale);
-        assert_eq!(dragged(&p, ParamValue::Num(12.37), grip, &mut fine, false, false, |_| panic!("a continuous drag never snaps to a face")), (rounded(12.37), false), "a plain drag follows the pointer at label precision");
-        assert_eq!(dragged(&p, ParamValue::Num(12.37), grip, &mut fine, true, false, |_| None), (rounded(12.37), false), "Shift starts without a jump");
-        assert_eq!(dragged(&p, ParamValue::Num(14.37), grip, &mut fine, true, false, |_| None), (rounded(12.37 + 0.2), false), "Shift moves at a tenth of the speed");
+        assert_eq!(dragged(&p, ParamValue::Num(12.37), grip, &mut fine, false, false, |_| panic!("a continuous drag never snaps to a face"), |_| None), (rounded(12.37), false), "a plain drag follows the pointer at label precision");
+        assert_eq!(dragged(&p, ParamValue::Num(12.37), grip, &mut fine, true, false, |_| None, |_| None), (rounded(12.37), false), "Shift starts without a jump");
+        assert_eq!(dragged(&p, ParamValue::Num(14.37), grip, &mut fine, true, false, |_| None, |_| None), (rounded(12.37 + 0.2), false), "Shift moves at a tenth of the speed");
         let mut fine = [Fine::at(10.0, 10.0)];
-        assert_eq!(dragged(&p, ParamValue::Num(12.6), grip, &mut fine, false, true, |_| None), (ParamValue::Num(13.0), false), "Cmd/Ctrl snaps to whole millimetres");
-        assert_eq!(dragged(&p, ParamValue::Num(12.6), grip, &mut fine, false, true, |_| Some(12.0)), (ParamValue::Num(12.0), true), "a nearby face takes priority");
+        assert_eq!(dragged(&p, ParamValue::Num(12.6), grip, &mut fine, false, true, |_| None, |_| None), (ParamValue::Num(13.0), false), "Cmd/Ctrl snaps to whole millimetres");
+        assert_eq!(dragged(&p, ParamValue::Num(12.6), grip, &mut fine, false, true, |_| Some(12.0), |_| None), (ParamValue::Num(12.0), true), "a nearby face takes priority");
         p.kind = ParamKind::Angle;
-        assert_eq!(dragged(&p, ParamValue::Num(17.4), grip, &mut fine, false, true, |_| None), (ParamValue::Num(15.0), false), "angles snap to five degrees");
+        assert_eq!(dragged(&p, ParamValue::Num(17.4), grip, &mut fine, false, true, |_| None, |_| None), (ParamValue::Num(15.0), false), "angles snap to five degrees");
+    }
+
+    #[test]
+    fn balanced_param_handle_snaps_to_sibling_unless_shift_held() {
+        let params = vec![
+            ParamView { key: "box1/box1.size.0".into(), kind: ParamKind::Length, step: 0.1, value: ParamValue::Num(60.0), ..Default::default() },
+            ParamView { key: "box1/box1.size.1".into(), kind: ParamKind::Length, step: 0.1, value: ParamValue::Num(30.0), ..Default::default() },
+            ParamView { key: "box1/box1.size.2".into(), kind: ParamKind::Length, step: 0.1, value: ParamValue::Num(20.0), ..Default::default() },
+        ];
+        let targets = balanced_targets(&params[0], &params);
+        assert_eq!(targets, vec![30.0, 20.0]);
+        let grip = HandleGrip::default();
+        let mut fine = [Fine::at(60.0, 60.0)];
+        let (v_snap, snapped) = dragged(&params[0], ParamValue::Num(30.8), grip, &mut fine, false, false, |_| None, |v| snap_balanced_param(v, &targets, 1.0));
+        assert_eq!(v_snap, ParamValue::Num(30.0), "width near depth snaps to square");
+        assert!(snapped);
+        let mut fine_shift = [Fine::at(30.8, 30.8)];
+        let (v_free, snapped_shift) = dragged(&params[0], ParamValue::Num(30.8), grip, &mut fine_shift, true, false, |_| None, |v| snap_balanced_param(v, &targets, 1.0));
+        assert_eq!(v_free, ParamValue::Num(30.8), "Shift disables balanced snap");
+        assert!(!snapped_shift);
     }
 
     /// Legacy script handles for sketch extrusions (`_height`, `_top`, `_bottom`) are suppressed
@@ -2071,7 +2250,7 @@ mod tests {
         let mut prev = 30.0;
         for z in [32.0, 35.0, 38.0, 41.0, 44.0] {
             let ptr = DragPointer::ray([100.0, 0.0, z], [-1.0, 0.0, 0.0]);
-            let ParamValue::Num(v) = step_drag(&mut drag, &p, &[], &ptr, view, 1.0, false, false).unwrap() else { panic!() };
+            let ParamValue::Num(v) = step_drag(&mut drag, &p, &[], &[], &ptr, view, 1.0, false, false).unwrap() else { panic!() };
             assert!((v - z).abs() < 1e-6, "dropped box top handle tracks pointer 1:1 at Z={z}, got {v}");
             assert!(v > prev, "drag must advance monotonically without oscillating: prev={prev} next={v}");
             prev = v;
@@ -2107,7 +2286,7 @@ mod tests {
         let mut prev = 30.0;
         for z in [32.0, 34.0, 36.0, 38.0] {
             let ptr = DragPointer::ray([100.0, 0.0, z], [-1.0, 0.0, 0.0]);
-            let ParamValue::Num(v) = step_drag(&mut mismatch_drag, &mismatch_p, &[], &ptr, view, 1.0, false, false).unwrap() else { panic!() };
+            let ParamValue::Num(v) = step_drag(&mut mismatch_drag, &mismatch_p, &[], &[], &ptr, view, 1.0, false, false).unwrap() else { panic!() };
             assert!(v > prev, "mismatched preview arrival must not bounce height back down: prev={prev} next={v}");
             prev = v;
             mismatch_p.value = ParamValue::Num(v);

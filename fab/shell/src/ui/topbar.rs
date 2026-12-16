@@ -151,7 +151,32 @@ script_mod! {
                 }
                 CapRule{}
                 FabTip{ text: "Print the sliced plate (asks first)"
-                    print := mod.widgets.FabButtonAccent{ text: "Print" height: 24 padding: Inset{left: 14 right: 14} }
+                    print := mod.widgets.FabButton{
+                        text: "Print"
+                        height: 24
+                        padding: Inset{left: 14 right: 14}
+                        draw_bg +: {
+                            color: vec4(0.0, 0.0, 0.0, 0.0)
+                            color_hover: fab.color_button_hover
+                            color_down: fab.color_button_down
+                            color_focus: vec4(0.0, 0.0, 0.0, 0.0)
+                            color_disabled: vec4(0.0, 0.0, 0.0, 0.0)
+                            border_radius: fab.radius
+                            border_size: 1.0
+                            border_color: fab.color_accent
+                            border_color_hover: fab.color_accent_hover
+                            border_color_down: fab.color_accent_hover
+                            border_color_focus: fab.color_focus_ring
+                            border_color_disabled: fab.color_group_border
+                        }
+                        draw_text +: {
+                            color: fab.color_accent
+                            color_hover: fab.color_accent_hover
+                            color_down: fab.color_accent_hover
+                            color_focus: fab.color_accent
+                            color_disabled: fab.color_disabled_ink
+                        }
+                    }
                 }
             }
         }

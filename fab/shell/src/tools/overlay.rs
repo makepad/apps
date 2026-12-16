@@ -335,6 +335,39 @@ impl FabToolOverlay {
         // `pick_bar` (`stage.rs`) and right-click marking menu.
         let at = |p: [f64; 3]| proj.project(vec3(p[0] as f32 * 0.001, p[1] as f32 * 0.001, p[2] as f32 * 0.001));
         let halo = vec4(0.04, 0.04, 0.04, 0.85);
+        // Mode-specific corner vertex dots so Vertex (and subtly Any) selection modes immediately show selectable corners.
+        if picks::active(state)
+            && matches!(picks.filter, picks::PickKind::Vertex | picks::PickKind::Any)
+            && state.params.command.is_none()
+        {
+            let is_vertex_mode = picks.filter == picks::PickKind::Vertex;
+            let dot_r = if is_vertex_mode { 4.1 } else { 2.5 };
+            let dot_col = if is_vertex_mode {
+                vec4(0.54, 0.84, 1.0, 0.96)
+            } else {
+                vec4(0.54, 0.84, 1.0, 0.55)
+            };
+            let has_sel = !state.scene_state.selection.set.is_empty();
+            let mut drawn = 0usize;
+            'verts: for part in &state.plate.parts {
+                if part.hidden || part.insert || part.engine != PartEngine::Exact { continue; }
+                if has_sel && !part.element.is_some_and(|el| state.scene_state.selection.contains(el)) {
+                    continue;
+                }
+                let Some(topo) = &part.sub_topology else { continue };
+                for &v in &topo.vertices {
+                    if drawn >= 256 { break 'verts; }
+                    let Some(plate_mm) = on_plate(state, &part.object, v) else { continue };
+                    let plate_m = vec3(plate_mm[0] as f32 * 0.001, plate_mm[1] as f32 * 0.001, plate_mm[2] as f32 * 0.001);
+                    let Some(sp) = proj.project(plate_m) else { continue };
+                    if rect.contains(sp) && picks::vertex_visible(state, self.pane, proj, plate_m, sp) {
+                        self.marker(cx, sp, dot_r + 1.4, halo, DISC, true);
+                        self.marker(cx, sp, dot_r, dot_col, DISC, false);
+                        drawn += 1;
+                    }
+                }
+            }
+        }
         // what a click would take on a crease (a tick along it) or a corner vertex (a snapped point dot)
         if let (Some(under), None, None) = (&picks.under, &picks.other, &picks.menu) {
             if under.view == (*state.view.camera(self.pane), rect) {
@@ -744,9 +777,9 @@ impl FabToolOverlay {
         pills: &[super::dim_input::DimPill],
         accent: Vec4f,
         hint: &str,
-    ) {
+    ) -> Vec<Rect> {
         if pills.is_empty() {
-            return;
+            return Vec::new();
         }
         let pad_x = 7.0;
         let gap = 5.0;
@@ -771,7 +804,7 @@ impl FabToolOverlay {
         // Measure and compute initial screen-clamped rects for each pill.
         let mut laid: Vec<(Rect, f64, f64, f64)> = Vec::with_capacity(pills.len());
         for p in pills {
-            let lbl_w = measure(self, cx, p.label, true);
+            let lbl_w = measure(self, cx, &p.label, true);
             let val_str = if p.text.is_empty() { " " } else { p.text.as_str() };
             let val_w = measure(self, cx, val_str, false).max(16.0);
             let unit_w = if p.unit.is_empty() { 0.0 } else { measure(self, cx, p.unit, true) + 3.0 };
@@ -861,7 +894,7 @@ impl FabToolOverlay {
                 } else {
                     vec4(0.62, 0.70, 0.80, 0.90)
                 };
-                self.small_text(cx, dvec2(x0 + pad_x, y0 + 6.0), p.label, lbl_col);
+                self.small_text(cx, dvec2(x0 + pad_x, y0 + 6.0), &p.label, lbl_col);
 
                 // Value text (+ selection highlight when freshly tabbed, or caret while typing).
                 let val_x = x0 + pad_x + lbl_w + gap;
@@ -915,6 +948,15 @@ impl FabToolOverlay {
             }
         }
         self.draw_panel.color = prev_panel;
+        laid.into_iter().map(|(r, ..)| r).collect()
+    }
+
+    fn draw_post_op_dim(&mut self, cx: &mut Cx2d, proj: &ViewProjector, rect: Rect) {
+        let Some((hint, pills)) = super::post_op::overlay_pills(self.pane, proj, rect) else {
+            return;
+        };
+        let rects = self.draw_dim_pills(cx, rect, &pills, self.color_accent, &hint);
+        super::post_op::set_pill_rects(rects);
     }
 
     // ---- interactive 3D primitive preview (`primitive`) ---------------------
@@ -1407,7 +1449,7 @@ impl FabToolOverlay {
                     .enumerate()
                     .map(|(i, f)| super::dim_input::DimPill {
                         anchor: anchors.get(i).copied().flatten().unwrap_or(fallback),
-                        label: f.label,
+                        label: f.label.clone(),
                         text: f.text.clone(),
                         unit: f.unit,
                         active: i == dim.focus,
@@ -2533,7 +2575,7 @@ impl FabToolOverlay {
                 .enumerate()
                 .map(|(i, f)| super::dim_input::DimPill {
                     anchor: anchors.get(i).copied().unwrap_or(fallback),
-                    label: f.label,
+                    label: f.label.clone(),
                     text: f.text.clone(),
                     unit: f.unit,
                     active: i == entry.input.focus,
@@ -2939,7 +2981,7 @@ impl FabToolOverlay {
                         .enumerate()
                         .map(|(i, f)| super::dim_input::DimPill {
                             anchor: anchors.get(i).and_then(|p| on_draw(*p)).unwrap_or(fallback),
-                            label: f.label,
+                            label: f.label.clone(),
                             text: f.text.clone(),
                             unit: f.unit,
                             active: i == entry.input.focus,
@@ -3193,7 +3235,7 @@ impl FabToolOverlay {
                     .enumerate()
                     .map(|(i, f)| super::dim_input::DimPill {
                         anchor: anchors.get(i).and_then(|(p, eh)| on_pl(draw_pl, *p, draw_z + *eh)).unwrap_or(fallback),
-                        label: f.label,
+                        label: f.label.clone(),
                         text: f.text.clone(),
                         unit: f.unit,
                         active: i == entry.input.focus,
@@ -3283,7 +3325,7 @@ impl FabToolOverlay {
                 .enumerate()
                 .map(|(i, f)| super::dim_input::DimPill {
                     anchor: anchors.get(i).and_then(|p| on_draw(*p)).unwrap_or(fallback),
-                    label: f.label,
+                    label: f.label.clone(),
                     text: f.text.clone(),
                     unit: f.unit,
                     active: i == entry.input.focus,
@@ -3306,8 +3348,8 @@ impl FabToolOverlay {
         }
     }
 
-    /// Draw glowing wireframe highlights on eligible overlapping target objects and a live
-    /// hover callout while `merge::OverlapPick` is active.
+    /// Draw glowing wireframe highlights on eligible target objects while `merge::OverlapPick`
+    /// is active (the active boolean option is shown and cycled directly in `merge_bar`).
     fn draw_overlap_pick(&mut self, cx: &mut Cx2d, state: &AppState, rect: Rect) {
         let Some(pick) = super::merge::active_overlap_pick() else { return };
         let accent = match pick.op {
@@ -3344,25 +3386,6 @@ impl FabToolOverlay {
                         self.seg(cx, p0, p1, dim, 1.5, true);
                     }
                 }
-            }
-        }
-        if let Some((ref target_obj, hit_mm)) = pick.hover {
-            let name = state
-                .plate
-                .parts
-                .iter()
-                .find(|p| p.object == *target_obj)
-                .map(|p| p.name.as_str())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| target_obj.rsplit_once('/').map_or(target_obj.as_str(), |(_, n)| n));
-            let (title, sub) = match (pick.op, pick.pick_from_selected) {
-                (ComposeOp::Combine, _) => (format!("Combine with {name}"), "Click to combine · Esc to cancel"),
-                (ComposeOp::Subtract, true) => (format!("Keep {name}"), "Click to keep & subtract others · Esc to cancel"),
-                (ComposeOp::Subtract, false) => (format!("Subtract from {name}"), "Click to cut into this object · Esc to cancel"),
-                (ComposeOp::Intersect, _) => (format!("Intersect with {name}"), "Click to intersect · Esc to cancel"),
-            };
-            if let Some(at) = super::merge::project_mm(state, rect, self.pane, hit_mm) {
-                self.tooltip_box(cx, rect, at, &title, sub, accent);
             }
         }
     }
@@ -3885,7 +3908,7 @@ impl FabToolOverlay {
                     let h = lines.len() as f64 * 14.0 + 10.0;
                     let mut x = p.x + 14.0;
                     let mut y = p.y - h - 10.0;
-                    let right_edge = rect.pos.x + rect.size.x - if state.ui.analysis_sidebar { 336.0 } else { 12.0 };
+                    let right_edge = rect.pos.x + rect.size.x - if state.ui.analysis_sidebar { 360.0 } else { 12.0 };
                     if x + w > right_edge {
                         x = (p.x - w - 14.0).max(rect.pos.x + 56.0);
                     }
@@ -4277,11 +4300,34 @@ impl FabToolOverlay {
                         self.halo_text(cx, s + dvec2(10.0, -16.0), &text, color);
                     }
                 }
-                // The snap glyph: shape + one-letter tag says why it landed.
-                self.marker(cx, s, 6.0, self.color_accent, snap_shape(h.kind), true);
-                self.small_text(cx, s + dvec2(9.0, 1.0), snap::tag(h.kind), self.color_accent);
+                // Snap reticle: haloed shape + readable label showing what feature/measurement caught.
+                self.draw_measure_snap(cx, s, h.kind);
             }
         }
+    }
+
+    fn draw_measure_snap(&mut self, cx: &mut Cx2d, s: DVec2, kind: SnapKind) {
+        let halo = vec4(0.05, 0.06, 0.08, 0.92);
+        let col = match kind {
+            SnapKind::MeasurePoint | SnapKind::MeasureMidpoint | SnapKind::MeasureLine => self.color_measure,
+            SnapKind::Vertex | SnapKind::CircleCenter | SnapKind::FaceCenter | SnapKind::EdgeMidpoint | SnapKind::Edge => {
+                vec4(0.24, 0.88, 0.98, 1.0)
+            }
+            SnapKind::Face | SnapKind::Ground => self.color_accent,
+        };
+        let shape = snap_shape(kind);
+        self.marker(cx, s, 7.2, halo, shape, true);
+        self.marker(cx, s, 5.8, col, shape, true);
+        if matches!(kind, SnapKind::CircleCenter | SnapKind::FaceCenter) {
+            self.marker(cx, s, 2.2, col, DISC, false);
+            self.seg(cx, s - dvec2(5.5, 0.0), s + dvec2(5.5, 0.0), col, 1.1, false);
+            self.seg(cx, s - dvec2(0.0, 5.5), s + dvec2(0.0, 5.5), col, 1.1, false);
+        }
+        let label = match kind {
+            SnapKind::Face | SnapKind::Ground => snap::tag(kind),
+            _ => snap::label(kind),
+        };
+        self.halo_text(cx, s + dvec2(10.0, 1.0), label, col);
     }
 
     // ---- section --------------------------------------------------------
@@ -4365,11 +4411,9 @@ impl FabToolOverlay {
 /// Marker shape for a snap kind, so the glyph says what it caught.
 fn snap_shape(kind: SnapKind) -> f32 {
     match kind {
-        SnapKind::Vertex => SQUARE,
-        SnapKind::EdgeMidpoint => DIAMOND,
-        SnapKind::Edge => DIAMOND,
-        SnapKind::Face => DISC,
-        SnapKind::Ground => DISC,
+        SnapKind::Vertex | SnapKind::MeasurePoint => SQUARE,
+        SnapKind::EdgeMidpoint | SnapKind::MeasureMidpoint | SnapKind::Edge | SnapKind::MeasureLine => DIAMOND,
+        SnapKind::CircleCenter | SnapKind::FaceCenter | SnapKind::Face | SnapKind::Ground => DISC,
     }
 }
 
@@ -4514,6 +4558,14 @@ impl Widget for FabToolOverlay {
                 return;
             }
         }
+        if let Event::MouseDown(e) = event {
+            if e.button.is_primary() && super::post_op::active_pane() == Some(self.pane) {
+                if super::post_op::handle_pointer_down(cx, e.abs) {
+                    e.handled.set(self.area);
+                    return;
+                }
+            }
+        }
         // Like shape handles, only capture a press that actually hits a handle.
         // The viewport's primary-button navigation never sees an endpoint drag.
         if matches!(event, Event::MouseMove(_)) && !dragging { return; }
@@ -4536,7 +4588,7 @@ impl Widget for FabToolOverlay {
                 }
             }
             Hit::FingerMove(fe) if dragging => {
-                measure::drag_to(state, &proj, fe.abs);
+                measure::drag_to(state, self.pane, &proj, fe.abs);
                 cx.set_cursor(MouseCursor::Grabbing);
                 // Measurement drafts and snap feedback live in the viewport overlay; commits update the tree.
                 crate::ui::redraw(cx, &[ids!(tool_overlay)]);
@@ -4545,7 +4597,7 @@ impl Widget for FabToolOverlay {
                 if fe.cancelled {
                     session::with(|s| { s.measure_drag = None; s.snap_cursor = None; });
                 } else {
-                    measure::drag_to(state, &proj, fe.abs);
+                    measure::drag_to(state, self.pane, &proj, fe.abs);
                     measure::finish_drag(cx);
                 }
                 // Measurement drafts and snap feedback live in the viewport overlay; commits update the tree.
@@ -4593,6 +4645,10 @@ impl Widget for FabToolOverlay {
                         self.draw_measurements(cx, state, &proj);
                         if matches!(state.tool, Tool::Measure(_)) {
                             self.draw_draft(cx, state, &proj);
+                        } else if let Some(h) = session::with(|s| s.measure_drag.as_ref().and(s.snap_cursor)) {
+                            if let Some(s) = proj.project(h.point) {
+                                self.draw_measure_snap(cx, s, h.kind);
+                            }
                         }
                     }
                     if vs.overlays.section_planes {
@@ -4631,6 +4687,7 @@ impl Widget for FabToolOverlay {
                         let drawn = self.draw_text_small.draw_walk_with_wrap(cx, walk, Align::default(), true, &hint);
                         line_y += (drawn.size.y + 4.0).max(20.0);
                     }
+                    self.draw_post_op_dim(cx, &proj, rect);
                 }
                 self.notice_revision = state.ui.notices.revision;
                 self.preview_shown = state.plate.preview;

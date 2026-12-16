@@ -591,6 +591,27 @@ pub(crate) fn edge_text(a: &str, c: &str, near: Option<[f64; 3]>, chain: bool) -
     if options.is_empty() { format!("m.edge({a}, {c})") } else { format!("m.edge({a}, {c}, {{{}}})", options.join(" ")) }
 }
 
+/// Fallback selector `{near: [x y z]}` (with optional `chain: true`) for a sharp edge whose
+/// adjacent faces have no top-level writable names (e.g. deeply nested boolean merges).
+pub(crate) fn edge_near_text(near: [f64; 3], chain: bool) -> String {
+    let near = format!("near: {}", makepad_script::syntax::write::list(near.map(|v| format!("{v:.2}mm"))));
+    if chain { format!("{{{near} chain: true}}") } else { format!("{{{near}}}") }
+}
+
+/// Closest sharp edge on `b` to model-frame point `at` within 1 mm (used for positional
+/// `{near: [..]}` edge picks when an adjacent face has no top-level writable name).
+pub(crate) fn edge_near_point<'a>(b: &'a fab_model::eval::ExactBody, at: [f64; 3]) -> Option<&'a makepad_csg_graph::BrepEntity> {
+    b.edges
+        .iter()
+        .filter(|e| !e.smooth && e.size >= 1e-6 && e.points.len() >= 2)
+        .filter_map(|e| {
+            let d = crate::picks::polyline_distance(&e.points, at);
+            (d <= 1.0).then_some((e, d))
+        })
+        .min_by(|a, c| a.1.total_cmp(&c.1))
+        .map(|(e, _)| e)
+}
+
 /// A corner vertex of an exact body derived from clustering sharp edge endpoints.
 #[derive(Clone, Debug)]
 pub(crate) struct ExactVertex {
@@ -714,12 +735,30 @@ pub(crate) fn vertices_at_faces(b: &fab_model::eval::ExactBody, names: &[String]
 
 /// Disambiguating point when the same face set meets at more than one corner vertex.
 pub(crate) fn vertex_near(b: &fab_model::eval::ExactBody, faces: &[String], v: &ExactVertex) -> Option<[f64; 3]> {
-    (vertices_at_faces(b, faces).len() > 1).then_some(v.at)
+    (faces.is_empty() || vertices_at_faces(b, faces).len() > 1).then_some(v.at)
 }
 
-/// `m.vertex(f1, f2, f3)` (or `m.vertex([f1 f2 f3 f4 ...])`) with optional `{near: [..]}`.
+/// Closest corner vertex on `b` to `at` within 1 mm (used for positional `{near: [..]}` vertex
+/// picks when one or more meeting faces belong to a nested boolean operand without a top-level name).
+pub(crate) fn vertex_near_point(b: &fab_model::eval::ExactBody, at: [f64; 3]) -> Option<ExactVertex> {
+    exact_vertices(b)
+        .into_iter()
+        .filter_map(|v| {
+            let d = dist3(v.at, at);
+            (d <= 1.0).then_some((v, d))
+        })
+        .min_by(|a, c| a.1.total_cmp(&c.1))
+        .map(|(v, _)| v)
+}
+
+/// `m.vertex(f1, f2, f3)` (or `m.vertex([f1 f2 f3 f4 ...])`) with optional `{near: [..]}`,
+/// or `{near: [..]}` directly when meeting faces have no top-level writable names.
 pub(crate) fn vertex_text(faces: &[String], near: Option<[f64; 3]>) -> String {
-    let near = near.map(|at| format!("{{near: {}}}", makepad_script::syntax::write::list(at.map(|v| format!("{v:.2}mm")))));
+    let near_obj = |at: [f64; 3]| format!("{{near: {}}}", makepad_script::syntax::write::list(at.map(|v| format!("{v:.2}mm"))));
+    if faces.is_empty() {
+        return near.map(near_obj).unwrap_or_else(|| "{near: [0.00mm 0.00mm 0.00mm]}".into());
+    }
+    let near = near.map(near_obj);
     if faces.len() <= 4 {
         match near {
             Some(opt) => format!("m.vertex({}, {opt})", faces.join(", ")),

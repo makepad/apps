@@ -743,6 +743,7 @@ script_mod! {
         }
         mech_grab := mod.widgets.FabMechGrab{}
         pose_tool := mod.widgets.FabPoseTool{}
+        ai_prompt := mod.widgets.FabAiPromptFloat{}
 
         // ---- model view ----
         model_ui := View{
@@ -1031,49 +1032,17 @@ script_mod! {
                 }
             }
             // Analysis: floating top-right Printability inspection card (matches Design's sidebar aesthetic,
-            // placed via explicit padding.left so custom-drawn `FabAnalysisList` gets exact screen X).
+            // with FabEditorBar header + search + flat Repair mesh action + folding accordion sections).
             analysis_side := View{
                 visible: false
                 width: Fill height: Fill flow: Right
                 align: Align{x: 0.0 y: 0.0}
                 padding: Inset{top: #(crate::ui::area_notch::TOOLBAR_H + 10.0) right: 10 bottom: 10}
                 analysis_card := Float{
-                    width: 316 height: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}} flow: Down
-                    padding: Inset{left: 4 right: 4 top: 4 bottom: 6}
+                    width: 340 height: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}} flow: Down
+                    padding: Inset{left: 3 right: 3 top: 3 bottom: 3}
                     draw_bg +: { color: fab.color_editor }
-                    analysis_header := View{
-                        width: Fill height: Fit flow: Right align: Align{y: 0.5} spacing: 6
-                        padding: Inset{left: 6 right: 2 top: 2 bottom: 4}
-                        mod.widgets.FabLabel{ width: Fit text: "Printability" draw_text +: { text_style: theme.font_bold{font_size: fab.font_size_ui} } }
-                        analysis_status := mod.widgets.FabLabelSmall{ width: Fill text: "" }
-                        analysis_close := mod.widgets.FabIconButton{
-                            width: 24 height: 22
-                            a11y: {label: "Minimize printability panel"}
-                            draw_icon +: { color: fab.color_flat_ink_dim svg: crate_resource("self://resources/icons/chevron_up.svg") }
-                        }
-                        analysis_open := mod.widgets.FabIconButton{
-                            visible: false
-                            width: 24 height: 22
-                            a11y: {label: "Expand printability panel"}
-                            draw_icon +: { color: fab.color_flat_ink_dim svg: crate_resource("self://resources/icons/chevron_down.svg") }
-                        }
-                    }
-                    analysis_body := View{
-                        width: Fill height: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}} flow: Down spacing: 4
-                        analysis_scroll := mod.widgets.FabScroll{
-                            height: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}}
-                            padding: Inset{left: 0 right: 0 top: 0 bottom: 0}
-                            analysis_list := mod.widgets.FabAnalysisList{}
-                        }
-                        analysis_footer := View{
-                            width: Fill height: Fit flow: Right align: Align{y: 0.5} spacing: 6
-                            padding: Inset{left: 6 right: 6 top: 4 bottom: 2}
-                            analysis_pins := mod.widgets.FabButton{ text: "Hide pins" }
-                            analysis_repair := mod.widgets.FabActionButton{ visible: false text: "Repair mesh" }
-                            View{ width: Fill height: 1 }
-                            analysis_to_print := mod.widgets.FabButton{ text: "Print →" }
-                        }
-                    }
+                    analysis_panel := mod.widgets.FabAnalysisSide{}
                 }
             }
             // The chosen tool's contextual options: a floating bar across the top of the view under
@@ -1184,9 +1153,6 @@ script_mod! {
                         padding: Inset{left: 8 right: 8 top: 3 bottom: 3}
                         spacing: 1
                         a11y: {role: "radio_group" label: "Shape tools"}
-                        FabTip{ text: "Hole: pick a spot on a face (or click one next) and drag its diameter"
-                            s_hole := Tool{ a11y: {label: "Hole"} draw_icon +: { svg: crate_resource("self://resources/icons/hole.svg") } }
-                        }
                         FabTip{ text: "Mirror: mirror across a picked face or side, then drag its plane"
                             s_mirror := Tool{ a11y: {label: "Mirror"} draw_icon +: { svg: crate_resource("self://resources/icons/mirror.svg") } }
                         }
@@ -1528,6 +1494,12 @@ script_mod! {
                         sp_curve_ops_group := View{
                             visible: false
                             width: Fit height: Fit flow: Right align: Align{y: 0.5} spacing: 4
+                            sp_insert_tip := FabTip{ text: "Insert vertex: click a spline segment to insert a new control vertex (same as Ctrl+click)"
+                                sp_insert := BarIconBtn{ a11y: {label: "Insert vertex"} draw_icon +: { svg: crate_resource("self://resources/icons/insert_vertex.svg") } }
+                            }
+                            sp_insert_accent_tip := FabTip{ visible: false text: "Insert vertex (active): click any spline segment to insert a vertex · click again or press Esc to turn off"
+                                sp_insert_accent := BarIconBtnAccent{ a11y: {label: "Insert vertex (active)"} draw_icon +: { svg: crate_resource("self://resources/icons/insert_vertex.svg") } }
+                            }
                             sp_offset_tip := FabTip{ text: #(format!("Offset curve ({}): create a parallel offset copy of the selected curve(s) or shape(s) with an interactive drag gizmo", keymap::shortcut(Key::OffsetCurve)))
                                 sp_offset := BarIconBtn{ a11y: {label: "Offset"} draw_icon +: { svg: crate_resource("self://resources/icons/offset.svg") } }
                             }
@@ -1781,19 +1753,22 @@ script_mod! {
                     merge_bar := ToolRow{
                         visible: false
                         padding: Inset{left: 8 right: 8 top: 3 bottom: 3}
-                        spacing: 4
+                        spacing: 6
                         a11y: {label: "Overlapping object actions"}
-                        merge_count := mod.widgets.FabLabelSmall{ text: "" margin: Inset{right: 4} draw_text +: { color: fab.color_text_dim } }
-                        merge_combine_tip := FabTip{ text: "Combine (union): click to select an overlapping target object to join with"
-                            merge_combine := mod.widgets.FabButtonAccent{ text: "Combine" height: theme.prop_row_height padding: Inset{left: 10 right: 10} }
+                        merge_count := mod.widgets.FabLabelSmall{ text: "" margin: Inset{right: 2} draw_text +: { color: fab.color_text_dim } }
+                        mod.widgets.FabButtonGroup{
+                            a11y: {role: "radio_group" label: "Boolean operation"}
+                            merge_combine_tip := FabTip{ text: "Combine (union): join the selected object with the target (B to cycle)"
+                                merge_combine := mod.widgets.FabModeTab{ independent: true text: "Combine" a11y: {label: "Combine"} }
+                            }
+                            merge_subtract_tip := FabTip{ text: "Subtract: subtract the selected object from the clicked target (B to cycle)"
+                                merge_subtract := mod.widgets.FabModeTab{ independent: true text: "Subtract" a11y: {label: "Subtract"} }
+                            }
+                            merge_intersect_tip := FabTip{ text: "Intersect: keep only the shared volume with the target (B to cycle)"
+                                merge_intersect := mod.widgets.FabModeTab{ independent: true text: "Intersect" a11y: {label: "Intersect"} }
+                            }
                         }
-                        merge_subtract_tip := FabTip{ text: "Subtract: click to select an overlapping target object to cut into"
-                            merge_subtract := mod.widgets.FabButton{ text: "Subtract" height: theme.prop_row_height padding: Inset{left: 10 right: 10} }
-                        }
-                        merge_intersect_tip := FabTip{ text: "Intersect: click to select an overlapping target object to keep only the shared volume"
-                            merge_intersect := mod.widgets.FabButton{ text: "Intersect" height: theme.prop_row_height padding: Inset{left: 10 right: 10} }
-                        }
-                        merge_cancel_tip := FabTip{ text: "Cancel picking a target object (Esc)"
+                        merge_cancel_tip := FabTip{ text: "Cancel boolean mode (Esc)"
                             visible: false
                             merge_cancel := mod.widgets.FabButton{ text: "Cancel" height: theme.prop_row_height }
                         }
@@ -1870,9 +1845,6 @@ script_mod! {
                         pk_pull_tip := FabTip{ visible: false text: "Pull or push the selected flat face"
                             pk_pull := mod.widgets.FabButton{ text: "Pull" height: theme.prop_row_height }
                         }
-                        pk_hole_tip := FabTip{ visible: false text: "Drill a hole at the selected face"
-                            pk_hole := mod.widgets.FabButton{ text: "Hole" height: theme.prop_row_height }
-                        }
                         pk_shell_tip := FabTip{ visible: false text: "Hollow out the part, leaving the selected face(s) open"
                             pk_shell := mod.widgets.FabButton{ text: "Shell" height: theme.prop_row_height }
                         }
@@ -1893,13 +1865,13 @@ script_mod! {
                         mod.widgets.FabButtonGroup{
                             a11y: {role: "radio_group" label: "Composition mode"}
                             cm_combine_tip := FabTip{ text: "Combine (union): join this subobject with the rest"
-                                cm_combine := mod.widgets.FabSegmentTab{ text: "Combine" a11y: {label: "Combine"} }
+                                cm_combine := mod.widgets.FabModeTab{ text: "Combine" a11y: {label: "Combine"} }
                             }
                             cm_subtract_tip := FabTip{ text: "Subtract (difference): cut this subobject away from the rest"
-                                cm_subtract := mod.widgets.FabSegmentTab{ text: "Subtract" a11y: {label: "Subtract"} }
+                                cm_subtract := mod.widgets.FabModeTab{ text: "Subtract" a11y: {label: "Subtract"} }
                             }
                             cm_intersect_tip := FabTip{ text: "Intersect: keep only the volume shared with this subobject"
-                                cm_intersect := mod.widgets.FabSegmentTab{ text: "Intersect" a11y: {label: "Intersect"} }
+                                cm_intersect := mod.widgets.FabModeTab{ text: "Intersect" a11y: {label: "Intersect"} }
                             }
                         }
                         cm_swap_tip := FabTip{ text: "Swap which subobject is kept and which is subtracted (A − B ↔ B − A)"
@@ -2298,28 +2270,28 @@ script_mod! {
                         drop_part := ViewButton{ a11y: {label: "Drop to plate"} draw_icon +: { svg: crate_resource("self://resources/icons/drop.svg") } }
                     }
                 }
-                // Pick kind filter (Any / Face / Edge / Feature / Body) in the 3D tab toolbar.
+                // Pick kind filter (granular Vertex -> Edge -> Face -> Feature -> Body -> Any) in the 3D tab toolbar.
                 pick_rule := mod.widgets.FabVRule{}
                 pick_group := View{
                     width: Fit height: Fit flow: Right align: Align{y: 0.5} spacing: 1
                     a11y: {role: "radio_group" label: "Pick filter"}
-                    FabTip{ text: #(format!("Pick any ({}): what lies under the pointer, an edge near it, else the face or feature", keymap::shortcut(Key::PickAny)))
-                        k_any := ViewToggle{ independent: true a11y: {label: "Pick any"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_any.svg") } }
-                    }
-                    FabTip{ text: #(format!("Pick faces ({}): a part's face (on a part drawn from its field, the edit)", keymap::shortcut(Key::PickFace)))
-                        k_face := ViewToggle{ independent: true a11y: {label: "Pick faces"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_face.svg") } }
+                    FabTip{ text: #(format!("Pick vertices ({}): a part's corner vertices to round or chamfer", keymap::shortcut(Key::PickVertex)))
+                        k_vertex := ViewToggle{ independent: true a11y: {label: "Pick vertices"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_vertex.svg") } }
                     }
                     FabTip{ text: #(format!("Pick edges ({}): a part's edge (on a part drawn from its field, a crease or an edit's edges)", keymap::shortcut(Key::PickEdge)))
                         k_edge := ViewToggle{ independent: true a11y: {label: "Pick edges"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_edge.svg") } }
                     }
-                    FabTip{ text: #(format!("Pick vertices ({}): a part's corner vertices to round or chamfer", keymap::shortcut(Key::PickVertex)))
-                        k_vertex := ViewToggle{ independent: true a11y: {label: "Pick vertices"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_vertex.svg") } }
+                    FabTip{ text: #(format!("Pick faces ({}): a part's face (on a part drawn from its field, the edit)", keymap::shortcut(Key::PickFace)))
+                        k_face := ViewToggle{ independent: true a11y: {label: "Pick faces"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_face.svg") } }
                     }
-                    FabTip{ text: #(format!("Pick features ({}): a hole, a boss, a fillet, as the model names them", keymap::shortcut(Key::PickFeature)))
+                    FabTip{ text: #(format!("Pick features ({}): a boss, a cut, a fillet, as the model names them", keymap::shortcut(Key::PickFeature)))
                         k_feature := ViewToggle{ independent: true a11y: {label: "Pick features"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_feature.svg") } }
                     }
                     FabTip{ text: #(format!("Pick bodies ({}): the whole solid under the pointer", keymap::shortcut(Key::PickBody)))
                         k_body := ViewToggle{ independent: true a11y: {label: "Pick bodies"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_body.svg") } }
+                    }
+                    FabTip{ text: #(format!("Pick any ({}): what lies under the pointer, an edge near it, else the face or feature", keymap::shortcut(Key::PickAny)))
+                        k_any := ViewToggle{ independent: true a11y: {label: "Pick any"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_any.svg") } }
                     }
                 }
                 // Contextual Snap toggle in the 3D tab toolbar (shown only during sketching or
@@ -2450,6 +2422,38 @@ script_mod! {
                 // The view's options (what it shows, its framing, the filament colours) in their
                 // flyout, at the bar's right end
                 Filler{}
+                // Analysis view filters (All / Overhangs / Thin walls / Flimsy / Gaps) on the right
+                // alongside view-related options, shown only in Analysis mode.
+                analysis_filters := mod.widgets.FabButtonGroup{
+                    visible: false
+                    a11y: {role: "radio_group" label: "Analysis filters"}
+                    FabTip{ text: "All: combined printability risk across overhangs, thin walls, flimsy details, stability, gaps and mesh defects"
+                        an_all := mod.widgets.FabModeTab{ text: "All" a11y: {label: "All"} }
+                    }
+                    FabTip{ text: "Overhangs: steep downward faces, long bridges, hanging tips and floating islands"
+                        an_overhangs := mod.widgets.FabModeTab{ text: "Overhangs" a11y: {label: "Overhangs"} }
+                    }
+                    FabTip{ text: "Thin walls: walls and fine features below nozzle and two-perimeter thickness"
+                        an_thin := mod.widgets.FabModeTab{ text: "Thin walls" a11y: {label: "Thin walls"} }
+                    }
+                    FabTip{ text: "Flimsy: slender pins, Z layer-line shear, thin necks, tipping stability and warping corners"
+                        an_flimsy := mod.widgets.FabModeTab{ text: "Flimsy" a11y: {label: "Flimsy"} }
+                    }
+                    FabTip{ text: "Gaps: narrow slots that fuse shut, small holes, overlaps and mesh topology errors"
+                        an_gaps := mod.widgets.FabModeTab{ text: "Gaps" a11y: {label: "Gaps"} }
+                    }
+                }
+                analysis_pins_tip := FabTip{ visible: false text: "Pins: show or hide 3D printability warning pins in the viewport"
+                    analysis_pins := mod.widgets.FabSegmentTab{
+                        height: 24
+                        independent: true
+                        text: "Pins"
+                        padding: Inset{left: 10 right: 10 top: 0 bottom: 0}
+                        a11y: {label: "Pins"}
+                        draw_bg +: { color_active: fab.color_button_active }
+                        draw_text +: { color_active: fab.color_text_on_accent }
+                    }
+                }
                 // why the colours shown are not what will print (a missing spool's colour, ...):
                 // a warning mark, the reason in its tooltip
                 colour_notice_tip := FabTip{
@@ -2963,14 +2967,14 @@ struct StageDrawKeys {
     chrome: Option<ChromeKey>,
     /// The mode button group (Design / Print / Product + sub-modes) and Test prints' toolbar
     /// group and sidebar (plate mode, test_mode, show_tests_ui, tests_shown, has_part, print rev,
-    /// modeling, device kit, device step).
-    tests: Option<(Option<PlateMode>, bool, bool, bool, bool, u64, bool, bool, Option<usize>, AnalysisLens)>,
+    /// modeling, device kit, device step, analysis lens, hide_markers).
+    tests: Option<(Option<PlateMode>, bool, bool, bool, bool, u64, bool, bool, Option<usize>, AnalysisLens, bool)>,
     /// Design's unified right sidebar card: Parts offered, Part offered, part selected, active tab, expanded, over a slice.
     part_side: Option<(bool, bool, bool, PartSideTab, bool, bool)>,
-    /// Analysis mode's floating Printability sidebar state: (shown, expanded, errors, warnings, infos, can_repair, hide_markers, lens, picked_issue).
-    analysis_side: Option<(bool, bool, usize, usize, usize, bool, bool, AnalysisLens, Option<usize>)>,
-    /// Cached viewport width for Analysis sidebar explicit right-edge placement.
-    analysis_side_x: Option<f64>,
+    /// Analysis mode's floating Printability sidebar state: (shown, expanded, errors, warnings, infos, can_repair, lens, picked_issue).
+    analysis_side: Option<(bool, bool, usize, usize, usize, bool, AnalysisLens, Option<usize>)>,
+    /// Cached `(left_pad, scroll_max_h)` for Analysis sidebar placement and scroll height cap.
+    analysis_side_geom: Option<(f64, f64)>,
     /// The colours' warning mark beside View options (why they differ from the print's).
     colours: Option<(fab_plate::ColourMode, (usize, bool), bool, usize, bool, bool, crate::print::ColorBy, bool)>,
     /// The three Design tool buttons and the paint, shape, sculpt and force strips and their controls.
@@ -3194,7 +3198,6 @@ struct PickContextKey {
     can_round: bool,
     can_chamfer: bool,
     can_pull: bool,
-    can_hole: bool,
     can_shell: bool,
     blocked: bool,
 }
@@ -3235,6 +3238,8 @@ struct SplineBarKey {
     kind: u8,
     can_close: bool,
     can_open: bool,
+    can_insert_vertex: bool,
+    insert_vertex: bool,
     can_offset: bool,
     can_bridge: bool,
     offset_dist: Option<u64>,
@@ -3694,7 +3699,7 @@ fn bound_panes(own: PaneId) -> impl Iterator<Item = (PaneId, &'static [LiveId])>
     std::iter::once((own, OWN_VIEWPORT))
 }
 
-/// Sync a `FabViewportModeGroup` (Design, Print, Analysis, Product + sub-modes) to `state`.
+/// Sync a `FabViewportModeGroup` (main Design/Print/Analysis/Product group + sibling sub-mode group) to `state`.
 pub(crate) fn sync_viewport_mode_group(cx: &mut Cx, group: &ViewRef, state: &AppState) {
     let plate_mode = state.ui.mode();
     let modeling = state.modeling();
@@ -3702,22 +3707,26 @@ pub(crate) fn sync_viewport_mode_group(cx: &mut Cx, group: &ViewRef, state: &App
     let product = plate_mode == Some(PlateMode::Product);
     let in_print = plate_mode.is_some() && !modeling && !analysis && !product;
     let tests_mode = plate_mode == Some(PlateMode::Design) && state.print.test_mode;
-    let lens = state.ui.analysis_lens;
     let kit = state.device.kit;
     let step = state.device.step;
 
-    let design_btn = group.radio_button(cx, ids!(m_design));
-    if design_btn.active(cx) != modeling {
-        design_btn.set_active(cx, modeling, Animate::No);
+    let main = group.view(cx, ids!(main));
+    for (id, on) in [
+        (ids!(m_design), modeling),
+        (ids!(m_print), in_print),
+        (ids!(m_analysis), analysis),
+        (ids!(m_product), product),
+    ] {
+        let b = main.radio_button(cx, id);
+        if b.active(cx) != on {
+            b.set_active(cx, on, Animate::No);
+        }
     }
 
-    let bp = group.widget(cx, ids!(branch_print));
-    crate::ui::widgets::set_branch_expanded(cx, &bp, in_print);
-    let print_btn = bp.radio_button(cx, ids!(m_print));
-    if print_btn.active(cx) != in_print {
-        print_btn.set_active(cx, in_print, Animate::No);
+    let print_sub = group.view(cx, ids!(sub_print));
+    if print_sub.visible() != in_print {
+        print_sub.set_visible(cx, in_print);
     }
-    let print_sub = bp.view(cx, ids!(sub));
     for (id, on) in [
         (ids!(pm_plate), in_print && plate_mode == Some(PlateMode::Design) && !tests_mode),
         (ids!(pm_tests), in_print && tests_mode),
@@ -3730,33 +3739,10 @@ pub(crate) fn sync_viewport_mode_group(cx: &mut Cx, group: &ViewRef, state: &App
         }
     }
 
-    let ba = group.widget(cx, ids!(branch_analysis));
-    crate::ui::widgets::set_branch_expanded(cx, &ba, analysis);
-    let analysis_btn = ba.radio_button(cx, ids!(m_analysis));
-    if analysis_btn.active(cx) != analysis {
-        analysis_btn.set_active(cx, analysis, Animate::No);
+    let prod_sub = group.view(cx, ids!(sub_product));
+    if prod_sub.visible() != product {
+        prod_sub.set_visible(cx, product);
     }
-    let analysis_sub = ba.view(cx, ids!(sub));
-    for (id, on) in [
-        (ids!(an_all), analysis && lens == AnalysisLens::All),
-        (ids!(an_overhangs), analysis && lens == AnalysisLens::Overhangs),
-        (ids!(an_thin), analysis && lens == AnalysisLens::ThinWalls),
-        (ids!(an_flimsy), analysis && lens == AnalysisLens::Flimsy),
-        (ids!(an_gaps), analysis && lens == AnalysisLens::Gaps),
-    ] {
-        let b = analysis_sub.radio_button(cx, id);
-        if b.active(cx) != on {
-            b.set_active(cx, on, Animate::No);
-        }
-    }
-
-    let bprod = group.widget(cx, ids!(branch_product));
-    crate::ui::widgets::set_branch_expanded(cx, &bprod, product);
-    let prod_btn = bprod.radio_button(cx, ids!(m_product));
-    if prod_btn.active(cx) != product {
-        prod_btn.set_active(cx, product, Animate::No);
-    }
-    let prod_sub = bprod.view(cx, ids!(sub));
     for (id, on) in [
         (ids!(pr_assembled), product && step.is_none() && !kit),
         (ids!(pr_kit), product && step.is_none() && kit),
@@ -3782,7 +3768,8 @@ fn handle_viewport_mode_group(cx: &mut Cx, group: &ViewRef, actions: &Actions, s
             cx.action(StageAction::TestsSidebar(true));
         }
     };
-    if group.radio_button(cx, ids!(m_design)).clicked(actions) {
+    let main = group.view(cx, ids!(main));
+    if main.radio_button(cx, ids!(m_design)).clicked(actions) {
         cx.action(ShellAction::SetModeling(true));
         if !state.ui.in_mode(PlateMode::Design) {
             cx.action(ShellAction::SetPlateMode(PlateMode::Design));
@@ -3794,11 +3781,16 @@ fn handle_viewport_mode_group(cx: &mut Cx, group: &ViewRef, actions: &Actions, s
             cx.action(ShellAction::SetRenderMode(state.normal_mode()));
         }
     }
-    let bp = group.widget(cx, ids!(branch_print));
-    if bp.radio_button(cx, ids!(m_print)).clicked(actions) {
+    if main.radio_button(cx, ids!(m_print)).clicked(actions) {
         switch_print(cx, PlateMode::Design, false);
     }
-    let print_sub = bp.view(cx, ids!(sub));
+    if main.radio_button(cx, ids!(m_analysis)).clicked(actions) && !state.ui.in_mode(PlateMode::Analysis) {
+        cx.action(ShellAction::SetPlateMode(PlateMode::Analysis));
+    }
+    if main.radio_button(cx, ids!(m_product)).clicked(actions) && !state.ui.in_mode(PlateMode::Product) {
+        cx.action(ShellAction::SetPlateMode(PlateMode::Product));
+    }
+    let print_sub = group.view(cx, ids!(sub_print));
     if print_sub.radio_button(cx, ids!(pm_plate)).clicked(actions) {
         switch_print(cx, PlateMode::Design, false);
     }
@@ -3812,30 +3804,7 @@ fn handle_viewport_mode_group(cx: &mut Cx, group: &ViewRef, actions: &Actions, s
         let on = !state.ui.in_mode(PlateMode::Mechanics);
         switch_print(cx, if on { PlateMode::Mechanics } else { PlateMode::Design }, false);
     }
-    let ba = group.widget(cx, ids!(branch_analysis));
-    if ba.radio_button(cx, ids!(m_analysis)).clicked(actions) && !state.ui.in_mode(PlateMode::Analysis) {
-        cx.action(ShellAction::SetPlateMode(PlateMode::Analysis));
-    }
-    let analysis_sub = ba.view(cx, ids!(sub));
-    for (id, lens) in [
-        (ids!(an_all), AnalysisLens::All),
-        (ids!(an_overhangs), AnalysisLens::Overhangs),
-        (ids!(an_thin), AnalysisLens::ThinWalls),
-        (ids!(an_flimsy), AnalysisLens::Flimsy),
-        (ids!(an_gaps), AnalysisLens::Gaps),
-    ] {
-        if analysis_sub.radio_button(cx, id).clicked(actions) {
-            if !state.ui.in_mode(PlateMode::Analysis) {
-                cx.action(ShellAction::SetPlateMode(PlateMode::Analysis));
-            }
-            cx.action(ShellAction::SetAnalysisLens(lens));
-        }
-    }
-    let bprod = group.widget(cx, ids!(branch_product));
-    if bprod.radio_button(cx, ids!(m_product)).clicked(actions) && !state.ui.in_mode(PlateMode::Product) {
-        cx.action(ShellAction::SetPlateMode(PlateMode::Product));
-    }
-    let prod_sub = bprod.view(cx, ids!(sub));
+    let prod_sub = group.view(cx, ids!(sub_product));
     if prod_sub.radio_button(cx, ids!(pr_assembled)).clicked(actions) {
         if !state.ui.in_mode(PlateMode::Product) {
             cx.action(ShellAction::SetPlateMode(PlateMode::Product));
@@ -3971,6 +3940,7 @@ impl FabStage {
         if let Some(mut w) = v.widget(cx, ids!(design_overlay.force_editor)).borrow_mut::<crate::tools::force_edit::FabForceEditor>() { w.pane = pane; }
         if let Some(mut w) = v.widget(cx, ids!(mech_grab)).borrow_mut::<crate::tools::mech_grab::FabMechGrab>() { w.pane = pane; }
         if let Some(mut w) = v.widget(cx, ids!(pose_tool)).borrow_mut::<crate::tools::pose::FabPoseTool>() { w.pane = pane; }
+        if let Some(mut w) = v.widget(cx, ids!(ai_prompt)).borrow_mut::<crate::tools::ai_prompt::FabAiPromptFloat>() { w.pane = pane; }
         if let Some(mut w) = v.widget(cx, ids!(nav_col.gizmo)).borrow_mut::<crate::nav::gizmo::FabNavGizmo>() { w.pane = pane; }
         if let Some(mut w) = v.widget(cx, ids!(pie_layer)).borrow_mut::<crate::ui::view_pie::FabViewPie>() { w.pane = Some(pane); }
         self.view.redraw(cx);
@@ -4722,12 +4692,12 @@ pub enum StageAction {
 
 /// The Edit shape row's pick kinds.
 const PICK_KINDS: [(&[LiveId], crate::tools::picks::PickKind); 6] = [
-    (ids!(k_any), crate::tools::picks::PickKind::Any),
-    (ids!(k_face), crate::tools::picks::PickKind::Face),
-    (ids!(k_edge), crate::tools::picks::PickKind::Edge),
     (ids!(k_vertex), crate::tools::picks::PickKind::Vertex),
+    (ids!(k_edge), crate::tools::picks::PickKind::Edge),
+    (ids!(k_face), crate::tools::picks::PickKind::Face),
     (ids!(k_feature), crate::tools::picks::PickKind::Feature),
     (ids!(k_body), crate::tools::picks::PickKind::Body),
+    (ids!(k_any), crate::tools::picks::PickKind::Any),
 ];
 
 /// The Force strip's kinds.
@@ -5093,6 +5063,19 @@ impl Widget for FabStage {
             if posing && vp_rect.contains(scroll.abs) {
                 pose.handle_event(cx, event, scope);
                 return;
+            }
+            let aside = self.view.view(cx, ids!(model_ui.analysis_side));
+            if aside.visible() {
+                let flyout = self.view.view(cx, ids!(view_flyout));
+                let over_flyout = flyout.visible()
+                    && flyout.view(cx, ids!(options_card)).area().rect(cx).contains(scroll.abs);
+                let card_rect = aside.view(cx, ids!(analysis_card)).area().rect(cx);
+                if !over_flyout && card_rect.size.x > 0.0 && card_rect.contains(scroll.abs) {
+                    aside.handle_event(cx, event, scope);
+                    scroll.handled_x.set(true);
+                    scroll.handled_y.set(true);
+                    return;
+                }
             }
         }
         if matches!(event, Event::WindowLostFocus(_) | Event::Pause | Event::Background) {
@@ -5557,7 +5540,6 @@ impl Widget for FabStage {
             }
         }
         for (id, cmd) in [
-            (ids!(s_hole), "hole"),
             (ids!(s_mirror), "mirror"),
             (ids!(s_shell), "shell"),
             (ids!(s_offset), "offset"),
@@ -5580,13 +5562,13 @@ impl Widget for FabStage {
                 if crate::tools::picks::active(state) && state.picks.filter == kind {
                     cx.action(StageAction::Gizmo(GizmoMode::Off));
                 } else {
-                    cx.action(crate::tools::picks::PickAction::Filter(kind));
                     if state.tool != Tool::Select {
                         cx.action(ShellAction::SetTool(Tool::Select));
                     }
                     if state.ui.gizmo != GizmoMode::Shape {
                         cx.action(StageAction::Gizmo(GizmoMode::Shape));
                     }
+                    cx.action(crate::tools::picks::PickAction::Filter(kind));
                 }
                 cx.redraw_area(v.area());
             }
@@ -6089,6 +6071,12 @@ impl Widget for FabStage {
                 }
             }
         }
+        // Insert vertex mode toggle (same behavior as Ctrl+click on a spline segment).
+        if sp.button(cx, ids!(sp_insert)).clicked(actions) || sp.button(cx, ids!(sp_insert_accent)).clicked(actions) {
+            let next = !crate::tools::sketch::insert_vertex_mode();
+            crate::tools::sketch::set_insert_vertex_mode(cx, next);
+            self.draw_keys.tools = None;
+        }
         // Interactive Offset Curve controls.
         if sp.button(cx, ids!(sp_offset)).clicked(actions) {
             crate::tools::sketch::start_offset_op(cx, state);
@@ -6566,7 +6554,7 @@ impl Widget for FabStage {
             (ids!(merge_subtract), ComposeOp::Subtract),
             (ids!(merge_intersect), ComposeOp::Intersect),
         ] {
-            if mb.button(cx, id).clicked(actions) {
+            if mb.radio_button(cx, id).clicked(actions) {
                 crate::tools::merge::trigger_overlap_op(cx, state, op);
                 self.draw_keys.tools = None;
                 cx.redraw_area(v.area());
@@ -6809,7 +6797,6 @@ impl Widget for FabStage {
                 (ids!(pk_round), "round"),
                 (ids!(pk_chamfer), "chamfer"),
                 (ids!(pk_pull), "pull"),
-                (ids!(pk_hole), "hole"),
                 (ids!(pk_shell), "shell"),
             ] {
                 if pkb.button(cx, id).clicked(actions) {
@@ -6864,6 +6851,23 @@ impl Widget for FabStage {
         // mirrored on Mechanics' own bar so switching modes works identically from every mode.
         handle_viewport_mode_group(cx, &v.view(cx, ids!(render_row.modes_row.mode_group)), actions, state);
         handle_viewport_mode_group(cx, &v.view(cx, ids!(mechanics_ui.actions.mode_group)), actions, state);
+        if state.analysis_mode() {
+            let af = v.view(cx, ids!(render_row.modes_row.analysis_filters));
+            for (id, lens) in [
+                (ids!(an_all), AnalysisLens::All),
+                (ids!(an_overhangs), AnalysisLens::Overhangs),
+                (ids!(an_thin), AnalysisLens::ThinWalls),
+                (ids!(an_flimsy), AnalysisLens::Flimsy),
+                (ids!(an_gaps), AnalysisLens::Gaps),
+            ] {
+                if af.radio_button(cx, id).clicked(actions) {
+                    cx.action(ShellAction::SetAnalysisLens(lens));
+                }
+            }
+            if v.radio_button(cx, ids!(render_row.modes_row.analysis_pins_tip.analysis_pins)).clicked(actions) {
+                cx.action(PrintAction::Markers(state.print.hide_markers));
+            }
+        }
         // Product mode's toolbar toggles (Case, Product shot) and build step stepper.
         if state.product_mode() {
             let pb = v.view(cx, ids!(render_row.modes_row.product_bar));
@@ -6967,33 +6971,6 @@ impl Widget for FabStage {
         }
         if v.button(cx, ids!(tests_side.tests_close)).clicked(actions) {
             cx.action(StageAction::TestsSidebar(false));
-        }
-        // Analysis mode's floating Printability sidebar actions.
-        if v.button(cx, ids!(model_ui.analysis_side.analysis_card.analysis_header.analysis_close)).clicked(actions) {
-            cx.action(ShellAction::AnalysisSidebar(false));
-        }
-        if v.button(cx, ids!(model_ui.analysis_side.analysis_card.analysis_header.analysis_open)).clicked(actions) {
-            cx.action(ShellAction::AnalysisSidebar(true));
-        }
-        if v.button(cx, ids!(model_ui.analysis_side.analysis_card.analysis_body.analysis_footer.analysis_pins)).clicked(actions) {
-            cx.action(PrintAction::Markers(state.print.hide_markers));
-        }
-        if v.button(cx, ids!(model_ui.analysis_side.analysis_card.analysis_body.analysis_footer.analysis_repair)).clicked(actions) {
-            let target = state
-                .print
-                .report()
-                .issues
-                .iter()
-                .find(|i| i.fix == Some("make_printable"))
-                .and_then(|i| i.object.clone())
-                .or_else(|| state.plate.parts.first().map(|p| p.object.clone()));
-            if let Some(object) = target {
-                cx.action(PartAction::MakePrintable { object });
-            }
-        }
-        if v.button(cx, ids!(model_ui.analysis_side.analysis_card.analysis_body.analysis_footer.analysis_to_print)).clicked(actions) {
-            cx.action(ShellAction::SetModeling(false));
-            cx.action(ShellAction::SetPlateMode(PlateMode::Design));
         }
         // Design's unified Parts/Part sidebar: tabs switch views, chevron minimizes/expands,
         // and each tab's search input drives its panel's filter.
@@ -7269,11 +7246,31 @@ impl Widget for FabStage {
             let tests_shown = show_tests_ui && state.ui.tests_sidebar && lead;
             let has_part = show_tests_ui && state.steps.shown.is_none() && crate::ui::test_prints::target_part(state, None).is_some();
             let modeling = state.modeling();
-            let tests_key = (plate_mode, tests_mode, show_tests_ui, tests_shown, has_part, p.revision, modeling, state.device.kit, state.device.step, state.ui.analysis_lens);
+            let tests_key = (plate_mode, tests_mode, show_tests_ui, tests_shown, has_part, p.revision, modeling, state.device.kit, state.device.step, state.ui.analysis_lens, p.hide_markers);
             if self.draw_keys.tests != Some(tests_key) {
                 self.draw_keys.tests = Some(tests_key);
                 let mg = v.view(cx, ids!(render_row.modes_row.mode_group));
                 sync_viewport_mode_group(cx, &mg, state);
+                let af = v.view(cx, ids!(render_row.modes_row.analysis_filters));
+                af.set_visible(cx, analysis);
+                for (id, on) in [
+                    (ids!(an_all), analysis && state.ui.analysis_lens == AnalysisLens::All),
+                    (ids!(an_overhangs), analysis && state.ui.analysis_lens == AnalysisLens::Overhangs),
+                    (ids!(an_thin), analysis && state.ui.analysis_lens == AnalysisLens::ThinWalls),
+                    (ids!(an_flimsy), analysis && state.ui.analysis_lens == AnalysisLens::Flimsy),
+                    (ids!(an_gaps), analysis && state.ui.analysis_lens == AnalysisLens::Gaps),
+                ] {
+                    let b = af.radio_button(cx, id);
+                    if b.active(cx) != on {
+                        b.set_active(cx, on, Animate::No);
+                    }
+                }
+                v.widget(cx, ids!(render_row.modes_row.analysis_pins_tip)).set_visible(cx, analysis);
+                let pins_btn = v.radio_button(cx, ids!(render_row.modes_row.analysis_pins_tip.analysis_pins));
+                let pins_on = analysis && !p.hide_markers;
+                if pins_btn.active(cx) != pins_on {
+                    pins_btn.set_active(cx, pins_on, Animate::No);
+                }
                 v.widget(cx, ids!(render_row.tests_rule)).set_visible(cx, show_tests_ui);
                 v.widget(cx, ids!(render_row.tests_group)).set_visible(cx, show_tests_ui);
                 v.radio_button(cx, ids!(render_row.tests_toggle)).set_active(cx, tests_shown, Animate::No);
@@ -7427,7 +7424,7 @@ impl Widget for FabStage {
                 58.0
             };
             // Floating Printability sidebar in Analysis mode.
-            const ANALYSIS_SIDE_W: f64 = 316.0;
+            const ANALYSIS_SIDE_W: f64 = 340.0;
             let analysis_shown = analysis && lead;
             let (err_n, warn_n, info_n, can_repair) = if analysis_shown {
                 crate::ui::analysis_side::analysis_summary(state)
@@ -7441,7 +7438,6 @@ impl Widget for FabStage {
                 warn_n,
                 info_n,
                 can_repair,
-                p.hide_markers,
                 state.ui.analysis_lens,
                 p.picked_issue,
             );
@@ -7450,43 +7446,32 @@ impl Widget for FabStage {
                 let aside = v.view(cx, ids!(model_ui.analysis_side));
                 aside.set_visible(cx, analysis_shown);
                 if analysis_shown {
-                    let expanded = state.ui.analysis_sidebar;
-                    let hdr = aside.view(cx, ids!(analysis_card.analysis_header));
-                    let status_text = if state.plate.parts.is_empty() {
-                        String::new()
-                    } else if err_n == 0 && warn_n == 0 && info_n == 0 {
-                        "Print ready".to_string()
-                    } else {
-                        let mut parts_str = Vec::new();
-                        if err_n > 0 {
-                            parts_str.push(format!("{err_n} error{}", if err_n == 1 { "" } else { "s" }));
-                        }
-                        if warn_n > 0 {
-                            parts_str.push(format!("{warn_n} warning{}", if warn_n == 1 { "" } else { "s" }));
-                        }
-                        if err_n == 0 && warn_n == 0 && info_n > 0 {
-                            parts_str.push(format!("{info_n} note{}", if info_n == 1 { "" } else { "s" }));
-                        }
-                        parts_str.join(" · ")
-                    };
-                    hdr.label(cx, ids!(analysis_status)).set_text(cx, &status_text);
-                    hdr.widget(cx, ids!(analysis_close)).set_visible(cx, expanded);
-                    hdr.widget(cx, ids!(analysis_open)).set_visible(cx, !expanded);
-                    let body = aside.view(cx, ids!(analysis_card.analysis_body));
-                    body.set_visible(cx, expanded);
-                    let footer = body.view(cx, ids!(analysis_footer));
-                    footer.button(cx, ids!(analysis_pins)).set_text(cx, if p.hide_markers { "Show pins" } else { "Hide pins" });
-                    footer.widget(cx, ids!(analysis_repair)).set_visible(cx, can_repair);
+                    if let Some(mut panel) = aside
+                        .widget(cx, ids!(analysis_card.analysis_panel))
+                        .borrow_mut::<crate::ui::analysis_side::FabAnalysisSide>()
+                    {
+                        panel.sync(cx, state);
+                    }
                 }
                 aside.redraw(cx);
             }
             if analysis_shown {
                 let target_left = (peek.x - 10.0 - ANALYSIS_SIDE_W).max(0.0).round();
-                if self.draw_keys.analysis_side_x != Some(target_left) {
-                    self.draw_keys.analysis_side_x = Some(target_left);
+                let avail_h = (peek.y - (crate::ui::area_notch::TOOLBAR_H + 20.0)).max(160.0);
+                // Reserve vertical room for card padding (6) + FabEditorBar (34) + controls row (28) + spacing (6).
+                let scroll_max_h = (avail_h - 76.0).max(80.0).floor();
+                let geom = (target_left, scroll_max_h);
+                if self.draw_keys.analysis_side_geom != Some(geom) {
+                    self.draw_keys.analysis_side_geom = Some(geom);
                     let aside = v.view(cx, ids!(model_ui.analysis_side));
                     if let Some(mut inner) = aside.borrow_mut() {
                         inner.layout.padding.left = target_left;
+                    }
+                    if let Some(mut panel) = aside
+                        .widget(cx, ids!(analysis_card.analysis_panel))
+                        .borrow_mut::<crate::ui::analysis_side::FabAnalysisSide>()
+                    {
+                        panel.set_scroll_max_h(cx, scroll_max_h);
                     }
                     aside.redraw(cx);
                 }
@@ -7757,6 +7742,8 @@ impl Widget for FabStage {
                             kind,
                             can_close,
                             can_open,
+                            can_insert_vertex: kind != 6 && !any_proj,
+                            insert_vertex: d.insert_vertex_mode,
                             can_offset,
                             can_bridge,
                             offset_dist,
@@ -7774,9 +7761,9 @@ impl Widget for FabStage {
                         })
                     } else {
                         match crate::tools::sketch::composed_selection(state, &d) {
-                            crate::tools::sketch::ComposedSelection::Regions { count, .. } => Some(SplineBarKey { count, kind: 2, can_close: false, can_open: false, can_offset: false, can_bridge: false, offset_dist: None, bridge_state: None, spiral_edit: None, any_proj: false, project_pick: false, project_conformal: true, slice_pick: false, slice_ready: false, sweep_pick: false, text_size: 0, text_mono: false, text_hash: 0 }),
-                            crate::tools::sketch::ComposedSelection::SegmentsClosed { count, .. } => Some(SplineBarKey { count, kind: 3, can_close: false, can_open: false, can_offset: false, can_bridge: false, offset_dist: None, bridge_state: None, spiral_edit: None, any_proj: false, project_pick: false, project_conformal: true, slice_pick: false, slice_ready: false, sweep_pick: false, text_size: 0, text_mono: false, text_hash: 0 }),
-                            crate::tools::sketch::ComposedSelection::SegmentsOpen { count, .. } => Some(SplineBarKey { count, kind: 4, can_close: false, can_open: false, can_offset: false, can_bridge: false, offset_dist: None, bridge_state: None, spiral_edit: None, any_proj: false, project_pick: false, project_conformal: true, slice_pick: false, slice_ready: false, sweep_pick: false, text_size: 0, text_mono: false, text_hash: 0 }),
+                            crate::tools::sketch::ComposedSelection::Regions { count, .. } => Some(SplineBarKey { count, kind: 2, can_close: false, can_open: false, can_insert_vertex: false, insert_vertex: false, can_offset: false, can_bridge: false, offset_dist: None, bridge_state: None, spiral_edit: None, any_proj: false, project_pick: false, project_conformal: true, slice_pick: false, slice_ready: false, sweep_pick: false, text_size: 0, text_mono: false, text_hash: 0 }),
+                            crate::tools::sketch::ComposedSelection::SegmentsClosed { count, .. } => Some(SplineBarKey { count, kind: 3, can_close: false, can_open: false, can_insert_vertex: false, insert_vertex: false, can_offset: false, can_bridge: false, offset_dist: None, bridge_state: None, spiral_edit: None, any_proj: false, project_pick: false, project_conformal: true, slice_pick: false, slice_ready: false, sweep_pick: false, text_size: 0, text_mono: false, text_hash: 0 }),
+                            crate::tools::sketch::ComposedSelection::SegmentsOpen { count, .. } => Some(SplineBarKey { count, kind: 4, can_close: false, can_open: false, can_insert_vertex: false, insert_vertex: false, can_offset: false, can_bridge: false, offset_dist: None, bridge_state: None, spiral_edit: None, any_proj: false, project_pick: false, project_conformal: true, slice_pick: false, slice_ready: false, sweep_pick: false, text_size: 0, text_mono: false, text_hash: 0 }),
                             crate::tools::sketch::ComposedSelection::None => None,
                         }
                     }
@@ -7896,7 +7883,7 @@ impl Widget for FabStage {
                 merge: if design && !crate::tools::array::active() && compose_target.is_none() {
                     if let Some(pick) = crate::tools::merge::active_overlap_pick() {
                         Some(MergeBarKey {
-                            picking: Some((pick.op, pick.pick_from_selected)),
+                            picking: Some((pick.op, pick.pick_from_selected && pick.sources.len() > 2)),
                             count: pick.candidates.len(),
                             multi_selected: pick.pick_from_selected,
                         })
@@ -8014,7 +8001,6 @@ impl Widget for FabStage {
                         can_round: false,
                         can_chamfer: false,
                         can_pull: false,
-                        can_hole: false,
                         can_shell: false,
                         blocked: state.pick_tool_block_reason().is_some(),
                     });
@@ -8049,7 +8035,6 @@ impl Widget for FabStage {
                     let can_round = picks.iter().any(|p| matches!(p.kind.as_str(), "edge" | "chain" | "vertex" | "crease" | "edges")) || non_exact;
                     let can_chamfer = picks.iter().any(|p| matches!(p.kind.as_str(), "edge" | "chain" | "vertex")) || non_exact;
                     let can_pull = faces > 0;
-                    let can_hole = faces > 0 || non_exact;
                     let can_shell = faces > 0 || non_exact;
                     tools.pick_context = Some(PickContextKey {
                         cmd: None,
@@ -8057,7 +8042,6 @@ impl Widget for FabStage {
                         can_round,
                         can_chamfer,
                         can_pull,
-                        can_hole,
                         can_shell,
                         blocked: state.pick_tool_block_reason().is_some(),
                     });
@@ -8245,16 +8229,18 @@ impl Widget for FabStage {
                 let mb = v.widget(cx, ids!(model_ui.context.merge_bar));
                 mb.set_visible(cx, tools.merge.is_some());
                 if let Some(mk) = tools.merge {
-                    let picking = mk.picking.is_some();
-                    mb.widget(cx, ids!(merge_combine_tip)).set_visible(cx, !picking);
-                    mb.widget(cx, ids!(merge_subtract_tip)).set_visible(cx, !picking);
-                    mb.widget(cx, ids!(merge_intersect_tip)).set_visible(cx, !picking);
+                    let active_op = mk.picking.map(|(op, _)| op);
+                    let picking = active_op.is_some();
+                    mb.widget(cx, ids!(merge_combine_tip)).set_visible(cx, true);
+                    mb.widget(cx, ids!(merge_subtract_tip)).set_visible(cx, true);
+                    mb.widget(cx, ids!(merge_intersect_tip)).set_visible(cx, true);
+                    mb.radio_button(cx, ids!(merge_combine)).set_active(cx, active_op == Some(ComposeOp::Combine), Animate::No);
+                    mb.radio_button(cx, ids!(merge_subtract)).set_active(cx, active_op == Some(ComposeOp::Subtract), Animate::No);
+                    mb.radio_button(cx, ids!(merge_intersect)).set_active(cx, active_op == Some(ComposeOp::Intersect), Animate::No);
                     mb.widget(cx, ids!(merge_cancel_tip)).set_visible(cx, picking);
                     let text = match mk.picking {
-                        Some((ComposeOp::Combine, _)) => "Combine: click an overlapping target object".to_string(),
-                        Some((ComposeOp::Subtract, true)) => "Subtract: click the object to keep".to_string(),
-                        Some((ComposeOp::Subtract, false)) => "Subtract: click the target object to cut into".to_string(),
-                        Some((ComposeOp::Intersect, _)) => "Intersect: click an overlapping target object".to_string(),
+                        Some((_, true)) => "Click body to keep".to_string(),
+                        Some((_, false)) => "Click target".to_string(),
                         None if mk.multi_selected => format!("{} overlapping objects", mk.count),
                         None => format!("{} overlapping", mk.count),
                     };
@@ -8325,7 +8311,7 @@ impl Widget for FabStage {
                                 tf.set_value(cx, f64::from_bits(ck.tension_bits));
                             }
                         }
-                        for id in [ids!(pk_round_tip), ids!(pk_chamfer_tip), ids!(pk_pull_tip), ids!(pk_hole_tip), ids!(pk_shell_tip), ids!(pk_clear_tip)] {
+                        for id in [ids!(pk_round_tip), ids!(pk_chamfer_tip), ids!(pk_pull_tip), ids!(pk_shell_tip), ids!(pk_clear_tip)] {
                             pkb.widget(cx, id).set_visible(cx, false);
                         }
                         pkb.widget(cx, ids!(pk_done_tip)).set_visible(cx, true);
@@ -8339,7 +8325,6 @@ impl Widget for FabStage {
                         pkb.widget(cx, ids!(pk_round_tip)).set_visible(cx, pk.can_round && !pk.blocked);
                         pkb.widget(cx, ids!(pk_chamfer_tip)).set_visible(cx, pk.can_chamfer && !pk.blocked);
                         pkb.widget(cx, ids!(pk_pull_tip)).set_visible(cx, pk.can_pull && !pk.blocked);
-                        pkb.widget(cx, ids!(pk_hole_tip)).set_visible(cx, pk.can_hole && !pk.blocked);
                         pkb.widget(cx, ids!(pk_shell_tip)).set_visible(cx, pk.can_shell && !pk.blocked);
                         pkb.widget(cx, ids!(pk_clear_tip)).set_visible(cx, true);
                     }
@@ -8426,7 +8411,10 @@ impl Widget for FabStage {
                             sp.radio_button(cx, ids!(sp_bridge_join)).set_active(cx, join, Animate::No);
                         }
                     }
-                    sp.widget(cx, ids!(sp_curve_ops_group)).set_visible(cx, !in_op && (sbk.can_offset || sbk.can_bridge) && !sbk.any_proj && !is_text);
+                    sp.widget(cx, ids!(sp_curve_ops_group)).set_visible(cx, !in_op && (sbk.can_insert_vertex || sbk.can_offset || sbk.can_bridge) && !sbk.any_proj && !is_text);
+                    let show_insert = !in_op && sbk.can_insert_vertex && !sbk.any_proj && !is_text;
+                    sp.widget(cx, ids!(sp_insert_tip)).set_visible(cx, show_insert && !sbk.insert_vertex);
+                    sp.widget(cx, ids!(sp_insert_accent_tip)).set_visible(cx, show_insert && sbk.insert_vertex);
                     sp.widget(cx, ids!(sp_offset_tip)).set_visible(cx, !in_op && sbk.can_offset && !sbk.any_proj && !is_text);
                     sp.widget(cx, ids!(sp_bridge_tip)).set_visible(cx, !in_op && sbk.can_bridge && !sbk.any_proj && !is_text);
                     sp.widget(cx, ids!(sp_close_group)).set_visible(cx, !in_op && (sbk.can_close || sbk.can_open) && !sbk.any_proj && !is_text);
@@ -8735,7 +8723,7 @@ impl Widget for FabStage {
                 let sb = v.widget(cx, ids!(model_ui.context.shape_bar));
                 sb.set_visible(cx, tools.lay_flat.is_some());
                 if let Some(lay_flat) = tools.lay_flat {
-                    for id in [ids!(s_hole), ids!(s_mirror), ids!(s_shell), ids!(s_offset), ids!(s_cut_bottom), ids!(s_cut_plane), ids!(s_split), ids!(s_place)] {
+                    for id in [ids!(s_mirror), ids!(s_shell), ids!(s_offset), ids!(s_cut_bottom), ids!(s_cut_plane), ids!(s_split), ids!(s_place)] {
                         sb.radio_button(cx, id).set_active(cx, false, Animate::No);
                     }
                     sb.radio_button(cx, ids!(s_lay_flat)).set_active(cx, lay_flat, Animate::No);
@@ -10455,13 +10443,23 @@ mod tests {
         assert_eq!(got_filter, Some(crate::tools::picks::PickKind::Edge));
         assert_eq!(got_gizmo, Some(GizmoMode::Shape));
 
-        // 2. Verify shape_bar no longer hosts pick filters, primitive add/subtract, or fillet/chamfer buttons,
-        //    while keeping the remaining direct modify buttons (Hole, Mirror, Split, Shell, Offset).
+        // Verify pick_group buttons progress left-to-right from granular (Vertex) to general (Body / Any).
+        let xs: Vec<f64> = [ids!(k_vertex), ids!(k_edge), ids!(k_face), ids!(k_feature), ids!(k_body), ids!(k_any)]
+            .iter()
+            .map(|id| pg.radio_button(&test.cx, *id).area().rect(&test.cx).pos.x)
+            .collect();
+        for w in xs.windows(2) {
+            assert!(w[0] < w[1], "pick filters must be ordered granular -> general: {xs:?}");
+        }
+
+        // 2. Verify shape_bar no longer hosts pick filters, Hole, primitive add/subtract, or fillet/chamfer buttons,
+        //    while keeping the remaining direct modify buttons (Mirror, Split, Shell, Offset).
         test.draw_sized(dvec2(1100.0, 600.0));
         let sb = test.root.widget(&test.cx, ids!(model_ui.context.shape_bar));
         assert!(sb.visible(), "shape_bar is visible in Edit shape mode");
         for removed in [
             ids!(k_any), ids!(k_face), ids!(k_edge), ids!(k_vertex), ids!(k_feature), ids!(k_body),
+            ids!(s_hole),
             ids!(s_cut_box), ids!(s_cut_cyl), ids!(s_cut_sphere),
             ids!(s_add_box), ids!(s_add_cyl), ids!(s_add_sphere),
             ids!(s_fillet), ids!(s_chamfer),
@@ -10469,7 +10467,6 @@ mod tests {
             assert!(sb.widget(&test.cx, removed).is_empty(), "shape_bar must not contain {removed:?}");
         }
         for (id, expected) in [
-            (ids!(s_hole), "hole"),
             (ids!(s_mirror), "mirror"),
             (ids!(s_split), "split"),
             (ids!(s_shell), "shell"),
@@ -10943,8 +10940,8 @@ mod tests {
         assert!(mb.widget(&test.cx, ids!(merge_intersect_tip)).visible());
         assert!(!mb.widget(&test.cx, ids!(merge_cancel_tip)).visible());
 
-        // 3. Clicking Subtract enters target-pick mode listing both overlapping targets.
-        let sub_rect = mb.button(&test.cx, ids!(merge_subtract)).area().rect(&test.cx);
+        // 3. Clicking Subtract enters target-pick mode keeping all 3 options visible with Subtract active (blue pill).
+        let sub_rect = mb.radio_button(&test.cx, ids!(merge_subtract)).area().rect(&test.cx);
         let immediate = click_btn(&mut test, sub_rect);
         assert!(immediate.is_empty(), "single-selected Subtract waits for user to pick target object");
         let pick = crate::tools::merge::active_overlap_pick().expect("OverlapPick is active");
@@ -10954,10 +10951,14 @@ mod tests {
 
         test.draw_sized(dvec2(1100.0, 600.0));
         assert!(mb.widget(&test.cx, ids!(merge_cancel_tip)).visible());
-        assert!(!mb.widget(&test.cx, ids!(merge_subtract_tip)).visible());
-        assert_eq!(mb.label(&test.cx, ids!(merge_count)).text(), "Subtract: click the target object to cut into");
+        assert!(mb.widget(&test.cx, ids!(merge_combine_tip)).visible());
+        assert!(mb.widget(&test.cx, ids!(merge_subtract_tip)).visible());
+        assert!(mb.widget(&test.cx, ids!(merge_intersect_tip)).visible());
+        assert!(mb.radio_button(&test.cx, ids!(merge_subtract)).active(&test.cx));
+        assert!(!mb.radio_button(&test.cx, ids!(merge_combine)).active(&test.cx));
+        assert_eq!(mb.label(&test.cx, ids!(merge_count)).text(), "Click target");
 
-        // 4. Clicking target_b in the viewport emits PartAction::Compose(Subtract, [target_b, tool]) and clears pick mode.
+        // 4. Clicking target_b in the viewport subtracts selected `tool` FROM clicked `target_b` (`[target_b, tool]`).
         let hit_b = crate::model::RayHit {
             element: el_b,
             batch: 0,
@@ -10999,12 +11000,19 @@ mod tests {
         );
         assert!(crate::tools::merge::active_overlap_pick().is_none(), "pick mode exits after choosing target");
 
-        // 5. Clicking Combine then Cancel cleanly cancels target-pick mode.
+        // 5. Clicking Combine, cycling with B, then Cancel cleanly updates active button and cancels target-pick mode.
         test.draw_sized(dvec2(1100.0, 600.0));
-        let comb_rect = mb.button(&test.cx, ids!(merge_combine)).area().rect(&test.cx);
+        let comb_rect = mb.radio_button(&test.cx, ids!(merge_combine)).area().rect(&test.cx);
         click_btn(&mut test, comb_rect);
         assert!(crate::tools::merge::active_overlap_pick().is_some());
         test.draw_sized(dvec2(1100.0, 600.0));
+        assert!(mb.radio_button(&test.cx, ids!(merge_combine)).active(&test.cx));
+        {
+            let s = test.state.borrow();
+            assert!(crate::tools::merge::cycle_bool_mode(&mut test.cx, &s));
+        }
+        test.draw_sized(dvec2(1100.0, 600.0));
+        assert!(mb.radio_button(&test.cx, ids!(merge_subtract)).active(&test.cx));
         let cancel_rect = mb.button(&test.cx, ids!(merge_cancel)).area().rect(&test.cx);
         click_btn(&mut test, cancel_rect);
         assert!(crate::tools::merge::active_overlap_pick().is_none());
@@ -11017,13 +11025,13 @@ mod tests {
         }
         test.draw_sized(dvec2(1100.0, 600.0));
         assert_eq!(mb.label(&test.cx, ids!(merge_count)).text(), "2 overlapping objects");
-        let comb_rect2 = mb.button(&test.cx, ids!(merge_combine)).area().rect(&test.cx);
+        let comb_rect2 = mb.radio_button(&test.cx, ids!(merge_combine)).area().rect(&test.cx);
         let comb_out = click_btn(&mut test, comb_rect2);
         assert!(
             matches!(comb_out.as_slice(), [PartAction::Compose { op: ComposeOp::Combine, objects }] if objects.len() == 2),
             "multi-selected Combine applies immediately: {comb_out:?}"
         );
-        let sub_rect2 = mb.button(&test.cx, ids!(merge_subtract)).area().rect(&test.cx);
+        let sub_rect2 = mb.radio_button(&test.cx, ids!(merge_subtract)).area().rect(&test.cx);
         assert!(click_btn(&mut test, sub_rect2).is_empty());
         let pick2 = crate::tools::merge::active_overlap_pick().expect("multi-selected Subtract enters pick-object-to-keep");
         assert!(pick2.pick_from_selected);
@@ -13452,7 +13460,7 @@ mod tests {
         // Verify icon+label toolbar buttons actually draw both icon and text centered vertically.
         for path in [
             ids!(render_row.modes_row.auto_arrange_toggle).as_slice(),
-            ids!(render_row.modes_row.mode_group.branch_print.sub.pm_mechanics).as_slice(),
+            ids!(render_row.modes_row.mode_group.sub_print.pm_mechanics).as_slice(),
         ] {
             let rb = test.root.radio_button(&test.cx, path);
             let btn_rect = rb.area().rect(&test.cx);
@@ -13477,7 +13485,7 @@ mod tests {
         test.state.borrow_mut().apply_core(&ShellAction::SetPlateMode(PlateMode::Mechanics));
         test.draw_sized(size);
         let mmg = test.root.view(&test.cx, ids!(mechanics_ui.actions.mode_group));
-        let mpm = mmg.view(&test.cx, ids!(branch_print.sub));
+        let mpm = mmg.view(&test.cx, ids!(sub_print));
         assert!(test.root.view(&test.cx, ids!(mechanics_ui)).visible(), "mechanics UI visible");
         assert!(mpm.visible(), "Print sub-mode group stays visible in Mechanics");
         assert!(mpm.radio_button(&test.cx, ids!(pm_mechanics)).active(&test.cx), "Mechanics tab active in Mechanics");
@@ -13580,25 +13588,31 @@ mod tests {
         assert!(vr.visible(), "vertical rule separates mode_group from Modify");
         assert!(mg_rect.pos.x + mg_rect.size.x <= vr_rect.pos.x + 0.5, "mode_group left of VR: mg={mg_rect:?} vr={vr_rect:?}");
         assert!(vr_rect.pos.x + vr_rect.size.x <= mod_rect.pos.x + 0.5, "VR left of Modify: vr={vr_rect:?} mod={mod_rect:?}");
-        assert!(mg.radio_button(&test.cx, ids!(m_design)).active(&test.cx), "Design active");
-        assert!(!mg.view(&test.cx, ids!(branch_print.sub)).visible(), "Print sub-group collapsed in Design");
-        assert!(!mg.view(&test.cx, ids!(branch_product.sub)).visible(), "Product sub-group collapsed in Design");
+        let main_group = mg.view(&test.cx, ids!(main));
+        assert!(main_group.radio_button(&test.cx, ids!(m_design)).active(&test.cx), "Design active");
+        assert!(!mg.view(&test.cx, ids!(sub_print)).visible(), "Print sub-group hidden in Design");
+        assert!(!mg.view(&test.cx, ids!(sub_product)).visible(), "Product sub-group hidden in Design");
         assert!(!test.root.view(&test.cx, ids!(render_row.modes_row.product_bar)).visible(), "product_bar hidden in Design");
         assert!(!test.root.view(&test.cx, ids!(product_ui)).visible(), "product_ui hidden in Design");
 
-        // 2. Clicking Print switches to Print and expands Print's nested sub-group.
-        let print_rect = mg.radio_button(&test.cx, ids!(branch_print.m_print)).area().rect(&test.cx);
+        // 2. Clicking Print switches to Print and reveals Print's separate sub-group right of main.
+        let print_rect = main_group.radio_button(&test.cx, ids!(m_print)).area().rect(&test.cx);
         let acts = click_rect(&mut test, print_rect, 1.0);
         apply_shell(&mut test, &acts);
         test.draw_sized(size);
         assert!(test.state.borrow().print_mode(), "Print click enters print_mode");
-        assert!(mg.view(&test.cx, ids!(branch_print.sub)).visible(), "Print sub-group expands in Print mode");
-        assert!(mg.radio_button(&test.cx, ids!(branch_print.sub.pm_plate)).active(&test.cx), "Plate active by default in Print");
-        assert!(!mg.view(&test.cx, ids!(branch_product.sub)).visible(), "Product sub-group remains collapsed in Print");
+        let print_sub = mg.view(&test.cx, ids!(sub_print));
+        assert!(print_sub.visible(), "Print sub-group shows beside main in Print mode");
+        let main_rect = main_group.area().rect(&test.cx);
+        let psub_rect = print_sub.area().rect(&test.cx);
+        assert!(psub_rect.pos.x >= main_rect.pos.x + main_rect.size.x + 5.0,
+            "Print sub-group sits as a separate group right of main: main={main_rect:?} sub={psub_rect:?}");
+        assert!(print_sub.radio_button(&test.cx, ids!(pm_plate)).active(&test.cx), "Plate active by default in Print");
+        assert!(!mg.view(&test.cx, ids!(sub_product)).visible(), "Product sub-group remains hidden in Print");
 
-        // 3. Clicking Product switches to PlateMode::Product, collapses Print's sub-group,
-        //    expands Product's sub-group (Assembled / Kit), shows Case & Product shot, and sets DEVICE poses.
-        let prod_rect = mg.radio_button(&test.cx, ids!(branch_product.m_product)).area().rect(&test.cx);
+        // 3. Clicking Product switches to PlateMode::Product, hides Print's sub-group,
+        //    reveals Product's separate sub-group (Assembled / Kit), shows Case & Product shot, and sets DEVICE poses.
+        let prod_rect = main_group.radio_button(&test.cx, ids!(m_product)).area().rect(&test.cx);
         let acts = click_rect(&mut test, prod_rect, 2.0);
         assert!(
             acts.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::SetPlateMode(PlateMode::Product)))),
@@ -13608,21 +13622,25 @@ mod tests {
         test.draw_sized(size);
         assert!(test.state.borrow().product_mode(), "state is in product_mode");
         assert!(test.state.borrow().device_shown(), "lead pane shows PoseSetId::DEVICE in Product mode");
-        assert!(!mg.view(&test.cx, ids!(branch_print.sub)).visible(), "Print sub-group collapses in Product");
-        assert!(mg.view(&test.cx, ids!(branch_product.sub)).visible(), "Product sub-group expands in Product");
-        assert!(mg.radio_button(&test.cx, ids!(branch_product.sub.pr_assembled)).active(&test.cx), "Assembled active by default");
+        assert!(!mg.view(&test.cx, ids!(sub_print)).visible(), "Print sub-group hides in Product");
+        let prod_sub = mg.view(&test.cx, ids!(sub_product));
+        assert!(prod_sub.visible(), "Product sub-group shows beside main in Product");
+        let prod_sub_rect = prod_sub.area().rect(&test.cx);
+        assert!(prod_sub_rect.pos.x >= main_rect.pos.x + main_rect.size.x + 5.0,
+            "Product sub-group sits as a separate group right of main: main={main_rect:?} sub={prod_sub_rect:?}");
+        assert!(prod_sub.radio_button(&test.cx, ids!(pr_assembled)).active(&test.cx), "Assembled active by default");
         assert!(!test.root.view(&test.cx, ids!(render_row.modes_row.create_card)).visible(), "Modify hides in Product mode");
         assert!(test.root.view(&test.cx, ids!(render_row.modes_row.product_bar)).visible(), "product_bar shows in Product mode");
         assert!(test.root.view(&test.cx, ids!(product_ui)).visible(), "product_ui shows in Product mode");
         assert!(test.root.widget(&test.cx, ids!(product_ui.steps)).visible(), "build steps float visible when steps exist");
 
         // 4. Clicking Kit, Case, and Product shot toggles device state & traced pane mode.
-        let kit_rect = mg.radio_button(&test.cx, ids!(branch_product.sub.pr_kit)).area().rect(&test.cx);
+        let kit_rect = prod_sub.radio_button(&test.cx, ids!(pr_kit)).area().rect(&test.cx);
         let acts = click_rect(&mut test, kit_rect, 3.0);
         apply_shell(&mut test, &acts);
         test.draw_sized(size);
         assert!(test.state.borrow().device.kit, "Kit sub-mode enables device.kit");
-        assert!(mg.radio_button(&test.cx, ids!(branch_product.sub.pr_kit)).active(&test.cx), "Kit active");
+        assert!(prod_sub.radio_button(&test.cx, ids!(pr_kit)).active(&test.cx), "Kit active");
 
         let case_rect = test.root.radio_button(&test.cx, ids!(render_row.modes_row.product_bar.prod_case)).area().rect(&test.cx);
         let acts = click_rect(&mut test, case_rect, 4.0);
@@ -13852,10 +13870,14 @@ mod tests {
         };
 
         let mg = test.root.view(&test.cx, ids!(render_row.modes_row.mode_group));
-        assert!(!mg.view(&test.cx, ids!(branch_analysis.sub)).visible(), "Analysis sub-group collapsed in Design");
+        let af = test.root.view(&test.cx, ids!(render_row.modes_row.analysis_filters));
+        let pins_tip = test.root.widget(&test.cx, ids!(render_row.modes_row.analysis_pins_tip));
+        let pins_btn = test.root.radio_button(&test.cx, ids!(render_row.modes_row.analysis_pins_tip.analysis_pins));
+        assert!(!af.visible(), "Analysis view filters hidden in Design");
+        assert!(!pins_tip.visible(), "Pins view toggle hidden in Design");
 
-        // Clicking Analysis enters PlateMode::Analysis with SurfaceOverlay::All and expands its sub-group.
-        let r = mg.radio_button(&test.cx, ids!(branch_analysis.m_analysis)).area().rect(&test.cx);
+        // Clicking Analysis enters PlateMode::Analysis with SurfaceOverlay::All and shows the right-aligned view filters.
+        let r = mg.radio_button(&test.cx, ids!(m_analysis)).area().rect(&test.cx);
         let acts = click_rect(&mut test, r, 1.0);
         apply_shell(&mut test, &acts);
         test.draw_sized(size);
@@ -13865,7 +13887,16 @@ mod tests {
             assert_eq!(s.ui.analysis_lens, AnalysisLens::All);
             assert_eq!(s.print.overlay, fab_printability::SurfaceOverlay::All);
         }
-        assert!(mg.view(&test.cx, ids!(branch_analysis.sub)).visible(), "Analysis sub-mode group expands");
+        assert!(af.visible(), "Analysis view filters shown on the right of the tab toolbar");
+        assert!(pins_tip.visible(), "Pins view toggle shown on the right of the tab toolbar in Analysis mode");
+        assert!(pins_btn.active(&test.cx), "Pins toggle is active while markers are shown");
+        let mg_rect = mg.area().rect(&test.cx);
+        let af_rect = af.area().rect(&test.cx);
+        let pins_rect = pins_btn.area().rect(&test.cx);
+        let vo_rect = test.root.widget(&test.cx, ids!(render_row.modes_row.view_options)).area().rect(&test.cx);
+        assert!(af_rect.pos.x > mg_rect.pos.x + mg_rect.size.x + 100.0, "Analysis filters sit on the right of the toolbar, separated from mode switcher");
+        assert!(pins_rect.pos.x >= af_rect.pos.x + af_rect.size.x - 0.5, "Pins toggle sits right of Analysis filters");
+        assert!(pins_rect.pos.x + pins_rect.size.x <= vo_rect.pos.x + 0.5, "Pins toggle sits immediately alongside View options on the right");
         assert!(test.root.view(&test.cx, ids!(model_ui.analysis_side)).visible(), "Floating Printability sidebar visible");
         assert!(!test.root.widget(&test.cx, ids!(model_ui.left.tools.t_sketch)).visible(), "Modeling tools hidden");
         assert!(
@@ -13874,15 +13905,15 @@ mod tests {
             "Section Clip and Measure inspection tools remain available in Analysis mode"
         );
 
-        // Clicking sub-modes switches both AnalysisLens and SurfaceOverlay live.
+        // Clicking right-aligned view filters switches both AnalysisLens and SurfaceOverlay live.
         let mut t = 2.0;
         for (btn, expected_lens, expected_ov) in [
-            (ids!(branch_analysis.sub.an_overhangs), AnalysisLens::Overhangs, fab_printability::SurfaceOverlay::Overhangs),
-            (ids!(branch_analysis.sub.an_thin), AnalysisLens::ThinWalls, fab_printability::SurfaceOverlay::ThinWalls),
-            (ids!(branch_analysis.sub.an_flimsy), AnalysisLens::Flimsy, fab_printability::SurfaceOverlay::Flimsy),
-            (ids!(branch_analysis.sub.an_gaps), AnalysisLens::Gaps, fab_printability::SurfaceOverlay::Clearance),
+            (ids!(an_overhangs), AnalysisLens::Overhangs, fab_printability::SurfaceOverlay::Overhangs),
+            (ids!(an_thin), AnalysisLens::ThinWalls, fab_printability::SurfaceOverlay::ThinWalls),
+            (ids!(an_flimsy), AnalysisLens::Flimsy, fab_printability::SurfaceOverlay::Flimsy),
+            (ids!(an_gaps), AnalysisLens::Gaps, fab_printability::SurfaceOverlay::Clearance),
         ] {
-            let br = mg.radio_button(&test.cx, btn).area().rect(&test.cx);
+            let br = af.radio_button(&test.cx, btn).area().rect(&test.cx);
             let acts = click_rect(&mut test, br, t);
             t += 1.0;
             apply_shell(&mut test, &acts);
@@ -13892,7 +13923,28 @@ mod tests {
             assert_eq!(s.print.overlay, expected_ov);
         }
 
-        // Returning to Design clears the surface heatmap overlay and hides analysis_side.
+        // Clicking Pins on the right of the tab toolbar emits PrintAction::Markers to hide/show 3D pins.
+        let acts = click_rect(&mut test, pins_rect, t);
+        t += 1.0;
+        assert!(
+            acts.iter().any(|a| matches!(a.downcast_ref::<PrintAction>(), Some(PrintAction::Markers(false)))),
+            "Clicking active Pins toggle requests hiding pins"
+        );
+        test.state.borrow_mut().print.hide_markers = true;
+        test.draw_sized(size);
+        assert!(!pins_btn.active(&test.cx), "Pins toggle reflects hidden state");
+
+        let acts = click_rect(&mut test, pins_rect, t);
+        t += 1.0;
+        assert!(
+            acts.iter().any(|a| matches!(a.downcast_ref::<PrintAction>(), Some(PrintAction::Markers(true)))),
+            "Clicking inactive Pins toggle requests showing pins"
+        );
+        test.state.borrow_mut().print.hide_markers = false;
+        test.draw_sized(size);
+        assert!(pins_btn.active(&test.cx), "Pins toggle reflects shown state");
+
+        // Returning to Design hides the analysis filters, pins toggle & sidebar and clears the surface heatmap overlay.
         let dr = mg.radio_button(&test.cx, ids!(m_design)).area().rect(&test.cx);
         let acts = click_rect(&mut test, dr, t);
         apply_shell(&mut test, &acts);
@@ -13902,6 +13954,131 @@ mod tests {
             assert!(s.modeling());
             assert_eq!(s.print.overlay, fab_printability::SurfaceOverlay::None);
         }
+        assert!(!af.visible(), "Analysis view filters hidden outside Analysis mode");
+        assert!(!pins_tip.visible(), "Pins view toggle hidden outside Analysis mode");
         assert!(!test.root.view(&test.cx, ids!(model_ui.analysis_side)).visible());
+    }
+
+    #[test]
+    fn analysis_sidebar_scrolls_long_findings_without_clipping_footer_or_print_button() {
+        use crate::ui::shell::tests::PartTest;
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Analysis));
+            let mut report = fab_printability::Report::default();
+            for i in 0..12 {
+                report.issues.push(fab_printability::Issue {
+                    severity: if i < 6 { fab_printability::Severity::Error } else { fab_printability::Severity::Warning },
+                    kind: "flimsy_detail",
+                    object: Some("part1".into()),
+                    at_mm: [0.0, 0.0, 10.0 + i as f64],
+                    footprint: fab_printability::Footprint::square([0.0, 0.0, 10.0], 4.0),
+                    layer: None,
+                    layer_to: None,
+                    measure: 25.0 + i as f64,
+                    message: format!("Unbraced thin fin/tab #{i}: 0.15 mm thick × 25.3 mm span (aspect ratio well past printable limit)"),
+                    hint: "Thin unbraced wall or tab can wobble during printing and snap in use: thicken to at least 1.6 mm or add a stiffening rib or gusset along the base.".into(),
+                    fix: if i == 0 { Some("make_printable") } else { None },
+                    area_mm2: 0.0,
+                    lowest_z: 0.0,
+                    highest_z: 20.0,
+                    flags: 0,
+                });
+            }
+            s.print.printability = std::sync::Arc::new(report);
+        }
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+
+        let size = dvec2(1280.0, 560.0);
+        test.draw_sized(size);
+        test.draw_sized(size);
+
+        let aside = test.root.view(&test.cx, ids!(model_ui.analysis_side));
+        let card = aside.view(&test.cx, ids!(analysis_card));
+        let panel = card.widget(&test.cx, ids!(analysis_panel));
+        let bar = panel.view(&test.cx, ids!(side_bar));
+        let body = panel.view(&test.cx, ids!(body));
+        let scroll_w = body.widget(&test.cx, ids!(findings_scroll));
+
+        // Repair mesh lives in the sidebar header bar (flat FabButton, full text width), alongside FabSearch.
+        let repair = bar.widget(&test.cx, ids!(repair_tip.repair));
+        assert!(bar.widget(&test.cx, ids!(repair_tip)).visible(), "Repair mesh button visible in header when repairable issues exist");
+        let repair_rect = repair.area().rect(&test.cx);
+        assert!(repair_rect.size.x > 60.0, "Repair mesh header button renders full text width: {repair_rect:?}");
+        assert!(bar.widget(&test.cx, ids!(search)).visible(), "Search input visible in Printability sidebar header");
+
+        // Accordion sections exist with right-aligned legend pills in their headers; Flimsy is open with findings.
+        let sec_flimsy = scroll_w.widget(&test.cx, ids!(sec_flimsy));
+        let sec_overhangs = scroll_w.widget(&test.cx, ids!(sec_overhangs));
+        assert!(sec_flimsy.visible() && sec_flimsy.as_prop_section().is_open(&test.cx), "Flimsy section visible and open");
+        assert!(sec_overhangs.visible(), "Overhangs section visible when Only show problems is off");
+        let legend_rect = sec_flimsy.as_prop_section().header().widget(&test.cx, ids!(hdr.trail.legend)).area().rect(&test.cx);
+        let title_rect = sec_flimsy.as_prop_section().header().widget(&test.cx, ids!(hdr.title)).area().rect(&test.cx);
+        assert!(legend_rect.pos.x >= title_rect.pos.x && legend_rect.size.x > 80.0, "Legend pills sit on the right of section header: legend={legend_rect:?} title={title_rect:?}");
+
+        let card_rect = card.area().rect(&test.cx);
+        let scroll_rect = scroll_w.area().rect(&test.cx);
+        let ext = scroll_w.as_scroll_shadow_view().scroll_extent();
+        assert!(ext.max().y > 100.0, "Long unwrapped findings overflow into vertical scroll: {ext:?}");
+        assert!(
+            card_rect.pos.y + card_rect.size.y <= size.y - 9.0,
+            "Analysis sidebar card must stay within viewport height: card={card_rect:?} viewport={size:?}"
+        );
+
+        let center = dvec2(scroll_rect.pos.x + scroll_rect.size.x * 0.5, scroll_rect.pos.y + ext.visible.y * 0.5);
+        let ev = Event::Scroll(makepad_widgets_core::event::ScrollEvent {
+            window_id: WindowId(1, 1),
+            scroll: dvec2(0.0, 120.0),
+            abs: center,
+            modifiers: Default::default(),
+            handled_x: std::cell::Cell::new(false),
+            handled_y: std::cell::Cell::new(false),
+            is_mouse: true,
+            time: 1.0,
+            phase: makepad_widgets_core::studio::ScrollPhase::None,
+        });
+        let mut s = test.state.borrow_mut();
+        test.root.handle_event(&mut test.cx, &ev, &mut Scope::with_data(&mut *s));
+        drop(s);
+        test.draw_sized(size);
+        if let Event::Scroll(se) = &ev {
+            assert!(se.handled_y.get(), "Scroll inside Analysis sidebar is consumed and does not leak to 3D viewport");
+        }
+        assert!(
+            scroll_w.as_scroll_shadow_view().scroll_pos().y > 0.0,
+            "Wheel scroll inside Analysis sidebar advances vertical scroll offset"
+        );
+
+        // Enabling "Only show problems" hides OK sections (e.g. Overhangs with 0 issues) and shows
+        // the Ready-to-print banner once all issues are cleared.
+        let cb_rect = body.check_box(&test.cx, ids!(controls.only_problems)).area().rect(&test.cx);
+        let cb_pt = dvec2(cb_rect.pos.x + 8.0, cb_rect.pos.y + cb_rect.size.y * 0.5);
+        for ev in [
+            Event::MouseDown(MouseDownEvent { abs: cb_pt, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: 2.0 }),
+            Event::MouseUp(MouseUpEvent { abs: cb_pt, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: 2.05 }),
+        ] {
+            let acts = test.cx.capture_actions(|cx| {
+                let mut s = test.state.borrow_mut();
+                test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *s));
+            });
+            if !acts.is_empty() {
+                let mut s = test.state.borrow_mut();
+                test.root.handle_event(&mut test.cx, &Event::Actions(acts), &mut Scope::with_data(&mut *s));
+            }
+        }
+        test.draw_sized(size);
+        assert!(sec_flimsy.visible(), "Flimsy section with errors stays visible under Only show problems");
+        assert!(!sec_overhangs.visible(), "OK Overhangs section is hidden under Only show problems");
+
+        test.state.borrow_mut().print.printability = std::sync::Arc::new(fab_printability::Report::default());
+        test.draw_sized(size);
+        assert!(!sec_flimsy.visible(), "All sections vanish when no problems remain");
+        assert!(scroll_w.view(&test.cx, ids!(ready_banner)).visible(), "Ready-to-print banner shown when problem list is empty");
     }
 }

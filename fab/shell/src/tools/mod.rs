@@ -18,6 +18,7 @@
 //! | `overlay.rs` | `FabToolOverlay` — everything the tools draw over the view |
 //! | `force_edit.rs` | `FabForceEditor` — a load's typed values, by its glyph |
 
+pub mod ai_prompt;
 pub mod annotate;
 pub mod areas;
 pub mod array;
@@ -37,6 +38,7 @@ pub mod overlay;
 pub mod paint;
 pub mod picks;
 pub mod pose;
+pub mod post_op;
 pub mod primitive;
 pub mod sculpt;
 pub mod section;
@@ -144,20 +146,23 @@ impl ToolSet {
     fn snap_at(&self, state: &AppState, input: &ViewportInput, pos: DVec2) -> Option<SnapHit> {
         let proj = ViewProjector::new(*state.view.camera(self.pane), input.rect);
         let mut opts = state.snap;
-        match state.tool {
+        let include_measures = match state.tool {
             Tool::Measure(MeasureKind::FaceDistance) => {
                 opts.vertex = false;
                 opts.edge_midpoint = false;
                 opts.edge = false;
+                false
             }
             Tool::Measure(MeasureKind::EdgeLength | MeasureKind::Radius) => {
                 opts.vertex = false;
                 opts.edge_midpoint = false;
                 opts.edge = true;
+                false
             }
-            _ => {}
-        }
-        snap::snap(&state.scene, &proj, pos, &opts, &|id| state.is_visible(id))
+            _ => true,
+        };
+        let draft_points = session::with(|s| s.measure.points.clone());
+        snap::snap_for_measure(state, self.pane, &proj, pos, &opts, include_measures, None, &draft_points)
     }
 
     /// A section handle within grab range of the pointer.
@@ -309,6 +314,22 @@ impl ToolSet {
 
 impl ToolController for ToolSet {
     fn handle(&mut self, cx: &mut Cx, input: &ViewportInput, state: &mut AppState) -> InputResponse {
+        if post_op::active() {
+            match input.kind {
+                ViewportInputKind::KeyDown { key, mods, repeat } => {
+                    if post_op::handle_key_event(cx, key, mods, repeat, true) {
+                        sync_creation_ime(cx);
+                        return InputResponse::consumed();
+                    }
+                }
+                ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, .. } => {
+                    if post_op::handle_pointer_down(cx, pos) {
+                        return InputResponse::consumed();
+                    }
+                }
+                _ => {}
+            }
+        }
         if let Some(response) = annotate::handle(cx, input, state, self.pane) {
             self.down = None;
             return response;
@@ -461,8 +482,23 @@ impl ToolController for ToolSet {
                 pos,
                 mods,
             } => {
-                let dragging_handle = session::with(|s| s.section_drag.take()).is_some();
-                if dragging_handle {
+                if let Some(drag) = session::with(|s| s.section_drag.take()) {
+                    if let (Some(val_m), Some((anchor_m, _))) = (
+                        section::handle_value(&state.scene_state.section, drag.handle),
+                        section::handle_anchor(&state.scene_state.section, &state.scene.bounds, drag.handle),
+                    ) {
+                        post_op::stage_gesture(post_op::GestureHint::Section {
+                            handle: drag.handle,
+                            offset_mm: val_m as f64 * 1000.0,
+                            anchor_mm: [
+                                anchor_m.x as f64 * 1000.0,
+                                anchor_m.y as f64 * 1000.0,
+                                anchor_m.z as f64 * 1000.0,
+                            ],
+                            pane: self.pane,
+                        });
+                        cx.action(ShellAction::SetSection(state.scene_state.section.clone()));
+                    }
                     return InputResponse::consumed();
                 }
                 let Some(down) = self.down.take() else {
@@ -542,8 +578,23 @@ impl ToolController for ToolSet {
                                 }
                             }
                             // a click on nothing lets go of it all, unless the modifier is held
+                            // or the click landed on the outer silhouette half of a corner vertex dot.
                             None => {
-                                if !(toggle && state.ui.nav != NavScheme::Onshape) {
+                                let vertex_el = if crate::tools::picks::active(state)
+                                    && matches!(state.picks.filter, crate::tools::picks::PickKind::Vertex | crate::tools::picks::PickKind::Any)
+                                {
+                                    crate::tools::picks::vertex_dot_at(state, self.pane, &proj, pos, 18.0)
+                                } else {
+                                    None
+                                };
+                                if let Some(el) = vertex_el {
+                                    if toggle {
+                                        cx.action(ShellAction::SelectAdd(el));
+                                    } else if !state.scene_state.selection.contains(el) {
+                                        cx.action(ShellAction::SelectOnly(el));
+                                        unpick(cx);
+                                    }
+                                } else if !(toggle && state.ui.nav != NavScheme::Onshape) {
                                     cx.action(ShellAction::ClearSelection);
                                     unpick(cx);
                                 }
@@ -690,6 +741,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
     pose::script_mod(vm);
     handles::script_mod(vm);
     force_edit::script_mod(vm);
+    ai_prompt::script_mod(vm);
 }
 
 /// The tools' action hook, called from `App::dispatch`.
@@ -836,9 +888,9 @@ fn creation_ime_config() -> makepad_widgets_core::makepad_platform::ime::TextInp
     }
 }
 
-/// True while inline `Tab` textual dimension input is active during 3D primitive or sketch creation.
+/// True while inline `Tab` textual dimension input is active (during creation or post-operation adjustment).
 pub fn creation_text_active() -> bool {
-    primitive::text_input_active() || sketch::text_input_active()
+    primitive::text_input_active() || sketch::text_input_active() || post_op::active()
 }
 
 /// Keep the OS text input context (`ShowTextIME` / `HideTextIME`) aligned with whether inline
@@ -868,16 +920,32 @@ pub fn sync_creation_ime_rect(cx: &mut Cx, area: Area, cursor_rect: Rect) {
 }
 
 /// Route `Tab`, `Enter`, `Escape`, `Backspace`, arrow nudges, and bare typing swallows at the app
-/// level during primitive or sketch creation (leaving character insertion to `Event::TextInput`).
+/// level during primitive/sketch creation or post-operation Tab numeric adjustment (leaving
+/// character insertion to `Event::TextInput`).
 pub fn handle_creation_key(cx: &mut Cx, state: &AppState, ke: &KeyEvent) -> bool {
     let pane = state.view.active_plate();
-    let handled = if primitive::active(state)
+    let handled = if post_op::active() {
+        post_op::handle_key_event(cx, ke.key_code, ke.modifiers, ke.is_repeat, false)
+    } else if primitive::active(state)
         && primitive::handle_key_event(cx, state, pane, ke.key_code, ke.modifiers, ke.is_repeat, false)
     {
         true
-    } else if (sketch::active(state) || sketch::editing(state))
+    } else if sketch::active(state)
         && sketch::handle_key_event(cx, state, pane, ke.key_code, ke.modifiers, ke.is_repeat, false)
     {
+        true
+    } else if sketch::editing(state)
+        && sketch::text_input_active()
+        && sketch::handle_key_event(cx, state, pane, ke.key_code, ke.modifiers, ke.is_repeat, false)
+    {
+        true
+    } else if ke.key_code == KeyCode::Tab
+        && !ke.modifiers.control
+        && !ke.modifiers.logo
+        && !ke.modifiers.alt
+        && !ke.is_repeat
+    {
+        cx.action(post_op::PostOpAction::RequestOpen);
         true
     } else {
         false
@@ -886,9 +954,11 @@ pub fn handle_creation_key(cx: &mut Cx, state: &AppState, ke: &KeyEvent) -> bool
     handled
 }
 
-/// Route OS `Event::TextInput` characters into the active primitive or sketch dimension field.
+/// Route OS `Event::TextInput` characters into the active creation or post-operation dimension field.
 pub fn handle_creation_text(cx: &mut Cx, state: &AppState, text: &str) -> bool {
-    let handled = if primitive::text_input_active() {
+    let handled = if post_op::active() {
+        post_op::handle_text_input(cx, text)
+    } else if primitive::text_input_active() {
         primitive::handle_text_input(cx, state, text)
     } else if sketch::text_input_active() {
         sketch::handle_text_input(cx, state, text)

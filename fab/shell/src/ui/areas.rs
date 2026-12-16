@@ -293,6 +293,22 @@ impl AreaTree {
         lead.map(|(_, area)| area)
     }
 
+    /// The Plate with the lowest instance number, whether currently in front or behind another tab.
+    pub fn plate_area(&self, maximized: Option<AreaId>) -> Option<AreaId> {
+        let tree = match maximized { Some(id) => self.node(id)?, None => self };
+        let mut lead: Option<(u32, AreaId)> = None;
+        tree.visit(&mut |node| {
+            if let AreaTree::Area { id, tabs, .. } = node {
+                for i in tabs {
+                    if i.editor == Editor::Viewport && lead.is_none_or(|(n, _)| i.n < n) {
+                        lead = Some((i.n, *id));
+                    }
+                }
+            }
+        });
+        lead.map(|(_, area)| area)
+    }
+
     /// The width Dock gives a visible area. Narrowing resolves the stored align against
     /// the nominal width. The actual width also accounts for the sash and the pane floors.
     pub fn area_width(&self, target: AreaId, room: f64, narrow: bool, maximized: Option<AreaId>,

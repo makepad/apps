@@ -72,6 +72,14 @@
             self.draw_frame(size);
         }
 
+        pub fn step_next_frame(&mut self, time: f64) {
+            let set: std::collections::HashSet<NextFrame> =
+                (0..=self.cx.next_frame_id()).map(NextFrame).collect();
+            let ev = Event::NextFrame(NextFrameEvent { set, time, frame: 1 });
+            let mut state = self.state.borrow_mut();
+            self.root.handle_event(&mut self.cx, &ev, &mut Scope::with_data(&mut *state));
+        }
+
         fn draw_frame(&mut self, size: DVec2) {
             use makepad_draw::cx_draw::CxDraw;
             use makepad_platform::a11y::{semantic_rect, snapshot_rect};
@@ -1333,6 +1341,36 @@
     }
 
     #[test]
+    fn opening_project_browser_tab_keeps_parts_and_part_out_of_tab_bar() {
+        let (mut cx, mut shell, mut state, _) = electronics_shell();
+        show(&mut cx, &mut shell, &mut state, Origin::Design);
+        let mut def = state.ui.workspaces.current().clone();
+        def.tree = AreaTree::area(Editor::Viewport).numbered();
+        let area = def.tree.id();
+        shell.width = 1440.0;
+        shell.narrow = false;
+        shell.update_part_placement(&mut state, Some(&def));
+        shell.show_workspace(&mut cx, &def);
+        assert!(state.ui.parts_side_offered && state.ui.part_side_offered);
+        assert!(!shell.layout.contains_key(&Editor::Parts.tab()));
+        assert!(!shell.layout.contains_key(&Editor::Part.tab()));
+        check_dock(&mut cx, &shell);
+
+        // Opening Project browser via the + menu in the 3D area puts it in front of 3D.
+        assert!(def.tree.apply(WorkspaceOp::AddTab { area, editor: Editor::Plates }).is_ok());
+        shell.update_part_placement(&mut state, Some(&def));
+        shell.show_workspace(&mut cx, &def);
+        assert!(!shell.layout.contains_key(&Editor::Parts.tab()),
+            "opening Project browser must not move Parts into a dock tab");
+        assert!(!shell.layout.contains_key(&Editor::Part.tab()),
+            "opening Project browser must not move Part into a dock tab");
+        let set = shell.set_of_tab(Editor::Plates.tab()).expect("Plates is in the tab bar");
+        assert!(matches!(&shell.layout[&set], DockItem::Tabs { tabs, selected, .. }
+            if tabs == &[Editor::Viewport.tab(), Editor::Plates.tab()] && *selected == 1));
+        check_dock(&mut cx, &shell);
+    }
+
+    #[test]
     fn dock_focus_tracks_tabs_and_cmd_f_opens_toolbar_search() {
         let (mut cx, mut shell, mut state, errors) = electronics_shell();
         assert!(errors.is_empty(), "shell startup errors: {errors:?}");
@@ -1547,26 +1585,30 @@
         };
         let mg = vp.view(&test.cx, ids!(render_row.modes_row.mode_group));
         assert!(mg.visible(), "mode_group is visible in 3D toolbar");
-        let sub = mg.view(&test.cx, ids!(branch_print.sub));
-        assert!(sub.visible(), "Print sub-button-group expands in Print workflow");
-        let group = mg.area().rect(&test.cx);
+        let main_group = mg.view(&test.cx, ids!(main));
+        let sub = mg.view(&test.cx, ids!(sub_print));
+        assert!(main_group.visible(), "main mode button group is visible");
+        assert!(sub.visible(), "Print sub-button-group appears beside main mode group in Print workflow");
+        let group = main_group.area().rect(&test.cx);
         let sub_rect = sub.area().rect(&test.cx);
-        let design = mg.radio_button(&test.cx, ids!(m_design)).area().rect(&test.cx);
-        let prod = mg.radio_button(&test.cx, ids!(branch_product.m_product)).area().rect(&test.cx);
+        let design = main_group.radio_button(&test.cx, ids!(m_design)).area().rect(&test.cx);
+        let prod = main_group.radio_button(&test.cx, ids!(m_product)).area().rect(&test.cx);
         let plate = sub.radio_button(&test.cx, ids!(pm_plate)).area().rect(&test.cx);
         let tests = sub.radio_button(&test.cx, ids!(pm_tests)).area().rect(&test.cx);
         let monitor = sub.radio_button(&test.cx, ids!(pm_monitor)).area().rect(&test.cx);
         let mech = sub.radio_button(&test.cx, ids!(pm_mechanics)).area().rect(&test.cx);
 
-        assert!((group.size.y - 24.0).abs() < 0.5, "mode_group total height matches 24pt toolbar controls: {group:?}");
-        assert!((sub_rect.size.y - 20.0).abs() < 0.5, "nested sub-group fits flush at 20pt inner height: {sub_rect:?}");
+        assert!((group.size.y - 24.0).abs() < 0.5, "main mode group total height matches 24pt toolbar controls: {group:?}");
+        assert!((sub_rect.size.y - 24.0).abs() < 0.5, "separate sub-mode group matches 24pt toolbar height: {sub_rect:?}");
+        assert!((sub_rect.pos.y - group.pos.y).abs() < 0.5, "sub-mode group aligns vertically with main mode group: main={group:?} sub={sub_rect:?}");
+        assert!(sub_rect.pos.x >= group.pos.x + group.size.x + 5.0, "sub-mode group sits cleanly to the right of main mode group: main={group:?} sub={sub_rect:?}");
         assert!((design.pos.x - group.pos.x - 2.0).abs() < 0.5, "outer left padding should be 2pt (group={group:?}, design={design:?})");
         assert!(((group.pos.x + group.size.x) - (prod.pos.x + prod.size.x) - 2.0).abs() < 0.5, "outer right padding should be 2pt (group={group:?}, prod={prod:?})");
         for (name, r) in [("Plate", plate), ("Test prints", tests), ("Monitor", monitor), ("Mechanics", mech)] {
-            assert!((r.size.y - 18.0).abs() < 0.5, "{name} sub-item height should be 18pt: {r:?}");
-            assert!((r.pos.y - sub_rect.pos.y - 1.0).abs() < 0.5, "{name} sub top padding should be 1pt (sub={sub_rect:?}, item={r:?})");
-            assert!(((sub_rect.pos.y + sub_rect.size.y) - (r.pos.y + r.size.y) - 1.0).abs() < 0.5,
-                "{name} sub bottom padding should be 1pt (sub={sub_rect:?}, item={r:?})");
+            assert!((r.size.y - 20.0).abs() < 0.5, "{name} sub-item height should be 20pt: {r:?}");
+            assert!((r.pos.y - sub_rect.pos.y - 2.0).abs() < 0.5, "{name} sub top padding should be 2pt (sub={sub_rect:?}, item={r:?})");
+            assert!(((sub_rect.pos.y + sub_rect.size.y) - (r.pos.y + r.size.y) - 2.0).abs() < 0.5,
+                "{name} sub bottom padding should be 2pt (sub={sub_rect:?}, item={r:?})");
         }
         let sub_left_pad = plate.pos.x - sub_rect.pos.x;
         let sub_right_pad = (sub_rect.pos.x + sub_rect.size.x) - (mech.pos.x + mech.size.x);
@@ -1692,13 +1734,36 @@
             assert!(body.radio_button(&test.cx, ids!(editor_bar.follow_ai)).active(&test.cx), "Follow pill reflects follow_ai=true");
         }
 
-        // ToggleAi closes the AI tab while keeping the FabAiPanel widget resident in Dock.items.
+        // ToggleAi smoothly collapses the AI tab while keeping the FabAiPanel widget resident in Dock.items.
         assert!(test.state.borrow_mut().apply_core(&ShellAction::ToggleAi));
         assert!(!test.state.borrow().ui.ai_shown() && !test.state.borrow().ui.ai_visible());
         test.draw_sized(dvec2(1600.0, 900.0));
-        assert!(!test.state.borrow().ui.on_screen(Editor::Ai), "Editor::Ai is off screen after closing");
+        assert!(!test.state.borrow().ui.on_screen(Editor::Ai), "Editor::Ai is marked off screen immediately when closing");
         {
             let shell = test.root.borrow::<FabShell>().unwrap();
+            assert!(shell.collapse_anim.is_some(), "closing a docked pane starts a smooth collapse animation");
+        }
+        // Step through the eased collapse frames and confirm width shrinks below the splitter floor.
+        let mut widths = Vec::new();
+        for step in 0..24 {
+            let t = 1.0 + step as f64 * 0.02;
+            test.step_next_frame(t);
+            test.draw_sized(dvec2(1600.0, 900.0));
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let dock = shell.view.dock(&test.cx, ids!(main.dock));
+            let body = dock.item(Editor::Ai.tab());
+            if !body.is_empty() {
+                widths.push(body.area().rect(&test.cx).size.x);
+            } else {
+                break;
+            }
+        }
+        assert!(widths.len() >= 8, "collapse animation spans many smooth frames: {widths:?}");
+        assert!(widths.windows(2).all(|w| w[1] < w[0]), "collapse widths shrink monotonically: {widths:?}");
+        assert!(*widths.last().unwrap() < SECOND_PANE_FLOOR, "collapse animates past the splitter floor before removal: {widths:?}");
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            assert!(shell.collapse_anim.is_none(), "collapse animation finishes cleanly");
             let dock = shell.view.dock(&test.cx, ids!(main.dock));
             assert!(dock.item(Editor::Ai.tab()).is_empty(), "closed AI tab is absent from active dock_items");
             let dormant_uid = dock
@@ -1805,4 +1870,168 @@
         }
         shell.sync_with(&mut cx, &mut state);
         assert!(state.print_mode(), "switching non-3D area to Print opens 3D in Print mode");
+    }
+
+    #[test]
+    fn dock_collapse_animates_smoothly_for_both_sides_and_cancels_on_reopen() {
+        let mut test = PartTest::new(|vm| {
+            register_families(vm);
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabShell{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        test.state.borrow_mut().ui.enter(Workspace::Design);
+        test.draw_sized(dvec2(1600.0, 900.0));
+
+        // 1. Left-side (pane A) horizontal collapse: split Library on Left, then close it.
+        let vp = test.state.borrow().ui.workspaces.current().tree.showing(Editor::Viewport).expect("viewport");
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::EditAreas(WorkspaceOp::Split {
+            area: vp,
+            side: Side::Left,
+            editor: Editor::Library,
+            align: SplitterAlign::FromA(320.0),
+        })));
+        test.draw_sized(dvec2(1600.0, 900.0));
+        let lib_area = test.state.borrow().ui.workspaces.current().tree.showing(Editor::Library).expect("library area");
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::EditAreas(WorkspaceOp::Close { area: lib_area })));
+        test.draw_sized(dvec2(1600.0, 900.0));
+
+        let mut left_widths = Vec::new();
+        for step in 0..24 {
+            test.step_next_frame(2.0 + step as f64 * 0.02);
+            test.draw_sized(dvec2(1600.0, 900.0));
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let body = shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Library.tab());
+            if !body.is_empty() {
+                left_widths.push(body.area().rect(&test.cx).size.x);
+            } else {
+                break;
+            }
+        }
+        assert!(left_widths.len() >= 8, "pane-A collapse animates across frames: {left_widths:?}");
+        assert!(left_widths.windows(2).all(|w| w[1] < w[0]), "pane-A widths shrink monotonically: {left_widths:?}");
+        assert!(*left_widths.last().unwrap() < FIRST_PANE_WIDTH, "pane-A animates past FIRST_PANE_WIDTH floor: {left_widths:?}");
+        // Smooth ease-in-out S-curve moves fastest in the middle, gentler at start and finish.
+        let deltas: Vec<f64> = left_widths.windows(2).map(|w| w[0] - w[1]).collect();
+        let mid_delta = deltas[deltas.len() / 2];
+        assert!(mid_delta > deltas[0] && mid_delta > *deltas.last().unwrap(),
+            "smooth ease-in-out peaks mid-flight (start={:.1}, mid={:.1}, end={:.1})", deltas[0], mid_delta, deltas.last().unwrap());
+        assert!(test.root.borrow::<FabShell>().unwrap().collapse_anim.is_none());
+
+        // 2. Bottom-side (pane B) vertical collapse: split Checks on Down, then close it.
+        let vp = test.state.borrow().ui.workspaces.current().tree.showing(Editor::Viewport).expect("viewport");
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::EditAreas(WorkspaceOp::Split {
+            area: vp,
+            side: Side::Down,
+            editor: Editor::Checks,
+            align: SplitterAlign::FromB(280.0),
+        })));
+        test.draw_sized(dvec2(1600.0, 900.0));
+        let checks_area = test.state.borrow().ui.workspaces.current().tree.showing(Editor::Checks).expect("checks area");
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::EditAreas(WorkspaceOp::Close { area: checks_area })));
+        test.draw_sized(dvec2(1600.0, 900.0));
+
+        let mut bottom_pane_heights = Vec::new();
+        let mut bottom_body_heights = Vec::new();
+        for step in 0..24 {
+            test.step_next_frame(4.0 + step as f64 * 0.02);
+            test.draw_sized(dvec2(1600.0, 900.0));
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let dock = shell.view.dock(&test.cx, ids!(main.dock));
+            let body = dock.item(Editor::Checks.tab());
+            if let Some(anim) = &shell.collapse_anim {
+                let (_, pos, span) = dock.splitter_info(anim.splitter_dock_id).expect("collapsing vertical splitter");
+                bottom_pane_heights.push((span - pos).max(0.0));
+                bottom_body_heights.push(body.area().rect(&test.cx).size.y);
+            } else {
+                break;
+            }
+        }
+        assert!(bottom_pane_heights.len() >= 8, "vertical collapse animates across frames: {bottom_pane_heights:?}");
+        assert!(bottom_pane_heights.windows(2).all(|h| h[1] < h[0]), "vertical pane heights shrink strictly monotonically: {bottom_pane_heights:?}");
+        assert!(bottom_body_heights.windows(2).all(|h| h[1] <= h[0]), "vertical body heights shrink monotonically: {bottom_body_heights:?}");
+        assert!(*bottom_pane_heights.last().unwrap() < 28.0, "vertical collapse slides the tab bar itself smoothly to zero: {bottom_pane_heights:?}");
+        assert!(test.root.borrow::<FabShell>().unwrap().collapse_anim.is_none());
+
+        // 3. Reopening a dock mid-collapse cancels the animation cleanly and restores the pane.
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::ShowAi(true)));
+        test.draw_sized(dvec2(1600.0, 900.0));
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::ShowAi(false)));
+        test.draw_sized(dvec2(1600.0, 900.0));
+        test.step_next_frame(6.0);
+        test.step_next_frame(6.04);
+        test.draw_sized(dvec2(1600.0, 900.0));
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            assert!(shell.collapse_anim.is_some(), "still mid-collapse after 40ms");
+        }
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::ShowAi(true)));
+        test.draw_sized(dvec2(1600.0, 900.0));
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            assert!(shell.collapse_anim.is_none(), "reopening cancels in-flight collapse");
+            let rect = shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Ai.tab()).area().rect(&test.cx);
+            assert!(rect.size.x >= 300.0, "reopened AI pane restores full width: {rect:?}");
+        }
+
+        // 4. Real incremental-draw loop (no cx.redraw_all()) + real TabCloseWasPressed action
+        //    on a nested multi-pane workspace (Origin::Design) after unsynced sash align drift:
+        //    both the collapsing pane AND surviving nested panes repaint smoothly every frame.
+        let mut nested = PartTest::new(|vm| {
+            register_families(vm);
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabShell{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        nested.state.borrow_mut().ui.enter(Workspace::Design);
+        nested.draw_sized(dvec2(1600.0, 900.0));
+        // Introduce unsynced sash drift on a surviving split right before closing Plates.
+        {
+            let mut s = nested.state.borrow_mut();
+            let tree = s.ui.workspaces.current().tree.clone();
+            let right_split = tree.parent_split(tree.showing(Editor::Overrides).unwrap()).unwrap().0;
+            let _ = s.ui.workspaces.edit(WorkspaceOp::Resize { split: right_split, align: SplitterAlign::Weighted(0.62) });
+        }
+        let dock_uid = {
+            let shell = nested.root.borrow::<FabShell>().unwrap();
+            shell.view.dock(&nested.cx, ids!(main.dock)).widget_uid()
+        };
+        let close_actions = nested.cx.capture_actions(|cx| {
+            cx.widget_action(dock_uid, DockAction::TabCloseWasPressed(Editor::Plates.tab()));
+        });
+        let emitted = nested.cx.capture_actions(|cx| {
+            let mut s = nested.state.borrow_mut();
+            nested.root.handle_event(cx, &Event::Actions(close_actions), &mut Scope::with_data(&mut *s));
+        });
+        let mut applied = false;
+        for a in shell_actions(&emitted) {
+            applied |= nested.state.borrow_mut().apply_core(a);
+        }
+        assert!(applied, "TabCloseWasPressed emits EditAreas(CloseTab) and applies");
+        nested.root.redraw(&mut nested.cx);
+        nested.draw_incremental(dvec2(1600.0, 900.0));
+        {
+            let shell = nested.root.borrow::<FabShell>().unwrap();
+            assert!(shell.collapse_anim.is_some(), "incremental draw starts collapse animation for nested workspace");
+        }
+        let mut inc_plates_widths = Vec::new();
+        let mut inc_vp_xs = Vec::new();
+        for step in 0..28 {
+            nested.step_next_frame(10.0 + step as f64 * 0.02);
+            nested.draw_incremental(dvec2(1600.0, 900.0));
+            let shell = nested.root.borrow::<FabShell>().unwrap();
+            let dock = shell.view.dock(&nested.cx, ids!(main.dock));
+            let plates_body = dock.item(Editor::Plates.tab());
+            let vp_body = dock.item(Editor::Viewport.tab());
+            if !plates_body.is_empty() {
+                inc_plates_widths.push(plates_body.area().rect(&nested.cx).size.x);
+                inc_vp_xs.push(vp_body.area().rect(&nested.cx).pos.x);
+            } else {
+                break;
+            }
+        }
+        assert!(inc_plates_widths.len() >= 8, "incremental nested collapse renders smooth frames: {inc_plates_widths:?}");
+        assert!(inc_plates_widths.windows(2).all(|w| w[1] < w[0]), "collapsing pane shrinks smoothly: {inc_plates_widths:?}");
+        assert!(inc_vp_xs.windows(2).all(|x| x[1] < x[0]), "surviving nested viewport shifts smoothly on incremental frames: {inc_vp_xs:?}");
+        assert!(nested.root.borrow::<FabShell>().unwrap().collapse_anim.is_none());
     }

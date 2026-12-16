@@ -637,10 +637,11 @@ fn try_extrusion_strip(
     Ok(true)
 }
 
-/// Fast path for a `ProceduralBlend` ribbon whose single loop lies strictly on the four sides of
-/// its UV rectangle `[lo[0], hi[0]] x [lo[1], hi[1]]`. Emits a watertight structured quad grid
-/// framed by four boundary-conforming zipper strips without quadtree subdivision, CDT, or
-/// iterative refinement rounds.
+/// Fast path for a smooth parametric ribbon (`ProceduralBlend`, `Torus`, `Cone`,
+/// `SurfOfRevolution`, or `BSpline`) whose single loop lies strictly on the four sides of its UV
+/// rectangle `[lo[0], hi[0]] x [lo[1], hi[1]]`. Emits a watertight structured quad grid framed by
+/// four boundary-conforming zipper strips without quadtree subdivision, CDT, or iterative
+/// refinement rounds.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn try_blend_strip(
     k: &Kernel,
@@ -654,7 +655,15 @@ fn try_blend_strip(
     tri_face: &mut Vec<u32>,
     index: u32,
 ) -> Result<bool, BrepError> {
-    if !matches!(s.kind(), SurfaceKind::ProceduralBlend(_)) || loops.len() != 1 {
+    if !matches!(
+        s.kind(),
+        SurfaceKind::ProceduralBlend(_)
+            | SurfaceKind::Torus(_)
+            | SurfaceKind::Cone(_)
+            | SurfaceKind::SurfOfRevolution(_)
+            | SurfaceKind::BSpline(_)
+    ) || loops.len() != 1
+    {
         return Ok(false);
     }
     let l = &loops[0];
@@ -835,7 +844,7 @@ fn try_blend_strip(
         Ok(())
     };
     let u_probes = [lo[0], lo[0] + 0.25 * du, lo[0] + 0.5 * du, lo[0] + 0.75 * du, hi[0]];
-    let v_probes = [lo[1], lo[1] + 0.5 * dv, hi[1]];
+    let v_probes = [lo[1], lo[1] + 0.25 * dv, lo[1] + 0.5 * dv, lo[1] + 0.75 * dv, hi[1]];
     refine_axis(&mut vs, &u_probes, false)?;
     refine_axis(&mut us, &v_probes, true)?;
     if us.len() * vs.len() > 65_536 {

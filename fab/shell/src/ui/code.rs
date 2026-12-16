@@ -1975,10 +1975,10 @@ impl Widget for FabFeatureTree {
                 cx.begin_turtle(Walk::abs_rect(name_rect), Layout::default().with_clip(true, true));
                 self.draw_name.draw_abs(cx, at, &name);
                 let mut after = at.x + self.draw_name.prepare_single_line_run(cx, &name).map_or(0.0, |run| run.width_in_lpxs as f64) + 6.0;
-                // its kind ("cylinder"), in the quietest ink
+                // its kind ("cylinder", "box", "place", "loft", ...), clearly dimmed behind the name
                 if !f.verb.is_empty() {
                     self.draw_op.color = self.color_kind;
-                    if f.off { self.draw_op.color.w *= 0.4; }
+                    self.draw_op.color.w *= if f.off { 0.4 * 0.58 } else { 0.58 };
                     self.draw_op.draw_abs(cx, dvec2(after, r.pos.y + 6.0), &f.verb);
                     self.draw_op.color = dim_color;
                     let kind_w = self.draw_op.prepare_single_line_run(cx, &f.verb).map_or(0.0, |run| run.width_in_lpxs as f64);

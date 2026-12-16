@@ -33,6 +33,72 @@ struct Slot {
     loop_idx: usize,
 }
 
+/// Transform an unplaced plate-frame preview mesh (`extrude_mesh` output, equivalent to
+/// `TO_PRINTER * model`) through the part's actual `model_to_plate` affine matrix so moved,
+/// rotated, or scaled sketch extrusions preview accurately in place. No-op when `to_plate` is
+/// already the unplaced `TO_PRINTER` transform.
+pub fn place_mesh(mesh: &mut RenderMesh, to_plate: &[[f64; 4]; 3]) {
+    // `FROM_PRINTER` maps unplaced plate `(x, y, z)` back to model `(x, z, -y)`.
+    // Composing `A = to_plate * FROM_PRINTER`:
+    //   col 0 = to_plate.col0, col 1 = -to_plate.col2, col 2 = to_plate.col1, col 3 = to_plate.col3
+    let a = [
+        [to_plate[0][0], -to_plate[0][2], to_plate[0][1], to_plate[0][3]],
+        [to_plate[1][0], -to_plate[1][2], to_plate[1][1], to_plate[1][3]],
+        [to_plate[2][0], -to_plate[2][2], to_plate[2][1], to_plate[2][3]],
+    ];
+    let is_identity = (a[0][0] - 1.0).abs() < 1e-7
+        && a[0][1].abs() < 1e-7
+        && a[0][2].abs() < 1e-7
+        && a[0][3].abs() < 1e-7
+        && a[1][0].abs() < 1e-7
+        && (a[1][1] - 1.0).abs() < 1e-7
+        && a[1][2].abs() < 1e-7
+        && a[1][3].abs() < 1e-7
+        && a[2][0].abs() < 1e-7
+        && a[2][1].abs() < 1e-7
+        && (a[2][2] - 1.0).abs() < 1e-7
+        && a[2][3].abs() < 1e-7;
+    if is_identity {
+        return;
+    }
+    for p in &mut mesh.positions {
+        let (x, y, z) = (p[0] as f64, p[1] as f64, p[2] as f64);
+        *p = [
+            (a[0][0] * x + a[0][1] * y + a[0][2] * z + a[0][3]) as f32,
+            (a[1][0] * x + a[1][1] * y + a[1][2] * z + a[1][3]) as f32,
+            (a[2][0] * x + a[2][1] * y + a[2][2] * z + a[2][3]) as f32,
+        ];
+    }
+    // Cofactor matrix of the 3x3 linear block `M` satisfies `C^T M = det(M) I`, so
+    // `n' = normalize(sign(det) * C * n)` is the exact outward inverse-transpose normal.
+    let c00 = a[1][1] * a[2][2] - a[1][2] * a[2][1];
+    let c01 = -(a[1][0] * a[2][2] - a[1][2] * a[2][0]);
+    let c02 = a[1][0] * a[2][1] - a[1][1] * a[2][0];
+    let c10 = -(a[0][1] * a[2][2] - a[0][2] * a[2][1]);
+    let c11 = a[0][0] * a[2][2] - a[0][2] * a[2][0];
+    let c12 = -(a[0][0] * a[2][1] - a[0][1] * a[2][0]);
+    let c20 = a[0][1] * a[1][2] - a[0][2] * a[1][1];
+    let c21 = -(a[0][0] * a[1][2] - a[0][2] * a[1][0]);
+    let c22 = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+    let det = a[0][0] * c00 + a[0][1] * c01 + a[0][2] * c02;
+    let sgn = if det < 0.0 { -1.0 } else { 1.0 };
+    for n in &mut mesh.normals {
+        let (x, y, z) = (n[0] as f64, n[1] as f64, n[2] as f64);
+        let nx = (c00 * x + c01 * y + c02 * z) * sgn;
+        let ny = (c10 * x + c11 * y + c12 * z) * sgn;
+        let nz = (c20 * x + c21 * y + c22 * z) * sgn;
+        let l = (nx * nx + ny * ny + nz * nz).sqrt();
+        if l > 1e-12 {
+            *n = [(nx / l) as f32, (ny / l) as f32, (nz / l) as f32];
+        }
+    }
+    if det < 0.0 {
+        for tri in mesh.indices.chunks_exact_mut(3) {
+            tri.swap(1, 2);
+        }
+    }
+}
+
 /// Build an instant watertight preview mesh (plate mm) for `SketchMake::Extrude`.
 /// Returns `None` if the outline is degenerate so the caller can fall back.
 #[allow(clippy::too_many_arguments)]
@@ -454,14 +520,14 @@ fn extract_base_loop(spline: &SketchSpline) -> Option<Vec<BasePt>> {
         ];
         match shape.kind {
             ShapeKind::Circle => {
-                let r = shape.size[0].abs();
-                if r <= 1e-6 {
+                let (rx, ry) = shape.radii();
+                if rx <= 1e-6 || ry <= 1e-6 {
                     return None;
                 }
                 (0..CIRCLE_SEGS)
                     .map(|i| {
                         let a = std::f64::consts::TAU * i as f64 / CIRCLE_SEGS as f64;
-                        BasePt { p: place([r * a.cos(), r * a.sin()]), sharp: false }
+                        BasePt { p: place([rx * a.cos(), ry * a.sin()]), sharp: false }
                     })
                     .collect()
             }
@@ -869,5 +935,43 @@ mod tests {
         neg.z = -20.0;
         let m = extrude_mesh(&neg, 15.0, 2.0, 1.5, false, true, [0.85, 0.85], 20.0).expect("negative Z preview");
         check_mesh(&m, -20.0, -5.0);
+
+        // Elliptical Circle shape (`size: [rx, ry]` with rx != ry) must extrude with distinct X and Y radii.
+        let ell_shape = SketchShape { kind: ShapeKind::Circle, center: [0.0, 0.0], size: [30.0, 12.0], corner: 0.0, sides: 0, turn: 0.0, height: 0.0 };
+        let (ell_pts, ell_smooth) = ell_shape.outline();
+        let ell = SketchSpline {
+            instance: "sketch1".into(),
+            name: "e1".into(),
+            points: ell_pts,
+            z: 0.0,
+            smooth: ell_smooth,
+            closed: true,
+            handles: Vec::new(),
+            shape: Some(ell_shape),
+            text: None,
+            plane: None,
+            project: None,
+        };
+        let me = extrude_mesh(&ell, 15.0, 0.0, 0.0, false, false, [1.0, 1.0], 0.0).expect("ellipse extrude preview");
+        check_mesh(&me, 0.0, 15.0);
+        let max_x = me.positions.iter().map(|p| p[0].abs()).fold(0.0f32, f32::max);
+        let max_y = me.positions.iter().map(|p| p[1].abs()).fold(0.0f32, f32::max);
+        assert!((max_x - 30.0).abs() < 0.2, "ellipse preview X half-extent must match rx=30mm, got {max_x}");
+        assert!((max_y - 12.0).abs() < 0.2, "ellipse preview Y half-extent must match ry=12mm, got {max_y}");
+
+        // `place_mesh` preserves translated + rotated + scaled extrusions cleanly.
+        let mut moved = extrude_mesh(&ell, 15.0, 2.0, 0.0, true, false, [1.0, 1.0], 0.0).expect("ellipse chamfer preview");
+        // Rotate 90 deg about plate Z and translate by [50, -30, 10]: model (x, y, z) -> plate (z + 50, x - 30, y + 10)
+        // Wait: TO_PRINTER maps (x, y, z) -> (x, -z, y); rotating 90 deg CCW in plate XY gives (-(-z), x, y) = (z, x, y).
+        let to_plate = [
+            [0.0, 0.0, 1.0, 50.0],
+            [1.0, 0.0, 0.0, -30.0],
+            [0.0, 1.0, 0.0, 10.0],
+        ];
+        place_mesh(&mut moved, &to_plate);
+        check_mesh(&moved, 10.0, 25.0);
+        let cx = 0.5 * (moved.positions.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min) + moved.positions.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max));
+        let cy = 0.5 * (moved.positions.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min) + moved.positions.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max));
+        assert!((cx - 50.0).abs() < 0.2 && (cy + 30.0).abs() < 0.2, "placed center mismatch: ({cx}, {cy})");
     }
 }

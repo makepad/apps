@@ -497,7 +497,8 @@ impl FilletSurfaceGenerator {
             }
         }
         // (a chamfer between NURBS faces is its definition, the chord: #2486)
-        if let (Self::Linear, Some(ball), Some(center)) = (&*self, ball, center_line.as_deref()) {
+        if let (Self::Linear, Some(ball), Some(center)) = (&*self, ball, center_line.as_deref_mut())
+        {
             if let Some(s) = LinearCrossSectionFsg.definition_surface(
                 k,
                 approx_tol_3d,

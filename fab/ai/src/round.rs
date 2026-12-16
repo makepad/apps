@@ -807,9 +807,16 @@ impl Session {
         let (mut at, normal) = last.at.unwrap_or(([0.0; 3], [0.0, 1.0, 0.0]));
         let pointed = last.at.is_some();
         let dir = body.and_then(|b| {
-            let crate::picks::Named::Edge(pair) = last.named.as_ref()? else { return None };
-            let near = |e: &&makepad_csg_graph::BrepEntity| e.points.iter().map(|q| (0..3).map(|k| (q[k] - at[k]).powi(2)).sum::<f64>()).fold(f64::MAX, f64::min);
-            let edge = inspect::edges_between(&b, &pair[0], &pair[1]).into_iter().min_by(|x, y| near(x).total_cmp(&near(y)))?;
+            let edge = match last.named.as_ref()? {
+                crate::picks::Named::Edge(pair) => {
+                    let near = |e: &&makepad_csg_graph::BrepEntity| crate::picks::polyline_distance(&e.points, at);
+                    inspect::edges_between(&b, &pair[0], &pair[1]).into_iter().min_by(|x, y| near(x).total_cmp(&near(y)))?
+                }
+                crate::picks::Named::EdgeNear(q) => {
+                    inspect::edge_near_point(&b, if pointed { at } else { *q })?
+                }
+                _ => return None,
+            };
             if !pointed {
                 at = edge.at;
             }
@@ -850,15 +857,21 @@ impl Session {
         if !solid.named || solid.call.is_some() {
             return Err(format!("`{}` has no `let` of its own at the top level: name its body to bevel its corners", solid.id));
         }
+        let find_vertex = |b: &fab_model::eval::ExactBody, faces: &[String], at_pt: Option<[f64; 3]>| {
+            if faces.is_empty() {
+                at_pt.and_then(|q| inspect::vertex_near_point(b, q))
+            } else {
+                let d = |v: &inspect::ExactVertex| at_pt.map_or(0.0, |q| (0..3).map(|i| (v.at[i] - q[i]).powi(2)).sum::<f64>());
+                inspect::vertices_at_faces(b, faces).into_iter().min_by(|a, c| d(a).total_cmp(&d(c)))
+            }
+        };
         let mut own = body.clone().map(|b| crate::hoist::Own::new(program, b));
         let mut max_mm = 50.0_f64;
         let selectors: Vec<String> = vertices
             .iter()
             .map(|p| {
                 if let (Some(b), Some(crate::picks::Named::Vertex(faces))) = (&body, &p.named) {
-                    let at_pt = p.at.map(|(q, _)| q);
-                    let d = |v: &inspect::ExactVertex| at_pt.map_or(0.0, |q| (0..3).map(|i| (v.at[i] - q[i]).powi(2)).sum::<f64>());
-                    if let Some(v) = inspect::vertices_at_faces(b, faces).into_iter().min_by(|a, c| d(a).total_cmp(&d(c))) {
+                    if let Some(v) = find_vertex(b, faces, p.at.map(|(q, _)| q)) {
                         if !v.all_convex {
                             return Err("this corner is concave: only convex corners can be beveled".into());
                         }
@@ -867,7 +880,9 @@ impl Session {
                 }
                 let selector = p.selector.clone().ok_or_else(|| format!("pick {} has no name a script can write", p.id))?;
                 match (&mut own, &p.named) {
-                    (Some(own), Some(crate::picks::Named::Vertex(faces))) => Ok(own.vertex(faces, p.at.map(|(q, _)| q))?.unwrap_or(selector)),
+                    (Some(own), Some(crate::picks::Named::Vertex(faces))) if !faces.is_empty() => {
+                        Ok(own.vertex(faces, p.at.map(|(q, _)| q))?.unwrap_or(selector))
+                    }
                     _ => Ok(selector),
                 }
             })
@@ -882,8 +897,7 @@ impl Session {
         let (mut at, normal) = last.at.unwrap_or(([0.0; 3], [0.0, 1.0, 0.0]));
         let dir = body.and_then(|b| {
             let crate::picks::Named::Vertex(faces) = last.named.as_ref()? else { return None };
-            let d = |v: &inspect::ExactVertex| (0..3).map(|i| (v.at[i] - at[i]).powi(2)).sum::<f64>();
-            let v = inspect::vertices_at_faces(&b, faces).into_iter().min_by(|a, c| d(a).total_cmp(&d(c)))?;
+            let v = find_vertex(&b, faces, Some(at))?;
             at = v.at;
             unit(v.dir)
         });
@@ -1053,6 +1067,30 @@ impl Session {
             (unshared && same_parts).then(|| fab_model::params::model_with(&c, &ev, old, inst_name, &inst.script))
         });
         let model = std::sync::Arc::new(fast_model.unwrap_or_else(|| fab_model::params::model(&c, &ev)));
+        let (c, ev) = self.previewed(c, ev);
+        Ok((c, ev, model))
+    }
+
+    /// Evaluate `changes` against the pre-edit snapshot of undo step `expected_seq` without
+    /// committing: used for live post-operation Tab previews so relative or additive edits never
+    /// compound on top of the just-committed gesture.
+    pub fn preview_changes_on_base(
+        &mut self,
+        expected_seq: u64,
+        changes: &[fab_model::Change],
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<(std::sync::Arc<fab_model::program::Compiled>, std::sync::Arc<fab_model::eval::Evaluated>, std::sync::Arc<Vec<fab_model::params::PartParams>>), String> {
+        let compiled = self.compiled.clone();
+        let instance = changes.iter().find_map(|c| match c {
+            fab_model::Change::Script { file, .. } => compiled.as_ref().and_then(|comp| comp.instances.iter().find(|i| &i.script.file == file).map(|i| i.name.clone())),
+            fab_model::Change::Param { instance, .. } => Some(instance.clone()),
+            _ => None,
+        });
+        self.eval.draft = instance.map(|i| (i, crate::PREVIEW_DRAFT));
+        let built = self.model.preview_on_undo_base(&mut self.eval, expected_seq, changes, cancelled);
+        self.eval.draft = None;
+        let (_, c, ev) = built.map_err(|e| e.to_string())?;
+        let model = std::sync::Arc::new(fab_model::params::model(&c, &ev));
         let (c, ev) = self.previewed(c, ev);
         Ok((c, ev, model))
     }

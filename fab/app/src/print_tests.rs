@@ -897,6 +897,7 @@ object(pa, name: "Probe")
             review: Default::default(), update: d.update.clone(), status: d.status.clone(), model_changed: d.model_changed,
             check_slice: d.check_slice.clone(), source_files: d.source_files.clone(), source_problem: d.source_problem.clone(),
             capped: d.capped.clone(),
+            measures: d.measures.clone(),
         }
     }
 

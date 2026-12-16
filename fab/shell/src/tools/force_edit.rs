@@ -473,6 +473,15 @@ impl FabForceEditor {
                 state.force.held = None;
                 state.force.grip = self.grip_at(fe.abs).is_some();
                 if !fe.cancelled && drag.value != drag.from {
+                    if let Some(l) = state.force.loads.get(drag.load) {
+                        super::post_op::stage_gesture(super::post_op::GestureHint::ForceLoad {
+                            index: drag.load,
+                            kind: l.kind,
+                            value: drag.value,
+                            anchor_mm: l.centroid,
+                            pane: self.pane,
+                        });
+                    }
                     cx.action(ForceAction::Value(drag.load, drag.value));
                 }
                 self.area.redraw(cx);

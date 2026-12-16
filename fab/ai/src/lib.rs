@@ -915,7 +915,7 @@ impl Reply {
     fn ok(v: S) -> Reply {
         Reply { images: Vec::new(), ok: true, text: out::text(&v), update: None, render: None }
     }
-    fn err(message: impl Into<String>) -> Reply {
+    pub fn err(message: impl Into<String>) -> Reply {
         Reply { images: Vec::new(), ok: false, text: out::text(&obj(vec![("error", s(message.into()))])), update: None, render: None }
     }
 }
@@ -2324,8 +2324,34 @@ impl Session {
             return Ok(None);
         }
         let changes = self.source_changes(file, text)?;
-        let (_, c, ev) = self.model.preview(&mut self.eval, &changes, cancelled).map_err(|e| Self::source_problem(file, &e))?;
-        let model = Arc::new(params::model(&c, &ev));
+        let prev_compiled = self.compiled.clone();
+        let prev_part_count = self.last.as_ref().map(|ev| ev.plate.parts.len());
+        let prev_parts = self.params().ok();
+        let single_inst = prev_compiled.as_ref().and_then(|c| {
+            let mut matching = c.instances.iter().filter(|i| i.script.file == file);
+            let first = matching.next()?;
+            matching.next().is_none().then(|| first.name.clone())
+        });
+        // Run single-instance script previews (e.g. live spline handle drags on Lofts/Walls/Sweeps)
+        // in draft mode so coarse tessellation is used and full-plate printability raycasting is
+        // skipped during interactive dragging.
+        self.eval.draft = single_inst.clone().map(|name| (name, PREVIEW_DRAFT));
+        let built = self.model.preview(&mut self.eval, &changes, cancelled);
+        self.eval.draft = None;
+        let (_, c, ev) = built.map_err(|e| Self::source_problem(file, &e))?;
+        let fast_model = single_inst
+            .as_deref()
+            .zip(prev_compiled.as_ref())
+            .zip(prev_parts.as_ref())
+            .and_then(|((inst_name, prev_c), parts)| {
+                let inst = c.instance(inst_name)?;
+                let unshared = c.instances.iter().filter(|i| i.script.file == inst.script.file).count() == 1;
+                (unshared
+                    && c.instances.len() == prev_c.instances.len()
+                    && prev_part_count == Some(ev.plate.parts.len()))
+                .then(|| params::model_with(&c, &ev, parts, inst_name, &inst.script))
+            });
+        let model = Arc::new(fast_model.unwrap_or_else(|| params::model(&c, &ev)));
         let (c, ev) = self.previewed(c, ev);
         Ok(Some((c, ev, model)))
     }
@@ -3865,6 +3891,19 @@ impl Session {
     fn commit_changes_labeled(
         &mut self, request_id: &str, expected: Head, changes: &[Change], cancelled: Option<&dyn Fn() -> bool>, one_shot: bool, label: Option<String>,
     ) -> Result<(fab_model::Applied, Option<(Compiled, Evaluated)>), ApplyError> {
+        let measures_only = !changes.is_empty()
+            && changes.iter().all(|c| {
+                matches!(
+                    c,
+                    Change::MeasureAdd { .. } | Change::MeasureSet { .. } | Change::MeasureRemove { .. }
+                )
+            });
+        if measures_only && self.compiled.is_some() && self.last.is_some() {
+            return self
+                .model
+                .apply_measures_fast(request_id, expected, changes, label)
+                .map(|applied| (applied, None));
+        }
         let author = self.commit_author();
         let before = self.last.as_deref();
         let expects_gate = |next: &Evaluated| match author {

@@ -309,6 +309,40 @@ impl PoseController {
         self.redo.clear();
     }
 
+    /// Adjust a scalar joint value in place without pushing an additional pose undo step
+    /// (used by post-operation `Tab` numeric refinement).
+    pub fn amend_joint(&mut self, joint: usize, value: f64, app: &mut AppState) -> bool {
+        let (Some(rig), Some(st)) = (&self.rig, &mut self.state) else { return false };
+        let Some(j) = rig.joints.get(joint) else { return false };
+        let raw = if matches!(j.kind, RigJointKind::Prismatic { .. }) {
+            value
+        } else {
+            value.to_radians()
+        };
+        st.set_scalar(rig, joint, raw);
+        self.selected_joint = Some(joint);
+        self.publish(app);
+        true
+    }
+
+    /// Adjust a 3-DOF ball joint's Euler angles (degrees) in place without pushing an additional
+    /// pose undo step (used by post-operation `Tab` numeric refinement).
+    pub fn amend_ball(&mut self, joint: usize, angles_deg: [f64; 3], app: &mut AppState) -> bool {
+        let (Some(rig), Some(st)) = (&self.rig, &mut self.state) else { return false };
+        if joint >= rig.joints.len() {
+            return false;
+        }
+        let rad = [
+            angles_deg[0].to_radians(),
+            angles_deg[1].to_radians(),
+            angles_deg[2].to_radians(),
+        ];
+        st.set_ball(rig, joint, rad);
+        self.selected_joint = Some(joint);
+        self.publish(app);
+        true
+    }
+
     /// Handle a UI / viewport / shortcut [`PoseAction`]. Returns `true` when the viewport or UI changed.
     pub fn apply(&mut self, action: &PoseAction, app: &mut AppState) -> bool {
         match action {

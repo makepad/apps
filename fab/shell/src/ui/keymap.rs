@@ -71,13 +71,14 @@ keymap! {
     Rotate => ("Shift+R", "Turn about Z", "Design / Monitor (outside Sculpt)", Global),
     Scale => ("S", "Scale", "Design / Monitor", Global),
     Shape => ("E", "Edit shape: drag the part's handles", "Design / Monitor", Global),
-    PickAny => ("1", "Select any (vertex, edge, face, or feature)", "Design / Monitor", Global),
-    PickFace => ("2", "Select faces", "Design / Monitor", Global),
-    PickEdge => ("3", "Select edges", "Design / Monitor", Global),
-    PickVertex => ("4", "Select vertices", "Design / Monitor", Global),
-    PickFeature => ("5", "Select features", "Design / Monitor", Global),
-    PickBody => ("6", "Select bodies / objects", "Design / Monitor", Global),
-    Paint => ("B", "Paint", "Design / Monitor", Global),
+    PickVertex => ("1", "Select vertices", "Design / Monitor", Global),
+    PickEdge => ("2", "Select edges", "Design / Monitor", Global),
+    PickFace => ("3", "Select faces", "Design / Monitor", Global),
+    PickFeature => ("4", "Select features", "Design / Monitor", Global),
+    PickBody => ("5", "Select bodies / objects", "Design / Monitor", Global),
+    PickAny => ("6", "Select any (vertex, edge, face, or feature)", "Design / Monitor", Global),
+    Bool => ("B", "Boolean (cycle Add, Subtract, Intersect)", "Design / Monitor", Global),
+    Paint => ("Shift+B", "Paint", "Design / Monitor", Global),
     Cut => ("Cmd/Ctrl+X", "Cut", "Parts list / viewport (Design / Monitor)", ContextFocus),
     Copy => ("Cmd/Ctrl+C", "Copy", "Parts list / viewport (Design / Monitor)", ContextFocus),
     Paste => ("Cmd/Ctrl+V", "Paste", "Parts list / viewport (Design / Monitor)", ContextFocus),
@@ -128,7 +129,7 @@ keymap! {
     SettingsHereBox => ("LMB drag", "Print settings here: a box across the model (Sliced: on the shown layer)", "Settings-here tool", Viewport),
     SettingsHereSphere => ("Alt+LMB drag", "Print settings here: a sphere", "Settings-here tool", Viewport),
     Cancel => ("Esc", "Cancel / back to Select", "Tools", Viewport),
-    PaintBrush => ("B", "Paint", "Paint tool", Global),
+    PaintBrush => ("Shift+B", "Paint", "Paint tool", Global),
     PaintErase => ("X", "Erase", "Paint tool", Global),
     PaintFeature => ("F", "Fill feature", "Paint tool", Global),
     PaintPart => ("P", "Fill part", "Paint tool", Global),
@@ -843,12 +844,15 @@ mod tests {
         assert_eq!(entry(Key::OrbitSelection).chord, "Shift+O");
         assert_eq!(entry(Key::Rotate).chord, "Shift+R");
         assert_eq!(entry(Key::SliceView).chord, "Shift+L");
-        // None of O, R, L may collide with Navigation or Design / Monitor shortcuts.
+        assert_eq!(entry(Key::Bool).chord, "B");
+        assert_eq!(entry(Key::Paint).chord, "Shift+B");
+        assert_eq!(entry(Key::PaintBrush).chord, "Shift+B");
+        // None of O, R, L, B may collide with Navigation or Design / Monitor shortcuts.
         let shared = ["Navigation", "Design / Monitor", "Design / Monitor (outside Sculpt)", "Drawing"];
         let mut seen: HashSet<&str> = HashSet::new();
         for e in KEYMAP.iter().filter(|e| shared.contains(&e.context)) {
             for alt in e.chord.split(" / ") {
-                if matches!(alt, "O" | "R" | "L" | "Shift+O" | "Shift+R" | "Shift+L") {
+                if matches!(alt, "O" | "R" | "L" | "B" | "Shift+O" | "Shift+R" | "Shift+L" | "Shift+B") {
                     assert!(seen.insert(alt), "shortcut {alt} collides across shared contexts ({})", e.name);
                 }
             }

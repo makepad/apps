@@ -1545,12 +1545,11 @@ fn primitive_source(name: &str, kind: fab::api::PrimitiveKind, size: Option<fab:
             let w = width.clamp(1.0, 500.0);
             let d = depth.clamp(1.0, 500.0);
             let h = height.clamp(1.0, 500.0);
-            let min_side = w.min(d).min(h);
-            let r = if min_side >= 10.0 { 1.0 } else { (min_side * 0.1).min(1.0) };
             // Model frame is Y-up: [width_X, height_Y, depth_Z].
+            // Emit exact B-rep primitive so faces, sharp edges, corner vertices, bevels, and pulls work natively.
             let src = format!(
-                "{head}let {name} = m.box({{size: [{} {} {}] radius: {}}})\nobject({name})\n",
-                fmt_mm(w), fmt_mm(h), fmt_mm(d), fmt_mm(r),
+                "{head}let {name} = m.brep.box({{size: [{} {} {}]}})\nobject({name})\n",
+                fmt_mm(w), fmt_mm(h), fmt_mm(d),
             );
             (src, h * 0.5, None)
         }
@@ -1560,7 +1559,7 @@ fn primitive_source(name: &str, kind: fab::api::PrimitiveKind, size: Option<fab:
             let r = rx.max(ry);
             let h = height.unwrap_or(rx + ry).clamp(1.0, 500.0);
             let src = format!(
-                "{head}let {name} = m.cylinder({{radius: {} height: {} segments: 64}})\nobject({name})\n",
+                "{head}let {name} = m.brep.cylinder({{radius: {} height: {}}})\nobject({name})\n",
                 fmt_mm(r), fmt_mm(h),
             );
             (src, h * 0.5, xy_scale(rx, ry, r))
@@ -1571,7 +1570,7 @@ fn primitive_source(name: &str, kind: fab::api::PrimitiveKind, size: Option<fab:
             let rz = height.map_or((rx + ry) * 0.5, |h| h * 0.5).clamp(1.0, 250.0);
             let r = rx.max(ry).max(rz);
             let src = format!(
-                "{head}let {name} = m.sphere({{radius: {} segments: 64 rings: 32}})\nobject({name})\n",
+                "{head}let {name} = m.brep.sphere({{radius: {}}})\nobject({name})\n",
                 fmt_mm(r),
             );
             let scale = if (rx - r).abs() <= 1e-3 * r && (ry - r).abs() <= 1e-3 * r && (rz - r).abs() <= 1e-3 * r {
@@ -1588,7 +1587,7 @@ fn primitive_source(name: &str, kind: fab::api::PrimitiveKind, size: Option<fab:
             let r = rx.max(ry);
             let h = height.unwrap_or(rx + ry).clamp(1.0, 500.0);
             let src = format!(
-                "{head}let {name} = m.cylinder({{radius: {} top_radius: 0mm height: {} segments: 64}})\nobject({name})\n",
+                "{head}let {name} = m.brep.cylinder({{radius: {} top_radius: 0mm height: {}}})\nobject({name})\n",
                 fmt_mm(r), fmt_mm(h),
             );
             (src, h * 0.5, xy_scale(rx, ry, r))
@@ -1599,7 +1598,7 @@ fn primitive_source(name: &str, kind: fab::api::PrimitiveKind, size: Option<fab:
             let major = rx.max(ry);
             let tube = tube.clamp(0.5, (rx.min(ry) * 0.92).max(0.5));
             let src = format!(
-                "{head}let {name} = m.torus({{radius: {} tube: {} segments: 64 sides: 24}})\nobject({name})\n",
+                "{head}let {name} = m.brep.torus({{radius: {} tube: {}}})\nobject({name})\n",
                 fmt_mm(major), fmt_mm(tube),
             );
             (src, tube, xy_scale(rx, ry, major))
@@ -1610,7 +1609,7 @@ fn primitive_source(name: &str, kind: fab::api::PrimitiveKind, size: Option<fab:
             let r = rx.max(ry);
             let (major, tube) = fab::tools::primitive::torus_major_tube(r);
             let src = format!(
-                "{head}let {name} = m.torus({{radius: {} tube: {} segments: 64 sides: 24}})\nobject({name})\n",
+                "{head}let {name} = m.brep.torus({{radius: {} tube: {}}})\nobject({name})\n",
                 fmt_mm(major), fmt_mm(tube),
             );
             (src, tube, xy_scale(rx, ry, r))
@@ -1774,6 +1773,149 @@ fn object_name(instance: Option<&fab_model::program::Instance>, id: &str) -> Str
     instance.and_then(|i| i.placed.iter().find(|p| p.object == object)).and_then(|p| p.name.clone()).unwrap_or_else(|| object.to_string())
 }
 
+/// Extract sharp crease edges (dihedral > ~28° or boundary) and sharp corner vertices
+/// from a placed part's mesh, transformed into the part's model frame (mm) so live poses apply cleanly.
+fn extract_sub_topology(mesh: &fab_plate::PartMesh, model_from_printer: &[[f64; 4]; 3]) -> Option<std::sync::Arc<fab::api::PartSubTopology>> {
+    if mesh.triangles.is_empty() || mesh.triangles.len() > 20_000 {
+        return None;
+    }
+    use std::collections::HashMap;
+    let xf = |p: [f64; 3]| -> [f64; 3] {
+        std::array::from_fn(|r| {
+            model_from_printer[r][0] * p[0]
+                + model_from_printer[r][1] * p[1]
+                + model_from_printer[r][2] * p[2]
+                + model_from_printer[r][3]
+        })
+    };
+    // Weld coincident vertices (1e-3 mm) so hard-normal meshes share adjacency.
+    let mut weld_map: HashMap<[i64; 3], usize> = HashMap::with_capacity(mesh.positions.len());
+    let mut welded_pts: Vec<[f64; 3]> = Vec::new();
+    let mut remap: Vec<usize> = Vec::with_capacity(mesh.positions.len());
+    for &p in &mesh.positions {
+        let key = [(p[0] * 1000.0).round() as i64, (p[1] * 1000.0).round() as i64, (p[2] * 1000.0).round() as i64];
+        let idx = *weld_map.entry(key).or_insert_with(|| {
+            let id = welded_pts.len();
+            welded_pts.push(xf(p));
+            id
+        });
+        remap.push(idx);
+    }
+    let mut edge_normals: HashMap<(usize, usize), Vec<[f64; 3]>> = HashMap::with_capacity(mesh.triangles.len() * 2);
+    for &[ia, ib, ic] in &mesh.triangles {
+        let (Some(&a), Some(&b), Some(&c)) = (remap.get(ia as usize), remap.get(ib as usize), remap.get(ic as usize)) else { continue };
+        if a == b || b == c || c == a { continue; }
+        let (pa, pb, pc) = (welded_pts[a], welded_pts[b], welded_pts[c]);
+        let ab = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+        let ac = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+        let n = [
+            ab[1] * ac[2] - ab[2] * ac[1],
+            ab[2] * ac[0] - ab[0] * ac[2],
+            ab[0] * ac[1] - ab[1] * ac[0],
+        ];
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        if len < 1e-10 { continue; }
+        let nu = [n[0] / len, n[1] / len, n[2] / len];
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            let key = if u < v { (u, v) } else { (v, u) };
+            let list = edge_normals.entry(key).or_default();
+            if list.len() < 4 {
+                list.push(nu);
+            }
+        }
+    }
+    let mut sharp: Vec<(usize, usize)> = Vec::new();
+    for ((u, v), ns) in edge_normals {
+        let is_sharp = if ns.len() == 1 {
+            true
+        } else {
+            let mut min_dot = 1.0_f64;
+            for i in 0..ns.len() {
+                for j in (i + 1)..ns.len() {
+                    let d = ns[i][0] * ns[j][0] + ns[i][1] * ns[j][1] + ns[i][2] * ns[j][2];
+                    min_dot = min_dot.min(d);
+                }
+            }
+            min_dot < 0.88
+        };
+        if is_sharp {
+            sharp.push((u, v));
+        }
+    }
+    if sharp.is_empty() {
+        return None;
+    }
+    let mut adj: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    for (ei, &(u, v)) in sharp.iter().enumerate() {
+        adj.entry(u).or_default().push((v, ei));
+        adj.entry(v).or_default().push((u, ei));
+    }
+    let unit_dir = |from: usize, to: usize| -> Option<[f64; 3]> {
+        let (a, b) = (welded_pts[from], welded_pts[to]);
+        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        (l > 1e-9).then_some([d[0] / l, d[1] / l, d[2] / l])
+    };
+    // Sharp polyline breakpoints: degree != 2, or degree 2 with bend > ~23° (dot > -0.92).
+    // Selectable B-rep corner vertices (`vertices`) require >= 3 sharp edges meeting so smooth
+    // fillet tangent endpoints (degree 1) and curved-edge tessellation bends never draw bogus dots.
+    let mut is_corner: HashMap<usize, bool> = HashMap::with_capacity(adj.len());
+    let mut vertices: Vec<[f64; 3]> = Vec::new();
+    for (&v, nbrs) in &adj {
+        let corner = if nbrs.len() != 2 {
+            true
+        } else if let (Some(d0), Some(d1)) = (unit_dir(v, nbrs[0].0), unit_dir(v, nbrs[1].0)) {
+            let dot = d0[0] * d1[0] + d0[1] * d1[1] + d0[2] * d1[2];
+            dot > -0.92
+        } else {
+            false
+        };
+        is_corner.insert(v, corner);
+        if nbrs.len() >= 3 && vertices.len() < 512 {
+            vertices.push(welded_pts[v]);
+        }
+    }
+    // Chain sharp edges through non-corner degree-2 vertices into clean polylines.
+    let mut visited = vec![false; sharp.len()];
+    let mut edges: Vec<Vec<[f64; 3]>> = Vec::new();
+    // Pass 1: start from corner vertices.
+    for (&start, nbrs) in &adj {
+        if !is_corner.get(&start).copied().unwrap_or(false) {
+            continue;
+        }
+        for &(next, ei) in nbrs {
+            if visited[ei] || edges.len() >= 1024 { continue; }
+            visited[ei] = true;
+            let mut line = vec![welded_pts[start], welded_pts[next]];
+            let mut cur = next;
+            while !is_corner.get(&cur).copied().unwrap_or(false) {
+                let Some(&(n2, ei2)) = adj[&cur].iter().find(|&&(_, e)| !visited[e]) else { break };
+                visited[ei2] = true;
+                line.push(welded_pts[n2]);
+                cur = n2;
+            }
+            edges.push(line);
+        }
+    }
+    // Pass 2: closed smooth loops (e.g. cylinder / torus rims with no corner vertices).
+    for ei in 0..sharp.len() {
+        if visited[ei] || edges.len() >= 1024 { continue; }
+        visited[ei] = true;
+        let (u, v) = sharp[ei];
+        let mut line = vec![welded_pts[u], welded_pts[v]];
+        let mut cur = v;
+        loop {
+            let Some(&(n2, ei2)) = adj[&cur].iter().find(|&&(_, e)| !visited[e]) else { break };
+            visited[ei2] = true;
+            line.push(welded_pts[n2]);
+            cur = n2;
+            if cur == u { break; }
+        }
+        edges.push(line);
+    }
+    Some(std::sync::Arc::new(fab::api::PartSubTopology { edges, vertices }))
+}
+
 /// The plate as the panels see it.
 pub fn plate_info(c: Option<&Compiled>, ev: &Evaluated, revision: u64) -> PlateInfo {
     let instances: std::collections::HashMap<_, _> = c.into_iter().flat_map(|c| &c.instances).map(|i| (i.name.as_str(), i)).collect();
@@ -1794,7 +1936,9 @@ pub fn plate_info(c: Option<&Compiled>, ev: &Evaluated, revision: u64) -> PlateI
                 c.and_then(|c| c.instances.iter().position(|i| i.name == instance)).unwrap_or(usize::MAX),
                 compiled.and_then(|i| i.placed.iter().position(|placed| placed.object == object)).unwrap_or(usize::MAX),
             );
-            fab::api::PlatePart {
+                let model_from_printer = ev.placed_frame(i).and_then(crate::paint_edit::inverse).unwrap_or([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]);
+                let sub_topology = extract_sub_topology(&p.mesh, &model_from_printer);
+                fab::api::PlatePart {
                 order,
                 printed: excluded.is_none(),
                 hidden: h.hidden,
@@ -1810,7 +1954,7 @@ pub fn plate_info(c: Option<&Compiled>, ev: &Evaluated, revision: u64) -> PlateI
                 print_color: ev.part_color(i).unwrap_or_default().to_string(),
                 color: p.color,
                 paint: ev.placed_paint(i).map(|p| std::sync::Arc::new(fab_plate::paint::PartPaint { colors: p.colors.clone(), tri: Vec::new() })),
-                model_from_printer: ev.placed_frame(i).and_then(crate::paint_edit::inverse).unwrap_or([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]),
+                model_from_printer,
                 features: std::sync::Arc::new(ev.placed_features(i).map(|f| f.iter().map(|f| fab::api::PaintFeature { name: f.name.clone(), region: f.region.clone(), volume: f.volume }).collect()).unwrap_or_default()),
                 // what the views show: a picture's face in its stacks' colours, else the paint
                 paint_view: ev.placed_paint(i).filter(|p| [fab_paint_field::Channel::Color, fab_paint_field::Channel::SupportBlock, fab_paint_field::Channel::SupportEnforce].into_iter().any(|c| p.program.has(c))).map(|p| fab::api::PaintView {
@@ -1849,6 +1993,7 @@ pub fn plate_info(c: Option<&Compiled>, ev: &Evaluated, revision: u64) -> PlateI
                 body_of: p.body_of.as_ref().map(|id| (id.clone(), object_name(compiled.copied(), id))),
                 // (listed for the printed parts: `i` past them reads none)
                 clay_anchor: ev.clay_anchors.get(i).cloned().flatten(),
+                sub_topology,
             }
         })
         .collect();
@@ -2923,7 +3068,7 @@ mod tests {
         let mut eval = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
 
         let cases = [
-            (PrimitiveKind::Box, Some(PrimitiveSize::Box { width: 42.0, depth: 26.0, height: 34.0 }), 0.0, [42.0, 26.0, 34.0], 4),
+            (PrimitiveKind::Box, Some(PrimitiveSize::Box { width: 42.0, depth: 26.0, height: 34.0 }), 0.0, [42.0, 26.0, 34.0], 3),
             (PrimitiveKind::Cylinder, Some(PrimitiveSize::Radial { radius: 15.0, radius_y: None, height: Some(30.0) }), 0.0, [30.0, 30.0, 30.0], 2),
             (PrimitiveKind::Cylinder, Some(PrimitiveSize::Radial { radius: 20.0, radius_y: Some(10.0), height: Some(30.0) }), 0.0, [40.0, 20.0, 30.0], 2),
             (PrimitiveKind::Sphere, Some(PrimitiveSize::Radial { radius: 14.0, radius_y: None, height: None }), 20.0, [28.0, 28.0, 28.0], 1),

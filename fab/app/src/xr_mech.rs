@@ -114,6 +114,16 @@ impl XrMech {
         self.carry.map(|c| c.hand)
     }
 
+    /// The body a hand has: (hand, body, it moves with the hand as one: a carry or a grab, not
+    /// a dangle).
+    pub fn held_body(&self) -> Option<(usize, ElementId, bool)> {
+        if let Some(c) = self.carry {
+            return Some((c.hand, c.part, true));
+        }
+        let h = self.hold?;
+        Some((h.hand, self.held?, h.tool != MechTool::Dangle))
+    }
+
     /// One headset frame at `now` (s). `picker`: the sim is up and the hands are its; none lets
     /// go. `lead` (s): how far ahead of the tip the drag target goes along its velocity (the time
     /// until the sim's answer shows).

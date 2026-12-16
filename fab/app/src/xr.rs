@@ -59,6 +59,10 @@ use makepad_xr_ui::{Card, EditSink, Height, InteractionFilter, MenuStep, Tone, W
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 
+#[path = "xr_split.rs"]
+mod split;
+use split::{CardInput, Hold, PlateMeshes, Split, SplitMode};
+
 /// The bed's footprint centre (m): table height above the floor, in front of the start pose.
 const TABLE: [f32; 3] = [0.0, 0.9, -0.6];
 /// How far below the eyes a view reset sets the bed's top (m): under the hands, from the head
@@ -118,6 +122,8 @@ mod item {
     pub const PRINT_PART: u32 = 57;
     /// The Force study's infill floor, found on request.
     pub const FORCE_FLOOR: u32 = 58;
+    /// The slice's layer, as a slider.
+    pub const LAYER: u32 = 59;
     pub const PRINTER_PAUSE: u32 = 60;
     pub const PRINTER_STOP: u32 = 61;
     pub const PRINTER_STOP_YES: u32 = 62;
@@ -373,6 +379,9 @@ pub struct FabXr {
     buttons: Buttons,
     #[rust]
     menu_step: MenuStep,
+    /// What a split-capable headset draws itself, and its wrist's events.
+    #[rust]
+    split: Split,
     /// The first issue the menu's rows show.
     #[rust]
     issue_first: usize,
@@ -970,6 +979,11 @@ impl FabXr {
             let h = state.map_or(0.2, |s| s.print.settings.layer_height);
             live.set_plate(plate.ev.clone(), h, Default::default());
         }
+        // the headset forgets the meshes no part has now
+        let gone = self.split.meshes.retain(&plate.ev);
+        if let Some(server) = XrServer::get(cx).filter(|_| !gone.is_empty()) {
+            server.drop_local_meshes(&gone);
+        }
         self.plate = Some(Plate { bed, ev: plate.ev, bounds, objects, models, links });
         self.placed = None;
         self.parts_rev = self.parts_rev.wrapping_add(1);
@@ -1058,6 +1072,20 @@ impl FabXr {
         }
     }
 
+    /// A wrist slider moved to `value` (0..1): the layer slider scrubs the slice.
+    fn slide(&mut self, cx: &mut Cx, id: u32, value: f32, state: Option<&fab::AppState>) {
+        if id != item::LAYER {
+            return;
+        }
+        self.menu.panel.set_slider_value(id, value);
+        if let Some((layers, current, _)) = self.slice_axis(state).filter(|_| slice_shown(state)) {
+            let layer = split::layer_at(value, layers);
+            if layer != current {
+                self.scrub(cx, layer, 1.0, state);
+            }
+        }
+    }
+
     fn scrub(&mut self, cx: &mut Cx, layer: usize, along: f32, state: Option<&fab::AppState>) {
         if let Some(pv) = state.and_then(fresh_preview) {
             if let Some(l) = pv.layers.get(layer) {
@@ -1092,7 +1120,21 @@ impl FabXr {
         let mut out = std::mem::take(&mut self.out);
         self.buttons.step(input);
         self.fill_menu(state);
+        // the layer slider at the layer shown, unless a hand moves it
+        if let Some((layers, layer, _)) = axis.filter(|_| !self.menu_step.slider.is_some_and(|d| !d.ended) && !self.split.route.captured(1)) {
+            self.menu.panel.set_slider_value(item::LAYER, split::layer_value(layer, layers));
+        }
         self.menu_step = self.menu.prepare(input, &self.buttons, now);
+        // the headset's wrist since the last frame: a hand on it is the wrist's, as on the host's
+        let events = XrServer::get(cx).map(|s| s.drain_local_ui_events()).unwrap_or_default();
+        self.split.take_events(&events, |id| id == item::LAYER, self.menu_step.open);
+        if self.split.mode.markers {
+            *self.split.input = raw_input.clone();
+        }
+        if self.split.mode.cards {
+            self.menu_step.hover = self.menu_step.hover.or(self.split.route.hover(1));
+            if self.split.route.captured(1) { self.buttons.claim(1); }
+        }
         for (i, held) in self.edit.held_hands().into_iter().enumerate() {
             if held { self.buttons.claim(i); }
         }
@@ -1166,6 +1208,7 @@ impl FabXr {
                 out.nav_grip[i] = false;
             }
         }
+        self.split.mode.mute_host_menu(&mut self.buttons);
         self.menu.interact(input, &self.buttons, &mut self.menu_step);
         if let Some(id) = self.menu_step.pressed {
             self.menu_action(cx, id, state);
@@ -1173,7 +1216,28 @@ impl FabXr {
                 out.command = Some(c);
             }
         }
-        out.haptics.merge(self.menu_step.haptics);
+        if let Some(drag) = self.menu_step.slider {
+            self.slide(cx, drag.id, drag.value, state);
+        }
+        // the headset's wrist presses, each as the host menu's (their commands at once: a late
+        // frame can bring two)
+        let mut cards = std::mem::take(&mut self.split.inputs);
+        for card in cards.drain(..) {
+            match card {
+                CardInput::Press(id) => {
+                    self.menu_action(cx, id, state);
+                    if let Some(c) = self.menu_command(id, state) {
+                        self.command(cx, c, state);
+                    }
+                }
+                CardInput::Slide { id, value, .. } => self.slide(cx, id, value, state),
+            }
+        }
+        self.split.inputs = cards;
+        // the headset's wrist plays its own ticks
+        if !self.split.mode.cards {
+            out.haptics.merge(self.menu_step.haptics);
+        }
         out.haptics.merge(hout.haptics);
         out.haptics.merge(mout.haptics);
         // the tips and what they touch (a change relights the touched part or body)
@@ -1386,6 +1450,7 @@ impl FabXr {
                     }
                     if slice_shown(state) {
                         rows.row(Height::Fixed(52.0)).toggle(item::PLAY, if playing { "Pause" } else { "Play" }, playing, Width::FILL);
+                        rows.row(Height::Fixed(52.0)).text("Layer", Tone::Meta, Width::Fixed(96.0)).slider(item::LAYER, 0.0, Width::FILL);
                     }
                     let issues = report.as_ref().map(|r| r.issues.as_slice()).unwrap_or(&[]);
                     rows.row(Height::Fixed(52.0))
@@ -1630,6 +1695,25 @@ impl FabXr {
         }
         // the parts drawn as fields (their meshes hide)
         let fields: Vec<String> = state.and_then(|s| s.sdf.as_ref()).filter(|_| show_model && cx.cx.xr_pass_eyes().is_some()).map_or(Vec::new(), |l| l.borrow().field_objects());
+        // what a split-capable headset draws itself (none while the check pictures the host's)
+        let server = XrServer::get(cx.cx.cx);
+        let split_mode = SplitMode::of(!self.check.on && server.as_ref().is_some_and(|s| s.split_active()), server.as_ref().is_some_and(|s| s.multi_quad_active()));
+        if split_mode != self.split.mode {
+            log!("fab xr: split rendering: markers {} cards {}", split_mode.markers, split_mode.cards);
+            self.split.mode = split_mode;
+        }
+        split_mode.apply(&mut self.tips, &mut self.shapes, &mut self.menu, [&mut self.readout, &mut self.chip, &mut self.status]);
+        // the parts in a hand go to the headset, the parts a tip touches or the selection ahead
+        {
+            let mut holds: Vec<Hold> = self.edit.held_parts().map(|(hand, part, rigid)| Hold { part, hand, rigid }).collect();
+            holds.extend(self.mech.held_body().and_then(|(hand, body, rigid)| Some(Hold { part: part_of_element(state, plate, body)?, hand, rigid })));
+            let touched = self.touch.iter().flat_map(|t| [t.part, t.body.and_then(|b| part_of_element(state, plate, b))]).flatten()
+                .chain(self.edit.selected.iter().enumerate().filter(|(_, s)| **s).map(|(i, _)| i));
+            let mut meshes = PlateMeshes { server: server.as_ref(), ev: &plate.ev, objects: &plate.objects, fields: &fields, ids: &mut self.split.meshes };
+            if self.split.promotion.step(split_mode.markers, touched, &holds, &mut meshes, now) {
+                self.parts_rev = self.parts_rev.wrapping_add(1);
+            }
+        }
         let fields_key = fields.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, o| o.bytes().fold(h ^ 0xff, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)));
         let moves_key = state.and_then(|s| s.scene_state.moves.as_ref()).map_or(0, |m| Arc::as_ptr(m) as *const u8 as usize);
         let poses_key = state.and_then(|s| s.poses_key(s.shared_poses()));
@@ -1648,6 +1732,8 @@ impl FabXr {
             let touch = self.touch;
             // a part or body a tip touches is drawn lighter
             let lit = |tint: Vec4f| vec4(tint.x * 1.3, tint.y * 1.3, tint.z * 1.3, tint.w);
+            let promotion = &mut self.split.promotion;
+            promotion.begin_capture();
             self.renderer.rebuild_models(|list| {
                 let mut at = 0;
                 let mut put = |id: &str, m: Mat4f, tint: Vec4f| {
@@ -1716,7 +1802,12 @@ impl FabXr {
                         };
                         let tint = if excluded && !assembled { vec4(0.35, 0.35, 0.35, 0.18) } else if selected { vec4(1.25, 1.25, 1.05, 1.0) } else { vec4(1., 1., 1., 1.) };
                         let touched = touch.iter().any(|t| t.part == Some(i) || (element.is_some() && t.body == element));
-                        put(id, m, if touched { lit(tint) } else { tint });
+                        let tint = if touched { lit(tint) } else { tint };
+                        if promotion.tracks(i) {
+                            promotion.capture(i, m, tint);
+                        }
+                        // a part the headset draws in a hand is not in the eyes
+                        put(id, if promotion.hidden(i) { Mat4f { v: [0.0; 16] } } else { m }, tint);
                     }
                     // the ball a cloth drapes over
                     if let Some((c, r)) = mech_state.and_then(|s| s.mech.ball) {
@@ -1728,6 +1819,10 @@ impl FabXr {
                 list.truncate(at);
             });
             self.placed = Some(key);
+        }
+        if let Some(server) = server.as_ref().filter(|_| split_mode.markers) {
+            let input = &*self.split.input;
+            server.set_local_instances(self.split.promotion.instances(|hand| split::hand_anchor(input, hand)));
         }
         // while parts move, the slice shown is the live one (the preview is of where they were)
         let mut frame = if slice_mode && (fresh || !preview) && !grabbing { state.and_then(|s| PrintFrame::of(s, None)) } else { None };
@@ -1773,7 +1868,6 @@ impl FabXr {
         let Some(scene) = preview_scene_state(look, rect, Cx::time_now()) else { return };
         // the bed is Fab's ground plate: the stream panel offers its switch, and it is drawn only
         // with it on (off by default: the real table is the ground)
-        let server = XrServer::get(cx.cx.cx);
         if let Some(s) = &server {
             s.set_ground_offered(true);
         }
@@ -1837,7 +1931,9 @@ impl FabXr {
         // draw_preview closes its child list. Append here in the root, keeping its depth;
         // beginning that same model list again would erase the model's draw calls.
         // the parts' room boxes this frame: their contact shadows and the content's bounds
-        let parts = part_boxes(&self.renderer, plate, &self.edit, transform, &fields);
+        let mut parts = part_boxes(&self.renderer, plate, &self.edit, transform, &fields);
+        // the parts the headset draws in a hand, where the host has them
+        parts.extend(self.split.promotion.hidden_rooms().filter_map(|(i, m)| Some(room_box(self.renderer.model_bounds(plate.models.get(i)?)?, &m))));
         cx3d.begin_scene_3d(scene);
         self.draw_bed.transform = transform;
         self.draw_bed.cube_pos = bed.center - vec3f(0.0, bed.size.y * 0.5, 0.0);
@@ -1996,6 +2092,15 @@ impl FabXr {
             let menu = self.menu.card();
             let cards = [chip_card.as_ref(), readout_card.as_ref(), status_card.as_ref(), menu.as_ref()];
             server.set_content_bounds(Some(content_boxes(&parts, transform, ground.then_some((bed.center, bed.size)), self.shapes.bounds(), &cards)));
+            // what the headset draws itself this frame, and the rig's light for its meshes
+            if split_mode.markers {
+                let overlay = split::Overlay {
+                    tips: &self.tips, touching: self.touch.map(|t| t.any()), shapes: &self.shapes, menu: &self.menu, input: &self.split.input,
+                    cards: [(split::panel::READOUT, &self.readout, readout_card), (split::panel::CHIP, &self.chip, chip_card), (split::panel::STATUS, &self.status, status_card)],
+                };
+                server.set_split_overlay(split_mode.overlay(&overlay, now));
+                server.set_light_probe(split::light_probe(&xr_sdf_light()));
+            }
         }
         let xr = self.xr.as_mut().unwrap();
         xr.root.end(cx);
@@ -2158,17 +2263,26 @@ const CONTACT_LIFT_M: f32 = 0.0004;
 /// through the matrix just handed to the renderer. Faint parts (left off the plate) and
 /// collapsed ones (drawn as fields) are left out.
 fn shown_part_boxes(renderer: &Renderer) -> impl Iterator<Item = (Vec3f, Vec3f)> + '_ {
-    renderer.placed_models().iter().filter(|m| m.tint.w >= 0.5).filter_map(|m| {
-        let (lo, hi) = renderer.model_bounds(&m.model)?;
-        let (mut min, mut max) = (vec3f(f32::MAX, f32::MAX, f32::MAX), vec3f(f32::MIN, f32::MIN, f32::MIN));
-        for k in 0..8 {
-            let p = vec3f(if k & 1 == 0 { lo.x } else { hi.x }, if k & 2 == 0 { lo.y } else { hi.y }, if k & 4 == 0 { lo.z } else { hi.z });
-            let w = m.transform.transform_vec4(vec4(p.x, p.y, p.z, 1.0));
-            min = vec3f(min.x.min(w.x), min.y.min(w.y), min.z.min(w.z));
-            max = vec3f(max.x.max(w.x), max.y.max(w.y), max.z.max(w.z));
-        }
-        Some((min, max))
-    })
+    // a collapsed model (a field's mesh, a part in the headset's hand) shows nowhere
+    renderer.placed_models().iter().filter(|m| m.tint.w >= 0.5 && m.transform.v[15] != 0.0).filter_map(|m| Some(room_box(renderer.model_bounds(&m.model)?, &m.transform)))
+}
+
+/// A model box `(lo, hi)` through its model matrix `m`, as a room box.
+fn room_box((lo, hi): (Vec3f, Vec3f), m: &Mat4f) -> (Vec3f, Vec3f) {
+    let (mut min, mut max) = (vec3f(f32::MAX, f32::MAX, f32::MAX), vec3f(f32::MIN, f32::MIN, f32::MIN));
+    for k in 0..8 {
+        let p = vec3f(if k & 1 == 0 { lo.x } else { hi.x }, if k & 2 == 0 { lo.y } else { hi.y }, if k & 4 == 0 { lo.z } else { hi.z });
+        let w = m.transform_vec4(vec4(p.x, p.y, p.z, 1.0));
+        min = vec3f(min.x.min(w.x), min.y.min(w.y), min.z.min(w.z));
+        max = vec3f(max.x.max(w.x), max.y.max(w.y), max.z.max(w.z));
+    }
+    (min, max)
+}
+
+/// The plate part (placed order) of a sim body: the part whose element it is.
+fn part_of_element(state: Option<&fab::AppState>, plate: &Plate, element: ElementId) -> Option<usize> {
+    let part = state?.plate.parts.iter().find(|p| p.element == Some(element))?;
+    plate.objects.iter().position(|o| *o == part.object)
 }
 
 /// The room boxes of the parts shown: the meshes' from the renderer (`shown_part_boxes`), the
@@ -2402,6 +2516,7 @@ impl Widget for FabXr {
         let interacting = self.buttons.any_held()
             || self.edit.grabbing() || self.handles.held_hand().is_some() || self.mech.held_hand().is_some() || self.mech.carrying_hand().is_some()
             || self.menu_step.slider.is_some_and(|drag| !drag.ended)
+            || self.split.captured().contains(&true)
             || self.xr.as_ref().is_some_and(|xr| xr.nav.grips().into_iter().any(|held| held))
             || [&input.left_controller, &input.right_controller].into_iter()
                 .any(|c| makepad_xr_nav::pad_stick(c) != Vec2f::default());

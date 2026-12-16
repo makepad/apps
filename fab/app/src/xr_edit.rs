@@ -384,6 +384,13 @@ impl XrEdit {
         self.holds.iter().any(|h| h.is_some())
     }
 
+    /// The held parts: (hand, part, the part moves with that hand alone: not while both hands
+    /// turn and scale the grab).
+    pub fn held_parts(&self) -> impl Iterator<Item = (usize, usize, bool)> + '_ {
+        let one = self.two.is_none();
+        self.holds.iter().enumerate().flat_map(move |(hand, h)| h.iter().flat_map(move |h| h.deltas.iter().map(move |(i, _)| (hand, *i, one))))
+    }
+
     /// Existing captures have priority over new handles/menu presses, including release.
     pub fn held_hands(&self) -> [bool; 2] {
         [0, 1].map(|i| self.holds[i].is_some() || self.layer.is_some_and(|g| g.hand == i))

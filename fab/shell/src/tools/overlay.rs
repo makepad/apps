@@ -1992,11 +1992,15 @@ impl FabToolOverlay {
                 super::sketch::ComposedSelection::None => {}
             }
         }
-        // the 2D shape / vertex transform widget: X, Y and Z arms (red, green, blue), baby-blue
-        // ring & scale handle, plus tangent whiskers & radial pointy-to-soft scale track on a single vertex
+        // the 2D shape / vertex transform widget: Move axes by default, with Rotate / Scale / Extrude
+        // toggled through the center pie menu (single-vertex Bezier tangent whiskers stay always accessible)
         if let Some(w) = widget(state, rect, pane, &d) {
             let axis = d.change.as_ref().and_then(|e| e.axis);
             let drag_kind = d.change.as_ref().filter(|e| e.held).map(|e| e.kind);
+            let (base_mv, base_rt, base_sc, _) = super::sketch::sketch_gizmo_modes(state, rect, pane, &d);
+            let show_mv = base_mv || drag_kind == Some(EditKind::Grab);
+            let show_rt = base_rt || drag_kind == Some(EditKind::Turn);
+            let show_sc = base_sc || drag_kind == Some(EditKind::Scale);
             let ring_hot = drag_kind == Some(EditKind::Turn)
                 || matches!(d.hover_widget, Some(HoverWidget::Widget { kind: EditKind::Turn, .. }));
             let scale_hot = drag_kind == Some(EditKind::Scale)
@@ -2037,74 +2041,82 @@ impl FabToolOverlay {
                         self.halo_text(cx, tip + dvec2(14.0, -8.0), &label, widget_hot);
                     }
                 }
-                if let Some((tr_in, tr_out)) = vw.scale_track {
-                    let tr_col = if scale_hot {
-                        vec4(widget_hot.x, widget_hot.y, widget_hot.z, 0.85)
-                    } else {
-                        vec4(widget_col.x, widget_col.y, widget_col.z, 0.45)
-                    };
-                    self.seg(cx, tr_in, tr_out, tr_col, if scale_hot { 1.6 } else { 1.2 }, true);
-                    // Subtle anchor dot at the pointy (0%) inner end of the radial track.
-                    self.marker(cx, tr_in, 2.2, tr_col, DISC, false);
-                }
-            }
-            if ring_hot {
-                self.polyline(cx, &w.ring, false, halo, 3.6, false);
-            }
-            let ring_col = if ring_hot { widget_hot } else { vec4(widget_col.x, widget_col.y, widget_col.z, 0.88) };
-            self.polyline(cx, &w.ring, false, ring_col, if ring_hot { 2.2 } else { 1.5 }, false);
-            // Rotation direction cue on the vertex ring (with tangent chevrons when active/hovered).
-            if let Some(vw) = w.vertex {
-                if let Some(tick) = vw.ring_tick {
-                    let rad = tick - w.at;
-                    let rlen = rad.length();
-                    let tcol = if ring_hot { widget_hot } else { widget_col };
-                    if ring_hot && rlen > 4.0 {
-                        let tang = dvec2(-rad.y / rlen, rad.x / rlen);
-                        self.arrow_head(cx, tick + tang * 9.5, tang, 3.6, 2.8, 1.6, tcol);
-                        self.arrow_head(cx, tick - tang * 9.5, dvec2(-tang.x, -tang.y), 3.6, 2.8, 1.6, tcol);
-                    }
-                    let tr = if ring_hot { 4.8 } else { 3.4 };
-                    self.marker(cx, tick, tr + 1.3, halo, DISC, false);
-                    self.marker(cx, tick, tr, tcol, DISC, false);
-                    if drag_kind == Some(EditKind::Turn) {
-                        let sign = if vw.turn > 0.05 { "+" } else { "" };
-                        self.halo_text(cx, tick + dvec2(14.0, -8.0), &format!("Rotate {sign}{:.0}°", vw.turn), widget_hot);
-                    }
-                }
-            }
-            for (i, end) in w.arms.iter().enumerate() {
-                let Some(end) = end else { continue };
-                let on_axis = axis.is_some_and(|a| a as usize == i);
-                self.seg(cx, w.at, *end, colours[i], if on_axis { 3.0 } else { 2.0 }, false);
-                self.marker(cx, *end, 4.5, colours[i], DISC, false);
-            }
-            if let Some(sq) = w.square {
-                let sq_col = if scale_hot { widget_hot } else { widget_col };
-                if let Some(vw) = w.vertex {
-                    // Radial pointy <-> soft scale handle with inward/outward chevrons.
-                    let rad = sq - w.at;
-                    let rlen = rad.length();
-                    let r = if scale_hot { 5.8 } else { 5.0 };
-                    if rlen > 4.0 {
-                        let dir = rad / rlen;
-                        let cw = if scale_hot { 1.8 } else { 1.4 };
-                        self.arrow_head(cx, sq + dir * (r + 5.5), dir, 3.6, 2.8, cw, sq_col);
-                        self.arrow_head(cx, sq - dir * (r + 5.5), dvec2(-dir.x, -dir.y), 3.6, 2.8, cw, sq_col);
-                    }
-                    self.marker(cx, sq, r + 1.5, halo, SQUARE, false);
-                    self.marker(cx, sq, r, sq_col, SQUARE, false);
-                    if drag_kind == Some(EditKind::Scale) {
-                        let label = if vw.scale < 0.01 {
-                            "Pointy (0%)".to_string()
+                if show_sc {
+                    if let Some((tr_in, tr_out)) = vw.scale_track {
+                        let tr_col = if scale_hot {
+                            vec4(widget_hot.x, widget_hot.y, widget_hot.z, 0.85)
                         } else {
-                            format!("Softness {:.0}%", vw.scale * 100.0)
+                            vec4(widget_col.x, widget_col.y, widget_col.z, 0.45)
                         };
-                        self.halo_text(cx, sq + dvec2(14.0, -8.0), &label, widget_hot);
+                        self.seg(cx, tr_in, tr_out, tr_col, if scale_hot { 1.6 } else { 1.2 }, true);
+                        // Subtle anchor dot at the pointy (0%) inner end of the radial track.
+                        self.marker(cx, tr_in, 2.2, tr_col, DISC, false);
                     }
-                } else {
-                    self.marker(cx, sq, if scale_hot { 5.8 } else { 5.0 } + 1.4, halo, SQUARE, false);
-                    self.marker(cx, sq, if scale_hot { 5.8 } else { 5.0 }, sq_col, SQUARE, false);
+                }
+            }
+            if show_rt {
+                if ring_hot {
+                    self.polyline(cx, &w.ring, false, halo, 3.6, false);
+                }
+                let ring_col = if ring_hot { widget_hot } else { vec4(widget_col.x, widget_col.y, widget_col.z, 0.88) };
+                self.polyline(cx, &w.ring, false, ring_col, if ring_hot { 2.2 } else { 1.5 }, false);
+                // Rotation direction cue on the vertex ring (with tangent chevrons when active/hovered).
+                if let Some(vw) = w.vertex {
+                    if let Some(tick) = vw.ring_tick {
+                        let rad = tick - w.at;
+                        let rlen = rad.length();
+                        let tcol = if ring_hot { widget_hot } else { widget_col };
+                        if ring_hot && rlen > 4.0 {
+                            let tang = dvec2(-rad.y / rlen, rad.x / rlen);
+                            self.arrow_head(cx, tick + tang * 9.5, tang, 3.6, 2.8, 1.6, tcol);
+                            self.arrow_head(cx, tick - tang * 9.5, dvec2(-tang.x, -tang.y), 3.6, 2.8, 1.6, tcol);
+                        }
+                        let tr = if ring_hot { 4.8 } else { 3.4 };
+                        self.marker(cx, tick, tr + 1.3, halo, DISC, false);
+                        self.marker(cx, tick, tr, tcol, DISC, false);
+                        if drag_kind == Some(EditKind::Turn) {
+                            let sign = if vw.turn > 0.05 { "+" } else { "" };
+                            self.halo_text(cx, tick + dvec2(14.0, -8.0), &format!("Rotate {sign}{:.0}°", vw.turn), widget_hot);
+                        }
+                    }
+                }
+            }
+            if show_mv {
+                for (i, end) in w.arms.iter().enumerate() {
+                    let Some(end) = end else { continue };
+                    let on_axis = axis.is_some_and(|a| a as usize == i);
+                    self.seg(cx, w.at, *end, colours[i], if on_axis { 3.0 } else { 2.0 }, false);
+                    self.marker(cx, *end, 4.5, colours[i], DISC, false);
+                }
+            }
+            if show_sc {
+                if let Some(sq) = w.square {
+                    let sq_col = if scale_hot { widget_hot } else { widget_col };
+                    if let Some(vw) = w.vertex {
+                        // Radial pointy <-> soft scale handle with inward/outward chevrons.
+                        let rad = sq - w.at;
+                        let rlen = rad.length();
+                        let r = if scale_hot { 5.8 } else { 5.0 };
+                        if rlen > 4.0 {
+                            let dir = rad / rlen;
+                            let cw = if scale_hot { 1.8 } else { 1.4 };
+                            self.arrow_head(cx, sq + dir * (r + 5.5), dir, 3.6, 2.8, cw, sq_col);
+                            self.arrow_head(cx, sq - dir * (r + 5.5), dvec2(-dir.x, -dir.y), 3.6, 2.8, cw, sq_col);
+                        }
+                        self.marker(cx, sq, r + 1.5, halo, SQUARE, false);
+                        self.marker(cx, sq, r, sq_col, SQUARE, false);
+                        if drag_kind == Some(EditKind::Scale) {
+                            let label = if vw.scale < 0.01 {
+                                "Pointy (0%)".to_string()
+                            } else {
+                                format!("Softness {:.0}%", vw.scale * 100.0)
+                            };
+                            self.halo_text(cx, sq + dvec2(14.0, -8.0), &label, widget_hot);
+                        }
+                    } else {
+                        self.marker(cx, sq, if scale_hot { 5.8 } else { 5.0 } + 1.4, halo, SQUARE, false);
+                        self.marker(cx, sq, if scale_hot { 5.8 } else { 5.0 }, sq_col, SQUARE, false);
+                    }
                 }
             }
             let center_hov = matches!(d.hover_widget, Some(HoverWidget::Widget { kind: EditKind::Grab, axis: None, .. }));
@@ -2182,7 +2194,7 @@ impl FabToolOverlay {
         let mut has_sheet_fill = false;
         let mut lift_tip_anchor: Option<DVec2> = None;
         let mut thick_anchor: Option<DVec2> = None;
-        if let Some((foot, tip, h)) = super::sketch::lift_arrow(state, rect, pane, &d) {
+        if let Some((foot, tip, h)) = super::sketch::lift_arrow_shown(state, rect, pane, &d) {
             has_lift = true;
             lift_tip_anchor = Some(tip);
             let dragging_h = d.lift.as_ref().is_some_and(|l| l.taper.is_none() && l.twist.is_none() && l.bevel.is_none() && l.lathe_wall.is_none() && l.sheet_thickness.is_none());
@@ -2724,8 +2736,10 @@ impl FabToolOverlay {
                             self.tooltip_box(cx, rect, at, &title, "Drag to reshape 2D spline · Shift-click to add", widget_col);
                         }
                         HoverWidget::Widget { kind, axis, at, vertex } => {
+                            let move_on = super::sketch::sketch_gizmo_modes(state, rect, pane, &d).0;
                             let (title, hint) = match (vertex, kind, axis) {
-                                (Some(_), EditKind::Grab, None) => ("Move vertex".to_string(), "Drag to move vertex on sketch plane"),
+                                (Some(_), EditKind::Grab, None) if move_on => ("Move vertex".to_string(), "Drag to move · Click for gizmo pie"),
+                                (Some(_), EditKind::Grab, None) => ("Gizmo menu".to_string(), "Click for gizmo pie"),
                                 (Some(_), EditKind::Grab, Some(a)) => (format!("Move vertex along {a:?}"), "Drag along axis"),
                                 (Some([turn, _]), EditKind::Turn, _) => {
                                     let sign = if turn > 0.05 { "+" } else { "" };
@@ -2748,7 +2762,8 @@ impl FabToolOverlay {
                                     };
                                     (title, "Drag handle to rotate & adjust smoothness · Shift snaps")
                                 }
-                                (None, EditKind::Grab, None) => ("Move 2D shape".to_string(), "Drag to move over sketch plane"),
+                                (None, EditKind::Grab, None) if move_on => ("Move 2D shape".to_string(), "Drag to move · Click for gizmo pie"),
+                                (None, EditKind::Grab, None) => ("Gizmo menu".to_string(), "Click for gizmo pie"),
                                 (None, EditKind::Grab, Some(a)) => (format!("Move shape along {a:?}"), "Drag along axis"),
                                 (None, EditKind::Turn, _) => ("Rotate 2D shape".to_string(), "Drag ring to turn on plane"),
                                 (None, EditKind::Scale, _) => ("Scale 2D shape".to_string(), "Drag square to scale shape"),

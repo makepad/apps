@@ -485,12 +485,6 @@ script_mod! {
         label := mod.widgets.FabLabelSmall{ text: "" }
     }
     let Tool = mod.widgets.FabTool{}
-    let ToolButton = mod.widgets.FabIconButton{
-        width: 32
-        height: 32
-        padding: Inset{left: 8 right: 8 top: 8 bottom: 8}
-        icon_walk: Walk{width: fab.icon_size height: fab.icon_size}
-    }
     // Compact icon button for horizontal contextual bars (matching theme.prop_row_height / 24 px).
     let BarIconBtn = mod.widgets.FabIconButton{
         width: 26
@@ -880,10 +874,6 @@ script_mod! {
                         // Images: opens a separate floating sub-toolbar for Colour picture and From image
                         image_tip := FabTip{ text: "Images: create a colour picture or 3D part from an image"
                             t_image := Tool{ independent: true a11y: {label: "Images"} draw_icon +: { svg: crate_resource("self://resources/icons/image.svg") } }
-                        }
-                        // Import: opens the import dialog directly to load a model onto the plate
-                        import_tip := FabTip{ text: #(format!("{}: add a model onto the plate", keymap::tooltip(Key::Import)))
-                            t_import := ToolButton{ a11y: {label: "Import"} draw_icon +: { svg: crate_resource("self://resources/icons/import.svg") } }
                         }
                         rail_sep_create := Sep{}
                         paint_tip := FabTip{ text: #(format!("{}: its tools open at the top of the view", keymap::tooltip(Key::Paint)))
@@ -4905,6 +4895,56 @@ impl Widget for FabStage {
                     return;
                 }
             }
+            if let Some(pie_centre) = crate::tools::transform::pie_anchor()
+                .filter(|(p, _)| *p == self.pane)
+                .map(|(_, c)| c)
+            {
+                let mut ai_consumed = false;
+                let mut close_pie = false;
+                let mut set_hub_hot = false;
+                if let Some(mut ai) = self.view.widget(cx, ids!(ai_prompt)).borrow_mut::<crate::tools::ai_prompt::FabAiPromptFloat>() {
+                    match event {
+                        Event::MouseMove(e) => {
+                            let over = ai.hit_center_pill(e.abs, pie_centre, state);
+                            ai.set_pie_hover(cx, over);
+                            if over {
+                                e.handled.set(ai.area());
+                                cx.set_cursor(MouseCursor::Hand);
+                                set_hub_hot = true;
+                                ai_consumed = true;
+                            }
+                        }
+                        Event::MouseDown(e) if e.button.is_primary() && ai.hit_center_pill(e.abs, pie_centre, state) => {
+                            e.handled.set(ai.area());
+                            ai.open_from_pie(cx, pie_centre, state);
+                            close_pie = true;
+                            ai_consumed = true;
+                        }
+                        Event::MouseDown(_) | Event::KeyDown(_) | Event::WindowLostFocus(_) | Event::Pause | Event::Background => {
+                            ai.set_pie_hover(cx, false);
+                        }
+                        _ => {}
+                    }
+                }
+                if set_hub_hot {
+                    if let Some(mut gizmo) = self.view.widget(cx, ids!(design_overlay.part_gizmo)).borrow_mut::<crate::tools::transform::FabPartGizmo>() {
+                        gizmo.set_pie_hot_hub(cx);
+                    }
+                }
+                if close_pie {
+                    if let Some(mut gizmo) = self.view.widget(cx, ids!(design_overlay.part_gizmo)).borrow_mut::<crate::tools::transform::FabPartGizmo>() {
+                        gizmo.close_pie(cx);
+                    }
+                }
+                if ai_consumed {
+                    return;
+                }
+            }
+            if let Some(mut gizmo) = self.view.widget(cx, ids!(design_overlay.part_gizmo)).borrow_mut::<crate::tools::transform::FabPartGizmo>() {
+                if gizmo.take_pie_event(cx, event, state) {
+                    return;
+                }
+            }
         }
         // Sketch sub-column animation (smoothly expands/collapses the vertical toolbar's 2nd column).
         if let Event::NextFrame(ne) = event {
@@ -5441,16 +5481,6 @@ impl Widget for FabStage {
         let toggle_mode = |mode: GizmoMode| {
             if state.tool == Tool::Select && state.ui.gizmo == mode { GizmoMode::Off } else { mode }
         };
-        if tv.button(cx, ids!(t_import)).clicked(actions) {
-            if matches!(state.tool, Tool::Sketch | Tool::Primitive(_)) {
-                cx.action(ShellAction::SetTool(Tool::Select));
-                tv.radio_button(cx, ids!(t_sketch)).set_active(cx, false, Animate::No);
-                tv.radio_button(cx, ids!(t_prim)).set_active(cx, false, Animate::No);
-            }
-            self.sketch_menu.prim_active = false;
-            self.sketch_menu.set_open(cx, v, false);
-            cx.action(ShellAction::ImportDialog);
-        }
         if tv.radio_button(cx, ids!(t_paint)).clicked(actions) {
             self.sketch_menu.prim_active = false;
             self.sketch_menu.set_open(cx, v, false);
@@ -8772,10 +8802,8 @@ impl Widget for FabStage {
                 tv.tip(cx, ids!(section_tip)).set_text(&if sculpt_on { keymap::entry(Key::Section).action.into() } else { keymap::tooltip(Key::Section) });
                 // Modeling toolset (including Paint) is shown only in Design (modeling) mode, not in Print or Analysis mode.
                 let show_modeling = design && modeling;
-                tv.widget(cx, ids!(import_tip)).set_visible(cx, !analysis);
-                tv.widget(cx, ids!(t_import)).set_visible(cx, !analysis);
                 tv.widget(cx, ids!(rail_sep_create)).set_visible(cx, show_modeling);
-                tv.widget(cx, ids!(rail_sep_inspect)).set_visible(cx, !analysis);
+                tv.widget(cx, ids!(rail_sep_inspect)).set_visible(cx, show_modeling);
                 for (tip_id, btn_id) in [
                     (ids!(sketch_tip), ids!(t_sketch)),
                     (ids!(prim_tip), ids!(t_prim)),
@@ -11931,7 +11959,7 @@ mod tests {
     }
 
     #[test]
-    fn import_button_lives_in_vertical_toolbar_and_emits_import_dialog() {
+    fn import_button_removed_from_toolbar_and_lives_in_file_menu() {
         use crate::ui::shell::tests::PartTest;
         let mut test = PartTest::new(|vm| {
             crate::script_mod(vm);
@@ -11948,46 +11976,27 @@ mod tests {
         test.root.borrow_mut::<FabStage>().unwrap().bound = true;
         test.draw_sized(dvec2(1100.0, 600.0));
 
-        // 1. Removed from the 3D tab toolbar (`create_card`).
+        // 1. Removed from both the 3D tab toolbar (`create_card`) and the vertical toolbar rail.
         let create_card = test.root.view(&test.cx, ids!(render_row.modes_row.create_card));
         assert!(create_card.widget(&test.cx, ids!(add)).is_empty(), "Add/Import button removed from tab toolbar");
-
-        // 2. Present in the vertical 3D toolbar between Images and Paint, with 32x32 rail sizing.
         let tools = test.root.view(&test.cx, ids!(model_ui.left.tools));
-        let image_rect = tools.radio_button(&test.cx, ids!(t_image)).area().rect(&test.cx);
-        let import_btn = tools.button(&test.cx, ids!(t_import));
-        let import_rect = import_btn.area().rect(&test.cx);
-        let paint_rect = tools.radio_button(&test.cx, ids!(t_paint)).area().rect(&test.cx);
-        assert!(tools.widget(&test.cx, ids!(import_tip)).visible());
-        assert!((import_rect.size.x - 32.0).abs() < 0.5 && (import_rect.size.y - 32.0).abs() < 0.5, "got {import_rect:?}");
-        assert!(image_rect.pos.y < import_rect.pos.y && import_rect.pos.y < paint_rect.pos.y, "order: image={image_rect:?} import={import_rect:?} paint={paint_rect:?}");
+        assert!(tools.widget(&test.cx, ids!(t_import)).is_empty(), "Import button removed from vertical toolbar rail");
+        assert!(tools.widget(&test.cx, ids!(import_tip)).is_empty(), "Import tooltip wrapper removed from vertical toolbar rail");
+        assert!(tools.widget(&test.cx, ids!(rail_sep_inspect)).visible(), "Inspect separator shown below modeling tools in Design mode");
 
-        // 3. Clicking t_import emits ShellAction::ImportDialog directly.
-        let pos = import_rect.pos + import_rect.size * 0.5;
-        let mut emitted_import = false;
-        for ev in [
-            Event::MouseDown(MouseDownEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: 1.0 }),
-            Event::MouseUp(MouseUpEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: 1.01 }),
-        ] {
-            let actions = test.cx.capture_actions(|cx| {
-                test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
-            });
-            if !actions.is_empty() {
-                let follow = test.cx.capture_actions(|cx| {
-                    let aev = Event::Actions(actions);
-                    test.root.handle_event(cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
-                });
-                if follow.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::ImportDialog))) {
-                    emitted_import = true;
-                }
-            }
-        }
-        assert!(emitted_import, "clicking t_import emits ShellAction::ImportDialog");
-
-        // 4. Remains visible in Print mode (modeling == false) as well.
+        // 2. Print mode hides both create and inspect separators so no orphan divider sits at the top of the rail.
         test.state.borrow_mut().ui.modeling = false;
         test.draw_sized(dvec2(1100.0, 600.0));
-        assert!(tools.widget(&test.cx, ids!(import_tip)).visible(), "Import stays available in Print mode");
+        assert!(!tools.widget(&test.cx, ids!(rail_sep_create)).visible(), "Create separator hidden in Print mode");
+        assert!(!tools.widget(&test.cx, ids!(rail_sep_inspect)).visible(), "Inspect separator hidden in Print mode");
+
+        // 3. Import Meshes lives in the File application menu and emits ShellAction::ImportDialog.
+        let st = test.state.borrow();
+        let file = crate::ui::menus::file_menu(&st);
+        let item = file.iter().find(|row| row.id == live_id!(file_import)).expect("Import Meshes in File menu");
+        assert_eq!(item.label, "Import Meshes…");
+        assert_eq!(item.shortcut, keymap::shortcut(Key::Import));
+        assert!(matches!(crate::ui::menus::action_for(&st, live_id!(file_import)), Some(ShellAction::ImportDialog)));
     }
 
     #[test]
@@ -13239,7 +13248,8 @@ mod tests {
         for id in [ids!(sketch_tip), ids!(prim_tip), ids!(image_tip), ids!(paint_tip), ids!(sculpt_tip), ids!(force_tip), ids!(array_tip)] {
             assert!(!tv.widget(&test.cx, id).visible(), "modeling/Paint tool {id:?} hidden in Print mode");
         }
-        for id in [ids!(import_tip), ids!(section_tip), ids!(measure_tip)] {
+        assert!(!tv.widget(&test.cx, ids!(rail_sep_inspect)).visible(), "Inspect separator hidden in Print mode");
+        for id in [ids!(section_tip), ids!(measure_tip)] {
             assert!(tv.widget(&test.cx, id).visible(), "shared print/inspect tool {id:?} visible in Print mode");
         }
         assert!(!crate::tools::sketch::editing(&test.state.borrow()), "sketches stay hidden/non-editable in Print Normal");

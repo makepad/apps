@@ -31,7 +31,6 @@ pub(crate) fn file_menu(state: &AppState) -> Vec<MenuItem> {
     let mut items = vec![
         MenuItem::new(live_id!(file_new_plate), "New Plate").key(&keymap::shortcut(Key::New)),
         MenuItem::new(live_id!(file_open), "Open…").key(&keymap::shortcut(Key::Open)),
-        MenuItem::new(live_id!(file_import), "Import…").key(&keymap::shortcut(Key::Import)),
     ];
     // The plates edited last; the plate list has them all with their pictures.
     let rows: Vec<MenuItem> = state.plates.plates.iter().take(10)
@@ -42,6 +41,8 @@ pub(crate) fn file_menu(state: &AppState) -> Vec<MenuItem> {
         MenuItem::new(live_id!(file_plates), "Project Browser…").key(&keymap::shortcut(Key::Plates)),
         MenuItem::new(live_id!(file_save_plate), "Save Plate").key(&keymap::shortcut(Key::Save)),
         MenuItem::new(live_id!(file_save_as), "Save Plate As…").key(&keymap::shortcut(Key::SaveAs)),
+        MenuItem::sep(),
+        MenuItem::new(live_id!(file_import), "Import Meshes…").key(&keymap::shortcut(Key::Import)),
         MenuItem::new(live_id!(file_import_profiles), "Import Profiles…"),
         MenuItem::sep(),
         MenuItem::new(live_id!(file_export_3mf), "Export 3MF").key(&keymap::shortcut(Key::Export3mf)),
@@ -339,6 +340,20 @@ mod tests {
         assert!(matches!(action_for(&state, recent("Cover")), Some(ShellAction::Notice { view: NoticeView::Plate, text }) if text.contains("Open Recent")), "a removed recent plate produces the Open Recent notice");
         assert!(matches!(action_for(&state, example("Hinge")), Some(ShellAction::OpenDemo(id)) if id == "a"), "an example sharing a plate ID opens the named demo after a reorder");
         assert!(matches!(action_for(&state, example("Motor")), Some(ShellAction::Notice { view: NoticeView::Plate, text }) if text.contains("Examples")), "a removed example produces the Examples notice");
+    }
+
+    #[test]
+    fn file_menu_lists_import_meshes_and_emits_import_dialog() {
+        let state = AppState::default();
+        let menu = file_menu(&state);
+        let import_idx = menu.iter().position(|item| item.id == live_id!(file_import)).expect("Import Meshes exists in File menu");
+        let profiles_idx = menu.iter().position(|item| item.id == live_id!(file_import_profiles)).expect("Import Profiles exists in File menu");
+        let item = &menu[import_idx];
+        assert_eq!(item.label, "Import Meshes…");
+        assert_eq!(item.shortcut, keymap::shortcut(Key::Import));
+        assert!(item.enabled);
+        assert_eq!(import_idx + 1, profiles_idx, "Import Meshes sits right above Import Profiles in File menu");
+        assert!(matches!(action_for(&state, live_id!(file_import)), Some(ShellAction::ImportDialog)));
     }
 
     #[test]

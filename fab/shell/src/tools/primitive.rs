@@ -38,6 +38,16 @@ pub enum PrimBoxMode {
     ThreePoint,
 }
 
+impl PrimBoxMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Corner => "Corner",
+            Self::Center => "Center",
+            Self::ThreePoint => "3-Point",
+        }
+    }
+}
+
 /// Creation workflow for radial 3D primitives (Cylinder, Cone, Sphere, Torus, Loft, Sweep, Revolve;
 /// mirrors sketch `CircleMode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -46,6 +56,16 @@ pub enum PrimRadialMode {
     Center,
     TwoPoint,
     ThreePoint,
+}
+
+impl PrimRadialMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Center => "Center",
+            Self::TwoPoint => "2-Point",
+            Self::ThreePoint => "3-Point",
+        }
+    }
 }
 
 /// What geometric property Stage 2 controls after the Stage 1 base footprint is locked.
@@ -375,25 +395,42 @@ pub fn edit(cx: &mut Cx, f: impl FnOnce(&mut PrimitiveDraft)) {
     crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
 }
 
-/// Cycle creation mode for the active primitive (`Space` shortcut):
+/// Cycle creation mode for the active primitive (`Space` or repeated primitive shortcut):
 /// Box: Corner → Center → 3-Point; Radial: Center → 2-Point → 3-Point.
 pub fn cycle_mode(cx: &mut Cx, kind: PrimitiveKind) {
-    edit(cx, |d| {
+    session::with(|s| {
+        let d = &mut s.primitive;
         d.clear_drag();
-        if kind == PrimitiveKind::Box {
+        let mode_label = if kind == PrimitiveKind::Box {
             d.box_mode = match d.box_mode {
                 PrimBoxMode::Corner => PrimBoxMode::Center,
                 PrimBoxMode::Center => PrimBoxMode::ThreePoint,
                 PrimBoxMode::ThreePoint => PrimBoxMode::Corner,
             };
+            d.box_mode.label()
         } else {
             d.radial_mode = match d.radial_mode {
                 PrimRadialMode::Center => PrimRadialMode::TwoPoint,
                 PrimRadialMode::TwoPoint => PrimRadialMode::ThreePoint,
                 PrimRadialMode::ThreePoint => PrimRadialMode::Center,
             };
-        }
+            d.radial_mode.label()
+        };
+        s.hint = format!("{}: {mode_label}", kind.label());
     });
+    crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+}
+
+/// Activate `kind`, or if `kind` is already the active primitive tool, cycle its creation mode
+/// on a fresh key press (`!is_repeat`).
+pub fn activate_or_cycle(cx: &mut Cx, current_tool: Tool, kind: PrimitiveKind, is_repeat: bool) {
+    if current_tool == Tool::Primitive(kind) {
+        if !is_repeat {
+            cycle_mode(cx, kind);
+        }
+        return;
+    }
+    cx.action(ShellAction::SetTool(Tool::Primitive(kind)));
 }
 
 /// Step back one placement stage (`Cmd/Ctrl+Z` / `Backspace`): exits Stage 2 back to Stage 1 base
@@ -2795,6 +2832,37 @@ mod tests {
         }
 
         // Reset modes back to defaults for subsequent tests.
+        session::with(|s| { s.primitive = PrimitiveDraft::default(); });
+    }
+
+    #[test]
+    fn repeated_primitive_shortcut_cycles_creation_modes() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        session::with(|s| { s.primitive = PrimitiveDraft::default(); });
+
+        // First activation from Select sets Tool::Primitive(Box) without advancing mode.
+        let acts = cx.capture_actions(|cx| activate_or_cycle(cx, Tool::Select, PrimitiveKind::Box, false));
+        assert!(acts.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::SetTool(Tool::Primitive(PrimitiveKind::Box))))));
+        assert_eq!(draft().box_mode, PrimBoxMode::Corner);
+
+        // Repeated fresh presses cycle Corner -> Center -> 3-Point -> Corner; key repeats are ignored.
+        activate_or_cycle(&mut cx, Tool::Primitive(PrimitiveKind::Box), PrimitiveKind::Box, true);
+        assert_eq!(draft().box_mode, PrimBoxMode::Corner);
+        activate_or_cycle(&mut cx, Tool::Primitive(PrimitiveKind::Box), PrimitiveKind::Box, false);
+        assert_eq!(draft().box_mode, PrimBoxMode::Center);
+        activate_or_cycle(&mut cx, Tool::Primitive(PrimitiveKind::Box), PrimitiveKind::Box, false);
+        assert_eq!(draft().box_mode, PrimBoxMode::ThreePoint);
+        activate_or_cycle(&mut cx, Tool::Primitive(PrimitiveKind::Box), PrimitiveKind::Box, false);
+        assert_eq!(draft().box_mode, PrimBoxMode::Corner);
+
+        // Radial primitives (Cylinder, Sphere, Cone, Torus) cycle Center -> 2-Point -> 3-Point -> Center.
+        activate_or_cycle(&mut cx, Tool::Primitive(PrimitiveKind::Cylinder), PrimitiveKind::Cylinder, false);
+        assert_eq!(draft().radial_mode, PrimRadialMode::TwoPoint);
+        activate_or_cycle(&mut cx, Tool::Primitive(PrimitiveKind::Sphere), PrimitiveKind::Sphere, false);
+        assert_eq!(draft().radial_mode, PrimRadialMode::ThreePoint);
+        activate_or_cycle(&mut cx, Tool::Primitive(PrimitiveKind::Torus), PrimitiveKind::Torus, false);
+        assert_eq!(draft().radial_mode, PrimRadialMode::Center);
+
         session::with(|s| { s.primitive = PrimitiveDraft::default(); });
     }
 }

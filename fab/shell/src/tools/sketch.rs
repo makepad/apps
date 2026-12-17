@@ -48,6 +48,9 @@ const SAME_POINT: f64 = 0.3;
 /// The widget's arms and ring on screen (points).
 pub const ARM: f64 = 72.0;
 pub const RING: f64 = 52.0;
+/// Drag distance (points) on the sketch gizmo center hub before starting a free move
+/// instead of opening the shared radial gizmo pie menu.
+const SKETCH_CENTER_DRAG_THRESHOLD: f64 = 5.0;
 /// Single-vertex softness handle radial mapping (screen points: 0.0 pointy -> 1.0 smooth -> 2.5 soft).
 pub const VERTEX_SCALE_MIN_PX: f64 = 22.0;
 pub const VERTEX_SCALE_PER_UNIT_PX: f64 = 30.0;
@@ -250,6 +253,24 @@ pub struct SketchDraft {
     pub bridge_op: Option<super::curve_ops::BridgeOp>,
     /// Active interactive Edge Loop Cut mode (`Ctrl+R`): ghosts evenly spaced box-modeling cuts.
     pub edge_loop_op: Option<super::edge_loop::EdgeLoopOp>,
+    /// Pending press on the sketch/vertex gizmo center hub (click -> pie menu, drag -> free move).
+    pub center_press: Option<SketchCenterPress>,
+}
+
+/// Pending left-press on the sketch or vertex gizmo center hub: drags past
+/// `SKETCH_CENTER_DRAG_THRESHOLD` when Move is active start a free move, while a short click
+/// opens the shared radial gizmo pie menu (with the center AI button) at the hub.
+#[derive(Clone, Debug)]
+pub struct SketchCenterPress {
+    pub start: DVec2,
+    pub pivot: DVec2,
+    pub points: bool,
+    pub can_move_free: bool,
+    pub has_extrude: bool,
+    pub plane: [f64; 2],
+    pub per: [DVec2; 3],
+    pub base: Vec<SketchSpline>,
+    pub shift: bool,
 }
 
 /// Geometric anchor & orientation locked when pressing `Tab` during sketch creation so typed
@@ -3925,6 +3946,7 @@ impl Default for SketchDraft {
             offset_op: None,
             bridge_op: None,
             edge_loop_op: None,
+            center_press: None,
         }
     }
 }
@@ -3978,9 +4000,11 @@ pub fn clear_selection(cx: &mut Cx) {
             || d.offset_op.is_some()
             || d.bridge_op.is_some()
             || d.edge_loop_op.is_some()
+            || d.center_press.is_some()
             || d.insert_vertex_mode
             || wall_dim;
         if had {
+            d.center_press = None;
             d.selected.clear();
             d.fills.clear();
             d.selected_regions.clear();
@@ -5923,8 +5947,43 @@ pub fn activate_tool(cx: &mut Cx, shape: Option<ShapeKind>, smooth: bool, text_m
     crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
 }
 
-/// Cycle the active sketch shape's creation method (`Space` while sketching a Circle, Arc,
-/// Rectangle, or Polygon/Triangle).
+/// Activate a sketch drawing tool, or if the same tool is already active, cycle through its
+/// creation-mode sub-options on a fresh key press (`!is_repeat`):
+/// - Circle (`O`): Center → 2-Point → 3-Point → Tangent
+/// - Rectangle (`R`): Corner → Center → 3-Point
+/// - Arc (`A`): 3-Point → Center → Tangent
+/// - Polygon (`Shift+P`): Inscribed → Circumscribed → Edge
+/// - Spiral (`Shift+S`): CCW ↔ CW
+pub fn activate_or_cycle_tool(
+    cx: &mut Cx,
+    current_tool: Tool,
+    shape: Option<ShapeKind>,
+    smooth: bool,
+    text_mode: bool,
+    sides: Option<u32>,
+    is_repeat: bool,
+) {
+    let already_active = current_tool == Tool::Sketch && session::with(|s| {
+        let d = &s.sketch;
+        if text_mode {
+            d.text_mode
+        } else if shape.is_some() {
+            !d.text_mode && d.shape == shape
+        } else {
+            !d.text_mode && d.shape.is_none() && d.smooth == smooth
+        }
+    });
+    if already_active {
+        if !is_repeat {
+            let _ = cycle_shape_mode(cx);
+        }
+        return;
+    }
+    activate_tool(cx, shape, smooth, text_mode, sides);
+}
+
+/// Cycle the active sketch shape's creation method (`Space` or repeated shape shortcut while
+/// sketching a Circle, Arc, Rectangle, Polygon/Triangle, or Spiral).
 pub fn cycle_shape_mode(cx: &mut Cx) -> bool {
     let label = session::with(|s| {
         let d = &mut s.sketch;
@@ -5964,6 +6023,10 @@ pub fn cycle_shape_mode(cx: &mut Cx) -> bool {
                     PolyMode::Edge => PolyMode::Inscribed,
                 };
                 format!("Polygon: {}", d.poly_mode.label())
+            }
+            Some(ShapeKind::Spiral) => {
+                d.spiral_cw = !d.spiral_cw;
+                format!("Spiral: {}", if d.spiral_cw { "CW" } else { "CCW" })
             }
             _ => return None,
         };
@@ -6900,25 +6963,65 @@ fn tangent_handle_at(w: &Widget, pos: DVec2) -> Option<(EditKind, DVec2)> {
     (dist <= tan_reach && dist + 1.0 < d_center).then_some((EditKind::Tangent { out }, tip))
 }
 
+/// Whether a 2D sketch or sketch-vertex transform widget is currently active in Design view
+/// (used by the shared center pie menu to stay open while the sketch selection remains valid).
+pub fn has_widget(state: &AppState) -> bool {
+    if !editing(state) {
+        return false;
+    }
+    let d = draft();
+    if d.selected.is_empty() || d.change.as_ref().is_some_and(|e| e.started && !e.held) {
+        return false;
+    }
+    middle(state, &d, !d.picked_points.is_empty()).is_some()
+}
+
+/// Effective `(move_axes, rotate, scale, extrude)` visibility for the active 2D sketch / vertex
+/// gizmo, guaranteeing at least one applicable mode stays active.
+pub fn sketch_gizmo_modes(state: &AppState, rect: Rect, pane: PaneId, d: &SketchDraft) -> (bool, bool, bool, bool) {
+    let has_extrude = !d.selected.is_empty() && d.picked_points.is_empty() && lift_arrow(state, rect, pane, d).is_some();
+    super::transform::effective_handles(state.ui.gizmo, state.ui.gizmo_handles, has_extrude)
+}
+
+/// The extrusion/height arrow when it should currently be displayed and interactive:
+/// gated by the Extrude pie mode whenever a 2D sketch transform widget is active (unless already
+/// mid-drag), and always shown for 3D extruded solids or composed overlapping regions without a
+/// 2D sketch widget.
+pub fn lift_arrow_shown(state: &AppState, rect: Rect, pane: PaneId, d: &SketchDraft) -> Option<(DVec2, DVec2, f64)> {
+    let arrow = lift_arrow(state, rect, pane, d)?;
+    if !d.selected.is_empty() && d.lift.is_none() {
+        let (_, _, _, show_ex) = sketch_gizmo_modes(state, rect, pane, d);
+        if !show_ex {
+            return None;
+        }
+    }
+    Some(arrow)
+}
+
 /// What of the widget is under `pos`: the change it starts, along which axis.
-fn widget_at(w: &Widget, pos: DVec2) -> Option<(EditKind, Option<Axis>)> {
+/// Honors the active gizmo mode toggles (`sketch_gizmo_modes`), while always keeping single-vertex
+/// Bezier tangent handles and the center hub (for opening the pie menu) interactive.
+fn widget_at(w: &Widget, state: &AppState, rect: Rect, pane: PaneId, d: &SketchDraft, pos: DVec2) -> Option<(EditKind, Option<Axis>)> {
     if let Some((kind, _)) = tangent_handle_at(w, pos) {
         return Some((kind, None));
     }
-    if w.square.is_some_and(|s| (s - pos).length() <= REACH) {
+    let (mv, rt, sc, _) = sketch_gizmo_modes(state, rect, pane, d);
+    if sc && w.square.is_some_and(|s| (s - pos).length() <= REACH) {
         return Some((EditKind::Scale, None));
     }
-    for (i, axis) in [Axis::X, Axis::Y, Axis::Z].into_iter().enumerate() {
-        if let Some(end) = w.arms[i] {
-            if to_segment(pos, w.at + (end - w.at) * 0.2, end) <= REACH * 0.75 {
-                return Some((EditKind::Grab, Some(axis)));
+    if mv {
+        for (i, axis) in [Axis::X, Axis::Y, Axis::Z].into_iter().enumerate() {
+            if let Some(end) = w.arms[i] {
+                if to_segment(pos, w.at + (end - w.at) * 0.2, end) <= REACH * 0.75 {
+                    return Some((EditKind::Grab, Some(axis)));
+                }
             }
         }
     }
     if (pos - w.at).length() <= REACH * 1.4 {
         return Some((EditKind::Grab, None));
     }
-    if to_polyline(pos, &w.ring) <= REACH * 0.75 {
+    if rt && to_polyline(pos, &w.ring) <= REACH * 0.75 {
         return Some((EditKind::Turn, None));
     }
     None
@@ -7707,7 +7810,7 @@ pub fn hover_at(state: &AppState, rect: Rect, pane: PaneId, pos: DVec2, d: &Sket
             return Some(HoverWidget::Twist { twist: tw.twist, at: tw.at });
         }
     }
-    if let Some((_, tip, h)) = lift_arrow(state, rect, pane, d) {
+    if let Some((_, tip, h)) = lift_arrow_shown(state, rect, pane, d) {
         if (tip - pos).length() <= BEVEL_REACH {
             let fresh = lift_target(state, d).is_some_and(|(s, made)| can_chain_extrude(state, d, &s, &made));
             return Some(HoverWidget::Height { height: h, fresh, at: tip });
@@ -7736,13 +7839,18 @@ pub fn hover_at(state: &AppState, rect: Rect, pane: PaneId, pos: DVec2, d: &Sket
             }
         }
         if let Some((k, i)) = point_at(state, rect, pane, pos, d) {
+            if d.picked.as_ref() == Some(&k) && d.picked_points.len() == 1 && d.picked_points[0] == i {
+                if let Some(w) = active_widget {
+                    return Some(HoverWidget::Widget { kind: EditKind::Grab, axis: None, at: w.at, vertex: w.vertex.map(|v| [v.turn, v.scale]) });
+                }
+            }
             let at = find(state, &k)
                 .and_then(|s| s.points.get(i).and_then(|p| screen_on(state, rect, pane, s.plane, *p, s.z)))
                 .unwrap_or(pos);
             return Some(HoverWidget::Vertex { index: i, at });
         }
         if let Some(w) = active_widget {
-            if let Some((kind, axis)) = widget_at(&w, pos) {
+            if let Some((kind, axis)) = widget_at(&w, state, rect, pane, d, pos) {
                 return Some(HoverWidget::Widget { kind, axis, at: pos, vertex: w.vertex.map(|v| [v.turn, v.scale]) });
             }
         }
@@ -7762,7 +7870,7 @@ pub fn extrude_handle_at(state: &AppState, rect: Rect, pane: PaneId, pos: DVec2)
         return false;
     }
     let d = draft();
-    if d.lift.is_some() || d.grip.is_some() || d.offset_op.is_some() || d.bridge_op.is_some() || d.edge_loop_op.is_some() {
+    if d.lift.is_some() || d.grip.is_some() || d.center_press.is_some() || d.offset_op.is_some() || d.bridge_op.is_some() || d.edge_loop_op.is_some() {
         return true;
     }
     if d.change.is_some() || (active(state) && (!d.points.is_empty() || d.anchor.is_some())) {
@@ -7774,9 +7882,9 @@ pub fn extrude_handle_at(state: &AppState, rect: Rect, pane: PaneId, pos: DVec2)
         || bevel_knobs(state, rect, pane, &d).iter().any(|k| (k.at - pos).length() <= BEVEL_REACH)
         || taper_knob(state, rect, pane, &d).is_some_and(|t| (t.at - pos).length() <= TAPER_REACH)
         || twist_knob(state, rect, pane, &d).is_some_and(|tw| (tw.at - pos).length() <= TAPER_REACH || to_polyline(pos, &tw.ring) <= REACH * 0.75)
-        || lift_arrow(state, rect, pane, &d).is_some_and(|(_, tip, _)| (tip - pos).length() <= BEVEL_REACH)
+        || lift_arrow_shown(state, rect, pane, &d).is_some_and(|(_, tip, _)| (tip - pos).length() <= BEVEL_REACH)
         || grip_at(state, rect, pane, pos, &d).is_some()
-        || (!d.selected.is_empty() && (point_at(state, rect, pane, pos, &d).is_some() || widget(state, rect, pane, &d).is_some_and(|w| widget_at(&w, pos).is_some())))
+        || (!d.selected.is_empty() && (point_at(state, rect, pane, pos, &d).is_some() || widget(state, rect, pane, &d).is_some_and(|w| widget_at(&w, state, rect, pane, &d, pos).is_some())))
         || end_shape_at(state, rect, pane, pos, &d).is_some()
 }
 
@@ -7787,6 +7895,7 @@ pub fn handle_busy() -> bool {
             || s.sketch.lift.is_some()
             || s.sketch.grip.is_some()
             || s.sketch.change.is_some()
+            || s.sketch.center_press.is_some()
             || s.sketch.offset_op.as_ref().is_some_and(|o| o.dragging)
             || s.sketch.bridge_op.as_ref().is_some_and(|b| b.dragging_handle.is_some())
             || s.sketch.edge_loop_op.is_some()
@@ -7865,6 +7974,14 @@ pub fn owns_input(state: &AppState, input: &ViewportInput, pane: PaneId) -> bool
             _ => false,
         };
     }
+    if d.center_press.is_some() {
+        return matches!(
+            input.kind,
+            ViewportInputKind::PointerMove { .. }
+                | ViewportInputKind::PointerUp { button: PointerButton::Primary, .. }
+                | ViewportInputKind::PointerDown { button: PointerButton::Secondary, .. }
+        );
+    }
     if let Some(ref op) = d.edge_loop_op {
         return match input.kind {
             ViewportInputKind::PointerDown { button: PointerButton::Middle, pos, .. } => {
@@ -7884,14 +8001,14 @@ pub fn owns_input(state: &AppState, input: &ViewportInput, pane: PaneId) -> bool
                 || lathe_wall_knob(state, input.rect, pane, &d).is_some_and(|lw| (lw.at - pos).length() <= TAPER_REACH)
                 || sheet_thickness_knob(state, input.rect, pane, &d).is_some_and(|sk| (sk.at - pos).length() <= TAPER_REACH)
                 || sheet_fill_knob(state, input.rect, pane, &d).is_some_and(|sf| (sf.at - pos).length() <= TAPER_REACH)
-                || lift_arrow(state, input.rect, pane, &d).is_some_and(|(_, tip, _)| (tip - pos).length() <= BEVEL_REACH)
+                || lift_arrow_shown(state, input.rect, pane, &d).is_some_and(|(_, tip, _)| (tip - pos).length() <= BEVEL_REACH)
                 || taper_knob(state, input.rect, pane, &d).is_some_and(|t| (t.at - pos).length() <= TAPER_REACH)
                 || twist_knob(state, input.rect, pane, &d).is_some_and(|tw| (tw.at - pos).length() <= TAPER_REACH || to_polyline(pos, &tw.ring) <= REACH * 0.75)
                 || bevel_knobs(state, input.rect, pane, &d).iter().any(|k| (k.at - pos).length() <= BEVEL_REACH)
                 || active(state)
                 || grip_at(state, input.rect, pane, pos, &d).is_some()
                 || point_at(state, input.rect, pane, pos, &d).is_some()
-                || widget(state, input.rect, pane, &d).is_some_and(|w| widget_at(&w, pos).is_some())
+                || widget(state, input.rect, pane, &d).is_some_and(|w| widget_at(&w, state, input.rect, pane, &d, pos).is_some())
                 || end_shape_at(state, input.rect, pane, pos, &d).is_some()
                 || segment_at(state, input.rect, pane, pos, input.hit, &arr).is_some()
                 || (!active(state) && region_at(state, input.rect, pane, pos, input.hit, &arr).is_some())
@@ -7928,11 +8045,13 @@ pub fn cancel_active_edit(cx: &mut Cx) -> bool {
             || s.sketch.offset_op.is_some()
             || s.sketch.bridge_op.is_some()
             || s.sketch.edge_loop_op.is_some()
+            || s.sketch.center_press.is_some()
             || s.sketch.sweep_pick.is_some()
             || s.sketch.project_pick
             || s.sketch.slice_pick
             || wall_dim;
         s.sketch.lift = None;
+        s.sketch.center_press = None;
         s.sketch.grip = None;
         s.sketch.offset_op = None;
         s.sketch.bridge_op = None;
@@ -8131,6 +8250,7 @@ pub fn finish(cx: &mut Cx, state: &AppState, apply: bool) {
     }
     edit(cx, |d| {
         d.change = None;
+        d.center_press = None;
         d.snapped = None;
         d.grab_by = None;
         d.hover_close = false;
@@ -8540,6 +8660,63 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                 return None;
             }
             _ => return None,
+        }
+    }
+    // Pending press on the gizmo center hub: drag past threshold (when Move is on) begins free
+    // move; a short click opens the shared radial gizmo pie menu with the center AI button.
+    if let Some(cp) = d.center_press.clone() {
+        match input.kind {
+            ViewportInputKind::PointerMove { pos, mods, buttons, .. } => {
+                if buttons & 1 == 0 {
+                    edit(cx, |d| { d.center_press = None; });
+                    return None;
+                }
+                if cp.can_move_free && (pos - cp.start).length() >= SKETCH_CENTER_DRAG_THRESHOLD {
+                    let promoted = Change {
+                        kind: EditKind::Grab,
+                        points: cp.points,
+                        held: true,
+                        axis: None,
+                        started: true,
+                        from: cp.start,
+                        to: cp.start,
+                        pivot: cp.pivot,
+                        from_plane: cp.plane,
+                        to_plane: cp.plane,
+                        per_mm: cp.per,
+                        base: cp.base,
+                        shift: mods.shift,
+                    };
+                    edit(cx, |d| {
+                        d.center_press = None;
+                        d.grab_by = None;
+                        d.change = Some(promoted);
+                    });
+                    return handle(cx, input, state, pane);
+                }
+                return Some(InputResponse {
+                    cursor: Some(if cp.can_move_free { MouseCursor::Move } else { MouseCursor::Hand }),
+                    ..InputResponse::consumed()
+                });
+            }
+            ViewportInputKind::PointerUp { button: PointerButton::Primary, pos, .. } => {
+                edit(cx, |d| { d.center_press = None; });
+                let limit = if cp.can_move_free { SKETCH_CENTER_DRAG_THRESHOLD } else { 14.0 };
+                if (pos - cp.start).length() < limit {
+                    cx.action(super::transform::GizmoPieRequest {
+                        pane,
+                        at: cp.pivot,
+                        has_extrude: cp.has_extrude,
+                    });
+                }
+                return Some(InputResponse::consumed());
+            }
+            ViewportInputKind::PointerDown { button: PointerButton::Secondary, .. }
+            | ViewportInputKind::KeyDown { key: KeyCode::Escape, .. } => {
+                edit(cx, |d| { d.center_press = None; });
+                return Some(InputResponse::consumed());
+            }
+            _ => return Some(InputResponse::consumed()),
         }
     }
     // a change under way follows the pointer
@@ -9550,7 +9727,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                     return Some(InputResponse { cursor: Some(MouseCursor::Grabbing), ..InputResponse::consumed() });
                 }
             }
-            if let (false, Some((_, tip, _))) = (drawing, lift_arrow(state, input.rect, pane, &d)) {
+            if let (false, Some((_, tip, _))) = (drawing, lift_arrow_shown(state, input.rect, pane, &d)) {
                 if (tip - pos).length() <= BEVEL_REACH {
                     if let Some(batch) = batch_extrude_splines(state, &d) {
                         let to_make = |sp: &SketchSpline| -> SketchMake {
@@ -9762,12 +9939,37 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                     return Some(InputResponse { cursor: Some(MouseCursor::Grabbing), ..InputResponse::consumed() });
                 }
             }
-            // a control point of a selected spline: picked (Shift adds or takes it off), dragged
+            // a control point of a selected spline: picked (Shift adds or takes it off), dragged;
+            // clicking an already-picked single vertex acts as the gizmo center hub (click -> pie,
+            // drag -> free move when Move is active).
             if let (false, Some((k, i))) = (drawing, point_at(state, input.rect, pane, pos, &d)) {
                 let (z, pl) = find(state, &k).map_or((0.0, None), |s| (s.z, s.plane));
                 let plane = on_plane_frame(state, input.rect, pos, pl, z, pane).unwrap_or([0.0; 2]);
                 let per = per_mm_on(state, input.rect, pane, pl, plane, z).unwrap_or([DVec2::default(); 3]);
                 let snapshot = find(state, &k).cloned().into_iter().collect::<Vec<_>>();
+                if !mods.shift && d.picked.as_ref() == Some(&k) && d.picked_points.len() == 1 && d.picked_points[0] == i {
+                    let mv = sketch_gizmo_modes(state, input.rect, pane, &d).0;
+                    let pivot = widget(state, input.rect, pane, &d).map_or(pos, |w| w.at);
+                    edit(cx, |d| {
+                        d.hover_widget = None;
+                        d.grab_by = None;
+                        d.center_press = Some(SketchCenterPress {
+                            start: pos,
+                            pivot,
+                            points: true,
+                            can_move_free: mv,
+                            has_extrude: false,
+                            plane,
+                            per,
+                            base: snapshot,
+                            shift: false,
+                        });
+                    });
+                    return Some(InputResponse {
+                        cursor: Some(if mv { MouseCursor::Move } else { MouseCursor::Hand }),
+                        ..InputResponse::consumed()
+                    });
+                }
                 edit(cx, |d| {
                     d.hover_widget = None;
                     if d.picked.as_ref() != Some(&k) {
@@ -9796,14 +9998,38 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                 return Some(InputResponse { cursor: Some(MouseCursor::Move), ..InputResponse::consumed() });
             }
             // the widget: a drag along an axis, over the plane, about the upright, from the middle
-            // (of the picked points, else of the selected splines)
+            // (of the picked points, else of the selected splines); clicking the center hub opens
+            // the shared radial gizmo pie menu.
             if let (false, Some(w)) = (drawing, widget(state, input.rect, pane, &d)) {
-                if let Some((kind, axis)) = widget_at(&w, pos) {
+                if let Some((kind, axis)) = widget_at(&w, state, input.rect, pane, &d, pos) {
                     let points = !d.picked_points.is_empty();
                     let (c, z, pl) = middle(state, &d, points)?;
                     let plane = on_plane_frame(state, input.rect, pos, pl, z, pane).unwrap_or(c);
                     let per = per_mm_on(state, input.rect, pane, pl, c, z).unwrap_or([DVec2::default(); 3]);
                     let base = base(state, &d);
+                    if kind == EditKind::Grab && axis.is_none() {
+                        let mv = sketch_gizmo_modes(state, input.rect, pane, &d).0;
+                        let has_extrude = !points && lift_arrow(state, input.rect, pane, &d).is_some();
+                        edit(cx, |d| {
+                            d.hover_widget = None;
+                            d.grab_by = None;
+                            d.center_press = Some(SketchCenterPress {
+                                start: pos,
+                                pivot: w.at,
+                                points,
+                                can_move_free: mv,
+                                has_extrude,
+                                plane,
+                                per,
+                                base,
+                                shift: mods.shift,
+                            });
+                        });
+                        return Some(InputResponse {
+                            cursor: Some(if mv { MouseCursor::Move } else { MouseCursor::Hand }),
+                            ..InputResponse::consumed()
+                        });
+                    }
                     let cursor = if points && d.picked_points.len() == 1 {
                         match kind {
                             EditKind::Turn | EditKind::Tangent { .. } => MouseCursor::Grabbing,
@@ -10286,7 +10512,15 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                 } else if h_ins.is_some() {
                     MouseCursor::Crosshair
                 } else {
-                    hw.map_or(MouseCursor::Crosshair, hover_cursor)
+                    hw.map_or(MouseCursor::Crosshair, |w| {
+                        if matches!(w, HoverWidget::Widget { kind: EditKind::Grab, axis: None, .. })
+                            && !sketch_gizmo_modes(state, input.rect, pane, &d).0
+                        {
+                            MouseCursor::Hand
+                        } else {
+                            hover_cursor(w)
+                        }
+                    })
                 };
                 return Some(InputResponse { cursor: Some(cursor), ..Default::default() });
             }
@@ -10303,7 +10537,14 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                 return Some(InputResponse { cursor: Some(MouseCursor::Crosshair), ..Default::default() });
             }
             if let Some(w) = hw {
-                return Some(InputResponse { cursor: Some(hover_cursor(w)), ..Default::default() });
+                let cursor = if matches!(w, HoverWidget::Widget { kind: EditKind::Grab, axis: None, .. })
+                    && !sketch_gizmo_modes(state, input.rect, pane, &d).0
+                {
+                    MouseCursor::Hand
+                } else {
+                    hover_cursor(w)
+                };
+                return Some(InputResponse { cursor: Some(cursor), ..Default::default() });
             }
             if h_seg.is_some() || h_reg.is_some() {
                 return Some(InputResponse { cursor: Some(MouseCursor::Hand), ..Default::default() });
@@ -11243,6 +11484,7 @@ mod tests {
             draft.selected.push(("sketch1".into(), "spline1".into()));
             let fresh = lift_arrow(&state, rect, pane, &draft)
                 .unwrap_or_else(|| panic!("{label}: fresh extrude arrow must appear"));
+            state.ui.gizmo_handles.extrude = true;
             assert!(
                 matches!(hover_at(&state, rect, pane, fresh.1, &draft), Some(HoverWidget::Height { fresh: true, .. })),
                 "{label}: hovering push-up arrow in sketch mode must work"
@@ -11950,6 +12192,8 @@ mod tests {
         assert!(vw.scale_track.is_some(), "vertex widget draws radial pointy-to-soft track");
         let sq = w.square.expect("vertex scale handle");
         let ring_pt = w.ring[18]; // 135 deg: clear of +X/+Y arms and 225 deg scale handle
+        state.ui.gizmo_handles.rotate = true;
+        state.ui.gizmo_handles.scale = true;
         let hov_ring = hover_at(&state, rect, pane, ring_pt, &d).expect("hover ring");
         assert!(matches!(hov_ring, HoverWidget::Widget { kind: EditKind::Turn, vertex: Some(_), .. }));
         assert_eq!(hover_cursor(hov_ring), MouseCursor::Hand);
@@ -12504,6 +12748,7 @@ mod tests {
             };
         });
         let top_draft = draft();
+        state.ui.gizmo_handles.extrude = true;
         let chain_arrow = lift_arrow(&state, rect, pane, &top_draft)
             .expect("converted top spline of a Loft exposes a fresh upward Extrude arrow");
         assert_eq!(chain_arrow.2, 0.0);
@@ -12758,6 +13003,7 @@ mod tests {
 
         // Selecting a projected spline shows an outward lift arrow wired for SketchProjectExtrude!
         state.plate.sketches.push(reseated.clone());
+        state.ui.gizmo_handles.extrude = true;
         session::with(|s| {
             s.sketch = SketchDraft {
                 selected: vec![("sketch1".into(), "spline3".into())],
@@ -13702,6 +13948,7 @@ mod tests {
         state.plate.sketches[0].closed = false;
 
         // 2. Open spline has a bidirectional lift_arrow -> dragging DOWN emits negative-height flat sheet.
+        state.ui.gizmo_handles.extrude = true;
         let (_, tip, _) = lift_arrow(&state, rect, pane, &draft()).expect("open spline shows lift arrow");
         let down = ViewportInput { rect, kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: tip, mods: KeyModifiers::default(), tap_count: 1 }, hit: None };
         assert!(owns_input(&state, &down, pane));
@@ -14080,6 +14327,7 @@ mod tests {
             s.sketch = SketchDraft::default();
             s.sketch.selected = surf_keys.clone();
         });
+        state.ui.gizmo_handles.extrude = true;
         assert_eq!(selected_surface_host(&state, &draft()).as_deref(), Some("box1/box1"));
         let (foot, tip, h0) = lift_arrow(&state, rect, pane, &draft()).expect("4-circle multi-select shows lift arrow");
         assert!(h0.abs() < 1e-6);
@@ -15053,5 +15301,206 @@ mod tests {
         assert!((snapped_sq.center[1] - snapped_sq.size[1] * 0.5 - (-15.0)).abs() < 1e-9);
         let free_sq = gripped_ex(&rect, Grip::Corner(2), [10.5, 24.5], true);
         assert!((free_sq.size[0] - 40.5).abs() < 1e-9 && (free_sq.size[1] - 39.5).abs() < 1e-9, "Shift disables square snap");
+    }
+
+    #[test]
+    fn repeated_shape_shortcuts_cycle_creation_submodes() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        session::with(|s| { s.sketch = SketchDraft::default(); });
+
+        // Circle (O): first press activates Circle in Center mode; repeated presses cycle Center -> 2-Point -> 3-Point -> Tangent -> Center.
+        activate_or_cycle_tool(&mut cx, Tool::Select, Some(ShapeKind::Circle), true, false, None, false);
+        assert_eq!(draft().shape, Some(ShapeKind::Circle));
+        assert_eq!(draft().circle_mode, CircleMode::Center);
+        // Key repeats do not advance the mode.
+        activate_or_cycle_tool(&mut cx, Tool::Sketch, Some(ShapeKind::Circle), true, false, None, true);
+        assert_eq!(draft().circle_mode, CircleMode::Center);
+        activate_or_cycle_tool(&mut cx, Tool::Sketch, Some(ShapeKind::Circle), true, false, None, false);
+        assert_eq!(draft().circle_mode, CircleMode::TwoPoint);
+        activate_or_cycle_tool(&mut cx, Tool::Sketch, Some(ShapeKind::Circle), true, false, None, false);
+        assert_eq!(draft().circle_mode, CircleMode::ThreePoint);
+        activate_or_cycle_tool(&mut cx, Tool::Sketch, Some(ShapeKind::Circle), true, false, None, false);
+        assert_eq!(draft().circle_mode, CircleMode::Tangent);
+        activate_or_cycle_tool(&mut cx, Tool::Sketch, Some(ShapeKind::Circle), true, false, None, false);
+        assert_eq!(draft().circle_mode, CircleMode::Center);
+
+        // Rectangle (R): first press switches to Rect (Corner); repeated presses cycle Corner -> Center -> 3-Point -> Corner.
+        activate_or_cycle_tool(&mut cx, Tool::Sketch, Some(ShapeKind::Rect), true, false, None, false);
+        assert_eq!(draft().shape, Some(ShapeKind::Rect));
+        assert_eq!(draft().rect_mode, RectMode::Corner);
+        activate_or_cycle_tool(&mut cx, Tool::Sketch, Some(ShapeKind::Rect), true, false, None, false);
+        assert_eq!(draft().rect_mode, RectMode::Center);
+        activate_or_cycle_tool(&mut cx, Tool::Sketch, Some(ShapeKind::Rect), true, false, None, false);
+        assert_eq!(draft().rect_mode, RectMode::ThreePoint);
+        activate_or_cycle_tool(&mut cx, Tool::Sketch, Some(ShapeKind::Rect), true, false, None, false);
+        assert_eq!(draft().rect_mode, RectMode::Corner);
+
+        // Arc (A): 3-Point -> Center -> Tangent -> 3-Point.
+        activate_or_cycle_tool(&mut cx, Tool::Sketch, Some(ShapeKind::Arc), true, false, None, false);
+        assert_eq!(draft().arc_mode, ArcMode::ThreePoint);
+        activate_or_cycle_tool(&mut cx, Tool::Sketch, Some(ShapeKind::Arc), true, false, None, false);
+        assert_eq!(draft().arc_mode, ArcMode::Center);
+        activate_or_cycle_tool(&mut cx, Tool::Sketch, Some(ShapeKind::Arc), true, false, None, false);
+        assert_eq!(draft().arc_mode, ArcMode::Tangent);
+
+        // Polygon (Shift+P): Inscribed -> Circumscribed -> Edge, preserving custom sides count.
+        activate_or_cycle_tool(&mut cx, Tool::Sketch, Some(ShapeKind::Polygon), true, false, Some(6), false);
+        session::with(|s| { s.sketch.sides = 8; });
+        activate_or_cycle_tool(&mut cx, Tool::Sketch, Some(ShapeKind::Polygon), true, false, Some(6), false);
+        assert_eq!(draft().poly_mode, PolyMode::Circumscribed);
+        assert_eq!(draft().sides, 8);
+        activate_or_cycle_tool(&mut cx, Tool::Sketch, Some(ShapeKind::Polygon), true, false, Some(6), false);
+        assert_eq!(draft().poly_mode, PolyMode::Edge);
+
+        // Spiral (Shift+S): toggles CCW <-> CW.
+        activate_or_cycle_tool(&mut cx, Tool::Sketch, Some(ShapeKind::Spiral), true, false, None, false);
+        assert!(!draft().spiral_cw);
+        activate_or_cycle_tool(&mut cx, Tool::Sketch, Some(ShapeKind::Spiral), true, false, None, false);
+        assert!(draft().spiral_cw);
+
+        session::with(|s| { s.sketch = SketchDraft::default(); });
+    }
+
+    #[test]
+    fn sketch_gizmo_defaults_to_move_only_and_center_click_opens_pie_menu() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut state = AppState::default();
+        state.ui.enter(Workspace::Design);
+        state.tool = Tool::Select;
+        state.ui.gizmo = GizmoMode::Off;
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(1000.0, 800.0) };
+        let pane = PaneId::PLATE_ZERO;
+
+        let sp = SketchSpline {
+            instance: "sketch1".into(),
+            name: "spline1".into(),
+            points: vec![[-60.0, -50.0], [60.0, -50.0], [60.0, 50.0], [-60.0, 50.0]],
+            z: 0.0,
+            smooth: true,
+            closed: true,
+            handles: Vec::new(),
+            shape: None,
+            text: None,
+            plane: None,
+            project: None,
+        };
+        state.plate.sketches.push(sp.clone());
+        let k = ("sketch1".to_string(), "spline1".to_string());
+        session::with(|s| {
+            s.sketch = SketchDraft::default();
+            s.sketch.selected = vec![k.clone()];
+        });
+        assert!(has_widget(&state), "selected 2D sketch exposes active widget");
+
+        // 1. Default handles show ONLY Move axes (Rotate ring, Scale square, Extrude arrow hidden & unhittable).
+        let d0 = draft();
+        assert_eq!(sketch_gizmo_modes(&state, rect, pane, &d0), (true, false, false, false));
+        let w = widget(&state, rect, pane, &d0).expect("sketch widget");
+        assert!(lift_arrow(&state, rect, pane, &d0).is_some(), "underlying shape is extrudable");
+        assert!(lift_arrow_shown(&state, rect, pane, &d0).is_none(), "extrude arrow stays hidden until enabled via pie");
+        let sq = w.square.expect("scale handle geometry");
+        let ring_pt = w.ring[18];
+        assert!(
+            !matches!(hover_at(&state, rect, pane, sq, &d0), Some(HoverWidget::Widget { kind: EditKind::Scale, .. })),
+            "scale handle is not hittable by default"
+        );
+        assert!(
+            !matches!(hover_at(&state, rect, pane, ring_pt, &d0), Some(HoverWidget::Widget { kind: EditKind::Turn, .. })),
+            "rotate ring is not hittable by default"
+        );
+        let arm_pt = w.arms[0].expect("+X move arm");
+        assert!(
+            matches!(hover_at(&state, rect, pane, arm_pt, &d0), Some(HoverWidget::Widget { kind: EditKind::Grab, axis: Some(Axis::X), .. })),
+            "Move X arm is active by default"
+        );
+        assert!(
+            matches!(hover_at(&state, rect, pane, w.at, &d0), Some(HoverWidget::Widget { kind: EditKind::Grab, axis: None, .. })),
+            "center hub is hoverable"
+        );
+
+        // 2. Short click on center hub emits GizmoPieRequest with has_extrude: true (no free move).
+        let down = ViewportInput { rect, kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: w.at, mods: KeyModifiers::default(), tap_count: 1 }, hit: None };
+        let up = ViewportInput { rect, kind: ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: w.at + dvec2(1.0, -1.0), mods: KeyModifiers::default() }, hit: None };
+        assert!(owns_input(&state, &down, pane));
+        let acts = cx.capture_actions(|cx| {
+            assert!(handle(cx, &down, &state, pane).is_some());
+            assert!(draft().center_press.is_some());
+            assert!(draft().change.is_none());
+            assert!(handle(cx, &up, &state, pane).is_some());
+        });
+        assert!(draft().center_press.is_none());
+        let pie_req = acts
+            .iter()
+            .find_map(|a| a.downcast_ref::<crate::tools::transform::GizmoPieRequest>())
+            .copied()
+            .expect("center click emits GizmoPieRequest");
+        assert_eq!(pie_req.pane, pane);
+        assert!((pie_req.at - w.at).length() < 1e-6);
+        assert!(pie_req.has_extrude, "extrudable 2D sketch includes Extrude in its pie menu");
+
+        // 3. Dragging center hub >= 5 px when Move is ON promotes to free move (no pie request).
+        let mv_drag = ViewportInput { rect, kind: ViewportInputKind::PointerMove { pos: w.at + dvec2(24.0, 12.0), delta: dvec2(24.0, 12.0), buttons: 1, mods: KeyModifiers::default() }, hit: None };
+        let up_drag = ViewportInput { rect, kind: ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: w.at + dvec2(24.0, 12.0), mods: KeyModifiers::default() }, hit: None };
+        let drag_acts = cx.capture_actions(|cx| {
+            assert!(handle(cx, &down, &state, pane).is_some());
+            assert!(handle(cx, &mv_drag, &state, pane).is_some());
+            assert!(draft().center_press.is_none());
+            assert!(matches!(draft().change.as_ref().map(|c| (c.kind, c.axis)), Some((EditKind::Grab, None))));
+            assert!(handle(cx, &up_drag, &state, pane).is_some());
+        });
+        assert!(
+            drag_acts.iter().all(|a| a.downcast_ref::<crate::tools::transform::GizmoPieRequest>().is_none()),
+            "center drag does not open pie menu"
+        );
+        assert!(
+            drag_acts.iter().any(|a| matches!(a.downcast_ref::<PartAction>(), Some(PartAction::SketchSet { .. }))),
+            "center drag commits sketch move"
+        );
+
+        // 4. Soloing Extrude shows the Extrude arrow, hides Move axes, keeps center hub clickable for pie, and blocks free-move drag.
+        state.ui.gizmo_handles = GizmoHandles { move_axes: false, rotate: false, scale: false, extrude: true };
+        let d_ex = draft();
+        assert_eq!(sketch_gizmo_modes(&state, rect, pane, &d_ex), (false, false, false, true));
+        assert!(lift_arrow_shown(&state, rect, pane, &d_ex).is_some(), "Extrude arrow appears when Extrude mode is selected");
+        assert!(hover_at(&state, rect, pane, arm_pt, &d_ex).is_none(), "Move axes hide when Extrude is soloed");
+        let ex_acts = cx.capture_actions(|cx| {
+            assert!(handle(cx, &down, &state, pane).is_some());
+            assert!(handle(cx, &mv_drag, &state, pane).is_some());
+            assert!(draft().change.is_none(), "center drag does not free-move when Move is OFF");
+            assert!(handle(cx, &up, &state, pane).is_some());
+        });
+        assert!(
+            ex_acts.iter().any(|a| a.downcast_ref::<crate::tools::transform::GizmoPieRequest>().is_some()),
+            "center hub stays clickable to reopen pie menu when Move is OFF"
+        );
+
+        // 5. Picking a single vertex: Extrude falls back to Move (`has_extrude = false`), Bezier tangent
+        //    handles stay directly accessible, and clicking the picked vertex emits GizmoPieRequest(has_extrude: false).
+        session::with(|s| {
+            s.sketch.picked = Some(k.clone());
+            s.sketch.picked_points = vec![1];
+        });
+        let d_v = draft();
+        assert_eq!(sketch_gizmo_modes(&state, rect, pane, &d_v), (true, false, false, false), "single vertex falls back to Move when Extrude-only was active");
+        let wv = widget(&state, rect, pane, &d_v).expect("vertex widget");
+        let (_, t_out) = wv.vertex.unwrap().tangents.expect("tangent handle dots");
+        assert!(
+            matches!(hover_at(&state, rect, pane, t_out, &d_v), Some(HoverWidget::Widget { kind: EditKind::Tangent { out: true }, .. })),
+            "Bezier tangent handles stay accessible even when Rotate/Scale are off"
+        );
+        let v_down = ViewportInput { rect, kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: wv.at, mods: KeyModifiers::default(), tap_count: 1 }, hit: None };
+        let v_up = ViewportInput { rect, kind: ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: wv.at, mods: KeyModifiers::default() }, hit: None };
+        let v_acts = cx.capture_actions(|cx| {
+            assert!(handle(cx, &v_down, &state, pane).is_some());
+            assert!(handle(cx, &v_up, &state, pane).is_some());
+        });
+        let v_req = v_acts
+            .iter()
+            .find_map(|a| a.downcast_ref::<crate::tools::transform::GizmoPieRequest>())
+            .copied()
+            .expect("clicking already-picked single vertex opens pie menu");
+        assert!(!v_req.has_extrude, "vertex pie menu omits Extrude");
+
+        session::with(|s| { s.sketch = SketchDraft::default(); });
     }
 }

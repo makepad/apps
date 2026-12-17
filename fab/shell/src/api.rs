@@ -2221,6 +2221,9 @@ pub struct UiState {
     /// controls act. Set as the lead Plate view draws.
     pub part_side_shown: bool,
     pub gizmo: GizmoMode,
+    /// Which handle groups the 3D transform gizmo displays (`FabPartGizmo`). Defaults to Move only;
+    /// clicking the gizmo center reveals a pie menu to toggle Move, Rotate, Scale (and Extrude on faces).
+    pub gizmo_handles: GizmoHandles,
     pub paint_radius: f64,
     pub paint_color: [f32; 3],
     /// The print colour the brush paints in (`None`: a new colour of `paint_color`).
@@ -2445,6 +2448,7 @@ impl Default for UiState {
             marquee: None,
             part_side_w: crate::ui::stage::PART_SIDE_W,
             gizmo: GizmoMode::Off,
+            gizmo_handles: GizmoHandles::default(),
             paint_radius: 3.0,
             paint_color: [0.8, 0.05, 0.05],
             paint_name: None,
@@ -2622,6 +2626,28 @@ pub struct PaintFeature {
 impl PartialEq for PaintFeature {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name && self.volume == other.volume
+    }
+}
+
+/// Which handle groups the 3D transform gizmo (`FabPartGizmo`) displays in Select (`GizmoMode::Off`)
+/// and face-edit (`GizmoMode::Shape`) modes. Defaults to Move only so the 3D gizmo stays uncluttered;
+/// clicking the gizmo center reveals a pie menu to toggle Move, Rotate, Scale (and Extrude on faces).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GizmoHandles {
+    pub move_axes: bool,
+    pub rotate: bool,
+    pub scale: bool,
+    pub extrude: bool,
+}
+
+impl Default for GizmoHandles {
+    fn default() -> Self {
+        Self {
+            move_axes: true,
+            rotate: false,
+            scale: false,
+            extrude: false,
+        }
     }
 }
 

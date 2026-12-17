@@ -54,7 +54,7 @@ pub const COMMANDS: &[(&str, &str, Option<Key>)] = &[
     ("select all", "Select All", Some(Key::SelectAll)),
     ("new plate", "New Plate", Some(Key::New)),
     ("open", "Open…", Some(Key::Open)),
-    ("import", "Import…", Some(Key::Import)),
+    ("import", "Import Meshes…", Some(Key::Import)),
     ("browse plates", "Project Browser…", Some(Key::Plates)),
     ("save plate", "Save Plate", Some(Key::Save)),
     ("save as", "Save Plate As…", Some(Key::SaveAs)),

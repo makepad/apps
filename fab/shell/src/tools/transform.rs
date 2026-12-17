@@ -78,11 +78,81 @@ script_mod! {
         }
     }
 
+    /// Shadowed rounded toggle pill or circular hub for the gizmo center pie menu.
+    mod.draw.DrawGizmoPie = mod.std.set_type_default() do #(DrawGizmoPie::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        active: 0.0
+        hot: 0.0
+        hub: 0.0
+        fade: 1.0
+        dot_x: 14.0
+        badge: vec4(1.0, 1.0, 1.0, 1.0)
+        vertex: fn() {
+            let shadow_offset = vec2(0.0, 3.0)
+            let shadow_radius = 10.0
+            let lo = min(shadow_offset, vec2(0.0, 0.0)) - vec2(shadow_radius, shadow_radius)
+            let hi = max(shadow_offset, vec2(0.0, 0.0)) + vec2(shadow_radius, shadow_radius)
+            let pos = self.rect_pos + lo
+            let size = self.rect_size + hi - lo
+            let clipped = clamp(
+                clamp(self.geom.pos * size + pos, self.draw_clip.xy + lo, self.draw_clip.zw + hi)
+                + self.draw_list.view_shift,
+                self.draw_list.view_clip.xy,
+                self.draw_list.view_clip.zw
+            )
+            self.pos = (clipped - pos) / size
+            self.world = self.draw_list.view_transform * vec4(clipped.x, clipped.y, self.draw_depth + self.draw_call.zbias, 1.0)
+            return self.draw_pass.camera_projection * (self.draw_pass.camera_view * self.world)
+        }
+        pixel: fn() {
+            let shadow_offset = vec2(0.0, 3.0)
+            let shadow_radius = 10.0
+            let lo = min(shadow_offset, vec2(0.0, 0.0)) - vec2(shadow_radius, shadow_radius)
+            let hi = max(shadow_offset, vec2(0.0, 0.0)) + vec2(shadow_radius, shadow_radius)
+            let p = self.pos * (self.rect_size + hi - lo) + lo
+            let radius = self.rect_size.y * 0.5 - 0.5
+            let shade = GaussShadow.rounded_box_shadow(shadow_offset, self.rect_size + shadow_offset, p, shadow_radius * 0.5, radius)
+            let sdf = Sdf2d.viewport(p)
+            sdf.clear(fab.color_float_shadow * shade)
+            if self.hub > 0.5 {
+                let r = self.rect_size.x * 0.5
+                sdf.circle(r, r, r - 1.0)
+                let fill = mix(fab.color_float, fab.color_float_border, self.hot * 0.65)
+                let stroke = mix(fab.color_float_border, fab.color_accent, self.hot)
+                sdf.fill_keep(fill)
+                sdf.stroke(stroke, mix(1.0, 1.5, self.hot))
+                let s = 3.8
+                sdf.box(r - s, r - s, s * 2.0, s * 2.0, 1.4)
+                sdf.stroke(mix(vec4(0.85, 0.88, 0.94, 0.85), vec4(1.0, 1.0, 1.0, 1.0), self.hot), 1.4)
+                return sdf.result * self.fade
+            }
+            sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, radius)
+            let off_fill = mix(fab.color_float, vec4(fab.color_float.xyz + vec3(0.06, 0.06, 0.07), fab.color_float.w), self.hot)
+            let on_fill = mix(fab.color_accent, fab.color_accent_hover, self.hot)
+            let fill = mix(off_fill, on_fill, self.active)
+            let off_stroke = mix(fab.color_float_border, fab.color_accent, self.hot)
+            let on_stroke = mix(fab.color_accent, vec4(1.0, 1.0, 1.0, 0.88), self.hot)
+            let stroke = mix(off_stroke, on_stroke, self.active)
+            sdf.fill_keep(fill)
+            sdf.stroke(stroke, mix(1.0, 1.6, self.hot))
+            let cy = self.rect_size.y * 0.5
+            if self.active > 0.5 {
+                sdf.circle(self.dot_x, cy, 3.4)
+                sdf.fill(vec4(1.0, 1.0, 1.0, 0.96))
+            } else {
+                sdf.circle(self.dot_x, cy, 3.3)
+                sdf.stroke(self.badge, 1.5)
+            }
+            return sdf.result * self.fade
+        }
+    }
+
     mod.widgets.FabPartGizmoBase = #(FabPartGizmo::register_widget(vm))
     mod.widgets.FabPartGizmo = set_type_default() do mod.widgets.FabPartGizmoBase{
         width: Fill
         height: Fill
         draw_prim: mod.draw.DrawGizmoPrim{}
+        draw_pie: mod.draw.DrawGizmoPie{}
         draw_text: mod.draw.DrawText{
             color: #xffffff
             text_style: theme.font_bold{ font_size: fab.font_size_ui }
@@ -108,16 +178,280 @@ pub struct DrawGizmoPrim {
     pub color: Vec4f,
 }
 
-/// Which of the gizmo's handles show: move, turn, scale. Select (the gizmo off) shows them all
-/// at once, as the gizmo of the part a click picks; G, R and S show one each.
-fn groups(mode: GizmoMode) -> (bool, bool, bool) {
+#[derive(Script, ScriptHook, Debug)]
+#[repr(C)]
+pub struct DrawGizmoPie {
+    #[deref]
+    draw_super: DrawQuad,
+    #[live]
+    pub active: f32,
+    #[live]
+    pub hot: f32,
+    #[live]
+    pub hub: f32,
+    #[live]
+    pub fade: f32,
+    #[live]
+    pub dot_x: f32,
+    #[live]
+    pub badge: Vec4f,
+}
+
+/// Effective `(move_axes, rotate, scale, extrude)` visibility for any gizmo target
+/// (3D part, 3D feature, 3D face, 2D sketch, or sketch vertex). Always guarantees at least one
+/// applicable mode stays active (falling back to Move if all applicable modes are off).
+pub(crate) fn effective_handles(mode: GizmoMode, handles: GizmoHandles, has_extrude: bool) -> (bool, bool, bool, bool) {
+    let ex = has_extrude && handles.extrude;
     match mode {
-        GizmoMode::Off => (true, true, true),
-        GizmoMode::Move => (true, false, false),
-        GizmoMode::Rotate => (false, true, false),
-        GizmoMode::Scale => (false, false, true),
-        GizmoMode::Shape | GizmoMode::Paint | GizmoMode::Sculpt | GizmoMode::Force => (false, false, false),
+        GizmoMode::Off | GizmoMode::Shape => {
+            if !handles.move_axes && !handles.rotate && !handles.scale && !ex {
+                (true, false, false, false)
+            } else {
+                (handles.move_axes, handles.rotate, handles.scale, ex)
+            }
+        }
+        GizmoMode::Move => (true, false, false, false),
+        GizmoMode::Rotate => (false, true, false, false),
+        GizmoMode::Scale => (false, false, true, false),
+        GizmoMode::Paint | GizmoMode::Sculpt | GizmoMode::Force => (false, false, false, false),
     }
+}
+
+/// Which of the gizmo's handles show: move, turn, scale.
+fn groups(mode: GizmoMode, handles: GizmoHandles, has_extrude: bool) -> (bool, bool, bool) {
+    let (mv, rt, sc, _) = effective_handles(mode, handles, has_extrude);
+    (mv, rt, sc)
+}
+
+/// Action emitted by the 2D sketch gizmo when its center is clicked to open the shared pie menu.
+#[derive(Clone, Copy, Debug)]
+pub struct GizmoPieRequest {
+    pub pane: PaneId,
+    pub at: DVec2,
+    pub has_extrude: bool,
+}
+
+/// Distance (points) a press on the gizmo center must travel before starting a free move (`MoveFree`)
+/// instead of being treated as a click that opens the gizmo toggle pie menu.
+const CENTER_DRAG_THRESHOLD: f64 = 5.0;
+
+/// Geometry & timing constants for the radial gizmo toggle pie menu.
+const PIE_PILL: DVec2 = DVec2 { x: 84.0, y: 26.0 };
+const PIE_HUB_R: f64 = 13.0;
+const PIE_RADIUS: f64 = 78.0;
+const PIE_DEAD: f64 = 30.0;
+const PIE_OUTER: f64 = PIE_RADIUS + 56.0;
+const PIE_ANIM_SECS: f64 = 0.14;
+
+/// A toggleable handle group offered in the 3D gizmo's center pie menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PieSlice {
+    Move,
+    Rotate,
+    Scale,
+    Extrude,
+}
+
+impl PieSlice {
+    fn all(is_face: bool) -> &'static [PieSlice] {
+        if is_face {
+            &[PieSlice::Move, PieSlice::Rotate, PieSlice::Scale, PieSlice::Extrude]
+        } else {
+            &[PieSlice::Move, PieSlice::Rotate, PieSlice::Scale]
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            PieSlice::Move => "Move",
+            PieSlice::Rotate => "Rotate",
+            PieSlice::Scale => "Scale",
+            PieSlice::Extrude => "Extrude",
+        }
+    }
+
+    /// Unit screen direction from the pie center (North = Move, East = Rotate, West = Scale, South = Extrude).
+    fn dir(self) -> DVec2 {
+        match self {
+            PieSlice::Move => dvec2(0.0, -1.0),
+            PieSlice::Rotate => dvec2(1.0, 0.0),
+            PieSlice::Scale => dvec2(-1.0, 0.0),
+            PieSlice::Extrude => dvec2(0.0, 1.0),
+        }
+    }
+
+    fn badge(self) -> Vec4f {
+        let c = match self {
+            PieSlice::Move => MOVE_FREE,
+            PieSlice::Rotate => RING,
+            PieSlice::Scale => SCALE,
+            PieSlice::Extrude => EXTRUDE,
+        };
+        vec4(c[0], c[1], c[2], c[3])
+    }
+
+    fn is_on(self, mode: GizmoMode, handles: GizmoHandles, is_face: bool) -> bool {
+        let (mv, rt, sc, ex) = effective_handles(mode, handles, is_face);
+        match self {
+            PieSlice::Move => mv,
+            PieSlice::Rotate => rt,
+            PieSlice::Scale => sc,
+            PieSlice::Extrude => ex,
+        }
+    }
+
+    /// Exclusively switch to this gizmo mode (plain click).
+    fn select_only(self, state: &mut AppState) {
+        if matches!(state.ui.gizmo, GizmoMode::Move | GizmoMode::Rotate | GizmoMode::Scale) {
+            state.ui.gizmo = GizmoMode::Off;
+        }
+        state.ui.gizmo_handles = GizmoHandles {
+            move_axes: self == PieSlice::Move,
+            rotate: self == PieSlice::Rotate,
+            scale: self == PieSlice::Scale,
+            extrude: self == PieSlice::Extrude,
+        };
+    }
+
+    /// Add or remove this gizmo mode alongside currently active modes (Shift+click).
+    fn toggle(self, state: &mut AppState, is_face: bool) {
+        // Seed `gizmo_handles` from the effective visible groups if an explicit single-group mode
+        // was active or if Extrude-only fell back to Move on a whole part/feature.
+        let (mv, rt, sc, ex) = effective_handles(state.ui.gizmo, state.ui.gizmo_handles, is_face);
+        if matches!(state.ui.gizmo, GizmoMode::Move | GizmoMode::Rotate | GizmoMode::Scale) {
+            state.ui.gizmo = GizmoMode::Off;
+        }
+        state.ui.gizmo_handles.move_axes = mv;
+        state.ui.gizmo_handles.rotate = rt;
+        state.ui.gizmo_handles.scale = sc;
+        state.ui.gizmo_handles.extrude = ex;
+        let h = &mut state.ui.gizmo_handles;
+        let active_count = usize::from(h.move_axes)
+            + usize::from(h.rotate)
+            + usize::from(h.scale)
+            + usize::from(is_face && h.extrude);
+        let slot = match self {
+            PieSlice::Move => &mut h.move_axes,
+            PieSlice::Rotate => &mut h.rotate,
+            PieSlice::Scale => &mut h.scale,
+            PieSlice::Extrude => &mut h.extrude,
+        };
+        // Never allow turning off the last remaining active mode.
+        if *slot && active_count <= 1 {
+            return;
+        }
+        *slot = !*slot;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PieHit {
+    Hub,
+    Slice(PieSlice),
+    Outside,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PieOwner {
+    Part3d,
+    Sketch,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GizmoPie {
+    centre: DVec2,
+    has_extrude: bool,
+    owner: PieOwner,
+    hot: PieHit,
+    multi_toggled: bool,
+    opened_at: Option<f64>,
+    progress: f64,
+    frame: NextFrame,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CenterPress {
+    start: DVec2,
+    modifiers: KeyModifiers,
+    can_move_free: bool,
+    is_face: bool,
+}
+
+fn pie_ease_out_back(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    let c1 = 1.45;
+    let c3 = c1 + 1.0;
+    1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
+}
+
+fn clamp_pie_centre(at: DVec2, view: Rect) -> DVec2 {
+    if view.size.x <= 1.0 || view.size.y <= 1.0 {
+        return at;
+    }
+    let rx = PIE_RADIUS + PIE_PILL.x * 0.5 + 8.0;
+    let ry = PIE_RADIUS + PIE_PILL.y * 0.5 + 8.0;
+    let lo = view.pos + dvec2(rx, ry);
+    let hi = view.pos + view.size - dvec2(rx, ry);
+    dvec2(at.x.clamp(lo.x, hi.x.max(lo.x)), at.y.clamp(lo.y, hi.y.max(lo.y)))
+}
+
+fn pie_pill_rect(centre: DVec2, slice: PieSlice, radius: f64) -> Rect {
+    let pos = centre + slice.dir() * radius - PIE_PILL * 0.5;
+    Rect { pos, size: PIE_PILL }
+}
+
+fn pie_hit_at(pie: &GizmoPie, pointer: DVec2) -> PieHit {
+    let d = pointer - pie.centre;
+    let dist = d.length();
+    // Center zone covers the 54x28 AI button (or fallback hub) so hovering it never lights a mode slice.
+    if dist <= PIE_HUB_R + 3.0 || (d.x.abs() <= 29.0 && d.y.abs() <= 16.0) {
+        return PieHit::Hub;
+    }
+    let slices = PieSlice::all(pie.has_extrude);
+    for &slice in slices {
+        let r = pie_pill_rect(pie.centre, slice, PIE_RADIUS);
+        let padded = Rect { pos: r.pos - dvec2(4.0, 4.0), size: r.size + dvec2(8.0, 8.0) };
+        if padded.contains(pointer) {
+            return PieHit::Slice(slice);
+        }
+    }
+    if dist >= PIE_DEAD && dist <= PIE_OUTER {
+        let u = d / dist.max(1e-9);
+        // Aiming within 45° of a slice's compass direction selects that slice.
+        let mut best: Option<(PieSlice, f64)> = None;
+        for &slice in slices {
+            let sd = slice.dir();
+            let dot = u.x * sd.x + u.y * sd.y;
+            if dot >= std::f64::consts::FRAC_1_SQRT_2 {
+                if best.is_none_or(|(_, bd)| dot > bd) {
+                    best = Some((slice, dot));
+                }
+            }
+        }
+        if let Some((slice, _)) = best {
+            return PieHit::Slice(slice);
+        }
+    }
+    PieHit::Outside
+}
+
+thread_local! {
+    static PIE_ANCHOR: std::cell::Cell<Option<(PaneId, DVec2)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the 3D gizmo's center pie menu is currently open on any viewport.
+pub fn pie_active() -> bool {
+    PIE_ANCHOR.with(|c| c.get().is_some())
+}
+
+/// The `(pane, centre)` in window points where the 3D gizmo's pie menu is currently open.
+pub fn pie_anchor() -> Option<(PaneId, DVec2)> {
+    PIE_ANCHOR.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_pie_anchor(anchor: Option<(PaneId, DVec2)>) {
+    PIE_ANCHOR.with(|c| c.set(anchor));
 }
 
 fn is_move(h: Handle) -> bool {
@@ -314,6 +648,8 @@ pub struct FabPartGizmo {
     #[live]
     draw_prim: DrawGizmoPrim,
     #[live]
+    draw_pie: DrawGizmoPie,
+    #[live]
     draw_text: DrawText,
     #[live]
     draw_tag: DrawGizmoPrim,
@@ -328,10 +664,16 @@ pub struct FabPartGizmo {
     #[rust]
     drag: Option<Drag>,
     #[rust]
+    center_press: Option<CenterPress>,
+    #[rust]
+    pie: Option<GizmoPie>,
+    #[rust]
     settling: Option<Settling>,
-    /// The mode the shapes were built for.
+    /// The mode and handle visibility the shapes were built for.
     #[rust]
     mode: GizmoMode,
+    #[rust]
+    handles: GizmoHandles,
     /// The drag is a key's (G, R, S): it follows the pointer with no button held.
     #[rust]
     modal: bool,
@@ -1442,12 +1784,20 @@ impl FabPartGizmo {
         if target.feature.as_ref().is_some_and(|f| in_flight(state, f)) {
             return None;
         }
-        // Face picks in Shape mode show Move, Rotate, Scale, and Extrude together.
-        let (mv, rt, sc) = if target.face.is_some() { (true, true, true) } else { groups(state.ui.gizmo) };
+        let is_face = target.face.is_some();
+        let (mv, rt, sc) = groups(state.ui.gizmo, state.ui.gizmo_handles, is_face);
+        let ex = is_face && state.ui.gizmo_handles.extrude;
         let handle = self.shapes.as_ref().and_then(|s| {
-            if let (Some(eb), Some(et)) = (s.extrude_base, s.extrude_tip) {
-                if (p - et).length() < 12.0 || seg_dist(p, eb, et) < 8.0 {
-                    return Some(Handle::Extrude);
+            // The center hub is always hit-tested first so clicking it opens the gizmo pie menu
+            // even if Move is toggled off or an axis is foreshortened.
+            if (p - s.centre).length() < 11.0 {
+                return Some(Handle::MoveFree);
+            }
+            if ex {
+                if let (Some(eb), Some(et)) = (s.extrude_base, s.extrude_tip) {
+                    if (p - et).length() < 12.0 || seg_dist(p, eb, et) < 8.0 {
+                        return Some(Handle::Extrude);
+                    }
                 }
             }
             if sc {
@@ -1457,9 +1807,6 @@ impl FabPartGizmo {
                 }
             }
             if mv {
-                if (p - s.centre).length() < 11.0 {
-                    return Some(Handle::MoveFree);
-                }
                 if let Some(h) = [(s.x_tip, Handle::MoveX), (s.y_tip, Handle::MoveY), (s.z_tip, Handle::MoveZ)].into_iter().find_map(|(tip, h)| tip.filter(|t| seg_dist(p, s.centre, *t) < 7.0).map(|_| h)) {
                     return Some(h);
                 }
@@ -1746,6 +2093,7 @@ impl FabPartGizmo {
         let Some((shapes, _)) = self.build_face_shapes(cx, state, face, drag_offset, drag_extrude) else { return };
         self.shapes = Some(shapes.clone());
         self.mode = state.ui.gizmo;
+        self.handles = state.ui.gizmo_handles;
 
         // Live wireframe preview of the transformed face (plus connecting struts for Extrude / Move).
         if let Some(d) = &drag {
@@ -1782,8 +2130,13 @@ impl FabPartGizmo {
 
         let c = shapes.centre;
         let dragging = drag.as_ref().map(|d| d.handle);
+        let (base_mv, base_rt, base_sc) = groups(state.ui.gizmo, state.ui.gizmo_handles, true);
+        let mv = base_mv || dragging.is_some_and(is_move);
+        let rt = base_rt || dragging.is_some_and(|h| matches!(h, Handle::Turn | Handle::Tilt(_)));
+        let sc = base_sc || dragging.is_some_and(is_scale);
+        let ex = state.ui.gizmo_handles.extrude || dragging == Some(Handle::Extrude);
         // Rotation rings (Turn about N, Tilt about U & V).
-        if dragging.is_none_or(|h| h == Handle::Turn) {
+        if rt && dragging.is_none_or(|h| h == Handle::Turn) {
             let col = self.colour(Handle::Turn, RING);
             for w in shapes.ring.windows(2) {
                 self.line(cx, w[0], w[1], 2.25, col);
@@ -1792,7 +2145,7 @@ impl FabPartGizmo {
         }
         for (k, base) in [AXIS_X, AXIS_Y].into_iter().enumerate() {
             let h = Handle::Tilt(k as u8);
-            if dragging.is_none_or(|d| d == h) && !shapes.tilt[k].is_empty() {
+            if rt && dragging.is_none_or(|d| d == h) && !shapes.tilt[k].is_empty() {
                 let col = self.colour(h, [base[0], base[1], base[2], 0.80]);
                 for w in shapes.tilt[k].windows(2) {
                     self.line(cx, w[0], w[1], 1.85, col);
@@ -1800,7 +2153,7 @@ impl FabPartGizmo {
             }
         }
         // Scale handles (U, V, and uniform corner).
-        if dragging.is_none_or(is_scale) {
+        if sc && dragging.is_none_or(is_scale) {
             for (k, base) in [AXIS_X, AXIS_Y].into_iter().enumerate() {
                 if let Some(t) = shapes.scale_axes[k] {
                     let col = self.colour(Handle::ScaleAxis(k as u8), base);
@@ -1814,8 +2167,8 @@ impl FabPartGizmo {
                 self.dot(cx, h, 7.0, col, true);
             }
         }
-        // Move arrows (local U, V, N) and free-in-plane center square.
-        if dragging.is_none_or(is_move) {
+        // Move arrows (local U, V, N).
+        if mv && dragging.is_none_or(is_move) {
             for (tip, h, base) in [
                 (shapes.x_tip, Handle::MoveX, AXIS_X),
                 (shapes.y_tip, Handle::MoveY, AXIS_Y),
@@ -1826,11 +2179,14 @@ impl FabPartGizmo {
                     self.arrow(cx, c, t, col);
                 }
             }
+        }
+        // Center hub square (always shown when not dragging another handle so clicking opens the pie menu).
+        if dragging.is_none_or(|h| h == Handle::MoveFree) {
             let col = self.colour(Handle::MoveFree, MOVE_FREE);
             self.dot(cx, c, 7.0, col, true);
         }
         // Offset cyan dashed Extrude arrow (never overlaps the blue MoveZ arrow).
-        if dragging.is_none_or(|h| h == Handle::Extrude) {
+        if ex && dragging.is_none_or(|h| h == Handle::Extrude) {
             if let (Some(eb), Some(et)) = (shapes.extrude_base, shapes.extrude_tip) {
                 let col = self.colour(Handle::Extrude, EXTRUDE);
                 self.dashed_arrow(cx, eb, et, col);
@@ -1865,6 +2221,7 @@ impl FabPartGizmo {
                 self.readout(cx, d.pointer + dvec2(0.0, 22.0), "X Y Z axis · click or Enter applies · Esc");
             }
         }
+        self.draw_pie_menu(cx, state);
     }
 
     /// A drag's value by the pointer ([`readout_rect`]).
@@ -1874,6 +2231,7 @@ impl FabPartGizmo {
         self.draw_tag.kind = 2.0;
         let r = readout_rect(pointer, dvec2(tw + 14.0, 22.0), self.area.rect(cx));
         self.draw_tag.draw_abs(cx, r);
+        self.draw_text.color = vec4(1.0, 1.0, 1.0, 1.0);
         self.draw_text.draw_abs(cx, r.pos + dvec2(7.0, 5.0), text);
     }
 
@@ -1904,13 +2262,17 @@ impl FabPartGizmo {
         let Some(shapes) = self.build_shapes(cx, state, origin, origin, size, corners[7], true, Some(&b.axes)) else { return };
         self.shapes = Some(shapes.clone());
         self.mode = state.ui.gizmo;
+        self.handles = state.ui.gizmo_handles;
         if pose.is_some() {
             self.draw_corners(cx, state, &corners);
         }
         let c = shapes.centre;
         let drag = self.drag.clone().filter(|d| d.feature.is_some());
         let dragging = drag.as_ref().map(|d| d.handle);
-        let (mv, rt, sc) = groups(state.ui.gizmo);
+        let (base_mv, base_rt, base_sc) = groups(state.ui.gizmo, state.ui.gizmo_handles, false);
+        let mv = base_mv || dragging.is_some_and(|h| is_move(h) || h == Handle::Ghost);
+        let rt = base_rt || dragging.is_some_and(|h| matches!(h, Handle::Turn | Handle::Tilt(_)));
+        let sc = base_sc || dragging.is_some_and(is_scale);
         if rt && dragging.is_none_or(|h| h == Handle::Turn) {
             let col = self.colour(Handle::Turn, RING);
             for w in shapes.ring.windows(2) {
@@ -1948,6 +2310,8 @@ impl FabPartGizmo {
                     self.arrow(cx, c, t, col);
                 }
             }
+        }
+        if dragging.is_none_or(|h| h == Handle::MoveFree || h == Handle::Ghost) {
             let col = self.colour(Handle::MoveFree, MOVE_FREE);
             self.dot(cx, c, 7.0, col, true);
         }
@@ -1973,13 +2337,248 @@ impl FabPartGizmo {
                 self.readout(cx, d.pointer + dvec2(0.0, 22.0), "X Y Z axis · Shift+X Y Z plane · click or Enter applies · Esc");
             }
         }
+        self.draw_pie_menu(cx, state);
+    }
+
+    /// Open the radial gizmo toggle pie menu around `at` (clamped inside this pane's viewport).
+    fn open_pie(&mut self, cx: &mut Cx, at: DVec2, has_extrude: bool, owner: PieOwner) {
+        let centre = clamp_pie_centre(at, self.area.rect(cx));
+        let frame = cx.new_next_frame();
+        self.pie = Some(GizmoPie {
+            centre,
+            has_extrude,
+            owner,
+            hot: PieHit::Hub,
+            multi_toggled: false,
+            opened_at: None,
+            progress: 0.0,
+            frame,
+        });
+        PIE_ANCHOR.with(|c| c.set(Some((self.pane, centre))));
+        crate::ui::redraw(cx, &[ids!(part_gizmo), ids!(ai_prompt)]);
+    }
+
+    fn pie_valid(&self, state: &AppState) -> bool {
+        match self.pie.map(|p| p.owner) {
+            Some(PieOwner::Part3d) => Self::wanted(state).is_some(),
+            Some(PieOwner::Sketch) => super::sketch::has_widget(state),
+            None => false,
+        }
+    }
+
+    /// Close the gizmo pie menu if open.
+    pub(crate) fn close_pie(&mut self, cx: &mut Cx) {
+        if self.pie.take().is_some() {
+            PIE_ANCHOR.with(|c| c.set(None));
+            crate::ui::redraw(cx, &[ids!(part_gizmo), ids!(ai_prompt)]);
+        }
+    }
+
+    /// Clear any highlighted mode slice while the pointer rests on the center AI button.
+    pub(crate) fn set_pie_hot_hub(&mut self, cx: &mut Cx) {
+        if let Some(pie) = &mut self.pie {
+            if pie.hot != PieHit::Hub {
+                pie.hot = PieHit::Hub;
+                self.area.redraw(cx);
+            }
+        }
+    }
+
+    /// Intercept events while the gizmo pie menu is open (called by `FabStage` before normal view
+    /// event handling, matching `FabViewPie::take_event`).
+    pub(crate) fn take_pie_event(&mut self, cx: &mut Cx, event: &Event, state: &mut AppState) -> bool {
+        if self.pie.is_none() {
+            return false;
+        }
+        if !design_overlay_active(self.visible, state) || !self.pie_valid(state) {
+            self.close_pie(cx);
+            return false;
+        }
+        match event {
+            Event::NextFrame(ne) => {
+                if let Some(pie) = &mut self.pie {
+                    if ne.set.contains(&pie.frame) {
+                        let start = *pie.opened_at.get_or_insert(ne.time);
+                        let t = ((ne.time - start) / PIE_ANIM_SECS).clamp(0.0, 1.0);
+                        pie.progress = t;
+                        if t < 1.0 {
+                            pie.frame = cx.new_next_frame();
+                        }
+                        self.area.redraw(cx);
+                    }
+                }
+                false
+            }
+            Event::MouseMove(e) => {
+                if let Some(pie) = &mut self.pie {
+                    let hit = pie_hit_at(pie, e.abs);
+                    if hit != pie.hot {
+                        pie.hot = hit;
+                        self.area.redraw(cx);
+                    }
+                    if matches!(hit, PieHit::Hub | PieHit::Slice(_)) {
+                        cx.set_cursor(MouseCursor::Hand);
+                    } else {
+                        cx.set_cursor(MouseCursor::Default);
+                    }
+                }
+                e.handled.set(self.area);
+                true
+            }
+            Event::Scroll(e) => {
+                e.handled_x.set(true);
+                e.handled_y.set(true);
+                true
+            }
+            Event::Pinch(_) => true,
+            Event::WindowLostFocus(_) | Event::Pause | Event::Background => {
+                self.close_pie(cx);
+                false
+            }
+            Event::KeyDown(ke) if ke.key_code == KeyCode::Escape => {
+                self.close_pie(cx);
+                true
+            }
+            Event::KeyUp(ke) if ke.key_code == KeyCode::Shift => {
+                if self.pie.is_some_and(|p| p.multi_toggled) {
+                    self.close_pie(cx);
+                }
+                false
+            }
+            Event::MouseDown(e) => {
+                e.handled.set(self.area);
+                let (hit, has_extrude) = self.pie.as_ref().map_or((PieHit::Outside, false), |pie| (pie_hit_at(pie, e.abs), pie.has_extrude));
+                if e.button.is_primary() {
+                    if let PieHit::Slice(slice) = hit {
+                        if e.modifiers.shift {
+                            slice.toggle(state, has_extrude);
+                            if let Some(pie) = &mut self.pie {
+                                pie.multi_toggled = true;
+                            }
+                        } else {
+                            slice.select_only(state);
+                            self.close_pie(cx);
+                        }
+                        crate::ui::redraw(cx, &[ids!(part_gizmo), ids!(viewport), ids!(tool_overlay), ids!(ai_prompt)]);
+                        return true;
+                    }
+                }
+                self.close_pie(cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Draw the radial gizmo toggle pie menu when open (subtle ring + hovered spoke + center hub + toggle pills).
+    fn draw_pie_menu(&mut self, cx: &mut Cx2d, state: &AppState) {
+        let Some(mut pie) = self.pie else { return };
+        let view = self.area.rect(cx);
+        pie.centre = clamp_pie_centre(pie.centre, view);
+        self.pie = Some(pie);
+        PIE_ANCHOR.with(|c| c.set(Some((self.pane, pie.centre))));
+        let has_ai_center = super::ai_prompt::available_for(state);
+
+        let eased = if pie.opened_at.is_none() && pie.progress == 0.0 {
+            1.0
+        } else {
+            pie_ease_out_back(pie.progress)
+        };
+        let scale = 0.40 + 0.60 * eased;
+        let radius = PIE_RADIUS * scale;
+        let fade = if pie.opened_at.is_none() && pie.progress == 0.0 {
+            1.0
+        } else {
+            (pie.progress * 2.2).clamp(0.0, 1.0)
+        } as f32;
+
+        // Subtle radial guide ring around the pie center.
+        let ring_col = [1.0, 1.0, 1.0, 0.14 * fade];
+        let segs = 40;
+        let mut prev = pie.centre + dvec2(radius, 0.0);
+        for i in 1..=segs {
+            let a = i as f64 / segs as f64 * std::f64::consts::TAU;
+            let next = pie.centre + dvec2(radius * a.cos(), radius * a.sin());
+            self.line(cx, prev, next, 1.0, ring_col);
+            prev = next;
+        }
+
+        // Tactile radial spoke from the center button/hub edge toward the hovered slice pill.
+        if let PieHit::Slice(slice) = pie.hot {
+            let dir = slice.dir();
+            let inner = if has_ai_center {
+                if dir.x.abs() > 0.5 { 29.0 } else { 16.0 }
+            } else {
+                PIE_HUB_R + 1.0
+            };
+            let outer = if dir.x.abs() > 0.5 {
+                (radius - PIE_PILL.x * 0.5 - 1.0).max(inner + 1.0)
+            } else {
+                (radius - PIE_PILL.y * 0.5 - 1.0).max(inner + 1.0)
+            };
+            let a = pie.centre + dir * inner;
+            let b = pie.centre + dir * outer;
+            self.line(cx, a, b, 2.0, [0.24, 0.58, 1.0, 0.85 * fade]);
+        }
+
+        // Fallback center hub circle when no AI center button is available for this state.
+        if !has_ai_center {
+            self.draw_pie.hub = 1.0;
+            self.draw_pie.active = 0.0;
+            self.draw_pie.hot = if pie.hot == PieHit::Hub { 1.0 } else { 0.0 };
+            self.draw_pie.fade = fade;
+            self.draw_pie.dot_x = 0.0;
+            self.draw_pie.badge = vec4(1.0, 1.0, 1.0, 1.0);
+            self.draw_pie.draw_abs(cx, Rect {
+                pos: pie.centre - DVec2::all(PIE_HUB_R),
+                size: DVec2::all(PIE_HUB_R * 2.0),
+            });
+        }
+
+        // Toggle pills around the hub (North = Move, East = Rotate, West = Scale, South = Extrude when available).
+        let slices = PieSlice::all(pie.has_extrude);
+        let mut label_draws: Vec<(DVec2, &'static str, Vec4f)> = Vec::with_capacity(slices.len());
+        for &slice in slices {
+            let on = slice.is_on(state.ui.gizmo, state.ui.gizmo_handles, pie.has_extrude);
+            let hot = pie.hot == PieHit::Slice(slice);
+            let rect = pie_pill_rect(pie.centre, slice, radius);
+            let label = slice.label();
+            let tw = self.draw_text.prepare_single_line_run(cx, label).map(|r| r.width_in_lpxs as f64).unwrap_or(40.0);
+            // Optically center `[dot (7px) + gap (7px) + label]` inside the pill.
+            let content_w = 7.0 + 7.0 + tw;
+            let dot_cx = ((rect.size.x - content_w) * 0.5).max(10.0) + 3.5;
+            let text_x = rect.pos.x + dot_cx + 3.5 + 7.0;
+            let text_y = rect.pos.y + (rect.size.y - 12.0) * 0.5;
+
+            self.draw_pie.hub = 0.0;
+            self.draw_pie.active = if on { 1.0 } else { 0.0 };
+            self.draw_pie.hot = if hot { 1.0 } else { 0.0 };
+            self.draw_pie.fade = fade;
+            self.draw_pie.dot_x = dot_cx as f32;
+            self.draw_pie.badge = slice.badge();
+            self.draw_pie.draw_abs(cx, rect);
+
+            let ink = if on {
+                vec4(1.0, 1.0, 1.0, fade)
+            } else if hot {
+                vec4(0.96, 0.98, 1.0, fade)
+            } else {
+                vec4(0.84, 0.87, 0.92, fade)
+            };
+            label_draws.push((dvec2(text_x, text_y), label, ink));
+        }
+        for (pos, label, ink) in label_draws {
+            self.draw_text.color = ink;
+            self.draw_text.draw_abs(cx, pos, label);
+        }
+        self.draw_text.color = vec4(1.0, 1.0, 1.0, 1.0);
     }
 }
 
 impl FabPartGizmo {
-    /// True while a transform gizmo handle is hovered, dragged, or in modal G/R/S mode.
+    /// True while a transform gizmo handle is hovered, dragged, pressed, pie menu open, or in modal G/R/S mode.
     pub(crate) fn is_hovered_or_dragging(&self) -> bool {
-        self.hover.is_some() || self.drag.is_some() || self.modal
+        self.hover.is_some() || self.drag.is_some() || self.center_press.is_some() || self.pie.is_some() || self.modal
     }
 
     /// True if the transform gizmo is active or has a handle directly under `pos`.
@@ -1989,7 +2588,7 @@ impl FabPartGizmo {
 
     pub(crate) fn handle_viewport_input(&mut self, cx: &mut Cx, input: &ViewportInput, state: &AppState) {
         if !design_overlay_active(self.visible, state) { return; }
-        if self.drag.is_some() { return; }
+        if self.drag.is_some() || self.center_press.is_some() || self.pie.is_some() { return; }
         let hover = match input.kind {
             ViewportInputKind::PointerMove { pos, buttons: 0, .. } => {
                 if super::array::active() || super::sketch::handle_busy() || super::sketch::extrude_handle_at(state, input.rect, self.pane, pos) || super::merge::handle_busy() || super::merge::handle_at(state, input.rect, self.pane, pos) {
@@ -2015,7 +2614,12 @@ impl WidgetNode for FabPartGizmo {
     fn area(&self) -> Area { self.draw_prim.area() }
     fn redraw(&mut self, cx: &mut Cx) { self.area.redraw(cx); }
     fn layer_areas(&self) -> Vec<(&'static str, Area)> {
-        vec![("draw_prim", self.draw_prim.area()), ("draw_text", self.draw_text.area()), ("draw_tag", self.draw_tag.area())]
+        vec![
+            ("draw_prim", self.draw_prim.area()),
+            ("draw_pie", self.draw_pie.area()),
+            ("draw_text", self.draw_text.area()),
+            ("draw_tag", self.draw_tag.area()),
+        ]
     }
 
     fn visible(&self) -> bool { self.visible }
@@ -2031,6 +2635,8 @@ impl WidgetNode for FabPartGizmo {
             if let Some(drag) = self.drag.take().filter(|d| d.sent.is_some()) {
                 cx.action(ParamAction::Cancel { object: drag.object });
             }
+            self.center_press = None;
+            self.close_pie(cx);
             self.settling = None;
             self.shapes = None;
             self.hover = None;
@@ -2056,13 +2662,16 @@ impl Widget for FabPartGizmo {
             makepad_platform::a11y::set_string(&mut node.name, name);
             out.push((key, None, node));
         };
-        let (mv, rt, sc) = if s.is_face { (true, true, true) } else { groups(self.mode) };
+        let (mv, rt, sc) = groups(self.mode, self.handles, s.is_face);
+        let ex = s.is_face && self.handles.extrude;
         {
-            if let Some(et) = s.extrude_tip {
-                push(10, "Extrude face", et, 8.0);
+            if ex {
+                if let Some(et) = s.extrude_tip {
+                    push(10, "Extrude face", et, 8.0);
+                }
             }
+            push(1, if mv { "Move freely" } else { "Gizmo options" }, s.centre, 8.0);
             if mv {
-                push(1, "Move freely", s.centre, 8.0);
                 if let Some(t) = s.x_tip {
                     push(2, "Move along X", s.centre + (t - s.centre) * 0.7, 6.0);
                 }
@@ -2088,37 +2697,65 @@ impl Widget for FabPartGizmo {
                     }
                 }
             }
+            if let Some(pie) = &self.pie {
+                for (idx, &slice) in PieSlice::all(pie.has_extrude).iter().enumerate() {
+                    let rect = pie_pill_rect(pie.centre, slice, PIE_RADIUS);
+                    let mut node = a11y_tree::Node {
+                        role: a11y_tree::Role::Button,
+                        bounds: makepad_platform::a11y::semantic_rect(rect),
+                        ..Default::default()
+                    };
+                    makepad_platform::a11y::set_string(&mut node.name, slice.label());
+                    out.push((20 + idx as u64, None, node));
+                }
+            }
         }
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         let Some(state) = scope.data.get_mut::<AppState>() else { return };
-        if !design_overlay_active(self.visible, state) { return; }
+        if !design_overlay_active(self.visible, state) {
+            self.center_press = None;
+            self.close_pie(cx);
+            return;
+        }
         if let Event::MouseMove(e) = event {
             if self.area.rect(cx).contains(e.abs) {
                 self.last_mouse = Some(e.abs);
             }
         }
         let target = Self::wanted(state);
+        // Handle requests from the 2D sketch gizmo center to open the shared pie menu.
+        if let Event::Actions(actions) = event {
+            for req in actions.iter().filter_map(|a| a.downcast_ref::<GizmoPieRequest>()).copied().collect::<Vec<_>>() {
+                if req.pane == self.pane {
+                    self.open_pie(cx, req.at, req.has_extrude, PieOwner::Sketch);
+                }
+            }
+        }
         // a key's change: started, kept to an axis or a plane, applied or put back
         let mut keyed: Option<Step> = None;
         if let Event::Actions(actions) = event {
             for m in actions.iter().filter_map(|a| a.downcast_ref::<GizmoModal>()).copied().collect::<Vec<_>>() {
                 if let Some(step) = self.modal_key(cx, state, target.as_ref(), m) {
+                    self.close_pie(cx);
                     keyed = Some(step);
                 }
             }
         }
-        if target.is_none() && self.drag.is_none() {
+        if target.is_none() && self.drag.is_none() && self.center_press.is_none() {
             self.hover = None;
+            if !self.pie_valid(state) {
+                self.close_pie(cx);
+            }
             return;
         }
         if let Some(step) = keyed.or_else(|| self.modal_event(cx, event)) {
             self.step(cx, state, target, step);
             return;
         }
-        // Hover stays the view's; only a drag of ours follows the pointer.
-        if matches!(event, Event::MouseMove(_)) && self.drag.is_none() {
+        // Hover stays the view's; only a drag or center press of ours follows the pointer.
+        if matches!(event, Event::MouseMove(_)) && self.drag.is_none() && self.center_press.is_none() {
             return;
         }
         // A plain left press on a handle is ours; any other press (the other buttons, Cmd/Ctrl's
@@ -2137,6 +2774,7 @@ impl Widget for FabPartGizmo {
         }
         if let Event::TouchUpdate(e) = event {
             if self.drag.is_none()
+                && self.center_press.is_none()
                 && (!e.touches.iter().any(|t| self.handle_at(cx, state, t.abs).is_some())
                     || e.touches.iter().any(|t| super::array::handle_at(state, self.area.rect(cx), self.pane, t.abs) || super::sketch::extrude_handle_at(state, self.area.rect(cx), self.pane, t.abs) || super::merge::handle_at(state, self.area.rect(cx), self.pane, t.abs)))
             {
@@ -2250,10 +2888,47 @@ impl FabPartGizmo {
             self.modal = false;
             MODAL.store(false, std::sync::atomic::Ordering::Relaxed);
         }
+        // Pending center press: drag past threshold begins `Handle::MoveFree` (when Move is on),
+        // while a clean release within threshold opens the gizmo toggle pie menu.
+        if let Some(cp) = self.center_press {
+            match step {
+                Step::Move(fe) => {
+                    if cp.can_move_free && (fe.abs - cp.start).length() >= CENTER_DRAG_THRESHOLD {
+                        self.center_press = None;
+                        let start_ev = Ev { abs: cp.start, modifiers: cp.modifiers, cancelled: false, forced: Some(Handle::MoveFree) };
+                        self.step(cx, state, target.clone(), Step::Down(start_ev));
+                        self.step(cx, state, target, Step::Move(fe));
+                    }
+                    return;
+                }
+                Step::Up(fe) => {
+                    self.center_press = None;
+                    let limit = if cp.can_move_free { CENTER_DRAG_THRESHOLD } else { 14.0 };
+                    if !fe.cancelled && (fe.abs - cp.start).length() < limit {
+                        let centre = self.shapes.as_ref().map_or(fe.abs, |s| s.centre);
+                        self.open_pie(cx, centre, cp.is_face, PieOwner::Part3d);
+                    }
+                    return;
+                }
+                Step::Down(_) => {
+                    self.center_press = None;
+                }
+            }
+        }
         match step {
             Step::Down(fe) => {
                 let Some(handle) = fe.forced.or_else(|| self.handle_at(cx, state, fe.abs)) else { return };
                 let Some(Target { part: i, feature, face }) = target else { return };
+                if handle == Handle::MoveFree && fe.forced.is_none() {
+                    let (mv, _, _) = groups(state.ui.gizmo, state.ui.gizmo_handles, face.is_some());
+                    self.center_press = Some(CenterPress {
+                        start: fe.abs,
+                        modifiers: fe.modifiers,
+                        can_move_free: mv,
+                        is_face: face.is_some(),
+                    });
+                    return;
+                }
                 let Some(rest) = state.plate.parts.get(i) else { return };
                 let centre = self.shapes.as_ref().map_or(fe.abs, |s| s.centre);
                 let along = match (handle, &self.shapes) {
@@ -2962,7 +3637,14 @@ impl FabPartGizmo {
         if !design_overlay_active(self.visible, state) { return DrawStep::done(); }
         let rect = cx.walk_turtle(walk);
         cx.add_rect_area(&mut self.area, rect);
-        let Some(Target { part: i, feature, face }) = Self::wanted(state).or_else(|| self.drag.as_ref().map(|d| Target { part: d.part, feature: d.feature.clone(), face: d.face.clone() })) else { return DrawStep::done() };
+        let Some(Target { part: i, feature, face }) = Self::wanted(state).or_else(|| self.drag.as_ref().map(|d| Target { part: d.part, feature: d.feature.clone(), face: d.face.clone() })) else {
+            if self.pie_valid(state) {
+                self.draw_pie_menu(cx, state);
+            } else {
+                self.close_pie(cx);
+            }
+            return DrawStep::done();
+        };
         if let Some(face) = face {
             let face = self.drag.as_ref().and_then(|d| d.face.clone()).unwrap_or(face);
             self.draw_face(cx, state, &face);
@@ -3011,10 +3693,15 @@ impl FabPartGizmo {
         }
         self.shapes = Some(shapes.clone());
         self.mode = state.ui.gizmo;
+        self.handles = state.ui.gizmo_handles;
         let c = shapes.centre;
-        // (Select shows all three groups; a drag's readout is its own group's)
-        let (mv, rt, sc) = groups(state.ui.gizmo);
+        // Select shows whichever handle groups are toggled on (Move only by default); active modal
+        // drags temporarily reveal their own group so spokes/readouts still draw during G/R/S.
         let dragging = self.drag.as_ref().map(|d| d.handle);
+        let (base_mv, base_rt, base_sc) = groups(state.ui.gizmo, state.ui.gizmo_handles, false);
+        let mv = base_mv || dragging.is_some_and(is_move);
+        let rt = base_rt || dragging.is_some_and(|h| matches!(h, Handle::Turn | Handle::Tilt(_)));
+        let sc = base_sc || dragging.is_some_and(is_scale);
         {
             if mv {
                 if let Some(t) = shapes.x_tip {
@@ -3029,8 +3716,6 @@ impl FabPartGizmo {
                     let col = self.colour(Handle::MoveZ, AXIS_Z);
                     self.arrow(cx, c, t, col);
                 }
-                let col = self.colour(Handle::MoveFree, MOVE_FREE);
-                self.dot(cx, c, 7.0, col, true);
                 if let Some(d) = self.drag.clone().filter(|d| is_move(d.handle)) {
                     // Where it is, as the Part panel's Position reads it.
                     let text = if d.handle == Handle::MoveZ {
@@ -3042,6 +3727,11 @@ impl FabPartGizmo {
                     };
                     self.readout(cx, d.pointer, &text);
                 }
+            }
+            // Center hub square (always shown when not dragging another handle so clicking opens the pie menu).
+            if dragging.is_none_or(|h| h == Handle::MoveFree) {
+                let col = self.colour(Handle::MoveFree, MOVE_FREE);
+                self.dot(cx, c, 7.0, col, true);
             }
             if rt && dragging.is_none_or(|h| h == Handle::Turn) {
                 let col = self.colour(Handle::Turn, RING);
@@ -3106,6 +3796,7 @@ impl FabPartGizmo {
         if let Some(d) = self.drag.clone().filter(|_| self.modal) {
             self.readout(cx, d.pointer + dvec2(0.0, 22.0), "X Y Z axis · Shift+X Y Z plane · click or Enter applies · Esc");
         }
+        self.draw_pie_menu(cx, state);
         DrawStep::done()
     }
 }
@@ -3627,5 +4318,265 @@ mod tests {
         // Blue ring must sit at `tilt_mid` (z = 30 mm), not locked to the floor (z = 0 mm).
         let floor_pt = proj.project(mm_to_world([base[0] + r, base[1], base[2]])).unwrap();
         assert!((ring[0] - floor_pt).length() > 10.0, "blue ring must sit at mid-height, not on the floor");
+    }
+
+    #[test]
+    fn default_3d_gizmo_shows_move_only_and_center_click_pie_toggles_handles() {
+        use crate::ui::shell::tests::PartTest;
+        use std::cell::Cell;
+
+        let mut test = PartTest::new(|vm| {
+            script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabPartGizmo{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.apply_core(&ShellAction::SetTool(Tool::Select));
+            s.view.camera_mut(PaneId::PLATE_ZERO).eye = vec3(0.32, -0.32, 0.28);
+            s.view.camera_mut(PaneId::PLATE_ZERO).target = vec3(0.10, 0.08, 0.02);
+            s.plate.parts.push(PlatePart {
+                object: "box1/box1".into(),
+                script: "box1".into(),
+                name: "box1".into(),
+                element: Some(ElementId(1)),
+                origin: [100.0, 80.0, 0.0],
+                min_mm: [80.0, 60.0, 0.0],
+                max_mm: [120.0, 100.0, 40.0],
+                ..Default::default()
+            });
+            s.apply_core(&ShellAction::SelectOnly(ElementId(1)));
+        }
+        test.draw_sized(dvec2(1000.0, 700.0));
+
+        // 1. By default only Move axes are active; Rotate, Scale, and Extrude are off.
+        {
+            let s = test.state.borrow();
+            assert_eq!(s.ui.gizmo_handles, GizmoHandles { move_axes: true, rotate: false, scale: false, extrude: false });
+            assert_eq!(groups(s.ui.gizmo, s.ui.gizmo_handles, false), (true, false, false));
+            let g = test.root.borrow::<FabPartGizmo>().unwrap();
+            let sh = g.shapes.as_ref().expect("gizmo shapes built");
+            assert_eq!(g.handle_at(&test.cx, &s, sh.centre), Some(Handle::MoveFree));
+            let ring_pt = sh.ring[0];
+            assert_eq!(g.handle_at(&test.cx, &s, ring_pt), None, "Rotate ring not hittable while Rotate is off");
+            let scale_pt = sh.scale.unwrap();
+            assert_eq!(g.handle_at(&test.cx, &s, scale_pt), None, "Scale handle not hittable while Scale is off");
+        }
+
+        // 2. Clicking the center square opens the 3-slice pie menu without nudging the part.
+        let centre = test.root.borrow::<FabPartGizmo>().unwrap().shapes.as_ref().unwrap().centre;
+        let click_center = |test: &mut PartTest, time: f64| {
+            test.cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, WindowId(1, 1)));
+            let down = Event::MouseDown(MouseDownEvent { abs: centre, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Cell::new(Area::Empty), time });
+            {
+                let mut state = test.state.borrow_mut();
+                test.root.handle_event(&mut test.cx, &down, &mut Scope::with_data(&mut *state));
+            }
+            let up = Event::MouseUp(MouseUpEvent { abs: centre + dvec2(1.0, 0.5), button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: time + 0.02 });
+            {
+                let mut state = test.state.borrow_mut();
+                test.root.handle_event(&mut test.cx, &up, &mut Scope::with_data(&mut *state));
+            }
+            test.cx.fingers.first_mouse_button = None;
+        };
+        click_center(&mut test, 1.0);
+        assert!(pie_active(), "center click opens gizmo pie menu");
+        assert!(test.state.borrow().scene_state.nudge_of(Some(ElementId(1))) == POSE_IDENTITY, "center click does not nudge part");
+        let pie_centre = test.root.borrow::<FabPartGizmo>().unwrap().pie.expect("pie open").centre;
+        assert!(!test.root.borrow::<FabPartGizmo>().unwrap().pie.unwrap().has_extrude, "3D part pie has 3 slices (no Extrude)");
+
+        // 3. Plain-clicking Rotate (East) switches exclusively to Rotate and closes the pie.
+        let rotate_pt = pie_centre + PieSlice::Rotate.dir() * PIE_RADIUS;
+        {
+            let mut state = test.state.borrow_mut();
+            let mut g = test.root.borrow_mut::<FabPartGizmo>().unwrap();
+            let down = Event::MouseDown(MouseDownEvent {
+                abs: rotate_pt,
+                button: MouseButton::PRIMARY,
+                window_id: WindowId(1, 1),
+                modifiers: Default::default(),
+                handled: Cell::new(Area::Empty),
+                time: 1.1,
+            });
+            assert!(g.take_pie_event(&mut test.cx, &down, &mut state));
+        }
+        assert!(!pie_active(), "plain click closes the pie");
+        assert_eq!(test.state.borrow().ui.gizmo_handles, GizmoHandles { move_axes: false, rotate: true, scale: false, extrude: false });
+        test.draw_sized(dvec2(1000.0, 700.0));
+        {
+            let s = test.state.borrow();
+            let g = test.root.borrow::<FabPartGizmo>().unwrap();
+            let sh = g.shapes.as_ref().unwrap();
+            assert_eq!(g.handle_at(&test.cx, &s, sh.centre), Some(Handle::MoveFree), "center hub remains clickable when Move is OFF");
+            assert_eq!(g.handle_at(&test.cx, &s, sh.ring[0]), Some(Handle::Turn), "Rotate ring now active & hittable");
+        }
+
+        // 4. Shift+clicking Scale and Move activates multiple modes simultaneously; releasing Shift closes the pie.
+        click_center(&mut test, 2.0);
+        assert!(pie_active());
+        let scale_pt = pie_centre + PieSlice::Scale.dir() * PIE_RADIUS;
+        let move_pt = pie_centre + PieSlice::Move.dir() * PIE_RADIUS;
+        {
+            let mut state = test.state.borrow_mut();
+            let mut g = test.root.borrow_mut::<FabPartGizmo>().unwrap();
+            let shift = KeyModifiers { shift: true, ..Default::default() };
+            assert!(g.take_pie_event(&mut test.cx, &Event::MouseDown(MouseDownEvent { abs: scale_pt, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: shift, handled: Cell::new(Area::Empty), time: 2.1 }), &mut state));
+            assert!(pie_active(), "Shift+click keeps pie open for additional multi-mode toggles");
+            assert!(g.take_pie_event(&mut test.cx, &Event::MouseDown(MouseDownEvent { abs: move_pt, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: shift, handled: Cell::new(Area::Empty), time: 2.2 }), &mut state));
+            assert!(pie_active());
+            g.take_pie_event(&mut test.cx, &Event::KeyUp(KeyEvent { key_code: KeyCode::Shift, is_repeat: false, modifiers: Default::default(), time: 2.3 }), &mut state);
+        }
+        assert!(!pie_active(), "releasing Shift after multi-mode toggles closes the pie");
+        assert_eq!(test.state.borrow().ui.gizmo_handles, GizmoHandles { move_axes: true, rotate: true, scale: true, extrude: false });
+
+        // 5. Plain-clicking Move collapses back from multi-mode to Move only, and Shift+clicking
+        //    the sole active mode refuses to leave zero modes active.
+        click_center(&mut test, 2.5);
+        assert!(pie_active());
+        {
+            let mut state = test.state.borrow_mut();
+            let mut g = test.root.borrow_mut::<FabPartGizmo>().unwrap();
+            assert!(g.take_pie_event(&mut test.cx, &Event::MouseDown(MouseDownEvent { abs: move_pt, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Cell::new(Area::Empty), time: 2.6 }), &mut state));
+        }
+        assert!(!pie_active());
+        assert_eq!(test.state.borrow().ui.gizmo_handles, GizmoHandles { move_axes: true, rotate: false, scale: false, extrude: false });
+
+        click_center(&mut test, 2.7);
+        assert!(pie_active());
+        {
+            let mut state = test.state.borrow_mut();
+            let mut g = test.root.borrow_mut::<FabPartGizmo>().unwrap();
+            let shift = KeyModifiers { shift: true, ..Default::default() };
+            assert!(g.take_pie_event(&mut test.cx, &Event::MouseDown(MouseDownEvent { abs: move_pt, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: shift, handled: Cell::new(Area::Empty), time: 2.75 }), &mut state));
+            g.take_pie_event(&mut test.cx, &Event::KeyUp(KeyEvent { key_code: KeyCode::Shift, is_repeat: false, modifiers: Default::default(), time: 2.8 }), &mut state);
+        }
+        assert!(!pie_active());
+        assert_eq!(
+            test.state.borrow().ui.gizmo_handles,
+            GizmoHandles { move_axes: true, rotate: false, scale: false, extrude: false },
+            "Shift+clicking the only active mode keeps it active so at least one mode is always on"
+        );
+
+        // 6. Dragging the center square >= 5 px when Move is ON still initiates MoveFree drag (not pie menu).
+        test.draw_sized(dvec2(1000.0, 700.0));
+        {
+            test.cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, WindowId(1, 1)));
+            let mut state = test.state.borrow_mut();
+            for ev in [
+                Event::MouseDown(MouseDownEvent { abs: centre, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Cell::new(Area::Empty), time: 3.0 }),
+                Event::MouseMove(MouseMoveEvent { abs: centre + dvec2(24.0, 10.0), window_id: WindowId(1, 1), modifiers: Default::default(), handled: Cell::new(Area::Empty), time: 3.05, lock_delta: DVec2::default() }),
+            ] {
+                test.root.handle_event(&mut test.cx, &ev, &mut Scope::with_data(&mut *state));
+            }
+            let g = test.root.borrow::<FabPartGizmo>().unwrap();
+            assert!(g.drag.as_ref().is_some_and(|d| d.handle == Handle::MoveFree), "dragging center past threshold enters MoveFree");
+            assert!(!pie_active(), "dragging center does not open pie menu");
+        }
+        // Clean up drag.
+        {
+            let mut state = test.state.borrow_mut();
+            let up = Event::MouseUp(MouseUpEvent { abs: centre + dvec2(24.0, 10.0), button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: 3.1 });
+            test.root.handle_event(&mut test.cx, &up, &mut Scope::with_data(&mut *state));
+            test.cx.fingers.first_mouse_button = None;
+        }
+
+        // 7. Face pie exposes 4 slices including Extrude (South): plain click solos Extrude,
+        //    falling back cleanly to Move on whole parts (`is_face = false`), and Escape dismisses.
+        {
+            let mut state = test.state.borrow_mut();
+            let mut g = test.root.borrow_mut::<FabPartGizmo>().unwrap();
+            g.open_pie(&mut test.cx, dvec2(450.0, 350.0), true, PieOwner::Part3d);
+            assert!(g.pie.unwrap().has_extrude);
+            let ex_pt = g.pie.unwrap().centre + PieSlice::Extrude.dir() * PIE_RADIUS;
+            assert!(g.take_pie_event(&mut test.cx, &Event::MouseDown(MouseDownEvent { abs: ex_pt, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Cell::new(Area::Empty), time: 4.0 }), &mut state));
+            assert_eq!(state.ui.gizmo_handles, GizmoHandles { move_axes: false, rotate: false, scale: false, extrude: true });
+            assert_eq!(groups(state.ui.gizmo, state.ui.gizmo_handles, false), (true, false, false), "whole part falls back to Move when only face Extrude was soloed");
+            assert!(!pie_active());
+
+            g.open_pie(&mut test.cx, dvec2(450.0, 350.0), true, PieOwner::Part3d);
+            assert!(g.take_pie_event(&mut test.cx, &Event::KeyDown(KeyEvent { key_code: KeyCode::Escape, is_repeat: false, modifiers: Default::default(), time: 4.1 }), &mut state));
+            assert!(!pie_active(), "Escape closes gizmo pie");
+        }
+    }
+
+    #[test]
+    fn sketch_gizmo_pie_request_opens_shared_pie_and_closes_when_sketch_deselected() {
+        use crate::ui::shell::tests::PartTest;
+        use std::cell::Cell;
+
+        let mut test = PartTest::new(|vm| {
+            script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabPartGizmo{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.tool = Tool::Sketch;
+            s.plate.sketches.push(SketchSpline {
+                instance: "sketch1".into(),
+                name: "circle1".into(),
+                points: vec![[-20.0, -20.0], [20.0, -20.0], [20.0, 20.0], [-20.0, 20.0]],
+                z: 0.0,
+                smooth: false,
+                closed: true,
+                handles: Vec::new(),
+                shape: None,
+                text: None,
+                plane: None,
+                project: None,
+            });
+        }
+        crate::tools::session::with(|s| {
+            s.sketch = crate::tools::sketch::SketchDraft::default();
+            s.sketch.selected.push(("sketch1".into(), "circle1".into()));
+        });
+        test.draw_sized(dvec2(1000.0, 700.0));
+
+        // 1. Receiving GizmoPieRequest from the sketch gizmo center opens the pie with no 3D part selected.
+        let req_at = dvec2(460.0, 340.0);
+        let acts = test.cx.capture_actions(|cx| {
+            cx.action(GizmoPieRequest { pane: PaneId::PLATE_ZERO, at: req_at, has_extrude: true });
+        });
+        {
+            let mut state = test.state.borrow_mut();
+            test.root.handle_event(&mut test.cx, &Event::Actions(acts), &mut Scope::with_data(&mut *state));
+        }
+        assert!(pie_active(), "GizmoPieRequest opens shared pie menu for selected 2D sketch");
+        assert_eq!(pie_anchor(), Some((PaneId::PLATE_ZERO, req_at)));
+        test.draw_sized(dvec2(1000.0, 700.0));
+        assert!(pie_active(), "drawing with no 3D part keeps Sketch pie open while sketch widget is active");
+
+        // 2. Plain click switches exclusively to Extrude; Shift+click adds Rotate; at least 1 stays on.
+        {
+            let mut state = test.state.borrow_mut();
+            let mut g = test.root.borrow_mut::<FabPartGizmo>().unwrap();
+            let ex_pt = g.pie.unwrap().centre + PieSlice::Extrude.dir() * PIE_RADIUS;
+            assert!(g.take_pie_event(&mut test.cx, &Event::MouseDown(MouseDownEvent { abs: ex_pt, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Cell::new(Area::Empty), time: 1.0 }), &mut state));
+            assert_eq!(state.ui.gizmo_handles, GizmoHandles { move_axes: false, rotate: false, scale: false, extrude: true });
+        }
+        assert!(!pie_active(), "plain click switches mode and closes sketch pie");
+
+        // 3. Re-open and Shift+click Rotate to combine Extrude + Rotate, then clear sketch selection -> closes pie.
+        let acts2 = test.cx.capture_actions(|cx| {
+            cx.action(GizmoPieRequest { pane: PaneId::PLATE_ZERO, at: req_at, has_extrude: true });
+        });
+        {
+            let mut state = test.state.borrow_mut();
+            test.root.handle_event(&mut test.cx, &Event::Actions(acts2), &mut Scope::with_data(&mut *state));
+            let mut g = test.root.borrow_mut::<FabPartGizmo>().unwrap();
+            let rot_pt = g.pie.unwrap().centre + PieSlice::Rotate.dir() * PIE_RADIUS;
+            let shift = KeyModifiers { shift: true, ..Default::default() };
+            assert!(g.take_pie_event(&mut test.cx, &Event::MouseDown(MouseDownEvent { abs: rot_pt, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: shift, handled: Cell::new(Area::Empty), time: 2.0 }), &mut state));
+            assert_eq!(state.ui.gizmo_handles, GizmoHandles { move_axes: false, rotate: true, scale: false, extrude: true });
+        }
+        assert!(pie_active(), "Shift+click keeps sketch pie open");
+
+        crate::tools::session::with(|s| { s.sketch = crate::tools::sketch::SketchDraft::default(); });
+        test.draw_sized(dvec2(1000.0, 700.0));
+        assert!(!pie_active(), "deselecting the 2D sketch automatically closes the pie menu");
     }
 }

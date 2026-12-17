@@ -1,10 +1,12 @@
-//! Floating "AI" prompt toolbar anchored beside selected 3D object(s) in Design view.
+//! Floating "AI" prompt button & input hosted at the center of the 3D gizmo pie menu.
 //!
-//! - Collapsed by default into a compact floating `"AI"` icon pill next to the selected object.
-//! - Clicking unfolds the pill into a focused prompt input targeting the selected object(s).
+//! - Hidden by default while working in the 3D viewport (never floats near clicked geometry).
+//! - Appears centered inside the 3D gizmo's radial pie menu when the gizmo center is clicked.
+//! - Clicking the center `"AI"` pill closes the pie menu and unfolds the pill smoothly into a
+//!   focused prompt input right at that center position.
 //! - Pressing Enter folds the pill back immediately, emits [`ShellAction::AiEditSelected`],
 //!   and replaces the spark icon with an animated [`LoadingSpinner`] until the AI update completes,
-//!   then returns to the default `"AI"` icon button look.
+//!   then hides again cleanly.
 
 use crate::api::*;
 use crate::api::PaneId;
@@ -42,11 +44,15 @@ script_mod! {
             cursor: MouseCursor.Default
             show_bg: true
             draw_bg +: {
+                hot: instance(0.0)
                 pixel: fn() {
                     let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                    sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, fab.radius_lg)
-                    sdf.fill_keep(fab.color_float)
-                    sdf.stroke(fab.color_float_border, 1.0)
+                    let r = self.rect_size.y * 0.5 - 0.5
+                    sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, r)
+                    let fill = mix(fab.color_float, vec4(fab.color_float.xyz + vec3(0.06, 0.06, 0.07), fab.color_float.w), self.hot)
+                    let stroke = mix(fab.color_float_border, fab.color_accent, self.hot)
+                    sdf.fill_keep(fill)
+                    sdf.stroke(stroke, mix(1.0, 1.5, self.hot))
                     return sdf.result
                 }
             }
@@ -113,76 +119,131 @@ script_mod! {
     }
 }
 
-/// Selected non-hidden 3D objects that the floating AI prompt applies to (or the active busy
-/// targets while an AI update is still running).
-fn target_parts<'a>(state: &'a AppState) -> Vec<&'a PlatePart> {
+struct AiTarget {
+    object: String,
+    name: String,
+}
+
+/// True when there is at least one valid selected 3D object or 2D sketch target for the center AI button.
+pub(crate) fn available_for(state: &AppState) -> bool {
+    !resolve_targets(state).0.is_empty()
+}
+
+/// Selected non-hidden 3D objects or 2D sketches that the AI prompt applies to (or the active busy
+/// targets while an AI update is still running). Returns `(targets, is_sketch)`.
+fn resolve_targets(state: &AppState) -> (Vec<AiTarget>, bool) {
     if !state.ui.in_mode(PlateMode::Design)
         || state.slice_blocks_edits()
-        || state.tool != Tool::Select
+        || !matches!(state.tool, Tool::Select | Tool::Sketch)
         || matches!(state.ui.gizmo, GizmoMode::Paint | GizmoMode::Sculpt | GizmoMode::Force)
         || state.steps.marker.is_some()
         || crate::ui::test_prints::picked(state).is_some()
     {
-        return Vec::new();
+        return (Vec::new(), false);
     }
-    let mut parts: Vec<&PlatePart> = Vec::new();
+    let collect_sketches = || -> Vec<AiTarget> {
+        let mut out: Vec<AiTarget> = Vec::new();
+        for s in crate::tools::sketch::selected(state) {
+            let object = format!("{}/{}", s.instance, s.name);
+            if !out.iter().any(|q| q.object == object) {
+                out.push(AiTarget { object, name: s.name.clone() });
+            }
+        }
+        out
+    };
+    if state.tool == Tool::Sketch {
+        let sk = collect_sketches();
+        if !sk.is_empty() {
+            return (sk, true);
+        }
+    }
+    let mut parts: Vec<AiTarget> = Vec::new();
     for el in &state.scene_state.selection.set {
         let Some(i) = state.plate.part_of(*el) else { continue };
         let p = &state.plate.parts[i];
         if !p.hidden && !p.insert && !parts.iter().any(|q| q.object == p.object) {
-            parts.push(p);
+            parts.push(AiTarget { object: p.object.clone(), name: p.name.clone() });
         }
     }
     if parts.is_empty() && !state.picks.list.is_empty() {
         for pick in state.picks.list.iter() {
             if let Some(p) = state.plate.parts.iter().find(|p| !p.hidden && !p.insert && p.object == pick.object) {
                 if !parts.iter().any(|q| q.object == p.object) {
-                    parts.push(p);
+                    parts.push(AiTarget { object: p.object.clone(), name: p.name.clone() });
                 }
             }
         }
     }
-    if parts.is_empty() && state.ui.ai_object_busy && !state.ui.ai_object_targets.is_empty() {
+    if !parts.is_empty() {
+        return (parts, false);
+    }
+    let sk = collect_sketches();
+    if !sk.is_empty() {
+        return (sk, true);
+    }
+    if state.ui.ai_object_busy && !state.ui.ai_object_targets.is_empty() {
+        let mut out: Vec<AiTarget> = Vec::new();
+        let mut all_sketches = true;
         for obj in &state.ui.ai_object_targets {
             if let Some(p) = state.plate.parts.iter().find(|p| !p.hidden && p.object == *obj) {
-                if !parts.iter().any(|q| q.object == p.object) {
-                    parts.push(p);
+                all_sketches = false;
+                if !out.iter().any(|q| q.object == p.object) {
+                    out.push(AiTarget { object: p.object.clone(), name: p.name.clone() });
+                }
+            } else if let Some(s) = state.plate.sketches.iter().find(|s| format!("{}/{}", s.instance, s.name) == *obj) {
+                if !out.iter().any(|q| q.object == *obj) {
+                    out.push(AiTarget { object: obj.clone(), name: s.name.clone() });
                 }
             }
         }
+        let is_sketch = all_sketches && !out.is_empty();
+        return (out, is_sketch);
     }
-    parts
+    (Vec::new(), false)
 }
 
-/// Screen-space 2D bounding hull of `parts` in `pane`, using their live posed bounds.
-fn screen_hull(state: &AppState, pane: PaneId, rect: Rect, parts: &[&PlatePart]) -> Option<(DVec2, DVec2)> {
+/// Screen-space 2D bounding hull of selected 3D `parts` or 2D sketches in `pane`.
+fn screen_hull(state: &AppState, pane: PaneId, rect: Rect, targets: &[AiTarget]) -> Option<(DVec2, DVec2)> {
     let proj = ViewProjector::new(*state.view.camera(pane), rect);
     let mut lo = dvec2(f64::MAX, f64::MAX);
     let mut hi = dvec2(f64::MIN, f64::MIN);
     let mut any = false;
-    for part in parts {
-        let p = shown_part(state, part);
-        for bits in 0..8 {
-            let corner = [
-                if bits & 1 == 0 { p.min_mm[0] } else { p.max_mm[0] },
-                if bits & 2 == 0 { p.min_mm[1] } else { p.max_mm[1] },
-                if bits & 4 == 0 { p.min_mm[2] } else { p.max_mm[2] },
-            ];
-            if let Some(sp) = proj.project(mm_to_world(corner)) {
-                lo.x = lo.x.min(sp.x);
-                lo.y = lo.y.min(sp.y);
-                hi.x = hi.x.max(sp.x);
-                hi.y = hi.y.max(sp.y);
-                any = true;
+    for target in targets {
+        if let Some(part) = state.plate.parts.iter().find(|p| p.object == target.object) {
+            let p = shown_part(state, part);
+            for bits in 0..8 {
+                let corner = [
+                    if bits & 1 == 0 { p.min_mm[0] } else { p.max_mm[0] },
+                    if bits & 2 == 0 { p.min_mm[1] } else { p.max_mm[1] },
+                    if bits & 4 == 0 { p.min_mm[2] } else { p.max_mm[2] },
+                ];
+                if let Some(sp) = proj.project(mm_to_world(corner)) {
+                    lo.x = lo.x.min(sp.x);
+                    lo.y = lo.y.min(sp.y);
+                    hi.x = hi.x.max(sp.x);
+                    hi.y = hi.y.max(sp.y);
+                    any = true;
+                }
+            }
+        } else if let Some(sk) = state.plate.sketches.iter().find(|s| format!("{}/{}", s.instance, s.name) == target.object) {
+            for &pt in &sk.points {
+                if let Some(sp) = proj.project(mm_to_world(sk.point_3d(pt, 0.0))) {
+                    lo.x = lo.x.min(sp.x);
+                    lo.y = lo.y.min(sp.y);
+                    hi.x = hi.x.max(sp.x);
+                    hi.y = hi.y.max(sp.y);
+                    any = true;
+                }
             }
         }
     }
     any.then_some((lo, hi))
 }
 
-/// Collapsed ("AI" pill) and unfolded (prompt input) widths in logical points.
+/// Collapsed ("AI" pill) and unfolded (prompt input) dimensions in logical points.
 const COLLAPSED_W: f64 = 54.0;
 const EXPANDED_W: f64 = 264.0;
+const CARD_H: f64 = 28.0;
 /// Underdamped harmonic spring tuned for a smooth unfold/fold with a soft ~6.8% overshoot
 /// and a single clean settle (~0.38 s), frame-rate independent via exact closed-form stepping.
 const SPRING_OMEGA: f64 = 19.5;
@@ -264,39 +325,6 @@ impl FoldSpring {
     }
 }
 
-/// Computes a clamped position for the floating AI toolbar next to `cursor` while avoiding
-/// covering `cursor` itself (so sequential second-clicks and double-clicks stay unobstructed).
-fn place_near_cursor(
-    cursor: DVec2,
-    card_w: f64,
-    est_h: f64,
-    left_min: f64,
-    max_x: f64,
-    top_min: f64,
-    max_y: f64,
-) -> DVec2 {
-    let candidates = [
-        dvec2(cursor.x + 14.0, cursor.y - est_h - 10.0),
-        dvec2(cursor.x + 14.0, cursor.y + 16.0),
-        dvec2(cursor.x - card_w - 14.0, cursor.y - est_h - 10.0),
-        dvec2(cursor.x - card_w - 14.0, cursor.y + 16.0),
-    ];
-    let clamp = |p: DVec2| dvec2(p.x.clamp(left_min, max_x), p.y.clamp(top_min, max_y));
-    let covers_cursor = |p: DVec2| {
-        cursor.x >= p.x - 4.0
-            && cursor.x <= p.x + card_w + 4.0
-            && cursor.y >= p.y - 4.0
-            && cursor.y <= p.y + est_h + 4.0
-    };
-    for c in candidates {
-        let p = clamp(c);
-        if !covers_cursor(p) {
-            return p;
-        }
-    }
-    clamp(candidates[0])
-}
-
 #[derive(Script, ScriptHook, WidgetRef, WidgetRegister)]
 pub struct FabAiPromptFloat {
     #[uid]
@@ -322,15 +350,13 @@ pub struct FabAiPromptFloat {
     #[rust]
     was_hover: bool,
     #[rust]
+    pie_hot: bool,
+    #[rust]
     next_frame: NextFrame,
     #[rust]
     last_targets: Vec<String>,
     #[rust]
-    last_cursor: Option<DVec2>,
-    #[rust]
     anchor: Option<DVec2>,
-    #[rust]
-    last_picks_rev: u64,
 }
 
 impl WidgetNode for FabAiPromptFloat {
@@ -350,12 +376,45 @@ impl WidgetNode for FabAiPromptFloat {
             self.spring.snap(0.0);
             self.next_frame = NextFrame::default();
             self.drawn = None;
+            self.pie_hot = false;
         }
         self.redraw(cx);
     }
 }
 
 impl FabAiPromptFloat {
+    /// True if `pos` lies inside the collapsed AI button centered at `pie_centre`.
+    pub(crate) fn hit_center_pill(&self, pos: DVec2, pie_centre: DVec2, state: &AppState) -> bool {
+        if !design_overlay_active(self.visible, state) || !available_for(state) {
+            return false;
+        }
+        let rect = self.drawn.unwrap_or_else(|| Rect {
+            pos: dvec2(pie_centre.x - COLLAPSED_W * 0.5, pie_centre.y - CARD_H * 0.5),
+            size: dvec2(COLLAPSED_W, CARD_H),
+        });
+        rect.contains(pos)
+    }
+
+    /// Update hover highlight on the AI pill while it sits at the center of the gizmo pie menu.
+    pub(crate) fn set_pie_hover(&mut self, cx: &mut Cx, hot: bool) {
+        if self.pie_hot != hot {
+            self.pie_hot = hot;
+            self.card.draw_bg.set_dyn_instance(cx, live_id!(hot), &[if hot { 1.0 } else { 0.0 }]);
+            self.card.redraw(cx);
+        }
+    }
+
+    /// Unfold the AI prompt directly at `centre` after clicking the center AI button in the gizmo pie.
+    pub(crate) fn open_from_pie(&mut self, cx: &mut Cx, centre: DVec2, state: &AppState) {
+        self.set_pie_hover(cx, false);
+        self.anchor = Some(centre);
+        let (targets, _) = resolve_targets(state);
+        self.last_targets = targets.into_iter().map(|t| t.object).collect();
+        if !state.ui.ai_object_busy && !self.last_targets.is_empty() {
+            self.set_expanded(cx, true);
+        }
+    }
+
     fn set_expanded(&mut self, cx: &mut Cx, on: bool) {
         if self.expanded != on {
             self.expanded = on;
@@ -381,35 +440,6 @@ impl FabAiPromptFloat {
     fn clear_anchor(&mut self) {
         self.anchor = None;
         self.last_targets.clear();
-        self.last_picks_rev = 0;
-    }
-
-    /// Latches the cursor anchor whenever selection or sub-element picks change (never on bare
-    /// mouse movement), ignoring cursor positions outside the clear 3D viewport area (such as the
-    /// Parts sidebar or top tab bar) so outliner clicks fall back to the object's screen hull.
-    fn sync_anchor(&mut self, state: &AppState, objects: &[String], rect: Rect) {
-        let picks_changed = !state.picks.list.is_empty() && state.picks.rev != self.last_picks_rev;
-        let targets_changed = objects != self.last_targets.as_slice();
-        if !targets_changed && !picks_changed && self.anchor.is_some() {
-            return;
-        }
-        let right_margin = if state.ui.part_side_shown || state.ui.parts_side_shown {
-            state.ui.part_side_w.max(240.0) + 8.0
-        } else {
-            0.0
-        };
-        let canvas_cursor = self.last_cursor.filter(|c| {
-            rect.size.x > 0.0
-                && rect.size.y > 0.0
-                && rect.contains(*c)
-                && c.x < rect.pos.x + rect.size.x - right_margin
-                && c.y > rect.pos.y + 36.0
-        });
-        if !self.expanded && !state.ui.ai_object_busy && (targets_changed || picks_changed || self.anchor.is_none()) {
-            self.anchor = canvas_cursor;
-        }
-        self.last_targets = objects.to_vec();
-        self.last_picks_rev = state.picks.rev;
     }
 }
 
@@ -428,14 +458,6 @@ impl Widget for FabAiPromptFloat {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        // Always track pointer position before early returns so clicking an object in an empty
-        // selection already knows the exact cursor location on the next draw frame.
-        match event {
-            Event::MouseMove(e) => self.last_cursor = Some(e.abs),
-            Event::MouseDown(e) => self.last_cursor = Some(e.abs),
-            Event::MouseUp(e) => self.last_cursor = Some(e.abs),
-            _ => {}
-        }
         let Some(state) = scope.data.get::<AppState>() else { return };
         if !design_overlay_active(self.visible, state) {
             if self.expanded || self.spring.active || self.spring.pos != 0.0 {
@@ -443,6 +465,7 @@ impl Widget for FabAiPromptFloat {
                 self.spring.snap(0.0);
                 self.next_frame = NextFrame::default();
             }
+            self.set_pie_hover(cx, false);
             self.clear_anchor();
             return;
         }
@@ -450,13 +473,14 @@ impl Widget for FabAiPromptFloat {
         if busy && self.expanded {
             self.set_expanded(cx, false);
         }
-        let parts = target_parts(state);
-        if parts.is_empty() {
+        let (targets, _) = resolve_targets(state);
+        if targets.is_empty() {
             if self.expanded || self.spring.active || self.spring.pos != 0.0 {
                 self.set_expanded(cx, false);
                 self.spring.snap(0.0);
                 self.next_frame = NextFrame::default();
             }
+            self.set_pie_hover(cx, false);
             self.drawn = None;
             self.clear_anchor();
             return;
@@ -472,11 +496,10 @@ impl Widget for FabAiPromptFloat {
                 self.card.redraw(cx);
             }
         }
-        let objects: Vec<String> = parts.iter().map(|p| p.object.clone()).collect();
+        let objects: Vec<String> = targets.iter().map(|p| p.object.clone()).collect();
         if self.expanded && objects != self.last_targets && !self.last_targets.is_empty() {
             self.set_expanded(cx, false);
         }
-        self.sync_anchor(state, &objects, self.area.rect(cx));
 
         // While unfolded, Escape or clicking outside folds the floating toolbar back.
         if self.expanded {
@@ -493,7 +516,7 @@ impl Widget for FabAiPromptFloat {
             }
         }
 
-        // Only route pointer events inside the floating pill (plus hover-exit & keyboard events when expanded)
+        // Only route pointer events inside the drawn pill (plus hover-exit & keyboard events when expanded)
         // so the rest of the 3D viewport stays completely unobstructed.
         let in_pill = match event {
             Event::MouseDown(e) => self.drawn.is_some_and(|r| r.contains(e.abs)),
@@ -560,7 +583,7 @@ impl Widget for FabAiPromptFloat {
         }
         let rect = cx.walk_turtle(walk);
         cx.add_rect_area(&mut self.area, rect);
-        // Hide during active modal drags so the viewport stays uncluttered mid-gesture.
+        // Hide during active modal drags or other modal tools.
         if super::transform::modal_active()
             || super::sketch::changing()
             || super::merge::dragging()
@@ -568,28 +591,38 @@ impl Widget for FabAiPromptFloat {
         {
             return DrawStep::done();
         }
-        let parts = target_parts(state);
-        if parts.is_empty() {
+        let (targets, is_sketch) = resolve_targets(state);
+        if targets.is_empty() {
             self.clear_anchor();
             return DrawStep::done();
         }
-        let objects: Vec<String> = parts.iter().map(|p| p.object.clone()).collect();
-        self.sync_anchor(state, &objects, rect);
-        let hull = if self.anchor.is_none() {
-            let Some(h) = screen_hull(state, self.pane, rect, &parts) else {
-                return DrawStep::done();
-            };
-            Some(h)
-        } else {
-            None
-        };
         let busy = state.ui.ai_object_busy;
         if busy && self.expanded {
             self.set_expanded(cx, false);
         }
+        let pie_at = super::transform::pie_anchor()
+            .filter(|(p, _)| *p == self.pane)
+            .map(|(_, c)| c);
+        if let Some(c) = pie_at {
+            self.anchor = Some(c);
+            self.last_targets = targets.iter().map(|p| p.object.clone()).collect();
+        }
+        let animating = self.spring.active || self.spring.pos > 0.005;
+        let show = pie_at.is_some() || self.expanded || animating || busy;
+        if !show {
+            self.set_pie_hover(cx, false);
+            self.anchor = None;
+            return DrawStep::done();
+        }
         if (busy || self.spring.active) && self.next_frame == NextFrame::default() {
             self.next_frame = cx.new_next_frame();
         }
+
+        let anchor = match self.anchor {
+            Some(c) => c,
+            None => screen_hull(state, self.pane, rect, &targets)
+                .map_or(rect.pos + rect.size * 0.5, |(lo, hi)| (lo + hi) * 0.5),
+        };
 
         let c = &self.card;
         let show_input = self.spring.pos > 0.10;
@@ -606,15 +639,17 @@ impl Widget for FabAiPromptFloat {
         }
 
         if show_input {
-            let placeholder = if parts.len() == 1 {
-                let name = parts[0].name.trim();
+            let placeholder = if targets.len() == 1 {
+                let name = targets[0].name.trim();
                 if name.is_empty() {
-                    "Update selected object…".to_string()
+                    if is_sketch { "Update selected sketch…".to_string() } else { "Update selected object…".to_string() }
                 } else {
                     format!("Update {name}…")
                 }
+            } else if is_sketch {
+                format!("Update {} selected sketches…", targets.len())
             } else {
-                format!("Update {} selected objects…", parts.len())
+                format!("Update {} selected objects…", targets.len())
             };
             let input = c.text_input(cx, ids!(row.content.prompt_input));
             if input.empty_text() != placeholder {
@@ -627,22 +662,31 @@ impl Widget for FabAiPromptFloat {
         }
 
         let card_w = self.spring.card_width();
-        let est_h = 30.0;
-        let left_min = rect.pos.x + 62.0;
-        let top_min = rect.pos.y + 72.0;
-        let right_margin = if state.ui.part_side_shown || state.ui.parts_side_shown {
-            state.ui.part_side_w.max(240.0) + 16.0
+        let pos = if pie_at.is_some() && !self.expanded && !animating {
+            // Stay dead-center inside the open gizmo pie menu.
+            let lo_x = rect.pos.x + 8.0;
+            let hi_x = (rect.pos.x + rect.size.x - card_w - 8.0).max(lo_x);
+            let lo_y = rect.pos.y + 8.0;
+            let hi_y = (rect.pos.y + rect.size.y - CARD_H - 8.0).max(lo_y);
+            dvec2(
+                (anchor.x - card_w * 0.5).clamp(lo_x, hi_x),
+                (anchor.y - CARD_H * 0.5).clamp(lo_y, hi_y),
+            )
         } else {
-            16.0
-        };
-        let max_x = (rect.pos.x + rect.size.x - card_w - right_margin).max(left_min);
-        let max_y = (rect.pos.y + rect.size.y - est_h - 44.0).max(top_min);
-        let pos = if let Some(cursor) = self.anchor {
-            place_near_cursor(cursor, card_w, est_h, left_min, max_x, top_min, max_y)
-        } else {
-            let (lo, hi) = hull.unwrap();
-            let desired = dvec2(hi.x + 12.0, lo.y - 6.0);
-            dvec2(desired.x.clamp(left_min, max_x), desired.y.clamp(top_min, max_y))
+            // Centered on the gizmo pie center, clamped clear of the left rail and right sidebar.
+            let left_min = rect.pos.x + 62.0;
+            let top_min = rect.pos.y + 72.0;
+            let right_margin = if state.ui.part_side_shown || state.ui.parts_side_shown {
+                state.ui.part_side_w.max(240.0) + 16.0
+            } else {
+                16.0
+            };
+            let max_x = (rect.pos.x + rect.size.x - card_w - right_margin).max(left_min);
+            let max_y = (rect.pos.y + rect.size.y - CARD_H - 44.0).max(top_min);
+            dvec2(
+                (anchor.x - card_w * 0.5).clamp(left_min, max_x),
+                (anchor.y - CARD_H * 0.5).clamp(top_min, max_y),
+            )
         };
 
         let mut card_walk = self.card.walk(cx);
@@ -767,16 +811,26 @@ mod tests {
             s.scene_state.selection.set.insert(el);
         }
         test.draw_sized(dvec2(1280.0, 800.0));
-        let collapsed_w = {
-            let w = test.root.borrow::<FabAiPromptFloat>().unwrap();
-            w.drawn.expect("pill drawn when object selected").size.x
-        };
-        assert!((collapsed_w - COLLAPSED_W).abs() < 1.0, "starts collapsed at ~{COLLAPSED_W}: {collapsed_w}");
+        assert!(
+            test.root.borrow::<FabAiPromptFloat>().unwrap().drawn.is_none(),
+            "AI button stays hidden on plain object selection until gizmo center pie opens"
+        );
 
-        // Expand and step frames: width overshoots EXPANDED_W softly then settles.
+        // Open gizmo pie at (640, 400): collapsed AI pill appears centered in the pie.
+        let pie_centre = dvec2(640.0, 400.0);
+        crate::tools::transform::set_test_pie_anchor(Some((PaneId::PLATE_ZERO, pie_centre)));
+        test.draw_sized(dvec2(1280.0, 800.0));
+        let collapsed_rect = test.root.borrow::<FabAiPromptFloat>().unwrap().drawn.expect("pill drawn at gizmo pie center");
+        assert!((collapsed_rect.size.x - COLLAPSED_W).abs() < 1.0, "starts collapsed at ~{COLLAPSED_W}: {}", collapsed_rect.size.x);
+        let pill_mid = collapsed_rect.pos + collapsed_rect.size * 0.5;
+        assert!((pill_mid - pie_centre).length() < 1.5, "AI pill centers in pie menu: {pill_mid:?} vs {pie_centre:?}");
+
+        // Click AI pill (pie closes, AI prompt unfolds centered on pie_centre) and step frames.
+        crate::tools::transform::set_test_pie_anchor(None);
         {
+            let st = test.state.borrow();
             let mut w = test.root.borrow_mut::<FabAiPromptFloat>().unwrap();
-            w.set_expanded(&mut test.cx, true);
+            w.open_from_pie(&mut test.cx, pie_centre, &st);
         }
         let mut unfold_w = Vec::new();
         let mut t = 1.0;
@@ -794,7 +848,7 @@ mod tests {
         assert!(peak_w > EXPANDED_W + 6.0, "rendered card overshoots softly on unfold: peak={peak_w:.2}");
         assert!((*unfold_w.last().unwrap() - EXPANDED_W).abs() < 0.5, "unfold settles to {EXPANDED_W}: {:?}", unfold_w.last());
 
-        // Fold back and step frames: width dips gently below COLLAPSED_W then settles.
+        // Fold back and step frames: width dips gently below COLLAPSED_W then hides once settled.
         {
             let mut w = test.root.borrow_mut::<FabAiPromptFloat>().unwrap();
             w.set_expanded(&mut test.cx, false);
@@ -804,7 +858,9 @@ mod tests {
             test.step_next_frame(t);
             test.draw_sized(dvec2(1280.0, 800.0));
             let w = test.root.borrow::<FabAiPromptFloat>().unwrap();
-            fold_w.push(w.drawn.expect("pill drawn while folding").size.x);
+            if let Some(r) = w.drawn {
+                fold_w.push(r.size.x);
+            }
             t += 1.0 / 60.0;
             if !w.spring.active {
                 break;
@@ -812,23 +868,13 @@ mod tests {
         }
         let min_w = fold_w.iter().copied().fold(f64::MAX, f64::min);
         assert!(min_w < COLLAPSED_W - 1.5 && min_w >= COLLAPSED_W - 6.5, "rendered card cushions softly on fold: min={min_w:.2}");
-        assert!((*fold_w.last().unwrap() - COLLAPSED_W).abs() < 0.5, "fold settles to {COLLAPSED_W}: {:?}", fold_w.last());
+        test.draw_sized(dvec2(1280.0, 800.0));
+        assert!(test.root.borrow::<FabAiPromptFloat>().unwrap().drawn.is_none(), "hides cleanly once folded and idle");
     }
 
     #[test]
-    fn ai_prompt_anchors_by_cursor_on_selection_and_avoids_covering_cursor() {
+    fn ai_prompt_stays_hidden_until_gizmo_pie_opens_and_centers_in_pie() {
         use crate::ui::shell::tests::PartTest;
-
-        // Edge-flip test: cursor right at top-right corner never gets covered by the pill.
-        let top_right = dvec2(980.0, 76.0);
-        let placed = place_near_cursor(top_right, COLLAPSED_W, 30.0, 62.0, 960.0, 72.0, 720.0);
-        assert!(
-            !(top_right.x >= placed.x - 2.0
-                && top_right.x <= placed.x + COLLAPSED_W + 2.0
-                && top_right.y >= placed.y - 2.0
-                && top_right.y <= placed.y + 30.0 + 2.0),
-            "pill at {placed:?} must not cover cursor {top_right:?}"
-        );
 
         let mut test = PartTest::new(|vm| {
             crate::tools::ai_prompt::script_mod(vm);
@@ -850,56 +896,106 @@ mod tests {
                 max_mm: [20.0, 20.0, 40.0],
                 ..PlatePart::default()
             });
-            s.plate.parts.push(PlatePart {
-                element: Some(ElementId(2)),
-                name: "Box 2".to_string(),
-                object: "box2".to_string(),
-                min_mm: [60.0, -20.0, 0.0],
-                max_mm: [100.0, 20.0, 40.0],
-                ..PlatePart::default()
-            });
+            s.scene_state.selection.set.insert(ElementId(1));
+        }
+
+        // 1. Selecting an object and moving cursor does not float an AI pill near the cursor.
+        crate::tools::transform::set_test_pie_anchor(None);
+        test.draw_sized(dvec2(1280.0, 800.0));
+        assert!(test.root.borrow::<FabAiPromptFloat>().unwrap().drawn.is_none());
+
+        // 2. Opening the gizmo pie menu places the AI pill at its center.
+        let pie_centre = dvec2(420.0, 360.0);
+        crate::tools::transform::set_test_pie_anchor(Some((PaneId::PLATE_ZERO, pie_centre)));
+        test.draw_sized(dvec2(1280.0, 800.0));
+        let rect = test.root.borrow::<FabAiPromptFloat>().unwrap().drawn.expect("AI button shown in pie center");
+        assert!(rect.contains(pie_centre), "AI button sits over pie centre {pie_centre:?}: {rect:?}");
+        assert!(test.root.borrow::<FabAiPromptFloat>().unwrap().hit_center_pill(pie_centre, pie_centre, &test.state.borrow()));
+
+        // 3. Closing the pie hides the AI button again if it wasn't opened.
+        crate::tools::transform::set_test_pie_anchor(None);
+        test.draw_sized(dvec2(1280.0, 800.0));
+        assert!(test.root.borrow::<FabAiPromptFloat>().unwrap().drawn.is_none(), "hides when pie closes");
+
+        // 4. While busy after submitting a prompt, the spinner pill remains visible at the anchor, then hides when done.
+        {
+            let st = test.state.borrow();
+            let mut w = test.root.borrow_mut::<FabAiPromptFloat>().unwrap();
+            w.open_from_pie(&mut test.cx, pie_centre, &st);
+        }
+        test.state.borrow_mut().ui.ai_object_busy = true;
+        test.draw_sized(dvec2(1280.0, 800.0));
+        assert!(test.root.borrow::<FabAiPromptFloat>().unwrap().drawn.is_some(), "spinner stays visible while AI is busy");
+        test.state.borrow_mut().ui.ai_object_busy = false;
+        {
+            let mut w = test.root.borrow_mut::<FabAiPromptFloat>().unwrap();
+            w.spring.snap(0.0);
         }
         test.draw_sized(dvec2(1280.0, 800.0));
+        assert!(test.root.borrow::<FabAiPromptFloat>().unwrap().drawn.is_none(), "hides once AI finishes");
+    }
 
-        let send_move = |test: &mut PartTest, abs: DVec2, time: f64| {
-            let ev = Event::MouseMove(MouseMoveEvent {
-                abs,
-                window_id: CxWindowPool::id_zero(),
-                modifiers: KeyModifiers::default(),
-                time,
-                handled: Cell::new(Area::Empty),
-                lock_delta: dvec2(0.0, 0.0),
-            });
-            let mut st = test.state.borrow_mut();
-            test.root.handle_event(&mut test.cx, &ev, &mut Scope::with_data(&mut *st));
-        };
+    #[test]
+    fn ai_prompt_centers_in_sketch_gizmo_pie_and_targets_selected_sketch() {
+        use crate::ui::shell::tests::PartTest;
 
-        // Track cursor at (320, 410) before selection, then select box1.
-        let cursor1 = dvec2(320.0, 410.0);
-        send_move(&mut test, cursor1, 0.1);
-        test.state.borrow_mut().scene_state.selection.set.insert(ElementId(1));
-        test.draw_sized(dvec2(1280.0, 800.0));
-        let rect1 = test.root.borrow::<FabAiPromptFloat>().unwrap().drawn.expect("pill drawn near cursor1");
-        assert!((rect1.pos.x - (cursor1.x + 14.0)).abs() < 1.0, "anchored near cursor1 x: {rect1:?}");
-        assert!((rect1.pos.y - (cursor1.y - 40.0)).abs() < 1.0, "anchored near cursor1 y: {rect1:?}");
-        assert!(!rect1.contains(cursor1), "must not cover cursor1");
-
-        // Moving the mouse without changing selection must NOT drag the pill around.
-        let cursor2 = dvec2(760.0, 520.0);
-        send_move(&mut test, cursor2, 0.2);
-        test.draw_sized(dvec2(1280.0, 800.0));
-        let rect_still = test.root.borrow::<FabAiPromptFloat>().unwrap().drawn.expect("pill remains drawn");
-        assert_eq!(rect_still.pos, rect1.pos, "pill stays anchored across plain mouse moves");
-
-        // Switching selection to box2 re-anchors next to cursor2.
+        let mut test = PartTest::new(|vm| {
+            crate::tools::ai_prompt::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabAiPromptFloat{} });
+            WidgetRef::script_from_value(vm, value)
+        });
         {
             let mut s = test.state.borrow_mut();
-            s.scene_state.selection.set.clear();
-            s.scene_state.selection.set.insert(ElementId(2));
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.tool = Tool::Sketch;
+            s.plate.sketches.push(SketchSpline {
+                instance: "sketch1".into(),
+                name: "rect1".into(),
+                points: vec![[-15.0, -10.0], [15.0, -10.0], [15.0, 10.0], [-15.0, 10.0]],
+                z: 0.0,
+                smooth: false,
+                closed: true,
+                handles: Vec::new(),
+                shape: None,
+                text: None,
+                plane: None,
+                project: None,
+            });
         }
+        crate::tools::session::with(|s| {
+            s.sketch = crate::tools::sketch::SketchDraft::default();
+            s.sketch.selected.push(("sketch1".into(), "rect1".into()));
+        });
+
+        let (targets, is_sketch) = resolve_targets(&test.state.borrow());
+        assert!(is_sketch, "sketch selection resolves as sketch target");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].object, "sketch1/rect1");
+        assert_eq!(targets[0].name, "rect1");
+
+        // Hidden until sketch gizmo pie opens.
+        crate::tools::transform::set_test_pie_anchor(None);
         test.draw_sized(dvec2(1280.0, 800.0));
-        let rect2 = test.root.borrow::<FabAiPromptFloat>().unwrap().drawn.expect("pill drawn near cursor2");
-        assert!((rect2.pos.x - (cursor2.x + 14.0)).abs() < 1.0, "re-anchored near cursor2 x: {rect2:?}");
-        assert!((rect2.pos.y - (cursor2.y - 40.0)).abs() < 1.0, "re-anchored near cursor2 y: {rect2:?}");
+        assert!(test.root.borrow::<FabAiPromptFloat>().unwrap().drawn.is_none());
+
+        // Visible at sketch pie center when pie opens.
+        let pie_centre = dvec2(520.0, 390.0);
+        crate::tools::transform::set_test_pie_anchor(Some((PaneId::PLATE_ZERO, pie_centre)));
+        test.draw_sized(dvec2(1280.0, 800.0));
+        let rect = test.root.borrow::<FabAiPromptFloat>().unwrap().drawn.expect("AI button shown in sketch pie center");
+        assert!(rect.contains(pie_centre), "AI pill centered on sketch pie {pie_centre:?}: {rect:?}");
+        assert!(test.root.borrow::<FabAiPromptFloat>().unwrap().hit_center_pill(pie_centre, pie_centre, &test.state.borrow()));
+
+        // Clicking AI opens input targeting sketch1/rect1.
+        {
+            let st = test.state.borrow();
+            let mut w = test.root.borrow_mut::<FabAiPromptFloat>().unwrap();
+            w.open_from_pie(&mut test.cx, pie_centre, &st);
+            assert!(w.expanded);
+            assert_eq!(w.last_targets, vec!["sketch1/rect1".to_string()]);
+        }
+        crate::tools::transform::set_test_pie_anchor(None);
+        crate::tools::session::with(|s| { s.sketch = crate::tools::sketch::SketchDraft::default(); });
     }
 }

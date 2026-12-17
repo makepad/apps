@@ -1149,15 +1149,22 @@ impl App {
             ShellAction::AiEditSelected { objects, prompt } => {
                 let prompt = prompt.trim();
                 if !prompt.is_empty() && !objects.is_empty() {
+                    let mut all_sketches = true;
                     let described: Vec<String> = objects
                         .iter()
                         .map(|obj| {
                             if let Some(part) = self.state.plate.parts.iter().find(|p| p.object == *obj) {
+                                all_sketches = false;
                                 let name = part.name.trim();
                                 if !name.is_empty() && name != obj {
                                     return format!("`{obj}` ({name})");
                                 }
+                                return format!("`{obj}`");
                             }
+                            if let Some(sk) = self.state.plate.sketches.iter().find(|s| format!("{}/{}", s.instance, s.name) == *obj) {
+                                return format!("`{}` (in sketch `{}`)", sk.name, sk.instance);
+                            }
+                            all_sketches = false;
                             format!("`{obj}`")
                         })
                         .collect();
@@ -1176,10 +1183,15 @@ impl App {
                             format!(" (active picks: {})", list.join(", "))
                         }
                     };
-                    let words = if described.len() == 1 {
-                        format!("Update the selected object {}{picks_note}: {prompt}", described[0])
+                    let (singular, plural) = if all_sketches {
+                        ("sketch", "sketches")
                     } else {
-                        format!("Update the selected objects {}{picks_note}: {prompt}", described.join(", "))
+                        ("object", "objects")
+                    };
+                    let words = if described.len() == 1 {
+                        format!("Update the selected {singular} {}{picks_note}: {prompt}", described[0])
+                    } else {
+                        format!("Update the selected {plural} {}{picks_note}: {prompt}", described.join(", "))
                     };
                     let receipt = self.chat.outbox().say_tracked_quiet(words);
                     self.ai_object_edit = Some((receipt, false));
@@ -2044,6 +2056,7 @@ impl App {
         if plain && model_keys && ke.key_code == KeyCode::Escape {
             // Let transient view popups / flyouts close first without touching tools.
             if fab::ui::view_pie::active()
+                || fab::tools::transform::pie_active()
                 || fab::ui::stage::transient_popup_open()
                 || fab::ui::stage::arranging_open()
                 || self.state.picks.other.is_some()
@@ -2333,7 +2346,7 @@ impl App {
                     _ => None,
                 };
                 if let Some(kind) = prim {
-                    cx.action(ShellAction::SetTool(Tool::Primitive(kind)));
+                    fab::tools::primitive::activate_or_cycle(cx, self.state.tool, kind, ke.is_repeat);
                     return true;
                 }
             }
@@ -2362,27 +2375,27 @@ impl App {
                 }
                 match ke.key_code {
                     KeyCode::KeyO => {
-                        fab::tools::sketch::activate_tool(cx, Some(fab::api::ShapeKind::Circle), true, false, None);
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, Some(fab::api::ShapeKind::Circle), true, false, None, ke.is_repeat);
                         return true;
                     }
                     KeyCode::KeyR => {
-                        fab::tools::sketch::activate_tool(cx, Some(fab::api::ShapeKind::Rect), true, false, None);
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, Some(fab::api::ShapeKind::Rect), true, false, None, ke.is_repeat);
                         return true;
                     }
                     KeyCode::KeyL => {
-                        fab::tools::sketch::activate_tool(cx, None, false, false, None);
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, None, false, false, None, ke.is_repeat);
                         return true;
                     }
                     KeyCode::KeyP => {
-                        fab::tools::sketch::activate_tool(cx, None, true, false, None);
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, None, true, false, None, ke.is_repeat);
                         return true;
                     }
                     KeyCode::KeyA => {
-                        fab::tools::sketch::activate_tool(cx, Some(fab::api::ShapeKind::Arc), true, false, None);
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, Some(fab::api::ShapeKind::Arc), true, false, None, ke.is_repeat);
                         return true;
                     }
                     KeyCode::KeyT => {
-                        fab::tools::sketch::activate_tool(cx, None, false, true, None);
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, None, false, true, None, ke.is_repeat);
                         return true;
                     }
                     _ => {}
@@ -2391,11 +2404,11 @@ impl App {
             if shift_only {
                 match ke.key_code {
                     KeyCode::KeyP => {
-                        fab::tools::sketch::activate_tool(cx, Some(fab::api::ShapeKind::Polygon), true, false, Some(6));
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, Some(fab::api::ShapeKind::Polygon), true, false, Some(6), ke.is_repeat);
                         return true;
                     }
                     KeyCode::KeyS => {
-                        fab::tools::sketch::activate_tool(cx, Some(fab::api::ShapeKind::Spiral), true, false, None);
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, Some(fab::api::ShapeKind::Spiral), true, false, None, ke.is_repeat);
                         return true;
                     }
                     KeyCode::KeyF => {

@@ -1,5 +1,5 @@
 //! `m.clip(name, {...})`: keyframed animation authored in script for a
-//! humanoid rig (`m.rig_humanoid`).
+//! humanoid rig (`m.rig_humanoid`, `m.character` or `m.humanoid`).
 //!
 //! A clip is a list of key POSES at frame times. A pose names joints and
 //! their rotation in degrees (`vec3(x, y, z)`, the same XYZ order as every
@@ -111,19 +111,19 @@ impl Recorder<'_, '_> {
         if name.is_empty() {
             return self.fail("clip needs a name");
         }
-        if !self.b().rigged {
-            return self.fail("m.clip needs m.rig_humanoid() or m.character() first");
+        if self.b().joints.is_empty() {
+            return self.fail("m.clip needs m.rig_humanoid(), m.character() or m.humanoid() first");
         }
-        let height = self
-            .b()
-            .ops
-            .iter()
-            .rev()
-            .find_map(|op| match op { makepad_model::ProgramOp::HumanoidRig { height, .. } => Some(*height), _ => None })
-            .unwrap_or(1.8);
-        let joints = humanoid_joints(height);
+        let humanoid = self.b().ops.iter().any(|op| matches!(op, ProgramOp::Humanoid(_)));
+        let joints: Vec<(&str, Option<usize>)> = if humanoid {
+            makepad_model::character::CHARACTER_JOINTS.to_vec()
+        } else {
+            humanoid_joints(1.).into_iter().map(|(name, parent, _)| (name, parent)).collect()
+        };
         let names: Vec<&str> = joints.iter().map(|j| j.0).collect();
-        let hips_rest = self.b().rest_hips.unwrap_or(joints[0].2);
+        // A named clip's root offset is relative to the fitted hips. Only
+        // the worker knows that position for an installed Momentum rig.
+        let hips_rest = if humanoid { [0.; 3] } else { self.b().joints[0].1 };
 
         let mut pose = Pose { rot: vec![None; names.len()], root: [0.0; 3] };
         let base = opt(self.vm, o, id!(base));
@@ -167,6 +167,11 @@ impl Recorder<'_, '_> {
                 keys.push((length, first, Ease::InOut));
             }
         }
+        // Avoid baking an identity track for every unused finger and face
+        // joint. Keep the existing dense clips for the template rigs.
+        let active: Vec<usize> = (0..names.len()).filter(|&j| !humanoid
+            || keys.iter().any(|(_, pose, _)| pose.rot[j].is_some())
+            || self.b().clip_rest.iter().any(|(name, _)| name == names[j])).collect();
         // Bake at 60 fps.
         let frames = length.ceil().max(1.0) as usize;
         let sample = |t: f64| -> (Vec<[f64; 4]>, [f64; 3]) {
@@ -177,8 +182,8 @@ impl Recorder<'_, '_> {
             let (a, b) = (&keys[i], &keys[(i + 1).min(keys.len() - 1)]);
             let span = (b.0 - a.0).max(1e-9);
             let u = if std::ptr::eq(a, b) { 0.0 } else { ease(b.2, (t - a.0) / span) };
-            let rot = (0..names.len())
-                .map(|j| {
+            let rot = active.iter()
+                .map(|&j| {
                     let qa = a.1.rot[j].unwrap_or([0.0, 0.0, 0.0, 1.0]);
                     let qb = b.1.rot[j].unwrap_or([0.0, 0.0, 0.0, 1.0]);
                     slerp(qa, qb, u)
@@ -209,7 +214,7 @@ impl Recorder<'_, '_> {
             let t = fr as f64;
             let (rot, root) = sample(t);
             let time = t / 60.0;
-            for (j, q) in rot.iter().enumerate() {
+            for (&j, q) in active.iter().zip(&rot) {
                 // The key rotates the limb FROM the reference pose: apply the
                 // reference first (right-multiplied), then the key.
                 let q = if has_rest {
@@ -227,10 +232,16 @@ impl Recorder<'_, '_> {
         let mut channels: Vec<AnimationChannel> = rot_keys
             .into_iter()
             .enumerate()
+            .filter(|(_, keys)| !keys.is_empty())
             .map(|(j, keys)| AnimationChannel { joint: j as u32, path: AnimationPath::Rotation, keys })
             .collect();
         channels.push(AnimationChannel { joint: 0, path: AnimationPath::Translation, keys: root_keys });
-        self.push(makepad_model::ProgramOp::Op(Operation::SetClip { clip: AnimationClip { name: name.clone(), channels } }));
+        let clip = AnimationClip { name: name.clone(), channels };
+        if humanoid {
+            self.push(ProgramOp::Clip { joints: names.into_iter().map(str::to_owned).collect(), clip });
+        } else {
+            self.push(ProgramOp::Op(Operation::SetClip { clip }));
+        }
         // Markers (`on_animation`): {f, name}.
         let ev = opt(self.vm, o, id!(events));
         let en = list_len(self.vm, ev);

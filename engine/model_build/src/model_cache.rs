@@ -9,13 +9,54 @@
 //! A bounded in-memory map sits in front for repeat lookups,
 //! and a lock file per hash makes a second instance on this machine wait for
 //! a build already running instead of repeating it.
-use crate::{host, StoreSession};
+use crate::{host, ScriptModelRequest, StoreSession};
 use makepad_asset_client::{AssetClient, ClientConfig, ClientError, PublishBundle, PublishBundleFile, PublishExpectedHead, PublishThumbnail};
 use makepad_asset_data::{AssetAlias, AssetId, AssetKind, FileRole, MediaType, ThumbnailMedia};
 use std::{collections::HashMap, sync::{Arc, Mutex}, time::{Duration, Instant, SystemTime}};
 
 /// Store alias prefix of built products (the game library leaves them out).
 pub const STORE_CACHE_PREFIX: &str = "gen/built/";
+
+pub use makepad_model::humanoid::HumanoidSource;
+
+/// Recover only notices issued here, without relying on the asset name.
+pub fn humanoid_from_manifest(rights: &makepad_asset_data::Rights) -> Option<HumanoidSource> {
+    HumanoidSource::from_credits(&rights.credits).filter(|s| rights.license == s.license())
+}
+
+/// The cache and the named catalog entry publish the same terms.
+pub fn generated_rights(humanoid: Option<HumanoidSource>) -> makepad_asset_client::PublishRights {
+    use makepad_asset_client::PublishRights;
+    use makepad_asset_data::{DerivativePolicy, Redistribution};
+    let Some(source) = humanoid else { return PublishRights::generated_cc0() };
+    let momentum = source == HumanoidSource::Momentum;
+    let mut rights = PublishRights::declared(
+        source.license(), source.credits(),
+        if momentum { "https://github.com/facebookresearch/MHR" } else { "" },
+        Redistribution::AttributionRequired, DerivativePolicy::AttributionRequired,
+    );
+    if momentum { rights.terms_url = "https://www.apache.org/licenses/LICENSE-2.0".into(); }
+    rights
+}
+
+#[test]
+fn humanoid_program_rights_follow_embedded_geometry() {
+    use makepad_model::{humanoid::HumanoidSpec, ProgramOp};
+    let mut program = vec![ProgramOp::HumanoidRig { height: 1.8, clips: None, sockets: false }];
+    let rights = |program: &[ProgramOp]| generated_rights(HumanoidSource::from_product(program, &[]));
+    assert_eq!(rights(&program), makepad_asset_client::PublishRights::generated_cc0());
+    program.push(ProgramOp::Humanoid(Box::default()));
+    assert_eq!(rights(&program).license, "MIT OR Apache-2.0");
+    assert!(rights(&program).credits.contains("Humanoit contributors"));
+    let spec = HumanoidSpec { mhr_path: Some("fixture.fmr".into()), ..Default::default() };
+    program.insert(0, ProgramOp::Humanoid(Box::new(spec)));
+    let native = rights(&program);
+    assert_eq!(native.license, "Apache-2.0");
+    assert!(native.credits.contains("Meta Platforms") && native.credits.contains("Humanoit contributors"));
+    assert_eq!(native.redistribution, makepad_asset_data::Redistribution::AttributionRequired);
+    assert_eq!(native.derivatives, makepad_asset_data::DerivativePolicy::AttributionRequired);
+    assert!(!native.source.contains("fixture.fmr"));
+}
 
 /// `gen/built/<key>-l1`. A key that is not one alias segment (the store
 /// allows `[a-z0-9_-]`, 48 bytes) is replaced by a stable hash of it.
@@ -330,7 +371,9 @@ fn fetch_at_head(session: &StoreSession, name: &str, head: &makepad_asset_data::
 
 /// Publish the built product of `hash`. An alias another instance published
 /// first is success: the content is the same program's product.
-pub(crate) fn store_put(session: &StoreSession, hash: &str, title: &str, glb: &[u8], source: Option<&[u8]>) -> Result<(), String> {
+fn store_put(session: &StoreSession, pending: &PendingSave) -> Result<(), String> {
+    let (hash, title) = (&pending.hash, &pending.title);
+    let (glb, source) = (pending.glb.as_ref(), pending.source.as_deref());
     let pool = crate::POOL.get().ok_or("model build pool is not initialized")?;
     let alias = AssetAlias::new(if source.is_some() { detail_alias(hash) } else { alias_with(hash, product_format()) }).map_err(|e| e.to_string())?;
     // The store holds exactly the load-ready form (a no-op for products the
@@ -347,7 +390,7 @@ pub(crate) fn store_put(session: &StoreSession, hash: &str, title: &str, glb: &[
             PublishBundleFile::bytes(FileRole::RenderGlb, MediaType::Glb, glb.to_vec(), None),
         ],
         PublishThumbnail::plain(thumbnail()?, ThumbnailMedia::Png, 256, 256),
-        makepad_asset_client::PublishRights::generated_cc0(),
+        generated_rights(pending.humanoid),
     );
     if let Some(source) = source {
         // Source admits Bin, but ModelProgram also requires Source/Text.
@@ -483,7 +526,17 @@ fn loaded_points(loaded: &makepad_gltf::LoadedGltf) -> Vec<[f32; 3]> {
 /// `source`: a full-detail row (the GLB and its built document);
 /// `replaces_detail`: a complete product whose save retires that row.
 #[derive(Clone)]
-pub(super) struct PendingSave { pub hash: String, pub title: String, pub glb: Arc<[u8]>, pub session: Option<StoreSession>, source: Option<Arc<[u8]>>, replaces_detail: bool, due: Instant, delay: Duration }
+pub(super) struct PendingSave {
+    pub hash: String, pub title: String, pub glb: Arc<[u8]>, pub session: Option<StoreSession>,
+    humanoid: Option<HumanoidSource>, source: Option<Arc<[u8]>>, replaces_detail: bool, due: Instant, delay: Duration,
+}
+
+impl PendingSave {
+    fn new(session: Option<StoreSession>, job: &ScriptModelRequest, glb: Arc<[u8]>, source: Option<Arc<[u8]>>, replaces_detail: bool, delay: Duration) -> Self {
+        Self { hash: job.hash.clone(), title: job.title.clone(), humanoid: HumanoidSource::from_product(&job.program, &glb), glb, session,
+            source, replaces_detail, due: Instant::now(), delay }
+    }
+}
 static RETRY: Mutex<Vec<PendingSave>> = Mutex::new(Vec::new());
 
 /// This process's full-detail rows by program hash: queued or publishing,
@@ -499,8 +552,8 @@ fn detail_rows<R>(f: impl FnOnce(&mut HashMap<String, DetailRow>) -> R) -> R {
 
 /// The follow-up has serialized the document. The store work runs as its
 /// own job, so the follow-up never waits for publication.
-pub(super) fn save_detail(session: Option<StoreSession>, hash: String, title: String, glb: Arc<[u8]>, source: Vec<u8>) {
-    let pending = PendingSave { hash, title, glb, session, source: Some(Arc::from(source)), replaces_detail: false, due: Instant::now(), delay: Duration::from_secs(30) };
+pub(super) fn save_detail(session: Option<StoreSession>, job: &ScriptModelRequest, glb: Arc<[u8]>, source: Vec<u8>) {
+    let pending = PendingSave::new(session, job, glb, Some(Arc::from(source)), false, Duration::from_secs(30));
     let job = pending.clone();
     detail_rows(|rows| rows.insert(pending.hash.clone(), DetailRow::Saving));
     let submitted = match crate::POOL.get() {
@@ -520,8 +573,8 @@ pub(super) fn save_detail(session: Option<StoreSession>, hash: String, title: St
 
 /// Save now; on a transient failure queue a retry. A product the content
 /// contract refuses is logged once (retrying cannot change the answer).
-pub(super) fn save(session: Option<StoreSession>, hash: String, title: String, glb: Arc<[u8]>, delay: Duration, replaces_detail: bool) {
-    save_pending(PendingSave { hash, title, glb, session, source: None, replaces_detail, due: Instant::now(), delay });
+pub(super) fn save(session: Option<StoreSession>, job: &ScriptModelRequest, glb: Arc<[u8]>, delay: Duration, replaces_detail: bool) {
+    save_pending(PendingSave::new(session, job, glb, None, replaces_detail, delay));
 }
 
 /// The complete product of `hash` is saved: its full-detail row has done its
@@ -569,7 +622,7 @@ fn save_pending(mut pending: PendingSave) {
     };
     let (hash, title) = (&pending.hash, &pending.title);
     let detail = if pending.source.is_some() { " full detail" } else { "" };
-    match store_put(store, hash, title, &pending.glb, pending.source.as_deref()) {
+    match store_put(store, &pending) {
         Ok(()) if pending.source.is_some() => {
             makepad_platform::log!("built model {hash} ({title}) full detail saved to the asset store");
             // Replaced while this save was out: the complete product is in.

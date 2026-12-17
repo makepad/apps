@@ -1,5 +1,5 @@
 //! The model build service: script-authored models (`model_new`,
-//! `character_new` in a level or a scene). The script records a model program
+//! `character_new`, `humanoid_new` in a level or a scene). The script records a model program
 //! and posts it (`makepad-model-script`); this service compiles it on the warm
 //! pool, far from the script's frame budget, and caches the GLB in the app's
 //! asset store by program hash (`model_cache`). The host prepares each
@@ -10,6 +10,7 @@
 //! The host (Sandbox, Stage) supplies a [`BuildHost`]: its store session,
 //! the models it ships, a store fetcher for `m.import`, and its install
 //! preparation. Each app builds into its own store.
+#![forbid(unsafe_code)]
 use makepad_model::{Operation, ProgramOp};
 use makepad_model_script::model_verbs::{self as verbs, ScriptModelRequest};
 use makepad_platform::log;
@@ -18,7 +19,7 @@ use std::{any::Any, cell::RefCell, collections::VecDeque, path::PathBuf, sync::{
 
 mod model_cache;
 use model_cache as cache;
-pub use cache::{glb_metrics, model_points, product_key, release_store_client, with_client, GlbMetrics, BASIS_FETCH, PRODUCT_FETCH, STORE_CACHE_PREFIX};
+pub use cache::{generated_rights, humanoid_from_manifest, glb_metrics, model_points, product_key, release_store_client, with_client, GlbMetrics, HumanoidSource, BASIS_FETCH, PRODUCT_FETCH, STORE_CACHE_PREFIX};
 
 /// Where the app's asset store lives: enough for a blocking client.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -677,7 +678,7 @@ fn begin_follow_up(request: &ScriptModelRequest, later: BuildLater, cancel: &Ato
     // during the follow-up resumes from it instead of building again.
     if let Some(glb) = later.detail {
         match later.document.to_bytes(Some(&cancelled)) {
-            Ok(source) => cache::save_detail(later.session.clone(), request.hash.clone(), request.title.clone(), glb, source),
+            Ok(source) => cache::save_detail(later.session.clone(), request, glb, source),
             Err(error) => log!("built model {} ({}): full detail not saved: {error}", request.hash, request.title),
         }
     }
@@ -818,7 +819,7 @@ fn submit(pool: &TaskPool, job: PrimaryJob, limit: BuildLimit, cached_glb: Optio
 fn hand_over(job: &ScriptModelRequest, publish: Option<PublishLater>, named: Option<Arc<[u8]>>, after: Option<Box<dyn FnOnce(Arc<[u8]>) + Send>>) {
     makepad_platform::thread::without_permit(|| {
         if let Some(PublishLater { lock, session, glb, replaces_detail }) = publish {
-            cache::save(session, job.hash.clone(), job.title.clone(), glb, std::time::Duration::from_secs(30), replaces_detail);
+            cache::save(session, job, glb, std::time::Duration::from_secs(30), replaces_detail);
             drop(lock);
         }
         if let (Some(glb), Some(after)) = (named, after) { after(glb); }

@@ -31,7 +31,7 @@ use makepad_script::makepad_math::*;
 use makepad_script::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex};
 
 pub const SCRIPT_MODEL_PREFIX: &str = "gen/mdl/";
 
@@ -86,14 +86,20 @@ impl ScriptModelRevision {
     /// The app lost a ready revision's resident bytes. Queue its original
     /// request once; a newer revision or an already pending build wins.
     pub fn request_install(&self) {
-        registry(|r| {
-            if r.wanted(&self.alias) != Some(&self.hash) || r.state(&self.alias) != ScriptModelState::Ready { return; }
+        let _retired = registry(|r| {
+            if r.wanted(&self.alias) != Some(&self.hash) || r.state(&self.alias) != ScriptModelState::Ready { return None; }
             let request = r.requested[&self.alias].clone();
-            r.installed.remove(&self.alias);
             r.queue.retain(|q| q.alias != self.alias);
             r.queue.push(request);
-        })
+            r.set_install(&self.alias, None)
+        });
     }
+}
+
+struct Installed {
+    hash: String,
+    /// Archive-backed and baked-pose joints become known when the worker fits the body.
+    evaluated_rig: Option<Arc<RigRest>>,
 }
 
 #[derive(Default)]
@@ -101,7 +107,7 @@ struct Registry {
     /// Keep the original request until eviction so a lost resident product
     /// can be installed again without re-evaluating its level.
     requested: HashMap<String, ScriptModelRequest>,
-    installed: HashMap<String, String>,
+    installed: HashMap<String, Installed>,
     failed: HashMap<String, (String, String)>,
     /// Revisions the host withheld: alias -> (hash, reason). Their request
     /// stays in `requested` without its program.
@@ -140,18 +146,25 @@ struct Registry {
     separate_wheels: HashMap<String, (String, [[f32; 4]; 4])>,
 }
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
+static RIG_REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Script joint caches only need to revisit their bindings when an existing
+/// rig changes or a fitted rig becomes available or leaves residency.
+pub fn rig_revision() -> u64 { RIG_REVISION.load(Ordering::Acquire) }
+
 impl Registry {
     fn wanted(&self, alias: &str) -> Option<&String> { self.requested.get(alias).map(|request| &request.hash) }
+    fn installed_hash(&self, alias: &str) -> Option<&String> { self.installed.get(alias).map(|p| &p.hash) }
     fn state(&self, alias: &str) -> ScriptModelState {
         let Some(want) = self.wanted(alias) else { return ScriptModelState::Unknown };
         if let Some((hash, error)) = self.failed.get(alias) { if hash == want { return ScriptModelState::Failed(error.clone()); } }
         if let Some((hash, reason)) = self.withheld.get(alias) { if hash == want { return ScriptModelState::Withheld(reason.clone()); } }
-        if self.installed.get(alias) == Some(want) { ScriptModelState::Ready } else { ScriptModelState::Building }
+        if self.installed_hash(alias) == Some(want) { ScriptModelState::Ready } else { ScriptModelState::Building }
     }
     /// Nothing more will happen to this revision without a new request: it
     /// installed, failed or was withheld.
     fn settled(&self, alias: &str, hash: &str) -> bool {
-        self.installed.get(alias).is_some_and(|h| h == hash)
+        self.installed_hash(alias).is_some_and(|h| h == hash)
             || self.failed.get(alias).is_some_and(|(h, _)| h == hash)
             || self.withheld.get(alias).is_some_and(|(h, _)| h == hash)
     }
@@ -170,11 +183,27 @@ impl Registry {
     fn note_front(&mut self, alias: &str, class: &str) {
         if class == "vehicle" { self.front_neg_z.remove(alias); } else { self.front_neg_z.insert(alias.to_string()); }
     }
-    fn note_rig(&mut self, alias: &str, rig: Option<Arc<RigRest>>) -> Option<Arc<RigRest>> {
+    fn note_rig(&mut self, alias: &str, hash: &str, rig: Option<Arc<RigRest>>) -> Option<Arc<RigRest>> {
+        if self.wanted(alias).map(String::as_str) != Some(hash)
+            && (self.rigs.contains_key(alias) || self.installed.get(alias).is_some_and(|p| p.evaluated_rig.is_some()))
+        {
+            RIG_REVISION.fetch_add(1, Ordering::Release);
+        }
         match rig {
             Some(rig) => self.rigs.insert(alias.into(), rig),
             None => self.rigs.remove(alias),
         }
+    }
+    fn set_install(&mut self, alias: &str, product: Option<Installed>) -> Option<Installed> {
+        let fitted = product.as_ref().is_some_and(|p| p.evaluated_rig.is_some());
+        let old = match product {
+            Some(product) => self.installed.insert(alias.into(), product),
+            None => self.installed.remove(alias),
+        };
+        if fitted || old.as_ref().is_some_and(|p| p.evaluated_rig.is_some()) {
+            RIG_REVISION.fetch_add(1, Ordering::Release);
+        }
+        old
     }
 }
 fn registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R { f(REGISTRY.lock().unwrap().get_or_insert_with(Registry::default)) }
@@ -184,12 +213,20 @@ pub fn take_script_model_requests() -> Vec<ScriptModelRequest> { registry(|r| st
 /// Installed revision `hash` of `alias`. A revision some eval is waiting for
 /// raises the arrival flag (`take_script_model_arrivals`).
 pub fn mark_script_model_installed(alias: &str, hash: &str) {
-    registry(|r| {
-        r.installed.insert(alias.into(), hash.into());
+    mark_script_model_installed_with_rig(alias, hash, None)
+}
+
+/// Publish worker-resolved joints atomically with the revision. An alias
+/// may already point to a newer body by the time the worker finishes.
+pub fn mark_script_model_installed_with_rig(alias: &str, hash: &str, mut evaluated_rig: Option<Arc<RigRest>>) {
+    let _retired = registry(|r| {
+        let current = r.wanted(alias).map(String::as_str) == Some(hash);
+        if evaluated_rig.is_some() && (!current || r.withheld.contains_key(alias)) { return None; }
         r.failed.remove(alias);
         r.admit_withheld(alias);
-        if r.wanted(alias).map(String::as_str) == Some(hash) { r.arrived = true; }
-    })
+        if current { r.arrived = true; }
+        r.set_install(alias, Some(Installed { hash: hash.into(), evaluated_rig: evaluated_rig.take() }))
+    });
 }
 pub fn mark_script_model_failed(alias: &str, hash: &str, error: &str) { registry(|r| { r.failed.insert(alias.into(), (hash.into(), error.into())); }) }
 /// True once after any requested revision installs: pending placements
@@ -254,8 +291,11 @@ fn post_builtin_model(host: Option<&dyn ModelHost>, alias: &str, class: &str, pr
     }
     observe_request(alias, &hash);
     let _retired = registry(|r| {
+        // The level waits for what its script requested, including a build
+        // still in flight when the world was reloaded. App effects stream in.
+        if host.is_some() { r.world.insert(alias.to_owned()); }
         r.note_front(alias, class);
-        let old_rig = r.note_rig(alias, rig);
+        let old_rig = r.note_rig(alias, &hash, rig);
         let resumed = r.admit_withheld(alias);
         if r.wanted(alias) == Some(&hash) && !resumed { return (None, old_rig); }
         r.program_bytes.insert(alias.into(), bytes);
@@ -276,7 +316,7 @@ fn withhold(request: ScriptModelRequest, bounds: Option<[[f64; 3]; 2]>, rig: Opt
     let alias = request.alias.clone();
     let _retired = registry(|r| {
         r.note_front(&alias, &request.class);
-        let old_rig = r.note_rig(&alias, rig);
+        let old_rig = r.note_rig(&alias, &request.hash, rig);
         r.world.insert(alias.clone());
         if let Some(b) = bounds { r.bounds.insert(alias.clone(), b); }
         if r.wanted(&alias) == Some(&request.hash) && !r.withheld.contains_key(&alias) { return (None, old_rig); }
@@ -305,7 +345,7 @@ fn empty_program_len() -> usize {
 /// One operation's key, FNV-1a over its canonical encoding, and that encoding's length. The
 /// builder keys each operation as it records it, so `m.build` only combines the keys: encoding
 /// and hashing a whole program at the build took 4-7 ms for one of race's cars.
-fn op_key(op: &ProgramOp) -> Result<(u64, usize), String> {
+pub(crate) fn op_key(op: &ProgramOp) -> Result<(u64, usize), String> {
     let bytes = makepad_model::program_bytes(std::slice::from_ref(op)).map_err(|e| format!("the model program has an invalid value: {}", makepad_model::describe_error(&e)))?;
     let op = &bytes[empty_program_len()..];
     Ok((fnv(FNV_OFFSET, op), op.len()))
@@ -357,7 +397,12 @@ pub fn script_model_program(alias: &str) -> Option<ScriptModelRequest> {
 }
 /// The app evicted `alias` from residency: a later request builds it again.
 pub fn forget_script_model_install(alias: &str) {
-    let _retired = registry(|r| { r.installed.remove(alias); r.program_bytes.remove(alias); r.requested.remove(alias) });
+    let _retired = registry(|r| {
+        r.program_bytes.remove(alias);
+        let rig = r.rigs.remove(alias);
+        if rig.is_some() { RIG_REVISION.fetch_add(1, Ordering::Release); }
+        (r.set_install(alias, None), r.requested.remove(alias), rig)
+    });
 }
 pub fn is_script_model(alias: &str) -> bool { alias.starts_with(SCRIPT_MODEL_PREFIX) }
 /// A fresh world is being evaluated: failures of models the previous world
@@ -414,10 +459,9 @@ struct ModelBuilder {
     bounds: BTreeMap<String, [[f64; 3]; 2]>,
     decals: BTreeSet<String>,
     logged_detached_paint: bool,
-    rigged: bool,
-    /// Rest position of the hips joint when the rig is not the humanoid
-    /// template (`m.character`); clip authoring keys the root from it.
-    rest_hips: Option<[f64; 3]>,
+    /// Generated joint order and rest landmarks. Sockets resolve names against
+    /// the actual rig and clip keys use the position of its root.
+    joints: Vec<(String, [f64; 3])>,
     /// `m.clip_rest(pose)`: where the author's pose frame sits relative to
     /// the rig's rest (an A-pose rig posed from arms-hanging keys).
     clip_rest: Vec<(String, [f64; 3])>,
@@ -569,7 +613,7 @@ pub fn v_model_new(vm: &mut ScriptVm, host: &Rc<dyn ModelHost>, args: ScriptObje
         class = "prop".into();
     }
     let ty = builder_type(vm, host);
-    let builder = ModelBuilder { name: slug(&name), class, ops: Arc::new(Vec::new()), op_keys: Vec::new(), op_error: None, materials: Vec::new(), textures: ModelTextures::default(), texture_timings: Vec::new(), tiles: HashMap::new(), scene: SceneState::default(), bounds: BTreeMap::new(), decals: BTreeSet::new(), logged_detached_paint: false, rigged: false, rest_hips: None, clip_rest: Vec::new(), selections: 0, lod_models: Vec::new(), habitat, body_names: HashMap::new(), sites: HashMap::new(), looped: HashMap::new(), aspects: HashMap::new(), leaves: HashMap::new() };
+    let builder = ModelBuilder { name: slug(&name), class, ops: Arc::new(Vec::new()), op_keys: Vec::new(), op_error: None, materials: Vec::new(), textures: ModelTextures::default(), texture_timings: Vec::new(), tiles: HashMap::new(), scene: SceneState::default(), bounds: BTreeMap::new(), decals: BTreeSet::new(), logged_detached_paint: false, joints: Vec::new(), clip_rest: Vec::new(), selections: 0, lod_models: Vec::new(), habitat, body_names: HashMap::new(), sites: HashMap::new(), looped: HashMap::new(), aspects: HashMap::new(), leaves: HashMap::new() };
     vm.bx.heap_mut().new_handle(ty, Box::new(BuilderHandle(builder))).into()
 }
 
@@ -1137,11 +1181,12 @@ impl Recorder<'_, '_> {
             "light" => self.m_light(),
             "rig_humanoid" => self.m_rig(),
             "character" => self.m_character(),
+            "humanoid" => self.m_humanoid(),
             "clip" => self.m_clip(),
             "clip_rest" => self.m_clip_rest(),
             "bind" => {
                 let Some(name) = self.part(0) else { return NIL }; let joint = self.text(1);
-                if !self.b().rigged && !self.b().ops.iter().any(|v| matches!(v, ProgramOp::ImportGlb { .. } | ProgramOp::Op(Operation::SoftBody(_)))) { return self.fail("bind needs m.rig_humanoid(), m.soft_body(..) or an imported rig first"); }
+                if self.b().joints.is_empty() && !self.b().ops.iter().any(|v| matches!(v, ProgramOp::ImportGlb { .. } | ProgramOp::Op(Operation::SoftBody(_)))) { return self.fail("bind needs m.rig_humanoid(), m.character(), m.humanoid(), m.soft_body(..) or an imported rig first"); }
                 if self.known(&name) { self.push(ProgramOp::Bind { object: name, joint }); }
                 NIL
             }
@@ -2040,8 +2085,8 @@ impl Recorder<'_, '_> {
     fn attachment(&mut self, o: Option<ScriptObject>) -> Attachment {
         if let Some(obj) = self.opt_part(o, id!(object)) { return Attachment::Object(obj); }
         if let Some(j) = opt_text(self.vm, o, id!(joint)) {
-            let index = makepad_model::templates::humanoid_joints(1.).iter().position(|x| x.0 == j);
-            return match index { Some(i) if self.b().rigged => Attachment::Joint(i as u32), _ => { self.error = Some(format!("joint '{j}' needs m.rig_humanoid() and a humanoid joint name")); Attachment::Root } };
+            let index = self.b().joints.iter().position(|x| x.0 == j);
+            return match index { Some(i) => Attachment::Joint(i as u32), None => { self.error = Some(format!("joint '{j}' needs a matching joint on the generated rig")); Attachment::Root } };
         }
         Attachment::Root
     }
@@ -2158,16 +2203,8 @@ impl Recorder<'_, '_> {
             Some(names)
         } else { None };
         self.push(ProgramOp::HumanoidRig { height, clips, sockets: true });
-        self.b().rigged = true;
-        // Joint rest positions, so body parts can be placed on the skeleton.
         let joints = makepad_model::templates::humanoid_joints(height);
-        let out = self.vm.bx.heap_mut().new_object();
-        self.vm.bx.heap_mut().set_object_storage_auto(out);
-        for (name, _, p) in joints {
-            let value = vec3_value(self.vm, vec3f(p[0] as f32, p[1] as f32, p[2] as f32));
-            self.vm.bx.heap_mut().set_value(out, LiveId::from_str(name).into(), value, NoTrap);
-        }
-        out.into()
+        self.character_rest(joints.into_iter().map(|(name, _, p)| (name.into(), p)).collect())
     }
     /// `m.character(spec)`: a whole generated character (see
     /// `game.character_new`) inside this model; returns joint rest positions.
@@ -2179,14 +2216,30 @@ impl Recorder<'_, '_> {
         for w in &spec.warnings { self.host.log(format!("model.character: {w}")); }
         let joints = makepad_model::character::rest_joints(&spec);
         self.push(ProgramOp::Character(Box::new(spec)));
-        self.b().rigged = true;
-        self.b().rest_hips = joints.first().map(|j| j.1);
+        self.character_rest(joints)
+    }
+    fn m_humanoid(&mut self) -> ScriptValue {
+        let value = self.arg(0);
+        let mut spec = match crate::humanoid_spec::read(self.vm, value) { Ok(spec) => spec, Err(e) => return self.fail(e) };
+        spec.material_base = 128;
+        for warning in &spec.warnings { self.host.log(format!("model.humanoid: {warning}")); }
+        crate::humanoid_spec::use_archive(self.host, &mut spec);
+        let mut joints = makepad_model::humanoid::rest_joints(&spec);
+        if spec.has_mhr() {
+            // Only the shared prefix has known indices before worker evaluation.
+            joints.truncate(makepad_model::character::CHARACTER_JOINTS.len());
+        }
+        self.push(ProgramOp::Humanoid(Box::new(spec)));
+        self.character_rest(joints)
+    }
+    fn character_rest(&mut self, joints: Vec<(String, [f64; 3])>) -> ScriptValue {
         let out = self.vm.bx.heap_mut().new_object();
         self.vm.bx.heap_mut().set_object_storage_auto(out);
-        for (name, p) in joints {
+        for (name, p) in &joints {
             let value = vec3_value(self.vm, vec3f(p[0] as f32, p[1] as f32, p[2] as f32));
-            self.vm.bx.heap_mut().set_value(out, LiveId::from_str(&name).into(), value, NoTrap);
+            self.vm.bx.heap_mut().set_value(out, LiveId::from_str(name).into(), value, NoTrap);
         }
+        self.b().joints = joints;
         out.into()
     }
     fn m_import(&mut self) -> ScriptValue {
@@ -2208,7 +2261,7 @@ impl Recorder<'_, '_> {
                 Some(e) => Err(e),
                 // A rig binds what is still unweighted last: the program the build posts ends
                 // with a BindAll the builder's own operations leave out.
-                None if b.rigged && !b.ops.iter().any(|v| matches!(v, ProgramOp::BindAll)) => op_key(&ProgramOp::BindAll).map(|bind| {
+                None if !b.joints.is_empty() && !b.ops.iter().any(|v| matches!(v, ProgramOp::BindAll)) => op_key(&ProgramOp::BindAll).map(|bind| {
                     let mut ops = (*b.ops).clone();
                     ops.push(ProgramOp::BindAll);
                     (Arc::new(ops), key_of(&b.op_keys, Some(bind), Some(&b.class)))
@@ -2249,7 +2302,7 @@ impl Recorder<'_, '_> {
             }
         });
         let (failure, _retired, _old_rig) = registry(|r| {
-            let old_rig = r.note_rig(&alias, rig);
+            let old_rig = r.note_rig(&alias, &hash, rig);
             let resumed = r.admit_withheld(&alias);
             let failure = r.failed.get(&alias).filter(|(h, _)| *h == hash).map(|(_, e)| e.clone());
             let changed = r.wanted(&alias) != Some(&hash);
@@ -2258,7 +2311,7 @@ impl Recorder<'_, '_> {
             let retired = if changed || resumed { r.requested.insert(alias.clone(), request.clone()) } else { None };
             r.world.insert(alias.clone());
             if let Some(b) = bounds { r.bounds.insert(alias.clone(), b); }
-            if fresh && r.installed.get(&alias) != Some(&hash) {
+            if fresh && r.installed_hash(&alias) != Some(&hash) {
                 r.queue.retain(|q| q.alias != alias);
                 r.queue.push(request);
             }
@@ -2274,7 +2327,7 @@ impl Recorder<'_, '_> {
 /// placed yet (models a script only spawns later).
 pub fn script_model_priority(alias: &str, focus: Option<[f32; 3]>) -> (u8, u64) {
     let name = alias.trim_start_matches(SCRIPT_MODEL_PREFIX);
-    if name.starts_with("arms-") || name.starts_with("char-") { return (0, 0); }
+    if name.starts_with("arms-") || name.starts_with("char-") || name.starts_with("humanoid-") { return (0, 0); }
     registry(|r| match r.placements.get(alias) {
         Some((p, order)) => (1, match focus {
             Some(f) => (((p[0] - f[0]).powi(2) + (p[1] - f[1]).powi(2) + (p[2] - f[2]).powi(2)).sqrt() * 1000.0) as u64,
@@ -2292,7 +2345,14 @@ pub fn note_script_model_placement(alias: &str, pos: [f32; 3]) {
 /// The estimated model-space bounds of a script model (a program's or a recipe's).
 pub fn script_model_bounds(alias: &str) -> Option<[[f64; 3]; 2]> { registry(|r| r.bounds.get(alias).copied()) }
 /// The script-side rest skeleton of the latest program posted for this alias.
-pub fn rig_of(alias: &str) -> Option<Arc<RigRest>> { registry(|r| r.rigs.get(alias).cloned()) }
+pub fn rig_of(alias: &str) -> Option<Arc<RigRest>> {
+    registry(|r| {
+        if let Some(rig) = r.rigs.get(alias) { return Some(rig.clone()); }
+        let product = r.installed.get(alias)?;
+        if r.wanted(alias) != Some(&product.hash) || r.withheld.contains_key(alias) { return None; }
+        product.evaluated_rig.clone()
+    })
+}
 
 /// Names with pending builds, for diagnostics.
 /// Script models whose current program failed to build: (alias, reason).
@@ -2721,6 +2781,45 @@ m
     }
 
     #[test]
+    fn humanoid_worker_rig_tracks_the_installed_revision() {
+        let alias = "gen/mdl/test-humanoid-worker-rig";
+        let request = |height| {
+            let mut spec = makepad_model::humanoid::HumanoidSpec::default();
+            spec.body.height = height;
+            spec.mhr_archive = Some(crate::HumanoidArchive::new("fixture.fmr".into(), (11, 42)));
+            request_model_for(&Quiet, alias, "character", vec![ProgramOp::Humanoid(Box::new(spec))]);
+            script_model_wanted(alias).unwrap()
+        };
+        let rig = |height| Arc::new(RigRest {
+            names: vec!["hips".into()], parent: vec![-1], pos: vec![[0., height, 0.]], rot: vec![[0., 0., 0., 1.]],
+        });
+        let old = request(160.);
+        assert!(script_model_in_world(alias) && pending_script_models().contains(alias));
+        registry(|r| r.world.remove(alias));
+        assert_eq!(request(160.), old);
+        assert!(script_model_in_world(alias), "a reload still waits for the pending hero");
+        assert!(rig_of(alias).is_none());
+        mark_script_model_installed_with_rig(alias, &old, Some(rig(0.82)));
+        assert_eq!(rig_of(alias).unwrap().pos[0][1], 0.82);
+        assert_eq!(request(160.), old);
+        assert!(rig_of(alias).is_some(), "replaying a scene must preserve the fitted joints");
+        let new = request(190.);
+        assert_ne!(old, new);
+        assert!(rig_of(alias).is_none(), "a pending revision must not borrow the old skeleton");
+        mark_script_model_installed_with_rig(alias, &new, Some(rig(1.03)));
+        mark_script_model_installed_with_rig(alias, &old, Some(rig(0.82)));
+        assert_eq!(script_model_state(alias), ScriptModelState::Ready);
+        assert_eq!(rig_of(alias).unwrap().pos[0][1], 1.03);
+        forget_script_model_install(alias);
+        assert!(rig_of(alias).is_none());
+        request_model_for(&Quiet, alias, "character", vec![ProgramOp::Humanoid(Box::default())]);
+        let built_in = Arc::downgrade(&rig_of(alias).unwrap());
+        forget_script_model_install(alias);
+        assert!(rig_of(alias).is_none() && built_in.upgrade().is_none(), "eviction releases authoring joints too");
+        registry(|r| r.queue.retain(|q| q.alias != alias));
+    }
+
+    #[test]
     fn a_posted_program_is_queued_once_and_answers_its_state() {
         let alias = "gen/mdl/test-registry-crate";
         let program = vec![ProgramOp::Op(Operation::Construction(ConstructionOperation { object: "b".into(), kind: Construction::Shape { shape: Shape::Box { size: [1.; 3], radius: 0., segments: 3 }, material: 0 } }))];
@@ -2728,6 +2827,7 @@ m
             request_builtin_model(alias, "prop", program.clone());
             request_builtin_model(alias, "prop", program.clone());
         });
+        assert!(!script_model_in_world(alias), "an app effect never holds a level load");
         assert_eq!(revisions.len(), 1, "an evaluation observes each alias once");
         assert_eq!(revisions[0].state(), Some(ScriptModelState::Building));
         let posted: Vec<ScriptModelRequest> = take_script_model_requests().into_iter().filter(|r| r.alias == alias).collect();

@@ -1,5 +1,5 @@
 //! A model program evaluated on its own (an editable model document): a fresh VM with
-//! `game.model_new`, the programs its `m.build()` posts captured instead of queued, and
+//! `game.model_new` and `game.humanoid_new`, their programs captured instead of queued, and
 //! what the builder said. No game loop and no app.
 
 use crate::model_verbs::{capture_programs, v_model_new, ScriptModelRequest};
@@ -33,6 +33,9 @@ pub fn evaluate(file: &str, source: &str) -> Result<Evaluated, Vec<String>> {
     let module = vm.new_module(id!(game));
     let log = Rc::new(Collect { messages: RefCell::new(Vec::new()), errors: RefCell::new(Vec::new()) });
     let host: Rc<dyn ModelHost> = log.clone();
+    let humanoids = host.clone();
+    vm.add_method(module, id!(humanoid_new), &[], move |vm, args| crate::humanoid_verb::v_humanoid_new(vm, &*humanoids, args));
+    vm.add_method(module, id!(humanoid_presets), &[], |vm, _| crate::humanoid_verb::v_humanoid_presets(vm));
     vm.add_method(module, id!(model_new), &[], move |vm, args| v_model_new(vm, &host, args));
     vm.capture_errors();
     let ((), programs) = capture_programs(|| {

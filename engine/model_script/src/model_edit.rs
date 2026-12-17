@@ -197,15 +197,15 @@ impl Recorder<'_, '_> {
                 let p = self.arg(1);
                 let parent = if p.is_nil() { String::new() } else { value_string(self.vm, p) };
                 if name.is_empty() || (parent.is_empty() && !p.is_nil() && !p.is_string_like()) { return Some(self.fail("joint(name, parent, vec3 offset)")); }
-                if parent.is_empty() {
-                    let builder = self.b();
-                    if builder.rigged || builder.ops.iter().any(|op| matches!(op, ProgramOp::Op(Operation::SoftBody(_)))) {
-                        return Some(self.fail("joint(name, parent, vec3 offset): this model already has a skeleton, so name its parent"));
-                    }
-                    builder.rigged = true;
-                }
                 let v = self.arg(2);
                 let translation = if v.is_nil() { [0.; 3] } else { let p = value_vec3(self.vm, v); [p.x as f64, p.y as f64, p.z as f64] };
+                if parent.is_empty() {
+                    let builder = self.b();
+                    if !builder.joints.is_empty() || builder.ops.iter().any(|op| matches!(op, ProgramOp::Op(Operation::SoftBody(_)))) {
+                        return Some(self.fail("joint(name, parent, vec3 offset): this model already has a skeleton, so name its parent"));
+                    }
+                    builder.joints.push((name.clone(), translation));
+                }
                 self.push(ProgramOp::Joint { name, parent, translation });
                 NIL
             }

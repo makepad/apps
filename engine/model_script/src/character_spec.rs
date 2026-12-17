@@ -22,8 +22,8 @@ impl SpecTree for V {
     fn color(&self) -> Option<[f64; 3]> {
         match self {
             V::Color(c) => {
-                // The VM's colour channels are f32 (byte / 255), linearised in f64.
-                let lin = |byte: u32| { let c = ((byte & 255) as f32 / 255.0) as f64; if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) } };
+                // Use the same portable transfer curve as "#rrggbb" presets.
+                let lin = |byte: u32| makepad_model::character::srgb_to_linear((byte & 255) as f64 / 255.);
                 Some([lin(c >> 24), lin(c >> 16), lin(c >> 8)])
             }
             V::Str(s) => makepad_model::character::hex_color(s),
@@ -35,18 +35,18 @@ impl SpecTree for V {
 const PRESETS_SOURCE: &str = include_str!("character_presets.splash");
 
 thread_local! {
-    static PRESETS: Vec<(String, V)> = load_presets();
+    static PRESETS: Vec<(String, V)> = load_presets("character_presets.splash", PRESETS_SOURCE);
 }
 
 /// The presets file evaluated in a VM of its own: `[name spec]` pairs.
-fn load_presets() -> Vec<(String, V)> {
+pub(crate) fn load_presets(file: &'static str, source: &'static str) -> Vec<(String, V)> {
     let mut host = Box::new(ScriptVmHost::new(0i32, ()));
     let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
     vm.capture_errors();
-    let list = vm.eval(ScriptMod::new("", "", "character_presets.splash", 1, 0, PRESETS_SOURCE, &[]));
+    let list = vm.eval(ScriptMod::new("", "", file, 1, 0, source, &[]));
     let errors = vm.take_errors();
-    assert!(errors.is_empty(), "character_presets.splash: {errors:?}");
-    let V::Arr(pairs) = Reader::new(&mut vm, Vec::new()).read(list) else { panic!("character_presets.splash is a list") };
+    assert!(errors.is_empty(), "{file}: {errors:?}");
+    let V::Arr(pairs) = Reader::new(&mut vm, Vec::new()).read(list) else { panic!("{file} is a list") };
     pairs.into_iter().map(|pair| match pair {
         V::Arr(p) if p.len() == 2 => match (&p[0], &p[1]) { (V::Str(name), spec) => (name.clone(), spec.clone()), _ => panic!("a preset is [name spec]") },
         _ => panic!("a preset is [name spec]"),

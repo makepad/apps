@@ -2,7 +2,7 @@
 //! `m.character` read the script's spec object (or a preset name) straight into the typed
 //! [`CharacterSpec`] through the model language's value reader. The named presets are
 //! Splash too (`character_presets.splash`, read once per thread).
-use crate::lang::{Reader, V};
+use crate::reader::{Reader, V};
 use makepad_model::character::{CharacterSpec, FpsArms, SpecTree};
 use makepad_script::*;
 

@@ -19,8 +19,12 @@ pub mod character_verb;
 pub mod humanoid_spec;
 pub mod humanoid_verb;
 pub mod headless;
+// Fab's CAD model language, built with the `cad` feature.
+#[cfg(feature = "cad")]
 pub mod lang;
 pub mod model_verbs;
+pub mod names;
+pub mod reader;
 pub mod rig_rest;
 pub mod value;
 pub mod vector;

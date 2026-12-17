@@ -51,7 +51,8 @@ makepad-git = { path = "../../../../libs/git" }
 makepad-code-values = { path = "../../../../libs/code_values" }
 makepad-edit-values = { path = "../../../../libs/edit_values" }
 makepad-script = { path = "../../../../platform/script" }
-makepad-model-script = { path = "../../engine/model_script" }
+# The model language (`lang`).
+makepad-model-script = { path = "../../engine/model_script", features = ["cad"] }
 # The studio lighting's environment: the generator's Three-point rig, baked off the UI thread.
 makepad-hdri-studio = { path = "../../engine/hdri_studio" }
 fab_controls = { package = "fab-controls", path = "../controls" }

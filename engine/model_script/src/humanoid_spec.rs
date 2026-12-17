@@ -1,7 +1,7 @@
 //! Splash values and trusted host inputs for the model worker's humanoid operation.
 #![forbid(unsafe_code)]
 
-use crate::lang::{Reader, V};
+use crate::reader::{Reader, V};
 use crate::ModelHost;
 use makepad_model::character::SpecTree;
 use makepad_model::humanoid::HumanoidSpec;

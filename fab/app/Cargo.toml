@@ -65,7 +65,8 @@ fab-paint-field = { path = "../paint_field" }
 makepad-csg-mech = { path = "../../../../libs/csg/csg_mech" }
 makepad-dynamics = { path = "../../../../libs/dynamics" }
 makepad-script = { path = "../../../../platform/script" }
-makepad-model-script = { path = "../../engine/model_script" }
+# The model language (`lang`).
+makepad-model-script = { path = "../../engine/model_script", features = ["cad"] }
 fab-plate = { path = "../plate" }
 fab-printability = { path = "../printability" }
 fab-loose = { path = "../loose" }

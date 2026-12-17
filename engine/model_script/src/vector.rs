@@ -138,9 +138,10 @@ impl Canvas {
         }
     }
 
-    /// Width at the canvas's historical size convention (1.35 em per px).
+    /// Width at the canvas's historical size convention (1.35 em per px), 0 when the
+    /// default face cannot be read (`text_face`).
     pub fn measure(text: &str, px: f32, spacing: f32) -> f32 {
-        Self::measure_with_face(&text_face("plex-semibold", None, None).expect("embedded text face"), text, px, spacing)
+        text_face("plex-semibold", None, None).map_or(0.0, |face| Self::measure_with_face(&face, text, px, spacing))
     }
 
     pub fn measure_with_face(face: &FontFace, text: &str, px: f32, spacing: f32) -> f32 {
@@ -150,10 +151,11 @@ impl Canvas {
         if text.is_empty() { 0.0 } else { line.advance * scale - spacing }
     }
 
-    /// Default face, for existing canvas callers. Text layers can select the
-    /// same embedded face and variations as an MSDF material.
+    /// Default face, for existing canvas callers; draws nothing (width 0) when it cannot be
+    /// read. Text layers can select the same faces and variations as an MSDF material.
     pub fn text(&mut self, text: &str, x: f32, y: f32, px: f32, align: Align, spacing: f32, color: Rgba, glow: f32, outline: Option<(Rgba, f32)>) -> f32 {
-        self.text_with_face(&text_face("plex-semibold", None, None).expect("embedded text face"), text, x, y, px, align, spacing, color, glow, outline)
+        let Ok(face) = text_face("plex-semibold", None, None) else { return 0.0 };
+        self.text_with_face(&face, text, x, y, px, align, spacing, color, glow, outline)
     }
 
     pub fn text_with_face(&mut self, face: &FontFace, text: &str, x: f32, y: f32, px: f32, align: Align, spacing: f32, color: Rgba, glow: f32, outline: Option<(Rgba, f32)>) -> f32 {

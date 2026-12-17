@@ -23,7 +23,8 @@ fab-materials = { path = "../../materials" }
 makepad-csg-graph = { path = "../../../../../libs/csg/csg_graph" }
 makepad-csg-math = { path = "../../../../../libs/csg/csg_math" }
 makepad-csg-mesh = { path = "../../../../../libs/csg/csg_mesh" }
-makepad-model-script = { path = "../../../engine/model_script" }
+# The model language (`lang`).
+makepad-model-script = { path = "../../../engine/model_script", features = ["cad"] }
 fab-model = { path = "../../model" }
 
 [dev-dependencies]

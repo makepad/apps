@@ -94,7 +94,7 @@ pub fn add_laid_out_fonts(bundle: &mut Bundle, analysis: &Analysis, source_root:
     // The UI font set the runtime loads at startup: a member the film never
     // lays out is still requested, so it ships too (as a one-glyph stub,
     // see `subset_bundle`) instead of a request that fails.
-    let manifest = String::from_utf8_lossy(makepad_platform::LATIN_FONT_ASSET_PACKAGE_MANIFEST).to_string();
+    let manifest = String::from_utf8_lossy(makepad_platform::LATIN_FONT_ASSET_MANIFEST).to_string();
     for web in manifest.lines().filter_map(|l| l.strip_prefix("asset=")) {
         if bundle.entries.contains_key(web) {
             continue;

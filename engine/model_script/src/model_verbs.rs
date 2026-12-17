@@ -472,9 +472,9 @@ struct ModelBuilder {
     /// (`game.model_new(name, {habitat})`): see [`script_model_habitat`].
     habitat: Option<String>,
     /// The names (`let`s) of each source body that made parts: its first line and names.
-    body_names: HashMap<u16, Option<(u32, Rc<crate::lang::names::Names>)>>,
+    body_names: HashMap<u16, Option<(u32, Rc<crate::names::Names>)>>,
     /// Call sites looked up: by body, line, column and whether it is the builder call.
-    sites: HashMap<(u16, u32, u32, bool), Option<crate::lang::names::Site>>,
+    sites: HashMap<(u16, u32, u32, bool), Option<crate::names::Site>>,
     /// How many parts each looped binding made so far (`bands[2]`).
     looped: HashMap<String, usize>,
     /// Text and sign materials' width / height (`m.aspect(mat)`).
@@ -536,14 +536,14 @@ const PART_TYPE_GLOBAL: &str = "__model_part_type";
 
 thread_local! {
     /// Parsed sources by content hash: every model a game builds reads the same file.
-    static BODY_NAMES: std::cell::RefCell<HashMap<u64, Rc<crate::lang::names::Names>>> = std::cell::RefCell::new(HashMap::new());
+    static BODY_NAMES: std::cell::RefCell<HashMap<u64, Rc<crate::names::Names>>> = std::cell::RefCell::new(HashMap::new());
 }
 
-fn body_names(text: &str) -> Option<Rc<crate::lang::names::Names>> {
+fn body_names(text: &str) -> Option<Rc<crate::names::Names>> {
     let mut h: u64 = 0xcbf29ce484222325;
     for byte in text.bytes() { h = (h ^ byte as u64).wrapping_mul(0x100000001b3); }
     if let Some(n) = BODY_NAMES.with(|m| m.borrow().get(&h).cloned()) { return Some(n); }
-    let n = Rc::new(crate::lang::names::parse(text).ok()?);
+    let n = Rc::new(crate::names::parse(text).ok()?);
     BODY_NAMES.with(|m| { let mut m = m.borrow_mut(); if m.len() > 16 { m.clear(); } m.insert(h, n.clone()); });
     Some(n)
 }
@@ -815,7 +815,7 @@ impl Recorder<'_, '_> {
     }
     /// The bindings round the call made at `ip` (`own`: this builder call, else a script
     /// call it is made inside), from the names of the source that holds it.
-    fn site_at(&mut self, ip: ScriptIp, own: bool) -> Option<crate::lang::names::Site> {
+    fn site_at(&mut self, ip: ScriptIp, own: bool) -> Option<crate::names::Site> {
         let loc = self.vm.ip_to_loc(ip)?;
         let key = (ip.body, loc.line, loc.col, own);
         if let Some(site) = self.b().sites.get(&key) { return site.clone(); }

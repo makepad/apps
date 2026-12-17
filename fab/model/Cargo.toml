@@ -25,7 +25,8 @@ makepad-fab-toolpath = { path = "../toolpath" }
 makepad-fab-gcode = { path = "../gcode" }
 makepad-fab-settings = { path = "../settings" }
 makepad-fab-slicer = { path = "../slicer" }
-makepad-model-script = { path = "../../engine/model_script" }
+# The model language (`lang`).
+makepad-model-script = { path = "../../engine/model_script", features = ["cad"] }
 fab-paint-field = { path = "../paint_field" }
 fab-colour = { path = "../colour" }
 makepad-script = { path = "../../../../platform/script" }

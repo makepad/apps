@@ -6,6 +6,12 @@ license = "MIT"
 publish = false
 description = "The Splash model builder: model_new / character_new record libs/model programs, hash them and post them to the build service's mailbox; no game loop, sim or widgets"
 
+[features]
+# The model language (`lang`, Fab's CAD): typed solid graph, constraints, SDF
+# fields, mechanisms and SVG sketches. Fab turns it on; the game builders
+# (`model_new`, `character_new`) and their web builds leave it off.
+cad = ["dep:makepad-csg-graph", "dep:makepad-csg-cad", "dep:makepad-csg-sdf", "dep:makepad-csg-mech", "dep:makepad-svg"]
+
 [dependencies]
 # The VM the builder's handles and verbs live in.
 makepad-script = { path = "../../../../platform/script" }
@@ -15,16 +21,18 @@ makepad-model = { path = "../../../../libs/model" }
 # The vector canvas (vector.rs): real glyph outlines and the coverage
 # rasteriser Makepad's own text uses, for `m.sign_material` and generated signs.
 makepad-font-core = { path = "../../../../libs/font_core" }
-# The model language lowers to the typed solid graph; SDF fields are Splash fns
-# compiled by the kernel compiler (csg_sdf).
-makepad-csg-graph = { path = "../../../../libs/csg/csg_graph" }
-makepad-csg-cad = { path = "../../../../libs/csg/csg_cad" }
-makepad-csg-sdf = { path = "../../../../libs/csg/csg_sdf" }
 makepad-csg-math = { path = "../../../../libs/csg/csg_math" }
-makepad-csg-mech = { path = "../../../../libs/csg/csg_mech" }
+# The model language (`cad`) lowers to the typed solid graph; SDF fields are
+# Splash fns compiled by the kernel compiler (csg_sdf).
+makepad-csg-graph = { path = "../../../../libs/csg/csg_graph", optional = true }
+makepad-csg-cad = { path = "../../../../libs/csg/csg_cad", optional = true }
+makepad-csg-sdf = { path = "../../../../libs/csg/csg_sdf", optional = true }
+makepad-csg-mech = { path = "../../../../libs/csg/csg_mech", optional = true }
 # SVG path data for the SvgPath sketch shape.
-makepad-svg = { path = "../../../../libs/svg" }
+makepad-svg = { path = "../../../../libs/svg", optional = true }
 
 [dev-dependencies]
+# Every test build turns `cad` on, so a plain test run covers the model language.
+makepad-model-script = { path = ".", features = ["cad"] }
 makepad-gltf = { path = "../../../../libs/gltf" }
 makepad-render = { path = "../../../../libs/render" }

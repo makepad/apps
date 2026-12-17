@@ -7,6 +7,25 @@ use makepad_script::syntax::{self, Kind, Loc, Node, Syntax};
 use std::collections::HashMap;
 use std::ops::Range;
 
+thread_local! {
+    /// [`work_done`]'s counts on this thread.
+    static WORK: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// How many program evaluations and syntax parses of a program's names this thread has run so
+/// far. A test reads it before and after a path to check how much work the path does by count,
+/// not by timing.
+pub fn work_done() -> (u64, u64) {
+    WORK.with(|w| w.get())
+}
+
+pub(crate) fn count_work(evaluations: u64, parses: u64) {
+    WORK.with(|w| {
+        let (e, p) = w.get();
+        w.set((e + evaluations, p + parses));
+    });
+}
+
 /// One place an object can be made at.
 #[derive(Clone, Debug)]
 pub struct Site {
@@ -216,6 +235,6 @@ fn binds_of(syntax: &Syntax, loc: &Loc) -> (Vec<Bind>, bool) {
 
 /// Parse a program for its names.
 pub fn parse(source: &str) -> Result<Names, syntax::SyntaxError> {
-    super::count_work(0, 1);
+    count_work(0, 1);
     Ok(Names::new(syntax::parse(source)?))
 }

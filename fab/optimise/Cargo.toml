@@ -12,7 +12,8 @@ fab-model = { path = "../model" }
 makepad-compute-program = { path = "../../../../libs/compute_program", version = "1.0.0" }
 makepad-compute-program-gpu = { path = "../../../../libs/compute_program_gpu", version = "1.0.0", optional = true }
 makepad-csg-math = { path = "../../../../libs/csg/csg_math" }
-makepad-model-script = { path = "../../engine/model_script" }
+# The model language (`lang`).
+makepad-model-script = { path = "../../engine/model_script", features = ["cad"] }
 
 [dev-dependencies]
 fab-plate = { path = "../plate" }

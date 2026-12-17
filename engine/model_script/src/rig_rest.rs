@@ -5,7 +5,8 @@ use makepad_model::{
     Joint, Operation, ProgramOp, RigOperation, RigState, Skeleton,
 };
 
-/// A built rig's rest skeleton, known when `m.build()` records the program.
+/// A built rig's rest skeleton. For a fitted archive, the worker supplies
+/// the evaluated transforms at installation.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct RigRest {
     pub names: Vec<String>,
@@ -92,6 +93,13 @@ fn edit_rest(skeleton: &mut Skeleton, state: &mut RigState, names: Option<&[Stri
     Some(())
 }
 
+/// Only worker evaluation knows the archive hierarchy or the final bind
+/// transforms of a stance baked into a static mesh.
+pub fn needs_fitted_rig(spec: &makepad_model::humanoid::HumanoidSpec) -> bool {
+    use makepad_model::humanoid::Pose;
+    spec.has_mhr() || (!spec.animated && !matches!(spec.pose, Pose::A | Pose::Rest))
+}
+
 pub fn rig_rest(program: &[ProgramOp]) -> Option<RigRest> {
     let mut skeleton = Skeleton { joints: Vec::new() };
     // SetSkeleton replaces the joint table, but the document keeps indexed rest overrides.
@@ -108,6 +116,10 @@ pub fn rig_rest(program: &[ProgramOp]) -> Option<RigRest> {
                     let base = parent.map_or([0.; 3], |p| world[p].1);
                     Joint { name: name.into(), parent: parent.map(|p| p as u32), translation: sub(world[i].1, base) }
                 }).collect();
+            }
+            ProgramOp::Humanoid(spec) => {
+                if needs_fitted_rig(spec) { return None; }
+                skeleton = makepad_model::humanoid::rest_skeleton(spec);
             }
             ProgramOp::Joint { name, parent, translation } => {
                 if name.is_empty() || skeleton.joints.iter().any(|j| j.name == *name) { return None; }

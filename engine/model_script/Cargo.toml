@@ -27,3 +27,4 @@ makepad-svg = { path = "../../../../libs/svg" }
 
 [dev-dependencies]
 makepad-gltf = { path = "../../../../libs/gltf" }
+makepad-render = { path = "../../../../libs/render" }

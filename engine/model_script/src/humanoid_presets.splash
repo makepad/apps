@@ -1,0 +1,161 @@
+// Named designs, in the order shown by game.humanoid_presets(). Height is in cm.
+// Each garment is a separate pattern. All palette entries are sRGB.
+[
+    ["studio_porcelain", {
+        name: "studio_porcelain"
+        body: {height: 172 frame: -37 fullness: -16 shoulders: -39 chest: -14 deltoids: -22 upper_arms: -23 forearms: -12 hand_size: -8 bust: 38 waist: -23 hips: 26 leg_length: 14 neck_width: -38 neck_length: 17}
+        face: {jaw_width: -19 chin_length: -9 cheekbones: 23 nose_width: -15 nose_bridge: -7 eye_tilt: 16 eye_size: 4 brow_height: -8 brow_thickness: -6 lip_fullness: 15 smile: 0.67}
+        skin: {melanin: 0.205 warmth: 0.02 redness: 0.32 freckles: 0.28 lip_tint: "#99413e"}
+        eyes: {iris: "emerald" limbal_ring: 0.71}
+        hair: {style: "layered_waves" color: "#401f18" tip_color: "#773e29" streak_color: "#bd7347" streak_amount: 0.11 part: -0.65 bangs: 0.34 length: 0.73 volume: 0.51 wave: 0.64}
+        outfit: [
+            {kind: "foldover_sweater" material: "knit" color: "#437f78" accent_color: "#86b6a1" ease: 0.21}
+            {kind: "pleated_skirt" material: "wool" color: "#282e45" accent_color: "#a89570" pleats: 24 hem: 0.31}
+            {kind: "boots" material: "leather" color: "#4b3027" accent_color: "#bd9460"}
+        ]
+    }],
+    ["athletic_runner", {
+        name: "athletic_runner"
+        body: {height: 179 frame: -9 muscle: 49 fullness: -22 shoulders: 9 bust: 19 hips: 16 calves: 26 thighs: 23 leg_length: 28}
+        face: {jaw_width: -12 cheekbones: 44 chin_prominence: 12 nose_width: 23 lip_fullness: 32 brow_thickness: 17 smile: 0.34}
+        skin: {melanin: 0.7 warmth: 0.46 redness: 0.17 roughness: 0.45}
+        eyes: {iris: "brown"}
+        hair: {style: "ponytail" color: "#21181c" tip_color: "#532f25" part: 0.15 length: 0.59 wave: 0.27}
+        outfit: [
+            {kind: "tank" material: "nylon" color: "#e2503f" accent_color: "#ffdb95" ease: -0.27}
+            {kind: "leggings" material: "nylon" color: "#282941" accent_color: "#ee7968"}
+            {kind: "sneakers" color: "#fff3df" accent_color: "#e04737"}
+        ]
+    }],
+    ["petite_bob", {
+        name: "petite_bob"
+        body: {height: 154 frame: -44 shoulders: -22 bust: 17 waist: -18 hips: 19 neck_width: -29 thigh_length: -7 hand_size: -16 foot_length: -19}
+        face: {face_width: 33 jaw_width: -32 chin_length: -51 nose_length: -36 nose_bridge: -29 eye_size: 16 eye_tilt: 35 eye_spacing: 13 brow_height: 18 brow_thickness: -24 lip_fullness: 4 mouth_width: -17 smile: 0.39}
+        skin: {melanin: 0.28 warmth: 0.29 redness: 0.3 lip_tint: "#a54c46"}
+        eyes: {iris: "dark"}
+        hair: {style: "bob" color: "#211d27" tip_color: "#432f40" bangs: 0.73 part: 0.17 length: 0.35}
+        outfit: [
+            {kind: "jacket" color: "#b3363d" accent_color: "#efd4a1" material: "leather" hem: 0.4}
+            {kind: "jeans" color: "#35527d" accent_color: "#b89067" material: "denim"}
+            {kind: "boots" material: "leather" color: "#33252f" accent_color: "#b28257"}
+        ]
+    }],
+    ["urban_jacket", {
+        name: "urban_jacket"
+        body: {height: 186 frame: 33 shoulders: 32 chest: 24 fullness: -15 muscle: 23 upper_arms: 14 arm_length: 8}
+        face: {jaw_width: 31 chin_prominence: 26 nose_width: 14 nose_bridge: 39 brow_height: -32 brow_thickness: 51 eye_size: -22 eye_tilt: -13 lip_fullness: -36 mouth_width: 21 ear_size: -4}
+        skin: {melanin: 0.48 warmth: 0.18 redness: 0.14 freckles: 0.08 age: 0.51 lip_tint: "#894e3a"}
+        eyes: {iris: "hazel" pupil: 0.57}
+        hair: {style: "undercut" color: "#291d19" tip_color: "#71432d" part: 0.57 volume: 0.53}
+        outfit: [
+            {kind: "jacket" material: "leather" color: "#a0582c" accent_color: "#f6d29b" ease: 0.19}
+            {kind: "jeans" material: "denim" color: "#2b4157" accent_color: "#bb9568"}
+            {kind: "boots" material: "leather" color: "#402c21" accent_color: "#876147"}
+        ]
+    }],
+    ["tall_sculptor", {
+        name: "tall_sculptor"
+        body: {height: 198 frame: 9 shoulders: -5 fullness: -21 leg_length: 44 torso_length: 8 arm_length: 22 neck_length: 21}
+        face: {face_width: -16 chin_length: 14 cheekbones: 29 nose_width: 19 lip_fullness: 28 eye_spacing: 9 brow_height: 18}
+        skin: {melanin: 0.85 warmth: 0.38 subsurface: 0.42}
+        eyes: {iris: "amber"}
+        hair: {style: "curly" color: "#23191b" tip_color: "#633b31" volume: 0.78 wave: 0.92 length: 0.38}
+        outfit: [
+            {kind: "blazer" color: "#635384" accent_color: "#efcfa9" material: "wool" ease: 0.2}
+            {kind: "trousers" color: "#dbbb91" accent_color: "#7c5845" material: "cotton"}
+            {kind: "loafers" color: "#46292b" material: "leather" accent_color: "#b58e50"}
+        ]
+    }],
+    ["heavy_brawler", {
+        name: "heavy_brawler" fighter: true
+        body: {height: 183 frame: 67 muscle: 73 fullness: 55 chest: 29 neck_width: 32 shoulders: 36 upper_arms: 29 forearms: 28 thighs: 19 hand_size: 23}
+        face: {face_width: 45 jaw_width: 61 chin_prominence: 42 lip_fullness: -24 nose_width: 41 nose_length: 18 brow_height: -29 brow_thickness: 44 eye_size: -18 mouth_width: 19 ear_size: 18}
+        skin: {melanin: 0.5 warmth: 0.17 redness: 0.26 age: 0.41 pores: 0.54 lip_tint: "#854d3c"}
+        eyes: {iris: "brown" pupil: 0.42}
+        hair: {style: "short_textured" color: "#382a24" tip_color: "#846558" streak_color: "#bdb5ab" streak_amount: 0.12 volume: 0.42}
+        outfit: [
+            {kind: "hoodie" color: "#20567d" accent_color: "#bbd0dc" material: "cotton" ease: 0.32}
+            {kind: "cargo" material: "nylon" color: "#525a52" accent_color: "#32372f" ease: 0.19}
+            {kind: "sneakers" color: "#e1ddc9" accent_color: "#33757b"}
+        ]
+    }],
+    ["cyber_ops", {
+        name: "cyber_ops"
+        body: {height: 175 frame: -4 muscle: 38 fullness: -18 hips: 21 shoulders: 5 bust: 17 waist: -24
+            deltoids: 24 knees: 11}
+        face: {face_width: -22 jaw_width: -12 nose_bridge: 34 chin_length: 11 eye_tilt: 14 brow_height: -8 lip_fullness: 18}
+        skin: {melanin: 0.4 warmth: -0.1 redness: 0.21}
+        eyes: {iris: "violet" limbal_ring: 0.79}
+        hair: {style: "long_straight" color: "#544555" tip_color: "#ceb8db" streak_color: "#b694ff" streak_amount: 0.26 part: -0.42 length: 0.83}
+        outfit: [
+            {kind: "tactical_vest" material: "nylon" color: "#1d3143" accent_color: "#6ce9ce"}
+            {kind: "cargo" material: "nylon" color: "#303947" accent_color: "#837ea9"}
+            {kind: "boots" material: "leather" color: "#1c2030" accent_color: "#73d9cf"}
+        ]
+    }],
+    ["classic_blazer", {
+        name: "classic_blazer"
+        body: {height: 168 frame: -7 fullness: 31 bust: 32 waist: -3 hips: 33 seat: 13 calves: 10}
+        face: {face_width: 21 jaw_width: 38 chin_length: -15 cheekbones: 48 nose_width: 36 nose_bridge: -24 nose_length: 7 eye_spacing: 17 eye_tilt: -13 lip_fullness: 36 mouth_width: 17 smile: 0.32}
+        skin: {melanin: 0.72 warmth: 0.51 age: 0.46 redness: 0.2 lip_tint: "#713741"}
+        eyes: {iris: "dark"}
+        hair: {style: "braids" color: "#2f201e" streak_color: "#ae8054" streak_amount: 0.22 part: 0.09 length: 0.68}
+        outfit: [
+            {kind: "blazer" material: "wool" color: "#8e3542" accent_color: "#e2b474"}
+            {kind: "pencil_skirt" material: "wool" color: "#62303c" accent_color: "#b48250" hem: 0.69}
+            {kind: "heels" material: "leather" color: "#4f2836" accent_color: "#e3ae72"}
+        ]
+    }],
+    ["amsterdam_cyclist", {
+        name: "amsterdam_cyclist"
+        body: {height: 190 frame: 21 muscle: 27 fullness: -21 leg_length: 28 thigh_length: 11 thighs: 28 calves: 19}
+        face: {face_width: -17 jaw_width: 19 chin_length: 28 nose_length: 28 nose_bridge: 23 brow_thickness: 39 eye_spacing: -6 eye_size: -14 lip_fullness: -28 smile: 0.47}
+        skin: {melanin: 0.24 warmth: 0.21 redness: 0.19 freckles: 0.42 lip_tint: "#aa6557"}
+        eyes: {iris: "blue_grey"}
+        hair: {style: "short_textured" color: "#795334" tip_color: "#d8ab65" streak_color: "#eacf97" streak_amount: 0.22 wave: 0.32}
+        outfit: [
+            {kind: "tshirt" material: "cotton" color: "#ed9733" accent_color: "#224256" sleeve: 0.3}
+            {kind: "shorts" material: "nylon" color: "#16354b" accent_color: "#dda94c"}
+            {kind: "sneakers" color: "#f7e9d2" accent_color: "#ee7835"}
+        ]
+    }],
+    ["studio_painter", {
+        name: "studio_painter"
+        body: {height: 162 frame: -24 fullness: 15 hips: 21 shoulders: -8 waist: -11 forearms: 14
+            arch: 18 forefoot: -9 head_size: 4 head_length: -8}
+        face: {cheekbones: 22 chin_length: -12 nose_length: 14 brow_height: 7 lip_fullness: 14 smile: 0.25}
+        skin: {melanin: 0.24 warmth: 0.2 freckles: 0.42 redness: 0.32}
+        eyes: {iris: "hazel"}
+        hair: {style: "updo" color: "#793727" tip_color: "#b86a44" bangs: 0.33 volume: 0.62}
+        outfit: [
+            {kind: "shirt" material: "satin" color: "#e8d1b3" accent_color: "#8c5a36"}
+            {kind: "trousers" material: "cotton" color: "#3d6770" accent_color: "#a48b6c"}
+            {kind: "loafers" material: "leather" color: "#60301f" accent_color: "#c9925e"}
+        ]
+    }],
+    ["gallery_curator", {
+        name: "gallery_curator"
+        body: {height: 178 frame: 22 fullness: 37 shoulders: 15 waist: 27 depth: 11
+            wrists: 13 ankles: 11 foot_width: 8 ribcage: 17 pelvis: 12}
+        face: {jaw_width: 18 chin_prominence: 19 nose_width: 16 brow_thickness: 14 mouth_width: 24 smile: 0.22}
+        skin: {melanin: 0.6 warmth: 0.16 age: 0.74 pores: 0.55}
+        eyes: {iris: "brown"}
+        hair: {style: "bald" color: "#4c453e"}
+        outfit: [
+            {kind: "sweater" material: "knit" color: "#e1b06b" accent_color: "#bf8642" ease: 0.27}
+            {kind: "trousers" material: "wool" color: "#484052" accent_color: "#846d66"}
+            {kind: "loafers" material: "leather" color: "#473133" accent_color: "#d4a875"}
+        ]
+    }],
+    ["neutral", {
+        name: "neutral"
+        body: {height: 173}
+        eyes: {iris: "hazel"}
+        hair: {style: "buzz" color: "#47352b"}
+        outfit: [
+            {kind: "tshirt" color: "#d7d2c4" material: "cotton"}
+            {kind: "jeans" color: "#395269" material: "denim"}
+            {kind: "sneakers" color: "#eee9df" accent_color: "#546d7f"}
+        ]
+    }]
+]

@@ -163,7 +163,7 @@ impl App {
     }
 
     pub(super) fn pick_action(&mut self, cx: &mut Cx, action: &PickAction) {
-        let filter = self.state.picks.filter.name();
+        let filter = self.state.picks.filter.worker_name();
         match action {
             PickAction::At { scene, from, dir, pixel, add, body } => {
                 let request = self.view_request(*scene, *from, *dir, *pixel, if *body { "body" } else { filter }, fab_ai::picks::Gesture::Click { add: *add });
@@ -173,7 +173,7 @@ impl App {
             }
             PickAction::SequentialEnter { scene, from, dir, pixel } => {
                 self.state.picks.sequential = true;
-                self.state.picks.filter = fab::tools::picks::PickKind::Any;
+                self.state.picks.filter = fab::tools::picks::PickFilter::ANY;
                 if self.state.params.focus.is_some() {
                     self.state.params.focus = None;
                 }
@@ -215,50 +215,12 @@ impl App {
                 fab::ui::redraw(cx, &[ids!(tool_overlay)]);
             }
             PickAction::Filter(kind) => {
-                use fab::tools::picks::PickKind;
-                use fab_ai::picks::Kind;
-                self.state.picks.sequential = false;
-                let changed = self.state.picks.filter != *kind;
-                if changed {
-                    self.state.picks.filter = *kind;
-                    self.pick_hover_stale = true;
-                    self.pick_hover_next = None;
-                    self.state.picks.under = None;
-                    // Clear active picks that are incompatible with the newly chosen selection mode
-                    // (and end any passive bevel/face command) so switching modes gives immediate,
-                    // unambiguous feedback instead of leaving a stale face/edge gizmo behind.
-                    let compatible = |p: &fab_ai::picks::Pick| match kind {
-                        PickKind::Any => true,
-                        PickKind::Face => matches!(p.kind, Kind::Face | Kind::Edit),
-                        PickKind::Edge => matches!(p.kind, Kind::Edge | Kind::Chain | Kind::Crease | Kind::Edges),
-                        PickKind::Vertex => matches!(p.kind, Kind::Vertex),
-                        PickKind::Feature => matches!(p.kind, Kind::Feature | Kind::Edit),
-                        PickKind::Body => matches!(p.kind, Kind::Body),
-                    };
-                    if self.picks.iter().any(|p| !compatible(p)) {
-                        self.round_end(cx);
-                        self.picks = Default::default();
-                        self.state.picks.list = Default::default();
-                        self.state.picks.rev = self.state.picks.rev.wrapping_add(1);
-                        if let Some(host) = &mut self.host {
-                            self.pick_calls.push(host.view_pick(fab_ai::picks::ViewPick::Select(json::obj(vec![("clear", Value::Bool(true))]))));
-                        }
-                    } else if matches!(kind, PickKind::Face | PickKind::Feature | PickKind::Body)
-                        && self.round.as_ref().is_some_and(round::RoundCmd::is_passive)
-                    {
-                        self.round_end(cx);
-                    }
-                }
-                if matches!(kind, PickKind::Edge | PickKind::Vertex | PickKind::Face | PickKind::Body)
-                    && self.state.params.focus.is_some()
-                {
-                    self.state.params.focus = None;
-                }
-                if matches!(kind, PickKind::Edge | PickKind::Vertex | PickKind::Any) {
-                    self.edge_bevel_auto_start(cx);
-                }
-                fab::ui::redraw(cx, &[ids!(tool_overlay), ids!(viewport), ids!(shape_handles)]);
-                cx.redraw_all();
+                let next = fab::tools::picks::PickFilter::from_kind(*kind);
+                self.apply_pick_filter(cx, next);
+            }
+            PickAction::ToggleFilter(kind) => {
+                let next = self.state.picks.filter.toggle_kind(*kind);
+                self.apply_pick_filter(cx, next);
             }
             PickAction::Clear => {
                 self.round_end(cx);
@@ -275,6 +237,79 @@ impl App {
         }
     }
 
+    fn apply_pick_filter(&mut self, cx: &mut Cx, next: fab::tools::picks::PickFilter) {
+        use fab_ai::picks::Kind;
+        self.state.picks.sequential = false;
+        let changed = self.state.picks.filter != next;
+        if changed {
+            self.state.picks.filter = next;
+            self.pick_hover_stale = true;
+            self.pick_hover_next = None;
+            self.state.picks.under = None;
+            // Prune active picks that are incompatible with the newly chosen selection filter
+            // (preserving compatible ones when combining or narrowing modes via Shift-click).
+            let compatible = |p: &fab_ai::picks::Pick| match p.kind {
+                Kind::Vertex => next.has_vertex(),
+                Kind::Edge | Kind::Chain | Kind::Crease | Kind::Edges => next.has_edge(),
+                Kind::Face | Kind::Edit | Kind::Feature => next.has_face(),
+                Kind::Body => next.has_body(),
+                Kind::Spot => next.is_any_preset(),
+            };
+            let removed: Vec<String> = self
+                .picks
+                .iter()
+                .filter(|p| !compatible(p))
+                .map(|p| p.id.clone())
+                .collect();
+            if !removed.is_empty() {
+                if removed.len() == self.picks.len() {
+                    self.round_end(cx);
+                    self.picks = Default::default();
+                    self.state.picks.list = Default::default();
+                    self.state.picks.rev = self.state.picks.rev.wrapping_add(1);
+                    if let Some(host) = &mut self.host {
+                        self.pick_calls.push(host.view_pick(fab_ai::picks::ViewPick::Select(json::obj(vec![("clear", Value::Bool(true))]))));
+                    }
+                } else {
+                    let kept: Vec<_> = self.picks.iter().filter(|p| compatible(p)).cloned().collect();
+                    let kept_views: Vec<_> = self
+                        .state
+                        .picks
+                        .list
+                        .iter()
+                        .filter(|v| !removed.iter().any(|id| id == &v.id))
+                        .cloned()
+                        .collect();
+                    self.picks = std::sync::Arc::new(kept);
+                    self.state.picks.list = std::sync::Arc::new(kept_views);
+                    self.state.picks.rev = self.state.picks.rev.wrapping_add(1);
+                    if let Some(host) = &mut self.host {
+                        let ids = Value::Arr(removed.into_iter().map(Value::Str).collect());
+                        self.pick_calls.push(host.view_pick(fab_ai::picks::ViewPick::Select(json::obj(vec![("remove", ids)]))));
+                    }
+                    if self.round.as_ref().is_some_and(round::RoundCmd::is_passive)
+                        && self.edge_bevel_picks_ready().is_none()
+                    {
+                        self.round_end(cx);
+                    }
+                }
+            } else if !next.has_edge()
+                && !next.has_vertex()
+                && self.round.as_ref().is_some_and(round::RoundCmd::is_passive)
+            {
+                self.round_end(cx);
+            }
+        }
+        if !next.is_any_preset() && self.state.params.focus.is_some() {
+            self.state.params.focus = None;
+        }
+        if next.has_edge() || next.has_vertex() {
+            self.edge_bevel_auto_start(cx);
+        }
+        fab::ui::redraw(cx, &[ids!(tool_overlay), ids!(viewport), ids!(shape_handles)]);
+        cx.redraw_all();
+    }
+
     /// The newest hover ray to the worker, unless one is out already (its answer sends the next).
     fn send_pick_hover(&mut self) {
         if self.pick_hover.is_some() {
@@ -282,7 +317,7 @@ impl App {
         }
         let Some(hover) = self.pick_hover_next.take() else { return };
         let filter = if fab::tools::picks::active(&self.state) {
-            self.state.picks.filter.name()
+            self.state.picks.filter.worker_name()
         } else {
             "any"
         };
@@ -474,9 +509,9 @@ impl App {
         }
         let Some(lost) = self.repick.as_ref().and_then(|r| r.lost.first()) else { return false };
         self.state.picks.filter = match lost.kind {
-            "face" => fab::tools::picks::PickKind::Face,
-            "vertex" => fab::tools::picks::PickKind::Vertex,
-            _ => fab::tools::picks::PickKind::Edge,
+            "face" => fab::tools::picks::PickFilter::FACE_ONLY,
+            "vertex" => fab::tools::picks::PickFilter::VERTEX_ONLY,
+            _ => fab::tools::picks::PickFilter::EDGE_ONLY,
         };
         cx.action(ShellAction::SetTool(Tool::Select));
         cx.action(StageAction::Gizmo(GizmoMode::Shape));

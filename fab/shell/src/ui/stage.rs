@@ -2260,27 +2260,24 @@ script_mod! {
                         drop_part := ViewButton{ a11y: {label: "Drop to plate"} draw_icon +: { svg: crate_resource("self://resources/icons/drop.svg") } }
                     }
                 }
-                // Pick kind filter (granular Vertex -> Edge -> Face -> Feature -> Body -> Any) in the 3D tab toolbar.
+                // Pick kind filter (granular Vertex -> Edge -> Face/Feature -> Body -> Any) in the 3D tab toolbar.
                 pick_rule := mod.widgets.FabVRule{}
                 pick_group := View{
                     width: Fit height: Fit flow: Right align: Align{y: 0.5} spacing: 1
                     a11y: {role: "radio_group" label: "Pick filter"}
-                    FabTip{ text: #(format!("Pick vertices ({}): a part's corner vertices to round or chamfer", keymap::shortcut(Key::PickVertex)))
+                    FabTip{ text: #(format!("Pick vertices ({}): corner vertices to round or chamfer (Shift-click to combine)", keymap::shortcut(Key::PickVertex)))
                         k_vertex := ViewToggle{ independent: true a11y: {label: "Pick vertices"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_vertex.svg") } }
                     }
-                    FabTip{ text: #(format!("Pick edges ({}): a part's edge (on a part drawn from its field, a crease or an edit's edges)", keymap::shortcut(Key::PickEdge)))
+                    FabTip{ text: #(format!("Pick edges ({}): edges, or creases on field parts (Shift-click to combine)", keymap::shortcut(Key::PickEdge)))
                         k_edge := ViewToggle{ independent: true a11y: {label: "Pick edges"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_edge.svg") } }
                     }
-                    FabTip{ text: #(format!("Pick faces ({}): a part's face (on a part drawn from its field, the edit)", keymap::shortcut(Key::PickFace)))
-                        k_face := ViewToggle{ independent: true a11y: {label: "Pick faces"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_face.svg") } }
+                    FabTip{ text: #(format!("Pick faces / features ({}): faces, or named features on field and mesh parts (Shift-click to combine)", keymap::shortcut(Key::PickFace)))
+                        k_face := ViewToggle{ independent: true a11y: {label: "Pick faces / features"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_face.svg") } }
                     }
-                    FabTip{ text: #(format!("Pick features ({}): a boss, a cut, a fillet, as the model names them", keymap::shortcut(Key::PickFeature)))
-                        k_feature := ViewToggle{ independent: true a11y: {label: "Pick features"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_feature.svg") } }
-                    }
-                    FabTip{ text: #(format!("Pick bodies ({}): the whole solid under the pointer", keymap::shortcut(Key::PickBody)))
+                    FabTip{ text: #(format!("Pick bodies ({}): the whole solid under the pointer (Shift-click to combine)", keymap::shortcut(Key::PickBody)))
                         k_body := ViewToggle{ independent: true a11y: {label: "Pick bodies"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_body.svg") } }
                     }
-                    FabTip{ text: #(format!("Pick any ({}): what lies under the pointer, an edge near it, else the face or feature", keymap::shortcut(Key::PickAny)))
+                    FabTip{ text: #(format!("Pick any ({}): vertex, edge, face, or feature under the pointer (Shift-click to combine)", keymap::shortcut(Key::PickAny)))
                         k_any := ViewToggle{ independent: true a11y: {label: "Pick any"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_any.svg") } }
                     }
                 }
@@ -3094,8 +3091,8 @@ struct ToolBarsKey {
     arrange: Option<u64>,
     /// Measure Fit's Turn and Clear.
     fit: bool,
-    /// Top tab toolbar's pick kind filter (shown in Design; inner `Some(kind)` only while picking is active).
-    pick_bar: Option<Option<crate::tools::picks::PickKind>>,
+    /// Top tab toolbar's pick kind filter (shown in Design; inner `Some(filter)` only while picking is active).
+    pick_bar: Option<Option<crate::tools::picks::PickFilter>>,
     /// Contextual bar for picked edges/faces/features or an active pick command (Round/Chamfer/Pull/Hole/Shell).
     pick_context: Option<PickContextKey>,
     /// Top tab toolbar's contextual Snap button (shown only during sketching / spline editing;
@@ -3612,6 +3609,9 @@ pub struct FabStage {
     /// Arrange's row shows (the rail's Arrange pressed): the gap, and the button that arranges.
     #[rust]
     arranging: bool,
+    /// Live Shift modifier state tracked across key & pointer events (for Shift-click combining).
+    #[rust]
+    shift_held: bool,
     /// How high the spline row's Extrude raises a spline (mm).
     #[rust(10.0)]
     extrude_h: f64,
@@ -4681,11 +4681,10 @@ pub enum StageAction {
 }
 
 /// The Edit shape row's pick kinds.
-const PICK_KINDS: [(&[LiveId], crate::tools::picks::PickKind); 6] = [
+const PICK_KINDS: [(&[LiveId], crate::tools::picks::PickKind); 5] = [
     (ids!(k_vertex), crate::tools::picks::PickKind::Vertex),
     (ids!(k_edge), crate::tools::picks::PickKind::Edge),
     (ids!(k_face), crate::tools::picks::PickKind::Face),
-    (ids!(k_feature), crate::tools::picks::PickKind::Feature),
     (ids!(k_body), crate::tools::picks::PickKind::Body),
     (ids!(k_any), crate::tools::picks::PickKind::Any),
 ];
@@ -4855,6 +4854,7 @@ impl Widget for FabStage {
             _ => None,
         };
         if let Some(held) = shift_change {
+            self.shift_held = held;
             if crate::tools::sketch::set_shift_held(cx, held) {
                 self.draw_keys.tools = None;
                 self.view.redraw(cx);
@@ -5589,7 +5589,9 @@ impl Widget for FabStage {
                 if crate::tools::array::active() {
                     crate::tools::array::cancel(cx);
                 }
-                if crate::tools::picks::active(state) && state.picks.filter == kind {
+                if self.shift_held && crate::tools::picks::active(state) {
+                    cx.action(crate::tools::picks::PickAction::ToggleFilter(kind));
+                } else if !self.shift_held && crate::tools::picks::active(state) && state.picks.filter.is_sole_kind(kind) {
                     cx.action(StageAction::Gizmo(GizmoMode::Off));
                 } else {
                     if state.tool != Tool::Select {
@@ -7419,8 +7421,13 @@ impl Widget for FabStage {
             let peek = cx.peek_walk_turtle(walk).size;
             if offered && active_tab == PartSideTab::Parts {
                 let avail_h = (peek.y - (crate::ui::area_notch::TOOLBAR_H + 20.0)).max(160.0);
+                let mut clear_search = false;
                 if let Some(mut panel) = v.widget(cx, ids!(model_ui.part_side.part_room.part_card.side_body.parts)).borrow_mut::<crate::ui::parts::FabPartsPanel>() {
                     panel.set_sidebar_max_h(avail_h);
+                    clear_search = panel.take_filter_cleared();
+                }
+                if clear_search {
+                    v.text_input(cx, ids!(model_ui.part_side.part_room.part_card.side_body.side_bar.side_search_parts.row.input)).set_text(cx, "");
                 }
             }
             // Width and right-edge placement for the unified sidebar card (using explicit
@@ -8464,7 +8471,7 @@ impl Widget for FabStage {
                     sp.widget(cx, ids!(sp_proj_group)).set_visible(cx, !in_op && sbk.any_proj && !is_text);
                     let can_slice = !in_op && matches!(sbk.kind, 0 | 1 | 5 | 6);
                     sp.widget(cx, ids!(sp_slice_wrap)).set_visible(cx, can_slice);
-                    let show_slice_accent = can_slice && sbk.slice_ready && !sbk.slice_pick;
+                    let show_slice_accent = can_slice && (sbk.slice_ready || sbk.slice_pick);
                     sp.widget(cx, ids!(sp_slice_accent_tip)).set_visible(cx, show_slice_accent);
                     sp.widget(cx, ids!(sp_slice_tip)).set_visible(cx, can_slice && !show_slice_accent);
                     sp.button(cx, ids!(sp_slice)).set_text(cx, if sbk.slice_pick { "Pick 3D object…" } else { "Slice" });
@@ -8721,7 +8728,8 @@ impl Widget for FabStage {
                 pg.set_visible(cx, tools.pick_bar.is_some());
                 if let Some(active_filter) = tools.pick_bar {
                     for (id, kind) in PICK_KINDS {
-                        pg.radio_button(cx, id).set_active(cx, active_filter == Some(kind), Animate::No);
+                        let on = active_filter.is_some_and(|f| f.button_active(kind));
+                        pg.radio_button(cx, id).set_active(cx, on, Animate::No);
                     }
                 }
                 v.widget(cx, ids!(render_row.modes_row.snap_rule)).set_visible(cx, tools.snap_btn.is_some());
@@ -10459,7 +10467,7 @@ mod tests {
                 for a in &follow {
                     if let Some(crate::tools::picks::PickAction::Filter(k)) = a.downcast_ref::<crate::tools::picks::PickAction>() {
                         got_filter = Some(*k);
-                        test.state.borrow_mut().picks.filter = *k;
+                        test.state.borrow_mut().picks.filter = crate::tools::picks::PickFilter::from_kind(*k);
                     }
                     if let Some(sa @ StageAction::Gizmo(g)) = a.downcast_ref::<StageAction>() {
                         got_gizmo = Some(*g);
@@ -10471,8 +10479,9 @@ mod tests {
         assert_eq!(got_filter, Some(crate::tools::picks::PickKind::Edge));
         assert_eq!(got_gizmo, Some(GizmoMode::Shape));
 
-        // Verify pick_group buttons progress left-to-right from granular (Vertex) to general (Body / Any).
-        let xs: Vec<f64> = [ids!(k_vertex), ids!(k_edge), ids!(k_face), ids!(k_feature), ids!(k_body), ids!(k_any)]
+        // Verify Face & Feature are unified into one option and buttons progress left-to-right from granular (Vertex) to general (Body / Any).
+        assert!(pg.widget(&test.cx, ids!(k_feature)).is_empty(), "Face and Feature are merged into one option");
+        let xs: Vec<f64> = [ids!(k_vertex), ids!(k_edge), ids!(k_face), ids!(k_body), ids!(k_any)]
             .iter()
             .map(|id| pg.radio_button(&test.cx, *id).area().rect(&test.cx).pos.x)
             .collect();
@@ -10589,8 +10598,14 @@ mod tests {
         let apply_follow = |test: &mut PartTest, follow: &[Action]| {
             let mut s = test.state.borrow_mut();
             for a in follow {
-                if let Some(crate::tools::picks::PickAction::Filter(k)) = a.downcast_ref() {
-                    s.picks.filter = *k;
+                match a.downcast_ref::<crate::tools::picks::PickAction>() {
+                    Some(crate::tools::picks::PickAction::Filter(k)) => {
+                        s.picks.filter = crate::tools::picks::PickFilter::from_kind(*k);
+                    }
+                    Some(crate::tools::picks::PickAction::ToggleFilter(k)) => {
+                        s.picks.filter = s.picks.filter.toggle_kind(*k);
+                    }
+                    _ => {}
                 }
                 if let Some(sa) = a.downcast_ref::<StageAction>() {
                     apply(&mut s, sa);
@@ -10598,7 +10613,7 @@ mod tests {
             }
         };
 
-        // 1. Clicking k_any from default GizmoMode::Off activates GizmoMode::Shape + PickKind::Any.
+        // 1. Clicking k_any from default GizmoMode::Off activates GizmoMode::Shape + PickFilter::ANY.
         test.draw_sized(dvec2(1200.0, 700.0));
         let pg = test.root.view(&test.cx, ids!(render_row.modes_row.pick_group));
         assert!(!pg.radio_button(&test.cx, ids!(k_any)).active(&test.cx));
@@ -10606,14 +10621,14 @@ mod tests {
         let follow = click_at(&mut test, any_pos);
         apply_follow(&mut test, &follow);
         assert_eq!(test.state.borrow().ui.gizmo, GizmoMode::Shape);
-        assert_eq!(test.state.borrow().picks.filter, crate::tools::picks::PickKind::Any);
+        assert_eq!(test.state.borrow().picks.filter, crate::tools::picks::PickFilter::ANY);
 
         // 2. Switch to k_edge -> leave Shape mode -> re-clicking k_edge STILL re-enters Shape + Edge!
         test.draw_sized(dvec2(1200.0, 700.0));
         let edge_pos = pg.radio_button(&test.cx, ids!(k_edge)).area().rect(&test.cx).center();
         let follow = click_at(&mut test, edge_pos);
         apply_follow(&mut test, &follow);
-        assert_eq!(test.state.borrow().picks.filter, crate::tools::picks::PickKind::Edge);
+        assert_eq!(test.state.borrow().picks.filter, crate::tools::picks::PickFilter::EDGE_ONLY);
         test.draw_sized(dvec2(1200.0, 700.0));
         assert!(pg.radio_button(&test.cx, ids!(k_edge)).active(&test.cx));
 
@@ -10623,7 +10638,7 @@ mod tests {
         let follow = click_at(&mut test, edge_pos);
         apply_follow(&mut test, &follow);
         assert_eq!(test.state.borrow().ui.gizmo, GizmoMode::Shape, "re-clicking k_edge re-enters Shape mode");
-        assert_eq!(test.state.borrow().picks.filter, crate::tools::picks::PickKind::Edge);
+        assert_eq!(test.state.borrow().picks.filter, crate::tools::picks::PickFilter::EDGE_ONLY);
 
         // 3. Picking an edge shows contextual pick_bar (Round / Chamfer / Clear) and yields seam_bar.
         {
@@ -10703,7 +10718,7 @@ mod tests {
         let follow = click_at(&mut test, vertex_pos);
         apply_follow(&mut test, &follow);
         assert_eq!(test.state.borrow().ui.gizmo, GizmoMode::Shape);
-        assert_eq!(test.state.borrow().picks.filter, crate::tools::picks::PickKind::Vertex);
+        assert_eq!(test.state.borrow().picks.filter, crate::tools::picks::PickFilter::VERTEX_ONLY);
         {
             let mut s = test.state.borrow_mut();
             s.picks.rev += 1;
@@ -10725,7 +10740,67 @@ mod tests {
         assert!(pkb.widget(&test.cx, ids!(pk_chamfer_tip)).visible(), "Chamfer is offered for vertex picks");
         assert!(!pkb.widget(&test.cx, ids!(pk_pull_tip)).visible(), "Pull is hidden for vertex picks");
 
-        // 6. Clicking already-active k_vertex in Shape mode toggles cleanly back to GizmoMode::Off.
+        // 6. Shift-clicking k_edge and k_face combines multiple selection modes simultaneously,
+        //    lights all active buttons, never drops to zero modes, and plain-clicking narrows or exits.
+        let shift_click_at = |test: &mut PartTest, pos: DVec2| -> Vec<Action> {
+            let mut out = Vec::new();
+            let mods = KeyModifiers { shift: true, ..Default::default() };
+            for ev in [
+                Event::MouseDown(MouseDownEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: mods, handled: Default::default(), time: 2.0 }),
+                Event::MouseUp(MouseUpEvent { abs: pos, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: mods, time: 2.01 }),
+            ] {
+                let actions = test.cx.capture_actions(|cx| {
+                    test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                });
+                if !actions.is_empty() {
+                    let follow = test.cx.capture_actions(|cx| {
+                        let aev = Event::Actions(actions);
+                        test.root.handle_event(cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                    });
+                    out.extend(follow);
+                }
+            }
+            out
+        };
+        let face_pos = pg.radio_button(&test.cx, ids!(k_face)).area().rect(&test.cx).center();
+        let follow = shift_click_at(&mut test, edge_pos);
+        apply_follow(&mut test, &follow);
+        assert_eq!(test.state.borrow().picks.filter.worker_name(), "vertex+edge");
+        test.draw_sized(dvec2(1200.0, 700.0));
+        assert!(pg.radio_button(&test.cx, ids!(k_vertex)).active(&test.cx));
+        assert!(pg.radio_button(&test.cx, ids!(k_edge)).active(&test.cx));
+        assert!(!pg.radio_button(&test.cx, ids!(k_face)).active(&test.cx));
+
+        let follow = shift_click_at(&mut test, face_pos);
+        apply_follow(&mut test, &follow);
+        test.draw_sized(dvec2(1200.0, 700.0));
+        assert!(pg.radio_button(&test.cx, ids!(k_vertex)).active(&test.cx));
+        assert!(pg.radio_button(&test.cx, ids!(k_edge)).active(&test.cx));
+        assert!(pg.radio_button(&test.cx, ids!(k_face)).active(&test.cx));
+        assert!(!pg.radio_button(&test.cx, ids!(k_any)).active(&test.cx));
+
+        // Shift-clicking k_edge off leaves Vertex + Face.
+        let follow = shift_click_at(&mut test, edge_pos);
+        apply_follow(&mut test, &follow);
+        assert_eq!(test.state.borrow().picks.filter.worker_name(), "vertex+face");
+        test.draw_sized(dvec2(1200.0, 700.0));
+        assert!(pg.radio_button(&test.cx, ids!(k_vertex)).active(&test.cx));
+        assert!(!pg.radio_button(&test.cx, ids!(k_edge)).active(&test.cx));
+        assert!(pg.radio_button(&test.cx, ids!(k_face)).active(&test.cx));
+
+        // Plain-clicking k_vertex from a multi-mode combo narrows to Vertex-only (staying in Shape mode).
+        let follow = click_at(&mut test, vertex_pos);
+        apply_follow(&mut test, &follow);
+        assert_eq!(test.state.borrow().ui.gizmo, GizmoMode::Shape);
+        assert_eq!(test.state.borrow().picks.filter, crate::tools::picks::PickFilter::VERTEX_ONLY);
+
+        // Shift-clicking the sole remaining mode keeps it active (never leaves 0 modes).
+        let follow = shift_click_at(&mut test, vertex_pos);
+        apply_follow(&mut test, &follow);
+        assert_eq!(test.state.borrow().ui.gizmo, GizmoMode::Shape);
+        assert_eq!(test.state.borrow().picks.filter, crate::tools::picks::PickFilter::VERTEX_ONLY);
+
+        // 7. Plain-clicking sole active k_vertex in Shape mode toggles cleanly back to GizmoMode::Off.
         let follow = click_at(&mut test, vertex_pos);
         apply_follow(&mut test, &follow);
         assert_eq!(test.state.borrow().ui.gizmo, GizmoMode::Off, "re-clicking active pick filter exits Shape mode");
@@ -10771,7 +10846,7 @@ mod tests {
             s.scene_state.select_only(ElementId(0));
             s.tool = Tool::Select;
             s.ui.gizmo = GizmoMode::Shape;
-            s.picks.filter = crate::tools::picks::PickKind::Edge;
+            s.picks.filter = crate::tools::picks::PickFilter::EDGE_ONLY;
             s.picks.list = std::sync::Arc::new(vec![crate::tools::picks::PickView {
                 id: "p1".into(),
                 kind: "edge".into(),

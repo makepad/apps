@@ -1044,3 +1044,84 @@
         );
         assert!(shifted.consumed, "Shift+O must trigger orbit around selection");
     }
+
+    #[test]
+    fn orbit_turns_around_selected_object_feature_and_subelement_pick() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let pane = PaneId::PRIMARY;
+        let mut state = AppState::default();
+        state.plate.bed_max = [350.0, 320.0];
+        let mut scene = Scene::empty();
+        let a_id = ElementId::from_index(0);
+        let b_id = ElementId::from_index(1);
+        let a_bounds = Aabb { min: vec3(0.05, 0.05, 0.0), max: vec3(0.09, 0.09, 0.04) };
+        let b_bounds = Aabb { min: vec3(0.22, 0.20, 0.0), max: vec3(0.28, 0.26, 0.06) };
+        for (id, name, bounds) in [(a_id, "part/a", a_bounds), (b_id, "part/b", b_bounds)] {
+            scene.elements.push(Element { id, name: name.into(), bounds: aabb_empty(), ranges: Vec::new(), triangle_count: 0 });
+            scene.set_field_bounds(id, bounds);
+            state.plate.parts.push(PlatePart {
+                object: name.into(),
+                element: Some(id),
+                printed: true,
+                model_from_printer: [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                ],
+                ..Default::default()
+            });
+        }
+        state.scene = std::sync::Arc::new(scene);
+        let cam = state.view.camera_mut(pane);
+        (cam.target, cam.eye) = (vec3(0.175, 0.16, 0.02), vec3(0.55, -0.25, 0.35));
+
+        let orbit_at = |state: &mut AppState, cx: &mut Cx, hit: Option<RayHit>| {
+            let mut nav = Navigator::default();
+            let pos = dvec2(400.0, 300.0);
+            let mods = KeyModifiers::default();
+            nav.handle(cx, &ViewportInput { rect: TEST_RECT, kind: ViewportInputKind::PointerDown { button: PointerButton::Middle, pos, mods, tap_count: 1 }, hit }, state);
+            for _ in 0..4 {
+                nav.handle(cx, &ViewportInput { rect: TEST_RECT, kind: ViewportInputKind::PointerMove { pos, delta: dvec2(8.0, -4.0), mods, buttons: 4 }, hit }, state);
+            }
+            nav.handle(cx, &ViewportInput { rect: TEST_RECT, kind: ViewportInputKind::Frame { dt: 1.0 / 60.0, time: 1.0 }, hit: None }, state);
+            nav.pivot.expect("orbit pivot")
+        };
+
+        // 1. With part A selected, dragging on part B (or the plate) still orbits around part A's centre.
+        state.scene_state.select_only(a_id);
+        let hit_b = RayHit { element: b_id, batch: u32::MAX, triangle: u32::MAX, t: 0.2, point: vec3(0.25, 0.23, 0.06), normal: vec3(0.0, 0.0, 1.0), bary: [0.0, 0.0] };
+        let pivot = orbit_at(&mut state, &mut cx, Some(hit_b));
+        assert!((pivot - aabb_center(&a_bounds)).length() < 1e-5, "expected selected part A centre, got {pivot:?}");
+
+        // 2. With a feature focused on part A, orbiting turns around that focused feature's centre.
+        state.params.focus = Some("part/boss".into());
+        state.params.parts.push(std::sync::Arc::new(crate::params::PartParamsView {
+            object: "part/a".into(),
+            boxes: vec![crate::params::ObjectBox {
+                object: "part/boss".into(),
+                min: [70.0, 70.0, 40.0],
+                max: [90.0, 90.0, 60.0],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        let pivot = orbit_at(&mut state, &mut cx, Some(hit_b));
+        assert!((pivot - vec3(0.08, 0.08, 0.05)).length() < 1e-5, "expected focused feature centre, got {pivot:?}");
+
+        // 3. With a face picked on part A, orbiting turns around that picked face's centre.
+        state.picks.list = std::sync::Arc::new(vec![crate::tools::picks::PickView {
+            id: "p1".into(),
+            kind: "face".into(),
+            label: "a.top".into(),
+            object: "part/a".into(),
+            at: Some(([70.0, 70.0, 40.0], [0.0, 0.0, 1.0])),
+            bounds: None,
+            outline: std::sync::Arc::new(vec![
+                vec![[50.0, 50.0, 40.0], [90.0, 50.0, 40.0]],
+                vec![[90.0, 50.0, 40.0], [90.0, 90.0, 40.0]],
+            ]),
+            tint: Vec::new(),
+        }]);
+        let pivot = orbit_at(&mut state, &mut cx, None);
+        assert!((pivot - vec3(0.07, 0.07, 0.04)).length() < 1e-5, "expected picked face centre, got {pivot:?}");
+    }

@@ -2974,7 +2974,15 @@ fn commit_param_preserving_paint(
                     let saved_compiled = ctx.session.compiled.clone();
                     let saved_last = ctx.session.last.clone();
                     let saved_picks_list = ctx.session.picks.list.clone();
-                    if matches!(inner, Job::FaceTransform { .. } | Job::PaintEdit { .. } | Job::Param { .. } | Job::SeamBevel { .. }) {
+                    if matches!(
+                        inner,
+                        Job::Place { .. }
+                            | Job::TestPrints { .. }
+                            | Job::FaceTransform { .. }
+                            | Job::PaintEdit { .. }
+                            | Job::Param { .. }
+                            | Job::SeamBevel { .. }
+                    ) {
                         let _ = ctx.session.rebuild();
                     }
                     if let Some(picks) = pre_picks {

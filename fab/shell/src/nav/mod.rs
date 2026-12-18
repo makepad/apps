@@ -519,16 +519,131 @@ impl Navigator {
         self.anim = (!done).then_some(anim);
         self.commit(state, camera, preset);
     }
+}
 
+/// World-space (metres) centre of the active selection, preferring the most specific selected
+/// feature first: picked sub-element(s) (face, edge, vertex, feature) -> focused feature ->
+/// selected sketch curve/vertices -> selected 3D object(s) (including live poses).
+pub fn selected_orbit_pivot(state: &AppState) -> Option<Vec3f> {
+    // 1. Sub-element picks (selected faces, edges, vertices, features, bodies).
+    if !state.picks.list.is_empty() {
+        let mut lo = [f64::MAX; 3];
+        let mut hi = [f64::MIN; 3];
+        let mut push_mm = |p: [f64; 3]| {
+            if p.iter().all(|v| v.is_finite()) {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+        };
+        for pick in state.picks.list.iter() {
+            let mut had_outline = false;
+            for line in pick.outline.iter() {
+                for &pt in line {
+                    if let Some(q) = crate::tools::picks::on_plate_for(state, &pick.object, Some(&pick.label), pt) {
+                        push_mm(q);
+                        had_outline = true;
+                    }
+                }
+            }
+            if !had_outline {
+                if let Some((pt, _)) = pick.at {
+                    if let Some(q) = crate::tools::picks::on_plate_for(state, &pick.object, Some(&pick.label), pt) {
+                        push_mm(q);
+                    }
+                } else if let Some((b_lo, b_hi)) = pick.bounds {
+                    for pt in [b_lo, b_hi] {
+                        if let Some(q) = crate::tools::picks::on_plate_for(state, &pick.object, Some(&pick.label), pt) {
+                            push_mm(q);
+                        }
+                    }
+                }
+            }
+        }
+        if lo[0] <= hi[0] {
+            return Some(vec3(
+                ((lo[0] + hi[0]) * 0.5 * 0.001) as f32,
+                ((lo[1] + hi[1]) * 0.5 * 0.001) as f32,
+                ((lo[2] + hi[2]) * 0.5 * 0.001) as f32,
+            ));
+        }
+    }
+
+    // 2. Focused feature in the Parts / Features tree or viewport.
+    if let Some(focus) = state.params.focus.as_deref() {
+        for pp in &state.params.parts {
+            if let Some(b) = pp.object_box(focus) {
+                let mut c = vec3(
+                    ((b.min[0] + b.max[0]) * 0.5 * 0.001) as f32,
+                    ((b.min[1] + b.max[1]) * 0.5 * 0.001) as f32,
+                    ((b.min[2] + b.max[2]) * 0.5 * 0.001) as f32,
+                );
+                if let Some(el) = state.plate.parts.iter().find(|p| p.object == pp.object).and_then(|p| p.element) {
+                    if let Some(pose) = state.scene_state.pose(el) {
+                        c = crate::model::state::pose_apply(&pose, c);
+                    }
+                }
+                if c.is_finite() {
+                    return Some(c);
+                }
+            }
+        }
+    }
+
+    // 3. Selected 2D sketch vertices, curves, or regions.
+    if let Some(p) = crate::tools::sketch::selected_pivot_world(state) {
+        if p.is_finite() {
+            return Some(p);
+        }
+    }
+
+    // 4. Selected 3D object(s), honouring live poses.
+    if !state.scene_state.selection.set.is_empty() {
+        let mut b = aabb_empty();
+        for &id in &state.scene_state.selection.set {
+            let el_bounds = state
+                .scene
+                .element(id)
+                .map(|e| e.bounds)
+                .filter(|eb| !aabb_is_empty(eb))
+                .or_else(|| {
+                    let i = state.plate.part_of(id)?;
+                    let p = &state.plate.parts[i];
+                    let min = vec3((p.min_mm[0] * 0.001) as f32, (p.min_mm[1] * 0.001) as f32, (p.min_mm[2] * 0.001) as f32);
+                    let max = vec3((p.max_mm[0] * 0.001) as f32, (p.max_mm[1] * 0.001) as f32, (p.max_mm[2] * 0.001) as f32);
+                    (min.x <= max.x && min.y <= max.y && min.z <= max.z).then_some(Aabb { min, max })
+                });
+            if let Some(eb) = el_bounds {
+                if let Some(pose) = state.scene_state.pose(id) {
+                    let c = crate::model::state::pose_apply(&pose, aabb_center(&eb));
+                    let half = (eb.max - eb.min) * 0.5;
+                    b = aabb_union(&b, &Aabb { min: c - half, max: c + half });
+                } else {
+                    b = aabb_union(&b, &eb);
+                }
+            }
+        }
+        if !aabb_is_empty(&b) {
+            return Some(aabb_center(&b));
+        }
+    }
+
+    None
+}
+
+impl Navigator {
     /// Turn to the selection's centre (else the plate's) and orbit about it from where the
     /// camera stands: the way back to orbiting a thing after the pivot ended up next to the eye.
     pub fn orbit_around_selection(&mut self, state: &mut AppState) {
-        let b = state.selection_bounds().unwrap_or(state.scene.bounds);
-        if aabb_is_empty(&b) {
+        let centre = selected_orbit_pivot(state).or_else(|| {
+            let b = state.scene.bounds;
+            (!aabb_is_empty(&b)).then(|| aabb_center(&b))
+        });
+        let Some(centre) = centre else {
             return;
-        }
+        };
         let mut to = self.heading(state);
-        let centre = aabb_center(&b);
         if (to.eye - centre).length() < orbit::MIN_DISTANCE * 10.0 {
             return;
         }
@@ -551,14 +666,17 @@ impl Navigator {
         self.begin_drag(drag, *state.view.camera(self.pane));
     }
 
-    /// What an orbit that starts on `press` turns about. On an object the view shows whole, the
-    /// object's centre; on an object the view is zoomed into, or on the plate, the point pressed;
-    /// off both, the selection's centre, else the plate's.
+    /// What an orbit turns about: always the selected object / feature when something is selected;
+    /// otherwise, on an object the view shows whole its centre, on an object zoomed into or the
+    /// plate the point pressed, else the plate's centre / look point.
     fn orbit_pivot(&self, state: &AppState, press: Option<Press>) -> Vec3f {
+        if let Some(p) = selected_orbit_pivot(state) {
+            return p;
+        }
         match press.filter(|p| p.point.is_finite()) {
             Some(press) => press.part.and_then(|e| framed_centre(state, self.pane, self.last_rect, e)).unwrap_or(press.point),
             None => {
-                let b = state.selection_bounds().unwrap_or(state.scene.bounds);
+                let b = state.scene.bounds;
                 if aabb_is_empty(&b) {
                     state.view.camera(self.pane).target
                 } else {
@@ -1077,7 +1195,11 @@ impl Navigator {
             let preset = state.view.pane(self.pane).preset;
             let mut to = self.heading(state);
             self.break_auto_ortho(&mut to, preset);
-            orbit::orbit_trackball(&mut to, dx, dy);
+            if let Some(pivot) = selected_orbit_pivot(state) {
+                orbit::orbit_about(&mut to, pivot, OrbitStyle::Trackball, dx, dy);
+            } else {
+                orbit::orbit_trackball(&mut to, dx, dy);
+            }
             let held = self.held_orbit.clone();
             self.glide(state, to, ANIM_FAST, None);
             self.held_orbit = held;
@@ -1112,6 +1234,8 @@ impl Navigator {
                     .selection_bounds()
                     .unwrap_or_else(|| state.frame_all_bounds_in(self.pane));
                 self.frame(cx, state, b, true);
+                state.request_parts_reveal();
+                cx.redraw_all();
                 InputResponse {
                     consumed: true,
                     redraw: true,
@@ -1286,7 +1410,11 @@ impl Navigator {
                 let preset = state.view.pane(self.pane).preset;
                 let mut cam = *state.view.camera(self.pane);
                 self.break_auto_ortho(&mut cam, preset);
-                orbit::orbit_trackball(&mut cam, dx * rate, dy * rate);
+                if let Some(pivot) = selected_orbit_pivot(state) {
+                    orbit::orbit_about(&mut cam, pivot, OrbitStyle::Trackball, dx * rate, dy * rate);
+                } else {
+                    orbit::orbit_trackball(&mut cam, dx * rate, dy * rate);
+                }
                 self.commit(state, cam, None);
                 redraw = true;
             }
@@ -1485,7 +1613,11 @@ impl NavController for Navigator {
         let preset = state.view.pane(self.pane).preset;
         let mut cam = *state.view.camera(self.pane);
         self.break_auto_ortho(&mut cam, preset);
-        self.apply_orbit(&mut cam, style, dx, dy);
+        if let Some(pivot) = selected_orbit_pivot(state) {
+            orbit::orbit_about(&mut cam, pivot, style, dx, dy);
+        } else {
+            self.apply_orbit(&mut cam, style, dx, dy);
+        }
         self.commit(state, cam, None);
     }
 

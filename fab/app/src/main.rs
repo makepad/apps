@@ -2324,6 +2324,53 @@ impl App {
             cx.action(fab::ui::stage::StageAction::ViewPie);
             return true;
         }
+        // Active Face Inset mode (`I` on selected face): direct numeric typing, +/- stepping,
+        // Enter to commit curve(s) on the surface, Esc / I to cancel.
+        if fab::tools::sketch::is_face_inset_active() && !m.control && !m.logo && !m.alt {
+            let typed_ch = match ke.key_code {
+                KeyCode::Key0 | KeyCode::Numpad0 if !m.shift => Some('0'),
+                KeyCode::Key1 | KeyCode::Numpad1 if !m.shift => Some('1'),
+                KeyCode::Key2 | KeyCode::Numpad2 if !m.shift => Some('2'),
+                KeyCode::Key3 | KeyCode::Numpad3 if !m.shift => Some('3'),
+                KeyCode::Key4 | KeyCode::Numpad4 if !m.shift => Some('4'),
+                KeyCode::Key5 | KeyCode::Numpad5 if !m.shift => Some('5'),
+                KeyCode::Key6 | KeyCode::Numpad6 if !m.shift => Some('6'),
+                KeyCode::Key7 | KeyCode::Numpad7 if !m.shift => Some('7'),
+                KeyCode::Key8 | KeyCode::Numpad8 if !m.shift => Some('8'),
+                KeyCode::Key9 | KeyCode::Numpad9 if !m.shift => Some('9'),
+                KeyCode::Period | KeyCode::NumpadDecimal if !m.shift => Some('.'),
+                _ => None,
+            };
+            if let Some(ch) = typed_ch {
+                fab::tools::sketch::face_inset_push_char(cx, ch);
+                return true;
+            }
+            match ke.key_code {
+                KeyCode::Escape | KeyCode::KeyI if !ke.is_repeat => {
+                    fab::tools::sketch::cancel_face_inset_op(cx);
+                    return true;
+                }
+                KeyCode::ReturnKey | KeyCode::NumpadEnter if !ke.is_repeat => {
+                    fab::tools::sketch::commit_face_inset_op(cx, &self.state);
+                    return true;
+                }
+                KeyCode::Backspace => {
+                    fab::tools::sketch::face_inset_pop_char(cx);
+                    return true;
+                }
+                KeyCode::Equals | KeyCode::NumpadAdd | KeyCode::ArrowUp => {
+                    let step = if m.shift { 0.1 } else { 0.5 };
+                    fab::tools::sketch::step_face_inset(cx, step);
+                    return true;
+                }
+                KeyCode::Minus | KeyCode::NumpadSubtract | KeyCode::ArrowDown => {
+                    let step = if m.shift { 0.1 } else { 0.5 };
+                    fab::tools::sketch::step_face_inset(cx, -step);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         // Drawing and 3D primitive creation shortcuts (Design mode, outside Sculpt/Paint/Force,
         // modal transforms, and active spline point edits).
         if model_keys
@@ -2355,9 +2402,8 @@ impl App {
                     KeyCode::Key1 => Some(fab::tools::picks::PickKind::Vertex),
                     KeyCode::Key2 => Some(fab::tools::picks::PickKind::Edge),
                     KeyCode::Key3 => Some(fab::tools::picks::PickKind::Face),
-                    KeyCode::Key4 => Some(fab::tools::picks::PickKind::Feature),
-                    KeyCode::Key5 => Some(fab::tools::picks::PickKind::Body),
-                    KeyCode::Key6 => Some(fab::tools::picks::PickKind::Any),
+                    KeyCode::Key4 => Some(fab::tools::picks::PickKind::Body),
+                    KeyCode::Key5 => Some(fab::tools::picks::PickKind::Any),
                     _ => None,
                 };
                 if let Some(kind) = pick_filter {
@@ -2397,6 +2443,14 @@ impl App {
                     KeyCode::KeyT => {
                         fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, None, false, true, None, ke.is_repeat);
                         return true;
+                    }
+                    KeyCode::KeyI if !ke.is_repeat => {
+                        if self.state.picks.list.iter().any(|p| p.kind == "face")
+                            || fab::tools::picks::active(&self.state)
+                        {
+                            fab::tools::sketch::start_face_inset_op(cx, &self.state);
+                            return true;
+                        }
                     }
                     _ => {}
                 }
@@ -2555,13 +2609,26 @@ impl App {
                 cx.redraw_all();
                 return true;
             }
+            if fab::tools::sketch::is_slice_picking() {
+                fab::tools::sketch::cancel_slice_pick(cx);
+                cx.redraw_all();
+                return true;
+            }
             if self.state.tool != Tool::Select {
                 self.dispatch(cx, &ShellAction::SetTool(Tool::Select));
             }
             if matches!(self.state.ui.gizmo, GizmoMode::Paint | GizmoMode::Sculpt | GizmoMode::Force) {
+                self.state.ui.gizmo = GizmoMode::Off;
                 cx.action(StageAction::Gizmo(GizmoMode::Off));
             }
-            fab::tools::merge::cycle_bool_mode(cx, &self.state);
+            if fab::tools::merge::active_overlap_pick().is_none()
+                && !fab::tools::sketch::selected_cutter_keys(&self.state).is_empty()
+                && fab::tools::sketch::selected_slice_targets(&self.state).len() < 2
+            {
+                fab::tools::sketch::start_slice_pick(cx, &self.state);
+            } else {
+                fab::tools::merge::cycle_bool_mode(cx, &self.state);
+            }
             cx.redraw_all();
             return true;
         }
@@ -2617,6 +2684,11 @@ impl App {
         let action = match ke.key_code {
             KeyCode::KeyZ if model_keys && m.alt && !m.control && !m.logo && !m.shift => Some(ShellAction::ToggleXray),
             KeyCode::Home => Some(ShellAction::FrameAll),
+            KeyCode::Period | KeyCode::NumpadDecimal
+                if plain && !fab::tools::creation_text_active() && self.state.force.typing.is_none() =>
+            {
+                Some(ShellAction::FrameSelected)
+            }
             _ => None,
         };
         if let Some(a) = action {
@@ -9920,12 +9992,47 @@ impl AppMain for App {
             makepad_ai_services::engine::local_model::stop_hub_find();
             makepad_csg_math::shutdown();
         }
+        // Clicking outside the floating post-op Tab pills (anywhere in the window, sidebar, or
+        // viewport) or losing window focus commits any edited adjustment before the click can
+        // deselect or start a new gesture.
+        if fab::tools::post_op::active() {
+            match event {
+                Event::MouseDown(e) => {
+                    if e.button.is_primary() {
+                        if fab::tools::post_op::handle_pointer_down(cx, e.abs) {
+                            return;
+                        }
+                    } else {
+                        fab::tools::post_op::commit_or_cancel_on_blur(cx);
+                    }
+                }
+                Event::WindowLostFocus(_) => {
+                    fab::tools::post_op::commit_or_cancel_on_blur(cx);
+                }
+                _ => {}
+            }
+        }
         // (while the Keymap reference listens for a new chord, a press is that chord, not a shortcut)
         if let Event::TextInput(te) = event {
             if !fab::ui::keymap::capturing() && !cx.key_focus_takes_text()
                 && fab::tools::handle_creation_text(cx, &self.state, &te.input)
             {
                 return;
+            }
+        }
+        if let Event::ImeAction(ia) = event {
+            if !fab::ui::keymap::capturing() && !cx.key_focus_takes_text() && fab::tools::creation_text_active() {
+                let synth = match ia.action {
+                    ImeAction::Done | ImeAction::Go | ImeAction::Send => Some(KeyCode::ReturnKey),
+                    ImeAction::Next => Some(KeyCode::Tab),
+                    _ => None,
+                };
+                if let Some(key_code) = synth {
+                    let ke = KeyEvent { key_code, is_repeat: false, modifiers: KeyModifiers::default(), time: Cx::time_now() };
+                    if fab::tools::handle_creation_key(cx, &self.state, &ke) {
+                        return;
+                    }
+                }
             }
         }
         if let Event::KeyDown(ke) = event {

@@ -2193,6 +2193,9 @@ pub struct UiState {
     pub analysis_sidebar: bool,
     /// Design's Parts outliner sidebar in the Plate view: open by default until minimized.
     pub parts_sidebar: bool,
+    /// Monotonic counter bumped when Frame Selected (`.`) asks the Parts outliner to reveal and
+    /// scroll to the currently selected object, feature, or measurement.
+    pub parts_reveal_rev: u64,
     /// True while an AI update submitted from the floating object-prompt toolbar is in flight.
     pub ai_object_busy: bool,
     /// Object IDs being updated by the in-flight floating AI prompt (keeps the spinner anchored).
@@ -2436,6 +2439,7 @@ impl Default for UiState {
             analysis_lens: AnalysisLens::All,
             analysis_sidebar: true,
             parts_sidebar: true,
+            parts_reveal_rev: 0,
             ai_object_busy: false,
             ai_object_targets: Vec::new(),
             parts_side_offered: false,
@@ -6857,6 +6861,17 @@ impl AppState {
             .bounds_of(self.scene_state.selection.set.iter().copied())
     }
 
+    /// Ask the Parts outliner to unfold and scroll to the current selection (part, feature, or measurement).
+    pub fn request_parts_reveal(&mut self) {
+        self.ui.parts_reveal_rev = self.ui.parts_reveal_rev.wrapping_add(1).max(1);
+        if let Some(feat_id) = self.source.selected.clone() {
+            let inst = self.source.instance.clone();
+            if !inst.is_empty() {
+                self.source.unfold_to(&inst, &feat_id);
+            }
+        }
+    }
+
     /// Visibility predicate for picking/culling (closure-friendly).
     pub fn is_visible(&self, id: ElementId) -> bool {
         self.scene_state.is_visible(id)
@@ -7352,6 +7367,10 @@ impl AppState {
             }
             SetPartGlows(glows) => {
                 self.part_glows = glows.clone();
+                true
+            }
+            FrameSelected => {
+                self.request_parts_reveal();
                 true
             }
             _ => false,

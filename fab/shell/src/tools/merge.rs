@@ -354,7 +354,7 @@ pub fn cycle_bool_mode(cx: &mut Cx, state: &AppState) -> bool {
         if selected.is_empty() {
             cx.action(ShellAction::Notice {
                 view: NoticeView::Plate,
-                text: "Select a 3D part first, then press B for Boolean (Add / Subtract / Intersect).".into(),
+                text: "Select a 3D part (for Boolean) or a line/curve (for Cut), then press B.".into(),
             });
             return false;
         }
@@ -1431,11 +1431,15 @@ mod tests {
         assert!(handle_at(&state, rect, pane, knob.at), "seam knob responds in GizmoMode::Off");
 
         state.ui.gizmo = GizmoMode::Shape;
-        state.picks.filter = crate::tools::picks::PickKind::Any;
+        state.picks.filter = crate::tools::picks::PickFilter::ANY;
         assert!(handle_at(&state, rect, pane, knob.at), "seam knob responds in Shape + Any");
 
-        // In Shape + Edge or Shape + Face, idle seam handle yields so inner hole edges/faces can be picked.
-        for kind in [crate::tools::picks::PickKind::Edge, crate::tools::picks::PickKind::Face] {
+        // In Shape + Edge or Shape + Face (or combinations thereof), idle seam handle yields so inner hole edges/faces can be picked.
+        for kind in [
+            crate::tools::picks::PickFilter::EDGE_ONLY,
+            crate::tools::picks::PickFilter::FACE_ONLY,
+            crate::tools::picks::PickFilter::EDGE_ONLY.toggle_kind(crate::tools::picks::PickKind::Face),
+        ] {
             state.picks.filter = kind;
             assert!(!handle_at(&state, rect, pane, knob.at), "seam knob must yield in Shape + {kind:?}");
             let down = ViewportInput {

@@ -337,10 +337,10 @@ impl FabToolOverlay {
         let halo = vec4(0.04, 0.04, 0.04, 0.85);
         // Mode-specific corner vertex dots so Vertex (and subtly Any) selection modes immediately show selectable corners.
         if picks::active(state)
-            && matches!(picks.filter, picks::PickKind::Vertex | picks::PickKind::Any)
+            && picks.filter.has_vertex()
             && state.params.command.is_none()
         {
-            let is_vertex_mode = picks.filter == picks::PickKind::Vertex;
+            let is_vertex_mode = !picks.filter.is_any_preset();
             let dot_r = if is_vertex_mode { 4.1 } else { 2.5 };
             let dot_col = if is_vertex_mode {
                 vec4(0.54, 0.84, 1.0, 0.96)
@@ -1811,6 +1811,61 @@ impl FabToolOverlay {
             let label = format!("Offset {:+.1} mm · Enter: apply", og.distance);
             self.halo_text(cx, og.knob + dvec2(12.0, -14.0), &label, knob_col);
         }
+        // Interactive Face Inset (`I`) live preview curves on the selected face(s) + HUD readout.
+        if let Some(ig) = super::sketch::face_inset_gizmo_screen(state, rect, pane, &d) {
+            let in_col = vec4(0.24, 0.92, 0.72, 1.0);
+            let in_hot = vec4(0.62, 1.0, 0.88, 1.0);
+            for (sec, host_obj, normal_plate, planar) in &ig.previews {
+                let mut polylines: Vec<Vec<DVec2>> = Vec::new();
+                if !planar {
+                    let temp = SketchSpline {
+                        instance: String::new(),
+                        name: String::new(),
+                        points: sec.points.clone(),
+                        z: sec.z,
+                        smooth: sec.smooth,
+                        closed: sec.closed,
+                        handles: sec.handles.clone(),
+                        shape: sec.shape,
+                        text: None,
+                        plane: sec.plane,
+                        project: Some(SketchProject {
+                            target: host_obj.clone(),
+                            dir: [-normal_plate[0], -normal_plate[1], -normal_plate[2]],
+                        }),
+                    };
+                    if let Some(proj) = super::sketch::project_spline_live(state, &temp) {
+                        for seg in proj.segments {
+                            let sc: Vec<DVec2> = seg.into_iter().filter_map(|p| screen_3d(state, rect, pane, p)).collect();
+                            if sc.len() >= 2 {
+                                polylines.push(sc);
+                            }
+                        }
+                    }
+                }
+                if polylines.is_empty() {
+                    let pts = curve_with_handles(&sec.points, &sec.handles, sec.smooth, sec.closed, 12);
+                    let sc: Vec<DVec2> = pts.into_iter().filter_map(|p| on_pl(sec.plane, p, sec.z)).collect();
+                    if sc.len() >= 2 {
+                        polylines.push(sc);
+                    }
+                }
+                for screen_pts in polylines {
+                    self.polyline(cx, &screen_pts, false, halo, 4.4, false);
+                    self.polyline(cx, &screen_pts, false, in_col, 2.4, false);
+                }
+            }
+            self.seg_dash(cx, ig.anchor, ig.knob, vec4(in_col.x, in_col.y, in_col.z, 0.78), 1.4, 4.0);
+            self.marker(cx, ig.anchor, 3.6, in_col, DISC, false);
+            self.marker(cx, ig.knob, 7.6, halo, DIAMOND, false);
+            self.marker(cx, ig.knob, 6.2, in_hot, DIAMOND, false);
+            let label = if !ig.typed.is_empty() {
+                format!("Inset {}_ mm · Enter: apply · Esc: cancel", ig.typed)
+            } else {
+                format!("Inset {:.1} mm · Click / Enter: apply · Esc: cancel", ig.inset)
+            };
+            self.halo_text(cx, ig.knob + dvec2(12.0, -14.0), &label, in_hot);
+        }
         // Interactive Bridge Splines preview & smoothness control gizmo.
         if let Some(bg) = super::sketch::bridge_gizmo_screen(state, rect, pane, &d) {
             let br_col = vec4(0.24, 0.88, 1.0, 1.0);
@@ -2833,20 +2888,21 @@ impl FabToolOverlay {
                 }
             }
         }
-        // Interactive slice target preview: glow the cutting spline(s) and label the hovered 3D object.
+        // Interactive cut/slice target preview: glow the cutting spline(s) immediately and label
+        // the hovered 3D object.
         if d.slice_pick {
-            if let Some((ref target_obj, _, hit_mm)) = d.slice_hover {
-                for s in super::sketch::selected(state) {
-                    let ring = super::sketch::curve_with_handles(&s.points, &s.handles, s.smooth, s.closed, 12);
-                    let screen_pts: Vec<DVec2> = ring.iter().filter_map(|p| on_pl(s.plane, *p, s.z)).collect();
-                    if screen_pts.len() >= 2 {
-                        self.polyline(cx, &screen_pts, s.closed, halo, 5.2, false);
-                        self.polyline(cx, &screen_pts, s.closed, proj_sel, 2.8, false);
-                    }
+            for s in super::sketch::selected(state) {
+                let ring = super::sketch::curve_with_handles(&s.points, &s.handles, s.smooth, s.closed, 12);
+                let screen_pts: Vec<DVec2> = ring.iter().filter_map(|p| on_pl(s.plane, *p, s.z)).collect();
+                if screen_pts.len() >= 2 {
+                    self.polyline(cx, &screen_pts, s.closed, halo, 5.2, false);
+                    self.polyline(cx, &screen_pts, s.closed, proj_sel, 2.8, false);
                 }
+            }
+            if let Some((ref target_obj, _, hit_mm)) = d.slice_hover {
                 if let Some(at) = screen_3d(state, rect, pane, hit_mm) {
                     let short = target_obj.rsplit('/').next().unwrap_or(target_obj);
-                    self.tooltip_box(cx, rect, at, &format!("Slice {short}"), "Click to slice · Esc to cancel", proj_sel);
+                    self.tooltip_box(cx, rect, at, &format!("Cut {short}"), "Click to cut · Esc to cancel", proj_sel);
                 }
             }
         }
@@ -4561,6 +4617,18 @@ impl Widget for FabToolOverlay {
         }
         // In Mechanics the pointer belongs to its picker.
         if state.ui.in_mode(PlateMode::Mechanics) || state.picks.menu.is_some() { return; }
+        if let Event::MouseDown(e) = event {
+            if super::post_op::active_pane() == Some(self.pane) {
+                if e.button.is_primary() {
+                    if super::post_op::handle_pointer_down(cx, e.abs) {
+                        e.handled.set(self.area);
+                        return;
+                    }
+                } else {
+                    super::post_op::commit_or_cancel_on_blur(cx);
+                }
+            }
+        }
         self.other_event(cx, event, state);
         if state.tool != Tool::Select || !state.view.overlays.measurements { return; }
         let proj = ViewProjector::new(*state.view.camera(self.pane), self.area.rect(cx));
@@ -4571,14 +4639,6 @@ impl Widget for FabToolOverlay {
                 // Measurement drafts and snap feedback live in the viewport overlay; commits update the tree.
                 crate::ui::redraw(cx, &[ids!(tool_overlay)]);
                 return;
-            }
-        }
-        if let Event::MouseDown(e) = event {
-            if e.button.is_primary() && super::post_op::active_pane() == Some(self.pane) {
-                if super::post_op::handle_pointer_down(cx, e.abs) {
-                    e.handled.set(self.area);
-                    return;
-                }
             }
         }
         // Like shape handles, only capture a press that actually hits a handle.

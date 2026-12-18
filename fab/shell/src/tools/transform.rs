@@ -1738,7 +1738,12 @@ impl FabPartGizmo {
     /// What the gizmo works on now. Picked face(s) in Edit shape mode get a face Loc/Rot/Scale +
     /// Extrude gizmo; a focused feature gets its own handles; otherwise the selected part.
     fn wanted(state: &AppState) -> Option<Target> {
-        if crate::ui::test_prints::picked(state).is_some() || super::sketch::end_shape_selected(state) { return None; }
+        if crate::ui::test_prints::picked(state).is_some()
+            || super::sketch::end_shape_selected(state)
+            || super::sketch::is_face_inset_active()
+        {
+            return None;
+        }
         if state.slice_blocks_edits() || matches!(state.ui.gizmo, GizmoMode::Paint | GizmoMode::Sculpt | GizmoMode::Force) || state.tool != Tool::Select {
             return None;
         }

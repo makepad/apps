@@ -650,7 +650,7 @@ fn pick_overlay_key(state: &AppState, pane: PaneId) -> u64 {
     let picks = &state.picks;
     let active = crate::tools::picks::active(state);
     active.hash(&mut h);
-    (picks.filter as u8).hash(&mut h);
+    picks.filter.hash(&mut h);
     if active {
         state.plate.revision.hash(&mut h);
         state.scene_state.selection.set.len().hash(&mut h);
@@ -690,7 +690,7 @@ fn pick_overlay_key(state: &AppState, pane: PaneId) -> u64 {
 /// 2 = the picks,
 /// 3 = the one whose chat chip is under the pointer.
 fn pick_lines(state: &AppState, pane: PaneId) -> [Vec<Vec<Vec3f>>; 4] {
-    use crate::tools::picks::{on_plate_for, PickKind};
+    use crate::tools::picks::on_plate_for;
     let picks = &state.picks;
     let world = |object: &str, label: Option<&str>, lines: &[Vec<[f64; 3]>], out: &mut Vec<Vec<Vec3f>>| {
         for line in lines {
@@ -705,7 +705,7 @@ fn pick_lines(state: &AppState, pane: PaneId) -> [Vec<Vec<Vec3f>>; 4] {
     };
     let mut out: [Vec<Vec<Vec3f>>; 4] = Default::default();
     if crate::tools::picks::active(state)
-        && matches!(picks.filter, PickKind::Any | PickKind::Face | PickKind::Edge | PickKind::Vertex)
+        && picks.filter.has_subelement()
         && state.params.command.is_none()
     {
         let has_sel = !state.scene_state.selection.set.is_empty();
@@ -2865,12 +2865,15 @@ impl FabViewport {
             // points wide: mode topology cues, what a click would take, a pick, the pick whose chip is lit
             let (draw, width, hidden_alpha) = match group {
                 0 => {
-                    use crate::tools::picks::PickKind;
-                    let (w, a) = match state.picks.filter {
-                        PickKind::Edge => (1.55, 0.28),
-                        PickKind::Any => (1.05, 0.16),
-                        PickKind::Face => (0.95, 0.12),
-                        _ => (0.85, 0.12),
+                    let f = state.picks.filter;
+                    let (w, a) = if f.is_any_preset() {
+                        (1.05, 0.16)
+                    } else if f.has_edge() {
+                        (1.55, 0.28)
+                    } else if f.has_face() {
+                        (0.95, 0.12)
+                    } else {
+                        (0.85, 0.12)
                     };
                     (&mut self.draw_pick_topo, w, a)
                 }
@@ -4525,10 +4528,11 @@ impl Widget for FabViewport {
                         self.area.redraw(cx);
                     }
                     ShellAction::FrameSelected => {
-                        if let Some(b) = state.selection_bounds() {
-                            self.navigator.frame(cx, state, b, true);
-                            self.area.redraw(cx);
-                        }
+                        let b = state
+                            .selection_bounds()
+                            .unwrap_or_else(|| state.frame_all_bounds_in(self.pane));
+                        self.navigator.frame(cx, state, b, true);
+                        self.area.redraw(cx);
                     }
                     ShellAction::FrameBox(b) => {
                         self.navigator.frame(cx, state, *b, true);

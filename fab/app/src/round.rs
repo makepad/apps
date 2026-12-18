@@ -349,7 +349,7 @@ impl App {
 
     /// Returns the picked ids when active picks lie on one part and either are edge/chain/crease/
     /// edges picks or a single editable bevel face, opening the direct Edge Bevel handle.
-    fn edge_bevel_picks_ready(&self) -> Option<Vec<String>> {
+    pub(super) fn edge_bevel_picks_ready(&self) -> Option<Vec<String>> {
         let picks = &self.state.picks.list;
         let first = picks.first()?;
         if picks.iter().any(|p| p.object != first.object) {
@@ -503,9 +503,9 @@ impl App {
         self.round_end(cx);
         self.pending_modify = Some(op);
         let filter = match op {
-            Op::Round | Op::Chamfer => fab::tools::picks::PickKind::Edge,
-            Op::Pull | Op::Hole | Op::Shell => fab::tools::picks::PickKind::Face,
-            Op::Offset | Op::Mirror => fab::tools::picks::PickKind::Any,
+            Op::Round | Op::Chamfer => fab::tools::picks::PickFilter::EDGE_ONLY,
+            Op::Pull | Op::Hole | Op::Shell => fab::tools::picks::PickFilter::FACE_ONLY,
+            Op::Offset | Op::Mirror => fab::tools::picks::PickFilter::ANY,
         };
         self.state.picks.filter = filter;
         cx.action(ShellAction::SetTool(Tool::Select));

@@ -25,6 +25,8 @@ const SWATCH_TRAY_MENU: LiveId = live_id!(fab_parts_swatch_tray);
 const ORIGIN_FIELD_MAX: f64 = 400.0;
 /// How far a row of the parts tree sits in per level.
 const TREE_STEP: f64 = 12.0;
+/// Duration (s) of the smooth vertical scroll when Frame Selected (`.`) reveals a row.
+const REVEAL_SCROLL_SECS: f64 = 0.18;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowKind {
@@ -932,6 +934,36 @@ enum RenameTarget {
     Measurement(usize),
 }
 
+#[derive(Clone, Copy, Debug)]
+struct RevealScroll {
+    from_y: f64,
+    to_y: f64,
+    x: Option<(f64, f64)>,
+    elapsed: f64,
+    last_time: Option<f64>,
+}
+
+struct RevealTarget {
+    tree_idx: usize,
+    feature: Option<(String, String)>,
+}
+
+/// Map a vertical content offset `scroll_y` (0 at the top of the list) to `PortalList`'s
+/// `(first_id, first_scroll)` pair using precomputed per-item tops and heights.
+fn scroll_y_to_portal_list(scroll_y: f64, item_y: &[f64], item_h: &[f64]) -> (usize, f64) {
+    if item_y.is_empty() || scroll_y <= 0.0 {
+        return (0, 0.0);
+    }
+    for pos in 0..item_y.len() {
+        let top = item_y[pos];
+        let h = item_h[pos];
+        if scroll_y < top + h || pos + 1 == item_y.len() {
+            return (pos, -(scroll_y - top).max(0.0));
+        }
+    }
+    (0, 0.0)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum SnapAxis {
     #[default]
@@ -1186,6 +1218,27 @@ pub struct FabPartsPanel {
     context_row: Option<u64>,
     #[rust]
     swatch_objects: Vec<String>,
+    /// Last `state.ui.parts_reveal_rev` this panel has revealed.
+    #[rust]
+    revealed_rev: u64,
+    /// True once `list` has been drawn at least once (used to glide vs snap on reveal).
+    #[rust]
+    had_drawn_list: bool,
+    /// Active smooth vertical glide started by Frame Selected (`.`).
+    #[rust]
+    reveal_scroll: Option<RevealScroll>,
+    #[rust]
+    reveal_scroll_frame: NextFrame,
+    /// Pending vertical scroll position (pt) to apply on the next `PortalList` draw pass.
+    #[rust]
+    pending_scroll_y: Option<f64>,
+    /// Pending horizontal reveal `(target_item_pos, indent_x)` applied once the target row is
+    /// measured by `scroll_x_bar`.
+    #[rust]
+    pending_reveal_x: Option<(usize, f64)>,
+    /// Set when revealing a filtered-out row cleared `self.filter` so the sidebar search box syncs.
+    #[rust]
+    filter_cleared: bool,
 }
 
 impl FabPartsPanel {
@@ -1196,8 +1249,76 @@ impl FabPartsPanel {
     pub(crate) fn set_filter(&mut self, cx: &mut Cx, text: String) {
         if self.filter != text {
             self.filter = text;
+            self.filter_cleared = false;
             self.view.redraw(cx);
         }
+    }
+
+    pub(crate) fn take_filter_cleared(&mut self) -> bool {
+        std::mem::take(&mut self.filter_cleared)
+    }
+
+    /// Resolve which row (and optional feature inside its tree) Frame Selected (`.`) should reveal.
+    fn reveal_target(&self, state: &AppState) -> Option<RevealTarget> {
+        let part_idx = active_part(state).or_else(|| {
+            state.picks.list.first().and_then(|pick| {
+                state.plate.parts.iter().position(|p| p.object == pick.object)
+            })
+        });
+        if let Some(part_idx) = part_idx {
+            if let Some(leaf_idx) = self.tree.iter().position(|r| r.kind == RowKind::Part && r.parts.contains(&part_idx)) {
+                let leaf = &self.tree[leaf_idx];
+                if let Some(feat_id) = state.source.selected.as_deref() {
+                    if let Some(part) = state.plate.parts.get(leaf.rename) {
+                        if let Some((inst, _)) = part.object.split_once('/') {
+                            if inst == state.source.instance
+                                && !leaf.parent.and_then(|k| row_of(&self.tree, k)).is_some_and(|p| p.kind == RowKind::Object)
+                                && state.source.rows_for(inst).iter().any(|f| f.id == feat_id)
+                            {
+                                return Some(RevealTarget {
+                                    tree_idx: leaf_idx,
+                                    feature: Some((inst.to_string(), feat_id.to_string())),
+                                });
+                            }
+                        }
+                    }
+                }
+                if let Some(parent_key) = leaf.parent {
+                    if let Some(obj_idx) = self.tree.iter().position(|r| r.key == parent_key && r.kind == RowKind::Object) {
+                        let all_bodies_selected = self.tree[obj_idx].parts.iter().all(|&i| {
+                            state.plate.parts.get(i).and_then(|p| p.element).is_some_and(|e| state.scene_state.selection.contains(e))
+                        });
+                        if all_bodies_selected {
+                            return Some(RevealTarget { tree_idx: obj_idx, feature: None });
+                        }
+                    }
+                }
+                return Some(RevealTarget { tree_idx: leaf_idx, feature: None });
+            }
+        }
+        if let Some(index) = state.selected_measure {
+            if let Some(idx) = self.tree.iter().position(|r| r.kind == RowKind::Measurement(index)) {
+                return Some(RevealTarget { tree_idx: idx, feature: None });
+            }
+        }
+        if let Some(feat_id) = state.source.selected.as_deref() {
+            let inst = state.source.instance.as_str();
+            if !inst.is_empty() && state.source.rows_for(inst).iter().any(|f| f.id == feat_id) {
+                if let Some(leaf_idx) = self.tree.iter().position(|r| {
+                    r.kind == RowKind::Part
+                        && !r.parent.and_then(|k| row_of(&self.tree, k)).is_some_and(|p| p.kind == RowKind::Object)
+                        && state.plate.parts.get(r.rename)
+                            .and_then(|p| p.object.split_once('/'))
+                            .is_some_and(|(i, _)| i == inst)
+                }) {
+                    return Some(RevealTarget {
+                        tree_idx: leaf_idx,
+                        feature: Some((inst.to_string(), feat_id.to_string())),
+                    });
+                }
+            }
+        }
+        None
     }
 
     fn open_swatch_menu(&mut self, cx: &mut Cx, state: &AppState, row: &Row, anchor: Rect) {
@@ -1520,6 +1641,9 @@ impl Widget for FabPartsPanel {
             }
         });
         if !active {
+            self.reveal_scroll = None;
+            self.pending_scroll_y = None;
+            self.pending_reveal_x = None;
             return;
         }
         let stale_measures = scope.data.get::<AppState>().is_some_and(|s| self.published_measures != Some(s.measures_structure));
@@ -1538,8 +1662,13 @@ impl Widget for FabPartsPanel {
             self.view.redraw(cx);
         }
         if let Event::MouseDown(me) = event {
-            if list_area.clipped_rect(cx).contains(me.abs) && self.scroll_x_bar.is_motion_live(me.time) {
-                self.scroll_x_bar.stop_fling(me.time);
+            if list_area.clipped_rect(cx).contains(me.abs) {
+                self.reveal_scroll = None;
+                self.pending_scroll_y = None;
+                self.pending_reveal_x = None;
+                if self.scroll_x_bar.is_motion_live(me.time) {
+                    self.scroll_x_bar.stop_fling(me.time);
+                }
             }
         }
         let mut scroll_handled = false;
@@ -1547,6 +1676,11 @@ impl Widget for FabPartsPanel {
             let is_over = cx.is_scrolling_allowed_within(&list_area) && list_area.clipped_rect(cx).contains(se.abs);
             let can_x = self.scroll_x_bar.get_scroll_view_total() > self.scroll_x_bar.get_scroll_view_visible() + 0.5;
             if is_over || self.hscroll_snap.active {
+                if se.scroll != Vec2d::default() {
+                    self.reveal_scroll = None;
+                    self.pending_scroll_y = None;
+                    self.pending_reveal_x = None;
+                }
                 scroll_handled = true;
                 // Claim both scroll axes on the same `list_area` on the first non-zero trackpad
                 // movement so `CxScrollLatch` treats X+Y as one unified 2D scroller (allowing our
@@ -1619,6 +1753,29 @@ impl Widget for FabPartsPanel {
                 self.reveal.retain(|_, (now, to)| now != to);
                 if self.reveal.is_empty() { self.reveal_last = None; } else { self.reveal_frame = cx.new_next_frame(); }
                 self.view.redraw(cx);
+            }
+            if ne.set.contains(&self.reveal_scroll_frame) {
+                if let Some(anim) = &mut self.reveal_scroll {
+                    let dt = anim.last_time.map_or(1.0 / 60.0, |t| (ne.time - t).clamp(0.0, 0.05));
+                    anim.last_time = Some(ne.time);
+                    anim.elapsed += dt;
+                    let t = (anim.elapsed / REVEAL_SCROLL_SECS).clamp(0.0, 1.0);
+                    let eased = 1.0 - (1.0 - t).powi(3);
+                    if (anim.to_y - anim.from_y).abs() > 0.01 {
+                        self.pending_scroll_y = Some(anim.from_y + (anim.to_y - anim.from_y) * eased);
+                    }
+                    if let Some((fx, tx)) = anim.x {
+                        let nx = fx + (tx - fx) * eased;
+                        self.scroll_x = nx;
+                        self.scroll_x_bar.set_scroll_pos_no_action(cx, nx);
+                    }
+                    if t >= 1.0 {
+                        self.reveal_scroll = None;
+                    } else {
+                        self.reveal_scroll_frame = cx.new_next_frame();
+                    }
+                    self.view.redraw(cx);
+                }
             }
         }
         // An eye's press-time toggle skips the click that ends that press, and only that one: the
@@ -1751,6 +1908,27 @@ impl Widget for FabPartsPanel {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         let Some(state) = scope.data.get::<AppState>() else { return self.view.draw_walk(cx, scope, walk) };
         self.sync_tree(cx, state);
+        let minimized = self.is_sidebar && !state.ui.parts_sidebar;
+        let reveal_requested = !minimized && self.revealed_rev != state.ui.parts_reveal_rev;
+        let reveal_target = if reveal_requested {
+            self.revealed_rev = state.ui.parts_reveal_rev;
+            self.reveal_target(state)
+        } else {
+            None
+        };
+        if let Some(target) = &reveal_target {
+            let mut anc = self.tree[target.tree_idx].parent;
+            while let Some(k) = anc {
+                self.collapsed.remove(&k);
+                anc = row_of(&self.tree, k).and_then(|r| r.parent);
+            }
+            if target.feature.is_some() {
+                let key = self.tree[target.tree_idx].key;
+                self.closed_trees.remove(&key);
+                self.reveal.remove(&key);
+            }
+            self.focused = Some(self.tree[target.tree_idx].key);
+        }
         self.order.clear();
         if self.filter.trim().is_empty() {
             self.order.extend(self.tree.iter().enumerate().filter(|(_, r)| !folded(&self.tree, &self.collapsed, r)).map(|(i, _)| i));
@@ -1765,6 +1943,19 @@ impl Widget for FabPartsPanel {
             }
             let under_hit = |r: &Row| std::iter::successors(r.parent, |&k| row_of(&self.tree, k).and_then(|p| p.parent)).any(|k| row_of(&self.tree, k).is_some_and(|p| hit(p)));
             self.order.extend(self.tree.iter().enumerate().filter(|(_, r)| keep.contains(&r.key) || under_hit(r)).map(|(i, _)| i));
+            if let Some(target) = &reveal_target {
+                if !self.order.contains(&target.tree_idx) {
+                    self.filter.clear();
+                    if self.is_sidebar {
+                        self.filter_cleared = true;
+                        cx.redraw_all();
+                    } else {
+                        self.view.text_input(cx, ids!(tools.filter.row.input)).set_text(cx, "");
+                    }
+                    self.order.clear();
+                    self.order.extend(self.tree.iter().enumerate().filter(|(_, r)| !folded(&self.tree, &self.collapsed, r)).map(|(i, _)| i));
+                }
+            }
         }
         // A part's feature tree: its instance's (an object's bodies are one instance: its row
         // has none, nor have they), when that instance has rows.
@@ -1862,25 +2053,56 @@ impl Widget for FabPartsPanel {
             shown.rect = None;
             shown.area = Area::Empty;
         }
-        let minimized = self.is_sidebar && !state.ui.parts_sidebar;
-        let total_h = {
+        let snap_tree_idx = reveal_target.as_ref().filter(|t| t.feature.is_some()).map(|t| t.tree_idx);
+        let (item_y, item_h, total_h) = {
             let list = self.view.portal_list(cx, ids!(list));
+            let mut ys = Vec::with_capacity(self.items.len());
+            let mut hs = Vec::with_capacity(self.items.len());
             let mut h = 0.0;
             for (pos, &(i, is_tree)) in self.items.iter().enumerate() {
-                if is_tree {
+                ys.push(h);
+                let ih = if is_tree {
                     let key = self.tree[i].key;
                     let open = self.reveal.get(&key).map_or(if self.closed_trees.contains(&key) { 0.0 } else { 1.0 }, |(now, _)| *now);
                     if let Some(instance) = self.tree_of.get(&key) {
-                        let live = list.get_item(pos)
-                            .and_then(|(_, item)| item.borrow::<crate::ui::code::FabFeatureTree>().filter(|t| t.instance.as_deref() == Some(instance.as_str())).map(|t| t.current_height(state, instance, open)));
-                        h += live.unwrap_or_else(|| crate::ui::code::feature_tree_height(state, instance, open));
+                        if snap_tree_idx == Some(i) {
+                            if let Some((_, item)) = list.get_item(pos) {
+                                if let Some(mut t) = item.borrow_mut::<crate::ui::code::FabFeatureTree>() {
+                                    t.snap_folds();
+                                }
+                            }
+                            crate::ui::code::feature_tree_height(state, instance, open)
+                        } else {
+                            let live = list.get_item(pos)
+                                .and_then(|(_, item)| item.borrow::<crate::ui::code::FabFeatureTree>().filter(|t| t.instance.as_deref() == Some(instance.as_str())).map(|t| t.current_height(state, instance, open)));
+                            live.unwrap_or_else(|| crate::ui::code::feature_tree_height(state, instance, open))
+                        }
+                    } else {
+                        0.0
                     }
                 } else {
-                    h += 34.0;
+                    34.0
+                };
+                hs.push(ih);
+                h += ih;
+            }
+            (ys, hs, h)
+        };
+        let reveal_geom: Option<(usize, f64, f64, f64)> = reveal_target.as_ref().and_then(|target| {
+            if let Some((inst, feat_id)) = &target.feature {
+                if let (Some(pos), Some((feat_y, feat_indent, feat_h))) = (
+                    self.items.iter().position(|&(i, is_tree)| i == target.tree_idx && is_tree),
+                    crate::ui::code::feature_row_layout(state, inst, feat_id),
+                ) {
+                    let part_indent = 10.0 + TREE_STEP * depth(&self.tree, &self.tree[target.tree_idx]) as f64 + 14.0;
+                    return Some((pos, item_y[pos] + feat_y, feat_h, 4.0 + 6.0 + part_indent + feat_indent));
                 }
             }
-            h
-        };
+            let pos = self.items.iter().position(|&(i, is_tree)| i == target.tree_idx && !is_tree)?;
+            let indent_x = 6.0 + TREE_STEP * depth(&self.tree, &self.tree[target.tree_idx]) as f64;
+            Some((pos, item_y[pos], item_h[pos], indent_x))
+        });
+        let mut sidebar_target_h = 0.0_f64;
         if self.is_sidebar {
             if self.sidebar_minimized.is_some_and(|m| m != minimized) {
                 self.sidebar_fold = Some((std::time::Instant::now(), !minimized));
@@ -1890,6 +2112,7 @@ impl Widget for FabPartsPanel {
             const LIST_PAD_V: f64 = crate::ui::widgets::PANEL_TOP + 4.0;
             let max_h = (if self.sidebar_max_h > 0.0 { self.sidebar_max_h } else { 320.0 } - 48.0).max(68.0);
             let target_h = if self.tree.is_empty() { 0.0 } else { (desired_h + LIST_PAD_V).clamp(34.0 + LIST_PAD_V, max_h).round() };
+            sidebar_target_h = target_h;
             let (show_empty, show_list, list_h) = match self.sidebar_fold {
                 Some((since, opening)) => {
                     let f = (since.elapsed().as_secs_f64() / FOLD_TIME).clamp(0.0, 1.0);
@@ -1922,8 +2145,47 @@ impl Widget for FabPartsPanel {
         let mut frame_max_w = 0.0_f64;
         while let Some(step) = self.view.draw_walk(cx, scope, walk).step() {
             let list_ref = step.as_portal_list();
+            let viewport_h = cx.turtle().inner_rect().size.y;
+            let effective_vh = if self.is_sidebar && self.sidebar_fold.is_some() {
+                (sidebar_target_h - (crate::ui::widgets::PANEL_TOP + 16.0)).max(viewport_h).max(34.0)
+            } else {
+                viewport_h.max(34.0)
+            };
+            let max_scroll_y = (total_h - effective_vh).max(0.0);
+            let was_drawn = self.had_drawn_list;
+            if let Some((target_pos, target_top, target_h, indent_x)) = reveal_geom {
+                let lead = ((effective_vh - target_h) * 0.30).max(0.0);
+                let to_y = (target_top - lead).clamp(0.0, max_scroll_y);
+                let cur_first = list_ref.first_id();
+                let cur_scroll = list_ref.scroll_position();
+                let from_y = (item_y.get(cur_first).copied().unwrap_or(0.0) - cur_scroll).clamp(0.0, max_scroll_y);
+                self.pending_reveal_x = Some((target_pos, indent_x));
+                if (to_y - from_y).abs() <= 0.5 || !was_drawn {
+                    self.reveal_scroll = None;
+                    self.pending_scroll_y = Some(to_y);
+                } else {
+                    self.reveal_scroll = Some(RevealScroll {
+                        from_y,
+                        to_y,
+                        x: None,
+                        elapsed: 0.0,
+                        last_time: None,
+                    });
+                    self.reveal_scroll_frame = cx.new_next_frame();
+                }
+            }
+            let apply_y = self.pending_scroll_y.take();
+            if apply_y.is_some() || self.reveal_scroll.is_some() {
+                list_ref.stop_scrolling();
+            }
             let Some(mut list) = list_ref.borrow_mut() else { continue };
             list.set_item_range(cx, 0, self.items.len());
+            if let Some(y) = apply_y {
+                let y = y.clamp(0.0, max_scroll_y);
+                let (first_id, first_scroll) = scroll_y_to_portal_list(y, &item_y, &item_h);
+                list.set_first_id_and_scroll(first_id, first_scroll);
+            }
+            self.had_drawn_list = true;
             while let Some(pos) = list.next_visible_item(cx) {
                 let Some(&(i, tree)) = self.items.get(pos) else { continue };
                 self.visible_rows.push(pos);
@@ -1935,6 +2197,9 @@ impl Widget for FabPartsPanel {
                     let open = self.reveal.get(&key).map_or(if self.closed_trees.contains(&key) { 0.0 } else { 1.0 }, |(now, _)| *now);
                     if let (Some(instance), Some(mut t)) = (self.tree_of.get(&key), item.borrow_mut::<crate::ui::code::FabFeatureTree>()) {
                         t.show_instance(instance, indent, open);
+                        if snap_tree_idx == Some(i) {
+                            t.snap_folds();
+                        }
                         t.set_scroll_x(self.scroll_x);
                     }
                     item.draw_all(cx, scope);
@@ -2060,6 +2325,35 @@ impl Widget for FabPartsPanel {
                 } else if (clamped_x - before_x).abs() > 0.01 {
                     self.scroll_x = clamped_x;
                     self.view.redraw(cx);
+                }
+                if let Some((target_pos, indent_x)) = self.pending_reveal_x {
+                    if self.visible_rows.contains(&target_pos) || self.reveal_scroll.is_none() {
+                        self.pending_reveal_x = None;
+                        let max_x = (content_w - list_rect.size.x).max(0.0);
+                        let visible_text_w = (list_rect.size.x - 64.0).max(40.0);
+                        let target_x = if indent_x < self.scroll_x + 8.0 {
+                            Some((indent_x - 8.0).clamp(0.0, max_x))
+                        } else if indent_x + 96.0 > self.scroll_x + visible_text_w {
+                            Some((indent_x - 20.0).clamp(0.0, max_x))
+                        } else {
+                            None
+                        };
+                        if let Some(tx) = target_x.filter(|tx| (*tx - self.scroll_x).abs() > 0.5) {
+                            if let Some(anim) = &mut self.reveal_scroll {
+                                anim.x = Some((self.scroll_x, tx));
+                            } else {
+                                let cur_y = item_y.get(first_id).copied().unwrap_or(0.0) - first_scroll;
+                                self.reveal_scroll = Some(RevealScroll {
+                                    from_y: cur_y,
+                                    to_y: cur_y,
+                                    x: Some((self.scroll_x, tx)),
+                                    elapsed: 0.0,
+                                    last_time: None,
+                                });
+                                self.reveal_scroll_frame = cx.new_next_frame();
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3758,5 +4052,278 @@ mod tree_tests {
             (after_vert_x - diag_x).abs() < 1e-6,
             "vertical scroll with small horizontal wobble must keep scroll_x snapped ({diag_x:.1} vs {after_vert_x:.1})"
         );
+    }
+
+    #[test]
+    fn frame_selected_scrolls_parts_outliner_uncollapses_and_clears_blocking_filter() {
+        use crate::ui::shell::tests::PartTest;
+
+        let mut test = PartTest::new(|vm| {
+            crate::ui::script_mod_kit(vm);
+            crate::print::trays::script_mod(vm);
+            crate::ui::code::script_mod(vm);
+            script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabPartsPanel{ width: 240 height: 220 } });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let elem = |n: u32| ElementId(100 + n);
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.screen = 1u64 << crate::ui::editors::Editor::Parts as u64;
+            for i in 0..20usize {
+                let mut p = part(&format!("part{i}"), 0, &format!("part{i}"));
+                p.element = Some(elem(i as u32));
+                p.order = (i, 0);
+                s.plate.parts.push(p);
+            }
+            // Add a linked script group (2 instances) at the end so it creates a collapsible branch.
+            for k in 0..2usize {
+                let mut p = part("bracket", k as u32, &format!("bracket_{k}"));
+                p.object = format!("bracket_{k}/body");
+                p.element = Some(elem(50 + k as u32));
+                p.order = (20 + k, 0);
+                s.plate.parts.push(p);
+            }
+            s.plate.revision += 1;
+        }
+        test.draw();
+        let list_rect = test.root.portal_list(&test.cx, ids!(list)).area().rect(&test.cx);
+        assert!(list_rect.size.y > 100.0 && list_rect.size.y < 220.0, "parts list laid out: {list_rect:?}");
+
+        let drive_glide = |test: &mut PartTest, t0: f64| {
+            for step in 0..20 {
+                let frame = test.root.borrow::<FabPartsPanel>().unwrap().reveal_scroll_frame;
+                if test.root.borrow::<FabPartsPanel>().unwrap().reveal_scroll.is_none() {
+                    break;
+                }
+                let mut set = std::collections::HashSet::new();
+                set.insert(frame);
+                let ev = Event::NextFrame(NextFrameEvent {
+                    frame: step as u64 + 1,
+                    time: t0 + step as f64 * 0.02,
+                    set,
+                });
+                {
+                    let mut s = test.state.borrow_mut();
+                    test.root.handle_event(&mut test.cx, &ev, &mut Scope::with_data(&mut *s));
+                }
+                test.draw();
+            }
+        };
+
+        // 1. Select part #18 (far below the initial viewport) and trigger FrameSelected (`.`).
+        {
+            let mut s = test.state.borrow_mut();
+            s.apply_core(&ShellAction::SelectSet(vec![elem(18)]));
+            assert!(s.apply_core(&ShellAction::FrameSelected));
+        }
+        test.draw();
+        assert!(
+            test.root.borrow::<FabPartsPanel>().unwrap().reveal_scroll.is_some(),
+            "FrameSelected should start a smooth reveal glide for an offscreen part"
+        );
+        drive_glide(&mut test, 1.0);
+        {
+            let panel = test.root.borrow::<FabPartsPanel>().unwrap();
+            assert!(panel.reveal_scroll.is_none(), "reveal glide should settle");
+            let idx = panel.tree.iter().position(|r| r.name == "part18").unwrap();
+            let row_rect = panel.rows[idx].rect.expect("part18 row must be drawn on screen");
+            assert!(
+                row_rect.pos.y >= list_rect.pos.y - 1.0 && row_rect.pos.y + row_rect.size.y <= list_rect.pos.y + list_rect.size.y + 1.0,
+                "part18 row must be visible inside list viewport ({row_rect:?} vs {list_rect:?})"
+            );
+        }
+
+        // 2. Select part #0 (now offscreen above) and verify user scroll cancels an active glide,
+        // then re-trigger FrameSelected and glide back to the top.
+        {
+            let mut s = test.state.borrow_mut();
+            s.apply_core(&ShellAction::SelectSet(vec![elem(0)]));
+            s.apply_core(&ShellAction::FrameSelected);
+        }
+        test.draw();
+        assert!(test.root.borrow::<FabPartsPanel>().unwrap().reveal_scroll.is_some());
+        {
+            let ev = Event::Scroll(makepad_widgets_core::event::ScrollEvent {
+                window_id: CxWindowPool::id_zero(),
+                scroll: dvec2(0.0, 12.0),
+                abs: list_rect.pos + list_rect.size * 0.5,
+                modifiers: KeyModifiers::default(),
+                handled_x: std::cell::Cell::new(false),
+                handled_y: std::cell::Cell::new(false),
+                is_mouse: true,
+                time: 2.0,
+                phase: ScrollPhase::None,
+            });
+            let mut s = test.state.borrow_mut();
+            test.root.handle_event(&mut test.cx, &ev, &mut Scope::with_data(&mut *s));
+        }
+        assert!(
+            test.root.borrow::<FabPartsPanel>().unwrap().reveal_scroll.is_none(),
+            "manual scroll must cancel an active reveal glide immediately"
+        );
+        {
+            let mut s = test.state.borrow_mut();
+            s.apply_core(&ShellAction::FrameSelected);
+        }
+        test.draw();
+        drive_glide(&mut test, 3.0);
+        {
+            let panel = test.root.borrow::<FabPartsPanel>().unwrap();
+            let idx = panel.tree.iter().position(|r| r.name == "part0").unwrap();
+            let row_rect = panel.rows[idx].rect.expect("part0 row must be back on screen");
+            assert!(
+                row_rect.pos.y >= list_rect.pos.y - 1.0 && row_rect.pos.y + row_rect.size.y <= list_rect.pos.y + list_rect.size.y + 1.0,
+                "part0 row must be visible inside list viewport ({row_rect:?} vs {list_rect:?})"
+            );
+        }
+
+        // 3. Collapse the linked script branch AND set a blocking filter, select child bracket_1,
+        // then trigger FrameSelected -> must clear blocking filter, expand branch, and scroll to it.
+        let script_key = test.root.borrow::<FabPartsPanel>().unwrap().tree
+            .iter().find(|r| r.kind == RowKind::Script).expect("script branch").key;
+        {
+            let mut panel = test.root.borrow_mut::<FabPartsPanel>().unwrap();
+            panel.collapsed.insert(script_key);
+            panel.filter = "part0".into();
+        }
+        test.draw();
+        {
+            let mut s = test.state.borrow_mut();
+            s.apply_core(&ShellAction::SelectSet(vec![elem(51)]));
+            s.apply_core(&ShellAction::FrameSelected);
+        }
+        test.draw();
+        drive_glide(&mut test, 4.0);
+        {
+            let panel = test.root.borrow::<FabPartsPanel>().unwrap();
+            assert!(panel.filter.is_empty(), "blocking filter must be cleared to reveal selected object");
+            assert!(!panel.collapsed.contains(&script_key), "collapsed parent branch must be expanded");
+            let idx = panel.tree.iter().position(|r| r.name == "bracket_1").unwrap();
+            let row_rect = panel.rows[idx].rect.expect("bracket_1 row must be drawn on screen");
+            assert!(
+                row_rect.pos.y >= list_rect.pos.y - 1.0 && row_rect.pos.y + row_rect.size.y <= list_rect.pos.y + list_rect.size.y + 1.0,
+                "bracket_1 row must be visible inside list viewport ({row_rect:?} vs {list_rect:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn frame_selected_reveals_folded_nested_feature_vertically_and_horizontally() {
+        use crate::ui::code::FeatureRow;
+        use crate::ui::shell::tests::PartTest;
+
+        let mut test = PartTest::new(|vm| {
+            crate::ui::script_mod_kit(vm);
+            crate::print::trays::script_mod(vm);
+            crate::ui::code::script_mod(vm);
+            script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabPartsPanel{ width: 220 height: 180 } });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let elem0 = ElementId(201);
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.screen = 1u64 << crate::ui::editors::Editor::Parts as u64;
+            let mut p = part("merged", 0, "merged");
+            p.object = "merged/body".into();
+            p.element = Some(elem0);
+            s.plate.parts.push(p);
+            let mut rows = Vec::new();
+            for i in 0..8usize {
+                rows.push(FeatureRow {
+                    id: format!("pad_{i}"),
+                    depth: 0,
+                    named: true,
+                    verb: "box".into(),
+                    ..Default::default()
+                });
+            }
+            for depth in 0..8usize {
+                rows.push(FeatureRow {
+                    id: format!("op{depth}.nested_deep_feature_name"),
+                    depth,
+                    named: true,
+                    verb: "Place".into(),
+                    children: usize::from(depth < 7),
+                    ..Default::default()
+                });
+            }
+            s.source.instance = "merged".into();
+            s.source.install_features(rows);
+            // Fold an ancestor of depth 7 and select it.
+            s.source.collapsed.insert("op2.nested_deep_feature_name".into());
+            s.source.selected = Some("op7.nested_deep_feature_name".into());
+            s.apply_core(&ShellAction::SelectSet(vec![elem0]));
+        }
+        test.draw();
+        // Trigger FrameSelected (`.`): should unfold `op2` and scroll both vertically and horizontally.
+        {
+            let mut s = test.state.borrow_mut();
+            s.apply_core(&ShellAction::FrameSelected);
+            assert!(
+                !s.source.collapsed.contains("op2.nested_deep_feature_name"),
+                "FrameSelected must unfold collapsed ancestor features"
+            );
+        }
+        test.draw();
+        for step in 0..20 {
+            let frame = test.root.borrow::<FabPartsPanel>().unwrap().reveal_scroll_frame;
+            if test.root.borrow::<FabPartsPanel>().unwrap().reveal_scroll.is_none() {
+                break;
+            }
+            let mut set = std::collections::HashSet::new();
+            set.insert(frame);
+            let ev = Event::NextFrame(NextFrameEvent { frame: step as u64 + 1, time: 1.0 + step as f64 * 0.02, set });
+            {
+                let mut s = test.state.borrow_mut();
+                test.root.handle_event(&mut test.cx, &ev, &mut Scope::with_data(&mut *s));
+            }
+            test.draw();
+        }
+        {
+            let list = test.root.portal_list(&test.cx, ids!(list));
+            let panel = test.root.borrow::<FabPartsPanel>().unwrap();
+            assert!(
+                list.first_id() > 0 || list.scroll_position() < -80.0,
+                "list must have scrolled vertically down to deep feature (first_id={}, first_scroll={})",
+                list.first_id(),
+                list.scroll_position()
+            );
+            assert!(
+                panel.scroll_x > 40.0,
+                "horizontal scroll must move right toward deeply nested feature (scroll_x={})",
+                panel.scroll_x
+            );
+        }
+        // Selecting the top-level part (no feature selected) and hitting FrameSelected resets X back to 0.
+        {
+            let mut s = test.state.borrow_mut();
+            s.source.selected = None;
+            s.apply_core(&ShellAction::FrameSelected);
+        }
+        test.draw();
+        for step in 0..20 {
+            let frame = test.root.borrow::<FabPartsPanel>().unwrap().reveal_scroll_frame;
+            if test.root.borrow::<FabPartsPanel>().unwrap().reveal_scroll.is_none() {
+                break;
+            }
+            let mut set = std::collections::HashSet::new();
+            set.insert(frame);
+            let ev = Event::NextFrame(NextFrameEvent { frame: step as u64 + 1, time: 2.0 + step as f64 * 0.02, set });
+            {
+                let mut s = test.state.borrow_mut();
+                test.root.handle_event(&mut test.cx, &ev, &mut Scope::with_data(&mut *s));
+            }
+            test.draw();
+        }
+        {
+            let panel = test.root.borrow::<FabPartsPanel>().unwrap();
+            assert!(
+                panel.scroll_x < 1.0,
+                "revealing top-level part must scroll horizontal offset back to 0 (scroll_x={})",
+                panel.scroll_x
+            );
+        }
     }
 }

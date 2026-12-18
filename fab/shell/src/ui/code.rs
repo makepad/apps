@@ -495,6 +495,40 @@ impl SourceState {
         }
     }
 
+    /// Unfold every collapsed ancestor of `feature_id` in `instance`'s feature tree so the row is visible.
+    pub fn unfold_to(&mut self, instance: &str, feature_id: &str) -> bool {
+        let to_unfold: Vec<String> = {
+            let (features, _) = self.projection(instance);
+            let mut stack: Vec<(usize, String, bool)> = Vec::new();
+            let mut found = None;
+            for f in features {
+                while stack.last().is_some_and(|(d, _, _)| *d >= f.depth) {
+                    stack.pop();
+                }
+                if f.id == feature_id {
+                    found = Some(
+                        stack
+                            .iter()
+                            .filter(|(_, _, folded)| *folded)
+                            .map(|(_, id, _)| id.clone())
+                            .collect::<Vec<_>>(),
+                    );
+                    break;
+                }
+                let folded = f.children > 0 && self.is_feature_folded(instance, f);
+                stack.push((f.depth, f.id.clone(), folded));
+            }
+            found.unwrap_or_default()
+        };
+        if to_unfold.is_empty() {
+            return false;
+        }
+        for id in to_unfold {
+            self.toggle_fold(Some(instance), &id);
+        }
+        true
+    }
+
     /// Preserve the current instance's sub-level fold state before switching `self.instance` to
     /// `next_instance`, and restore (or initialize) `next_instance`'s fold state.
     pub fn switch_instance_folds(&mut self, next_instance: &str, next_rows: &[FeatureRow]) {
@@ -1170,6 +1204,30 @@ pub(crate) fn feature_tree_height(state: &AppState, instance: &str, reveal: f64)
     ((visible as f64 * ROW + 8.0) * fold_ease(reveal)).round()
 }
 
+/// Position `(top_y, depth_indent, row_height)` of `feature_id` inside `instance`'s open feature
+/// tree (`FabFeatureTree`), matching `draw_walk`'s layout when settled at `reveal == 1.0`.
+pub(crate) fn feature_row_layout(state: &AppState, instance: &str, feature_id: &str) -> Option<(f64, f64, f64)> {
+    let s = &state.source;
+    let (features, _) = s.projection(instance);
+    let mut visible = 0usize;
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    for f in features {
+        while stack.last().is_some_and(|(d, _)| *d >= f.depth) {
+            stack.pop();
+        }
+        let open_above = stack.last().is_none_or(|(_, open)| *open);
+        if open_above {
+            if f.id == feature_id {
+                return Some((4.0 + visible as f64 * ROW, f.depth as f64 * STEP, ROW));
+            }
+            visible += 1;
+        }
+        let open = if f.children > 0 { !s.is_feature_folded(instance, f) } else { true };
+        stack.push((f.depth, open_above && open));
+    }
+    None
+}
+
 /// A loop's row: its copies (`holes[0]`..) start folded under it (its kind says what each is, how
 /// many there are is in its tooltip); unfolded they show, each to hover (its ghost in the view)
 /// or pick. In `SourceState::collapsed` a loop's id means unfolded, the other way round from every
@@ -1410,6 +1468,12 @@ impl FabFeatureTree {
     /// Widest unscrolled row width (pt) measured on the most recent draw (including right icons).
     pub fn max_content_width(&self) -> f64 {
         self.max_content_width
+    }
+
+    /// Snap any in-progress sub-level fold animations to their settled state (used when Frame Selected
+    /// unfolds a feature ancestor so list heights match the revealed row immediately).
+    pub(crate) fn snap_folds(&mut self) {
+        self.folds.clear();
     }
 
     /// Live animated height (matching `draw_walk`) so the Parts sidebar card scales smoothly

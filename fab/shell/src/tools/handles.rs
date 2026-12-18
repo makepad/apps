@@ -622,12 +622,9 @@ impl FabShapeHandles {
         if blocked || !matches!(state.ui.gizmo, GizmoMode::Off | GizmoMode::Shape) || state.tool != Tool::Select {
             return None;
         }
-        // Hide primitive parameter resize arrows in sub-element pick modes (Any / Face / Edge /
-        // Vertex / Body) unless an interactive pick command (e.g. Round / Pull) needs its grip.
-        if super::picks::active(state)
-            && state.picks.filter != super::picks::PickKind::Feature
-            && state.params.command.is_none()
-        {
+        // Hide primitive parameter resize arrows in sub-element pick modes unless an interactive
+        // pick command (e.g. Round / Pull) needs its grip.
+        if super::picks::active(state) && state.params.command.is_none() {
             return None;
         }
         active_part(state).or_else(|| {
@@ -1227,20 +1224,18 @@ impl FabShapeHandles {
                     self.last_pick = None;
                 }
                 let on_sketch = super::array::active() || super::sketch::handle_busy() || super::sketch::extrude_handle_at(state, input.rect, self.pane, pos) || super::merge::handle_busy() || super::merge::handle_at(state, input.rect, self.pane, pos);
+                let eff_filter = if active { state.picks.filter } else { super::picks::PickFilter::ANY };
                 let near_sub_el = (part_hit.is_none()
                     && (active || seq_ready)
-                    && matches!(
-                        state.picks.filter,
-                        super::picks::PickKind::Vertex | super::picks::PickKind::Edge | super::picks::PickKind::Any
-                    ))
+                    && (eff_filter.has_vertex() || eff_filter.has_edge()))
                     .then(|| {
                         let proj = ViewProjector::new(*state.view.camera(self.pane), input.rect);
-                        let v_el = matches!(state.picks.filter, super::picks::PickKind::Vertex | super::picks::PickKind::Any)
+                        let v_el = eff_filter.has_vertex()
                             .then(|| super::picks::vertex_dot_at(state, self.pane, &proj, pos, 18.0))
                             .flatten();
                         v_el.or_else(|| {
-                            let reach = if state.picks.filter == super::picks::PickKind::Edge { 18.0 } else { 10.0 };
-                            matches!(state.picks.filter, super::picks::PickKind::Edge | super::picks::PickKind::Any)
+                            let reach = if eff_filter.has_edge() && !eff_filter.has_face() && !eff_filter.has_body() { 18.0 } else { 10.0 };
+                            eff_filter.has_edge()
                                 .then(|| super::picks::edge_near_at(state, self.pane, &proj, pos, reach))
                                 .flatten()
                         })
@@ -1284,20 +1279,18 @@ impl FabShapeHandles {
                 }
                 let plain = !mods.shift && !mods.control && !mods.logo && !mods.alt;
                 let shift_only = mods.shift && !mods.control && !mods.logo && !mods.alt;
+                let eff_filter = if active { state.picks.filter } else { super::picks::PickFilter::ANY };
                 let near_sub_el = (part_hit.is_none()
                     && (active || seq_ready)
-                    && matches!(
-                        state.picks.filter,
-                        super::picks::PickKind::Vertex | super::picks::PickKind::Edge | super::picks::PickKind::Any
-                    ))
+                    && (eff_filter.has_vertex() || eff_filter.has_edge()))
                     .then(|| {
                         let proj = ViewProjector::new(*state.view.camera(self.pane), input.rect);
-                        let v_el = matches!(state.picks.filter, super::picks::PickKind::Vertex | super::picks::PickKind::Any)
+                        let v_el = eff_filter.has_vertex()
                             .then(|| super::picks::vertex_dot_at(state, self.pane, &proj, pos, 18.0))
                             .flatten();
                         v_el.or_else(|| {
-                            let reach = if state.picks.filter == super::picks::PickKind::Edge { 18.0 } else { 10.0 };
-                            matches!(state.picks.filter, super::picks::PickKind::Edge | super::picks::PickKind::Any)
+                            let reach = if eff_filter.has_edge() && !eff_filter.has_face() && !eff_filter.has_body() { 18.0 } else { 10.0 };
+                            eff_filter.has_edge()
                                 .then(|| super::picks::edge_near_at(state, self.pane, &proj, pos, reach))
                                 .flatten()
                         })
@@ -1448,9 +1441,8 @@ impl FabShapeHandles {
             }
             ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, .. } => {
                 // Only focus subobject features on viewport clicks when outside sub-element pick mode
-                // or when explicitly picking Features — never hijack sequential/Edge/Face/Vertex/Any
-                // clicks with a subobject ghost.
-                let focus_clicks = !had_held && (!picks::active(state) || state.picks.filter == picks::PickKind::Feature);
+                // — never hijack sequential/Edge/Face/Vertex/Any clicks with a subobject ghost.
+                let focus_clicks = !had_held && !picks::active(state);
                 let on_sketch = super::array::active() || super::sketch::handle_busy() || super::sketch::extrude_handle_at(state, input.rect, self.pane, pos) || super::merge::handle_busy() || super::merge::handle_at(state, input.rect, self.pane, pos);
                 self.press = Self::wanted(state).filter(|_| focus_clicks && !gizmo_busy && !on_sketch && self.target_at(pos).is_none()).map(|_| pos);
             }
@@ -2408,7 +2400,7 @@ mod tests {
             let mut s = test.state.borrow_mut();
             s.ui.gizmo = GizmoMode::Shape;
             s.picks.sequential = true;
-            s.picks.filter = crate::tools::picks::PickKind::Any;
+            s.picks.filter = crate::tools::picks::PickFilter::ANY;
         }
 
         // 5. Clicking another sub-element on A stays in sub-element mode and emits PickAction::At.

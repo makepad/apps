@@ -162,6 +162,14 @@ pub enum GestureHint {
         anchor_mm: [f64; 3],
         pane: PaneId,
     },
+    FaceInset {
+        instance: String,
+        face: crate::tools::face_inset::InsetFace,
+        inset: f64,
+        max_inset: f64,
+        anchor_mm: [f64; 3],
+        pane: PaneId,
+    },
     SketchBridge {
         instance: String,
         spline_a: SketchSpline,
@@ -519,6 +527,30 @@ pub fn handle_pointer_down(cx: &mut Cx, pos: DVec2) -> bool {
     }
 }
 
+/// Commit (when any field was edited) or quietly cancel (when untouched) on focus blur
+/// (e.g. window lost focus or secondary/middle click outside the floating pills).
+/// Returns `true` when an active post-op editor was dismissed.
+pub fn commit_or_cancel_on_blur(cx: &mut Cx) -> bool {
+    let action = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.pill_rects.clear();
+        let mut spec = st.active.take()?;
+        if spec.input.any_edited() {
+            spec.input.finalize();
+            Some(PostOpAction::Commit(spec.input.values()))
+        } else {
+            Some(PostOpAction::Cancel)
+        }
+    });
+    let Some(action) = action else {
+        return false;
+    };
+    crate::tools::sync_creation_ime(cx);
+    crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+    cx.action(action);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,5 +645,70 @@ mod tests {
         });
         assert!(!active());
         assert!(acts.iter().any(|a| matches!(a.downcast_ref::<PostOpAction>(), Some(PostOpAction::Cancel))));
+    }
+
+    #[test]
+    fn post_op_focus_blur_commits_edited_value_and_cancels_untouched() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        // 1. Clicking outside or blurring after typing commits the adjusted value.
+        open(
+            &mut cx,
+            PostOpSpec {
+                title: "Rotate Z".into(),
+                anchor_mm: [0.0, 0.0, 10.0],
+                input: DimInput::new(vec![DimField::deg("Angle", 18.5, -360.0, 360.0)]),
+                pane: PaneId::PLATE_ZERO,
+            },
+        );
+        set_pill_rects(vec![Rect { pos: dvec2(100.0, 100.0), size: dvec2(90.0, 24.0) }]);
+        let _ = cx.capture_actions(|cx| {
+            assert!(handle_text_input(cx, "90"));
+        });
+        let click_outside = cx.capture_actions(|cx| {
+            assert!(handle_pointer_down(cx, dvec2(10.0, 10.0)));
+        });
+        assert!(!active());
+        assert!(click_outside.iter().any(|a| matches!(
+            a.downcast_ref::<PostOpAction>(),
+            Some(PostOpAction::Commit(v)) if (v[0] - 90.0).abs() < 1e-6
+        )));
+
+        // 2. Window blur after arrow nudge commits.
+        open(
+            &mut cx,
+            PostOpSpec {
+                title: "Scale".into(),
+                anchor_mm: [0.0, 0.0, 10.0],
+                input: DimInput::new(vec![DimField::factor("Scale", 1.5, 0.02, 50.0)]),
+                pane: PaneId::PLATE_ZERO,
+            },
+        );
+        let _ = cx.capture_actions(|cx| {
+            assert!(handle_key_event(cx, KeyCode::ArrowUp, KeyModifiers::default(), false, false));
+        });
+        let blur_acts = cx.capture_actions(|cx| {
+            assert!(commit_or_cancel_on_blur(cx));
+        });
+        assert!(!active());
+        assert!(blur_acts.iter().any(|a| matches!(
+            a.downcast_ref::<PostOpAction>(),
+            Some(PostOpAction::Commit(v)) if (v[0] - 1.6).abs() < 1e-6
+        )));
+
+        // 3. Blurring without editing cancels cleanly.
+        open(
+            &mut cx,
+            PostOpSpec {
+                title: "Move".into(),
+                anchor_mm: [0.0, 0.0, 10.0],
+                input: DimInput::new(vec![DimField::mm("ΔX", 10.0, -2000.0, 2000.0)]),
+                pane: PaneId::PLATE_ZERO,
+            },
+        );
+        let untouched = cx.capture_actions(|cx| {
+            assert!(commit_or_cancel_on_blur(cx));
+        });
+        assert!(!active());
+        assert!(untouched.iter().any(|a| matches!(a.downcast_ref::<PostOpAction>(), Some(PostOpAction::Cancel))));
     }
 }

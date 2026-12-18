@@ -25,6 +25,7 @@ pub mod array;
 pub mod curve_ops;
 pub mod dim_input;
 pub mod edge_loop;
+pub mod face_inset;
 pub mod fine_drag;
 pub mod fit;
 pub mod force_edit;
@@ -581,7 +582,7 @@ impl ToolController for ToolSet {
                             // or the click landed on the outer silhouette half of a corner vertex dot.
                             None => {
                                 let vertex_el = if crate::tools::picks::active(state)
-                                    && matches!(state.picks.filter, crate::tools::picks::PickKind::Vertex | crate::tools::picks::PickKind::Any)
+                                    && state.picks.filter.has_vertex()
                                 {
                                     crate::tools::picks::vertex_dot_at(state, self.pane, &proj, pos, 18.0)
                                 } else {
@@ -758,7 +759,19 @@ pub fn apply(cx: &mut Cx, state: &mut AppState, action: &ShellAction) -> bool {
             array::sync_selection(cx, state);
             true
         }
-        ShellAction::SelectSet(_) => {
+        ShellAction::SelectSet(ids) => {
+            if sketch::is_slice_picking() && !ids.is_empty() {
+                let targets: Vec<String> = ids
+                    .iter()
+                    .filter_map(|el| state.plate.part_of(*el))
+                    .map(|i| &state.plate.parts[i])
+                    .filter(|p| !p.hidden && !p.insert && !p.is_board())
+                    .map(|p| p.object.clone())
+                    .collect();
+                if !targets.is_empty() && sketch::execute_slice_pick_targets(cx, state, targets) {
+                    return true;
+                }
+            }
             session::with(|s| {
                 s.measure_drag = None;
                 s.snap_cursor = None;

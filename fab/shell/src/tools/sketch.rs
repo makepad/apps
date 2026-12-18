@@ -253,6 +253,8 @@ pub struct SketchDraft {
     pub bridge_op: Option<super::curve_ops::BridgeOp>,
     /// Active interactive Edge Loop Cut mode (`Ctrl+R`): ghosts evenly spaced box-modeling cuts.
     pub edge_loop_op: Option<super::edge_loop::EdgeLoopOp>,
+    /// Active interactive Face Inset mode (`I` on selected face): previews inset curve(s) on surface.
+    pub face_inset_op: Option<super::face_inset::FaceInsetOp>,
     /// Pending press on the sketch/vertex gizmo center hub (click -> pie menu, drag -> free move).
     pub center_press: Option<SketchCenterPress>,
 }
@@ -2007,7 +2009,7 @@ pub fn selected_part_extrusion(state: &AppState) -> Option<(std::borrow::Cow<'_,
     if crate::ui::test_prints::picked(state).is_some()
         || state.steps.marker.is_some()
         || state.params.command.is_some()
-        || (crate::tools::picks::active(state) && state.picks.filter != crate::tools::picks::PickKind::Feature)
+        || crate::tools::picks::active(state)
         || !editing(state)
         || state.tool != Tool::Select
         || !matches!(state.ui.gizmo, GizmoMode::Off | GizmoMode::Shape)
@@ -2618,12 +2620,68 @@ pub fn slice_ready(state: &AppState) -> bool {
     !selected_slice_targets(state).is_empty() || !overlapping_slice_targets(state, &sel).is_empty()
 }
 
-/// Enter interactive slice target-picking mode for the currently selected drawing object(s).
+/// Keys of selected drawing curves/shapes eligible as cutters: `d.selected` when non-empty,
+/// falling back to the unique source splines of any selected overlapping segment(s).
+pub fn selected_cutter_keys(state: &AppState) -> Vec<Key> {
+    let d = draft();
+    let direct: Vec<Key> = d.selected.iter().filter(|k| find(state, k).is_some()).cloned().collect();
+    if !direct.is_empty() {
+        return direct;
+    }
+    if d.selected_segments.is_empty() {
+        return Vec::new();
+    }
+    let arr = arrangement(state);
+    let mut out = Vec::new();
+    for &seg_id in &d.selected_segments {
+        if let Some(seg) = arr.segment(seg_id) {
+            for k in &seg.source_splines {
+                if find(state, k).is_some() && !out.contains(k) {
+                    out.push(k.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Execute a pending `slice_pick` cut against the chosen 3D `targets` and exit pick mode.
+pub fn execute_slice_pick_targets(cx: &mut Cx, state: &AppState, targets: Vec<String>) -> bool {
+    if !is_slice_picking() || targets.is_empty() {
+        return false;
+    }
+    let splines: Vec<(String, String)> = selected_cutter_keys(state);
+    if splines.is_empty() {
+        cancel_slice_pick(cx);
+        return false;
+    }
+    cx.action(PartAction::SketchSlice { splines, targets });
+    cancel_slice_pick(cx);
+    true
+}
+
+/// Enter interactive slice/cut target-picking mode for the currently selected drawing object(s).
 pub fn start_slice_pick(cx: &mut Cx, state: &AppState) -> bool {
-    if !editing(state) || selected(state).is_empty() {
+    if !editing(state) {
+        return false;
+    }
+    let cutters = selected_cutter_keys(state);
+    if cutters.is_empty() {
+        return false;
+    }
+    let has_3d = state.plate.parts.iter().any(|p| !p.hidden && !p.insert && !p.is_board());
+    if !has_3d {
+        cx.action(ShellAction::Notice {
+            view: NoticeView::Plate,
+            text: "Add a 3D object first, then press B to cut it with the selected line.".into(),
+        });
         return false;
     }
     edit(cx, |d| {
+        if d.selected.is_empty() {
+            d.selected = cutters.clone();
+            d.selected_segments.clear();
+        }
         d.slice_pick = true;
         d.slice_hover = None;
         d.project_pick = false;
@@ -2637,8 +2695,9 @@ pub fn start_slice_pick(cx: &mut Cx, state: &AppState) -> bool {
     });
     cx.action(ShellAction::Notice {
         view: NoticeView::Plate,
-        text: "Click a 3D object to slice · Esc to cancel".into(),
+        text: "Cut: click a 3D object to cut · Esc to cancel".into(),
     });
+    crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport), ids!(model_ui)]);
     true
 }
 
@@ -3946,6 +4005,7 @@ impl Default for SketchDraft {
             offset_op: None,
             bridge_op: None,
             edge_loop_op: None,
+            face_inset_op: None,
             center_press: None,
         }
     }
@@ -3981,6 +4041,65 @@ pub fn composed_selection(state: &AppState, d: &SketchDraft) -> ComposedSelectio
     }
 }
 
+/// World-space (metres) centre of the currently selected 2D sketch vertices, splines, or
+/// overlapping regions/segments — used by viewport navigation to orbit around the selection.
+pub fn selected_pivot_world(state: &AppState) -> Option<Vec3f> {
+    let d = draft();
+    let mut lo = [f64::MAX; 3];
+    let mut hi = [f64::MIN; 3];
+    fn push(lo: &mut [f64; 3], hi: &mut [f64; 3], p: [f64; 3]) {
+        if p.iter().all(|v| v.is_finite()) {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+    }
+    if !d.picked_points.is_empty() {
+        if let Some(s) = d.picked.as_ref().and_then(|k| find(state, k)) {
+            for &idx in &d.picked_points {
+                if let Some(&pt) = s.points.get(idx) {
+                    push(&mut lo, &mut hi, s.point_3d(pt, 0.0));
+                }
+            }
+        }
+    }
+    if lo[0] > hi[0] && !d.selected.is_empty() {
+        for s in selected(state) {
+            for &pt in &s.points {
+                push(&mut lo, &mut hi, s.point_3d(pt, 0.0));
+            }
+        }
+    }
+    if lo[0] > hi[0] && (!d.selected_regions.is_empty() || !d.selected_segments.is_empty()) {
+        match composed_selection(state, &d) {
+            ComposedSelection::Regions { regions, .. }
+            | ComposedSelection::SegmentsClosed { regions, .. } => {
+                for r in &regions {
+                    for p in &r.outer {
+                        push(&mut lo, &mut hi, [p[0], p[1], r.z]);
+                    }
+                }
+            }
+            ComposedSelection::SegmentsOpen { z, open_ends, .. } => {
+                for p in open_ends {
+                    push(&mut lo, &mut hi, [p[0], p[1], z]);
+                }
+            }
+            ComposedSelection::None => {}
+        }
+    }
+    if lo[0] <= hi[0] {
+        Some(vec3(
+            ((lo[0] + hi[0]) * 0.5 * 0.001) as f32,
+            ((lo[1] + hi[1]) * 0.5 * 0.001) as f32,
+            ((lo[2] + hi[2]) * 0.5 * 0.001) as f32,
+        ))
+    } else {
+        None
+    }
+}
+
 /// Clear all 2D sketch selections (whole splines, overlapping fill regions, and line segments).
 pub fn clear_selection(cx: &mut Cx) {
     let had = session::with(|s| {
@@ -4000,6 +4119,7 @@ pub fn clear_selection(cx: &mut Cx) {
             || d.offset_op.is_some()
             || d.bridge_op.is_some()
             || d.edge_loop_op.is_some()
+            || d.face_inset_op.is_some()
             || d.center_press.is_some()
             || d.insert_vertex_mode
             || wall_dim;
@@ -4011,6 +4131,7 @@ pub fn clear_selection(cx: &mut Cx) {
             d.offset_op = None;
             d.bridge_op = None;
             d.edge_loop_op = None;
+            d.face_inset_op = None;
             d.insert_vertex_mode = false;
             d.hover_insert = None;
             d.selected_segments.clear();
@@ -5949,6 +6070,7 @@ pub fn activate_tool(cx: &mut Cx, shape: Option<ShapeKind>, smooth: bool, text_m
 
 /// Activate a sketch drawing tool, or if the same tool is already active, cycle through its
 /// creation-mode sub-options on a fresh key press (`!is_repeat`):
+/// - Line (`L`): Polyline ↔ Spline
 /// - Circle (`O`): Center → 2-Point → 3-Point → Tangent
 /// - Rectangle (`R`): Corner → Center → 3-Point
 /// - Arc (`A`): 3-Point → Center → Tangent
@@ -5969,12 +6091,15 @@ pub fn activate_or_cycle_tool(
             d.text_mode
         } else if shape.is_some() {
             !d.text_mode && d.shape == shape
+        } else if !smooth {
+            // `L` activates Polyline from other tools, then cycles Polyline ↔ Spline on repeat presses.
+            !d.text_mode && d.shape.is_none()
         } else {
-            !d.text_mode && d.shape.is_none() && d.smooth == smooth
+            !d.text_mode && d.shape.is_none() && d.smooth
         }
     });
     if already_active {
-        if !is_repeat {
+        if !is_repeat && !(!text_mode && shape.is_none() && smooth) {
             let _ = cycle_shape_mode(cx);
         }
         return;
@@ -5982,8 +6107,8 @@ pub fn activate_or_cycle_tool(
     activate_tool(cx, shape, smooth, text_mode, sides);
 }
 
-/// Cycle the active sketch shape's creation method (`Space` or repeated shape shortcut while
-/// sketching a Circle, Arc, Rectangle, Polygon/Triangle, or Spiral).
+/// Cycle the active sketch tool's creation method (`Space` or repeated tool shortcut while
+/// sketching a Line/Spline, Circle, Arc, Rectangle, Polygon/Triangle, or Spiral).
 pub fn cycle_shape_mode(cx: &mut Cx) -> bool {
     let label = session::with(|s| {
         let d = &mut s.sketch;
@@ -5991,6 +6116,10 @@ pub fn cycle_shape_mode(cx: &mut Cx) -> bool {
             return None;
         }
         let next_label = match d.shape {
+            None => {
+                d.smooth = !d.smooth;
+                if d.smooth { "Spline".to_string() } else { "Polyline".to_string() }
+            }
             Some(ShapeKind::Circle) => {
                 d.circle_mode = match d.circle_mode {
                     CircleMode::Center => CircleMode::TwoPoint,
@@ -6030,12 +6159,14 @@ pub fn cycle_shape_mode(cx: &mut Cx) -> bool {
             }
             _ => return None,
         };
-        clear_shape_progress(d);
+        if d.shape.is_some() || d.points.is_empty() {
+            clear_shape_progress(d);
+        }
         s.hint = next_label.clone();
         Some(next_label)
     });
     if label.is_some() {
-        crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+        crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport), ids!(model_ui)]);
         true
     } else {
         false
@@ -7870,7 +8001,7 @@ pub fn extrude_handle_at(state: &AppState, rect: Rect, pane: PaneId, pos: DVec2)
         return false;
     }
     let d = draft();
-    if d.lift.is_some() || d.grip.is_some() || d.center_press.is_some() || d.offset_op.is_some() || d.bridge_op.is_some() || d.edge_loop_op.is_some() {
+    if d.lift.is_some() || d.grip.is_some() || d.center_press.is_some() || d.offset_op.is_some() || d.bridge_op.is_some() || d.edge_loop_op.is_some() || d.face_inset_op.is_some() {
         return true;
     }
     if d.change.is_some() || (active(state) && (!d.points.is_empty() || d.anchor.is_some())) {
@@ -7899,6 +8030,7 @@ pub fn handle_busy() -> bool {
             || s.sketch.offset_op.as_ref().is_some_and(|o| o.dragging)
             || s.sketch.bridge_op.as_ref().is_some_and(|b| b.dragging_handle.is_some())
             || s.sketch.edge_loop_op.is_some()
+            || s.sketch.face_inset_op.is_some()
     })
 }
 
@@ -7992,6 +8124,14 @@ pub fn owns_input(state: &AppState, input: &ViewportInput, pane: PaneId) -> bool
             _ => false,
         };
     }
+    if d.face_inset_op.is_some() {
+        return matches!(
+            input.kind,
+            ViewportInputKind::PointerDown { button: PointerButton::Primary | PointerButton::Secondary, .. }
+                | ViewportInputKind::PointerUp { button: PointerButton::Primary | PointerButton::Secondary, .. }
+                | ViewportInputKind::PointerMove { .. }
+        );
+    }
     match input.kind {
         ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, mods, .. } => {
             let arr = arrangement(state);
@@ -8045,6 +8185,7 @@ pub fn cancel_active_edit(cx: &mut Cx) -> bool {
             || s.sketch.offset_op.is_some()
             || s.sketch.bridge_op.is_some()
             || s.sketch.edge_loop_op.is_some()
+            || s.sketch.face_inset_op.is_some()
             || s.sketch.center_press.is_some()
             || s.sketch.sweep_pick.is_some()
             || s.sketch.project_pick
@@ -8056,6 +8197,7 @@ pub fn cancel_active_edit(cx: &mut Cx) -> bool {
         s.sketch.offset_op = None;
         s.sketch.bridge_op = None;
         s.sketch.edge_loop_op = None;
+        s.sketch.face_inset_op = None;
         s.sketch.sweep_pick = None;
         s.sketch.sweep_hover = None;
         s.sketch.project_pick = false;
@@ -8396,6 +8538,36 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
             _ => {}
         }
     }
+    // Interactive Face Inset mode (`I` on selected face): move mouse to dial inset distance,
+    // LMB / Enter commits curve(s) onto the surface, RMB / Esc cancels.
+    if let Some(mut op) = d.face_inset_op.clone() {
+        match input.kind {
+            ViewportInputKind::PointerMove { pos, mods, .. } => {
+                if op.typed.is_empty() {
+                    super::face_inset::update_from_pointer(state, input.rect, pane, pos, mods.shift, &mut op);
+                    session::with(|s| {
+                        s.sketch.face_inset_op = Some(op);
+                    });
+                    crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+                }
+                return Some(InputResponse { cursor: Some(MouseCursor::Move), ..InputResponse::consumed() });
+            }
+            ViewportInputKind::PointerDown { button: PointerButton::Primary, .. } => {
+                commit_face_inset_op(cx, state);
+                return Some(InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() });
+            }
+            ViewportInputKind::PointerDown { button: PointerButton::Secondary, .. }
+            | ViewportInputKind::KeyDown { key: KeyCode::Escape, repeat: false, .. } => {
+                cancel_face_inset_op(cx);
+                return Some(InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() });
+            }
+            ViewportInputKind::KeyDown { key: KeyCode::ReturnKey | KeyCode::NumpadEnter, repeat: false, .. } => {
+                commit_face_inset_op(cx, state);
+                return Some(InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() });
+            }
+            _ => {}
+        }
+    }
     // Interactive Edge Loop Cut mode (`Ctrl+R`): hover an extruded/lofted/wall solid's edges to
     // ghost evenly spaced cuts, scroll wheel adjusts cut count, MMB / LMB / Enter executes, Esc / RMB cancels.
     if let Some(op) = d.edge_loop_op.clone() {
@@ -8590,20 +8762,11 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                 let Some((target_obj, _, _)) = picked else {
                     cx.action(ShellAction::Notice {
                         view: NoticeView::Plate,
-                        text: "Click a 3D object to slice · Esc to cancel".into(),
+                        text: "Cut: click a 3D object to cut · Esc to cancel".into(),
                     });
                     return Some(crosshair);
                 };
-                let splines: Vec<(String, String)> = selected(state)
-                    .into_iter()
-                    .map(|s| (s.instance.clone(), s.name.clone()))
-                    .collect();
-                if splines.is_empty() {
-                    cancel_slice_pick(cx);
-                    return Some(InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() });
-                }
-                cx.action(PartAction::SketchSlice { splines, targets: vec![target_obj] });
-                cancel_slice_pick(cx);
+                let _ = execute_slice_pick_targets(cx, state, vec![target_obj]);
                 return Some(InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() });
             }
             ViewportInputKind::PointerDown { button: PointerButton::Secondary, .. }
@@ -10043,7 +10206,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                     return Some(InputResponse { cursor: Some(cursor), ..InputResponse::consumed() });
                 }
             }
-            let subpick_yield = super::picks::active(state) && state.picks.filter != super::picks::PickKind::Feature;
+            let subpick_yield = super::picks::active(state);
             // Clicking the blue extruded top end-shape outline selects it (focusing the top shape
             // for conversion to an editable vector spline); double-clicking converts it directly.
             if !subpick_yield {
@@ -10075,7 +10238,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
             // connections onto existing splines and Shift-unsnapped points right beside them).
             let on_vertex_dot = subpick_yield
                 && input.hit.is_none()
-                && matches!(state.picks.filter, crate::tools::picks::PickKind::Vertex | crate::tools::picks::PickKind::Any)
+                && state.picks.filter.has_vertex()
                 && crate::tools::picks::vertex_dot_at(state, pane, &ViewProjector::new(*state.view.camera(pane), input.rect), pos, 18.0).is_some();
             if !active(state) && !drawing && !(subpick_yield && (input.hit.is_some() || on_vertex_dot)) && pick_sketch_at(cx, state, input.rect, pane, pos, input.hit, mods, tap_count, true) {
                 return Some(InputResponse::consumed());
@@ -10905,6 +11068,284 @@ pub fn commit_edge_loop_op(cx: &mut Cx, _state: &AppState) -> bool {
     });
     crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
     true
+}
+
+/// Screen-space geometry for the interactive Face Inset preview (`I` on selected face).
+#[derive(Clone, Debug)]
+pub struct FaceInsetGizmoScreen {
+    pub anchor: DVec2,
+    pub knob: DVec2,
+    pub inset: f64,
+    pub typed: String,
+    pub previews: Vec<(SketchSection, String, [f64; 3], bool)>,
+}
+
+/// True while interactive Face Inset mode (`I`) is active.
+pub fn is_face_inset_active() -> bool {
+    session::with(|s| s.sketch.face_inset_op.is_some())
+}
+
+/// Enter interactive Face Inset mode (`I`) for the currently selected face pick(s).
+pub fn start_face_inset_op(cx: &mut Cx, state: &AppState) -> bool {
+    if !editing(state) {
+        return false;
+    }
+    let faces = super::face_inset::extract_selected_faces(state);
+    if faces.is_empty() {
+        cx.action(ShellAction::Notice {
+            view: NoticeView::Plate,
+            text: "Inset: select a face first".into(),
+        });
+        return false;
+    }
+    let max_inset = faces
+        .iter()
+        .map(|f| f.max_inset)
+        .fold(f64::MAX, f64::min)
+        .max(0.1);
+    let inset = super::face_inset::default_inset_for(max_inset);
+    let pane = state.view.active_plate();
+    session::with(|s| {
+        let d = &mut s.sketch;
+        d.offset_op = None;
+        d.bridge_op = None;
+        d.edge_loop_op = None;
+        d.project_pick = false;
+        d.project_hover = None;
+        d.slice_pick = false;
+        d.slice_hover = None;
+        d.sweep_pick = None;
+        d.sweep_hover = None;
+        d.face_inset_op = Some(super::face_inset::FaceInsetOp {
+            faces,
+            inset,
+            max_inset,
+            drag_anchor: None,
+            typed: String::new(),
+            pane,
+        });
+        s.hint = "Inset face: move mouse or type mm, Click / Enter to apply, Esc to cancel".into();
+    });
+    crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(part_gizmo), ids!(tab_viewport)]);
+    true
+}
+
+/// Cancel interactive Face Inset mode without creating a curve.
+pub fn cancel_face_inset_op(cx: &mut Cx) -> bool {
+    let had = session::with(|s| {
+        let was = s.sketch.face_inset_op.take().is_some();
+        if was {
+            s.hint.clear();
+        }
+        was
+    });
+    if had {
+        cx.set_cursor(MouseCursor::Default);
+        crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(part_gizmo), ids!(tab_viewport)]);
+    }
+    had
+}
+
+/// Step the active Face Inset distance by `delta_mm`.
+pub fn step_face_inset(cx: &mut Cx, delta_mm: f64) {
+    let changed = session::with(|s| {
+        let Some(op) = s.sketch.face_inset_op.as_mut() else { return false };
+        op.typed.clear();
+        let next = (op.inset + delta_mm).clamp(0.1, op.max_inset);
+        if (next - op.inset).abs() < 1e-6 {
+            return false;
+        }
+        op.inset = next;
+        true
+    });
+    if changed {
+        crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+    }
+}
+
+/// Append a numeric character (`'0'..='9'` or `'.'`) while Face Inset mode is active.
+pub fn face_inset_push_char(cx: &mut Cx, ch: char) -> bool {
+    let handled = session::with(|s| {
+        let Some(op) = s.sketch.face_inset_op.as_mut() else { return false };
+        if ch == '.' && op.typed.contains('.') {
+            return true;
+        }
+        if op.typed.len() >= 10 {
+            return true;
+        }
+        op.typed.push(ch);
+        if let Ok(val) = op.typed.parse::<f64>() {
+            if val.is_finite() && val >= 0.05 {
+                op.inset = val.clamp(0.1, op.max_inset);
+            }
+        }
+        true
+    });
+    if handled {
+        crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+    }
+    handled
+}
+
+/// Remove the last typed character while Face Inset mode is active.
+pub fn face_inset_pop_char(cx: &mut Cx) -> bool {
+    let handled = session::with(|s| {
+        let Some(op) = s.sketch.face_inset_op.as_mut() else { return false };
+        op.typed.pop();
+        if let Ok(val) = op.typed.parse::<f64>() {
+            if val.is_finite() && val >= 0.05 {
+                op.inset = val.clamp(0.1, op.max_inset);
+            }
+        }
+        true
+    });
+    if handled {
+        crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+    }
+    handled
+}
+
+/// Commit the active Face Inset preview as editable curve(s) on the face surface and auto-select them.
+pub fn commit_face_inset_op(cx: &mut Cx, state: &AppState) -> bool {
+    let Some(op) = session::with(|s| {
+        let taken = s.sketch.face_inset_op.take();
+        if taken.is_some() {
+            s.hint.clear();
+        }
+        taken
+    }) else {
+        return false;
+    };
+    let instance = target(state);
+    // Reserve consecutive free spline names matching `Sketch::free_name("spline")`.
+    let mut used_names: std::collections::HashSet<String> = state
+        .plate
+        .sketches
+        .iter()
+        .filter(|s| s.instance == instance)
+        .map(|s| s.name.clone())
+        .chain(
+            state
+                .plate
+                .sketch_solids
+                .iter()
+                .filter(|(i, _, _)| *i == instance)
+                .map(|(_, s, _)| s.clone()),
+        )
+        .collect();
+    let mut alloc_name = || -> String {
+        let n = (1..)
+            .map(|i| format!("spline{i}"))
+            .find(|n| !used_names.contains(n))
+            .unwrap();
+        used_names.insert(n.clone());
+        n
+    };
+
+    let mut planned: Vec<(String, SketchSection, &super::face_inset::InsetFace)> = Vec::new();
+    for face in &op.faces {
+        for section in super::face_inset::face_inset_sections(face, op.inset) {
+            let name = alloc_name();
+            planned.push((name, section, face));
+        }
+    }
+    if planned.is_empty() {
+        cx.action(ShellAction::Notice {
+            view: NoticeView::Plate,
+            text: "Inset distance collapses the face boundary — try a smaller inset".into(),
+        });
+        cx.set_cursor(MouseCursor::Default);
+        crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+        return false;
+    }
+
+    let mut new_keys: Vec<Key> = Vec::with_capacity(planned.len());
+    for (name, _, face) in &planned {
+        let k = (instance.clone(), name.clone());
+        new_keys.push(k.clone());
+        session::with(|s| {
+            s.sketch.surface_hosts.insert(k, face.object.clone());
+        });
+    }
+    session::with(|s| {
+        s.sketch.sketch = Some(instance.clone());
+        s.sketch.selected = new_keys.clone();
+        s.sketch.fills = new_keys.clone();
+        s.sketch.selected_regions.clear();
+        s.sketch.selected_segments.clear();
+        s.sketch.selected_end = None;
+        s.sketch.picked = None;
+        s.sketch.picked_points.clear();
+        s.sketch.hover = None;
+        s.sketch.snapped = None;
+    });
+
+    if planned.len() == 1 && planned[0].2.planar {
+        let face = planned[0].2;
+        let anchor_mm = face.point_3d([
+            face.anchor_2d[0] + face.inward_2d[0] * op.inset,
+            face.anchor_2d[1] + face.inward_2d[1] * op.inset,
+        ]);
+        crate::tools::post_op::stage_gesture(crate::tools::post_op::GestureHint::FaceInset {
+            instance: instance.clone(),
+            face: face.clone(),
+            inset: op.inset,
+            max_inset: op.max_inset,
+            anchor_mm,
+            pane: op.pane,
+        });
+    }
+
+    for (name, section, face) in planned {
+        cx.action(PartAction::SketchAdd {
+            instance: instance.clone(),
+            section,
+        });
+        if !face.planar {
+            cx.action(PartAction::SketchProject {
+                instance: instance.clone(),
+                splines: vec![name],
+                target: face.object.clone(),
+                dir: [-face.normal_plate[0], -face.normal_plate[1], -face.normal_plate[2]],
+            });
+        }
+    }
+    cx.action(ShellAction::ClearSelection);
+    cx.action(crate::tools::picks::PickAction::Clear);
+    cx.action(crate::ui::stage::StageAction::Gizmo(GizmoMode::Off));
+    cx.action(ShellAction::SetTool(Tool::Select));
+    cx.set_cursor(MouseCursor::Default);
+    crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(part_gizmo), ids!(tab_viewport)]);
+    true
+}
+
+pub fn face_inset_gizmo_screen(
+    state: &AppState,
+    rect: Rect,
+    pane: PaneId,
+    d: &SketchDraft,
+) -> Option<FaceInsetGizmoScreen> {
+    let op = d.face_inset_op.as_ref()?;
+    let first = op.faces.first()?;
+    let anchor = screen_on(state, rect, pane, first.plane, first.anchor_2d, first.z)?;
+    let tip_2d = [
+        first.anchor_2d[0] + first.inward_2d[0] * op.inset,
+        first.anchor_2d[1] + first.inward_2d[1] * op.inset,
+    ];
+    let knob = screen_on(state, rect, pane, first.plane, tip_2d, first.z)?;
+    let mut previews = Vec::new();
+    for face in &op.faces {
+        for sec in super::face_inset::face_inset_sections(face, op.inset) {
+            previews.push((sec, face.object.clone(), face.normal_plate, face.planar));
+        }
+    }
+    Some(FaceInsetGizmoScreen {
+        anchor,
+        knob,
+        inset: op.inset,
+        typed: op.typed.clone(),
+        previews,
+    })
 }
 
 pub fn start_offset_op(cx: &mut Cx, state: &AppState) -> bool {
@@ -15357,6 +15798,127 @@ mod tests {
         assert!(!draft().spiral_cw);
         activate_or_cycle_tool(&mut cx, Tool::Sketch, Some(ShapeKind::Spiral), true, false, None, false);
         assert!(draft().spiral_cw);
+
+        // Line (L): first press activates Polyline; repeated presses cycle Polyline <-> Spline.
+        activate_or_cycle_tool(&mut cx, Tool::Select, None, false, false, None, false);
+        assert_eq!(draft().shape, None);
+        assert!(!draft().text_mode);
+        assert!(!draft().smooth, "first L activates Polyline");
+        // Key repeats do not toggle Polyline/Spline.
+        activate_or_cycle_tool(&mut cx, Tool::Sketch, None, false, false, None, true);
+        assert!(!draft().smooth, "key repeat must not cycle Polyline/Spline");
+        activate_or_cycle_tool(&mut cx, Tool::Sketch, None, false, false, None, false);
+        assert!(draft().smooth, "second L switches Polyline -> Spline");
+        activate_or_cycle_tool(&mut cx, Tool::Sketch, None, false, false, None, false);
+        assert!(!draft().smooth, "third L switches Spline -> Polyline");
+        activate_or_cycle_tool(&mut cx, Tool::Sketch, None, false, false, None, false);
+        assert!(draft().smooth, "fourth L switches Polyline -> Spline");
+        // Toggling L mid-stroke preserves placed points and locked draw plane.
+        session::with(|s| {
+            s.sketch.points = vec![[0.0, 0.0], [20.0, 0.0]];
+            s.sketch.draw_z = Some(10.0);
+        });
+        activate_or_cycle_tool(&mut cx, Tool::Sketch, None, false, false, None, false);
+        assert!(!draft().smooth);
+        assert_eq!(draft().points.len(), 2, "toggling L mid-stroke keeps placed points");
+        assert_eq!(draft().draw_z, Some(10.0), "toggling L mid-stroke keeps draw Z");
+
+        session::with(|s| { s.sketch = SketchDraft::default(); });
+    }
+
+    #[test]
+    fn line_cut_pick_workflow_cuts_clicked_or_selected_3d_object() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut state = AppState::default();
+        state.ui.enter(Workspace::Design);
+        state.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+        state.apply_core(&ShellAction::SetModeling(true));
+        state.apply_core(&ShellAction::SetTool(Tool::Select));
+        state.ui.gizmo = GizmoMode::Off;
+
+        let el_box = ElementId(77);
+        state.plate.parts.push(PlatePart {
+            object: "box1/cube".into(),
+            script: "box1".into(),
+            name: "cube".into(),
+            element: Some(el_box),
+            min_mm: [0.0, 0.0, 0.0],
+            max_mm: [40.0, 40.0, 20.0],
+            printed: true,
+            ..Default::default()
+        });
+        state.plate.sketches.push(SketchSpline {
+            instance: "sketch1".into(),
+            name: "line1".into(),
+            z: 0.0,
+            points: vec![[-5.0, 20.0], [45.0, 20.0]],
+            smooth: false,
+            closed: false,
+            handles: Vec::new(),
+            shape: None,
+            text: None,
+            plane: None,
+            project: None,
+        });
+
+        session::with(|s| {
+            s.sketch = SketchDraft::default();
+            s.sketch.selected = vec![("sketch1".into(), "line1".into())];
+        });
+
+        // 1. Pressing B with a line selected starts interactive cut picking (slice_pick).
+        assert!(start_slice_pick(&mut cx, &state), "start_slice_pick activates for selected line");
+        assert!(is_slice_picking());
+
+        // 2. Clicking a 3D object in the viewport emits PartAction::SketchSlice and exits pick mode.
+        let hit_box = Some(RayHit {
+            element: el_box,
+            batch: 0,
+            triangle: 0,
+            t: 0.2,
+            point: vec3(0.02, 0.02, 0.01),
+            normal: vec3(0.0, 0.0, 1.0),
+            bary: [0.0; 2],
+        });
+        let vp_in = ViewportInput {
+            rect: Rect { pos: dvec2(0.0, 0.0), size: dvec2(800.0, 600.0) },
+            kind: ViewportInputKind::PointerDown {
+                button: PointerButton::Primary,
+                pos: dvec2(400.0, 300.0),
+                mods: KeyModifiers::default(),
+                tap_count: 1,
+            },
+            hit: hit_box,
+        };
+        let acts = cx.capture_actions(|cx| {
+            let _ = handle(cx, &vp_in, &state, PaneId::PLATE_ZERO);
+        });
+        assert!(
+            acts.iter().any(|a| matches!(
+                a.downcast_ref::<PartAction>(),
+                Some(PartAction::SketchSlice { splines, targets })
+                    if splines == &[("sketch1".to_string(), "line1".to_string())]
+                    && targets == &["box1/cube".to_string()]
+            )),
+            "clicking 3D object after line + B must emit PartAction::SketchSlice"
+        );
+        assert!(!is_slice_picking(), "slice_pick exits after target click");
+
+        // 3. Selecting a 3D object via SelectSet (e.g. Parts outliner) while in cut pick mode also emits SketchSlice.
+        assert!(start_slice_pick(&mut cx, &state));
+        let acts_outliner = cx.capture_actions(|cx| {
+            let _ = crate::tools::apply(cx, &mut state, &ShellAction::SelectSet(vec![el_box]));
+        });
+        assert!(
+            acts_outliner.iter().any(|a| matches!(
+                a.downcast_ref::<PartAction>(),
+                Some(PartAction::SketchSlice { splines, targets })
+                    if splines == &[("sketch1".to_string(), "line1".to_string())]
+                    && targets == &["box1/cube".to_string()]
+            )),
+            "selecting 3D object via SelectSet during line cut pick must emit PartAction::SketchSlice"
+        );
+        assert!(!is_slice_picking());
 
         session::with(|s| { s.sketch = SketchDraft::default(); });
     }

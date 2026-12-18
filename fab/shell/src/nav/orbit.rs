@@ -1,10 +1,11 @@
 //! Orbit-mode camera math, pure functions over [`Camera`].
 //!
-//! Turntable is the default: the boom is re-derived from `eye - target` on
-//! every step and the world up is re-asserted, so a mixed sequence of drags
-//! can never accumulate roll (the classic "my horizon is tilted" bug). The
-//! trackball style is a real free rotation about the two screen axes and does
-//! let the horizon tip — that is the point of it.
+//! Turntable is the default: yaw turns about the vertical axis and pitch turns
+//! freely about the horizontal right axis — including smoothly over the top and
+//! bottom poles with no pitch wall — while keeping the horizon strictly level so
+//! a mixed sequence of drags can never accumulate roll. The trackball style is a
+//! real free rotation about the two screen axes and does let the horizon tip —
+//! that is the point of it.
 //!
 //! Dolly is *to the cursor*: the eye moves along the line to a point on the
 //! ray under the pointer, which leaves every point of that ray projecting to
@@ -119,12 +120,40 @@ pub fn set_turntable(cam: &mut Camera, yaw: f32, pitch: f32, dist: f32) {
     cam.up = cam.world_up();
 }
 
-/// Turntable orbit by a screen delta in layout points. Up-locked: the world
-/// up is re-asserted every step, so roll can never accumulate.
+/// Derive a roll-free horizontal right axis (`right.z == 0`), matching camera-space up
+/// (`up = right × forward`), and yaw orientation (`+1` when upright, `-1` when inverted over a
+/// pole relative to `world_up`). Well-defined right through the north and south poles.
+fn level_frame(cam: &Camera) -> (Vec3f, Vec3f, f32) {
+    let world_up = cam.world_up();
+    let fwd = cam.forward();
+    let cur_right = cam.right();
+    let horiz = Vec3f::cross(fwd, world_up);
+    let (right, up_sign) = if horiz.length() > 1e-4 {
+        let base = horiz.normalize();
+        if cur_right.is_finite() && cur_right.dot(base) < 0.0 {
+            (-base, -1.0)
+        } else {
+            (base, 1.0)
+        }
+    } else {
+        let mut r = vec3(cur_right.x, cur_right.y, 0.0).normalize();
+        if !r.is_finite() {
+            let alt = Vec3f::cross(world_up, cam.up);
+            let alt_h = vec3(alt.x, alt.y, 0.0).normalize();
+            r = if alt_h.is_finite() { alt_h } else { vec3(1.0, 0.0, 0.0) };
+        }
+        (r, 1.0)
+    };
+    let up = Vec3f::cross(right, fwd).normalize();
+    let up = if up.is_finite() { up } else { world_up };
+    (right, up, up_sign)
+}
+
+/// Turntable orbit by a screen delta in layout points. Roll-free (the horizon stays
+/// strictly level) and unclamped vertically so orbiting turns freely over both poles.
 pub fn orbit_turntable(cam: &mut Camera, dx: f32, dy: f32) {
-    let (yaw, pitch) = turntable_angles(cam);
-    let dist = cam.distance();
-    set_turntable(cam, yaw - dx * ORBIT_SENS, pitch + dy * ORBIT_SENS, dist);
+    let pivot = cam.target;
+    orbit_about(cam, pivot, OrbitStyle::Turntable, dx, dy);
 }
 
 /// Free trackball orbit about the two screen axes (roll is allowed).
@@ -222,10 +251,10 @@ pub fn dolly(cam: &mut Camera, factor: f32, anchor: Option<Vec3f>) {
 
 /// Orbit by a screen delta about `pivot`, a world point that need not be on the view axis:
 /// eye and look point turn rigidly about it, so the pivot keeps its pixel while everything
-/// turns around it (CAD-style). Turntable: yaw about
-/// the world up through the pivot, pitch about the camera's horizontal right axis,
-/// the horizon kept level and the pitch short of the poles. Trackball: the same two
-/// rotations about the screen axes, roll allowed.
+/// turns around it (CAD-style). Turntable: yaw about the world vertical axis through the pivot,
+/// pitch freely about the camera's horizontal right axis (crossing both poles cleanly with no
+/// clamp while keeping the horizon strictly level). Trackball: the same two rotations about the
+/// screen axes, roll allowed.
 pub fn orbit_about(cam: &mut Camera, pivot: Vec3f, style: OrbitStyle, dx: f32, dy: f32) {
     if !pivot.is_finite() {
         return;
@@ -238,17 +267,26 @@ pub fn orbit_about(cam: &mut Camera, pivot: Vec3f, style: OrbitStyle, dx: f32, d
     let mut c = *cam;
     match style {
         OrbitStyle::Turntable => {
-            let up = c.world_up();
-            turn(&mut c, up, -dx * ORBIT_SENS);
-            // Pitch of the boom (eye - look point), kept short of the poles like `set_turntable`.
-            let offset = c.eye - c.target;
-            let p0 = (offset.dot(up) / offset.length().max(1e-6)).clamp(-1.0, 1.0).asin();
-            let p1 = (p0 + dy * ORBIT_SENS).clamp(-PITCH_LIMIT, PITCH_LIMIT);
-            let right = c.right();
-            if right.is_finite() {
-                turn(&mut c, right, -(p1 - p0));
-            }
+            let (mut right, up, up_sign) = level_frame(&c);
             c.up = up;
+            let yaw_axis = c.world_up() * up_sign;
+            let yaw = -dx * ORBIT_SENS;
+            if yaw.abs() > 1e-7 {
+                turn(&mut c, yaw_axis, yaw);
+                right = rotate_about(right, yaw_axis, yaw);
+                let r_h = vec3(right.x, right.y, 0.0).normalize();
+                if r_h.is_finite() {
+                    right = r_h;
+                }
+            }
+            let pitch = -dy * ORBIT_SENS;
+            if pitch.abs() > 1e-7 && right.is_finite() {
+                turn(&mut c, right, pitch);
+            }
+            let clean_up = Vec3f::cross(right, c.forward()).normalize();
+            if clean_up.is_finite() {
+                c.up = clean_up;
+            }
         }
         OrbitStyle::Trackball => {
             let (right, up) = (c.right(), c.true_up());
@@ -464,17 +502,17 @@ mod tests {
                 assert!(pitch(&cam) > 0.3 && !cam.under_bed(), "{cam:?}");
                 let step = -20.0;
                 let mut steps = 0;
-                // On until the turntable's cap (a trackball has none: it turns over the pole).
-                while pitch(&cam) > -PITCH_LIMIT + 1e-3 && (style != Some(OrbitStyle::Trackball) || pitch(&cam) > -1.4) {
+                // Turn smoothly below the bed until looking nearly straight up at the underside.
+                while pitch(&cam) > -1.4 {
                     let before = pitch(&cam);
                     match style {
                         None => orbit_turntable(&mut cam, 0.0, step),
                         Some(s) => orbit_about(&mut cam, pivot, s, 0.0, step),
                     }
                     let after = pitch(&cam);
-                    // every step turns by the drag's whole angle until the cap: nothing stops it at the bed
+                    // every step turns by the drag's whole angle: nothing stops it at the bed
                     let turned = (before - after).abs();
-                    assert!(after < before && (turned - (-step * ORBIT_SENS)).abs() < 1e-3 || after <= -PITCH_LIMIT + 1e-3, "{style:?} ortho {ortho}: {before} -> {after}");
+                    assert!(after < before && (turned - (-step * ORBIT_SENS)).abs() < 1e-3, "{style:?} ortho {ortho}: {before} -> {after}");
                     assert!((cam.distance() - dist).abs() < 1e-4 && (cam.target - pivot).length() < 1e-4, "{cam:?}");
                     assert_eq!(cam.under_bed(), cam.eye.z < 0.0, "{cam:?}");
                     steps += 1;
@@ -569,7 +607,45 @@ mod tests {
                 );
             }
         }
-        assert!((cam.up - WORLD_UP).length() < 1e-6);
+        assert!(cam.right().z.abs() < 1e-5);
+        assert!(cam.up.normalize().dot(cam.forward()).abs() < 1e-5);
+    }
+
+    #[test]
+    fn turntable_orbits_freely_over_top_and_bottom_poles_without_roll() {
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(1600.0, 1000.0) };
+        let mut cam = oblique_cam();
+        let pivot = cam.target + cam.right() * 2.5 + cam.true_up() * 1.0;
+        let pixel_before = ViewProjector::new(cam, rect).project(pivot).expect("pivot in view");
+        let start_fwd = cam.forward();
+        let start_up = cam.true_up();
+
+        // Orbit continuously upwards through +90° (top pole), 180° (upside-down back),
+        // -90° (bottom pole), and all the way back to 360° with zero wall and zero roll.
+        let steps = 72;
+        let dy = std::f32::consts::TAU / (steps as f32 * ORBIT_SENS);
+        let mut saw_inverted = false;
+        let mut saw_below_bed = false;
+        for _ in 0..steps {
+            let prev_fwd = cam.forward();
+            orbit_about(&mut cam, pivot, OrbitStyle::Turntable, 0.0, dy);
+            let turned = prev_fwd.dot(cam.forward()).clamp(-1.0, 1.0).acos();
+            let expected = std::f32::consts::TAU / steps as f32;
+            assert!((turned - expected).abs() < 1e-3, "step was clamped or jumped: turned={turned} expected={expected}");
+            assert!(cam.right().z.abs() < 1e-5, "horizon tilted: right={:?}", cam.right());
+            let pixel_after = ViewProjector::new(cam, rect).project(pivot).expect("pivot stays in view");
+            assert!((pixel_after - pixel_before).length() < 0.5, "pivot drifted: {pixel_before:?} -> {pixel_after:?}");
+            if cam.true_up().z < -0.5 {
+                saw_inverted = true;
+            }
+            if cam.eye.z < 0.0 {
+                saw_below_bed = true;
+            }
+        }
+        assert!(saw_inverted, "upward orbit must pass freely over the top pole onto the inverted side");
+        assert!(saw_below_bed, "full vertical orbit must pass beneath the bed as well");
+        assert!(cam.forward().dot(start_fwd) > 0.999, "full 360° orbit returns to start forward");
+        assert!(cam.true_up().dot(start_up) > 0.999, "full 360° orbit returns to start up");
     }
 
     #[test]
@@ -788,13 +864,21 @@ mod tests {
         let mut cam = oblique_cam();
         cam.hung = true;
         cam.up = -WORLD_UP;
+        // Horizontal yaw keeps the hung camera turned over with a level horizon.
+        for dx in [40.0, -120.0, 200.0] {
+            orbit_about(&mut cam, vec3(5.0, 3.5, 2.5), OrbitStyle::Turntable, dx, 0.0);
+            assert!(cam.hung && cam.true_up().z < 0.0, "{cam:?}");
+            assert!(cam.right().z.abs() < 1e-5 && cam.eye.is_finite() && cam.target.is_finite(), "{cam:?}");
+            orbit_turntable(&mut cam, dx, 0.0);
+            assert!(cam.hung && cam.true_up().z < 0.0, "{cam:?}");
+            assert!(cam.right().z.abs() < 1e-5 && cam.eye.is_finite() && cam.target.is_finite(), "{cam:?}");
+        }
+        // Large mixed drags remain finite and roll-free in hung mode too.
         for (dx, dy) in [(40.0, 0.0), (0.0, 80.0), (-120.0, -300.0), (10.0, 400.0)] {
             orbit_about(&mut cam, vec3(5.0, 3.5, 2.5), OrbitStyle::Turntable, dx, dy);
-            assert_eq!(cam.up, -WORLD_UP);
-            assert!(cam.eye.is_finite() && cam.target.is_finite(), "{cam:?}");
+            assert!(cam.right().z.abs() < 1e-5 && cam.eye.is_finite() && cam.target.is_finite(), "{cam:?}");
             orbit_turntable(&mut cam, dx, dy);
-            assert_eq!(cam.up, -WORLD_UP);
-            assert!(cam.eye.is_finite() && cam.target.is_finite(), "{cam:?}");
+            assert!(cam.right().z.abs() < 1e-5 && cam.eye.is_finite() && cam.target.is_finite(), "{cam:?}");
         }
     }
 

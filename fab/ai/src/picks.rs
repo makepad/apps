@@ -91,6 +91,90 @@ impl Kind {
     }
 }
 
+/// Ray-pick filter accepted from the viewport or AI tool: either a single [`Kind`] (or `None`
+/// for `"any"`), or a `+`-joined combination of `vertex`, `edge`, `face`, and `body`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RayFilter {
+    Single(Option<Kind>),
+    Combo { vertex: bool, edge: bool, face: bool, body: bool },
+}
+
+impl RayFilter {
+    fn parse(t: &str) -> Option<Self> {
+        if t == "any" {
+            return Some(Self::Single(None));
+        }
+        if t.contains('+') {
+            let (mut vertex, mut edge, mut face, mut body) = (false, false, false, false);
+            for part in t.split('+') {
+                match part {
+                    "vertex" => vertex = true,
+                    "edge" => edge = true,
+                    "face" => face = true,
+                    "body" => body = true,
+                    _ => return None,
+                }
+            }
+            if !vertex && !edge && !face && !body {
+                return None;
+            }
+            return Some(match (vertex, edge, face, body) {
+                (true, false, false, false) => Self::Single(Some(Kind::Vertex)),
+                (false, true, false, false) => Self::Single(Some(Kind::Edge)),
+                (false, false, true, false) => Self::Single(Some(Kind::Face)),
+                (false, false, false, true) => Self::Single(Some(Kind::Body)),
+                (true, true, true, false) => Self::Single(None),
+                _ => Self::Combo { vertex, edge, face, body },
+            });
+        }
+        Kind::parse(t).map(|k| Self::Single(Some(k)))
+    }
+
+    fn allows_vertex(self) -> bool {
+        match self {
+            Self::Single(None | Some(Kind::Vertex)) => true,
+            Self::Combo { vertex, .. } => vertex,
+            _ => false,
+        }
+    }
+
+    fn allows_edge(self) -> bool {
+        match self {
+            Self::Single(None | Some(Kind::Edge | Kind::Chain | Kind::Crease | Kind::Edges)) => true,
+            Self::Combo { edge, .. } => edge,
+            _ => false,
+        }
+    }
+
+    fn allows_body(self) -> bool {
+        match self {
+            Self::Single(Some(Kind::Body)) => true,
+            Self::Combo { body, .. } => body,
+            _ => false,
+        }
+    }
+
+    fn vertex_px(self) -> Option<f64> {
+        match self {
+            Self::Single(Some(Kind::Vertex)) => Some(VERTEX_MODE_PX),
+            Self::Single(None) => Some(VERTEX_ANY_PX),
+            Self::Combo { vertex: true, edge: false, .. } => Some(12.0),
+            Self::Combo { vertex: true, edge: true, .. } => Some(VERTEX_ANY_PX),
+            _ => None,
+        }
+    }
+
+    fn edge_px(self) -> Option<f64> {
+        match self {
+            Self::Single(Some(Kind::Edge | Kind::Chain | Kind::Crease | Kind::Edges)) => Some(EDGE_MODE_PX),
+            Self::Single(None) => Some(EDGE_ANY_PX),
+            Self::Combo { edge: true, face: false, body: false, .. } => Some(EDGE_MODE_PX),
+            Self::Combo { edge: true, .. } => Some(EDGE_ANY_PX),
+            _ => None,
+        }
+    }
+}
+
 /// An exact pick's selector as the names it is made of, to write it with the names another place
 /// in the code has for its parts ([`Written::text`]): a script fn's code names them its own way.
 #[derive(Clone, Debug, PartialEq)]
@@ -955,13 +1039,11 @@ impl Session {
         from: P3,
         dir: P3,
         pixel: Option<(f64, f64)>,
-        kind: Option<Kind>,
+        filter: RayFilter,
         max_depth: Option<f64>,
     ) -> Result<Option<Want>, String> {
-        let v_px = match kind {
-            Some(Kind::Vertex) => VERTEX_MODE_PX,
-            None => VERTEX_ANY_PX,
-            _ => return Ok(None),
+        let Some(v_px) = filter.vertex_px() else {
+            return Ok(None);
         };
         let ev = self.shown_last().ok_or("nothing is built yet")?;
         let candidates: Vec<(String, [[f64; 4]; 3])> = ev
@@ -1038,13 +1120,11 @@ impl Session {
         from: P3,
         dir: P3,
         pixel: Option<(f64, f64)>,
-        kind: Option<Kind>,
+        filter: RayFilter,
         max_depth: Option<f64>,
     ) -> Result<Option<Want>, String> {
-        let e_px = match kind {
-            Some(Kind::Edge | Kind::Chain | Kind::Crease | Kind::Edges) => EDGE_MODE_PX,
-            None => EDGE_ANY_PX,
-            _ => return Ok(None),
+        let Some(e_px) = filter.edge_px() else {
+            return Ok(None);
         };
         let ev = self.shown_last().ok_or("nothing is built yet")?;
         let candidates: Vec<(String, [[f64; 4]; 3])> = ev
@@ -1139,7 +1219,7 @@ impl Session {
                 Named::EdgeNear(e.at)
             }
         };
-        let out_kind = if kind == Some(Kind::Chain) || chained { Kind::Chain } else { Kind::Edge };
+        let out_kind = if filter == RayFilter::Single(Some(Kind::Chain)) || chained { Kind::Chain } else { Kind::Edge };
         Ok(Some(Want {
             kind: out_kind,
             on: object.clone(),
@@ -1149,15 +1229,15 @@ impl Session {
         }))
     }
 
-    /// What the view's ray (plate frame) points at, as `kind` asks (`None`: as it lands).
+    /// What the view's ray (plate frame) points at, as `filter` asks (`Single(None)`: as it lands).
     /// `pixel`: plate mm per pixel at the eye and per mm of depth.
-    fn want_at_ray(&mut self, from: P3, dir: P3, pixel: Option<(f64, f64)>, kind: Option<Kind>) -> Result<Option<Want>, String> {
+    fn want_at_ray(&mut self, from: P3, dir: P3, pixel: Option<(f64, f64)>, filter: RayFilter) -> Result<Option<Want>, String> {
         let tracer = self.tracer()?;
         let Some(hit) = tracer.hit(from, dir) else {
-            if let Some(w) = self.off_mesh_vertex_at_ray(&tracer, from, dir, pixel, kind, None)? {
+            if let Some(w) = self.off_mesh_vertex_at_ray(&tracer, from, dir, pixel, filter, None)? {
                 return Ok(Some(w));
             }
-            return self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, kind, None);
+            return self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, filter, None);
         };
         let ev = self.shown_last().ok_or("nothing is built yet")?;
         let to_plate = ev.fields.get(hit.part).and_then(|f| f.as_ref()).map_or(ev.model_to_plate[hit.part], |f| f.to_printer);
@@ -1165,28 +1245,43 @@ impl Session {
         let at = Some(hit.point);
         let want = |kind, solids| Want { kind, on: hit.object.clone(), solids, at, named: None };
         let body = want(Kind::Body, vec![hit.object.clone()]);
-        if kind == Some(Kind::Body) {
+        if filter == RayFilter::Single(Some(Kind::Body)) {
             return Ok(Some(body));
         }
         let Some(root) = self.part_field(hit.part) else {
             // an exact part: its faces and edges by their names
-            if kind != Some(Kind::Spot) {
+            if filter != RayFilter::Single(Some(Kind::Spot)) {
                 let to_model = fab_model::weave::invert(&to_plate);
                 let ray_model = unit(xf_dir(&to_model, dir)).map(|d| {
                     let o = xf_point(&to_model, from);
                     let hit_t = dot(sub(hit.point, o), d);
                     (o, d, hit_t)
                 });
-                match self.exact_want(&hit.object, &hit.object, hit.point, ray_model, kind, tol) {
+                match self.exact_want(&hit.object, &hit.object, hit.point, ray_model, filter, tol) {
                     Ok(Some(w)) => return Ok(Some(w)),
-                    Ok(None) => {}
+                    Ok(None) => {
+                        if filter.allows_body() && self.exact_body(&hit.object)?.is_some() {
+                            if filter.allows_vertex() {
+                                if let Some(w) = self.off_mesh_vertex_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5))? {
+                                    return Ok(Some(w));
+                                }
+                            }
+                            if filter.allows_edge() {
+                                if let Some(w) = self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5))? {
+                                    return Ok(Some(w));
+                                }
+                            }
+                            return Ok(Some(body));
+                        }
+                    }
                     Err(e) => {
-                        if kind == Some(Kind::Vertex) {
-                            if let Some(w) = self.off_mesh_vertex_at_ray(&tracer, from, dir, pixel, kind, Some(hit.depth + 1.5))? {
+                        if filter.allows_vertex() {
+                            if let Some(w) = self.off_mesh_vertex_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5))? {
                                 return Ok(Some(w));
                             }
-                        } else if matches!(kind, Some(Kind::Edge | Kind::Chain | Kind::Crease | Kind::Edges)) {
-                            if let Some(w) = self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, kind, Some(hit.depth + 1.5))? {
+                        }
+                        if filter.allows_edge() {
+                            if let Some(w) = self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5))? {
                                 return Ok(Some(w));
                             }
                         }
@@ -1194,58 +1289,84 @@ impl Session {
                     }
                 }
             }
-            if kind == Some(Kind::Vertex) {
-                if let Some(w) = self.off_mesh_vertex_at_ray(&tracer, from, dir, pixel, kind, Some(hit.depth + 1.5))? {
+            if filter.allows_vertex() {
+                if let Some(w) = self.off_mesh_vertex_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5))? {
                     return Ok(Some(w));
                 }
-            } else if matches!(kind, Some(Kind::Edge | Kind::Chain | Kind::Crease | Kind::Edges)) {
-                if let Some(w) = self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, kind, Some(hit.depth + 1.5))? {
+            }
+            if filter.allows_edge() {
+                if let Some(w) = self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5))? {
                     return Ok(Some(w));
                 }
             }
             // a mesh part: the smallest of its solids round the point
             let feature = self.feature_at(hit.part, &hit.object, hit.point, tol);
-            return Ok(Some(match (kind, feature) {
-                (Some(Kind::Spot), f) => want(Kind::Spot, vec![f.unwrap_or(hit.object.clone())]),
-                (Some(Kind::Vertex), _) => return Err("corner vertices are picked on exact (m.brep) parts".into()),
-                (Some(Kind::Crease | Kind::Edges | Kind::Edge | Kind::Chain), _) => return Err("creases and edges are picked on parts drawn from their field or exact (m.brep) parts; on this part pick a feature or a spot".into()),
+            return Ok(Some(match (filter, feature) {
+                (RayFilter::Single(Some(Kind::Spot)), f) => want(Kind::Spot, vec![f.unwrap_or(hit.object.clone())]),
+                (RayFilter::Single(Some(Kind::Vertex)), _) => return Err("corner vertices are picked on exact (m.brep) parts".into()),
+                (RayFilter::Single(Some(Kind::Crease | Kind::Edges | Kind::Edge | Kind::Chain)), _) => return Err("creases and edges are picked on parts drawn from their field or exact (m.brep) parts; on this part pick a feature or a spot".into()),
+                (RayFilter::Combo { face: true, .. }, Some(f)) => want(Kind::Feature, vec![f]),
+                (RayFilter::Combo { body: true, .. }, _) | (RayFilter::Combo { face: true, .. }, None) => body,
+                (RayFilter::Combo { .. }, _) => return Err("nothing matching the active selection filter on this mesh part".into()),
                 (_, Some(f)) => want(Kind::Feature, vec![f]),
                 (_, None) => body,
             }));
         };
-        if kind == Some(Kind::Vertex) {
-            if let Some(w) = self.off_mesh_vertex_at_ray(&tracer, from, dir, pixel, kind, Some(hit.depth + 1.5))? {
+        if filter.allows_vertex() {
+            if let Some(w) = self.off_mesh_vertex_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5))? {
                 return Ok(Some(w));
             }
-        } else if matches!(kind, Some(Kind::Edge | Kind::Chain | Kind::Crease | Kind::Edges)) {
-            if let Some(w) = self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, kind, Some(hit.depth + 1.5))? {
+        }
+        if filter.allows_edge() {
+            if let Some(w) = self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5))? {
                 return Ok(Some(w));
             }
         }
         let names = self.tag_names(&hit.object);
         let name = |tag: u32| names.iter().find(|(t, _)| *t == tag).map(|(_, n)| n.clone());
-        let reach = if kind == Some(Kind::Crease) { 3.0 * tol } else { tol };
+        let reach = if filter == RayFilter::Single(Some(Kind::Crease)) { 3.0 * tol } else { tol };
         let f = field_at(&root, hit.point, hit.normal, tol);
         let Some(winner) = f.winner.and_then(name) else {
-            return Ok(Some(if kind == Some(Kind::Spot) { want(Kind::Spot, vec![hit.object.clone()]) } else { body }));
+            return Ok(Some(if filter == RayFilter::Single(Some(Kind::Spot)) { want(Kind::Spot, vec![hit.object.clone()]) } else { body }));
         };
         let crease = f.runner.filter(|(_, d)| d.abs() <= reach + f.joint.map_or(0.0, |j| j.1)).and_then(|(t, _)| name(t));
         // A field part has no faces: a face is the edit there, an edge the crease or its own edges.
-        Ok(Some(match kind {
-            Some(Kind::Spot) => want(Kind::Spot, vec![winner]),
-            Some(Kind::Vertex) => return Err("corner vertices are picked on exact (m.brep) parts".into()),
-            Some(Kind::Edit | Kind::Feature | Kind::Face) => want(Kind::Edit, vec![winner]),
-            Some(Kind::Edges) => want(Kind::Edges, vec![winner]),
-            Some(Kind::Crease) => match crease {
+        Ok(Some(match filter {
+            RayFilter::Single(Some(Kind::Spot)) => want(Kind::Spot, vec![winner]),
+            RayFilter::Single(Some(Kind::Vertex)) => return Err("corner vertices are picked on exact (m.brep) parts".into()),
+            RayFilter::Single(Some(Kind::Edit | Kind::Feature | Kind::Face)) => want(Kind::Edit, vec![winner]),
+            RayFilter::Single(Some(Kind::Edges)) => want(Kind::Edges, vec![winner]),
+            RayFilter::Single(Some(Kind::Crease)) => match crease {
                 Some(other) => want(Kind::Crease, vec![winner, other]),
                 None => return Err(format!("no crease within {NEAR_PX} pixels: point nearer where two edits meet")),
             },
-            Some(Kind::Edge | Kind::Chain) => match crease {
+            RayFilter::Single(Some(Kind::Edge | Kind::Chain)) => match crease {
                 Some(other) => want(Kind::Crease, vec![winner, other]),
                 None if f.sharp => want(Kind::Edges, vec![winner]),
                 None => return Err(format!("no crease or edge within {NEAR_PX} pixels: point nearer an edge")),
             },
-            _ => match crease {
+            RayFilter::Combo { edge, face, body: allow_body, .. } => {
+                if edge {
+                    if let Some(other) = crease {
+                        want(Kind::Crease, vec![winner, other])
+                    } else if f.sharp {
+                        want(Kind::Edges, vec![winner])
+                    } else if face {
+                        want(Kind::Edit, vec![winner])
+                    } else if allow_body {
+                        body
+                    } else {
+                        return Err(format!("no crease or edge within {NEAR_PX} pixels: point nearer an edge"));
+                    }
+                } else if face {
+                    want(Kind::Edit, vec![winner])
+                } else if allow_body {
+                    body
+                } else {
+                    return Err("corner vertices are picked on exact (m.brep) parts".into());
+                }
+            }
+            RayFilter::Single(_) => match crease {
                 Some(other) => want(Kind::Crease, vec![winner, other]),
                 None if f.sharp => want(Kind::Edges, vec![winner]),
                 None => want(Kind::Edit, vec![winner]),
@@ -1279,10 +1400,14 @@ impl Session {
     /// from. When `ray` is supplied, edges and vertices are tested by true perpendicular
     /// screen-space ray distance rather than a 3D sphere around `p`, so oblique foreshortened
     /// faces never prevent picking their sharp edges.
-    fn exact_want(&mut self, object: &str, on: &str, p: P3, ray: Option<(P3, P3, f64)>, kind: Option<Kind>, tol: f64) -> Result<Option<Want>, String> {
+    fn exact_want(&mut self, object: &str, on: &str, p: P3, ray: Option<(P3, P3, f64)>, filter: RayFilter, tol: f64) -> Result<Option<Want>, String> {
         let Some(b) = self.exact_body(on)? else { return Ok(None) };
-        let edgy = matches!(kind, Some(Kind::Edge | Kind::Chain | Kind::Crease | Kind::Edges));
-        let reach = if edgy { 3.0 * tol } else { tol };
+        let edge_primary = matches!(
+            filter,
+            RayFilter::Single(Some(Kind::Edge | Kind::Chain | Kind::Crease | Kind::Edges))
+                | RayFilter::Combo { edge: true, face: false, body: false, .. }
+        );
+        let reach = if edge_primary { 3.0 * tol } else { tol };
         let Some(at) = self.eval.object_exact_at(on, p, reach)? else { return Ok(None) };
         let face = at.face.and_then(|f| inspect::face_pick(&b, f));
         let is_blend_face = |fid: u32| {
@@ -1301,7 +1426,7 @@ impl Session {
         // their own edges behind 3D foreshortening.
         let pixel_mm = (tol / NEAR_PX).max(1e-6);
         let ray_edge = ray.and_then(|(o, d, hit_t)| {
-            let edge_reach = (if edgy { EDGE_MODE_PX } else { EDGE_ANY_PX }) * pixel_mm;
+            let edge_reach = filter.edge_px().unwrap_or(EDGE_ANY_PX) * pixel_mm;
             let on_face_slack = (edge_reach * 5.0).max(5.0);
             let other_slack = (edge_reach * 1.25).max(0.5);
             b.edges
@@ -1392,10 +1517,102 @@ impl Session {
             };
             best.map(|v| (v.at, inspect::vertex_faces(&b, v).unwrap_or_default()))
         };
-        Ok(match kind {
+        Ok(match filter {
+            RayFilter::Combo { vertex, edge, face: allow_face, body } => {
+                if (edge || allow_face) && prefer_bevel_face {
+                    if let Some(w) = face.as_deref().and_then(|f| want(Kind::Face, Named::Face(f.to_string()))) {
+                        return Ok(Some(w));
+                    }
+                }
+                if vertex {
+                    if !edge && !allow_face {
+                        let hit_corner_bevel = hit_bevel_face.is_some_and(|fid| {
+                            b.faces
+                                .iter()
+                                .find(|f| f.id == fid)
+                                .is_some_and(|f| f.names.iter().any(|n| matches!(n.role, makepad_csg_graph::edges::Role::Corner(..))))
+                        });
+                        if hit_corner_bevel {
+                            if let Some(w) = face.as_deref().and_then(|f| want(Kind::Face, Named::Face(f.to_string()))) {
+                                return Ok(Some(w));
+                            }
+                        }
+                    }
+                    let v_px = filter.vertex_px().unwrap_or(VERTEX_ANY_PX);
+                    let v_sphere = if edge { 1.8 * tol } else { 3.0 * tol };
+                    if let Some((vat, fs)) = nearest_vertex(v_px, v_sphere) {
+                        return Ok(Some(Want {
+                            kind: Kind::Vertex,
+                            on: on.to_string(),
+                            solids: vec![object.to_string()],
+                            at: Some(vat),
+                            named: Some(Named::Vertex(fs)),
+                        }));
+                    }
+                }
+                if edge {
+                    if let Some(named) = edge_named {
+                        return Ok(want(edge_kind, named));
+                    }
+                    if !allow_face && !body {
+                        let near_smooth_bevel = b
+                            .edges
+                            .iter()
+                            .filter(|e| e.smooth)
+                            .filter_map(|e| {
+                                let d = if let Some((o, d_ray, hit_t)) = ray {
+                                    let (perp, t_e, _) = ray_to_polyline(o, d_ray, &e.points)?;
+                                    if t_e > hit_t + (reach * 2.0).max(2.0) {
+                                        return None;
+                                    }
+                                    perp
+                                } else {
+                                    polyline_distance(&e.points, p)
+                                };
+                                if d > reach {
+                                    return None;
+                                }
+                                let bf = e.faces.iter().copied().find(|&fid| {
+                                    crate::round::bevel_origin_solid(&b, fid)
+                                        .is_some_and(|(_, sid)| self.existing_bevel_for_solid(on, &sid).is_some())
+                                })?;
+                                Some((d, bf))
+                            })
+                            .min_by(|a, b| a.0.total_cmp(&b.0))
+                            .and_then(|(_, bf)| inspect::face_pick(&b, bf));
+                        if let Some(f) = near_smooth_bevel {
+                            return Ok(want(Kind::Face, Named::Face(f)));
+                        }
+                    }
+                }
+                if allow_face {
+                    if let Some(w) = face
+                        .and_then(|f| want(Kind::Face, Named::Face(f)))
+                        .or_else(|| {
+                            at.face
+                                .and_then(|f| exact_feature(&b, f, on))
+                                .map(|f| Want { kind: Kind::Feature, on: on.to_string(), solids: vec![f], at: Some(p), named: None })
+                        })
+                    {
+                        return Ok(Some(w));
+                    }
+                }
+                if body {
+                    None
+                } else {
+                    return Err("nothing matching the active selection filter under the pointer".into());
+                }
+            }
+            RayFilter::Single(kind) => match kind {
             Some(Kind::Body) => None,
             Some(Kind::Edit | Kind::Feature) => at.face.and_then(|f| exact_feature(&b, f, on)).map(|f| Want { kind: Kind::Feature, on: on.to_string(), solids: vec![f], at: Some(p), named: None }),
-            Some(Kind::Face) => face.and_then(|f| want(Kind::Face, Named::Face(f))),
+            Some(Kind::Face) => face
+                .and_then(|f| want(Kind::Face, Named::Face(f)))
+                .or_else(|| {
+                    at.face
+                        .and_then(|f| exact_feature(&b, f, on))
+                        .map(|f| Want { kind: Kind::Feature, on: on.to_string(), solids: vec![f], at: Some(p), named: None })
+                }),
             Some(Kind::Vertex) => {
                 // Re-selecting an already-beveled corner face in Vertex mode re-opens its bevel gizmo.
                 let hit_corner_bevel = hit_bevel_face.is_some_and(|fid| {
@@ -1424,7 +1641,7 @@ impl Session {
                 Some(named) => want(Kind::Chain, named),
                 None => return Err(format!("no edge within {} pixels: point nearer an edge", 3.0 * NEAR_PX)),
             },
-            Some(_) if edgy => {
+            Some(_) if edge_primary => {
                 if prefer_bevel_face {
                     face.and_then(|f| want(Kind::Face, Named::Face(f)))
                 } else if let Some(named) = edge_named {
@@ -1486,6 +1703,7 @@ impl Session {
                         }
                     }
                 }
+            }
             }
         })
     }
@@ -1867,7 +2085,7 @@ impl Session {
                 if matches!(kind, Kind::Face | Kind::Edge | Kind::Chain | Kind::Vertex) || (!view_row && at.is_some() && v.get("on").is_some() && matches!(kind, Kind::Feature | Kind::Edit)) {
                     let p = at.ok_or("a face, edge, chain or vertex is named by 'select' (as fab.exact writes it), or pointed at with 'at'")?;
                     // a point the AI names has no pixel: an edge within a millimetre
-                    return self.exact_want(&first.object, &on, p, None, Some(kind), 1.0 / 3.0)?.ok_or_else(|| format!("`{}` is not an exact part with named faces: pick a feature or a spot", short(&on)));
+                    return self.exact_want(&first.object, &on, p, None, RayFilter::Single(Some(kind)), 1.0 / 3.0)?.ok_or_else(|| format!("`{}` is not an exact part with named faces: pick a feature or a spot", short(&on)));
                 }
                 Ok(Want { kind, on, solids, at, named: None })
             }
@@ -2115,9 +2333,9 @@ impl Session {
             rows.push((want(Kind::Body), hit.depth));
             return Ok(self.view_rows(rows, Some(hit.normal)));
         }
-        let kind = Kind::parse(filter);
-        let w = match kind {
-            Some(k @ (Kind::Body | Kind::Spot)) => Some(want(k)),
+        let rf = RayFilter::parse(filter).unwrap_or(RayFilter::Single(None));
+        let w = match rf {
+            RayFilter::Single(Some(k @ (Kind::Body | Kind::Spot))) => Some(want(k)),
             _ => {
                 let dir_len = dot(hit.dir, hit.dir).sqrt();
                 let ray_model = unit(hit.dir).map(|d| {
@@ -2125,7 +2343,11 @@ impl Session {
                     let o = add_scaled(hit.at, d, -hit_t);
                     (o, d, hit_t)
                 });
-                self.exact_want(&hit.object, &on, hit.at, ray_model, kind, tol)?
+                match self.exact_want(&hit.object, &on, hit.at, ray_model, rf, tol)? {
+                    Some(w) => Some(w),
+                    None if rf.allows_body() => Some(want(Kind::Body)),
+                    None => None,
+                }
             }
         };
         self.point_result(w, gesture, Some(hit.normal), false)
@@ -2160,8 +2382,8 @@ impl Session {
             return Err("a pixel picks what the view shows: name the step's face with 'select', or point at it with 'at'".into());
         }
         let kind = match str_arg(args, "kind") {
-            None | Some("any") => None,
-            Some(k) => Some(Kind::parse(k).ok_or_else(|| format!("'kind' is any, edit, crease, edges, spot, feature, body, face, edge, chain or vertex; not '{k}'"))?),
+            None | Some("any") => RayFilter::Single(None),
+            Some(k) => RayFilter::parse(k).ok_or_else(|| format!("'kind' is any, edit, crease, edges, spot, feature, body, face, edge, chain, vertex, or a '+' combination; not '{k}'"))?,
         };
         let adding = args.get("add").and_then(Value::as_bool) == Some(true);
         // The view's ray, or a pixel of a render's view.

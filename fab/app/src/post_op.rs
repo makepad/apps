@@ -126,6 +126,12 @@ pub(crate) enum LastOpKind {
         base_splines: Vec<SketchSpline>,
         dist: f64,
     },
+    FaceInset {
+        instance: String,
+        face: fab::tools::face_inset::InsetFace,
+        inset: f64,
+        max_inset: f64,
+    },
     SketchBridge {
         spline_a: SketchSpline,
         spline_b: SketchSpline,
@@ -605,6 +611,9 @@ pub(crate) fn kind_fields(kind: &LastOpKind) -> Option<(String, Vec<DimField>, u
         },
         LastOpKind::SketchOffset { dist, .. } => {
             Some(("Offset Curve".into(), vec![DimField::mm("Offset", *dist, -200.0, 200.0)], 0))
+        }
+        LastOpKind::FaceInset { inset, max_inset, .. } => {
+            Some(("Face Inset".into(), vec![DimField::mm("Inset", *inset, 0.1, *max_inset)], 0))
         }
         LastOpKind::SketchBridge { op, .. } => Some((
             "Bridge Splines".into(),
@@ -1377,6 +1386,11 @@ pub(crate) fn apply_values_to_kind(kind: &LastOpKind, values: &[f64]) -> LastOpK
                 *dist = round3(v.clamp(-200.0, 200.0));
             }
         }
+        LastOpKind::FaceInset { inset, max_inset, .. } => {
+            if let Some(&v) = values.first() {
+                *inset = round3(v.clamp(0.1, *max_inset));
+            }
+        }
         LastOpKind::SketchBridge { op, .. } => {
             if let Some(&v) = values.first() {
                 op.smoothness = v.clamp(0.0, 2.0);
@@ -1573,9 +1587,9 @@ fn gpu_nudge_between(committed: &LastOpKind, target: &LastOpKind) -> Option<(Ele
     }
 }
 
-/// Build the `PartAction` / `Vec<fab_ai::PartMove>` for place-backed transform kinds.
-fn compute_part_moves(kind: &LastOpKind, base: &BaseSnapshot) -> Option<Vec<fab_ai::PartMove>> {
-    let action = match kind {
+/// Build the `PartAction` for whole-part transform kinds (`PartMove`, `PartRotateZ`, `PartTilt`, `PartScale`).
+fn part_action_for_kind(kind: &LastOpKind) -> Option<PartAction> {
+    Some(match kind {
         LastOpKind::PartMove { object, base_origin, base_z, base_rotate, delta, .. } => PartAction::Place {
             object: object.clone(),
             at: [round3(base_origin[0] + delta[0]), round3(base_origin[1] + delta[1])],
@@ -1605,8 +1619,24 @@ fn compute_part_moves(kind: &LastOpKind, base: &BaseSnapshot) -> Option<Vec<fab_
             ],
         },
         _ => return None,
-    };
-    plate_edit::moves(&base.evaluated, &action, base.modeling)
+    })
+}
+
+/// How a whole-part transform amend executes on the worker (mirroring `App::part_action`:
+/// `plate_edit::moves` when bed-resting placement applies, otherwise `plate_edit::edits` for
+/// Design-view 3D Z moves, non-dropped rotations, Design-view tilts, and all part scales).
+pub(crate) enum PartAmend {
+    Place(Vec<fab_ai::PartMove>),
+    Edit(Vec<fab_model::Change>),
+}
+
+/// Resolve a whole-part transform `LastOpKind` against its pre-gesture `BaseSnapshot`.
+pub(crate) fn compute_part_amend(kind: &LastOpKind, base: &BaseSnapshot) -> Result<PartAmend, String> {
+    let action = part_action_for_kind(kind).ok_or_else(|| "unsupported transform adjustment".to_string())?;
+    if let Some(moves) = plate_edit::moves(&base.evaluated, &action, base.modeling).filter(|m| !m.is_empty()) {
+        return Ok(PartAmend::Place(moves));
+    }
+    plate_edit::edits(&base.compiled, &base.evaluated, &action).map(PartAmend::Edit)
 }
 
 /// Compute the full `Vec<fab_model::Change>` against `base` for any edit-backed `LastOpKind`.
@@ -1687,6 +1717,14 @@ pub(crate) fn compute_changes(kind: &LastOpKind, base: &BaseSnapshot) -> Result<
             let first = base_splines.first().ok_or_else(|| "no base spline for offset".to_string())?;
             let section = curve_ops::offset_spline(first, *dist)
                 .ok_or_else(|| "offset collapses the curve".to_string())?;
+            let action = PartAction::SketchAdd { instance: instance.clone(), section };
+            plate_edit::edits(c, ev, &action)
+        }
+        LastOpKind::FaceInset { instance, face, inset, .. } => {
+            let section = fab::tools::face_inset::face_inset_sections(face, *inset)
+                .into_iter()
+                .next()
+                .ok_or_else(|| "inset collapses the face boundary".to_string())?;
             let action = PartAction::SketchAdd { instance: instance.clone(), section };
             plate_edit::edits(c, ev, &action)
         }
@@ -1946,11 +1984,18 @@ impl App {
                     let final_v = capped_val.unwrap_or(val);
                     self.sync_round_after_post_op(cx, &key, final_v);
                 }
-            } else if !done.text.is_empty() {
-                self.state.ui.notices.say(
-                    NoticeView::Plate,
-                    format!("Adjustment failed: {}", model_host::reason(&done.text)),
-                );
+                if self.post_op.open_when_ready {
+                    self.post_op.open_when_ready = false;
+                    self.open_last_op_dim(cx);
+                }
+            } else {
+                self.post_op.open_when_ready = false;
+                if !done.text.is_empty() {
+                    self.state.ui.notices.say(
+                        NoticeView::Plate,
+                        format!("Adjustment failed: {}", model_host::reason(&done.text)),
+                    );
+                }
             }
             self.state.ui.test_drag = None;
             fab::ui::redraw_plates(cx, &self.ui, &[ids!(viewport), ids!(tool_overlay)]);
@@ -1990,8 +2035,8 @@ impl App {
                 return;
             }
         }
-        // 2. If a recent amendable commit is still finishing on the worker, open as soon as it lands.
-        if self.post_op.pending.is_some() {
+        // 2. If a recent amendable commit or amend is still finishing on the worker, open as soon as it lands.
+        if self.post_op.pending.is_some() || self.post_op.active_amend.is_some() {
             self.post_op.open_when_ready = true;
             return;
         }
@@ -2194,11 +2239,16 @@ impl App {
                             self.clear_post_op_preview_state(cx);
                             return;
                         };
-                        let Some(moves) = compute_part_moves(&target, base) else {
-                            self.clear_post_op_preview_state(cx);
-                            return;
-                        };
-                        (host.amend_place(seq, moves), None)
+                        match compute_part_amend(&target, base) {
+                            Ok(PartAmend::Place(moves)) => (host.amend_place(seq, moves), None),
+                            Ok(PartAmend::Edit(edits)) => (host.amend_edit(seq, edits), None),
+                            Err(msg) => {
+                                self.clear_post_op_preview_state(cx);
+                                self.state.ui.notices.say(NoticeView::Plate, msg);
+                                cx.redraw_all();
+                                return;
+                            }
+                        }
                     }
                     LastOpKind::FaceTransform { object, picks, pre_picks, label, origin, frame, op } => (
                         host.amend_face_transform(
@@ -2402,6 +2452,15 @@ impl App {
                 self.post_op.stage_pending(
                     job_id,
                     LastOpKind::SketchOffset { instance, base_splines, dist },
+                    anchor_mm,
+                    pane,
+                    base,
+                );
+            }
+            GestureHint::FaceInset { instance, face, inset, max_inset, anchor_mm, pane } => {
+                self.post_op.stage_pending(
+                    job_id,
+                    LastOpKind::FaceInset { instance, face, inset, max_inset },
                     anchor_mm,
                     pane,
                     base,
@@ -2703,5 +2762,193 @@ mod tests {
         let pose2 = apply_values_to_kind(&pose, &[90.0, -60.0, 200.0]);
         let LastOpKind::Pose { kind: PoseGestureKind::Ball { angles, .. } } = pose2 else { panic!() };
         assert_eq!(angles, [45.0, -45.0, -160.0]);
+    }
+
+    #[test]
+    fn part_transform_amends_stick_in_design_and_print_without_compounding() {
+        use fab_ai::Session;
+        use fab_model::Modelling;
+        use fab_plate::machine::Machine;
+
+        let make_session = || -> Session {
+            let mut session = Session::new(Machine::dual_nozzle_350(), std::path::PathBuf::new(), Modelling::Exact);
+            let src = format!("{}let body = m.box({{size: [20mm 20mm 20mm] at: [0 10mm 0]}})\nobject(body)\n", fab_model::program::EMPTY);
+            let rep = session.commit(
+                "seed",
+                vec![fab_model::Change::AddInstance {
+                    name: Some("box1".into()),
+                    file: "box1.cad.splash".into(),
+                    source: Some(src),
+                    at: None,
+                }],
+            );
+            assert!(rep.ok, "seed failed: {}", rep.text);
+            session
+        };
+        let snapshot = |session: &Session, modeling: bool| -> BaseSnapshot {
+            let compiled = session.compiled.clone().unwrap();
+            let evaluated = session.last.clone().unwrap();
+            let params = Arc::new(fab_model::params::model(&compiled, &evaluated));
+            BaseSnapshot { compiled, params, evaluated, modeling, bed_id: 0 }
+        };
+        let run_amend = |session: &mut Session, seq: u64, amend: PartAmend| {
+            let guard = session.model.begin_amend(seq).expect("begin_amend");
+            if matches!(amend, PartAmend::Place(_)) {
+                session.rebuild().expect("rebuild S0 before place amend");
+            }
+            let reply = match amend {
+                PartAmend::Place(moves) => session.place_parts(&moves),
+                PartAmend::Edit(edits) => session.commit("edit", edits),
+            };
+            assert!(reply.ok, "amend failed: {}", reply.text);
+            session.model.finish_amend(guard, true);
+            if reply.update.is_none() {
+                session.rebuild().expect("rebuild after amend");
+            }
+        };
+
+        // 1. Design-view 3D Z move (`base_z: Some`): amends via Edit (previously returned None & reverted!).
+        {
+            let mut session = make_session();
+            let base = snapshot(&session, true);
+            let info0 = plate_edit::plate_info(Some(&base.compiled), &base.evaluated, 1);
+            let p0 = &info0.parts[0];
+            let init_act = PartAction::Place {
+                object: p0.object.clone(),
+                at: [p0.origin[0], p0.origin[1]],
+                z: Some(p0.origin[2] + 12.0),
+                rotate: p0.rotate,
+            };
+            let init_edits = plate_edit::edits(&base.compiled, &base.evaluated, &init_act).unwrap();
+            assert!(session.commit("edit", init_edits).ok);
+            let seq = session.model.undo_top().unwrap();
+
+            let committed = LastOpKind::PartMove {
+                object: p0.object.clone(),
+                element: ElementId(1),
+                base_origin: [p0.origin[0], p0.origin[1]],
+                base_z: Some(p0.origin[2]),
+                base_rotate: p0.rotate,
+                delta: [0.0, 0.0, 12.0],
+                axis_focus: 2,
+            };
+            let adjusted = apply_values_to_kind(&committed, &[0.0, 0.0, 35.0]);
+            let amend = compute_part_amend(&adjusted, &base).expect("Design Z move amends via edits");
+            assert!(matches!(amend, PartAmend::Edit(_)));
+            run_amend(&mut session, seq, amend);
+            let ev1 = session.last.as_ref().unwrap();
+            let info1 = plate_edit::plate_info(session.compiled.as_deref(), ev1, 2);
+            assert!(
+                (info1.parts[0].origin[2] - (p0.origin[2] + 35.0)).abs() < 0.05,
+                "expected Z={}, got {}",
+                p0.origin[2] + 35.0,
+                info1.parts[0].origin[2]
+            );
+            assert_eq!(session.model.undo_top(), Some(seq), "amend preserves single undo step");
+        }
+
+        // 2. Dropped horizontal move (`base_z: None`): amends via Place WITHOUT compounding on S1!
+        {
+            let mut session = make_session();
+            let base = snapshot(&session, true);
+            let info0 = plate_edit::plate_info(Some(&base.compiled), &base.evaluated, 1);
+            let p0 = &info0.parts[0];
+            let init_act = PartAction::Place {
+                object: p0.object.clone(),
+                at: [p0.origin[0] + 15.0, p0.origin[1]],
+                z: None,
+                rotate: p0.rotate,
+            };
+            let init_moves = plate_edit::moves(&base.evaluated, &init_act, true).unwrap();
+            assert!(session.place_parts(&init_moves).ok);
+            let seq = session.model.undo_top().unwrap();
+
+            let committed = LastOpKind::PartMove {
+                object: p0.object.clone(),
+                element: ElementId(1),
+                base_origin: [p0.origin[0], p0.origin[1]],
+                base_z: None,
+                base_rotate: p0.rotate,
+                delta: [15.0, 0.0, 0.0],
+                axis_focus: 0,
+            };
+            let adjusted = apply_values_to_kind(&committed, &[40.0, 0.0]);
+            let amend = compute_part_amend(&adjusted, &base).expect("dropped move amends via Place");
+            assert!(matches!(amend, PartAmend::Place(_)));
+            run_amend(&mut session, seq, amend);
+            let ev1 = session.last.as_ref().unwrap();
+            let info1 = plate_edit::plate_info(session.compiled.as_deref(), ev1, 2);
+            assert!(
+                (info1.parts[0].origin[0] - (p0.origin[0] + 40.0)).abs() < 0.05,
+                "expected X={}, got {} (must not compound +15 + 40)",
+                p0.origin[0] + 40.0,
+                info1.parts[0].origin[0]
+            );
+        }
+
+        // 3. Design-view Tilt (X rotation): amends via Edit (previously returned None & reverted!).
+        {
+            let mut session = make_session();
+            let base = snapshot(&session, true);
+            let info0 = plate_edit::plate_info(Some(&base.compiled), &base.evaluated, 1);
+            let p0 = &info0.parts[0];
+            let pivot = p0.center();
+            let init_act = PartAction::Tilt { object: p0.object.clone(), axis: 0, deg: 22.0, pivot: Some(pivot) };
+            let init_edits = plate_edit::edits(&base.compiled, &base.evaluated, &init_act).unwrap();
+            assert!(session.commit("edit", init_edits).ok);
+            let seq = session.model.undo_top().unwrap();
+
+            let committed = LastOpKind::PartTilt {
+                object: p0.object.clone(),
+                element: ElementId(1),
+                axis: 0,
+                deg: 22.0,
+                pivot,
+            };
+            let adjusted = apply_values_to_kind(&committed, &[90.0]);
+            let amend = compute_part_amend(&adjusted, &base).expect("Design tilt amends via Edit");
+            assert!(matches!(amend, PartAmend::Edit(_)));
+            run_amend(&mut session, seq, amend);
+            let ev1 = session.last.as_ref().unwrap();
+            let info1 = plate_edit::plate_info(session.compiled.as_deref(), ev1, 2);
+            assert!(
+                (info1.parts[0].turn[0] - 90.0).abs() < 0.1,
+                "expected Tilt X=90°, got {:?}",
+                info1.parts[0].turn
+            );
+        }
+
+        // 4. Part Scale (both Design & Print): amends via Edit (previously ALWAYS returned None!).
+        {
+            let mut session = make_session();
+            let base = snapshot(&session, true);
+            let info0 = plate_edit::plate_info(Some(&base.compiled), &base.evaluated, 1);
+            let p0 = &info0.parts[0];
+            let init_act = PartAction::Scale { object: p0.object.clone(), scale: [1.3, 1.3, 1.3] };
+            let init_edits = plate_edit::edits(&base.compiled, &base.evaluated, &init_act).unwrap();
+            assert!(session.commit("edit", init_edits).ok);
+            let seq = session.model.undo_top().unwrap();
+
+            let committed = LastOpKind::PartScale {
+                object: p0.object.clone(),
+                element: ElementId(1),
+                base_scale: [1.0, 1.0, 1.0],
+                factor: [1.3, 1.3, 1.3],
+                uniform: true,
+                axis_focus: 0,
+                pivot_mm: p0.center(),
+            };
+            let adjusted = apply_values_to_kind(&committed, &[2.0]);
+            let amend = compute_part_amend(&adjusted, &base).expect("Part scale amends via Edit");
+            assert!(matches!(amend, PartAmend::Edit(_)));
+            run_amend(&mut session, seq, amend);
+            let ev1 = session.last.as_ref().unwrap();
+            let info1 = plate_edit::plate_info(session.compiled.as_deref(), ev1, 2);
+            assert!(
+                (info1.parts[0].scale[0] - 2.0).abs() < 1e-3 && (info1.parts[0].scale[2] - 2.0).abs() < 1e-3,
+                "expected Scale=2.0, got {:?}",
+                info1.parts[0].scale
+            );
+        }
     }
 }

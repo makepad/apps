@@ -4703,6 +4703,63 @@ fn any_pick_resolves_vertex_edge_and_face() {
 }
 
 #[test]
+fn combined_pick_filters_resolve_requested_subsets() {
+    use crate::picks::{Gesture, Kind, ViewHit, ViewPick};
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+    s.rebuild().unwrap();
+    let h = head(&s);
+    let source = format!("{PRELUDE}let block = m.brep.box({{size: [20mm 20mm 20mm]}})\nobject(block)\n");
+    tool_ok(&mut s, "script", &[("request_id", "cp"), ("expected", &h), ("script", "combopick.cad.splash"), ("source", &source)]);
+    let obj_id = s
+        .last
+        .as_ref()
+        .unwrap()
+        .plate
+        .parts
+        .iter()
+        .find(|p| p.object.starts_with("combopick/"))
+        .map(|p| p.object.clone())
+        .unwrap();
+    let hit_at = |at: [f64; 3]| ViewHit {
+        object: obj_id.clone(),
+        on: obj_id.clone(),
+        at,
+        normal: [0.0, 1.0, 0.0],
+        dir: [0.0, -1.0, 0.0],
+        depth: 100.0,
+        pixel: 0.2,
+    };
+
+    // 1. vertex+edge picks Vertex at corner, Edge on edge, and ignores face interior.
+    let v = s.view_pick(ViewPick::Point { hit: Some(hit_at([9.6, 10.0, 9.6])), kind: "vertex+edge".into(), gesture: Gesture::Click { add: false } });
+    assert!(v.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Vertex, "vertex+edge corner: {}", v.text);
+    let e = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "vertex+edge".into(), gesture: Gesture::Click { add: false } });
+    assert!(e.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Edge, "vertex+edge edge: {}", e.text);
+    let f_miss = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "vertex+edge".into(), gesture: Gesture::Click { add: false } });
+    assert!(!f_miss.ok, "vertex+edge must not pick face interior: {}", f_miss.text);
+
+    // 2. edge+face skips Vertex at corner (picks Edge instead), picks Edge on edge, and picks Face in interior.
+    let c_ef = s.view_pick(ViewPick::Point { hit: Some(hit_at([9.6, 10.0, 9.6])), kind: "edge+face".into(), gesture: Gesture::Click { add: false } });
+    assert!(c_ef.ok && s.picks.list.len() == 1 && s.picks.list[0].kind != Kind::Vertex, "edge+face must not pick vertex: {}", c_ef.text);
+    let e_ef = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "edge+face".into(), gesture: Gesture::Click { add: false } });
+    assert!(e_ef.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Edge, "edge+face edge: {}", e_ef.text);
+    let f_ef = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "edge+face".into(), gesture: Gesture::Click { add: false } });
+    assert!(f_ef.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Face, "edge+face interior: {}", f_ef.text);
+
+    // 3. vertex+face picks Vertex at corner and Face along an edge midpoint (never Edge).
+    let v_vf = s.view_pick(ViewPick::Point { hit: Some(hit_at([9.6, 10.0, 9.6])), kind: "vertex+face".into(), gesture: Gesture::Click { add: false } });
+    assert!(v_vf.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Vertex, "vertex+face corner: {}", v_vf.text);
+    let m_vf = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "vertex+face".into(), gesture: Gesture::Click { add: false } });
+    assert!(m_vf.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Face, "vertex+face ignores edges and picks face: {}", m_vf.text);
+
+    // 4. edge+body picks Edge near edge and falls back to Body on face interior.
+    let e_eb = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "edge+body".into(), gesture: Gesture::Click { add: false } });
+    assert!(e_eb.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Edge, "edge+body edge: {}", e_eb.text);
+    let b_eb = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "edge+body".into(), gesture: Gesture::Click { add: false } });
+    assert!(b_eb.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Body, "edge+body interior falls back to body: {}", b_eb.text);
+}
+
+#[test]
 fn pose_tool_fk_and_ik_on_articulated_arm() {
     let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
     s.rebuild().unwrap();

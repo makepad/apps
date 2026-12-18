@@ -1,7 +1,7 @@
 //! Picks: what the person points at in the Edit shape mode (E), for the AI. A click picks what is
 //! under the pointer, Shift adds or takes off, a double click picks the whole body; holding the
 //! press still opens Select Other, everything along the pointer's ray. The kind filter (Any,
-//! Face, Edge, Feature, Body) says what a click takes; on a part drawn from its field a face is
+//! Face, Edge, Vertex, Body) says what a click takes; on a part drawn from its field a face is
 //! the edit there and an edge a crease or an edit's own edges. The model worker resolves and
 //! describes each pick (`fab.select`); the view keeps what it draws: a marker at each pick's spot
 //! (a box for a pick named without one), an exact part's face or edge outlined, what a click
@@ -61,18 +61,17 @@ pub enum PickKind {
     /// the edit; on any other the feature.
     #[default]
     Any,
-    /// An exact part's face; the edit on a part drawn from its field.
+    /// An exact part's face (falling back to its feature); the feature/edit on a field or mesh part.
     Face,
     /// An exact part's edge; a crease or an edit's own edges on a part drawn from its field.
     Edge,
     /// An exact part's corner vertex (where three or more sharp edges meet).
     Vertex,
-    Feature,
     Body,
 }
 
 impl PickKind {
-    pub const ALL: [PickKind; 6] = [PickKind::Vertex, PickKind::Edge, PickKind::Face, PickKind::Feature, PickKind::Body, PickKind::Any];
+    pub const ALL: [PickKind; 5] = [PickKind::Vertex, PickKind::Edge, PickKind::Face, PickKind::Body, PickKind::Any];
 
     /// As the worker takes it.
     pub fn name(self) -> &'static str {
@@ -81,7 +80,6 @@ impl PickKind {
             PickKind::Face => "face",
             PickKind::Edge => "edge",
             PickKind::Vertex => "vertex",
-            PickKind::Feature => "feature",
             PickKind::Body => "body",
         }
     }
@@ -92,8 +90,136 @@ impl PickKind {
             PickKind::Face => "Face",
             PickKind::Edge => "Edge",
             PickKind::Vertex => "Vertex",
-            PickKind::Feature => "Feature",
             PickKind::Body => "Body",
+        }
+    }
+}
+
+/// Active set of selectable element kinds (combinable via Shift-click).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PickFilter {
+    /// Bitmask of concrete element kinds (`VERTEX | EDGE | FACE | BODY`). Always non-zero.
+    bits: u8,
+    /// True when activated via the single `Any` preset (`VERTEX | EDGE | FACE` lit as `k_any`).
+    any_preset: bool,
+}
+
+impl Default for PickFilter {
+    fn default() -> Self {
+        Self::ANY
+    }
+}
+
+impl PickFilter {
+    pub const VERTEX: u8 = 1 << 0;
+    pub const EDGE: u8 = 1 << 1;
+    pub const FACE: u8 = 1 << 2;
+    pub const BODY: u8 = 1 << 3;
+    const SUB_ALL: u8 = Self::VERTEX | Self::EDGE | Self::FACE;
+
+    pub const ANY: Self = Self { bits: Self::SUB_ALL, any_preset: true };
+    pub const VERTEX_ONLY: Self = Self { bits: Self::VERTEX, any_preset: false };
+    pub const EDGE_ONLY: Self = Self { bits: Self::EDGE, any_preset: false };
+    pub const FACE_ONLY: Self = Self { bits: Self::FACE, any_preset: false };
+    pub const BODY_ONLY: Self = Self { bits: Self::BODY, any_preset: false };
+
+    pub const fn from_kind(kind: PickKind) -> Self {
+        match kind {
+            PickKind::Any => Self::ANY,
+            PickKind::Vertex => Self::VERTEX_ONLY,
+            PickKind::Edge => Self::EDGE_ONLY,
+            PickKind::Face => Self::FACE_ONLY,
+            PickKind::Body => Self::BODY_ONLY,
+        }
+    }
+
+    pub const fn has_vertex(self) -> bool { (self.bits & Self::VERTEX) != 0 }
+    pub const fn has_edge(self) -> bool { (self.bits & Self::EDGE) != 0 }
+    pub const fn has_face(self) -> bool { (self.bits & Self::FACE) != 0 }
+    pub const fn has_body(self) -> bool { (self.bits & Self::BODY) != 0 }
+
+    /// True when at least one sub-element kind (Vertex, Edge, or Face) is enabled.
+    pub const fn has_subelement(self) -> bool {
+        (self.bits & Self::SUB_ALL) != 0
+    }
+
+    /// True when this filter is the single `Any` preset (`k_any` lights up instead of 3 buttons).
+    pub const fn is_any_preset(self) -> bool {
+        self.any_preset && self.bits == Self::SUB_ALL
+    }
+
+    /// True when the given toolbar button should render as active (lit blue).
+    pub const fn button_active(self, kind: PickKind) -> bool {
+        match kind {
+            PickKind::Any => self.is_any_preset(),
+            PickKind::Vertex => !self.is_any_preset() && self.has_vertex(),
+            PickKind::Edge => !self.is_any_preset() && self.has_edge(),
+            PickKind::Face => !self.is_any_preset() && self.has_face(),
+            PickKind::Body => self.has_body(),
+        }
+    }
+
+    /// True when a plain click (without Shift) on `kind` should toggle Shape picking off.
+    pub const fn is_sole_kind(self, kind: PickKind) -> bool {
+        match kind {
+            PickKind::Any => self.is_any_preset(),
+            PickKind::Vertex => self.bits == Self::VERTEX,
+            PickKind::Edge => self.bits == Self::EDGE,
+            PickKind::Face => self.bits == Self::FACE,
+            PickKind::Body => self.bits == Self::BODY,
+        }
+    }
+
+    /// Shift-click toggle: adds or removes `kind` from the active selection set while always
+    /// keeping at least one mode active.
+    pub const fn toggle_kind(self, kind: PickKind) -> Self {
+        let bit = match kind {
+            PickKind::Vertex => Self::VERTEX,
+            PickKind::Edge => Self::EDGE,
+            PickKind::Face => Self::FACE,
+            PickKind::Body => Self::BODY,
+            PickKind::Any => {
+                let next = self.bits | Self::SUB_ALL;
+                return Self {
+                    bits: next,
+                    any_preset: next == Self::SUB_ALL,
+                };
+            }
+        };
+        let next = if (self.bits & bit) != 0 {
+            let cleared = self.bits & !bit;
+            if cleared == 0 { self.bits } else { cleared }
+        } else {
+            self.bits | bit
+        };
+        Self { bits: next, any_preset: false }
+    }
+
+    /// True when the user explicitly narrowed to sub-elements (Vertex/Edge/Face, without Body or
+    /// generic Any), so picking inside subtracted holes takes priority over floating overlays.
+    pub const fn is_explicit_subpick(self) -> bool {
+        !self.is_any_preset() && !self.has_body() && self.has_subelement()
+    }
+
+    /// Canonical wire token passed as `kind` to the model worker (`fab.select`).
+    pub const fn worker_name(self) -> &'static str {
+        match self.bits {
+            Self::VERTEX => "vertex",
+            Self::EDGE => "edge",
+            Self::FACE => "face",
+            Self::BODY => "body",
+            0b0011 => "vertex+edge",
+            0b0101 => "vertex+face",
+            0b0110 => "edge+face",
+            0b0111 => "any",
+            0b1001 => "vertex+body",
+            0b1010 => "edge+body",
+            0b1100 => "face+body",
+            0b1011 => "vertex+edge+body",
+            0b1101 => "vertex+face+body",
+            0b1110 => "edge+face+body",
+            0b1111 => "vertex+edge+face+body",
+            _ => "any",
         }
     }
 }
@@ -225,7 +351,7 @@ pub struct PickState {
     pub list: Arc<Vec<PickView>>,
     /// The worker's revision of `list`.
     pub rev: u64,
-    pub filter: PickKind,
+    pub filter: PickFilter,
     /// The pick lit up: its chat chip under the pointer.
     pub lit: Option<String>,
     /// What a click under the pointer would pick, in words, at the pointer.
@@ -297,8 +423,10 @@ pub enum PickAction {
     Other { scene: SceneHit, from: V3, dir: V3, pixel: [f64; 2], at: DVec2, add: bool },
     /// Select Other's row `n` was chosen; None: it closed.
     Row(Option<usize>),
-    /// A kind for the filter.
+    /// Set the pick filter exclusively to `PickKind`.
     Filter(PickKind),
+    /// Shift-click toggle: add or remove `PickKind` in the active filter combination.
+    ToggleFilter(PickKind),
     /// Clear all active picks (and end any running pick command).
     Clear,
 }
@@ -588,10 +716,11 @@ pub fn hover_active(state: &AppState) -> bool {
     active(state) || sequential_ready(state)
 }
 
-/// True when the user explicitly chose Face, Edge or Vertex selection mode in Edit shape, so
-/// picking sub-elements (including inside subtracted holes) takes priority over floating overlays.
+/// True when the user explicitly chose Face, Edge or Vertex selection mode (or a combination of
+/// them) in Edit shape, so picking sub-elements (including inside subtracted holes) takes priority
+/// over floating overlays.
 pub fn explicit_subpick(state: &AppState) -> bool {
-    active(state) && matches!(state.picks.filter, PickKind::Face | PickKind::Edge | PickKind::Vertex)
+    active(state) && state.picks.filter.is_explicit_subpick()
 }
 
 /// A point in `object`'s model frame mapped onto the plate (mm), including any live whole-part
@@ -855,5 +984,39 @@ mod tests {
         let chamfer = right.pills.iter().find(|p| p.0 == 3).unwrap().1;
         assert_eq!(menu_hot(&menu, &right, chamfer.center()), Some(3), "a shifted pill takes precedence over the sector from the press");
         assert_eq!(menu_hot(&menu, &right, right_press - dvec2(0.0, 20.0)), Some(0), "an inward shift keeps the stroke origin at the press");
+    }
+
+    #[test]
+    fn pick_filter_combinations_and_wire_names() {
+        let f = PickFilter::EDGE_ONLY;
+        assert_eq!(f.worker_name(), "edge");
+        assert!(f.button_active(PickKind::Edge) && !f.button_active(PickKind::Vertex) && !f.button_active(PickKind::Any));
+
+        // Shift-click Vertex adds it alongside Edge.
+        let ve = f.toggle_kind(PickKind::Vertex);
+        assert_eq!(ve.worker_name(), "vertex+edge");
+        assert!(ve.button_active(PickKind::Vertex) && ve.button_active(PickKind::Edge) && !ve.button_active(PickKind::Face));
+        assert!(ve.is_explicit_subpick());
+
+        // Shift-click Face adds all three sub-elements while keeping individual buttons lit.
+        let vef = ve.toggle_kind(PickKind::Face);
+        assert_eq!(vef.worker_name(), "any");
+        assert!(!vef.is_any_preset());
+        assert!(vef.button_active(PickKind::Vertex) && vef.button_active(PickKind::Edge) && vef.button_active(PickKind::Face));
+        assert!(!vef.button_active(PickKind::Any));
+
+        // Shift-clicking Edge off from ANY leaves Vertex + Face.
+        let vf = PickFilter::ANY.toggle_kind(PickKind::Edge);
+        assert_eq!(vf.worker_name(), "vertex+face");
+        assert!(vf.button_active(PickKind::Vertex) && vf.button_active(PickKind::Face) && !vf.button_active(PickKind::Edge));
+
+        // Shift-clicking the sole active kind keeps it active (never empty).
+        assert_eq!(PickFilter::VERTEX_ONLY.toggle_kind(PickKind::Vertex), PickFilter::VERTEX_ONLY);
+
+        // Body combines with sub-elements cleanly.
+        let eb = PickFilter::EDGE_ONLY.toggle_kind(PickKind::Body);
+        assert_eq!(eb.worker_name(), "edge+body");
+        assert!(eb.button_active(PickKind::Edge) && eb.button_active(PickKind::Body));
+        assert!(!eb.is_explicit_subpick());
     }
 }

@@ -1,5 +1,6 @@
 //! Reader for the DSO1 wire format specified in STREAM.md. The forwarded Unix
-//! socket and SSH's standard output carry the identical sequence of records.
+//! socket, SSH's standard output and a MakepadOS scope's LAN stream carry the
+//! identical sequence of records.
 use crate::stream::ChannelFormat;
 use super::{
     invalid, Channel, Control, Coupling, Frame, Shared, Snapshot, TriggerSettings, TriggerStatus,
@@ -7,19 +8,23 @@ use super::{
 };
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::net::Shutdown;
-use std::os::fd::{AsFd, AsRawFd};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::Ordering, mpsc::Receiver, Arc};
+use std::sync::{atomic::Ordering, mpsc::Receiver, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const HEADER: usize = 168;
 const STALE: Duration = Duration::from_secs(3);
+/// The longest wait for input before the reader checks for a stop request.
+const POLL: Duration = Duration::from_millis(250);
 
 pub(super) enum Input {
     Socket(PathBuf),
+    /// A MakepadOS scope's LAN stream; the link carries this viewer's controls.
+    Tcp(String, TcpLink),
     Stdin,
 }
 
@@ -27,7 +32,61 @@ impl Input {
     pub(super) fn waiting(&self) -> String {
         match self {
             Self::Socket(path) => format!("Connecting to {}", path.display()),
+            Self::Tcp(address, _) => format!("Connecting to {address}"),
             Self::Stdin => "Waiting for waveform stream on standard input".into(),
+        }
+    }
+}
+
+/// The write half of the current LAN stream connection, shared by the reader's
+/// negotiation and the control worker. Each write goes out whole under the lock,
+/// so negotiation and `CTL` lines never interleave on the wire.
+#[derive(Clone, Default)]
+pub(super) struct TcpLink(Arc<Mutex<Option<TcpStream>>>);
+
+impl TcpLink {
+    fn attach(&self, socket: Option<TcpStream>) {
+        *self.0.lock().unwrap() = socket;
+    }
+}
+
+impl Write for TcpLink {
+    fn write(&mut self, lines: &[u8]) -> io::Result<usize> {
+        let mut socket = self.0.lock().unwrap();
+        let socket = socket.as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "The LAN stream is not connected"))?;
+        socket.write_all(lines)?;
+        Ok(lines.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Where a viewer's controls go: a Splash control socket, or `CTL` lines on its LAN stream.
+pub(super) enum ControlRoute {
+    Socket(PathBuf),
+    Tcp(TcpLink),
+}
+
+impl ControlRoute {
+    /// The control socket, which also takes fixture scripts.
+    pub(super) fn socket(&self) -> Option<PathBuf> {
+        match self {
+            Self::Socket(path) => Some(path.clone()),
+            Self::Tcp(_) => None,
+        }
+    }
+
+    fn send(&mut self, control: Control) -> io::Result<()> {
+        match self {
+            Self::Socket(path) => send(path, control),
+            Self::Tcp(link) => {
+                let line = crate::stream::encode_control_line(control)
+                    .ok_or_else(|| invalid(format!("{control:?} is not available over a LAN stream")))?;
+                link.write_all(line.as_bytes())
+            }
         }
     }
 }
@@ -283,16 +342,62 @@ fn decode_single(reader: &mut impl Read, mut h: [u8; HEADER]) -> io::Result<Reco
     }))
 }
 
-// Poll before reading an unbuffered fd so stdin can stay open across a long
+/// A stream input that waits at most POLL for data, so a quiet stream never
+/// hides a stop request.
+trait Readable: Read {
+    fn readable(&self) -> io::Result<bool>;
+}
+
+impl Readable for File {
+    fn readable(&self) -> io::Result<bool> { poll_input(self.as_raw_fd()) }
+}
+
+impl Readable for UnixStream {
+    fn readable(&self) -> io::Result<bool> { poll_input(self.as_raw_fd()) }
+}
+
+/// A LAN stream's read timeout bounds each read instead of `poll`.
+impl Readable for TcpStream {
+    fn readable(&self) -> io::Result<bool> { Ok(true) }
+}
+
+// POLLIN, HUP and ERR all warrant a read: a closing pipe can still hold complete records.
+fn poll_input(fd: RawFd) -> io::Result<bool> {
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    #[cfg(target_os = "macos")]
+    type Nfds = u32;
+    #[cfg(not(target_os = "macos"))]
+    type Nfds = usize;
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, n: Nfds, timeout_ms: i32) -> i32;
+    }
+    let mut fd = PollFd { fd, events: 1, revents: 0 };
+    // SAFETY: `fd` is one valid pollfd for the duration of the call.
+    match unsafe { poll(&mut fd, 1, POLL.as_millis() as i32) } {
+        0 => Ok(false),
+        n if n > 0 => Ok(true),
+        _ => {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted { Ok(false) } else { Err(e) }
+        }
+    }
+}
+
+// Wait before reading an unbuffered fd so stdin can stay open across a long
 // acquisition gap and a dropped viewer always releases its capture worker.
-struct Reader<'a, R> {
+struct Reader<'a, R, W> {
     source: R,
     shared: &'a Shared,
     last_complete: Instant,
     last_input: Instant,
     waiting: bool,
     socket: bool,
-    negotiation: Option<UnixStream>,
+    negotiation: Option<W>,
     digital_requested: bool,
     phase_requested: bool,
     supports_instrument_settings: bool,
@@ -304,26 +409,8 @@ struct Reader<'a, R> {
     negotiated: bool,
 }
 
-impl<R: Read + AsRawFd> Read for Reader<'_, R> {
+impl<R: Readable, W: Write> Read for Reader<'_, R, W> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        #[repr(C)]
-        struct PollFd {
-            fd: i32,
-            events: i16,
-            revents: i16,
-        }
-        #[cfg(target_os = "macos")]
-        type Nfds = u32;
-        #[cfg(not(target_os = "macos"))]
-        type Nfds = usize;
-        unsafe extern "C" {
-            fn poll(fds: *mut PollFd, n: Nfds, timeout_ms: i32) -> i32;
-        }
-        let mut fd = PollFd {
-            fd: self.source.as_raw_fd(),
-            events: 1,
-            revents: 0,
-        };
         loop {
             if let Some(tx) = &mut self.negotiation {
                 let wanted = self.shared.logic.watched();
@@ -384,30 +471,28 @@ impl<R: Read + AsRawFd> Read for Reader<'_, R> {
                     self.waiting = true;
                 }
             }
-            // POLLIN, HUP and ERR all warrant a read: a closing pipe can still hold complete records.
-            let result = unsafe { poll(&mut fd, 1, 250) };
-            if result > 0 {
-                let n = self.source.read(bytes)?;
-                if n != 0 {
-                    self.last_input = Instant::now();
-                }
-                return Ok(n);
-            }
-            if result < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() != io::ErrorKind::Interrupted {
-                    return Err(e);
+            if self.source.readable()? {
+                match self.source.read(bytes) {
+                    // A LAN stream's read timeout elapsed without data.
+                    Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+                    result => {
+                        let n = result?;
+                        if n != 0 {
+                            self.last_input = Instant::now();
+                        }
+                        return Ok(n);
+                    }
                 }
             }
         }
     }
 }
 
-fn receive<R: Read + AsRawFd>(
+fn receive<R: Readable, W: Write>(
     source: R,
     shared: &Shared,
     can_control: bool,
-    negotiation: Option<UnixStream>,
+    negotiation: Option<W>,
 ) -> io::Result<()> {
     *shared.session_started.lock().unwrap() = Some(Instant::now());
     shared.logic.publish_remote(super::LogicSnapshot { status: "Waiting for DSO4 digital data (dso-stream --logic)".into(), ..Default::default() });
@@ -481,7 +566,7 @@ pub(super) fn run(input: Input, can_control: bool, shared: Arc<Shared>) {
             let result = io::stdin()
                 .as_fd()
                 .try_clone_to_owned()
-                .and_then(|fd| receive(File::from(fd), &shared, can_control, None));
+                .and_then(|fd| receive(File::from(fd), &shared, can_control, None::<UnixStream>));
             let status = match result {
                 Ok(()) => "End of waveform stream".into(),
                 Err(e) => format!("Waveform stream ended: {e}"),
@@ -489,32 +574,56 @@ pub(super) fn run(input: Input, can_control: bool, shared: Arc<Shared>) {
             shared.logic.reset();
             shared.publish(status, None, None, None, None);
         }
-        Input::Socket(path) => {
-            while !shared.stopping.load(Ordering::Acquire) {
-                let result = UnixStream::connect(&path).and_then(|mut socket| {
-                    socket.set_write_timeout(Some(Duration::from_secs(2)))?;
-                    socket.write_all(b"DSO2\nDSO3\n")?;
-                    let negotiation = socket.try_clone()?;
-                    receive(socket, &shared, can_control, Some(negotiation))
-                });
-                let reason = result
-                    .err()
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "stream closed".into());
-                shared.logic.reset();
-                shared.publish(
-                    format!("{} · {reason} · reconnecting", path.display()),
-                    None,
-                    None,
-                    None,
-                    None,
-                );
-                if !shared.stopping.load(Ordering::Acquire) {
-                    thread::park_timeout(Duration::from_millis(600));
-                }
-            }
+        Input::Socket(path) => reconnect(&path.display().to_string(), &shared, || {
+            UnixStream::connect(&path).and_then(|mut socket| {
+                socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+                socket.write_all(b"DSO2\nDSO3\n")?;
+                let negotiation = socket.try_clone()?;
+                receive(socket, &shared, can_control, Some(negotiation))
+            })
+        }),
+        Input::Tcp(address, link) => reconnect(&address, &shared, || {
+            let session = connect(&address).and_then(|mut socket| {
+                socket.write_all(b"DSO2\nDSO3\n")?;
+                link.attach(Some(socket.try_clone()?));
+                receive(socket, &shared, can_control, Some(link.clone()))
+            });
+            link.attach(None);
+            session
+        }),
+    }
+}
+
+/// Runs `session` until the capture stops, reporting each loss and retrying after a pause.
+fn reconnect(label: &str, shared: &Shared, mut session: impl FnMut() -> io::Result<()>) {
+    while !shared.stopping.load(Ordering::Acquire) {
+        let reason = session()
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "stream closed".into());
+        shared.logic.reset();
+        shared.publish(format!("{label} · {reason} · reconnecting"), None, None, None, None);
+        if !shared.stopping.load(Ordering::Acquire) {
+            thread::park_timeout(Duration::from_millis(600));
         }
     }
+}
+
+/// Connects to a LAN stream, trying each resolved address in turn.
+fn connect(address: &str) -> io::Result<TcpStream> {
+    let mut failure = io::Error::new(io::ErrorKind::NotFound, "The address did not resolve");
+    for endpoint in address.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&endpoint, Duration::from_secs(3)) {
+            Ok(socket) => {
+                socket.set_nodelay(true)?;
+                socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+                socket.set_read_timeout(Some(POLL))?;
+                return Ok(socket);
+            }
+            Err(error) => failure = error,
+        }
+    }
+    Err(failure)
 }
 
 // Only the finite values and closed enum variants accepted by Capture::set
@@ -587,12 +696,12 @@ fn send(path: &Path, control: Control) -> io::Result<()> {
     ))
 }
 
-pub(super) fn controls(path: PathBuf, commands: Receiver<Control>, shared: Arc<Shared>) {
+pub(super) fn controls(mut route: ControlRoute, commands: Receiver<Control>, shared: Arc<Shared>) {
     while let Ok(command) = commands.recv() {
         if shared.stopping.load(Ordering::Acquire) {
             return;
         }
-        let error = send(&path, command)
+        let error = route.send(command)
             .err()
             .map(|e| format!("Remote control: {e}"));
         let mut mailbox = shared.mailbox.lock().unwrap();

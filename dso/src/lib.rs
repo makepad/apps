@@ -1,9 +1,11 @@
 //! Live DHO waveforms and DC voltage on a Makepad display.
 //!
 //! Use `--connect host:5555` to acquire from OOS. Use `--stream-stdin` for
-//! published waveforms over SSH, or `--stream-socket path` for a local stream.
-//! A viewer can forward settings through `--control-socket path`. Its panels and
-//! custom Splash scripts stay local to the viewer.
+//! published waveforms over SSH, `--stream-socket path` for a local stream, or
+//! `--stream-tcp host[:port]` for a MakepadOS scope's LAN stream (port 5558),
+//! which also carries the viewer's typed controls. A socket viewer can forward
+//! settings through `--control-socket path`. Its panels and custom Splash
+//! scripts stay local to the viewer.
 //!
 //! `dsoctl 'mod.dso.status()'` returns current calibrated readbacks as JSON.
 //! Feeding `instrument.splash` to `dsoctl` replaces the running widget tree.

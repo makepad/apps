@@ -1,10 +1,11 @@
 //! Latest-frame subscribers. The UI publishes a reference; socket and encoding work stays on workers.
-use crate::capture::{Channel, Coupling, Frame, Snapshot, TriggerSettings};
+//! On MakepadOS the same records reach LAN subscribers on TCP port 5558, whose
+//! `CTL` request lines carry typed instrument controls, never Splash source.
+use crate::capture::{Channel, Control, Coupling, Frame, Snapshot, TriggerSettings};
 use crate::capture::LogicSnapshot;
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[path = "logic_stream.rs"]
 pub(crate) mod logic_stream;
-#[cfg_attr(makepad_os, allow(dead_code, unused_imports))]
 use std::{
     io::{self, Read, Write},
     os::unix::{
@@ -20,12 +21,15 @@ use std::{
 use crate::endpoint;
 
 const HEADER_SIZE: usize = 168;
-#[cfg_attr(makepad_os, allow(dead_code))]
 const MAX_CLIENTS: usize = 4;
 // OOS caps a batched WORD reply at 64 MiB. Calibrated f32 doubles the sample bytes.
 pub(crate) const MAX_CHANNEL_RECORD_BYTES: usize = 16 + 4 * HEADER_SIZE + (128 << 20);
-#[cfg_attr(makepad_os, allow(dead_code))]
 const FRESHNESS: Duration = Duration::from_secs(3);
+/// LAN subscribers connect here on MakepadOS; `--stream-tcp host` defaults to it.
+pub(crate) const TCP_STREAM_PORT: u16 = 5558;
+
+/// Takes typed controls from LAN subscribers on behalf of the acquiring instrument.
+pub(crate) type ControlSink = Arc<dyn Fn(Control) -> Result<(), String> + Send + Sync>;
 
 #[derive(Default)]
 struct Latest {
@@ -46,13 +50,13 @@ struct Latest {
 struct Hub {
     latest: Mutex<Latest>,
     changed: Condvar,
-    #[cfg_attr(makepad_os, allow(dead_code))]
     epoch: Instant,
+    control: Mutex<Option<ControlSink>>,
 }
 
 impl Hub {
     fn new() -> Self {
-        Self { latest: Mutex::new(Latest::default()), changed: Condvar::new(), epoch: Instant::now() }
+        Self { latest: Mutex::new(Latest::default()), changed: Condvar::new(), epoch: Instant::now(), control: Mutex::new(None) }
     }
 
     fn publish(&self, snapshot: Option<&Snapshot>) {
@@ -113,7 +117,6 @@ impl ChannelFormat {
         match self { Self::Display => 0, Self::Phase => 4096, Self::Analysis => crate::capture::ANALYSIS_POINTS }
     }
 
-    #[cfg_attr(makepad_os, allow(dead_code))]
     fn magic(self) -> &'static [u8; 4] {
         match self { Self::Display => b"DSO3", Self::Phase => b"DSO5", Self::Analysis => b"DSO7" }
     }
@@ -133,26 +136,130 @@ pub fn publish_logic(snapshot: Arc<LogicSnapshot>) {
     hub.changed.notify_all();
 }
 
-pub fn publish(snapshot: Option<&Snapshot>) {
-    let hub = HUB.get_or_init(|| {
+/// The process hub. Its first use starts the subscriber listener.
+fn hub() -> &'static Arc<Hub> {
+    HUB.get_or_init(|| {
         let hub = Arc::new(Hub::new());
+        let server = hub.clone();
         #[cfg(not(makepad_os))]
-        {
-            let server = hub.clone();
-            if let Err(error) = thread::Builder::new().name("dso-stream-listen".into()).spawn(move || {
-                if let Err(error) = listen(server) {
-                    eprintln!("DSO stream: {error}");
-                }
-            }) {
+        let listener = thread::Builder::new().name("dso-stream-listen".into()).spawn(move || {
+            if let Err(error) = listen(server) {
                 eprintln!("DSO stream: {error}");
             }
+        });
+        #[cfg(makepad_os)]
+        let listener = thread::Builder::new().name("dso-stream-tcp-listen".into()).spawn(move || lan::listen(server));
+        if let Err(error) = listener {
+            eprintln!("DSO stream: {error}");
         }
         hub
-    });
-    hub.publish(snapshot);
+    })
 }
 
-#[cfg_attr(makepad_os, allow(dead_code))]
+pub fn publish(snapshot: Option<&Snapshot>) {
+    hub().publish(snapshot);
+}
+
+/// Keeps one control sink registered. Dropping it unregisters that sink.
+pub(crate) struct ControlSinkGuard(ControlSink);
+
+/// Routes LAN subscribers' `CTL` lines to `sink` until the guard drops.
+pub(crate) fn register_control_sink(sink: ControlSink) -> ControlSinkGuard {
+    *hub().control.lock().unwrap() = Some(sink.clone());
+    ControlSinkGuard(sink)
+}
+
+impl Drop for ControlSinkGuard {
+    fn drop(&mut self) {
+        let Some(hub) = HUB.get() else { return };
+        let mut current = hub.control.lock().unwrap();
+        if current.as_ref().is_some_and(|sink| Arc::ptr_eq(sink, &self.0)) {
+            *current = None;
+        }
+    }
+}
+
+/// The `CTL` request line, newline included, for a control a LAN subscriber may send.
+/// None for a control the LAN stream does not carry. Verbs follow `mod.dso`.
+pub(crate) fn encode_control_line(control: Control) -> Option<String> {
+    let line = match control {
+        Control::ToggleChannel(ch) => format!("toggle_channel {}", ch.number()),
+        Control::EnablePair(a, b) => format!("enable_pair {} {}", a.number(), b.number()),
+        Control::SelectChannel(ch) => format!("channel {}", ch.number()),
+        Control::FocusChannel(ch) => format!("focus_channel {}", ch.number()),
+        Control::ChannelEnabled(ch, on) => format!("channel_enabled {} {on}", ch.number()),
+        Control::ChannelVoltsPerDiv(ch, v) => format!("channel_volts_div {} {v:e}", ch.number()),
+        Control::ChannelInputScaleStep(ch, v) => format!("channel_input_scale_step {} {v:e}", ch.number()),
+        Control::ChannelOffset(ch, v) => format!("channel_offset {} {v:e}", ch.number()),
+        Control::ChannelCoupling(ch, c) => format!("channel_coupling {} {}", ch.number(), c.token()),
+        Control::VoltsPerDiv(v) => format!("volts_div {v:e}"),
+        Control::OffsetVolts(v) => format!("offset {v:e}"),
+        Control::SecondsPerDiv(v) => format!("time_div {v:e}"),
+        Control::DelaySeconds(v) => format!("delay {v:e}"),
+        Control::Coupling(c) => format!("coupling {}", c.token()),
+        Control::Running(on) => format!("running {on}"),
+        Control::TriggerLevel(v) => format!("trigger_level {v:e}"),
+        Control::TriggerSweep(s) => format!("trigger_sweep {}", s.as_str()),
+        Control::TriggerSlope(s) => format!("trigger_slope {}", s.as_str()),
+        Control::TriggerSource(ch) => format!("trigger_source {}", ch.number()),
+        Control::EdgeCriteria(ch, slope, v) => format!("edge_criteria {} {} {v:e}", ch.number(), slope.as_str()),
+        Control::Single => "single".into(),
+        Control::ForceTrigger => "force".into(),
+        Control::Autoset => "autoset".into(),
+        Control::ClearDisplay => "clear_display".into(),
+        Control::DefaultSetup => "reset_setup".into(),
+        Control::ProbeRatio(..) | Control::Bandwidth(..) | Control::Generator(..) | Control::TriggerSetting(_)
+        | Control::LogicEnabled(_) | Control::LogicLine(..) | Control::LogicThreshold(..) => return None,
+    };
+    Some(format!("CTL {line}\n"))
+}
+
+/// The control in one `CTL` request line, without its newline. Anything but exactly
+/// one supported control with valid, finite settings is rejected.
+#[cfg(any(makepad_os, test))]
+pub(crate) fn decode_control_line(line: &str) -> Option<Control> {
+    let channel = |word: Option<&str>| match word? {
+        "1" => Some(Channel::Ch1), "2" => Some(Channel::Ch2), "3" => Some(Channel::Ch3), "4" => Some(Channel::Ch4),
+        _ => None,
+    };
+    let number = |word: Option<&str>| word?.parse::<f64>().ok().filter(|v| v.is_finite());
+    let flag = |word: Option<&str>| match word? { "true" => Some(true), "false" => Some(false), _ => None };
+    let mut words = line.strip_prefix("CTL ")?.split(' ');
+    let control = match words.next()? {
+        "toggle_channel" => Control::ToggleChannel(channel(words.next())?),
+        "enable_pair" => Control::EnablePair(channel(words.next())?, channel(words.next())?),
+        "channel" => Control::SelectChannel(channel(words.next())?),
+        "focus_channel" => Control::FocusChannel(channel(words.next())?),
+        "channel_enabled" => Control::ChannelEnabled(channel(words.next())?, flag(words.next())?),
+        "channel_volts_div" => Control::ChannelVoltsPerDiv(channel(words.next())?, number(words.next())?),
+        "channel_input_scale_step" => Control::ChannelInputScaleStep(channel(words.next())?, number(words.next())?),
+        "channel_offset" => Control::ChannelOffset(channel(words.next())?, number(words.next())?),
+        "channel_coupling" => Control::ChannelCoupling(channel(words.next())?, Coupling::parse(words.next()?).ok()?),
+        "volts_div" => Control::VoltsPerDiv(number(words.next())?),
+        "offset" => Control::OffsetVolts(number(words.next())?),
+        "time_div" => Control::SecondsPerDiv(number(words.next())?),
+        "delay" => Control::DelaySeconds(number(words.next())?),
+        "coupling" => Control::Coupling(Coupling::parse(words.next()?).ok()?),
+        "running" => Control::Running(flag(words.next())?),
+        "trigger_level" => Control::TriggerLevel(number(words.next())?),
+        "trigger_sweep" => Control::TriggerSweep(words.next()?.parse().ok()?),
+        "trigger_slope" => Control::TriggerSlope(words.next()?.parse().ok()?),
+        "trigger_source" => Control::TriggerSource(channel(words.next())?),
+        "edge_criteria" => Control::EdgeCriteria(channel(words.next())?, words.next()?.parse().ok()?, number(words.next())?),
+        "single" => Control::Single,
+        "force" => Control::ForceTrigger,
+        "autoset" => Control::Autoset,
+        "clear_display" => Control::ClearDisplay,
+        "reset_setup" => Control::DefaultSetup,
+        _ => return None,
+    };
+    if words.next().is_some() {
+        return None;
+    }
+    control.validate().ok()?;
+    Some(control)
+}
+
 fn header(f: &Frame, epoch: Instant, extended: bool) -> io::Result<[u8; HEADER_SIZE]> {
     let sample_count = u32::try_from(f.samples.len()).ok();
     let size = sample_count
@@ -203,14 +310,12 @@ fn header(f: &Frame, epoch: Instant, extended: bool) -> io::Result<[u8; HEADER_S
     Ok(h)
 }
 
-#[cfg_attr(makepad_os, allow(dead_code))]
 fn write_frame(mut out: impl Write, f: &Frame, epoch: Instant, extended: bool) -> io::Result<()> {
     out.write_all(&header(f, epoch, extended)?)?;
     // No second frame-sized allocation even for a large acquisition.
     write_samples(out, &f.samples)
 }
 
-#[cfg_attr(makepad_os, allow(dead_code))]
 fn write_samples(mut out: impl Write, samples: &[f32]) -> io::Result<()> {
     let mut packed = [0u8; 16 * 1024];
     for samples in samples.chunks(packed.len() / 4) {
@@ -225,7 +330,6 @@ fn write_samples(mut out: impl Write, samples: &[f32]) -> io::Result<()> {
 
 // Extended subscribers also receive a bounded heartbeat while the instrument
 // is disconnected, the selected channel is off, or a trigger has no record.
-#[cfg_attr(makepad_os, allow(dead_code))]
 fn write_gap(mut out: impl Write, channels: Option<[bool; 4]>, trigger: Option<TriggerSettings>) -> io::Result<()> {
     let mut h = [0u8; HEADER_SIZE];
     h[..4].copy_from_slice(b"DSO2");
@@ -242,7 +346,6 @@ fn write_gap(mut out: impl Write, channels: Option<[bool; 4]>, trigger: Option<T
 // DSO3 envelopes carry one acquisition across all inputs. Nested DSO2 records
 // retain each input's own calibration and sample count. Legacy readers keep
 // receiving the selected input unless they explicitly request an envelope.
-#[cfg_attr(makepad_os, allow(dead_code))]
 pub(crate) fn write_channels(out: &mut impl Write, frames: &[Option<Arc<Frame>>; 4], active: Option<Channel>,
                   channels: Option<[bool; 4]>, trigger: Option<TriggerSettings>,
                   ethernet_ip: Option<std::net::Ipv4Addr>, epoch: Instant, format: ChannelFormat) -> io::Result<()> {
@@ -286,19 +389,15 @@ pub(crate) fn write_channels(out: &mut impl Write, frames: &[Option<Arc<Frame>>;
     Ok(())
 }
 
-#[cfg(not(makepad_os))]
-fn listen(hub: Arc<Hub>) -> io::Result<()> {
-    let (listener, owner) = endpoint::bind(&endpoint::directory()?, "stream")?;
-    eprintln!("DSO waveform stream: {}", owner.path.display());
-    let mut clients: Vec<thread::JoinHandle<()>> = Vec::new();
-    for incoming in listener.incoming() {
-        let stream = match incoming {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            other => other?,
-        };
-        clients.retain(|thread| !thread.is_finished());
-        if clients.len() == MAX_CLIENTS {
-            continue;
+/// Subscriber threads, at most MAX_CLIENTS at once. A further connection is closed.
+#[derive(Default)]
+struct Clients(Vec<thread::JoinHandle<()>>);
+
+impl Clients {
+    fn spawn<S: Send + 'static>(&mut self, hub: &Arc<Hub>, stream: S, serve: fn(S, &Hub, u64) -> io::Result<()>) {
+        self.0.retain(|client| !client.is_finished());
+        if self.0.len() == MAX_CLIENTS {
+            return;
         }
         let server = hub.clone();
         let seen = server.latest.lock().unwrap().generation;
@@ -310,11 +409,222 @@ fn listen(hub: Arc<Hub>) -> io::Result<()> {
             }
         });
         match worker {
-            Ok(worker) => clients.push(worker),
+            Ok(worker) => self.0.push(worker),
             Err(e) => eprintln!("DSO stream subscriber: {e}"),
         }
     }
+}
+
+#[cfg(not(makepad_os))]
+fn listen(hub: Arc<Hub>) -> io::Result<()> {
+    let (listener, owner) = endpoint::bind(&endpoint::directory()?, "stream")?;
+    eprintln!("DSO waveform stream: {}", owner.path.display());
+    let mut clients = Clients::default();
+    for incoming in listener.incoming() {
+        let stream = match incoming {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => other?,
+        };
+        clients.spawn(&hub, stream, serve);
+    }
     Ok(())
+}
+
+/// What one subscriber asked for in its request lines.
+#[derive(Clone, Copy)]
+struct Requests {
+    /// 1 or 2: single DSO1 or DSO2 records; 3: DSO3 envelopes; 4: also DSO4 logic.
+    version: u8,
+    phase: bool,
+    wide_pages: bool,
+    settings: bool,
+    family: bool,
+    path: bool,
+    generator: bool,
+    /// Each (re)subscription asks for the current record once more.
+    logic_epoch: u32,
+    path_epoch: u32,
+    generator_epoch: u32,
+}
+
+impl Requests {
+    const NONE: Self = Self {
+        version: 1, phase: false, wide_pages: false, settings: false, family: false, path: false, generator: false,
+        logic_epoch: 0, path_epoch: 0, generator_epoch: 0,
+    };
+
+    /// Applies one request line. False for a line that is not a stream request.
+    fn apply(&mut self, line: &[u8]) -> bool {
+        let digital = self.version == 4;
+        match line {
+            b"DSO2" => self.version = 2,
+            b"DSO3" => self.version = 3,
+            b"DSO4" if self.version >= 3 => self.version = 4,
+            b"DSO5" if self.version >= 3 => self.phase = true,
+            b"DSO6" if self.version >= 3 => self.settings = true,
+            b"DSOB" if self.version >= 3 => {
+                self.generator = true;
+                self.generator_epoch = self.generator_epoch.wrapping_add(1);
+            }
+            b"NOGN" => self.generator = false,
+            b"DSOA" if self.version >= 3 => {
+                self.path = true;
+                self.path_epoch = self.path_epoch.wrapping_add(1);
+            }
+            b"NOTR" => self.path = false,
+            b"DSO8" if self.version >= 3 => self.family = true,
+            b"DSO7" if self.version >= 3 => self.wide_pages = true,
+            b"NOXY" => self.phase = false,
+            _ => return false,
+        }
+        if self.version == 4 && !digital {
+            self.logic_epoch = self.logic_epoch.wrapping_add(1);
+        }
+        true
+    }
+}
+
+/// Counts one subscriber in a feature's subscriber total while it is on.
+struct Subscription(bool, &'static AtomicUsize);
+
+impl Subscription {
+    fn set(&mut self, on: bool) {
+        if self.0 == on { return; }
+        if on { self.1.fetch_add(1, Ordering::AcqRel); }
+        else { self.1.fetch_sub(1, Ordering::AcqRel); }
+        self.0 = on;
+    }
+}
+
+impl Drop for Subscription { fn drop(&mut self) { self.set(false); } }
+
+/// The hub state one subscriber pass writes from, copied under the hub lock.
+struct Published {
+    changed: bool,
+    frames: [Option<Arc<Frame>>; 4],
+    active: Option<Channel>,
+    ethernet_ip: Option<std::net::Ipv4Addr>,
+    channels: Option<[bool; 4]>,
+    trigger: Option<TriggerSettings>,
+    options: crate::input_options::All,
+    family: crate::trigger_family::Settings,
+    generator: Option<crate::generator::Settings>,
+    path: crate::trigger_path::Settings,
+    logic: Option<Arc<LogicSnapshot>>,
+    logic_generation: u64,
+}
+
+/// One subscriber's negotiated and delivered records, shared by the Unix and LAN servers.
+struct Subscriber {
+    requests: Requests,
+    digital: Subscription,
+    phase: Subscription,
+    path: Subscription,
+    generator: Subscription,
+    seen: u64,
+    seen_logic: u64,
+    last_generator: Option<Option<crate::generator::Settings>>,
+    last_path: Option<crate::trigger_path::Settings>,
+    last_family: Option<crate::trigger_family::Settings>,
+    last_options: Option<crate::input_options::All>,
+}
+
+impl Subscriber {
+    fn new(seen: u64) -> Self {
+        Self {
+            requests: Requests::NONE,
+            digital: Subscription(false, &LOGIC_CLIENTS),
+            phase: Subscription(false, &PHASE_CLIENTS),
+            path: Subscription(false, &TRIGGER_PATH_CLIENTS),
+            generator: Subscription(false, &GENERATOR_CLIENTS),
+            seen,
+            seen_logic: u64::MAX,
+            last_generator: None,
+            last_path: None,
+            last_family: None,
+            last_options: None,
+        }
+    }
+
+    fn request(&mut self, next: Requests) {
+        if next.logic_epoch != self.requests.logic_epoch { self.seen_logic = u64::MAX; }
+        if next.path_epoch != self.requests.path_epoch { self.last_path = None; }
+        if next.generator_epoch != self.requests.generator_epoch { self.last_generator = None; }
+        self.digital.set(next.version == 4);
+        self.phase.set(next.phase);
+        self.path.set(next.path);
+        self.generator.set(next.generator);
+        self.requests = next;
+    }
+
+    /// Nothing new for this subscriber since its previous pass.
+    fn idle(&self, latest: &Latest) -> bool {
+        latest.generation == self.seen && (!self.digital.0 || latest.logic_generation == self.seen_logic)
+    }
+
+    fn take(&mut self, latest: &Latest) -> Published {
+        let changed = latest.generation != self.seen;
+        self.seen = latest.generation;
+        Published {
+            changed,
+            frames: latest.frames.clone(),
+            active: latest.active,
+            ethernet_ip: latest.ethernet_ip,
+            channels: latest.channels,
+            trigger: latest.trigger,
+            options: latest.input_options,
+            family: latest.trigger_family,
+            generator: latest.generator,
+            path: latest.trigger_path,
+            logic: latest.logic.clone(),
+            logic_generation: latest.logic_generation,
+        }
+    }
+
+    fn write(&mut self, out: &mut impl Write, published: Published, epoch: Instant) -> io::Result<()> {
+        let Published {
+            changed, mut frames, active, ethernet_ip, channels, trigger, options, family, generator, path, logic, logic_generation,
+        } = published;
+        for slot in &mut frames {
+            if slot.as_ref().is_some_and(|f| f.received_at.elapsed() >= FRESHNESS) { *slot = None; }
+        }
+        let version = self.requests.version;
+        if version < 3 {
+            let frame = active.and_then(|ch| frames[ch.index()].as_ref());
+            return match frame {
+                Some(f) if changed => write_frame(out, f, epoch, version == 2),
+                None if version == 2 => write_gap(out, channels, trigger),
+                _ => Ok(()),
+            };
+        }
+        if self.generator.0 && self.last_generator != Some(generator) {
+            crate::generator::write(out, generator)?;
+            self.last_generator = Some(generator);
+        }
+        if self.path.0 && self.last_path != Some(path) {
+            path.write(out)?;
+            self.last_path = Some(path);
+        }
+        if self.requests.family && self.last_family != Some(family) {
+            family.write(out)?;
+            self.last_family = Some(family);
+        }
+        if self.requests.settings && self.last_options != Some(options) {
+            crate::input_options::write(out, options)?;
+            self.last_options = Some(options);
+        }
+        if changed || frames.iter().all(Option::is_none) {
+            let format = match (self.phase.0, self.requests.wide_pages) {
+                (false, _) => ChannelFormat::Display, (true, false) => ChannelFormat::Phase, (true, true) => ChannelFormat::Analysis,
+            };
+            write_channels(out, &frames, active, channels, trigger, ethernet_ip, epoch, format)?;
+        }
+        if self.digital.0 && self.seen_logic != logic_generation {
+            if let Some(logic) = logic { logic_stream::write(out, &logic)?; }
+            self.seen_logic = logic_generation;
+        }
+        Ok(())
+    }
 }
 
 // POLLOUT makes Darwin report a hangup even for a subscriber which never sends
@@ -341,47 +651,16 @@ fn peer_events(stream: &UnixStream) -> io::Result<i16> {
 }
 
 #[cfg_attr(makepad_os, allow(dead_code))]
-fn serve(mut stream: UnixStream, hub: &Hub, mut seen: u64) -> io::Result<()> {
+fn serve(mut stream: UnixStream, hub: &Hub, seen: u64) -> io::Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut negotiation = true;
     let mut token = Vec::with_capacity(4);
-    let mut seen_logic = u64::MAX;
-    struct Subscription(bool, &'static AtomicUsize);
-    impl Subscription {
-        fn set(&mut self, on: bool) {
-            if self.0 == on { return; }
-            if on { self.1.fetch_add(1, Ordering::AcqRel); }
-            else { self.1.fetch_sub(1, Ordering::AcqRel); }
-            self.0 = on;
-        }
-    }
-    impl Drop for Subscription { fn drop(&mut self) { self.set(false); } }
-    let mut digital = Subscription(false, &LOGIC_CLIENTS);
-    let mut phase = Subscription(false, &PHASE_CLIENTS);
-    let mut path=Subscription(false,&TRIGGER_PATH_CLIENTS);
-    let mut generator=Subscription(false,&GENERATOR_CLIENTS);
-    let mut last_generator=None;
-    let mut last_path=None;
-    let mut version = 1;
-    let mut settings_requested = false;
-    let mut send_trigger_family = false;
-    let mut last_family = None;
-    let mut wide_pages = false;
-    let mut last_options = None;
+    let mut requests = Requests::NONE;
+    let mut subscriber = Subscriber::new(seen);
     loop {
         let latest = hub.latest.lock().unwrap();
-        let (latest, _) =
-            hub.changed.wait_timeout_while(latest, Duration::from_secs(1), |s| s.generation == seen && (!digital.0 || s.logic_generation == seen_logic)).unwrap();
-        let changed = latest.generation != seen;
-        let mut frames = latest.frames.clone();
-        let (active, ethernet_ip) = (latest.active, latest.ethernet_ip);
-        let (channels, trigger) = (latest.channels, latest.trigger);
-        let options = latest.input_options;
-        let family = latest.trigger_family;
-        let generator_values=latest.generator;
-        let path_values=latest.trigger_path;
-        let (logic, logic_generation) = (latest.logic.clone(), latest.logic_generation);
-        seen = latest.generation;
+        let (latest, _) = hub.changed.wait_timeout_while(latest, Duration::from_secs(1), |s| subscriber.idle(s)).unwrap();
+        let published = subscriber.take(&latest);
         drop(latest);
         let events = match peer_events(&stream) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -394,58 +673,155 @@ fn serve(mut stream: UnixStream, hub: &Hub, mut seen: u64) -> io::Result<()> {
             if n == 0 { negotiation = false; }
             for &b in &bytes[..n] {
                 if b == b'\n' {
-                    match token.as_slice() {
-                        b"DSO2" => version = 2,
-                        b"DSO3" => version = 3,
-                        b"DSO4" if version >= 3 => version = 4,
-                        b"DSO5" if version >= 3 => phase.set(true),
-                        b"DSO6" if version >= 3 => settings_requested = true,
-                        b"DSOB" if version>=3 => { generator.set(true); last_generator=None; },
-                        b"NOGN" => generator.set(false),
-                        b"DSOA" if version>=3 => {path.set(true); last_path=None;},
-                        b"NOTR" => path.set(false),
-                        b"DSO8" if version >= 3 => send_trigger_family = true,
-                        b"DSO7" if version >= 3 => wide_pages = true,
-                        b"NOXY" => phase.set(false),
-                        _ => { negotiation = false; break; }
-                    }
-                    if version == 4 && !digital.0 { seen_logic = u64::MAX; }
-                    digital.set(version == 4);
+                    if !requests.apply(&token) { negotiation = false; break; }
                     token.clear();
                 } else if token.len() < 4 { token.push(b); }
                 else { negotiation = false; break; }
             }
+            subscriber.request(requests);
         }
-        for slot in &mut frames {
-            if slot.as_ref().is_some_and(|f| f.received_at.elapsed() >= FRESHNESS) { *slot = None; }
+        subscriber.write(&mut stream, published, hub.epoch)?;
+    }
+}
+
+/// LAN subscribers: the Unix socket's records over TCP. Their request lines may also
+/// carry typed `CTL` controls, so a separate thread reads them while records stream.
+#[cfg(any(makepad_os, test))]
+mod lan {
+    use super::*;
+    use std::net::{Shutdown, TcpStream};
+    use std::sync::atomic::AtomicBool;
+
+    /// Longest request line a LAN subscriber may send, without its newline.
+    pub(super) const MAX_REQUEST_LINE: usize = 256;
+
+    impl Hub {
+        /// Wakes every subscriber writer. Taking the lock orders this wake after a
+        /// waiter's predicate check, so it cannot be missed.
+        fn wake(&self) {
+            drop(self.latest.lock().unwrap());
+            self.changed.notify_all();
         }
-        if version >= 3 {
-            if generator.0 && last_generator!=Some(generator_values) {crate::generator::write(&mut stream,generator_values)?;last_generator=Some(generator_values);}
-            if path.0 && last_path!=Some(path_values){path_values.write(&mut stream)?;last_path=Some(path_values);}
-            if send_trigger_family && last_family != Some(family) {
-                family.write(&mut stream)?;
-                last_family = Some(family);
+
+        fn dispatch(&self, control: Control) {
+            let sink = self.control.lock().unwrap().clone();
+            let result = sink.map_or_else(|| Err("no instrument takes LAN controls".into()), |sink| sink(control));
+            if let Err(error) = result {
+                eprintln!("DSO TCP control {control:?}: {error}");
             }
-            if settings_requested && last_options != Some(options) {
-                crate::input_options::write(&mut stream, options)?;
-                last_options = Some(options);
+        }
+    }
+
+    /// Accepts LAN subscribers for the life of the process. Early in boot the network
+    /// stack can refuse the bind, so it is retried until it succeeds.
+    #[cfg(makepad_os)]
+    pub(super) fn listen(hub: Arc<Hub>) {
+        let mut clients = Clients::default();
+        let mut reported = None;
+        loop {
+            match std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, TCP_STREAM_PORT)) {
+                Ok(listener) => {
+                    eprintln!("DSO TCP waveform stream: 0.0.0.0:{TCP_STREAM_PORT}");
+                    reported = None;
+                    let error = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => clients.spawn(&hub, stream, serve_tcp_stream),
+                            Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::ConnectionReset) => {}
+                            Err(e) => break e,
+                        }
+                    };
+                    eprintln!("DSO TCP waveform stream: {error}; listening again");
+                }
+                Err(error) if reported != Some(error.kind()) => {
+                    eprintln!("DSO TCP waveform stream: {error}; retrying");
+                    reported = Some(error.kind());
+                }
+                Err(_) => {}
             }
-            if changed || frames.iter().all(Option::is_none) {
-                let format = match (phase.0, wide_pages) {
-                    (false, _) => ChannelFormat::Display, (true, false) => ChannelFormat::Phase, (true, true) => ChannelFormat::Analysis,
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    struct Peer {
+        requests: Mutex<Requests>,
+        requested: AtomicBool,
+        closed: AtomicBool,
+    }
+
+    /// Serves one LAN subscriber until either side closes. Request lines are read on a
+    /// second thread, so a subscriber that never writes still receives records.
+    pub(super) fn serve_tcp_stream(mut stream: TcpStream, hub: &Hub, seen: u64) -> io::Result<()> {
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        let input = stream.try_clone()?;
+        let peer = Peer { requests: Mutex::new(Requests::NONE), requested: AtomicBool::new(false), closed: AtomicBool::new(false) };
+        thread::scope(|scope| {
+            thread::Builder::new().name("dso-stream-tcp-rx".into()).spawn_scoped(scope, || peer.read(input, hub))?;
+            let result = peer.write(&mut stream, hub, seen);
+            // Ends the reader's blocking read; the scope then joins it.
+            let _ = stream.shutdown(Shutdown::Both);
+            result
+        })
+    }
+
+    impl Peer {
+        fn read(&self, mut input: TcpStream, hub: &Hub) {
+            let mut line = Vec::with_capacity(MAX_REQUEST_LINE);
+            let mut overlong = false;
+            let mut bytes = [0u8; 1024];
+            loop {
+                let n = match input.read(&mut bytes) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 };
-                write_channels(&mut stream, &frames, active, channels, trigger, ethernet_ip, hub.epoch, format)?;
+                for &byte in &bytes[..n] {
+                    if byte != b'\n' {
+                        if line.len() < MAX_REQUEST_LINE { line.push(byte); } else { overlong = true; }
+                        continue;
+                    }
+                    if !std::mem::take(&mut overlong) {
+                        self.line(line.strip_suffix(b"\r").unwrap_or(&line), hub);
+                    }
+                    line.clear();
+                }
             }
-            if digital.0 && seen_logic != logic_generation {
-                if let Some(logic) = logic { logic_stream::write(&mut stream, &logic)?; }
-                seen_logic = logic_generation;
+            self.closed.store(true, Ordering::Release);
+            hub.wake();
+        }
+
+        /// Applies a stream request or submits a control. Other lines are ignored, and
+        /// negotiation continues after them.
+        fn line(&self, line: &[u8], hub: &Hub) {
+            if line.starts_with(b"CTL ") {
+                if let Some(control) = std::str::from_utf8(line).ok().and_then(decode_control_line) {
+                    hub.dispatch(control);
+                }
+            } else if self.requests.lock().unwrap().apply(line) {
+                self.requested.store(true, Ordering::Release);
+                hub.wake();
             }
-        } else {
-            let frame = active.and_then(|ch| frames[ch.index()].as_ref());
-            match frame {
-                Some(f) if changed => write_frame(&mut stream, f, hub.epoch, version == 2)?,
-                None if version == 2 => write_gap(&mut stream, channels, trigger)?,
-                _ => {}
+        }
+
+        fn write(&self, out: &mut TcpStream, hub: &Hub, seen: u64) -> io::Result<()> {
+            let mut subscriber = Subscriber::new(seen);
+            loop {
+                let latest = hub.latest.lock().unwrap();
+                let (latest, _) = hub.changed.wait_timeout_while(latest, Duration::from_secs(1), |s| {
+                    subscriber.idle(s) && !self.requested.load(Ordering::Acquire) && !self.closed.load(Ordering::Acquire)
+                }).unwrap();
+                if self.closed.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let published = subscriber.take(&latest);
+                drop(latest);
+                if self.requested.swap(false, Ordering::AcqRel) {
+                    subscriber.request(*self.requests.lock().unwrap());
+                }
+                subscriber.write(out, published, hub.epoch)?;
             }
         }
     }
@@ -493,5 +869,158 @@ mod logic_tests {
         drop(client);
         { hub.latest.lock().unwrap().generation+=1; hub.changed.notify_all(); }
         let _ = task.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod lan_tests {
+    use super::*;
+    use crate::capture::{Capture, TriggerSlope, TriggerSource, TriggerStatus, TriggerSweep};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::sync::mpsc;
+
+    const TRIGGER: TriggerSettings = TriggerSettings {
+        sweep: TriggerSweep::Auto, source: TriggerSource::Channel(Channel::Ch1), slope: TriggerSlope::Rising,
+        level_volts: 0.25, status: TriggerStatus::Triggered,
+    };
+
+    fn frame(channel: Channel, samples: Vec<f32>, volts_per_div: f64, sequence: u64) -> Arc<Frame> {
+        Arc::new(Frame {
+            timing_cache: Default::default(), phase_raw: None, timed_samples: Some(true),
+            sequence, channel, channel_enabled: [true, true, false, false], samples,
+            dc_volts: f64::NAN, mean_volts: 0.0, rms_volts: 0.5, min_volts: -1.0, max_volts: 1.0, clipped: false,
+            x_increment: 1e-6, adc_sample_rate_hz: 1e9, x_origin: -5e-4, volts_per_div, offset_volts: 0.0,
+            seconds_per_div: 1e-4, delay_seconds: 0.0, coupling: Coupling::DC, trigger_status: TriggerStatus::Triggered,
+            trigger: Some(TRIGGER), running: true, trigger_level: TRIGGER.level_volts, source_elapsed_ns: None,
+            received_at: Instant::now(), transfer_fps: 60.0, hardware_fps: 60.0, hardware_frames: sequence,
+        })
+    }
+
+    fn recording_sink(hub: &Hub) -> mpsc::Receiver<Control> {
+        let (tx, rx) = mpsc::channel();
+        *hub.control.lock().unwrap() = Some(Arc::new(move |control| tx.send(control).map_err(|e| e.to_string())));
+        rx
+    }
+
+    fn ended(server: thread::JoinHandle<io::Result<()>>) {
+        if let Err(e) = server.join().unwrap() {
+            assert!(matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset), "{e}");
+        }
+    }
+
+    #[test]
+    fn control_lines_round_trip_typed_controls_and_reject_everything_else() {
+        use Channel::*;
+        let carried = [
+            Control::ToggleChannel(Ch1), Control::EnablePair(Ch4, Ch2), Control::SelectChannel(Ch3),
+            Control::FocusChannel(Ch2), Control::ChannelEnabled(Ch3, false), Control::ChannelVoltsPerDiv(Ch2, 0.05),
+            Control::ChannelInputScaleStep(Ch1, 0.02), Control::ChannelOffset(Ch4, -1.25),
+            Control::ChannelCoupling(Ch2, Coupling::AC), Control::VoltsPerDiv(2.0), Control::OffsetVolts(0.1),
+            Control::SecondsPerDiv(1e-6), Control::DelaySeconds(-2.5e-4), Control::Coupling(Coupling::Ground),
+            Control::Running(true), Control::TriggerLevel(-0.3), Control::TriggerSweep(TriggerSweep::Normal),
+            Control::TriggerSlope(TriggerSlope::Either), Control::TriggerSource(Ch4),
+            Control::EdgeCriteria(Ch3, TriggerSlope::Falling, 0.125), Control::Single, Control::ForceTrigger,
+            Control::Autoset, Control::ClearDisplay, Control::DefaultSetup,
+        ];
+        for control in carried {
+            let line = encode_control_line(control).unwrap();
+            let body = line.strip_suffix('\n').unwrap();
+            assert!(body.starts_with("CTL ") && body.len() <= lan::MAX_REQUEST_LINE && !body.contains('\n'), "{line:?}");
+            assert_eq!(decode_control_line(body), Some(control), "{line:?}");
+        }
+        assert_eq!(encode_control_line(Control::EdgeCriteria(Ch3, TriggerSlope::Falling, 0.125)).unwrap(),
+            "CTL edge_criteria 3 falling 1.25e-1\n");
+        assert_eq!(encode_control_line(Control::LogicEnabled(true)), None);
+        for line in [
+            "", "CTL", "CTL ", "ctl single", "CTL single now", "CTL  single", "CTL single ", "CTL volts_div",
+            "CTL volts_div NaN", "CTL volts_div inf", "CTL volts_div -1e0", "CTL volts_div 1e400", "CTL time_div 1e9",
+            "CTL channel_volts_div 5 1e0", "CTL channel_volts_div 0 1e0", "CTL channel_coupling 1 DC50",
+            "CTL channel_enabled 1 yes", "CTL enable_pair 2 2", "CTL trigger_sweep sideways",
+            "CTL channel_input_scale_step 1 3e-3", "CTL mod.dso.autoset()", "mod.dso.single()",
+            "CTL running true; mod.dso.reset_setup()", "CTL single\nCTL autoset", "DSO3",
+        ] {
+            assert_eq!(decode_control_line(line), None, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn lan_requests_skip_malformed_lines_and_keep_negotiating() {
+        let hub = Arc::new(Hub::new());
+        let controls = recording_sink(&hub);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let socket = listener.accept().unwrap().0;
+        let server = { let hub = hub.clone(); thread::spawn(move || lan::serve_tcp_stream(socket, &hub, 0)) };
+        client.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        let mut lines = b"DSO2\nCTL mod.dso.reset_setup()\nCTL volts_div NaN\nNOPE\n".to_vec();
+        // An overlong line is dropped whole, even when it ends like a valid control.
+        lines.extend([b'x'; lan::MAX_REQUEST_LINE]);
+        lines.extend(b"CTL single\nDSO3\r\nCTL time_div 1e-3\n");
+        client.write_all(&lines).unwrap();
+        assert_eq!(controls.recv_timeout(Duration::from_secs(2)).unwrap(), Control::SecondsPerDiv(1e-3));
+        assert!(controls.try_recv().is_err());
+        loop {
+            let mut magic = [0; 4];
+            client.read_exact(&mut magic).unwrap();
+            let mut rest = vec![0; if &magic == b"DSO2" { HEADER_SIZE - 4 } else { 12 }];
+            client.read_exact(&mut rest).unwrap();
+            if &magic == b"DSO2" { continue; }
+            assert_eq!(&magic, b"DSO3");
+            let mut body = vec![0; u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize - 16];
+            client.read_exact(&mut body).unwrap();
+            assert_eq!(&body[..4], b"DSO2");
+            break;
+        }
+        drop(client);
+        ended(server);
+    }
+
+    #[test]
+    fn lan_viewer_receives_calibrated_inputs_and_sends_ordered_controls() {
+        let hub = Arc::new(Hub::new());
+        let controls = recording_sink(&hub);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = {
+            let hub = hub.clone();
+            thread::spawn(move || lan::serve_tcp_stream(listener.accept()?.0, &hub, 0))
+        };
+        let capture = Capture::start_tcp_stream(address).unwrap();
+        assert!(capture.can_control());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut sequence = 0;
+        let snapshot = loop {
+            sequence += 1;
+            hub.publish(Some(&Snapshot {
+                setup: Default::default(), ethernet_ip: Some(Ipv4Addr::new(192, 0, 2, 7)), trigger: Some(TRIGGER),
+                status: String::new(), frame: None, active_channel: Some(Channel::Ch1),
+                channel_enabled: Some([true, true, false, false]),
+                frames: [Some(frame(Channel::Ch1, vec![-0.5, 0.25, 0.75], 0.5, sequence)),
+                    Some(frame(Channel::Ch2, vec![1.0, -1.0], 2.0, sequence)), None, None],
+            }));
+            let snapshot = capture.latest();
+            if snapshot.frames[0].is_some() && snapshot.frames[1].is_some() { break snapshot; }
+            assert!(Instant::now() < deadline, "no LAN frames: {}", snapshot.status);
+            thread::sleep(Duration::from_millis(5));
+        };
+        let (a, b) = (snapshot.frames[0].as_ref().unwrap(), snapshot.frames[1].as_ref().unwrap());
+        assert_eq!((a.samples.as_slice(), b.samples.as_slice()), (&[-0.5, 0.25, 0.75][..], &[1.0, -1.0][..]));
+        assert_eq!((a.volts_per_div, b.volts_per_div, a.x_increment, a.trigger), (0.5, 2.0, 1e-6, Some(TRIGGER)));
+        assert_eq!((snapshot.active_channel, snapshot.channel_enabled), (Some(Channel::Ch1), Some([true, true, false, false])));
+        assert_eq!((snapshot.ethernet_ip, snapshot.status.as_str()), (Some(Ipv4Addr::new(192, 0, 2, 7)), "Remote stream"));
+        let sent = [
+            Control::VoltsPerDiv(0.5), Control::SecondsPerDiv(1e-3), Control::ChannelEnabled(Channel::Ch2, false),
+            Control::TriggerLevel(0.25), Control::Single, Control::ForceTrigger, Control::Running(false),
+        ];
+        for control in sent { capture.set(control).unwrap(); }
+        let received: Vec<_> = sent.iter().map(|_| controls.recv_timeout(Duration::from_secs(2)).unwrap()).collect();
+        assert_eq!(received, sent);
+        drop(capture);
+        ended(server);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while crate::capture::session_active() {
+            assert!(Instant::now() < deadline, "LAN viewer threads outlived their capture");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }

@@ -96,7 +96,6 @@ pub enum TriggerStatus {
 }
 
 impl TriggerStatus {
-    #[cfg_attr(makepad_os, allow(dead_code))]
     pub(crate) fn wire(self) -> u8 {
         match self {
             Self::Stopped => 0,
@@ -251,7 +250,6 @@ pub struct TriggerSettings {
     pub status: TriggerStatus,
 }
 impl TriggerSettings {
-    #[cfg_attr(makepad_os, allow(dead_code))]
     pub(crate) fn wire(self) -> [u8; 4] {
         let source = match self.source {
             TriggerSource::Channel(ch) => ch.number(),
@@ -378,7 +376,7 @@ pub enum Control {
 }
 
 impl Control {
-    fn validate(self) -> Result<(), String> {
+    pub(crate) fn validate(self) -> Result<(), String> {
         let representable =
             |v: f64| v.is_finite() && (v as f32).is_finite() && (v == 0.0 || v as f32 != 0.0);
         match self {
@@ -925,7 +923,8 @@ enum Source {
 enum ControlTransport {
     Scope,
     ReadOnly,
-    Remote(SyncSender<Control>, PathBuf),
+    /// A viewer's controls, forwarded by a worker. The path is its Splash control socket.
+    Remote(SyncSender<Control>, Option<PathBuf>),
 }
 
 pub struct Capture {
@@ -933,7 +932,39 @@ pub struct Capture {
     worker: thread::Thread,
     control: ControlTransport,
     pub(crate) fixture_authority:Arc<crate::fixture_drive::Authority>,
+    /// Routes LAN subscribers' controls to this instrument while it acquires.
+    _control_sink: Option<crate::stream::ControlSinkGuard>,
     _owner: Arc<Owner>,
+}
+
+#[cfg(test)]
+pub(crate) fn session_active() -> bool {
+    ACTIVE.load(Ordering::Acquire)
+}
+
+/// Checks a control before any transport takes it.
+fn admit(control: Control, fixture: &crate::fixture_drive::Authority) -> Result<(), String> {
+    control.validate()?;
+    if fixture.occupied() && matches!(control, Control::Generator(..) | Control::DefaultSetup) {
+        return Err("Stop component testing before changing generator or restoring setup".into());
+    }
+    Ok(())
+}
+
+/// Hands a control to the acquiring worker without blocking. A full mailbox can be
+/// retried; the effective setting comes back from the scope in a snapshot.
+fn queue(shared: &Shared, worker: &thread::Thread, control: Control) -> Result<(), String> {
+    let mut mailbox = shared.mailbox.lock().unwrap();
+    if !mailbox.online {
+        return Err("The instrument is disconnected.".into());
+    }
+    if mailbox.controls.len() == CONTROL_CAPACITY {
+        return Err("Controls are busy. Retry the setting.".into());
+    }
+    mailbox.controls.push_back(control);
+    drop(mailbox);
+    worker.unpark();
+    Ok(())
 }
 
 // Lives in the worker so a replacement cannot overlap an in-flight operation.
@@ -968,6 +999,11 @@ impl Capture {
 
     pub fn start_stdin(control_path: Option<PathBuf>) -> io::Result<Self> {
         Self::open(Source::Viewer(remote_capture::Input::Stdin, control_path))
+    }
+
+    /// Views a MakepadOS scope's LAN stream at `host:port`. Controls travel on the same connection.
+    pub fn start_tcp_stream(address: String) -> io::Result<Self> {
+        Self::open(Source::Viewer(remote_capture::Input::Tcp(address, Default::default()), None))
     }
 
     #[cfg(makepad_os)]
@@ -1015,33 +1051,34 @@ impl Capture {
                 viewer_control_error: None,
             }),
         });
-        let control = match &source {
-            Source::Scope(_) => ControlTransport::Scope,
-            #[cfg(makepad_os)]
-            Source::DirectDho900 => ControlTransport::Scope,
-            Source::Viewer(_, None) => ControlTransport::ReadOnly,
-            Source::Viewer(_, Some(path)) => {
+        let route = match &source {
+            Source::Viewer(remote_capture::Input::Tcp(_, link), _) => Some(remote_capture::ControlRoute::Tcp(link.clone())),
+            Source::Viewer(_, path) => path.clone().map(remote_capture::ControlRoute::Socket),
+            _ => None,
+        };
+        let control = match route {
+            Some(route) => {
                 let (tx, rx) = mpsc::sync_channel(CONTROL_CAPACITY);
                 let state = Arc::clone(&shared);
-                let path = path.clone();
                 let control_owner = owner.clone();
-                let fixture_path=path.clone();
+                let socket = route.socket();
                 thread::Builder::new()
                     .name("dso-viewer-controls".into())
                     .spawn(move || {
                         let _owner = control_owner;
-                        remote_capture::controls(path, rx, state);
+                        remote_capture::controls(route, rx, state);
                     })?;
-                ControlTransport::Remote(tx,fixture_path)
+                ControlTransport::Remote(tx, socket)
             }
+            None if matches!(source, Source::Viewer(..)) => ControlTransport::ReadOnly,
+            None => ControlTransport::Scope,
         };
+        let can_control = !matches!(control, ControlTransport::ReadOnly);
         let state = Arc::clone(&shared);
         let reader_owner = owner.clone();
         let acquire: Box<dyn FnOnce() + Send> = match source {
             Source::Scope(endpoint) => Box::new(move || run(endpoint, state)),
-            Source::Viewer(input, control_path) => {
-                Box::new(move || remote_capture::run(input, control_path.is_some(), state))
-            }
+            Source::Viewer(input, _) => Box::new(move || remote_capture::run(input, can_control, state)),
             // The first frame draws the 0 V trace while the FPGA still attaches.
             #[cfg(makepad_os)]
             Source::DirectDho900 => {
@@ -1055,11 +1092,21 @@ impl Capture {
                 let _owner = reader_owner;
                 acquire()
             })?;
+        let worker = worker.thread().clone();
+        let fixture_authority: Arc<crate::fixture_drive::Authority> = Default::default();
+        let control_sink = matches!(control, ControlTransport::Scope).then(|| {
+            let (shared, worker, fixture) = (shared.clone(), worker.clone(), fixture_authority.clone());
+            crate::stream::register_control_sink(Arc::new(move |control| {
+                admit(control, &fixture)?;
+                queue(&shared, &worker, control)
+            }))
+        });
         Ok(Self {
             shared,
-            worker: worker.thread().clone(),
+            worker,
             control,
-            fixture_authority:Default::default(),
+            fixture_authority,
+            _control_sink: control_sink,
             _owner: owner,
         })
     }
@@ -1102,7 +1149,7 @@ impl Capture {
         use crate::fixture_drive::Route;
         match &self.control {
             ControlTransport::ReadOnly=>None,
-            ControlTransport::Remote(_,path)=>Some(Route::Socket(path.clone())),
+            ControlTransport::Remote(_,path)=>path.clone().map(Route::Socket),
             ControlTransport::Scope=>{
                 let (addr,serial)=self.shared.deep_endpoint.lock().unwrap().clone()?;
                 if serial.is_empty() || serial=="0"{return None;}
@@ -1119,37 +1166,19 @@ impl Capture {
     /// Submission is nonblocking. A full mailbox can be retried on the next UI
     /// frame. The effective setting comes back from the scope in a snapshot.
     pub fn set(&self, control: Control) -> Result<(), String> {
-        control.validate()?;
-        if self.fixture_authority.occupied() && matches!(control,Control::Generator(..)|Control::DefaultSetup){
-            return Err("Stop component testing before changing generator or restoring setup".into());
-        }
+        admit(control, &self.fixture_authority)?;
         match &self.control {
-            ControlTransport::ReadOnly => {
-                return Err(
-                    "Read-only stream viewer. Open a control socket to change the scope.".into(),
-                )
-            }
-            ControlTransport::Remote(tx,_) => {
-                return tx.try_send(control).map_err(|error| match error {
-                    TrySendError::Full(_) => "Controls are busy. Retry the setting.".into(),
-                    TrySendError::Disconnected(_) => {
-                        "The remote control worker has stopped.".into()
-                    }
-                })
-            }
-            ControlTransport::Scope => {}
+            ControlTransport::ReadOnly => Err(
+                "Read-only stream viewer. Open a control socket to change the scope.".into(),
+            ),
+            ControlTransport::Remote(tx,_) => tx.try_send(control).map_err(|error| match error {
+                TrySendError::Full(_) => "Controls are busy. Retry the setting.".into(),
+                TrySendError::Disconnected(_) => {
+                    "The remote control worker has stopped.".into()
+                }
+            }),
+            ControlTransport::Scope => queue(&self.shared, &self.worker, control),
         }
-        let mut mailbox = self.shared.mailbox.lock().unwrap();
-        if !mailbox.online {
-            return Err("The instrument is disconnected.".into());
-        }
-        if mailbox.controls.len() == CONTROL_CAPACITY {
-            return Err("Controls are busy. Retry the setting.".into());
-        }
-        mailbox.controls.push_back(control);
-        drop(mailbox);
-        self.worker.unpark();
-        Ok(())
     }
 }
 

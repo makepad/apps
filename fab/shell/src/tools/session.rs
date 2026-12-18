@@ -120,8 +120,12 @@ pub struct ToolSession {
     pub array: super::array::ArrayDraft,
     /// The marker's marks for the AI (not reset by a rebuild: a mark follows its part).
     pub marker: super::annotate::Marker,
-    /// Whether `tools::sync_creation_ime` has activated the OS text input context for Tab dim entry.
+    /// Whether `tools::sync_creation_ime` has activated the OS text input context for Tab dim entry
+    /// or inline 3D text editing.
     pub creation_ime_active: bool,
+    /// True when the active OS IME context is configured for free-form multiline text (`InputMode::Text`)
+    /// rather than numeric dimension entry (`InputMode::Decimal`).
+    pub creation_ime_is_text: bool,
 }
 
 impl ToolSession {

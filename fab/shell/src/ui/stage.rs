@@ -80,6 +80,18 @@ fn select_sculpt_brush(cx: &mut Cx, bar: &WidgetRef, op: StrokeOp) {
 
 const CONTEXT_MENU: LiveId = live_id!(fab_stage_context);
 const POSE_JOINTS_MENU: LiveId = live_id!(fab_pose_joints);
+const TEXT_FONT_MENU: LiveId = live_id!(fab_text_font);
+const TEXT_CUT_MENU: LiveId = live_id!(fab_text_cut);
+
+fn truncate_toolbar_label(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
 /// The navigation gizmo's bottom inset in the viewport's bottom-left corner.
 const NAV_BOTTOM: f64 = 8.0;
 /// One row of Mechanics' header strip (a toolbar's height), and the gap under the strip before
@@ -173,6 +185,16 @@ fn set_value_input_label(cx: &mut Cx, field: &ValueInputRef, label: &str) {
     }
 }
 
+fn set_value_input_step_precision(cx: &mut Cx, field: &ValueInputRef, step: f64, precision: f64) {
+    if let Some(mut inner) = field.borrow_mut() {
+        if (inner.step - step).abs() > 1e-9 || (inner.precision - precision).abs() > 1e-9 {
+            inner.step = step;
+            inner.precision = precision;
+            inner.redraw(cx);
+        }
+    }
+}
+
 /// An active extrusion eligible to convert its extruded top end shape into an editable loft spline.
 fn convertible_extrusion(state: &AppState) -> Option<(String, String)> {
     let (instance, name, make) = selected_extrusion(state)?;
@@ -223,24 +245,27 @@ fn prim_button_id(kind: PrimitiveKind) -> Option<&'static [LiveId]> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ToolbarDrawer {
     #[default]
+    Line,
     Sketch,
     Primitive,
     Image,
 }
 
 impl ToolbarDrawer {
-    const ALL: [Self; 3] = [Self::Sketch, Self::Primitive, Self::Image];
+    const ALL: [Self; 4] = [Self::Line, Self::Sketch, Self::Primitive, Self::Image];
 
     fn idx(self) -> usize {
         match self {
-            Self::Sketch => 0,
-            Self::Primitive => 1,
-            Self::Image => 2,
+            Self::Line => 0,
+            Self::Sketch => 1,
+            Self::Primitive => 2,
+            Self::Image => 3,
         }
     }
 
     fn widget_id(self) -> &'static [LiveId] {
         match self {
+            Self::Line => ids!(line_sub),
             Self::Sketch => ids!(sketch_sub),
             Self::Primitive => ids!(prim_sub),
             Self::Image => ids!(image_sub),
@@ -249,6 +274,7 @@ impl ToolbarDrawer {
 
     fn rail_button_id(self) -> &'static [LiveId] {
         match self {
+            Self::Line => ids!(t_line),
             Self::Sketch => ids!(t_sketch),
             Self::Primitive => ids!(t_prim),
             Self::Image => ids!(t_image),
@@ -257,9 +283,10 @@ impl ToolbarDrawer {
 
     fn default_top(self) -> f64 {
         match self {
-            Self::Sketch => 0.0,
-            Self::Primitive => 33.0,
-            Self::Image => 66.0,
+            Self::Line => 0.0,
+            Self::Sketch => 33.0,
+            Self::Primitive => 99.0,
+            Self::Image => 132.0,
         }
     }
 }
@@ -305,6 +332,7 @@ enum SketchToolKind {
 }
 
 impl SketchToolKind {
+    #[cfg(test)]
     const ALL: [Self; 10] = [
         Self::Spline,
         Self::Polyline,
@@ -317,6 +345,29 @@ impl SketchToolKind {
         Self::Star,
         Self::Text,
     ];
+
+    const LINE_ALL: [Self; 2] = [Self::Polyline, Self::Spline];
+
+    const SHAPE_ALL: [Self; 7] = [
+        Self::Rect,
+        Self::Circle,
+        Self::Triangle,
+        Self::Polygon,
+        Self::Star,
+        Self::Arc,
+        Self::Spiral,
+    ];
+
+    fn is_line(self) -> bool {
+        matches!(self, Self::Polyline | Self::Spline)
+    }
+
+    fn is_shape(self) -> bool {
+        matches!(
+            self,
+            Self::Arc | Self::Spiral | Self::Rect | Self::Circle | Self::Triangle | Self::Polygon | Self::Star
+        )
+    }
 
     fn from_draft(d: &crate::tools::sketch::SketchDraft, remembered: Option<Self>) -> Self {
         if d.text_mode {
@@ -765,7 +816,7 @@ script_mod! {
                     clip_x: true
                     clip_y: false
                     margin: Inset{left: #(SUB_CARD_W)}
-                    sketch_sub := Float{
+                    line_sub := Float{
                         visible: false
                         width: #(SUB_CARD_W)
                         height: Fit
@@ -773,20 +824,23 @@ script_mod! {
                         padding: 3
                         spacing: 1
                         margin: Inset{left: #(SUB_CLOSED_X)}
-                        a11y: {label: "Sketch tools"}
+                        a11y: {label: "Line and spline tools"}
+                        FabTip{ text: #(format!("Polyline ({}): straight edges between the points (press again to cycle Polyline / Spline)", keymap::shortcut(Key::SketchPolyline)))
+                            sk_poly := Tool{ independent: true a11y: {label: "Polyline"} draw_icon +: { svg: crate_resource("self://resources/icons/polyline.svg") } }
+                        }
                         FabTip{ text: #(format!("Spline ({}): a smooth curve through the points (Ctrl+click a segment to insert a vertex)", keymap::shortcut(Key::SketchSpline)))
                             sk_spline := Tool{ independent: true a11y: {label: "Spline"} draw_icon +: { svg: crate_resource("self://resources/icons/sketch.svg") } }
                         }
-                        FabTip{ text: #(format!("Polyline ({}): straight edges between the points", keymap::shortcut(Key::SketchPolyline)))
-                            sk_poly := Tool{ independent: true a11y: {label: "Polyline"} draw_icon +: { svg: crate_resource("self://resources/icons/polyline.svg") } }
-                        }
-                        FabTip{ text: #(format!("Arc ({}): circular arc by 3 points, center-start-end, or tangent ({} cycles mode)", keymap::shortcut(Key::SketchArc), keymap::shortcut(Key::CycleCreationMode)))
-                            sk_arc := Tool{ independent: true a11y: {label: "Arc"} draw_icon +: { svg: crate_resource("self://resources/icons/shape_arc.svg") } }
-                        }
-                        FabTip{ text: #(format!("Spiral ({}): smooth Archimedean spiral curve; drag center to outer radius, edit turns & inner radius", keymap::shortcut(Key::SketchSpiral)))
-                            sk_spiral := Tool{ independent: true a11y: {label: "Spiral"} draw_icon +: { svg: crate_resource("self://resources/icons/shape_spiral.svg") } }
-                        }
-                        Sep{}
+                    }
+                    sketch_sub := Float{
+                        visible: false
+                        width: #(SUB_CARD_W)
+                        height: Fit
+                        flow: Down
+                        padding: 3
+                        spacing: 1
+                        margin: Inset{left: #(SUB_CLOSED_X) top: 33}
+                        a11y: {label: "2D Sketch shapes"}
                         // parametric shapes with selectable creation methods in the top sketch bar;
                         // their handles edit them afterwards
                         FabTip{ text: #(format!("Rectangle ({}): corner-to-corner, center-out, or 3-point rotated ({} cycles mode)", keymap::shortcut(Key::SketchRect), keymap::shortcut(Key::CycleCreationMode)))
@@ -805,8 +859,11 @@ script_mod! {
                             sk_star := Tool{ independent: true a11y: {label: "Star"} draw_icon +: { svg: crate_resource("self://resources/icons/shape_star.svg") } }
                         }
                         Sep{}
-                        FabTip{ text: #(format!("Text ({}): click on the bed or any 3D face to place vector text, or drag to size it", keymap::shortcut(Key::SketchText)))
-                            sk_text := Tool{ independent: true a11y: {label: "Text"} draw_icon +: { svg: crate_resource("self://resources/icons/shape_text.svg") } }
+                        FabTip{ text: #(format!("Arc ({}): circular arc by 3 points, center-start-end, or tangent ({} cycles mode)", keymap::shortcut(Key::SketchArc), keymap::shortcut(Key::CycleCreationMode)))
+                            sk_arc := Tool{ independent: true a11y: {label: "Arc"} draw_icon +: { svg: crate_resource("self://resources/icons/shape_arc.svg") } }
+                        }
+                        FabTip{ text: #(format!("Spiral ({}): smooth Archimedean spiral curve; drag center to outer radius, edit turns & inner radius", keymap::shortcut(Key::SketchSpiral)))
+                            sk_spiral := Tool{ independent: true a11y: {label: "Spiral"} draw_icon +: { svg: crate_resource("self://resources/icons/shape_spiral.svg") } }
                         }
                     }
                     prim_sub := Float{
@@ -816,7 +873,7 @@ script_mod! {
                         flow: Down
                         padding: 3
                         spacing: 1
-                        margin: Inset{left: #(SUB_CLOSED_X) top: 33}
+                        margin: Inset{left: #(SUB_CLOSED_X) top: 99}
                         a11y: {label: "3D Primitives"}
                         FabTip{ text: #(format!("Box ({}): corner-to-corner, center-out, or 3-point rotated ({} cycles mode)", keymap::shortcut(Key::PrimBox), keymap::shortcut(Key::CycleCreationMode)))
                             pr_box := Tool{ independent: true a11y: {label: "Box"} draw_icon +: { svg: crate_resource("self://resources/icons/prim_box.svg") } }
@@ -841,7 +898,7 @@ script_mod! {
                         flow: Down
                         padding: 3
                         spacing: 1
-                        margin: Inset{left: #(SUB_CLOSED_X) top: 66}
+                        margin: Inset{left: #(SUB_CLOSED_X) top: 132}
                         a11y: {label: "Image tools"}
                         FabTip{ text: "Colour picture…: turn an image into a multi-colour flat print on the plate"
                             img_colour := Tool{ independent: true a11y: {label: "Colour picture"} draw_icon +: { svg: crate_resource("self://resources/icons/palette.svg") } }
@@ -863,9 +920,17 @@ script_mod! {
                         height: Fit
                         flow: Down
                         spacing: 1
-                        // Sketch: opens a separate floating sub-toolbar with sketch objects; its icon shows the active option
-                        sketch_tip := FabTip{ text: "Sketch (Spline): click to pick a sketch object to draw"
-                            t_sketch := Tool{ independent: true a11y: {label: "Sketch"} draw_icon +: { svg: crate_resource("self://resources/icons/sketch.svg") } }
+                        // Polyline / Spline: top-level curve tool with a 2-option flyout for Polyline & Spline
+                        line_tip := FabTip{ text: #(format!("Polyline ({}): click to pick Polyline or Spline", keymap::shortcut(Key::SketchPolyline)))
+                            t_line := Tool{ independent: true a11y: {label: "Polyline / Spline"} draw_icon +: { svg: crate_resource("self://resources/icons/polyline.svg") } }
+                        }
+                        // 2D Shapes: opens a separate floating sub-toolbar with 2D shapes; its icon shows the active option
+                        sketch_tip := FabTip{ text: "Sketch (Rectangle): click to pick a 2D shape to draw"
+                            t_sketch := Tool{ independent: true a11y: {label: "Sketch"} draw_icon +: { svg: crate_resource("self://resources/icons/shape_rect.svg") } }
+                        }
+                        // Text: top-level vector text placement tool
+                        text_tip := FabTip{ text: #(format!("Text ({}): click on the bed or any 3D face to place vector text, or drag to size it", keymap::shortcut(Key::SketchText)))
+                            t_text := Tool{ independent: true a11y: {label: "Text"} draw_icon +: { svg: crate_resource("self://resources/icons/shape_text.svg") } }
                         }
                         // 3D Primitives: opens a separate floating sub-toolbar with 3D primitive shapes; its icon shows the active primitive
                         prim_tip := FabTip{ text: "3D Primitives (Box): click or drag in the viewport to create"
@@ -955,11 +1020,9 @@ script_mod! {
                         draw_bg +: { color: fab.color_editor }
                         side_body := View{
                             width: Fill height: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}} flow: Down
-                            side_bar := mod.widgets.FabEditorBar{
+                            side_bar := mod.widgets.FabCardBar{
                                 padding: Inset{left: 2 right: 2}
                                 spacing: 4
-                                draw_bg +: { line: 0.0 }
-                                rule +: { visible: false }
                                 side_tabs := View{
                                     width: Fit height: Fit flow: Right align: Align{y: 0.5}
                                     a11y: {role: "tab_list" label: "Sidebar view"}
@@ -1162,12 +1225,16 @@ script_mod! {
                         FabTip{ text: "Cut with a plane: a slab to move and turn; keeps the other side"
                             s_cut_plane := Tool{ a11y: {label: "Cut with plane"} draw_icon +: { svg: crate_resource("self://resources/icons/cut_plane.svg") } }
                         }
-                        VSep{}
-                        FabTip{ text: "Place on plate: sit the part's lowest point on the bed"
-                            s_place := Tool{ a11y: {label: "Place on plate"} draw_icon +: { svg: crate_resource("self://resources/icons/place_plate.svg") } }
-                        }
-                        FabTip{ text: #(format!("Lay flat: click a surface of the part, or of a test print's piece, to turn it face down onto the bed ({} cancels)", keymap::shortcut(Key::Cancel)))
-                            s_lay_flat := Tool{ independent: true a11y: {label: "Lay flat"} draw_icon +: { svg: crate_resource("self://resources/icons/lay_flat.svg") } }
+                        s_print_group := View{
+                            visible: false
+                            width: Fit height: Fit flow: Right align: Align{y: 0.5} spacing: 1
+                            VSep{}
+                            FabTip{ text: "Place on plate: sit the part's lowest point on the bed"
+                                s_place := Tool{ a11y: {label: "Place on plate"} draw_icon +: { svg: crate_resource("self://resources/icons/place_plate.svg") } }
+                            }
+                            FabTip{ text: #(format!("Lay flat: click a surface of the part, or of a test print's piece, to turn it face down onto the bed ({} cancels)", keymap::shortcut(Key::Cancel)))
+                                s_lay_flat := Tool{ independent: true a11y: {label: "Lay flat"} draw_icon +: { svg: crate_resource("self://resources/icons/lay_flat.svg") } }
+                            }
                         }
                     }
                     sculpt_bar := ToolRow{
@@ -1246,8 +1313,18 @@ script_mod! {
                         padding: Inset{left: 8 right: 8 top: 3 bottom: 3}
                         spacing: 2
                         a11y: {label: "Sketch"}
-                        sk_kind := mod.widgets.FabLabelSmall{ text: "Spline" margin: Inset{right: 4} draw_text +: { color: fab.color_text_dim } }
+                        sk_kind := mod.widgets.FabLabelSmall{ text: "Polyline" margin: Inset{right: 4} draw_text +: { color: fab.color_text_dim } }
                         VSep{}
+                        sk_line_mode := mod.widgets.FabButtonGroup{
+                            visible: false
+                            a11y: {role: "radio_group" label: "Line or spline mode"}
+                            FabTip{ text: #(format!("Polyline ({}): straight edges between the points", keymap::shortcut(Key::SketchPolyline)))
+                                sk_lm_poly := ModeIconTab{ a11y: {label: "Polyline"} draw_icon +: { svg: crate_resource("self://resources/icons/polyline.svg") } }
+                            }
+                            FabTip{ text: #(format!("Spline ({}): smooth curve through the points", keymap::shortcut(Key::SketchSpline)))
+                                sk_lm_spline := ModeIconTab{ a11y: {label: "Spline"} draw_icon +: { svg: crate_resource("self://resources/icons/sketch.svg") } }
+                            }
+                        }
                         sk_circle_mode := mod.widgets.FabButtonGroup{
                             visible: false
                             a11y: {role: "radio_group" label: "Circle creation method"}
@@ -1325,25 +1402,6 @@ script_mod! {
                                 }
                             }
                         }
-                        sk_text_group := View{
-                            visible: false
-                            width: Fit{max: FitBound.Rel{base: Base.Line factor: 1.0}} height: Fit flow: Flow.Right{wrap: true row_align: RowAlign.Center} wrap_spacing: 4 spacing: 4
-                            FabTip{ text: "Text to place on the bed or a 3D face"
-                                sk_text_input := mod.widgets.FabInput{ width: 120 height: theme.prop_row_height text: "Fab" empty_text: "Text..." a11y: {label: "Sketch text"} }
-                            }
-                            FabTip{ text: "Capital letter height (mm)"
-                                sk_text_size := mod.widgets.ValueInput{ width: 96 height: theme.prop_row_height label: "Size" a11y: {label: "Text size"} min: 2.0 max: 200.0 step: 1.0 precision: 1 suffix: " mm" }
-                            }
-                            mod.widgets.FabButtonGroup{
-                                a11y: {role: "radio_group" label: "Text typeface"}
-                                FabTip{ text: "Sans-serif typeface"
-                                    sk_font_sans := mod.widgets.FabSegmentTab{ text: "Sans" a11y: {label: "Sans"} }
-                                }
-                                FabTip{ text: "Monospace typeface"
-                                    sk_font_mono := mod.widgets.FabSegmentTab{ text: "Mono" a11y: {label: "Mono"} }
-                                }
-                            }
-                        }
                         VSep{}
                         sk_height_tip := FabTip{ text: "Height of the floor plane (mm) when freely orbited or viewing top-down, or depth offset when aligned to a vertical axis plane"
                             sk_height := mod.widgets.ValueInput{width: 120 height: theme.prop_row_height label: "Height" a11y: {label: "Sketch height"} min: -400.0 max: 400.0 step: 1.0 precision: 0 suffix: " mm"}
@@ -1351,6 +1409,59 @@ script_mod! {
                         sk_undo_sep := VSep{}
                         sk_undo_tip := FabTip{ text: #(format!("Take the last point back ({} or Backspace)", keymap::shortcut(Key::Undo)))
                             sk_undo := Tool{ independent: true a11y: {label: "Undo point"} draw_icon +: { svg: crate_resource("self://resources/icons/undo.svg") } }
+                        }
+                    }
+                    // Contextual Typography bar: shown when placing text, selecting 2D/3D text, or editing text inline.
+                    text_bar := ToolRow{
+                        visible: false
+                        padding: Inset{left: 8 right: 8 top: 3 bottom: 3}
+                        spacing: 4
+                        a11y: {label: "Typography"}
+                        FabTip{ text: "Font family (built-in and installed system fonts)"
+                            tx_font_btn := mod.widgets.FabDropdownButton{
+                                a11y: {label: "Font family"}
+                                tag: @fab_text_font
+                                owner: @fab_text_font
+                                label +: { text: "IBM Plex Sans" }
+                            }
+                        }
+                        FabTip{ text: "Font cut (weight and italic style)"
+                            tx_cut_btn := mod.widgets.FabDropdownButton{
+                                a11y: {label: "Font cut"}
+                                tag: @fab_text_cut
+                                owner: @fab_text_cut
+                                label +: { text: "Regular" }
+                            }
+                        }
+                        VSep{}
+                        FabTip{ text: "Capital letter height (mm)"
+                            tx_size := mod.widgets.ValueInput{ width: 94 height: theme.prop_row_height label: "Size" a11y: {label: "Text size"} min: 1.0 max: 500.0 step: 0.5 precision: 1 suffix: " mm" }
+                        }
+                        FabTip{ text: "Tracking / letter spacing (mm added between characters)"
+                            tx_tracking := mod.widgets.ValueInput{ width: 108 height: theme.prop_row_height label: "Track" a11y: {label: "Letter tracking"} min: -20.0 max: 100.0 step: 0.1 precision: 1 suffix: " mm" }
+                        }
+                        FabTip{ text: "Line height multiplier for multi-line text"
+                            tx_line_height := mod.widgets.ValueInput{ width: 98 height: theme.prop_row_height label: "Line" a11y: {label: "Line height"} min: 0.5 max: 4.0 step: 0.05 precision: 2 suffix: "×" }
+                        }
+                        VSep{}
+                        tx_align_group := mod.widgets.FabButtonGroup{
+                            a11y: {role: "radio_group" label: "Text alignment"}
+                            FabTip{ text: "Align left"
+                                tx_align_left := ModeIconTab{ a11y: {label: "Align left"} draw_icon +: { svg: crate_resource("self://resources/icons/align_left.svg") } }
+                            }
+                            FabTip{ text: "Align center"
+                                tx_align_center := ModeIconTab{ a11y: {label: "Align center"} draw_icon +: { svg: crate_resource("self://resources/icons/align_center.svg") } }
+                            }
+                            FabTip{ text: "Align right"
+                                tx_align_right := ModeIconTab{ a11y: {label: "Align right"} draw_icon +: { svg: crate_resource("self://resources/icons/align_right.svg") } }
+                            }
+                        }
+                        VSep{}
+                        FabTip{ text: "Optical kerning (uses the font's GPOS/kern pairs)"
+                            tx_kern := mod.widgets.FabSegmentTab{ independent: true padding: Inset{left: 6 right: 6 top: 0 bottom: 0} text: "AV" a11y: {label: "Optical kerning"} }
+                        }
+                        FabTip{ text: "All caps (uppercase transformation)"
+                            tx_caps := mod.widgets.FabSegmentTab{ independent: true padding: Inset{left: 6 right: 6 top: 0 bottom: 0} text: "AA" a11y: {label: "All caps"} }
                         }
                     }
                     // 3D Primitives contextual creation bar: Corner/Center/3-Point for Box,
@@ -1404,26 +1515,6 @@ script_mod! {
                         spacing: 4
                         a11y: {label: "Splines"}
                         spline_count := mod.widgets.FabLabelSmall{ text: "" margin: Inset{right: 4} draw_text +: { color: fab.color_text_dim } }
-                        sp_text_group := View{
-                            visible: false
-                            width: Fit{max: FitBound.Rel{base: Base.Line factor: 1.0}} height: Fit flow: Flow.Right{wrap: true row_align: RowAlign.Center} wrap_spacing: 4 spacing: 4
-                            FabTip{ text: "Edit the selected sketch text"
-                                sp_text_input := mod.widgets.FabInput{ width: 120 height: theme.prop_row_height text: "" empty_text: "Text..." a11y: {label: "Selected sketch text"} }
-                            }
-                            FabTip{ text: "Capital letter height (mm)"
-                                sp_text_size := mod.widgets.ValueInput{ width: 96 height: theme.prop_row_height label: "Size" a11y: {label: "Selected text size"} min: 2.0 max: 200.0 step: 1.0 precision: 1 suffix: " mm" }
-                            }
-                            mod.widgets.FabButtonGroup{
-                                a11y: {role: "radio_group" label: "Selected text typeface"}
-                                FabTip{ text: "Sans-serif typeface"
-                                    sp_font_sans := mod.widgets.FabSegmentTab{ text: "Sans" a11y: {label: "Sans"} }
-                                }
-                                FabTip{ text: "Monospace typeface"
-                                    sp_font_mono := mod.widgets.FabSegmentTab{ text: "Mono" a11y: {label: "Mono"} }
-                                }
-                            }
-                            VSep{}
-                        }
                         sp_close_group := View{
                             visible: false
                             width: Fit height: Fit flow: Right align: Align{y: 0.5} spacing: 4
@@ -2255,8 +2346,8 @@ script_mod! {
                             label +: { text: "Modify" }
                         }
                     }
-                    // the selected part down onto the bed
-                    FabTip{ text: "Drop to plate: sit the selected part on the bed"
+                    // the selected part down onto the bed (Print workflow only)
+                    drop_part_tip := FabTip{ visible: false text: "Drop to plate: sit the selected part on the bed"
                         drop_part := ViewButton{ a11y: {label: "Drop to plate"} draw_icon +: { svg: crate_resource("self://resources/icons/drop.svg") } }
                     }
                 }
@@ -2475,7 +2566,7 @@ script_mod! {
                 flow: Right
                 align: Align{y: 0.5}
                 spacing: 20
-                margin: Inset{top: 4}
+                margin: Inset{left: #(crate::ui::area_notch::TOOLBAR_MARGIN_X) top: 4}
                 padding: Inset{left: 10 right: 10 top: 3 bottom: 3}
                 // Each label sits right before its own slider, the value at the slider's end
                 View{
@@ -2528,7 +2619,7 @@ script_mod! {
             visible: false
             width: Fill height: Fill flow: Right
             align: Align{x: 1.0 y: 0.0}
-            padding: Inset{top: #(crate::ui::area_notch::TOOLBAR_H + 4.0) right: #(crate::ui::area_notch::TOOLBAR_END)}
+            padding: Inset{top: #(crate::ui::area_notch::TOOLBAR_H + 4.0) right: #(crate::ui::area_notch::TOOLBAR_MARGIN_X + crate::ui::area_notch::TOOLBAR_END)}
             options_card := Float{
                 width: 284 height: Fit flow: Down
                 padding: 6 spacing: 4
@@ -2923,6 +3014,76 @@ script_mod! {
                 notice := mod.widgets.FabLabelSmall{ visible: false width: Fill margin: Inset{left: 4 right: 4 top: 2} text: "" draw_text +: { color: fab.color_warning } }
             }
         }
+        // Searchable system font family dropdown anchored under text_bar.tx_font_btn.
+        font_flyout := View{
+            visible: false
+            width: Fill height: Fill flow: Overlay
+            font_card := Float{
+                width: 244 height: 312 flow: Down
+                padding: Inset{left: 6 right: 6 top: 6 bottom: 6}
+                spacing: 6
+                font_search := mod.widgets.FabInput{
+                    width: Fill height: theme.prop_row_height
+                    empty_text: "Search fonts..."
+                    a11y: {label: "Search fonts"}
+                }
+                font_empty := mod.widgets.FabLabelSmall{
+                    visible: false
+                    width: Fill height: Fit
+                    margin: Inset{left: 6 right: 6 top: 4}
+                    text: "No matching fonts"
+                    draw_text +: { color: fab.color_text_dim }
+                }
+                font_list := PortalList{
+                    width: Fill height: Fill flow: Down auto_tail: false drag_scrolling: false reuse_items: true
+                    FontRow := View{
+                        width: Fill height: 24 flow: Right align: Align{y: 0.5}
+                        padding: Inset{left: 6 right: 8 top: 0 bottom: 0}
+                        spacing: 6
+                        cursor: MouseCursor.Hand
+                        show_bg: true
+                        draw_bg +: {
+                            selected: instance(0.0)
+                            hover: instance(0.0)
+                            pixel: fn() {
+                                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, fab.radius)
+                                let bg = vec4(0.0, 0.0, 0.0, 0.0)
+                                    .mix(fab.color_button_hover, self.hover)
+                                    .mix(fab.color_selection_bg, self.selected)
+                                sdf.fill(bg)
+                                return sdf.result
+                            }
+                        }
+                        animator: Animator{
+                            hover: {
+                                default: @off
+                                off: AnimatorState{
+                                    from: {all: Forward {duration: fab.anim_fast}}
+                                    apply: { draw_bg: {hover: 0.0} }
+                                }
+                                on: AnimatorState{
+                                    from: {all: Snap}
+                                    apply: { draw_bg: {hover: 1.0} }
+                                }
+                            }
+                        }
+                        check_slot := View{
+                            width: 12 height: 12 align: Align{x: 0.5 y: 0.5}
+                            check := mod.widgets.FabIconSmall{
+                                visible: false
+                                icon_walk: Walk{width: 11 height: 11}
+                                draw_icon +: {
+                                    svg: crate_resource("self://resources/icons/check.svg")
+                                    color: fab.color_accent
+                                }
+                            }
+                        }
+                        name := mod.widgets.FabLabel{ width: Fill height: Fit }
+                    }
+                }
+            }
+        }
         // Beside the primary tool rail, still in the pane's top-left corner.
         pane_label := PaneLabel{ margin: Inset{left: #(PANE_LABEL_LEFT) top: 10} cursor: MouseCursor.Hand }
         // A job the person waits on (another plate on its way to the bed), over the view
@@ -2968,8 +3129,8 @@ struct StageDrawKeys {
     tools: Option<ToolBarsKey>,
     /// Visibility of the see-through row.
     see_row: Option<bool>,
-    /// Frame selected's and Drop's enabled states (a part picked; and the plate editable).
-    part_actions: Option<(bool, bool)>,
+    /// Frame selected's and Drop's states (a part picked, plate editable, print workflow).
+    part_actions: Option<(bool, bool, bool)>,
     /// The active-part lookup for the existing tool rail key.
     has_part: Option<((u64, u64, u64), bool)>,
     /// The layer and height lookups for the slice's layer label.
@@ -3101,15 +3262,17 @@ struct ToolBarsKey {
     /// Top tab toolbar's Auto-arrange indicator/toggle (shown only in Print Plate mode;
     /// `(auto_arranged_count, has_parts)`).
     auto_arrange_btn: Option<(usize, bool)>,
-    /// Edit shape: Lay flat's toggle.
-    lay_flat: Option<bool>,
+    /// Edit shape: `(lay_flat_active, show_print_plate_tools)`.
+    lay_flat: Option<(bool, bool)>,
     sculpt: Option<StrokeOp>,
     /// The sculpt bar's pitch (mm) and finish as shown.
     sculpt_style: Option<(f32, Option<[f32; 2]>)>,
     force: Option<ForceKind>,
     /// The sketch's row: active object type, corners, workplane mode, plane offset, modeling
-    /// flag, snap state, and text options.
+    /// flag, and snap state.
     sketch: Option<SketchBarKey>,
+    /// Contextual typography row for placing text, selected 2D/3D text, or inline 3D text editing.
+    text: Option<TextBarKey>,
     /// The 3D primitives contextual creation row.
     prim: Option<PrimBarKey>,
     /// The selected splines'/shapes'/regions'/segments'/text's row.
@@ -3151,9 +3314,20 @@ struct SketchBarKey {
     poly_mode: crate::tools::sketch::PolyMode,
     z: u64,
     modeling: bool,
-    text_size: u64,
-    text_mono: bool,
     is_floor: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TextBarKey {
+    family_hash: u64,
+    cut_hash: u64,
+    size: u64,
+    spacing: u64,
+    line_height: u64,
+    align: u8,
+    kerning: bool,
+    uppercase: bool,
+    cut_count: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3238,9 +3412,6 @@ struct SplineBarKey {
     slice_pick: bool,
     slice_ready: bool,
     sweep_pick: bool,
-    text_size: u64,
-    text_mono: bool,
-    text_hash: u64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -3338,16 +3509,22 @@ impl SubAnim {
 #[derive(Default)]
 struct SketchMenu {
     open: bool,
-    /// Which floating sub-toolbar (`Sketch`, `Primitive`, or `Image`) is currently open.
+    /// Which floating sub-toolbar (`Line`, `Sketch`, `Primitive`, or `Image`) is currently open.
     drawer: ToolbarDrawer,
-    /// Independent animation state for each of the 3 floating sub-toolbars so switching
+    /// Independent animation state for each of the 4 floating sub-toolbars so switching
     /// smoothly glides the outgoing card back behind the rail while the incoming card glides out.
-    anims: [SubAnim; 3],
+    anims: [SubAnim; 4],
     last: Option<f64>,
     frame: NextFrame,
     /// Last explicitly selected sketch object type (keeps Polygon distinct from Triangle at 3 sides).
     kind: Option<SketchToolKind>,
-    /// SVG currently shown on the vertical toolbar's Sketch button.
+    /// Last explicitly selected Polyline / Spline kind (shown on `t_line`).
+    line_kind: Option<SketchToolKind>,
+    /// Last explicitly selected 2D shape kind (shown on `t_sketch`).
+    shape_kind: Option<SketchToolKind>,
+    /// SVG currently shown on the vertical toolbar's Polyline / Spline button.
+    line_icon_svg: Option<&'static str>,
+    /// SVG currently shown on the vertical toolbar's Sketch (2D Shapes) button.
     icon_svg: Option<&'static str>,
     /// Last selected 3D primitive (remembered so the rail icon shows it).
     prim_kind: Option<PrimitiveKind>,
@@ -3363,18 +3540,27 @@ impl SketchMenu {
         SketchToolKind::from_draft(&d, self.kind)
     }
 
+    fn active_line_kind(&self) -> SketchToolKind {
+        self.line_kind.filter(|k| k.is_line()).unwrap_or(SketchToolKind::Polyline)
+    }
+
+    fn active_shape_kind(&self) -> SketchToolKind {
+        self.shape_kind.filter(|k| k.is_shape()).unwrap_or(SketchToolKind::Rect)
+    }
+
     fn active_prim(&self) -> PrimitiveKind {
         self.prim_kind.unwrap_or(PrimitiveKind::Box)
     }
 
     fn reset(&mut self, cx: &mut Cx, view: &View, clear_icon: bool) {
         self.open = false;
-        self.drawer = ToolbarDrawer::Sketch;
+        self.drawer = ToolbarDrawer::Line;
         self.prim_active = false;
-        self.anims = [SubAnim::default(); 3];
+        self.anims = [SubAnim::default(); 4];
         self.last = None;
         self.frame = NextFrame::default();
         if clear_icon {
+            self.line_icon_svg = None;
             self.icon_svg = None;
             self.prim_icon_svg = None;
         }
@@ -3383,9 +3569,15 @@ impl SketchMenu {
 
     fn sync_active_items(&self, cx: &mut Cx, view: &View, which: ToolbarDrawer) {
         match which {
+            ToolbarDrawer::Line => {
+                let kind = self.active_kind();
+                let line = if kind.is_line() { kind } else { self.active_line_kind() };
+                Self::sync_line_drawer_active(cx, view, line);
+            }
             ToolbarDrawer::Sketch => {
                 let kind = self.active_kind();
-                Self::sync_drawer_active(cx, view, kind);
+                let shape = if kind.is_shape() { kind } else { self.active_shape_kind() };
+                Self::sync_drawer_active(cx, view, shape);
             }
             ToolbarDrawer::Primitive => {
                 let kind = self.active_prim();
@@ -3472,7 +3664,7 @@ impl SketchMenu {
         let sub_host = left.view(cx, ids!(sub_host));
         let tools_rect = tools.area().rect(cx);
         let rail_w = if tools_rect.size.x > 10.0 { tools_rect.size.x } else { SUB_CARD_W };
-        let base_btn = tools.radio_button(cx, ids!(t_sketch)).area().rect(cx);
+        let base_btn = tools.radio_button(cx, ids!(t_line)).area().rect(cx);
         let has_layout = base_btn.size.y > 0.0;
         let any_shown = self.anims.iter().any(SubAnim::is_shown);
         sub_host.set_visible(cx, any_shown);
@@ -3503,9 +3695,16 @@ impl SketchMenu {
         left.redraw(cx);
     }
 
+    fn sync_line_drawer_active(cx: &mut Cx, view: &View, kind: SketchToolKind) {
+        let sub = view.view(cx, ids!(model_ui.left.sub_host.line_sub));
+        for item in SketchToolKind::LINE_ALL {
+            sub.radio_button(cx, item.button_id()).set_active(cx, item == kind, Animate::No);
+        }
+    }
+
     fn sync_drawer_active(cx: &mut Cx, view: &View, kind: SketchToolKind) {
         let sub = view.view(cx, ids!(model_ui.left.sub_host.sketch_sub));
-        for item in SketchToolKind::ALL {
+        for item in SketchToolKind::SHAPE_ALL {
             sub.radio_button(cx, item.button_id()).set_active(cx, item == kind, Animate::No);
         }
     }
@@ -3528,17 +3727,57 @@ impl SketchMenu {
 
     fn sync_icon(&mut self, cx: &mut Cx, view: &View, active: bool) {
         let kind = self.active_kind();
-        let svg = kind.svg();
-        if self.icon_svg != Some(svg) {
-            self.icon_svg = Some(svg);
-            let tv = view.view(cx, ids!(model_ui.left.tools));
-            let mut btn = tv.widget(cx, ids!(t_sketch));
-            script_apply_eval!(cx, btn, { draw_icon +: { svg: mod.res.crate_resource(#(svg)) } });
-            tv.radio_button(cx, ids!(t_sketch)).set_active(cx, active, Animate::No);
-            tv.tip(cx, ids!(sketch_tip)).set_text(&format!(
-                "Sketch ({}): click to pick a sketch object to draw",
-                kind.label()
+        if active {
+            if kind.is_line() {
+                self.line_kind = Some(kind);
+            } else if kind.is_shape() {
+                self.shape_kind = Some(kind);
+            }
+        }
+        let line_shown = self.active_line_kind();
+        let shape_shown = self.active_shape_kind();
+        let line_lit = (active && kind.is_line()) || (self.open && self.drawer == ToolbarDrawer::Line);
+        let shape_lit = (active && kind.is_shape()) || (self.open && self.drawer == ToolbarDrawer::Sketch);
+        let text_lit = active && kind == SketchToolKind::Text;
+        let tv = view.view(cx, ids!(model_ui.left.tools));
+        let mut changed = false;
+        let line_svg = line_shown.svg();
+        if self.line_icon_svg != Some(line_svg) {
+            self.line_icon_svg = Some(line_svg);
+            let mut btn = tv.widget(cx, ids!(t_line));
+            script_apply_eval!(cx, btn, { draw_icon +: { svg: mod.res.crate_resource(#(line_svg)) } });
+            let chord = if line_shown == SketchToolKind::Spline {
+                keymap::shortcut(Key::SketchSpline)
+            } else {
+                keymap::shortcut(Key::SketchPolyline)
+            };
+            tv.tip(cx, ids!(line_tip)).set_text(&format!(
+                "{} ({}): click to pick Polyline or Spline",
+                line_shown.label(),
+                chord
             ));
+            changed = true;
+        }
+        let shape_svg = shape_shown.svg();
+        if self.icon_svg != Some(shape_svg) {
+            self.icon_svg = Some(shape_svg);
+            let mut btn = tv.widget(cx, ids!(t_sketch));
+            script_apply_eval!(cx, btn, { draw_icon +: { svg: mod.res.crate_resource(#(shape_svg)) } });
+            tv.tip(cx, ids!(sketch_tip)).set_text(&format!(
+                "Sketch ({}): click to pick a 2D shape to draw",
+                shape_shown.label()
+            ));
+            changed = true;
+        }
+        let mut lit_changed = false;
+        for (id, lit) in [(ids!(t_line), line_lit), (ids!(t_sketch), shape_lit), (ids!(t_text), text_lit)] {
+            let rb = tv.radio_button(cx, id);
+            if rb.active(cx) != lit {
+                rb.set_active(cx, lit, Animate::No);
+                lit_changed = true;
+            }
+        }
+        if changed || lit_changed {
             tv.redraw(cx);
         }
     }
@@ -3618,6 +3857,24 @@ pub struct FabStage {
     /// View options' flyout is open.
     #[rust]
     options_open: bool,
+    /// Searchable font family flyout is open (anchored below `text_bar.tx_font_btn`).
+    #[rust]
+    font_flyout_open: bool,
+    /// Last screen anchor rect of `text_bar.tx_font_btn` when opening `font_flyout`.
+    #[rust]
+    font_flyout_anchor: Rect,
+    /// Live search query typed into `font_flyout.font_card.font_search`.
+    #[rust]
+    font_filter: String,
+    /// Filtered list of built-in + installed system font families shown in `font_list`.
+    #[rust]
+    font_filtered: Vec<String>,
+    /// Row indices drawn in `font_list` on the most recent pass (for click matching).
+    #[rust]
+    font_visible_rows: Vec<usize>,
+    /// Font cuts populated in the most recently opened `TEXT_CUT_MENU` popover.
+    #[rust]
+    text_cut_menu_items: Vec<makepad_csg_graph::font::SystemCut>,
     /// Currently expanded accordion section in View options (0 = Display & camera, 1 = Matcap,
     /// 2 = Slice), or `None` when all sections are folded.
     #[rust]
@@ -4147,7 +4404,7 @@ impl FabStage {
         set(cx, ids!(o_ortho), state.view.camera(pane).ortho, true);
         set(cx, ids!(o_xray), state.view.xray, true);
         set(cx, ids!(o_frame_all), false, true);
-        set(cx, ids!(o_frame_sel), false, active_part(state).is_some());
+        set(cx, ids!(o_frame_sel), false, state.selection_bounds().is_some());
         set(cx, ids!(o_colours), state.view.colours == fab_plate::ColourMode::Material, true);
         // Matcap selection section: sync active sphere swatch & custom sphere preview texture.
         for (path, matcap) in [
@@ -4377,9 +4634,46 @@ impl FabStage {
         }
     }
 
+    fn filter_fonts(query: &str) -> Vec<String> {
+        let all = makepad_csg_graph::font::available_families();
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return all;
+        }
+        let mut prefix = Vec::new();
+        let mut contains = Vec::new();
+        for fam in all {
+            let low = fam.to_ascii_lowercase();
+            if low.starts_with(&q) {
+                prefix.push(fam);
+            } else if low.contains(&q) {
+                contains.push(fam);
+            }
+        }
+        prefix.extend(contains);
+        prefix
+    }
+
+    fn close_font_flyout_with(cx: &mut Cx, view: &View, open: &mut bool) {
+        if !*open {
+            return;
+        }
+        *open = false;
+        let search = view.text_input(cx, ids!(font_flyout.font_card.font_search));
+        if cx.has_key_focus(search.area()) {
+            cx.set_key_focus(Area::Empty);
+        }
+        crate::tools::sync_creation_ime(cx);
+        cx.redraw_area(view.area());
+    }
+
+    fn close_font_flyout(&mut self, cx: &mut Cx) {
+        Self::close_font_flyout_with(cx, &self.view, &mut self.font_flyout_open);
+    }
+
     fn sync_escape_flags(&self) {
         let bit = 1u32.checked_shl(self.pane.0 as u32).unwrap_or(1);
-        let popup = self.options_open || (self.sketch_menu.open && self.sketch_menu.drawer == ToolbarDrawer::Image);
+        let popup = self.options_open || self.font_flyout_open || (self.sketch_menu.open && self.sketch_menu.drawer == ToolbarDrawer::Image);
         if popup {
             STAGE_POPUP_PANES.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
         } else {
@@ -4462,14 +4756,16 @@ impl FabStage {
                 items.push(MenuItem::new(live_id!(ctx_unproject_spline), "Unproject from 3D object"));
             }
         }
-        items.push(MenuItem::new(live_id!(ctx_drop), "Drop to plate").enabled_if(has));
+        if state.print_mode() {
+            items.push(MenuItem::new(live_id!(ctx_drop), "Drop to plate").enabled_if(has));
+        }
         items.extend(override_feature);
         items.push(settings);
         items.push(test_cube);
         items.extend(crate::ui::parts::part_menu(state, &Self::selected_objects(state), has));
         items.extend([
             MenuItem::sep(),
-            MenuItem::new(live_id!(ctx_frame_sel), "Frame selection").key(&keymap::shortcut(Key::FrameSelected)).enabled_if(has),
+            MenuItem::new(live_id!(ctx_frame_sel), "Frame selection").key(&keymap::shortcut(Key::FrameSelected)).enabled_if(has || state.selection_bounds().is_some()),
             MenuItem::new(live_id!(ctx_frame_all), "Frame plate").key(&keymap::shortcut(Key::FrameAll)),
             MenuItem::sep(),
         ]);
@@ -4916,7 +5212,14 @@ impl Widget for FabStage {
                         }
                         Event::MouseDown(e) if e.button.is_primary() && ai.hit_center_pill(e.abs, pie_centre, state) => {
                             e.handled.set(ai.area());
-                            ai.open_from_pie(cx, pie_centre, state);
+                            let entered_text = crate::tools::transform::pie_recently_opened()
+                                && !e.modifiers.shift
+                                && crate::tools::sketch::selected_or_active_text_key(state).is_some_and(|(k, from_3d)| {
+                                    crate::tools::sketch::begin_text_edit(cx, state, k, self.pane, from_3d)
+                                });
+                            if !entered_text {
+                                ai.open_from_pie(cx, pie_centre, state);
+                            }
                             close_pie = true;
                             ai_consumed = true;
                         }
@@ -4989,6 +5292,32 @@ impl Widget for FabStage {
                 self.options_open = false;
                 self.view.redraw(cx);
                 crate::ui::redraw(cx, &[ids!(area_nubs)]);
+                if was_esc {
+                    self.sync_escape_flags();
+                    return;
+                }
+            }
+        }
+        // Font family flyout closes on a press outside its card/button or on Escape.
+        if self.font_flyout_open {
+            let close = match event {
+                Event::MouseDown(e) => {
+                    let card = self.view.view(cx, ids!(font_flyout.font_card)).area().rect(cx);
+                    let button = self.view.widget(cx, ids!(model_ui.context.text_bar.tx_font_btn)).area().rect(cx);
+                    !card.contains(e.abs) && !button.contains(e.abs)
+                }
+                Event::KeyDown(k) => k.key_code == KeyCode::Escape,
+                _ => false,
+            };
+            if close {
+                let was_esc = matches!(event, Event::KeyDown(_));
+                if let Event::MouseDown(e) = event {
+                    let bar = self.view.view(cx, ids!(model_ui.context.text_bar)).area().rect(cx);
+                    if crate::tools::sketch::text_editing() && !bar.contains(e.abs) {
+                        e.handled.set(self.view.view(cx, ids!(font_flyout)).area());
+                    }
+                }
+                self.close_font_flyout(cx);
                 if was_esc {
                     self.sync_escape_flags();
                     return;
@@ -5103,6 +5432,16 @@ impl Widget for FabStage {
             if posing && vp_rect.contains(scroll.abs) {
                 pose.handle_event(cx, event, scope);
                 return;
+            }
+            let ff = self.view.view(cx, ids!(font_flyout));
+            if self.font_flyout_open && ff.visible() {
+                let card_rect = ff.view(cx, ids!(font_card)).area().rect(cx);
+                if card_rect.size.x > 0.0 && card_rect.contains(scroll.abs) {
+                    ff.handle_event(cx, event, scope);
+                    scroll.handled_x.set(true);
+                    scroll.handled_y.set(true);
+                    return;
+                }
             }
             let aside = self.view.view(cx, ids!(model_ui.analysis_side));
             if aside.visible() {
@@ -5619,7 +5958,7 @@ impl Widget for FabStage {
             self.draw_keys.tools = None;
             cx.redraw_area(v.area());
         }
-        if sb.radio_button(cx, ids!(s_lay_flat)).clicked(actions) {
+        if sb.radio_button(cx, ids!(s_lay_flat)).clicked(actions) && state.print_mode() {
             self.draw_keys.tools = None;
             cx.action(StageAction::LayFlat(!state.ui.lay_flat));
         }
@@ -5706,7 +6045,9 @@ impl Widget for FabStage {
                     cx.action(ShellAction::SetTool(Tool::Primitive(kind)));
                     self.sketch_menu.prim_active = true;
                 }
+                tv.radio_button(cx, ids!(t_line)).set_active(cx, false, Animate::No);
                 tv.radio_button(cx, ids!(t_sketch)).set_active(cx, false, Animate::No);
+                tv.radio_button(cx, ids!(t_text)).set_active(cx, false, Animate::No);
                 self.sketch_menu.open_drawer(cx, v, ToolbarDrawer::Primitive);
                 tv.radio_button(cx, ids!(t_prim)).set_active(cx, true, Animate::No);
             } else if !self.sketch_menu.open || self.sketch_menu.drawer != ToolbarDrawer::Primitive {
@@ -5725,7 +6066,9 @@ impl Widget for FabStage {
         if tv.radio_button(cx, ids!(t_image)).clicked(actions) {
             if matches!(state.tool, Tool::Sketch | Tool::Primitive(_)) {
                 cx.action(ShellAction::SetTool(Tool::Select));
+                tv.radio_button(cx, ids!(t_line)).set_active(cx, false, Animate::No);
                 tv.radio_button(cx, ids!(t_sketch)).set_active(cx, false, Animate::No);
+                tv.radio_button(cx, ids!(t_text)).set_active(cx, false, Animate::No);
                 tv.radio_button(cx, ids!(t_prim)).set_active(cx, false, Animate::No);
             }
             self.sketch_menu.prim_active = false;
@@ -5737,40 +6080,113 @@ impl Widget for FabStage {
             self.draw_keys.tools = None;
             cx.redraw_area(v.area());
         }
-        if tv.radio_button(cx, ids!(t_sketch)).clicked(actions) {
+        if tv.radio_button(cx, ids!(t_line)).clicked(actions) {
             self.sketch_menu.prim_active = false;
             tv.radio_button(cx, ids!(t_prim)).set_active(cx, false, Animate::No);
-            if state.tool != Tool::Sketch {
-                cx.action(ShellAction::SetTool(Tool::Sketch));
-                self.sketch_menu.open_drawer(cx, v, ToolbarDrawer::Sketch);
-                tv.radio_button(cx, ids!(t_sketch)).set_active(cx, true, Animate::No);
-            } else if !self.sketch_menu.open || self.sketch_menu.drawer != ToolbarDrawer::Sketch {
-                self.sketch_menu.open_drawer(cx, v, ToolbarDrawer::Sketch);
-                tv.radio_button(cx, ids!(t_sketch)).set_active(cx, true, Animate::No);
+            let in_line = state.tool == Tool::Sketch && self.sketch_menu.active_kind().is_line();
+            if !in_line {
+                let kind = self.sketch_menu.active_line_kind();
+                let prev = self.sketch_menu.kind;
+                crate::tools::sketch::edit(cx, |d| kind.apply_to_draft(d, prev));
+                self.sketch_menu.kind = Some(kind);
+                self.sketch_menu.line_kind = Some(kind);
+                if state.tool != Tool::Sketch {
+                    cx.action(ShellAction::SetTool(Tool::Sketch));
+                }
+                self.sketch_menu.open_drawer(cx, v, ToolbarDrawer::Line);
+                self.sketch_menu.sync_icon(cx, v, true);
+            } else if !self.sketch_menu.open || self.sketch_menu.drawer != ToolbarDrawer::Line {
+                self.sketch_menu.open_drawer(cx, v, ToolbarDrawer::Line);
+                self.sketch_menu.sync_icon(cx, v, true);
             } else {
                 self.sketch_menu.set_open(cx, v, false);
                 cx.action(ShellAction::SetTool(Tool::Select));
-                tv.radio_button(cx, ids!(t_sketch)).set_active(cx, false, Animate::No);
+                self.sketch_menu.sync_icon(cx, v, false);
             }
             self.draw_keys.tools = None;
             cx.redraw_area(v.area());
         }
-        // Separate floating sub-toolbars (Sketch, 3D Primitives, Images) to the right of `tools`:
+        if tv.radio_button(cx, ids!(t_sketch)).clicked(actions) {
+            self.sketch_menu.prim_active = false;
+            tv.radio_button(cx, ids!(t_prim)).set_active(cx, false, Animate::No);
+            let in_shape = state.tool == Tool::Sketch && self.sketch_menu.active_kind().is_shape();
+            if !in_shape {
+                let kind = self.sketch_menu.active_shape_kind();
+                let prev = self.sketch_menu.kind;
+                crate::tools::sketch::edit(cx, |d| kind.apply_to_draft(d, prev));
+                self.sketch_menu.kind = Some(kind);
+                self.sketch_menu.shape_kind = Some(kind);
+                if state.tool != Tool::Sketch {
+                    cx.action(ShellAction::SetTool(Tool::Sketch));
+                }
+                self.sketch_menu.open_drawer(cx, v, ToolbarDrawer::Sketch);
+                self.sketch_menu.sync_icon(cx, v, true);
+            } else if !self.sketch_menu.open || self.sketch_menu.drawer != ToolbarDrawer::Sketch {
+                self.sketch_menu.open_drawer(cx, v, ToolbarDrawer::Sketch);
+                self.sketch_menu.sync_icon(cx, v, true);
+            } else {
+                self.sketch_menu.set_open(cx, v, false);
+                cx.action(ShellAction::SetTool(Tool::Select));
+                self.sketch_menu.sync_icon(cx, v, false);
+            }
+            self.draw_keys.tools = None;
+            cx.redraw_area(v.area());
+        }
+        if tv.radio_button(cx, ids!(t_text)).clicked(actions) {
+            self.sketch_menu.prim_active = false;
+            tv.radio_button(cx, ids!(t_prim)).set_active(cx, false, Animate::No);
+            self.sketch_menu.set_open(cx, v, false);
+            let in_text = state.tool == Tool::Sketch && self.sketch_menu.active_kind() == SketchToolKind::Text;
+            if !in_text {
+                let prev = self.sketch_menu.kind;
+                crate::tools::sketch::edit(cx, |d| SketchToolKind::Text.apply_to_draft(d, prev));
+                self.sketch_menu.kind = Some(SketchToolKind::Text);
+                if state.tool != Tool::Sketch {
+                    cx.action(ShellAction::SetTool(Tool::Sketch));
+                }
+                self.sketch_menu.sync_icon(cx, v, true);
+            } else {
+                cx.action(ShellAction::SetTool(Tool::Select));
+                self.sketch_menu.sync_icon(cx, v, false);
+            }
+            self.draw_keys.tools = None;
+            cx.redraw_area(v.area());
+        }
+        // Separate floating sub-toolbars (Line/Spline, 2D Shapes, 3D Primitives, Images) to the right of `tools`:
         // picking an item arms its tool, updates the rail button icon, and smoothly slides closed.
         let sub_host = v.view(cx, ids!(model_ui.left.sub_host));
+        let line_sub = sub_host.view(cx, ids!(line_sub));
+        for kind in SketchToolKind::LINE_ALL {
+            if line_sub.radio_button(cx, kind.button_id()).clicked(actions) {
+                let prev = self.sketch_menu.kind;
+                crate::tools::sketch::edit(cx, |d| kind.apply_to_draft(d, prev));
+                self.sketch_menu.kind = Some(kind);
+                self.sketch_menu.line_kind = Some(kind);
+                self.sketch_menu.prim_active = false;
+                if state.tool != Tool::Sketch {
+                    cx.action(ShellAction::SetTool(Tool::Sketch));
+                }
+                SketchMenu::sync_line_drawer_active(cx, v, kind);
+                self.sketch_menu.set_open(cx, v, false);
+                self.sketch_menu.sync_icon(cx, v, true);
+                self.draw_keys.tools = None;
+                cx.redraw_area(v.area());
+            }
+        }
         let sketch_sub = sub_host.view(cx, ids!(sketch_sub));
-        for kind in SketchToolKind::ALL {
+        for kind in SketchToolKind::SHAPE_ALL {
             if sketch_sub.radio_button(cx, kind.button_id()).clicked(actions) {
                 let prev = self.sketch_menu.kind;
                 crate::tools::sketch::edit(cx, |d| kind.apply_to_draft(d, prev));
                 self.sketch_menu.kind = Some(kind);
+                self.sketch_menu.shape_kind = Some(kind);
                 self.sketch_menu.prim_active = false;
                 if state.tool != Tool::Sketch {
                     cx.action(ShellAction::SetTool(Tool::Sketch));
                 }
                 SketchMenu::sync_drawer_active(cx, v, kind);
-                self.sketch_menu.sync_icon(cx, v, true);
                 self.sketch_menu.set_open(cx, v, false);
+                self.sketch_menu.sync_icon(cx, v, true);
                 self.draw_keys.tools = None;
                 cx.redraw_area(v.area());
             }
@@ -5847,6 +6263,20 @@ impl Widget for FabStage {
         }
         // Contextual horizontal toolbar for the currently active sketch object type.
         let sk = v.widget(cx, ids!(model_ui.context.sketch_bar));
+        for (id, kind) in [
+            (ids!(sk_lm_poly), SketchToolKind::Polyline),
+            (ids!(sk_lm_spline), SketchToolKind::Spline),
+        ] {
+            if sk.radio_button(cx, id).clicked(actions) {
+                let prev = self.sketch_menu.kind;
+                crate::tools::sketch::edit(cx, |d| kind.apply_to_draft(d, prev));
+                self.sketch_menu.kind = Some(kind);
+                self.sketch_menu.line_kind = Some(kind);
+                self.sketch_menu.sync_icon(cx, v, state.tool == Tool::Sketch);
+                self.draw_keys.tools = None;
+                cx.redraw_area(v.area());
+            }
+        }
         for (id, mode) in [
             (ids!(sk_cm_center), crate::tools::sketch::CircleMode::Center),
             (ids!(sk_cm_2pt), crate::tools::sketch::CircleMode::TwoPoint),
@@ -5990,43 +6420,6 @@ impl Widget for FabStage {
             crate::tools::sketch::edit(cx, |d| d.z = z);
             self.draw_keys.tools = None;
         }
-        // Sketch Text options in the top sketch_bar (also live-edits any selected text sketch).
-        let apply_selected_text = |cx: &mut Cx, state: &AppState, edit_fn: &dyn Fn(&mut SketchText)| {
-            let mut by: Vec<(String, Vec<SketchSpline>)> = Vec::new();
-            for s in crate::tools::sketch::selected(state) {
-                let Some(mut txt) = s.text.clone() else { continue };
-                edit_fn(&mut txt);
-                let after = crate::tools::sketch::text_spline(s, txt);
-                match by.iter_mut().find(|(i, _)| *i == s.instance) {
-                    Some((_, list)) => list.push(after),
-                    None => by.push((s.instance.clone(), vec![after])),
-                }
-            }
-            for (instance, splines) in by {
-                cx.action(PartAction::SketchSet { instance, splines });
-            }
-        };
-        if let Some(txt) = sk.text_input(cx, ids!(sk_text_input)).changed(actions) {
-            crate::tools::sketch::edit(cx, |d| d.text_value = txt.clone());
-            apply_selected_text(cx, state, &|t| t.text = txt.clone());
-            self.draw_keys.tools = None;
-        }
-        if let Some(sz) = sk.value_input(cx, ids!(sk_text_size)).ended(actions).filter(|v| v.is_finite() && *v >= 2.0) {
-            let sz = sz.clamp(2.0, 200.0);
-            crate::tools::sketch::edit(cx, |d| d.text_size = sz);
-            apply_selected_text(cx, state, &|t| t.size = sz);
-            self.draw_keys.tools = None;
-        }
-        if sk.radio_button(cx, ids!(sk_font_sans)).clicked(actions) {
-            crate::tools::sketch::edit(cx, |d| d.text_mono = false);
-            apply_selected_text(cx, state, &|t| t.mono = false);
-            self.draw_keys.tools = None;
-        }
-        if sk.radio_button(cx, ids!(sk_font_mono)).clicked(actions) {
-            crate::tools::sketch::edit(cx, |d| d.text_mono = true);
-            apply_selected_text(cx, state, &|t| t.mono = true);
-            self.draw_keys.tools = None;
-        }
         let undo_btn = sk.radio_button(cx, ids!(sk_undo));
         if undo_btn.clicked(actions) {
             undo_btn.set_active(cx, false, Animate::No);
@@ -6034,29 +6427,161 @@ impl Widget for FabStage {
                 crate::tools::sketch::undo_draft_step(d);
             });
         }
+        // Unified contextual Typography bar (text placement, selected 2D/3D text, and inline 3D editing).
+        if let Some(anchor) = dropdown_clicked(actions, TEXT_FONT_MENU) {
+            if self.font_flyout_open {
+                Self::close_font_flyout_with(cx, v, &mut self.font_flyout_open);
+            } else {
+                self.font_flyout_open = true;
+                self.font_flyout_anchor = anchor;
+                self.font_filter.clear();
+                self.font_filtered = Self::filter_fonts("");
+                let search = v.text_input(cx, ids!(font_flyout.font_card.font_search));
+                search.set_text(cx, "");
+                let list = v.portal_list(cx, ids!(font_flyout.font_card.font_list));
+                let active_fam = crate::tools::sketch::contextual_text(state)
+                    .map(|(t, _)| t.display_family().to_string())
+                    .unwrap_or_default();
+                let start_idx = self.font_filtered.iter()
+                    .position(|f| f.eq_ignore_ascii_case(&active_fam))
+                    .map_or(0, |i| i.saturating_sub(2));
+                list.set_first_id_and_scroll(start_idx, 0.0);
+                cx.set_key_focus(search.area());
+                cx.redraw_area(v.area());
+            }
+        }
+        if self.font_flyout_open {
+            let search = v.text_input(cx, ids!(font_flyout.font_card.font_search));
+            if let Some(q) = search.changed(actions) {
+                self.font_filter = q;
+                self.font_filtered = Self::filter_fonts(&self.font_filter);
+                v.portal_list(cx, ids!(font_flyout.font_card.font_list)).set_first_id_and_scroll(0, 0.0);
+                v.view(cx, ids!(font_flyout)).redraw(cx);
+            }
+            if search.returned(actions).is_some() {
+                if let Some(fam) = self.font_filtered.first().cloned() {
+                    crate::tools::sketch::apply_contextual_text(cx, state, false, |t| t.set_font_family(&fam));
+                    self.draw_keys.tools = None;
+                }
+                Self::close_font_flyout_with(cx, v, &mut self.font_flyout_open);
+            } else if search.escaped(actions) {
+                Self::close_font_flyout_with(cx, v, &mut self.font_flyout_open);
+            } else {
+                let list = v.portal_list(cx, ids!(font_flyout.font_card.font_list));
+                let mut picked_fam: Option<String> = None;
+                for &row_idx in &self.font_visible_rows {
+                    if let Some((_, item)) = list.get_item(row_idx) {
+                        if item.as_view().finger_up(actions).is_some_and(|e| {
+                            e.is_over && !e.cancelled && !e.is_sweep && e.device.mouse_button().is_none_or(|b| b.is_primary())
+                        }) {
+                            picked_fam = self.font_filtered.get(row_idx).cloned();
+                            break;
+                        }
+                    }
+                }
+                if let Some(fam) = picked_fam {
+                    crate::tools::sketch::apply_contextual_text(cx, state, false, |t| t.set_font_family(&fam));
+                    self.draw_keys.tools = None;
+                    Self::close_font_flyout_with(cx, v, &mut self.font_flyout_open);
+                }
+            }
+        }
+        if let Some(anchor) = dropdown_clicked(actions, TEXT_CUT_MENU) {
+            Self::close_font_flyout_with(cx, v, &mut self.font_flyout_open);
+            if let Some((txt, _)) = crate::tools::sketch::contextual_text(state) {
+                let fam = txt.display_family();
+                let active_cut = txt.display_cut();
+                let cuts = makepad_csg_graph::font::family_cuts(&fam);
+                let items: Vec<MenuItem> = cuts.iter().enumerate().map(|(i, cut)| {
+                    let id = LiveId::from_str(&format!("tx_cut_{i}"));
+                    MenuItem::new(id, &cut.style).radio(cut.style.eq_ignore_ascii_case(&active_cut))
+                }).collect();
+                self.text_cut_menu_items = cuts;
+                open_menu(cx, TEXT_CUT_MENU, items, anchor, MenuPlace::Below);
+            }
+        }
+        if let Some(picked) = menu_picked(actions, TEXT_CUT_MENU) {
+            for (i, cut) in self.text_cut_menu_items.iter().enumerate() {
+                if picked == LiveId::from_str(&format!("tx_cut_{i}")) {
+                    let cut_clone = cut.clone();
+                    crate::tools::sketch::apply_contextual_text(cx, state, false, |t| t.set_cut(&cut_clone));
+                    self.draw_keys.tools = None;
+                    if crate::tools::sketch::text_editing() {
+                        crate::tools::sync_creation_ime(cx);
+                    }
+                    break;
+                }
+            }
+        }
+        let tb = v.widget(cx, ids!(model_ui.context.text_bar));
+        if let Some(sz) = tb.value_input(cx, ids!(tx_size)).ended(actions).filter(|v| v.is_finite() && *v >= 1.0) {
+            let sz = sz.clamp(1.0, 500.0);
+            crate::tools::sketch::apply_contextual_text(cx, state, false, |t| t.size = sz);
+            if crate::tools::sketch::text_editing() {
+                cx.set_key_focus(Area::Empty);
+                crate::tools::sync_creation_ime(cx);
+            }
+            self.draw_keys.tools = None;
+        } else if let Some(sz) = tb.value_input(cx, ids!(tx_size)).changed(actions).filter(|v| v.is_finite() && *v >= 1.0) {
+            let sz = sz.clamp(1.0, 500.0);
+            crate::tools::sketch::apply_contextual_text(cx, state, true, |t| t.size = sz);
+            self.draw_keys.tools = None;
+        }
+        if let Some(sp_val) = tb.value_input(cx, ids!(tx_tracking)).ended(actions).filter(|v| v.is_finite()) {
+            let sp_val = sp_val.clamp(-20.0, 100.0);
+            crate::tools::sketch::apply_contextual_text(cx, state, false, |t| t.spacing = sp_val);
+            if crate::tools::sketch::text_editing() {
+                cx.set_key_focus(Area::Empty);
+                crate::tools::sync_creation_ime(cx);
+            }
+            self.draw_keys.tools = None;
+        } else if let Some(sp_val) = tb.value_input(cx, ids!(tx_tracking)).changed(actions).filter(|v| v.is_finite()) {
+            let sp_val = sp_val.clamp(-20.0, 100.0);
+            crate::tools::sketch::apply_contextual_text(cx, state, true, |t| t.spacing = sp_val);
+            self.draw_keys.tools = None;
+        }
+        if let Some(lh) = tb.value_input(cx, ids!(tx_line_height)).ended(actions).filter(|v| v.is_finite() && *v >= 0.4) {
+            let lh = lh.clamp(0.4, 6.0);
+            crate::tools::sketch::apply_contextual_text(cx, state, false, |t| t.line_height = lh);
+            if crate::tools::sketch::text_editing() {
+                cx.set_key_focus(Area::Empty);
+                crate::tools::sync_creation_ime(cx);
+            }
+            self.draw_keys.tools = None;
+        } else if let Some(lh) = tb.value_input(cx, ids!(tx_line_height)).changed(actions).filter(|v| v.is_finite() && *v >= 0.4) {
+            let lh = lh.clamp(0.4, 6.0);
+            crate::tools::sketch::apply_contextual_text(cx, state, true, |t| t.line_height = lh);
+            self.draw_keys.tools = None;
+        }
+        for (id, align) in [
+            (ids!(tx_align_left), 0u8),
+            (ids!(tx_align_center), 1u8),
+            (ids!(tx_align_right), 2u8),
+        ] {
+            if tb.radio_button(cx, id).clicked(actions) {
+                crate::tools::sketch::apply_contextual_text(cx, state, false, |t| t.set_align(align));
+                if crate::tools::sketch::text_editing() {
+                    crate::tools::sync_creation_ime(cx);
+                }
+                self.draw_keys.tools = None;
+            }
+        }
+        if tb.radio_button(cx, ids!(tx_kern)).clicked(actions) {
+            crate::tools::sketch::apply_contextual_text(cx, state, false, |t| t.kerning = !t.kerning);
+            if crate::tools::sketch::text_editing() {
+                crate::tools::sync_creation_ime(cx);
+            }
+            self.draw_keys.tools = None;
+        }
+        if tb.radio_button(cx, ids!(tx_caps)).clicked(actions) {
+            crate::tools::sketch::apply_contextual_text(cx, state, false, |t| t.uppercase = !t.uppercase);
+            if crate::tools::sketch::text_editing() {
+                crate::tools::sync_creation_ime(cx);
+            }
+            self.draw_keys.tools = None;
+        }
         // the selected splines' row: the solids made of them (of one sketch: the first's)
         let sp = v.widget(cx, ids!(model_ui.context.spline_bar));
-        if let Some(txt) = sp.text_input(cx, ids!(sp_text_input)).changed(actions) {
-            crate::tools::sketch::edit(cx, |d| d.text_value = txt.clone());
-            apply_selected_text(cx, state, &|t| t.text = txt.clone());
-            self.draw_keys.tools = None;
-        }
-        if let Some(sz) = sp.value_input(cx, ids!(sp_text_size)).ended(actions).filter(|v| v.is_finite() && *v >= 2.0) {
-            let sz = sz.clamp(2.0, 200.0);
-            crate::tools::sketch::edit(cx, |d| d.text_size = sz);
-            apply_selected_text(cx, state, &|t| t.size = sz);
-            self.draw_keys.tools = None;
-        }
-        if sp.radio_button(cx, ids!(sp_font_sans)).clicked(actions) {
-            crate::tools::sketch::edit(cx, |d| d.text_mono = false);
-            apply_selected_text(cx, state, &|t| t.mono = false);
-            self.draw_keys.tools = None;
-        }
-        if sp.radio_button(cx, ids!(sp_font_mono)).clicked(actions) {
-            crate::tools::sketch::edit(cx, |d| d.text_mono = true);
-            apply_selected_text(cx, state, &|t| t.mono = true);
-            self.draw_keys.tools = None;
-        }
         if let Some(h) = sp.value_input(cx, ids!(sp_height)).ended(actions).filter(|h| h.is_finite() && h.abs() >= 0.1) {
             self.extrude_h = h;
         }
@@ -7638,6 +8163,35 @@ impl Widget for FabStage {
             if open {
                 Self::sync_options(cx, &self.view, self.pane, state, &mut self.matcap_preview, &mut self.options_section, &mut self.options_accordion_init, &mut self.options_product_mode);
             }
+            // Searchable system font flyout anchored below text_bar's font dropdown.
+            let has_text_ctx = design && !crate::tools::array::active() && crate::tools::sketch::contextual_text(state).is_some();
+            if !has_text_ctx && self.font_flyout_open {
+                self.font_flyout_open = false;
+            }
+            let font_open = self.font_flyout_open && has_text_ctx;
+            let font_flyout = v.view(cx, ids!(font_flyout));
+            if font_flyout.visible() != font_open {
+                font_flyout.set_visible(cx, font_open);
+            }
+            if let Some(mut fb) = v.widget(cx, ids!(model_ui.context.text_bar.tx_font_btn)).borrow_mut::<crate::ui::dropdown::FabDropdownButton>() {
+                fb.set_open(cx, font_open);
+            }
+            if font_open {
+                let btn_rect = v.widget(cx, ids!(model_ui.context.text_bar.tx_font_btn)).area().rect(cx);
+                let stage_rect = v.area().rect(cx);
+                let anchor = if btn_rect.size.x > 1.0 && btn_rect.size.y > 1.0 { btn_rect } else { self.font_flyout_anchor };
+                let card_w = 244.0_f64;
+                let card_h = 312.0_f64;
+                let max_left = (stage_rect.size.x - card_w - 8.0).max(8.0);
+                let max_top = (stage_rect.size.y - card_h - 8.0).max(8.0);
+                let left = (anchor.pos.x - stage_rect.pos.x).clamp(8.0, max_left);
+                let top = (anchor.pos.y + anchor.size.y + 4.0 - stage_rect.pos.y).clamp(8.0, max_top);
+                if let Some(mut card) = v.view(cx, ids!(font_flyout.font_card)).borrow_mut() {
+                    card.walk.margin.left = left;
+                    card.walk.margin.top = top;
+                }
+                v.widget(cx, ids!(font_flyout.font_card.font_empty)).set_visible(cx, self.font_filtered.is_empty());
+            }
             // Filament colours' toggle and the notice beside it.
             let colours = state.view.colours;
             let key = (colours, state.colour_notice_tools(), p.target_printer().is_some(), state.view.missing_spool_colours, slice, held, p.play.color, p.finish);
@@ -7653,10 +8207,12 @@ impl Widget for FabStage {
             // Drop and Frame selected act on the selected part: off without one (Drop also while
             // the slice holds the plate)
             let picked = active_part(state).is_some();
-            let part_actions = (picked, picked && !state.slice_blocks_edits());
+            let in_print = state.print_mode();
+            let part_actions = (picked, picked && !state.slice_blocks_edits(), in_print);
             if self.draw_keys.part_actions != Some(part_actions) {
                 self.draw_keys.part_actions = Some(part_actions);
-                v.button(cx, ids!(render_row.drop_part)).set_enabled(cx, part_actions.1);
+                v.widget(cx, ids!(render_row.modes_row.create_card.drop_part_tip)).set_visible(cx, in_print);
+                v.button(cx, ids!(render_row.drop_part)).set_enabled(cx, part_actions.1 && in_print);
             }
             let selection = (state.plate.revision, state.scene_revision, state.scene_state.revision);
             let has_part = match self.draw_keys.has_part {
@@ -7705,11 +8261,11 @@ impl Widget for FabStage {
                 }).flatten(),
                 auto_arrange_btn: (design && !modeling && looks)
                     .then_some((state.plate.auto_arranged, !state.plate.parts.is_empty())),
-                lay_flat: (gizmo == Some(GizmoMode::Shape)).then_some(state.ui.lay_flat),
+                lay_flat: (gizmo == Some(GizmoMode::Shape)).then_some((state.ui.lay_flat, state.print_mode())),
                 sculpt: sculpt_on.then(|| crate::tools::sculpt::operation(state)),
                 sculpt_style: sculpt_on.then(|| (crate::tools::sculpt::shown_pitch(state), state.ui.sculpt_finish)),
                 force: (gizmo == Some(GizmoMode::Force) && mode == RenderMode::Force).then_some(state.ui.force_kind),
-                sketch: (design && state.tool == Tool::Sketch).then(|| {
+                sketch: (design && state.tool == Tool::Sketch && !crate::tools::sketch::text_editing()).then(|| {
                     let d = crate::tools::sketch::draft();
                     let kind = SketchToolKind::from_draft(&d, self.sketch_menu.kind);
                     SketchBarKey {
@@ -7724,11 +8280,32 @@ impl Widget for FabStage {
                         poly_mode: crate::tools::sketch::effective_poly_mode(&d),
                         z: d.z.to_bits(),
                         modeling,
-                        text_size: d.text_size.to_bits(),
-                        text_mono: d.text_mono,
                         is_floor: crate::tools::sketch::is_floor_view(state, self.pane),
                     }
                 }),
+                text: (design && !crate::tools::array::active()).then(|| {
+                    crate::tools::sketch::contextual_text(state).map(|(t, _)| {
+                        use std::hash::{DefaultHasher, Hash, Hasher};
+                        let fam = t.display_family();
+                        let cut = t.display_cut();
+                        let mut fh = DefaultHasher::new();
+                        fam.hash(&mut fh);
+                        let mut ch = DefaultHasher::new();
+                        cut.hash(&mut ch);
+                        let cut_count = makepad_csg_graph::font::family_cuts(&fam).len();
+                        TextBarKey {
+                            family_hash: fh.finish(),
+                            cut_hash: ch.finish(),
+                            size: t.size.to_bits(),
+                            spacing: t.spacing.to_bits(),
+                            line_height: t.line_height.to_bits(),
+                            align: t.align,
+                            kerning: t.kerning,
+                            uppercase: t.uppercase,
+                            cut_count,
+                        }
+                    })
+                }).flatten(),
                 prim: (design && matches!(state.tool, Tool::Primitive(_))).then(|| {
                     let Tool::Primitive(kind) = state.tool else { unreachable!() };
                     let pd = crate::tools::primitive::draft();
@@ -7739,7 +8316,7 @@ impl Widget for FabStage {
                         can_undo: !pd.base_points.is_empty() || pd.secondary.is_some(),
                     }
                 }),
-                splines: if design && !crate::tools::array::active() && crate::tools::sketch::editing(state) {
+                splines: if design && !crate::tools::array::active() && !crate::tools::sketch::text_editing() && crate::tools::sketch::editing(state) {
                     let d = crate::tools::sketch::draft();
                     let sel = crate::tools::sketch::selected(state);
                     if !sel.is_empty() {
@@ -7755,14 +8332,6 @@ impl Widget for FabStage {
                             5
                         } else {
                             0
-                        };
-                        let (text_size, text_mono, text_hash) = if let Some(t) = sel.first().and_then(|s| s.text.as_ref()) {
-                            use std::hash::{DefaultHasher, Hash, Hasher};
-                            let mut h = DefaultHasher::new();
-                            t.text.hash(&mut h);
-                            (t.size.to_bits(), t.mono, h.finish())
-                        } else {
-                            (0, false, 0)
                         };
                         let can_offset = sel.iter().any(|s| s.text.is_none() && s.points.len() >= 2);
                         let open_non_text = sel.iter().filter(|s| !s.closed && s.text.is_none() && s.points.len() >= 2).count();
@@ -7792,15 +8361,12 @@ impl Widget for FabStage {
                             slice_pick: d.slice_pick,
                             slice_ready: crate::tools::sketch::slice_ready(state),
                             sweep_pick: d.sweep_pick.is_some(),
-                            text_size,
-                            text_mono,
-                            text_hash,
                         })
                     } else {
                         match crate::tools::sketch::composed_selection(state, &d) {
-                            crate::tools::sketch::ComposedSelection::Regions { count, .. } => Some(SplineBarKey { count, kind: 2, can_close: false, can_open: false, can_insert_vertex: false, insert_vertex: false, can_offset: false, can_bridge: false, offset_dist: None, bridge_state: None, spiral_edit: None, any_proj: false, project_pick: false, project_conformal: true, slice_pick: false, slice_ready: false, sweep_pick: false, text_size: 0, text_mono: false, text_hash: 0 }),
-                            crate::tools::sketch::ComposedSelection::SegmentsClosed { count, .. } => Some(SplineBarKey { count, kind: 3, can_close: false, can_open: false, can_insert_vertex: false, insert_vertex: false, can_offset: false, can_bridge: false, offset_dist: None, bridge_state: None, spiral_edit: None, any_proj: false, project_pick: false, project_conformal: true, slice_pick: false, slice_ready: false, sweep_pick: false, text_size: 0, text_mono: false, text_hash: 0 }),
-                            crate::tools::sketch::ComposedSelection::SegmentsOpen { count, .. } => Some(SplineBarKey { count, kind: 4, can_close: false, can_open: false, can_insert_vertex: false, insert_vertex: false, can_offset: false, can_bridge: false, offset_dist: None, bridge_state: None, spiral_edit: None, any_proj: false, project_pick: false, project_conformal: true, slice_pick: false, slice_ready: false, sweep_pick: false, text_size: 0, text_mono: false, text_hash: 0 }),
+                            crate::tools::sketch::ComposedSelection::Regions { count, .. } => Some(SplineBarKey { count, kind: 2, can_close: false, can_open: false, can_insert_vertex: false, insert_vertex: false, can_offset: false, can_bridge: false, offset_dist: None, bridge_state: None, spiral_edit: None, any_proj: false, project_pick: false, project_conformal: true, slice_pick: false, slice_ready: false, sweep_pick: false }),
+                            crate::tools::sketch::ComposedSelection::SegmentsClosed { count, .. } => Some(SplineBarKey { count, kind: 3, can_close: false, can_open: false, can_insert_vertex: false, insert_vertex: false, can_offset: false, can_bridge: false, offset_dist: None, bridge_state: None, spiral_edit: None, any_proj: false, project_pick: false, project_conformal: true, slice_pick: false, slice_ready: false, sweep_pick: false }),
+                            crate::tools::sketch::ComposedSelection::SegmentsOpen { count, .. } => Some(SplineBarKey { count, kind: 4, can_close: false, can_open: false, can_insert_vertex: false, insert_vertex: false, can_offset: false, can_bridge: false, offset_dist: None, bridge_state: None, spiral_edit: None, any_proj: false, project_pick: false, project_conformal: true, slice_pick: false, slice_ready: false, sweep_pick: false }),
                             crate::tools::sketch::ComposedSelection::None => None,
                         }
                     }
@@ -7842,7 +8408,7 @@ impl Widget for FabStage {
                         full_copy: ad.full_copy,
                     }
                 }),
-                bevel: selected_extrusion(state).filter(|_| design && !crate::tools::array::active() && state.params.command.is_none() && !(crate::tools::picks::active(state) && !state.picks.list.is_empty())).and_then(|(inst, name, m)| {
+                bevel: selected_extrusion(state).filter(|_| design && !crate::tools::array::active() && !crate::tools::sketch::text_editing() && state.params.command.is_none() && !(crate::tools::picks::active(state) && !state.picks.list.is_empty())).and_then(|(inst, name, m)| {
                     let draft = crate::tools::sketch::draft();
                     let end_selected = draft.selected_end.as_ref().is_some_and(|(i, n)| *i == inst && *n == name);
                     let lift = draft.lift.filter(|l| l.instance == inst && l.solid == name);
@@ -8095,10 +8661,17 @@ impl Widget for FabStage {
                 self.sketch_menu.prim_kind = Some(kind);
             }
             self.sketch_menu.prim_active = is_prim;
+            let cur_sketch_kind = (state.tool == Tool::Sketch).then(|| self.sketch_menu.active_kind());
             if self.sketch_menu.open
                 && (!design
                     || !modeling
-                    || (self.sketch_menu.drawer == ToolbarDrawer::Sketch && was_sketch && state.tool != Tool::Sketch)
+                    || (matches!(self.sketch_menu.drawer, ToolbarDrawer::Line | ToolbarDrawer::Sketch)
+                        && was_sketch
+                        && state.tool != Tool::Sketch)
+                    || (self.sketch_menu.drawer == ToolbarDrawer::Line
+                        && cur_sketch_kind.is_some_and(|k| !k.is_line()))
+                    || (self.sketch_menu.drawer == ToolbarDrawer::Sketch
+                        && cur_sketch_kind.is_some_and(|k| !k.is_shape()))
                     || (self.sketch_menu.drawer == ToolbarDrawer::Primitive && was_prim && !is_prim))
             {
                 self.sketch_menu.set_open(cx, v, false);
@@ -8239,8 +8812,8 @@ impl Widget for FabStage {
                     ex.widget(cx, ids!(ex_height_tip)).set_visible(cx, !bk.end_selected);
                     ex.widget(cx, ids!(ex_taper_tip)).set_visible(cx, !bk.is_text);
                     ex.widget(cx, ids!(ex_twist_tip)).set_visible(cx, !bk.is_text);
-                    ex.widget(cx, ids!(ex_shape_sep)).set_visible(cx, !bk.end_selected && !bk.is_text);
-                    ex.widget(cx, ids!(ex_bevels_group)).set_visible(cx, !bk.end_selected && !bk.is_text);
+                    ex.widget(cx, ids!(ex_shape_sep)).set_visible(cx, !bk.end_selected);
+                    ex.widget(cx, ids!(ex_bevels_group)).set_visible(cx, !bk.end_selected);
                     ex.widget(cx, ids!(ex_spline_group)).set_visible(cx, !bk.end_selected && bk.can_to_spline);
                     for (path, value) in [
                         (ids!(ex_height), bk.height),
@@ -8254,13 +8827,16 @@ impl Widget for FabStage {
                             field.set_value(cx, f64::from_bits(value));
                         }
                     }
+                    let (b_step, b_prec) = if bk.is_text { (0.05, 2.0) } else { (0.2, 1.0) };
                     let top_field = ex.value_input(cx, ids!(ex_top));
                     if !top_field.borrow().is_some_and(|f| f.is_interacting()) {
                         set_value_input_label(cx, &top_field, edge_bevel_label(true, bk.top_chamfer));
+                        set_value_input_step_precision(cx, &top_field, b_step, b_prec);
                     }
                     let bot_field = ex.value_input(cx, ids!(ex_bottom));
                     if !bot_field.borrow().is_some_and(|f| f.is_interacting()) {
                         set_value_input_label(cx, &bot_field, edge_bevel_label(false, bk.bottom_chamfer));
+                        set_value_input_step_precision(cx, &bot_field, b_step, b_prec);
                     }
                 }
                 let mb = v.widget(cx, ids!(model_ui.context.merge_bar));
@@ -8413,7 +8989,6 @@ impl Widget for FabStage {
                     let in_offset = sbk.offset_dist.is_some();
                     let in_bridge = sbk.bridge_state.is_some();
                     let in_op = in_offset || in_bridge;
-                    sp.widget(cx, ids!(sp_text_group)).set_visible(cx, is_text && !in_op);
                     sp.widget(cx, ids!(sp_spiral_group)).set_visible(cx, sbk.spiral_edit.is_some() && !in_op);
                     if let Some((turns_bits, inner_bits, height_bits)) = sbk.spiral_edit {
                         let tf = sp.value_input(cx, ids!(sp_spiral_turns));
@@ -8481,22 +9056,6 @@ impl Widget for FabStage {
                         sp.radio_button(cx, ids!(sp_proj_conformal)).set_active(cx, sbk.project_conformal, Animate::No);
                         sp.radio_button(cx, ids!(sp_proj_flat)).set_active(cx, !sbk.project_conformal, Animate::No);
                     }
-                    if is_text {
-                        let input = sp.text_input(cx, ids!(sp_text_input));
-                        if !cx.has_key_focus(input.area()) {
-                            if let Some(txt) = crate::tools::sketch::selected(state).first().and_then(|s| s.text.as_ref()) {
-                                if input.text() != txt.text {
-                                    input.set_text(cx, &txt.text);
-                                }
-                            }
-                        }
-                        let sz_field = sp.value_input(cx, ids!(sp_text_size));
-                        if !sz_field.borrow().is_some_and(|f| f.is_interacting()) {
-                            sz_field.set_value(cx, f64::from_bits(sbk.text_size));
-                        }
-                        sp.radio_button(cx, ids!(sp_font_sans)).set_active(cx, !sbk.text_mono, Animate::No);
-                        sp.radio_button(cx, ids!(sp_font_mono)).set_active(cx, sbk.text_mono, Animate::No);
-                    }
                     let n = sbk.count;
                     let word = match sbk.kind {
                         1 => if n == 1 { "1 shape".to_string() } else { format!("{n} shapes") },
@@ -8513,7 +9072,6 @@ impl Widget for FabStage {
                         field.set_value(cx, self.extrude_h);
                     }
                 } else if show_lathe {
-                    sp.widget(cx, ids!(sp_text_group)).set_visible(cx, false);
                     sp.widget(cx, ids!(sp_spiral_group)).set_visible(cx, false);
                     sp.widget(cx, ids!(sp_offset_group)).set_visible(cx, false);
                     sp.widget(cx, ids!(sp_bridge_group)).set_visible(cx, false);
@@ -8555,11 +9113,15 @@ impl Widget for FabStage {
                         poly_mode,
                         z,
                         modeling,
-                        text_size,
-                        text_mono,
                         is_floor,
                     } = skk;
                     sk.label(cx, ids!(sk_kind)).set_text(cx, kind.label());
+                    let is_line = kind.is_line();
+                    sk.widget(cx, ids!(sk_line_mode)).set_visible(cx, is_line);
+                    if is_line {
+                        sk.radio_button(cx, ids!(sk_lm_poly)).set_active(cx, kind == SketchToolKind::Polyline, Animate::No);
+                        sk.radio_button(cx, ids!(sk_lm_spline)).set_active(cx, kind == SketchToolKind::Spline, Animate::No);
+                    }
                     let is_circle = kind == SketchToolKind::Circle;
                     sk.widget(cx, ids!(sk_circle_mode)).set_visible(cx, is_circle);
                     if is_circle {
@@ -8640,21 +9202,6 @@ impl Widget for FabStage {
                         sk.radio_button(cx, ids!(sk_spiral_ccw)).set_active(cx, !spiral_cw, Animate::No);
                         sk.radio_button(cx, ids!(sk_spiral_cw)).set_active(cx, spiral_cw, Animate::No);
                     }
-                    let is_text = kind == SketchToolKind::Text;
-                    sk.widget(cx, ids!(sk_text_group)).set_visible(cx, is_text);
-                    if is_text {
-                        let d_txt = crate::tools::sketch::draft().text_value;
-                        let input = sk.text_input(cx, ids!(sk_text_input));
-                        if !cx.has_key_focus(input.area()) && input.text() != d_txt {
-                            input.set_text(cx, &d_txt);
-                        }
-                        let sz_field = sk.value_input(cx, ids!(sk_text_size));
-                        if !sz_field.borrow().is_some_and(|f| f.is_interacting()) {
-                            sz_field.set_value(cx, f64::from_bits(text_size));
-                        }
-                        sk.radio_button(cx, ids!(sk_font_sans)).set_active(cx, !text_mono, Animate::No);
-                        sk.radio_button(cx, ids!(sk_font_mono)).set_active(cx, text_mono, Animate::No);
-                    }
                     let show_undo = kind.has_undo_point()
                         || (is_circle && circle_mode != crate::tools::sketch::CircleMode::Center)
                         || (is_rect && rect_mode == crate::tools::sketch::RectMode::ThreePoint);
@@ -8683,6 +9230,33 @@ impl Widget for FabStage {
                         self.sketch_menu.sync_icon(cx, v, true);
                     }
                     SketchMenu::sync_drawer_active(cx, v, kind);
+                }
+                let tb = v.widget(cx, ids!(model_ui.context.text_bar));
+                tb.set_visible(cx, tools.text.is_some());
+                if let Some(tk) = tools.text {
+                    if let Some((txt, _)) = crate::tools::sketch::contextual_text(state) {
+                        let fam_lbl = truncate_toolbar_label(&txt.display_family(), 22);
+                        let cut_lbl = truncate_toolbar_label(&txt.display_cut(), 16);
+                        tb.widget(cx, ids!(tx_font_btn.label)).set_text(cx, &fam_lbl);
+                        tb.widget(cx, ids!(tx_cut_btn.label)).set_text(cx, &cut_lbl);
+                    }
+                    let sz_f = tb.value_input(cx, ids!(tx_size));
+                    if !sz_f.borrow().is_some_and(|f| f.is_interacting()) {
+                        sz_f.set_value(cx, f64::from_bits(tk.size));
+                    }
+                    let tr_f = tb.value_input(cx, ids!(tx_tracking));
+                    if !tr_f.borrow().is_some_and(|f| f.is_interacting()) {
+                        tr_f.set_value(cx, f64::from_bits(tk.spacing));
+                    }
+                    let lh_f = tb.value_input(cx, ids!(tx_line_height));
+                    if !lh_f.borrow().is_some_and(|f| f.is_interacting()) {
+                        lh_f.set_value(cx, f64::from_bits(tk.line_height));
+                    }
+                    tb.radio_button(cx, ids!(tx_align_left)).set_active(cx, tk.align == 0, Animate::No);
+                    tb.radio_button(cx, ids!(tx_align_center)).set_active(cx, tk.align == 1, Animate::No);
+                    tb.radio_button(cx, ids!(tx_align_right)).set_active(cx, tk.align == 2, Animate::No);
+                    tb.radio_button(cx, ids!(tx_kern)).set_active(cx, tk.kerning, Animate::No);
+                    tb.radio_button(cx, ids!(tx_caps)).set_active(cx, tk.uppercase, Animate::No);
                 }
                 let pr = v.widget(cx, ids!(model_ui.context.prim_bar));
                 pr.set_visible(cx, tools.prim.is_some());
@@ -8760,11 +9334,12 @@ impl Widget for FabStage {
                 }
                 let sb = v.widget(cx, ids!(model_ui.context.shape_bar));
                 sb.set_visible(cx, tools.lay_flat.is_some());
-                if let Some(lay_flat) = tools.lay_flat {
+                if let Some((lay_flat, show_print)) = tools.lay_flat {
+                    sb.widget(cx, ids!(s_print_group)).set_visible(cx, show_print);
                     for id in [ids!(s_mirror), ids!(s_shell), ids!(s_offset), ids!(s_cut_bottom), ids!(s_cut_plane), ids!(s_split), ids!(s_place)] {
                         sb.radio_button(cx, id).set_active(cx, false, Animate::No);
                     }
-                    sb.radio_button(cx, ids!(s_lay_flat)).set_active(cx, lay_flat, Animate::No);
+                    sb.radio_button(cx, ids!(s_lay_flat)).set_active(cx, lay_flat && show_print, Animate::No);
                 }
                 let sb = v.widget(cx, ids!(model_ui.context.sculpt_bar));
                 sb.set_visible(cx, sculpt_on);
@@ -8813,7 +9388,9 @@ impl Widget for FabStage {
                 tv.widget(cx, ids!(rail_sep_create)).set_visible(cx, show_modeling);
                 tv.widget(cx, ids!(rail_sep_inspect)).set_visible(cx, show_modeling);
                 for (tip_id, btn_id) in [
+                    (ids!(line_tip), ids!(t_line)),
                     (ids!(sketch_tip), ids!(t_sketch)),
+                    (ids!(text_tip), ids!(t_text)),
                     (ids!(prim_tip), ids!(t_prim)),
                     (ids!(image_tip), ids!(t_image)),
                     (ids!(paint_tip), ids!(t_paint)),
@@ -8855,7 +9432,9 @@ impl Widget for FabStage {
                     (ids!(t_measure), matches!(state.tool, Tool::Measure(_) | Tool::MeasureFit)),
                     (ids!(t_no_trees), state.tool == Tool::NoTrees),
                     (ids!(t_settings_here), state.tool == Tool::SettingsHere),
-                    (ids!(t_sketch), state.tool == Tool::Sketch),
+                    (ids!(t_line), (state.tool == Tool::Sketch && self.sketch_menu.active_kind().is_line()) || (self.sketch_menu.open && self.sketch_menu.drawer == ToolbarDrawer::Line)),
+                    (ids!(t_sketch), (state.tool == Tool::Sketch && self.sketch_menu.active_kind().is_shape()) || (self.sketch_menu.open && self.sketch_menu.drawer == ToolbarDrawer::Sketch)),
+                    (ids!(t_text), state.tool == Tool::Sketch && self.sketch_menu.active_kind() == SketchToolKind::Text),
                     (ids!(t_prim), matches!(state.tool, Tool::Primitive(_)) || (self.sketch_menu.open && self.sketch_menu.drawer == ToolbarDrawer::Primitive)),
                 ] {
                     tv.radio_button(cx, id).set_active(cx, on, Animate::No);
@@ -8974,7 +9553,31 @@ impl Widget for FabStage {
                 }
             }
         }
-        while self.view.draw_walk(cx, scope, walk).is_step() {}
+        self.font_visible_rows.clear();
+        let font_list_uid = self.view.widget(cx, ids!(font_flyout.font_card.font_list)).widget_uid();
+        while let Some(step) = self.view.draw_walk(cx, scope, walk).step() {
+            if step.widget_uid() == font_list_uid {
+                if let Some(mut list) = step.borrow_mut::<PortalList>() {
+                    let active_family = scope.data.get::<AppState>()
+                        .and_then(|s| crate::tools::sketch::contextual_text(s))
+                        .map(|(t, _)| t.display_family().to_string())
+                        .unwrap_or_default();
+                    list.set_item_range(cx, 0, self.font_filtered.len());
+                    while let Some(i) = list.next_visible_item(cx) {
+                        let Some(family) = self.font_filtered.get(i) else { continue };
+                        self.font_visible_rows.push(i);
+                        let item = list.item(cx, i, live_id!(FontRow));
+                        let is_sel = family.eq_ignore_ascii_case(&active_family);
+                        item.label(cx, ids!(name)).set_text(cx, family);
+                        item.widget(cx, ids!(check_slot.check)).set_visible(cx, is_sel);
+                        if let Some(mut v) = item.as_view().borrow_mut() {
+                            v.draw_bg.set_dyn_instance(cx, live_id!(selected), &[if is_sel { 1.0 } else { 0.0 }]);
+                        }
+                        item.draw_all(cx, &mut Scope::empty());
+                    }
+                }
+            }
+        }
         DrawStep::done()
     }
 }
@@ -9259,23 +9862,30 @@ mod tests {
 
         let tools = test.root.view(&test.cx, ids!(model_ui.left.tools));
         let sub_host = test.root.view(&test.cx, ids!(model_ui.left.sub_host));
+        let line_drawer = sub_host.view(&test.cx, ids!(line_sub));
         let drawer = sub_host.view(&test.cx, ids!(sketch_sub));
         let sk_bar = test.root.widget(&test.cx, ids!(model_ui.context.sketch_bar));
 
-        // Creation buttons moved out of the top contextual toolbar into the separate floating sub-toolbar.
+        // Polyline/Spline live in top-level `t_line` + `line_sub`; Text lives directly in top-level `t_text`;
+        // 2D shapes live in `t_sketch` + `sketch_sub`; none live as creation buttons in `sketch_bar`.
+        assert!(!tools.widget(&test.cx, ids!(t_line)).is_empty(), "Polyline / Spline button lives in top-level rail");
+        assert!(!tools.widget(&test.cx, ids!(t_text)).is_empty(), "Text button lives in top-level rail");
         for kind in SketchToolKind::ALL {
             assert!(
                 sk_bar.widget(&test.cx, kind.button_id()).is_empty(),
                 "top sketch_bar must not contain creation button {:?}",
                 kind
             );
-            assert!(
-                !drawer.widget(&test.cx, kind.button_id()).is_empty(),
-                "floating sketch_sub must contain creation button {:?}",
-                kind
-            );
         }
-        assert!(!sub_host.visible() && !drawer.visible(), "sketch floating sub-toolbar starts hidden");
+        for kind in SketchToolKind::LINE_ALL {
+            assert!(!line_drawer.widget(&test.cx, kind.button_id()).is_empty(), "line_sub contains {:?}", kind);
+            assert!(drawer.widget(&test.cx, kind.button_id()).is_empty(), "sketch_sub no longer contains {:?}", kind);
+        }
+        for kind in SketchToolKind::SHAPE_ALL {
+            assert!(!drawer.widget(&test.cx, kind.button_id()).is_empty(), "sketch_sub contains {:?}", kind);
+        }
+        assert!(drawer.widget(&test.cx, ids!(sk_text)).is_empty(), "sketch_sub no longer contains Text");
+        assert!(!sub_host.visible() && !drawer.visible() && !line_drawer.visible(), "floating sub-toolbars start hidden");
         assert!(!sk_bar.visible(), "sketch_bar starts hidden in Select tool");
         let closed_tools_w = tools.area().rect(&test.cx).size.x;
 
@@ -9368,7 +9978,7 @@ mod tests {
         let tools_rect = tools.area().rect(&test.cx);
         let sub_rect = drawer.area().rect(&test.cx);
         let top_left = tools.radio_button(&test.cx, ids!(t_sketch)).area().rect(&test.cx);
-        let top_right = drawer.radio_button(&test.cx, ids!(sk_spline)).area().rect(&test.cx);
+        let top_right = drawer.radio_button(&test.cx, ids!(sk_rect)).area().rect(&test.cx);
         assert!(
             (tools_rect.size.x - closed_tools_w).abs() < 0.5,
             "main vertical toolbar width must stay fixed when floating sub-toolbar opens: before={closed_tools_w} after={}",
@@ -9385,9 +9995,9 @@ mod tests {
             top_right.pos.y
         );
         assert!(sk_bar.visible(), "top contextual sketch_bar appears in Sketch tool");
-        assert_eq!(sk_bar.label(&test.cx, ids!(sk_kind)).text(), "Spline");
-        assert!(sk_bar.widget(&test.cx, ids!(sk_undo_tip)).visible(), "Spline shows Undo point");
-        assert!(!sk_bar.widget(&test.cx, ids!(sk_sides_tip)).visible(), "Spline hides Corners");
+        assert_eq!(sk_bar.label(&test.cx, ids!(sk_kind)).text(), "Rectangle");
+        assert!(sk_bar.widget(&test.cx, ids!(sk_rect_mode)).visible(), "Rectangle shows creation modes");
+        assert!(!sk_bar.widget(&test.cx, ids!(sk_sides_tip)).visible(), "Rectangle hides Corners");
 
         // 2. Picking Circle glides the floating sub-toolbar smoothly closed, updates t_sketch icon, and shows Circle options only.
         now += 0.05;
@@ -9451,25 +10061,64 @@ mod tests {
         assert!(sk_bar.widget(&test.cx, ids!(sk_sides_tip)).visible(), "Star shows Points");
         assert_eq!(sk_bar.value_input(&test.cx, ids!(sk_sides)).borrow().unwrap().label, "Points");
 
+        // 5b. Clicking top-level t_line switches to Polyline, opens line_sub aligned with t_line,
+        //     lights t_line (and dims t_sketch), and picking Spline updates t_line's icon.
         now += 0.05;
-        click_radio(&mut test, &tools, ids!(t_sketch), now);
+        click_radio(&mut test, &tools, ids!(t_line), now);
         let (_, t7) = run_anim(&mut test, now + 0.05);
         now = t7;
         test.draw();
+        assert!(line_drawer.visible() && !drawer.visible(), "t_line opens line_sub");
+        assert!(tools.radio_button(&test.cx, ids!(t_line)).active(&test.cx), "t_line active");
+        assert!(!tools.radio_button(&test.cx, ids!(t_sketch)).active(&test.cx), "t_sketch deactivates when t_line clicked");
+        let line_btn = tools.radio_button(&test.cx, ids!(t_line)).area().rect(&test.cx);
+        let line_top = line_drawer.radio_button(&test.cx, ids!(sk_poly)).area().rect(&test.cx);
+        assert!((line_btn.pos.y - line_top.pos.y).abs() < 0.5, "line_sub aligns with t_line");
+        assert_eq!(sk_bar.label(&test.cx, ids!(sk_kind)).text(), "Polyline");
+        assert!(sk_bar.widget(&test.cx, ids!(sk_line_mode)).visible(), "Line mode switch shown in sketch_bar");
+        assert!(sk_bar.widget(&test.cx, ids!(sk_undo_tip)).visible(), "Polyline shows Undo point");
+
         now += 0.05;
-        click_radio(&mut test, &drawer, ids!(sk_poly), now);
+        click_radio(&mut test, &line_drawer, ids!(sk_spline), now);
         let (_, t8) = run_anim(&mut test, now + 0.05);
         now = t8;
         test.draw();
+        assert!(!line_drawer.visible());
         assert_eq!(
-            test.root.borrow::<FabStage>().unwrap().sketch_menu.icon_svg,
+            test.root.borrow::<FabStage>().unwrap().sketch_menu.line_icon_svg,
+            Some("self://resources/icons/sketch.svg")
+        );
+        assert_eq!(sk_bar.label(&test.cx, ids!(sk_kind)).text(), "Spline");
+        assert!(!sk_bar.widget(&test.cx, ids!(sk_sides_tip)).visible(), "Spline hides Corners");
+        assert!(sk_bar.widget(&test.cx, ids!(sk_undo_tip)).visible(), "Spline shows Undo point");
+
+        // 5c. Top-bar sk_lm_poly switches back to Polyline and updates t_line icon immediately.
+        now += 0.05;
+        let sk_bar_view = test.root.view(&test.cx, ids!(model_ui.context.sketch_bar));
+        click_radio(&mut test, &sk_bar_view, ids!(sk_lm_poly), now);
+        test.draw();
+        assert_eq!(sk_bar.label(&test.cx, ids!(sk_kind)).text(), "Polyline");
+        assert_eq!(
+            test.root.borrow::<FabStage>().unwrap().sketch_menu.line_icon_svg,
             Some("self://resources/icons/polyline.svg")
         );
-        assert_eq!(sk_bar.label(&test.cx, ids!(sk_kind)).text(), "Polyline");
-        assert!(!sk_bar.widget(&test.cx, ids!(sk_sides_tip)).visible(), "Polyline hides Corners");
-        assert!(sk_bar.widget(&test.cx, ids!(sk_undo_tip)).visible(), "Polyline shows Undo point");
 
-        // 6. Reopen and click outside the toolbar -> closes drawer while keeping Sketch active.
+        // 5d. Clicking top-level t_text activates Text directly (no drawer) and clicking again exits Sketch.
+        now += 0.05;
+        click_radio(&mut test, &tools, ids!(t_text), now);
+        test.draw();
+        assert!(!sub_host.visible() && !drawer.visible() && !line_drawer.visible(), "t_text has no sub-drawer");
+        assert!(tools.radio_button(&test.cx, ids!(t_text)).active(&test.cx), "t_text active");
+        assert!(!tools.radio_button(&test.cx, ids!(t_line)).active(&test.cx), "t_line dims when t_text clicked");
+        assert_eq!(sk_bar.label(&test.cx, ids!(sk_kind)).text(), "Text");
+        assert!(test.root.widget(&test.cx, ids!(model_ui.context.text_bar)).visible());
+        now += 0.05;
+        let emitted_text_off = click_radio(&mut test, &tools, ids!(t_text), now);
+        assert!(emitted_text_off.contains(&Tool::Select), "clicking active t_text exits Tool::Sketch");
+        test.draw();
+        assert!(!tools.radio_button(&test.cx, ids!(t_text)).active(&test.cx));
+
+        // 6. Reopen t_sketch (remembers Star) and click outside the toolbar -> closes drawer while keeping Sketch active.
         now += 0.05;
         click_radio(&mut test, &tools, ids!(t_sketch), now);
         let (_, t9) = run_anim(&mut test, now + 0.05);
@@ -9485,7 +10134,7 @@ mod tests {
         assert_eq!(test.state.borrow().tool, Tool::Sketch);
 
         // 7. Reopen and click t_sketch again while open -> closes drawer and exits Tool::Sketch,
-        // while keeping the active Polyline icon on the Sketch button.
+        // while keeping the active Star icon on the Sketch button.
         now += 0.05;
         click_radio(&mut test, &tools, ids!(t_sketch), now);
         let (_, t11) = run_anim(&mut test, now + 0.05);
@@ -9498,7 +10147,7 @@ mod tests {
         assert!(!sk_bar.visible());
         assert_eq!(
             test.root.borrow::<FabStage>().unwrap().sketch_menu.icon_svg,
-            Some("self://resources/icons/polyline.svg")
+            Some("self://resources/icons/shape_star.svg")
         );
         crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
     }
@@ -10071,7 +10720,9 @@ mod tests {
         test.draw();
         assert!(sub_host.visible() && prim_sub.visible() && !sketch_sub.visible());
         assert!(tools.radio_button(&test.cx, ids!(t_prim)).active(&test.cx));
+        let line_btn = tools.radio_button(&test.cx, ids!(t_line)).area().rect(&test.cx);
         let top_left = tools.radio_button(&test.cx, ids!(t_sketch)).area().rect(&test.cx);
+        let text_btn = tools.radio_button(&test.cx, ids!(t_text)).area().rect(&test.cx);
         let prim_btn = tools.radio_button(&test.cx, ids!(t_prim)).area().rect(&test.cx);
         let image_btn = tools.radio_button(&test.cx, ids!(t_image)).area().rect(&test.cx);
         let paint_btn = tools.radio_button(&test.cx, ids!(t_paint)).area().rect(&test.cx);
@@ -10088,8 +10739,12 @@ mod tests {
             "primitives floating sub-toolbar aligns with t_prim: prim_btn={prim_btn:?} pr_box={top_right:?}"
         );
         assert!(
-            top_left.pos.y < prim_btn.pos.y && prim_btn.pos.y < image_btn.pos.y && image_btn.pos.y < paint_btn.pos.y,
-            "toolbar order must be Sketch -> 3D Primitives -> Images -> Paint: sketch={top_left:?} prim={prim_btn:?} image={image_btn:?} paint={paint_btn:?}"
+            line_btn.pos.y < top_left.pos.y
+                && top_left.pos.y < text_btn.pos.y
+                && text_btn.pos.y < prim_btn.pos.y
+                && prim_btn.pos.y < image_btn.pos.y
+                && image_btn.pos.y < paint_btn.pos.y,
+            "toolbar order must be Line -> Sketch -> Text -> 3D Primitives -> Images -> Paint: line={line_btn:?} sketch={top_left:?} text={text_btn:?} prim={prim_btn:?} image={image_btn:?} paint={paint_btn:?}"
         );
 
         // 2. Picking Sphere does NOT create a part yet: it arms Tool::Primitive(Sphere),
@@ -10284,18 +10939,39 @@ mod tests {
             d.text_value = "HELLO".into();
             d.text_size = 18.0;
             d.text_mono = true;
+            d.text_font = "Liberation Mono".into();
+            d.text_style = "Regular".into();
+            d.text_spacing = 1.5;
+            d.text_line_height = 1.4;
+            d.text_align = 2;
+            d.text_kerning = false;
+            d.text_uppercase = true;
         });
         test.draw();
 
         let sk = test.root.widget(&test.cx, ids!(model_ui.context.sketch_bar));
+        let tb = test.root.widget(&test.cx, ids!(model_ui.context.text_bar));
         assert!(sk.visible());
         assert_eq!(sk.label(&test.cx, ids!(sk_kind)).text(), "Text");
-        assert!(sk.widget(&test.cx, ids!(sk_text_group)).visible(), "Text input/size/font group shows for Sketch Text");
-        assert!(sk.radio_button(&test.cx, ids!(sk_font_mono)).active(&test.cx));
-        assert!(!sk.radio_button(&test.cx, ids!(sk_font_sans)).active(&test.cx));
+        assert!(tb.visible(), "Contextual Typography bar shows for Sketch Text");
+        assert_eq!(tb.widget(&test.cx, ids!(tx_font_btn.label)).text(), "Liberation Mono");
+        assert_eq!(tb.widget(&test.cx, ids!(tx_cut_btn.label)).text(), "Regular");
+        assert!(tb.radio_button(&test.cx, ids!(tx_align_right)).active(&test.cx));
+        assert!(!tb.radio_button(&test.cx, ids!(tx_kern)).active(&test.cx));
+        assert!(tb.radio_button(&test.cx, ids!(tx_caps)).active(&test.cx));
 
-        // Selecting a placed Text spline reveals sp_text_group in spline_bar and hides Loft/Wall/Lathe/Sweep.
-        let txt = SketchText { text: "FAB".into(), size: 14.0, mono: false, center: [100.0, 100.0], turn: 0.0 };
+        // Selecting a placed Text spline reveals text_bar alongside spline_bar (hiding Loft/Wall/Lathe/Sweep).
+        let txt = SketchText {
+            text: "FAB".into(),
+            size: 14.0,
+            center: [100.0, 100.0],
+            style: "Bold".into(),
+            weight: 700,
+            align: 1,
+            kerning: true,
+            uppercase: false,
+            ..Default::default()
+        };
         let pts = txt.bounding_box_points();
         {
             let mut s = test.state.borrow_mut();
@@ -10322,12 +10998,103 @@ mod tests {
 
         let sp = test.root.widget(&test.cx, ids!(model_ui.context.spline_bar));
         assert!(sp.visible());
+        assert!(tb.visible(), "Contextual Typography bar shows for selected 2D text");
         assert_eq!(sp.label(&test.cx, ids!(spline_count)).text(), "1 text");
-        assert!(sp.widget(&test.cx, ids!(sp_text_group)).visible());
         assert!(!sp.widget(&test.cx, ids!(sp_wall_tip)).visible());
         assert!(!sp.widget(&test.cx, ids!(sp_curve_group)).visible());
-        assert!(sp.radio_button(&test.cx, ids!(sp_font_sans)).active(&test.cx));
+        assert_eq!(tb.widget(&test.cx, ids!(tx_font_btn.label)).text(), "IBM Plex Sans");
+        assert_eq!(tb.widget(&test.cx, ids!(tx_cut_btn.label)).text(), "Bold");
+        assert!(tb.radio_button(&test.cx, ids!(tx_align_center)).active(&test.cx));
+        assert!(tb.radio_button(&test.cx, ids!(tx_kern)).active(&test.cx));
+        assert!(!tb.radio_button(&test.cx, ids!(tx_caps)).active(&test.cx));
+
+        // Entering inline 3D text editing hides spline_bar and keeps text_bar visible with system font filtering working.
+        {
+            let s = test.state.borrow();
+            assert!(crate::tools::sketch::begin_text_edit(
+                &mut test.cx,
+                &s,
+                ("sketch1".into(), "spline1".into()),
+                PaneId::PLATE_ZERO,
+                false,
+            ));
+        }
+        test.draw();
+        assert!(tb.visible(), "Contextual Typography bar stays visible during inline 3D text editing");
+        assert!(!sp.visible(), "spline_bar hides during inline 3D text editing");
+        let fams = FabStage::filter_fonts("");
+        assert!(fams.iter().any(|f| f == "IBM Plex Sans"));
+        assert!(fams.len() >= 2, "System + built-in font families listed");
         crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+    }
+
+    #[test]
+    fn extruded_text_shows_bevel_controls_in_context_bar() {
+        use crate::ui::shell::tests::PartTest;
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabStage{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
+        let txt = SketchText { text: "FAB".into(), size: 14.0, center: [100.0, 100.0], ..Default::default() };
+        let pts = txt.bounding_box_points();
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.apply_core(&ShellAction::SetTool(Tool::Select));
+            s.plate.sketches.push(SketchSpline {
+                instance: "sketch1".into(),
+                name: "spline1".into(),
+                points: pts,
+                z: 0.0,
+                smooth: false,
+                closed: true,
+                handles: Vec::new(),
+                shape: None,
+                text: Some(txt),
+                plane: None,
+                project: None,
+            });
+            s.plate.sketch_solids.push((
+                "sketch1".into(),
+                "extrude1".into(),
+                SketchMake::Extrude {
+                    of: "spline1".into(),
+                    height: 6.0,
+                    top: 0.25,
+                    bottom: 0.25,
+                    top_chamfer: false,
+                    bottom_chamfer: true,
+                    taper: [1.0, 1.0],
+                    twist: 0.0,
+                },
+            ));
+            s.plate.parts.push(PlatePart {
+                element: Some(ElementId(19)),
+                object: "sketch1/extrude1".into(),
+                script: "sketch1".into(),
+                name: "extrude1".into(),
+                ..Default::default()
+            });
+            s.scene_state.select_only(ElementId(19));
+        }
+        test.root.borrow_mut::<FabStage>().unwrap().bound = true;
+        test.draw_sized(dvec2(1100.0, 600.0));
+
+        let ex = test.root.widget(&test.cx, ids!(model_ui.context.bevel_bar));
+        assert!(ex.visible(), "bevel_bar visible for extruded text");
+        assert!(test.root.widget(&test.cx, ids!(model_ui.context.text_bar)).visible(), "text_bar also visible for extruded 3D text");
+        assert!(ex.widget(&test.cx, ids!(ex_height_tip)).visible());
+        assert!(ex.widget(&test.cx, ids!(ex_bevels_group)).visible(), "Top/Bottom bevel inputs visible for extruded text");
+        assert!(ex.widget(&test.cx, ids!(ex_shape_sep)).visible());
+        assert!(!ex.widget(&test.cx, ids!(ex_taper_tip)).visible(), "Taper stays hidden for extruded text");
+        assert!(!ex.widget(&test.cx, ids!(ex_twist_tip)).visible(), "Twist stays hidden for extruded text");
+        assert_eq!(ex.value_input(&test.cx, ids!(ex_top)).label(), "Top bevel");
+        assert_eq!(ex.value_input(&test.cx, ids!(ex_bottom)).label(), "Bottom chamfer");
+        assert!((ex.value_input(&test.cx, ids!(ex_top)).borrow().unwrap().step - 0.05).abs() < 1e-9);
+        assert!((ex.value_input(&test.cx, ids!(ex_top)).borrow().unwrap().precision - 2.0).abs() < 1e-9);
     }
 
     #[test]
@@ -10494,6 +11261,8 @@ mod tests {
         test.draw_sized(dvec2(1100.0, 600.0));
         let sb = test.root.widget(&test.cx, ids!(model_ui.context.shape_bar));
         assert!(sb.visible(), "shape_bar is visible in Edit shape mode");
+        assert!(!sb.widget(&test.cx, ids!(s_print_group)).visible(), "Place on plate & Lay flat hide in Design workflow");
+        assert!(!test.root.widget(&test.cx, ids!(render_row.modes_row.create_card.drop_part_tip)).visible(), "Drop to plate hides in Design workflow");
         for removed in [
             ids!(k_any), ids!(k_face), ids!(k_edge), ids!(k_vertex), ids!(k_feature), ids!(k_body),
             ids!(s_hole),
@@ -10537,6 +11306,22 @@ mod tests {
             }
             assert_eq!(cmds, vec![expected.to_string()], "shape_bar button {id:?} emits {expected}");
         }
+
+        // 3. Switching to Print workflow reveals Place on plate, Lay flat, and Drop to plate; returning to Design hides them and disarms Lay flat.
+        {
+            let mut s = test.state.borrow_mut();
+            s.apply_core(&ShellAction::SetModeling(false));
+            s.ui.lay_flat = true;
+        }
+        test.draw_sized(dvec2(1100.0, 600.0));
+        assert!(sb.widget(&test.cx, ids!(s_print_group)).visible(), "Place on plate & Lay flat show in Print workflow");
+        assert!(sb.radio_button(&test.cx, ids!(s_lay_flat)).active(&test.cx));
+        assert!(test.root.widget(&test.cx, ids!(render_row.modes_row.create_card.drop_part_tip)).visible(), "Drop to plate shows in Print workflow");
+
+        test.state.borrow_mut().apply_core(&ShellAction::SetModeling(true));
+        test.draw_sized(dvec2(1100.0, 600.0));
+        assert!(!test.state.borrow().ui.lay_flat, "returning to Design disarms Lay flat");
+        assert!(!sb.widget(&test.cx, ids!(s_print_group)).visible(), "Place on plate & Lay flat hide again in Design workflow");
     }
 
     #[test]
@@ -10652,6 +11437,7 @@ mod tests {
                 at: None,
                 bounds: None,
                 outline: std::sync::Arc::default(),
+                surface: None,
                 tint: Vec::new(),
             }]);
         }
@@ -10730,6 +11516,7 @@ mod tests {
                 at: Some(([10.0, 10.0, 10.0], [0.577, 0.577, 0.577])),
                 bounds: None,
                 outline: std::sync::Arc::default(),
+                surface: None,
                 tint: Vec::new(),
             }]);
         }
@@ -10855,6 +11642,7 @@ mod tests {
                 at: Some(([140.0, 30.0, -100.0], [1.0, 0.0, 0.0])),
                 bounds: None,
                 outline: std::sync::Arc::default(),
+                surface: None,
                 tint: Vec::new(),
             }]);
             s.params.command = Some(crate::params::CommandView {
@@ -13287,7 +14075,7 @@ mod tests {
         assert!(!tv.widget(&test.cx, ids!(settings_here_tip)).visible(), "Print settings hidden in Design modeling workflow");
         assert!(!tv.widget(&test.cx, ids!(no_trees_tip)).visible(), "No trees hidden in Design modeling workflow");
         assert!(tv.widget(&test.cx, ids!(rail_sep_create)).visible(), "Create separator visible in Design mode");
-        for id in [ids!(sketch_tip), ids!(prim_tip), ids!(image_tip), ids!(paint_tip), ids!(sculpt_tip), ids!(force_tip), ids!(array_tip)] {
+        for id in [ids!(line_tip), ids!(sketch_tip), ids!(text_tip), ids!(prim_tip), ids!(image_tip), ids!(paint_tip), ids!(sculpt_tip), ids!(force_tip), ids!(array_tip)] {
             assert!(tv.widget(&test.cx, id).visible(), "modeling tool {id:?} visible in Design mode");
         }
         assert!(crate::tools::sketch::editing(&test.state.borrow()), "sketches are editable in Design modeling view");
@@ -13310,7 +14098,7 @@ mod tests {
         assert!(tv.widget(&test.cx, ids!(settings_here_tip)).visible(), "Print settings shown in Print Sliced");
         assert!(tv.widget(&test.cx, ids!(no_trees_tip)).visible(), "No trees shown in Print Sliced");
         assert!(!tv.widget(&test.cx, ids!(rail_sep_create)).visible(), "Create separator hidden in Print mode");
-        for id in [ids!(sketch_tip), ids!(prim_tip), ids!(image_tip), ids!(paint_tip), ids!(sculpt_tip), ids!(force_tip), ids!(array_tip)] {
+        for id in [ids!(line_tip), ids!(sketch_tip), ids!(text_tip), ids!(prim_tip), ids!(image_tip), ids!(paint_tip), ids!(sculpt_tip), ids!(force_tip), ids!(array_tip)] {
             assert!(!tv.widget(&test.cx, id).visible(), "modeling/Paint tool {id:?} hidden in Print Sliced");
         }
 
@@ -13320,7 +14108,7 @@ mod tests {
         assert!(tv.widget(&test.cx, ids!(arrange_sep)).visible(), "Print separator shown in Print workflow");
         assert!(tv.widget(&test.cx, ids!(settings_here_tip)).visible(), "Print settings shown in Print workflow");
         assert!(!tv.widget(&test.cx, ids!(no_trees_tip)).visible(), "No trees hidden in Print Normal");
-        for id in [ids!(sketch_tip), ids!(prim_tip), ids!(image_tip), ids!(paint_tip), ids!(sculpt_tip), ids!(force_tip), ids!(array_tip)] {
+        for id in [ids!(line_tip), ids!(sketch_tip), ids!(text_tip), ids!(prim_tip), ids!(image_tip), ids!(paint_tip), ids!(sculpt_tip), ids!(force_tip), ids!(array_tip)] {
             assert!(!tv.widget(&test.cx, id).visible(), "modeling/Paint tool {id:?} hidden in Print mode");
         }
         assert!(!tv.widget(&test.cx, ids!(rail_sep_inspect)).visible(), "Inspect separator hidden in Print mode");
@@ -13983,7 +14771,12 @@ mod tests {
         assert!(pins_rect.pos.x >= af_rect.pos.x + af_rect.size.x - 0.5, "Pins toggle sits right of Analysis filters");
         assert!(pins_rect.pos.x + pins_rect.size.x <= vo_rect.pos.x + 0.5, "Pins toggle sits immediately alongside View options on the right");
         assert!(test.root.view(&test.cx, ids!(model_ui.analysis_side)).visible(), "Floating Printability sidebar visible");
-        assert!(!test.root.widget(&test.cx, ids!(model_ui.left.tools.t_sketch)).visible(), "Modeling tools hidden");
+        assert!(
+            !test.root.widget(&test.cx, ids!(model_ui.left.tools.t_line)).visible()
+                && !test.root.widget(&test.cx, ids!(model_ui.left.tools.t_sketch)).visible()
+                && !test.root.widget(&test.cx, ids!(model_ui.left.tools.t_text)).visible(),
+            "Modeling tools hidden"
+        );
         assert!(
             test.root.widget(&test.cx, ids!(model_ui.left.tools.t_clip)).visible()
                 && test.root.widget(&test.cx, ids!(model_ui.left.tools.t_measure)).visible(),

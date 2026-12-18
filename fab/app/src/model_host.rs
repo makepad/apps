@@ -387,6 +387,8 @@ pub struct Done {
     /// A parameter commit that did not build as asked: the value committed instead and
     /// why the asked value was refused (the raw failure text).
     pub capped: Option<(PValue, String)>,
+    /// Face triangle mesh for a `ViewPick` hover on an exact face (zero-copy, not JSON-encoded).
+    pub hover_surface: Option<Arc<fab_ai::picks::FaceSurface>>,
 }
 
 /// A render request, prepared for the review renderer: what it draws and what reads the frames.
@@ -772,7 +774,7 @@ fn show_grown(session: &mut Session, scenes: &mut Scenes, overlay: SurfaceOverla
         if faded {
             log!("fab: {part} faded in");
         }
-        Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: settled, check_slice: None, source_files: None, source_problem: None, capped: None })));
+        Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: settled, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
         Cx::post_action(HostAction::GrownBuilt);
     }
     log!("fab: {part} shape built in {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
@@ -2270,7 +2272,7 @@ impl HostState {
         // The empty model: the bed alone, so the view has something from the start.
         if let Ok(ev) = recovered {
             let scene = self.scenes.of(&session, &ev, self.overlay);
-            let done = Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), measures: None, status: status_after_job(previous_switch, &mut session), model_changed: true, check_slice: None, source_files: Some(Arc::new(session.source_files())), source_problem: None, capped: None };
+            let done = Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), measures: None, status: status_after_job(previous_switch, &mut session), model_changed: true, check_slice: None, source_files: Some(Arc::new(session.source_files())), source_problem: None, capped: None, hover_surface: None };
             Cx::post_action(HostAction::Done(Box::new(done)));
         }
         self.session = Some(session);
@@ -2373,7 +2375,7 @@ impl HostState {
                 // answers the call, without one.
                 let shown = self.session.as_mut().and_then(|s| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| status(s))).ok());
                 match shown {
-                    Some(status) => HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person, images: Vec::new(), id, ok: false, text, review: Mutex::new(None), update: None, measures: None, status, model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })),
+                    Some(status) => HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person, images: Vec::new(), id, ok: false, text, review: Mutex::new(None), update: None, measures: None, status, model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })),
                     None => HostAction::Answered { id, ok: false, text, person },
                 }
             }
@@ -2912,7 +2914,7 @@ fn commit_param_preserving_paint(
             }
             if let Some(id) = job_call_id(&job) {
                 let text = "{error: \"cancelled\"}".to_string();
-                Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: journal.person(), images: Vec::new(), id, ok: false, text, review: Mutex::new(None), update: None, measures: None, status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: journal.person(), images: Vec::new(), id, ok: false, text, review: Mutex::new(None), update: None, measures: None, status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
             }
             return;
         }
@@ -3040,7 +3042,7 @@ fn commit_param_preserving_paint(
                     Ok(machine) => machine,
                     Err(e) => {
                         let text = format!("{{error: {}}}", fab_ai::out::quote(&e.redacted_message()));
-                        Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: Some(seq), print_setup_failure: Some(PrintSetupFailure::Machine(e)), person: None, images: Vec::new(), id: 0, ok: false, text, review: Mutex::new(None), update: None, measures: None, status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                        Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: Some(seq), print_setup_failure: Some(PrintSetupFailure::Machine(e)), person: None, images: Vec::new(), id: 0, ok: false, text, review: Mutex::new(None), update: None, measures: None, status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
                         return;
                     }
                 };
@@ -3085,7 +3087,7 @@ fn commit_param_preserving_paint(
                     if let Err(e) = built {
                         *ctx.setup_failed = true;
                         let text = format!("{{error: {}}}", fab_ai::out::quote(&crate::print::redacted_eval_failure(&e)));
-                        Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: Some(seq), print_setup_failure: Some(PrintSetupFailure::Eval(e)), person: None, images: Vec::new(), id: 0, ok: false, text, review: Mutex::new(None), update: None, measures: None, status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                        Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: Some(seq), print_setup_failure: Some(PrintSetupFailure::Eval(e)), person: None, images: Vec::new(), id: 0, ok: false, text, review: Mutex::new(None), update: None, measures: None, status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
                         return;
                     }
                 }
@@ -3109,7 +3111,7 @@ fn commit_param_preserving_paint(
                     if *ctx.xr && rebuild {
                         post_xr_plate(&ev, 0);
                     }
-                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: Some(seq), print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: error.is_none(), text: error.map(|e| format!("{{error: {}}}", fab_ai::out::quote(&e))).unwrap_or_default(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: rebuild, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: Some(seq), print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: error.is_none(), text: error.map(|e| format!("{{error: {}}}", fab_ai::out::quote(&e))).unwrap_or_default(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: rebuild, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
                 }
             }
             Job::Solved(solved) => {
@@ -3126,7 +3128,7 @@ fn commit_param_preserving_paint(
                 }
                 if let Some(ev) = session.last.clone() {
                     let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
-                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
                 }
             }
             Job::Memory { bed, memory } => {
@@ -3193,7 +3195,7 @@ fn commit_param_preserving_paint(
                     Ok(ev) => {
                         let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
                         let status = Status { case_generation: Some(generation), ..status(session) };
-                        Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status, model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                        Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status, model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
                     }
                     Err(reason) => {
                         log!("fab: updating the electronics boards: {reason}");
@@ -3227,7 +3229,7 @@ fn commit_param_preserving_paint(
                     }
                     log!("fab: {part_object} takes its replayed clay");
                     // The part's shape is the replay's now: the slice of the transfer is out of date.
-                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
                 }
             }
             Job::GrownSettled(settled) => {
@@ -3256,7 +3258,7 @@ fn commit_param_preserving_paint(
                         post_xr_plate(&ev, 0);
                     }
                     // The parts print with other tools: the slice is out of date.
-                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
                 }
                 return None;
             }
@@ -3272,14 +3274,14 @@ fn commit_param_preserving_paint(
                         post_xr_plate(&ev, 0);
                     }
                     // the paint now prints as it shows: the slice that waited for it goes
-                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
                 }
                 return None;
             }
             Job::BendsMeasured(content) => {
                 if let Some(ev) = session.bends_measured(content) {
                     let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
-                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
                 }
                 return None;
             }
@@ -3307,7 +3309,7 @@ fn commit_param_preserving_paint(
                 *ctx.overlay = shown;
                 if let Some(ev) = session.last.clone() {
                     let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
-                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
                 }
                 return None;
             }
@@ -3325,7 +3327,7 @@ fn commit_param_preserving_paint(
                             post_xr_plate(&ev, 0);
                         }
                         let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
-                        let done = Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None };
+                        let done = Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None };
                         log!("fab: rebuilt the plate in {mode:?} modelling mode");
                         Cx::post_action(HostAction::Shown(Shown::Rebuilt(Box::new(done))));
                     }
@@ -3348,7 +3350,7 @@ fn commit_param_preserving_paint(
                             post_xr_plate(&ev, 0);
                         }
                         let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
-                        let done = Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None };
+                        let done = Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None };
                         Cx::post_action(HostAction::Shown(Shown::Rebuilt(Box::new(done))));
                     }
                     Some(Err(e)) => log!("fab: toggling auto-arrange ({on}): {e}"),
@@ -4356,7 +4358,8 @@ fn commit_param_preserving_paint(
         }
         let measures = (measurement_only && update.is_none() && reply.ok)
             .then(|| (project_measurements(session), session.model.measures_structure()));
-        let done = Done { print_setup_seq: None, print_setup_failure: None, person: ctx.journal.person(), images: reply.images, id, ok: reply.ok, text: reply.text, review: Mutex::new(review), update, measures, status: status_after_job(previous_switch, session), model_changed: !measurement_only, check_slice, source_files, source_problem, capped };
+        let hover_surface = session.picks.last_hover_surface.take();
+        let done = Done { print_setup_seq: None, print_setup_failure: None, person: ctx.journal.person(), images: reply.images, id, ok: reply.ok, text: reply.text, review: Mutex::new(review), update, measures, status: status_after_job(previous_switch, session), model_changed: !measurement_only, check_slice, source_files, source_problem, capped, hover_surface };
         // The list before the answer: what is on the bed now (a switch's plate) is the app's
         // before whoever asked acts on the answer. A click on the plate the switch left found
         // the list still naming it on the bed, and was dropped as a click on that plate.

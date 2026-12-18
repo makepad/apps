@@ -904,11 +904,10 @@
         let kept = state.ui.workspaces.list.last().expect("a row");
         assert!(state.ui.workspaces.list.len() == row.len() + 1 && state.ui.workspaces.temp.is_none() && kept.id == state.ui.workspaces.current && kept.name == "Schematic | Board 2",
             "Keep adds exactly one, at the row's end, shown: {:?}", kept.name);
-        // brought forward with no area holding it: Overrides joins the Part's stack (Design's lower
-        // stack closed), in front
+        // brought forward with no area holding it: Overrides joins Slicer's stack (lower stack closed), in front
         let front = |t: &AreaTree, e: Editor| t.showing(e).and_then(|a| t.instance(a)).map(|i| i.editor);
-        let mut design = Origin::Design.tree().0;
-        let below = design.showing(Editor::Overrides).expect("Design shows Overrides");
+        let mut design = crate::workspaces::design_with_parts((false, None));
+        let below = design.showing(Editor::Overrides).expect("multi-pane Design shows Overrides");
         design.apply(WorkspaceOp::Close { area: below }).expect("the lower stack closes");
         design.apply(WorkspaceOp::Reveal { editor: Editor::Overrides, from: None }).expect("Overrides shows");
         assert!(design.showing(Editor::Overrides) == design.showing(Editor::Slicer) && front(&design, Editor::Slicer) == Some(Editor::Overrides),
@@ -966,8 +965,8 @@
             "Checks opens beside the sheet");
         // Design without its lower stack (an old file's): no area shows Overrides; asked for from
         // the Slicer's area, it comes into the Slicer's stack, in front
-        show(&mut cx, &mut shell, &mut state, Origin::Design);
-        let below = tree(&shell).showing(Editor::Overrides).expect("Design shows Overrides");
+        show_design_with_parts(&mut cx, &mut shell, &mut state);
+        let below = tree(&shell).showing(Editor::Overrides).expect("multi-pane Design shows Overrides");
         run(&mut cx, &mut shell, &mut state, |cx, _, _| cx.action(ShellAction::EditAreas(WorkspaceOp::Close { area: below })));
         shell.publish_screen(&mut cx, &mut state);
         assert!(!state.ui.on_screen(Editor::Overrides) && state.ui.on_screen(Editor::Slicer), "no area shows Overrides");
@@ -1170,9 +1169,9 @@
         let error = edit(&mut probe, &mut mode, format!("region({plate_area}, tools: off)")).expect_err("the 3D tool rail cannot be folded");
         assert!(error.contains("3D has no foldable tool shelf"), "{error}");
         let design_ws = of_origin(&state, Origin::Design);
-        let slicer_area = area_of(&probe.get(design_ws).unwrap().tree, Editor::Slicer).0;
-        let error = edit(&mut probe, &mut mode, format!("switch(\"3D modeling\") region({slicer_area}, tools: off)")).expect_err("the Slicer panel has no shelf");
-        assert!(error.contains("Slicer has no foldable tool shelf") && error.contains("Schematic"), "{error}");
+        let plates_area = area_of(&probe.get(design_ws).unwrap().tree, Editor::Plates).0;
+        let error = edit(&mut probe, &mut mode, format!("switch(\"3D modeling\") region({plates_area}, tools: off)")).expect_err("the Project browser panel has no shelf");
+        assert!(error.contains("Project browser has no foldable tool shelf") && error.contains("Schematic"), "{error}");
         let schematic = of_origin(&state, Origin::Schematic);
         let sheet_area = area_of(&probe.get(schematic).unwrap().tree, Editor::Circuit).0;
         edit(&mut probe, &mut mode, format!("switch(\"Schematic\") region({sheet_area}, side: left) region({sheet_area}, tools: off)"))
@@ -1185,12 +1184,21 @@
     fn every_workspace_shows_its_view_and_each_panel_once() {
         for ws in Workspace::ALL {
             let (tree, _) = Origin::of_kind(ws).tree();
-            // Design starts with the Program beside the plate; the code toggle closes its tab
-            let mut without_code = tree.clone();
-            if let Some(area) = without_code.showing(Editor::Code) {
-                without_code.apply(WorkspaceOp::CloseTab { area, instance: Instance::first(Editor::Code) }).expect("the Program's tab closes");
-            }
-            for (tree, code) in [(tree.clone(), ws == Workspace::Design), (without_code, false)] {
+            // Design opens with 3D view + Project browser (no Code split); toggling Code splits it beside 3D.
+            let mut with_code = tree.clone();
+            let has_with_code = if ws == Workspace::Design {
+                let vp = with_code.showing(Editor::Viewport).expect("Design has Viewport");
+                with_code.apply(WorkspaceOp::Split {
+                    area: vp,
+                    side: Side::Right,
+                    editor: Editor::Code,
+                    align: SplitterAlign::FromB(crate::workspaces::CODE_START_W),
+                }).expect("the Program's tab opens");
+                true
+            } else {
+                false
+            };
+            for (tree, code) in [(tree.clone(), false), (with_code, has_with_code)] {
             for narrow in [None, Some(900.0)] {
             let layout = present(&tree, &Present { narrow, ..Present::default() });
             let view = match ws {
@@ -1849,13 +1857,14 @@
         }
         assert!(state.product_mode(), "second 3D tab restores Product mode");
 
-        // 4. Switching a non-3D area (Slicer) to Print via the area menu replaces it with 3D in Print mode.
-        let slicer_open = cx.capture_actions(|cx| shell.open_area_menu(cx, Editor::Slicer.tab(), Rect::default(), Some(&state)));
-        let slicer_rows = ui_actions(&slicer_open).find_map(|a| match a {
+        // 4. Switching a non-3D area (Project browser) to Analysis via the area menu replaces it with 3D in Analysis mode,
+        //    and switching another non-3D area (Overrides) to Print opens 3D in Print mode.
+        let plates_open = cx.capture_actions(|cx| shell.open_area_menu(cx, Editor::Plates.tab(), Rect::default(), Some(&state)));
+        let plates_rows = ui_actions(&plates_open).find_map(|a| match a {
             FabUiAction::OpenMenu { owner, items, .. } if *owner == AREA_MENU => Some(items.clone()),
             _ => None,
-        }).expect("slicer area menu opens");
-        assert!(slicer_rows.iter().filter(|r| matches!(r.label.as_str(), "Design" | "Print" | "Analysis" | "Product")).all(|r| !r.current));
+        }).expect("plates area menu opens");
+        assert!(plates_rows.iter().filter(|r| matches!(r.label.as_str(), "Design" | "Print" | "Analysis" | "Product")).all(|r| !r.current));
         let to_analysis = cx.capture_actions(|cx| shell.area_menu_picked(cx, VIEW_ANALYSIS, Some(&state)));
         for a in shell_actions(&to_analysis) {
             state.apply_core(a);
@@ -1863,6 +1872,14 @@
         shell.sync_with(&mut cx, &mut state);
         assert!(state.analysis_mode(), "switching non-3D area to Analysis opens 3D in Analysis mode");
         assert_eq!(state.print.overlay, fab_printability::SurfaceOverlay::All);
+        let root_vp = state.ui.workspaces.current().tree.showing(Editor::Viewport).expect("viewport area");
+        assert!(state.apply_core(&ShellAction::EditAreas(WorkspaceOp::Split {
+            area: root_vp,
+            side: Side::Right,
+            editor: Editor::Overrides,
+            align: SplitterAlign::FromB(320.0),
+        })));
+        shell.sync_with(&mut cx, &mut state);
         let _ = cx.capture_actions(|cx| shell.open_area_menu(cx, Editor::Overrides.tab(), Rect::default(), Some(&state)));
         let to_print = cx.capture_actions(|cx| shell.area_menu_picked(cx, VIEW_PRINT, Some(&state)));
         for a in shell_actions(&to_print) {
@@ -1940,7 +1957,7 @@
             let dock = shell.view.dock(&test.cx, ids!(main.dock));
             let body = dock.item(Editor::Checks.tab());
             if let Some(anim) = &shell.collapse_anim {
-                let (_, pos, span) = dock.splitter_info(anim.splitter_dock_id).expect("collapsing vertical splitter");
+                let (_, pos, span) = dock.splitter_info(anim.splits[0].splitter_dock_id).expect("collapsing vertical splitter");
                 bottom_pane_heights.push((span - pos).max(0.0));
                 bottom_body_heights.push(body.area().rect(&test.cx).size.y);
             } else {
@@ -1975,7 +1992,7 @@
         }
 
         // 4. Real incremental-draw loop (no cx.redraw_all()) + real TabCloseWasPressed action
-        //    on a nested multi-pane workspace (Origin::Design) after unsynced sash align drift:
+        //    on a nested multi-pane workspace after unsynced sash align drift:
         //    both the collapsing pane AND surviving nested panes repaint smoothly every frame.
         let mut nested = PartTest::new(|vm| {
             register_families(vm);
@@ -1983,7 +2000,31 @@
             let value = vm.eval(script! { mod.widgets.FabShell{} });
             WidgetRef::script_from_value(vm, value)
         });
-        nested.state.borrow_mut().ui.enter(Workspace::Design);
+        {
+            let mut s = nested.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            let cur = s.ui.workspaces.current;
+            if let Some(def) = s.ui.workspaces.list.iter_mut().find(|d| d.id == cur) {
+                def.tree = AreaTree::split(
+                    SplitterAxis::Horizontal,
+                    SplitterAlign::FromA(250.0),
+                    AreaTree::area(Editor::Plates),
+                    AreaTree::split(
+                        SplitterAxis::Horizontal,
+                        SplitterAlign::FromB(320.0),
+                        AreaTree::area(Editor::Viewport),
+                        AreaTree::split(
+                            SplitterAxis::Vertical,
+                            SplitterAlign::Weighted(0.5),
+                            AreaTree::stack(&[Editor::Slicer, Editor::Printer], 0),
+                            AreaTree::area(Editor::Overrides),
+                        ),
+                    ),
+                )
+                .numbered();
+                def.shape += 1;
+            }
+        }
         nested.draw_sized(dvec2(1600.0, 900.0));
         // Introduce unsynced sash drift on a surviving split right before closing Plates.
         {
@@ -2034,4 +2075,602 @@
         assert!(inc_plates_widths.windows(2).all(|w| w[1] < w[0]), "collapsing pane shrinks smoothly: {inc_plates_widths:?}");
         assert!(inc_vp_xs.windows(2).all(|x| x[1] < x[0]), "surviving nested viewport shifts smoothly on incremental frames: {inc_vp_xs:?}");
         assert!(nested.root.borrow::<FabShell>().unwrap().collapse_anim.is_none());
+    }
+
+    #[test]
+    fn startup_view_opens_3d_left_and_project_browser_right_even_after_saved_close() {
+        let mut state = AppState::default();
+        let tree = &state.ui.workspaces.current().tree;
+        match tree {
+            AreaTree::Split { axis, align, a, b, .. } => {
+                assert_eq!(*axis, SplitterAxis::Horizontal, "startup splits horizontally");
+                assert!(
+                    matches!(*align, SplitterAlign::FromB(w) if (w - crate::workspaces::PLATES_START_W).abs() < 1e-6),
+                    "Project browser docks on the right at PLATES_START_W: {align:?}"
+                );
+                assert_eq!(a.showing(Editor::Viewport), Some(a.id()), "left main area holds 3D view");
+                assert_eq!(b.showing(Editor::Plates), Some(b.id()), "right dock holds Project browser");
+            }
+            other => panic!("expected horizontal split [Viewport | Plates], got {other:?}"),
+        }
+        assert!(tree.showing(Editor::Code).is_none());
+        assert!(tree.showing(Editor::Slicer).is_none());
+        assert!(tree.showing(Editor::Printer).is_none());
+        assert!(tree.showing(Editor::Overrides).is_none());
+
+        // Simulate closing Project browser in a previous session and switching to Electronics.
+        assert!(state.apply_core(&ShellAction::ClosePlates));
+        assert!(state.ui.workspaces.current().tree.showing(Editor::Plates).is_none());
+        let ws_count = state.ui.workspaces.list.len();
+        assert!(state.apply_core(&ShellAction::SetWorkspace(Workspace::Electronics)));
+        assert_eq!(state.ui.kind(), Workspace::Electronics);
+
+        // Next app launch restores the startup view without losing other workspaces.
+        state.open_startup_view();
+        assert_eq!(state.ui.workspaces.list.len(), ws_count, "other workspaces remain intact");
+        assert_eq!(state.ui.kind(), Workspace::Design);
+        assert!(state.modeling(), "startup opens in Design modeling mode");
+        let reopened = &state.ui.workspaces.current().tree;
+        assert!(reopened.showing(Editor::Viewport).is_some(), "3D view present");
+        assert!(reopened.showing(Editor::Plates).is_some(), "Project browser docked on the right");
+    }
+
+    #[test]
+    fn selecting_project_smoothly_collapses_right_project_browser_dock() {
+        let mut test = PartTest::new(|vm| {
+            register_families(vm);
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabShell{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let alpha_card = PlateCard {
+            id: "proj-alpha".into(),
+            demo: false,
+            group: String::new(),
+            name: "Alpha Bracket".into(),
+            modified: false,
+            printer: String::new(),
+            when: "now".into(),
+            file: None,
+            note: String::new(),
+            why: String::new(),
+            picture: None,
+        };
+        let on_bed_card = PlateCard {
+            id: "proj-on-bed".into(),
+            demo: false,
+            group: String::new(),
+            name: "Current Plate".into(),
+            modified: false,
+            printer: String::new(),
+            when: "now".into(),
+            file: None,
+            note: String::new(),
+            why: String::new(),
+            picture: None,
+        };
+        {
+            let mut s = test.state.borrow_mut();
+            s.open_startup_view();
+            s.plates.plates.push(alpha_card.clone());
+            s.plates.plates.push(on_bed_card.clone());
+            s.plates.on_bed = Some("proj-on-bed".into());
+        }
+        test.draw_sized(dvec2(1600.0, 900.0));
+
+        // Selecting even the already-loaded project emits ClosePlates (so the dock closes),
+        // and selecting another project emits both OpenPlate and ClosePlates.
+        let plates_widget = {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Plates.tab())
+        };
+        let open_card = |test: &mut PartTest, card: &PlateCard| {
+            test.cx.capture_actions(|cx| {
+                let s = test.state.borrow();
+                plates_widget.borrow_mut::<crate::ui::plates::FabPlatesPanel>().unwrap().open(cx, card, &s);
+            })
+        };
+
+        let on_bed_actions = open_card(&mut test, &on_bed_card);
+        assert!(
+            shell_actions(&on_bed_actions).any(|a| matches!(a, ShellAction::ClosePlates)),
+            "clicking the already-open project still closes the Project browser"
+        );
+        assert!(
+            !shell_actions(&on_bed_actions).any(|a| matches!(a, ShellAction::OpenPlate(_))),
+            "already-open project does not reload unnecessarily"
+        );
+
+        let alpha_actions = open_card(&mut test, &alpha_card);
+        assert!(
+            shell_actions(&alpha_actions).any(|a| matches!(a, ShellAction::OpenPlate(id) if id == "proj-alpha")),
+            "clicking another project opens it"
+        );
+        assert!(
+            shell_actions(&alpha_actions).any(|a| matches!(a, ShellAction::ClosePlates)),
+            "clicking a project closes the Project browser"
+        );
+
+        // Applying ClosePlates smoothly collapses the right-hand Project browser dock while 3D expands.
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::ClosePlates));
+        test.root.redraw(&mut test.cx);
+        test.draw_incremental(dvec2(1600.0, 900.0));
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let anim = shell.collapse_anim.as_ref().expect("smooth collapse animation started");
+            assert!(!anim.splits[0].side_a, "right-side Project browser dock collapses (side_a == false)");
+        }
+        let mut plates_widths = Vec::new();
+        let mut vp_widths = Vec::new();
+        for step in 0..28 {
+            test.step_next_frame(20.0 + step as f64 * 0.02);
+            test.draw_incremental(dvec2(1600.0, 900.0));
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let dock = shell.view.dock(&test.cx, ids!(main.dock));
+            let plates_body = dock.item(Editor::Plates.tab());
+            let vp_body = dock.item(Editor::Viewport.tab());
+            if !plates_body.is_empty() {
+                plates_widths.push(plates_body.area().rect(&test.cx).size.x);
+                vp_widths.push(vp_body.area().rect(&test.cx).size.x);
+            } else {
+                break;
+            }
+        }
+        assert!(plates_widths.len() >= 8, "Project browser collapse animates over multiple frames: {plates_widths:?}");
+        assert!(plates_widths.windows(2).all(|w| w[1] < w[0]), "Project browser width shrinks smoothly: {plates_widths:?}");
+        assert!(vp_widths.windows(2).all(|w| w[1] > w[0]), "3D view expands smoothly as Project browser closes: {vp_widths:?}");
+        assert!(test.root.borrow::<FabShell>().unwrap().collapse_anim.is_none(), "collapse finishes cleanly");
+        assert!(test.state.borrow().ui.workspaces.current().tree.showing(Editor::Plates).is_none());
+    }
+
+    #[test]
+    fn project_browser_new_project_options_and_ai_input_replace_with_ai_chat() {
+        use makepad_widgets_core::button::ButtonAction;
+        use makepad_widgets_core::text_input::TextInputAction;
+
+        let mut test = PartTest::new(|vm| {
+            register_families(vm);
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabShell{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        test.state.borrow_mut().open_startup_view();
+        test.draw_sized(dvec2(1600.0, 900.0));
+
+        let plates_area_before = test.state.borrow().ui.workspaces.current().tree.showing(Editor::Plates).expect("Plates area");
+        let plates_body = {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Plates.tab())
+        };
+        assert!(plates_body.widget(&test.cx, ids!(tools.new)).is_empty(), "legacy toggle-styled New plate button removed");
+
+        // All 3 new-project buttons emit the corresponding NewProjectKind action.
+        for (btn_id, expected) in [
+            (ids!(tools.new_projects.new_design), NewProjectKind::Design),
+            (ids!(tools.new_projects.new_print), NewProjectKind::Print),
+            (ids!(tools.new_projects.new_electronics), NewProjectKind::Electronics),
+        ] {
+            let btn = plates_body.button(&test.cx, btn_id);
+            assert!(!btn.is_empty(), "new-project button {btn_id:?} exists");
+            let uid = btn.widget_uid();
+            let click = test.cx.capture_actions(|cx| {
+                cx.widget_action(uid, ButtonAction::Clicked(KeyModifiers::default()));
+            });
+            let emitted = test.cx.capture_actions(|cx| {
+                let mut s = test.state.borrow_mut();
+                plates_body.handle_event(cx, &Event::Actions(click), &mut Scope::with_data(&mut *s));
+            });
+            assert!(
+                shell_actions(&emitted).any(|a| matches!(a, ShellAction::NewProject(k) if *k == expected)),
+                "clicking {btn_id:?} emits NewProject({expected:?})"
+            );
+        }
+
+        // Top AI prompt input exists, carries a dimmed inline helper label, and submitting replaces
+        // the Project browser in-place with the AI chat dock.
+        test.cx.with_vm(|vm| {
+            let fab_mod = vm.module(id!(fab));
+            let widgets = vm.module(id!(widgets));
+            let dim = vm.value(fab_mod, id!(color_text_input_dim)).as_color().expect("color_text_input_dim");
+            let placeholder = vm.value(fab_mod, id!(color_text_input_placeholder)).as_color().expect("color_text_input_placeholder");
+            let dim_a = (dim & 0xff) as f64 / 255.0;
+            let ph_a = (placeholder & 0xff) as f64 / 255.0;
+            assert!(ph_a < dim_a * 0.55 && ph_a > dim_a * 0.35, "AI input placeholder alpha ({ph_a:.2}) should be dimmed vs dim ({dim_a:.2})");
+            let walk_obj = |path: &str| {
+                let mut cur = widgets;
+                for part in path.split('.') {
+                    cur = vm.value(cur, LiveId::from_str(part)).as_object().unwrap_or_else(|| panic!("missing {part} in {path}"));
+                }
+                cur
+            };
+            for path in [
+                "FabPlatesPanel.ai_bar.ai_box.ai_input.draw_text",
+                "FabAiPanel.chat.composer.input.draw_text",
+            ] {
+                let dt = walk_obj(path);
+                for key in [id!(color_empty), id!(color_empty_hover), id!(color_empty_focus)] {
+                    let v = vm.value(dt, key);
+                    let got = v.as_color().or_else(|| {
+                        let o = v.as_object()?;
+                        vm.heap().as_shader_io(o)?;
+                        vm.heap().proto(o).as_color()
+                    });
+                    assert_eq!(got, Some(placeholder), "{path}.{key} must use dimmed color_text_input_placeholder");
+                }
+            }
+        });
+        let ai_input = plates_body.text_input(&test.cx, ids!(ai_bar.ai_box.ai_input));
+        assert!(!ai_input.is_empty(), "AI prompt input exists at top of Project browser");
+        {
+            let mut s = test.state.borrow_mut();
+            plates_body.handle_event(&mut test.cx, &Event::NextFrame(NextFrameEvent::default()), &mut Scope::with_data(&mut *s));
+        }
+        assert!(
+            ai_input.borrow().is_some_and(|ti| ti.animator_in_state(&test.cx, ids!(empty.on))),
+            "empty AI prompt input settles into empty.on so color_empty renders"
+        );
+        let prompt = "Design a Mac Mini M4 under-desk mount and look up exact dimensions online";
+        ai_input.set_text(&mut test.cx, prompt);
+        let input_uid = ai_input.widget_uid();
+        let ret = test.cx.capture_actions(|cx| {
+            cx.widget_action(input_uid, TextInputAction::Returned(prompt.into(), KeyModifiers::default()));
+        });
+        let emitted = test.cx.capture_actions(|cx| {
+            let mut s = test.state.borrow_mut();
+            plates_body.handle_event(cx, &Event::Actions(ret), &mut Scope::with_data(&mut *s));
+        });
+        assert!(ai_input.text().is_empty(), "AI input clears after submission");
+        let start_prompt = shell_actions(&emitted)
+            .find_map(|a| match a {
+                ShellAction::StartAiProject(text) if text == prompt => Some(text.clone()),
+                _ => None,
+            })
+            .expect("submitting AI input emits StartAiProject");
+
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::StartAiProject(start_prompt)));
+        test.draw_sized(dvec2(1600.0, 900.0));
+        let tree_after = test.state.borrow().ui.workspaces.current().tree.clone();
+        assert!(tree_after.showing(Editor::Plates).is_none(), "Project browser replaced and no longer shown");
+        assert_eq!(
+            tree_after.showing(Editor::Ai),
+            Some(plates_area_before),
+            "AI chat replaces Project browser in-place in the exact right-hand dock area"
+        );
+        assert!(tree_after.showing(Editor::Viewport).is_some(), "3D view remains on the left");
+    }
+
+    #[test]
+    fn file_new_reopens_launch_view_live_on_drawn_shell() {
+        let mut test = PartTest::new(|vm| {
+            register_families(vm);
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabShell{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        // Check File > New… menu item wires to the new-project command.
+        let file_items = crate::ui::menus::file_menu(&test.state.borrow());
+        assert_eq!(file_items[0].id, live_id!(file_new_plate));
+        assert_eq!(file_items[0].label, "New…");
+        assert!(matches!(
+            crate::ui::menus::action_for(&test.state.borrow(), live_id!(file_new_plate)),
+            Some(ShellAction::Command(ref c)) if c == "new plate"
+        ));
+
+        // Start in launch view, close Project browser, switch to Print mode + lay_flat, and draw.
+        test.state.borrow_mut().open_startup_view();
+        test.draw_sized(dvec2(1600.0, 900.0));
+        {
+            let mut s = test.state.borrow_mut();
+            assert!(s.apply_core(&ShellAction::ClosePlates));
+            s.apply_core(&ShellAction::SetModeling(false));
+            s.ui.lay_flat = true;
+        }
+        test.draw_sized(dvec2(1600.0, 900.0));
+        assert!(test.state.borrow().ui.workspaces.current().tree.showing(Editor::Plates).is_none());
+
+        // Triggering File > New reopens the exact app launch design (3D left + Project browser right).
+        test.state.borrow_mut().open_startup_view();
+        test.root.redraw(&mut test.cx);
+        test.draw_incremental(dvec2(1600.0, 900.0));
+        {
+            let s = test.state.borrow();
+            assert_eq!(s.ui.kind(), Workspace::Design);
+            assert!(s.modeling());
+            assert!(!s.ui.lay_flat);
+            let tree = &s.ui.workspaces.current().tree;
+            assert!(tree.showing(Editor::Viewport).is_some(), "3D view shown on left");
+            assert!(tree.showing(Editor::Plates).is_some(), "Project browser docked on right");
+        }
+        let shell = test.root.borrow::<FabShell>().unwrap();
+        assert!(shell.collapse_anim.is_none(), "opening launch view leaves no stale collapse animation");
+        let dock = shell.view.dock(&test.cx, ids!(main.dock));
+        let vp_w = dock.item(Editor::Viewport.tab()).area().rect(&test.cx).size.x;
+        let plates_w = dock.item(Editor::Plates.tab()).area().rect(&test.cx).size.x;
+        assert!(vp_w > 800.0 && plates_w > 300.0, "both 3D view ({vp_w}) and Project browser ({plates_w}) are laid out");
+    }
+
+    #[test]
+    fn maximize_and_restore_area_animate_smoothly_including_nested_and_midflight_reversal() {
+        let mut test = PartTest::new(|vm| {
+            register_families(vm);
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabShell{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        test.state.borrow_mut().open_startup_view();
+        test.draw_sized(dvec2(1600.0, 900.0));
+
+        let vp_area = test.state.borrow().ui.workspaces.current().tree.showing(Editor::Viewport).expect("3D area");
+        let initial_vp_w = {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Viewport.tab()).area().rect(&test.cx).size.x
+        };
+        let initial_plates_w = {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Plates.tab()).area().rect(&test.cx).size.x
+        };
+        assert!(initial_vp_w > 800.0 && initial_plates_w > 250.0, "starting 2-pane layout: vp={initial_vp_w}, plates={initial_plates_w}");
+
+        // 1. Clicking Maximize area on the 3D view smoothly animates the sibling pane to 0.
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::EditAreas(WorkspaceOp::Maximize { area: Some(vp_area) })));
+        test.root.redraw(&mut test.cx);
+        test.draw_incremental(dvec2(1600.0, 900.0));
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let anim = shell.collapse_anim.as_ref().expect("Maximize starts smooth animation");
+            assert_eq!(anim.kind, DockAnimKind::Maximize(vp_area));
+            let nubs = shell.view.widget(&test.cx, ids!(area_nubs));
+            let (_, is_restore) = nubs
+                .borrow::<crate::ui::area_notch::FabAreaNotches>()
+                .unwrap()
+                .max_button_rect(&test.cx, Editor::Viewport.tab())
+                .expect("maximizing area keeps notch button");
+            assert!(is_restore, "notch flips to Restore icon immediately when maximizing");
+        }
+        let mut max_vp_widths = Vec::new();
+        let mut max_plates_widths = Vec::new();
+        for step in 0..28 {
+            test.step_next_frame(10.0 + step as f64 * 0.02);
+            test.draw_incremental(dvec2(1600.0, 900.0));
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let dock = shell.view.dock(&test.cx, ids!(main.dock));
+            let plates_body = dock.item(Editor::Plates.tab());
+            let vp_body = dock.item(Editor::Viewport.tab());
+            if shell.collapse_anim.is_some() {
+                max_vp_widths.push(vp_body.area().rect(&test.cx).size.x);
+                max_plates_widths.push(plates_body.area().rect(&test.cx).size.x);
+            } else {
+                break;
+            }
+        }
+        assert!(max_vp_widths.len() >= 8, "Maximize animates across multiple frames: {max_vp_widths:?}");
+        assert!(max_vp_widths.windows(2).all(|w| w[1] > w[0]), "3D view expands smoothly while maximizing: {max_vp_widths:?}");
+        assert!(max_plates_widths.windows(2).all(|w| w[1] < w[0]), "sibling shrinks smoothly while maximizing: {max_plates_widths:?}");
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            assert!(shell.collapse_anim.is_none(), "Maximize finishes cleanly");
+            assert_eq!(shell.maximized, Some(vp_area), "committed maximized state");
+            let vp_w = shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Viewport.tab()).area().rect(&test.cx).size.x;
+            assert!(vp_w >= 1590.0, "maximized area fills dock width: {vp_w}");
+        }
+
+        // 2. Clicking Restore area smoothly animates the sibling pane back out from 0px without snapping.
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::EditAreas(WorkspaceOp::Maximize { area: None })));
+        test.root.redraw(&mut test.cx);
+        test.draw_incremental(dvec2(1600.0, 900.0));
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let anim = shell.collapse_anim.as_ref().expect("Restore starts smooth animation");
+            assert_eq!(anim.kind, DockAnimKind::Restore(vp_area));
+            let dock = shell.view.dock(&test.cx, ids!(main.dock));
+            let plates_w0 = dock.item(Editor::Plates.tab()).area().rect(&test.cx).size.x;
+            assert!(plates_w0 <= 1.0, "Restore frame 0 starts at 0px sibling width with no snap: {plates_w0}");
+        }
+        let mut restore_vp_widths = Vec::new();
+        let mut restore_plates_widths = Vec::new();
+        for step in 0..28 {
+            test.step_next_frame(20.0 + step as f64 * 0.02);
+            test.draw_incremental(dvec2(1600.0, 900.0));
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let dock = shell.view.dock(&test.cx, ids!(main.dock));
+            if shell.collapse_anim.is_some() {
+                restore_vp_widths.push(dock.item(Editor::Viewport.tab()).area().rect(&test.cx).size.x);
+                restore_plates_widths.push(dock.item(Editor::Plates.tab()).area().rect(&test.cx).size.x);
+            } else {
+                break;
+            }
+        }
+        assert!(restore_plates_widths.len() >= 8, "Restore animates across multiple frames: {restore_plates_widths:?}");
+        assert!(restore_plates_widths.windows(2).all(|w| w[1] > w[0]), "sibling expands smoothly on Restore: {restore_plates_widths:?}");
+        assert!(restore_vp_widths.windows(2).all(|w| w[1] < w[0]), "3D view shrinks smoothly back on Restore: {restore_vp_widths:?}");
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            assert!(shell.collapse_anim.is_none(), "Restore finishes cleanly");
+            assert_eq!(shell.maximized, None, "committed restored state");
+            let dock = shell.view.dock(&test.cx, ids!(main.dock));
+            let vp_w = dock.item(Editor::Viewport.tab()).area().rect(&test.cx).size.x;
+            let plates_w = dock.item(Editor::Plates.tab()).area().rect(&test.cx).size.x;
+            assert!((vp_w - initial_vp_w).abs() <= 2.0, "restored 3D width {vp_w} matches initial {initial_vp_w}");
+            assert!((plates_w - initial_plates_w).abs() <= 2.0, "restored sibling width {plates_w} matches initial {initial_plates_w}");
+        }
+
+        // 3. Mid-flight reversal: Restore triggered halfway through Maximize reverses from current pixel position.
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::EditAreas(WorkspaceOp::Maximize { area: Some(vp_area) })));
+        test.root.redraw(&mut test.cx);
+        test.draw_incremental(dvec2(1600.0, 900.0));
+        for step in 0..6 {
+            test.step_next_frame(30.0 + step as f64 * 0.02);
+            test.draw_incremental(dvec2(1600.0, 900.0));
+        }
+        let mid_plates_w = {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            assert!(shell.collapse_anim.is_some(), "still mid-Maximize after 100ms");
+            shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Plates.tab()).area().rect(&test.cx).size.x
+        };
+        assert!(mid_plates_w > 20.0 && mid_plates_w < initial_plates_w - 20.0, "mid-flight width: {mid_plates_w}");
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::EditAreas(WorkspaceOp::Maximize { area: None })));
+        test.root.redraw(&mut test.cx);
+        test.draw_incremental(dvec2(1600.0, 900.0));
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let anim = shell.collapse_anim.as_ref().expect("mid-flight reversal starts Restore animation");
+            assert_eq!(anim.kind, DockAnimKind::Restore(vp_area));
+            assert!(
+                (anim.splits[0].start_pane - mid_plates_w).abs() <= 6.0,
+                "reversal starts smoothly from current pane width ({} vs {mid_plates_w})",
+                anim.splits[0].start_pane
+            );
+        }
+        for step in 0..24 {
+            test.step_next_frame(32.0 + step as f64 * 0.02);
+            test.draw_incremental(dvec2(1600.0, 900.0));
+            if test.root.borrow::<FabShell>().unwrap().collapse_anim.is_none() {
+                break;
+            }
+        }
+        assert!(test.root.borrow::<FabShell>().unwrap().collapse_anim.is_none(), "reversed Restore finishes cleanly");
+
+        // 4. Nested multi-axis split: maximizing an inner pane animates both horizontal and vertical splitters together.
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::EditAreas(WorkspaceOp::Split {
+            area: vp_area,
+            side: Side::Down,
+            editor: Editor::Code,
+            align: SplitterAlign::Weighted(0.6),
+        })));
+        test.draw_sized(dvec2(1600.0, 900.0));
+        let code_area = test.state.borrow().ui.workspaces.current().tree.showing(Editor::Code).expect("nested Code area");
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::EditAreas(WorkspaceOp::Maximize { area: Some(code_area) })));
+        test.root.redraw(&mut test.cx);
+        test.draw_incremental(dvec2(1600.0, 900.0));
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let anim = shell.collapse_anim.as_ref().expect("nested Maximize starts animation");
+            assert_eq!(anim.splits.len(), 2, "animates both horizontal and vertical ancestor splitters");
+        }
+        let mut code_w = Vec::new();
+        let mut code_h = Vec::new();
+        for step in 0..28 {
+            test.step_next_frame(40.0 + step as f64 * 0.02);
+            test.draw_incremental(dvec2(1600.0, 900.0));
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let rect = shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Code.tab()).area().rect(&test.cx);
+            if shell.collapse_anim.is_some() {
+                code_w.push(rect.size.x);
+                code_h.push(rect.size.y);
+            } else {
+                break;
+            }
+        }
+        assert!(code_w.len() >= 8 && code_w.windows(2).all(|w| w[1] > w[0]), "nested Maximize widens Code smoothly: {code_w:?}");
+        assert!(code_h.windows(2).all(|h| h[1] > h[0]), "nested Maximize heightens Code smoothly: {code_h:?}");
+        assert_eq!(test.root.borrow::<FabShell>().unwrap().maximized, Some(code_area));
+
+        // Restoring the nested maximized pane animates both axes smoothly back out.
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::EditAreas(WorkspaceOp::Maximize { area: None })));
+        test.root.redraw(&mut test.cx);
+        test.draw_incremental(dvec2(1600.0, 900.0));
+        let mut restore_w = Vec::new();
+        let mut restore_h = Vec::new();
+        for step in 0..28 {
+            test.step_next_frame(50.0 + step as f64 * 0.02);
+            test.draw_incremental(dvec2(1600.0, 900.0));
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let rect = shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Code.tab()).area().rect(&test.cx);
+            if shell.collapse_anim.is_some() {
+                restore_w.push(rect.size.x);
+                restore_h.push(rect.size.y);
+            } else {
+                break;
+            }
+        }
+        assert!(restore_w.len() >= 8 && restore_w.windows(2).all(|w| w[1] < w[0]), "nested Restore narrows Code smoothly: {restore_w:?}");
+        assert!(restore_h.windows(2).all(|h| h[1] < h[0]), "nested Restore shortens Code smoothly: {restore_h:?}");
+        assert_eq!(test.root.borrow::<FabShell>().unwrap().maximized, None);
+    }
+
+    #[test]
+    fn tab_toolbars_float_inset_with_aligned_editor_chips_while_card_headers_stay_flush() {
+        let mut test = PartTest::new(|vm| {
+            register_families(vm);
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabShell{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        test.state.borrow_mut().open_startup_view();
+        test.draw_sized(dvec2(1600.0, 900.0));
+
+        // 1. 3D viewport tab toolbar floats inset from all three top/side edges and segments into
+        //    left and right floating pills without a connecting empty bar in the middle.
+        test.draw_sized(dvec2(1600.0, 900.0));
+        let shell = test.root.borrow::<FabShell>().unwrap();
+        let dock = shell.view.dock(&test.cx, ids!(main.dock));
+        let mx = crate::ui::area_notch::TOOLBAR_MARGIN_X;
+        let mt = crate::ui::area_notch::TOOLBAR_MARGIN_TOP;
+        let bh = crate::ui::area_notch::TOOLBAR_BAR_H;
+
+        let vp = dock.item(Editor::Viewport.tab());
+        let vp_rect = vp.area().rect(&test.cx);
+        let modes_w = vp.widget(&test.cx, ids!(render_row.modes_row));
+        let modes_rect = modes_w.area().rect(&test.cx);
+        assert!((modes_rect.pos.x - (vp_rect.pos.x + mx)).abs() <= 1.0, "3D toolbar floats inset from left: modes={modes_rect:?} vp={vp_rect:?}");
+        assert!((modes_rect.pos.y - (vp_rect.pos.y + mt)).abs() <= 1.0, "3D toolbar floats inset from top: modes={modes_rect:?} vp={vp_rect:?}");
+        assert!(((vp_rect.pos.x + vp_rect.size.x) - (modes_rect.pos.x + modes_rect.size.x) - mx).abs() <= 1.0, "3D toolbar floats inset from right: modes={modes_rect:?} vp={vp_rect:?}");
+        assert!((modes_rect.size.y - bh).abs() <= 1.0, "3D toolbar uses floating pill height: {modes_rect:?}");
+        {
+            let ts = modes_w.borrow::<crate::ui::widgets::FabToolScroll>().expect("modes_row is FabToolScroll");
+            let pills = ts.pill_rects(&test.cx);
+            assert_eq!(pills.len(), 2, "3D toolbar splits into left and right floating pills without empty middle: {pills:?}");
+            let (left_pill, right_pill) = (pills[0], pills[1]);
+            assert!((left_pill.pos.x - modes_rect.pos.x).abs() <= 1.0, "left pill anchors to left edge: {left_pill:?}");
+            assert!(
+                ((right_pill.pos.x + right_pill.size.x) - (modes_rect.pos.x + modes_rect.size.x)).abs() <= 1.0,
+                "right pill anchors to right edge: {right_pill:?}"
+            );
+            let gap = right_pill.pos.x - (left_pill.pos.x + left_pill.size.x);
+            assert!(gap > 300.0, "wide open gap between left and right 3D floating pills: gap={gap}, pills={pills:?}");
+            let mid_pt = dvec2((left_pill.pos.x + left_pill.size.x + right_pill.pos.x) * 0.5, modes_rect.center().y);
+            assert!(ts.contains_pill(&test.cx, left_pill.center()), "left pill absorbs hits");
+            assert!(ts.contains_pill(&test.cx, right_pill.center()), "right pill absorbs hits");
+            assert!(!ts.contains_pill(&test.cx, mid_pt), "empty gap between pills passes hits straight through to 3D scene");
+        }
+
+        // 2. Project browser tab toolbar also segments into left buttons pill + right search pill.
+        let plates = dock.item(Editor::Plates.tab());
+        let plates_rect = plates.area().rect(&test.cx);
+        let tools_w = plates.widget(&test.cx, ids!(tools));
+        let tools_rect = tools_w.area().rect(&test.cx);
+        assert!((tools_rect.pos.x - (plates_rect.pos.x + mx)).abs() <= 1.0, "Plates toolbar floats inset from left: tools={tools_rect:?} plates={plates_rect:?}");
+        assert!((tools_rect.pos.y - (plates_rect.pos.y + mt)).abs() <= 1.0, "Plates toolbar floats inset from top: tools={tools_rect:?} plates={plates_rect:?}");
+        assert!(((plates_rect.pos.x + plates_rect.size.x) - (tools_rect.pos.x + tools_rect.size.x) - mx).abs() <= 1.0, "Plates toolbar floats inset from right: tools={tools_rect:?} plates={plates_rect:?}");
+        assert!((tools_rect.size.y - bh).abs() <= 1.0, "Plates toolbar uses floating pill height: {tools_rect:?}");
+        {
+            let ts = tools_w.borrow::<crate::ui::widgets::FabToolScroll>().expect("plates tools is FabToolScroll");
+            let pills = ts.pill_rects(&test.cx);
+            assert_eq!(pills.len(), 2, "Project browser toolbar segments into New-project pill + Search pill: {pills:?}");
+            assert!(pills[1].pos.x > pills[0].pos.x + pills[0].size.x + 10.0, "open gap between Project browser pills: {pills:?}");
+        }
+
+        // 3. Embedded Parts/Part sidebar card header stays flush inside its parent floating card (no nested outer margin).
+        let card_rect = vp.view(&test.cx, ids!(model_ui.part_side.part_room.part_card)).area().rect(&test.cx);
+        let side_bar_rect = vp.widget(&test.cx, ids!(model_ui.part_side.part_room.part_card.side_body.side_bar)).area().rect(&test.cx);
+        assert!(
+            (side_bar_rect.pos.x - card_rect.pos.x).abs() <= 4.0 && (side_bar_rect.pos.y - card_rect.pos.y).abs() <= 4.0,
+            "sidebar card header stays flush inside floating card: bar={side_bar_rect:?} card={card_rect:?}"
+        );
+        drop(shell);
+
+        // 4. Switching to Analysis mode shrinks the left pill to the mode switcher and widens the right pill for analysis filters.
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::SetPlateMode(PlateMode::Analysis)));
+        test.draw_sized(dvec2(1600.0, 900.0));
+        test.draw_sized(dvec2(1600.0, 900.0));
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let vp = shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Viewport.tab());
+            let modes_w = vp.widget(&test.cx, ids!(render_row.modes_row));
+            let ts = modes_w.borrow::<crate::ui::widgets::FabToolScroll>().unwrap();
+            let pills = ts.pill_rects(&test.cx);
+            assert_eq!(pills.len(), 2, "Analysis mode keeps 2 separate floating pills: {pills:?}");
+            assert!(pills[0].size.x < 320.0, "Analysis left pill hugs just chip + mode switcher: {:?}", pills[0]);
+            assert!(pills[1].size.x > 420.0, "Analysis right pill hugs view filters + Pins + View options: {:?}", pills[1]);
+        }
     }

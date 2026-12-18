@@ -87,6 +87,15 @@ script_mod! {
             draw_bg +: { color: fab.color_editor }
             header +: { visible: false }
             header_rule +: { visible: false }
+            composer +: {
+                input +: {
+                    draw_text +: {
+                        color_empty: fab.color_text_input_placeholder
+                        color_empty_hover: fab.color_text_input_placeholder
+                        color_empty_focus: fab.color_text_input_placeholder
+                    }
+                }
+            }
         }
     }
 }

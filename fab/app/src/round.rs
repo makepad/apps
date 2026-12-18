@@ -992,23 +992,27 @@ impl App {
         // so overflowing drags fall through to the instant B-rep pre-check and engage `DragCap`
         // right at the kernel's exact limit.
         let scale = if all_top { taper } else { [1.0, 1.0] };
-        let cap_limit = match spline_ref.shape {
-            Some(sh) if sh.kind == ShapeKind::Circle => {
-                let (rx, ry) = sh.radii();
-                fab_model::sketch::ellipse_bevel_limit(rx * scale[0], ry * scale[1])
-            }
-            Some(sh) if sh.kind == ShapeKind::Rect => {
-                (sh.size[0].abs() * scale[0]).min(sh.size[1].abs() * scale[1]) * 0.4
-            }
-            _ => {
-                let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
-                for p in &spline_ref.points {
-                    lo[0] = lo[0].min(p[0]);
-                    lo[1] = lo[1].min(p[1]);
-                    hi[0] = hi[0].max(p[0]);
-                    hi[1] = hi[1].max(p[1]);
+        let cap_limit = if let Some(ref text) = spline_ref.text {
+            (text.size.abs() * 0.12).max(0.2)
+        } else {
+            match spline_ref.shape {
+                Some(sh) if sh.kind == ShapeKind::Circle => {
+                    let (rx, ry) = sh.radii();
+                    fab_model::sketch::ellipse_bevel_limit(rx * scale[0], ry * scale[1])
                 }
-                (hi[0] - lo[0]).min(hi[1] - lo[1]) * scale[0].min(scale[1]) * 0.4
+                Some(sh) if sh.kind == ShapeKind::Rect => {
+                    (sh.size[0].abs() * scale[0]).min(sh.size[1].abs() * scale[1]) * 0.4
+                }
+                _ => {
+                    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+                    for p in &spline_ref.points {
+                        lo[0] = lo[0].min(p[0]);
+                        lo[1] = lo[1].min(p[1]);
+                        hi[0] = hi[0].max(p[0]);
+                        hi[1] = hi[1].max(p[1]);
+                    }
+                    (hi[0] - lo[0]).min(hi[1] - lo[1]) * scale[0].min(scale[1]) * 0.4
+                }
             }
         };
         let most = (height * 0.4).min(cap_limit);

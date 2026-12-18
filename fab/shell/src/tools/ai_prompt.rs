@@ -100,6 +100,11 @@ script_mod! {
                         margin: Inset{left: 4 right: 1}
                         empty_text: "Update selected object…"
                         a11y: {label: "AI prompt for selected object"}
+                        draw_text +: {
+                            color_empty: fab.color_text_input_placeholder
+                            color_empty_hover: fab.color_text_input_placeholder
+                            color_empty_focus: fab.color_text_input_placeholder
+                        }
                     }
                     ai_label := mod.widgets.FabLabelSmall{
                         width: Fit
@@ -459,7 +464,7 @@ impl Widget for FabAiPromptFloat {
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         let Some(state) = scope.data.get::<AppState>() else { return };
-        if !design_overlay_active(self.visible, state) {
+        if !design_overlay_active(self.visible, state) || super::sketch::text_editing() {
             if self.expanded || self.spring.active || self.spring.pos != 0.0 {
                 self.set_expanded(cx, false);
                 self.spring.snap(0.0);
@@ -539,6 +544,13 @@ impl Widget for FabAiPromptFloat {
                 if e.button.is_primary() && self.drawn.is_some_and(|r| r.contains(e.abs)) {
                     e.handled.set(self.card.area());
                     self.was_hover = false;
+                    if super::transform::pie_recently_opened() && !e.modifiers.shift {
+                        if let Some((k, from_3d)) = super::sketch::selected_or_active_text_key(state) {
+                            if super::sketch::begin_text_edit(cx, state, k, self.pane, from_3d) {
+                                return;
+                            }
+                        }
+                    }
                     self.set_expanded(cx, true);
                     return;
                 }
@@ -578,7 +590,7 @@ impl Widget for FabAiPromptFloat {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         self.drawn = None;
         let Some(state) = scope.data.get::<AppState>() else { return DrawStep::done() };
-        if !design_overlay_active(self.visible, state) {
+        if !design_overlay_active(self.visible, state) || super::sketch::text_editing() {
             return DrawStep::done();
         }
         let rect = cx.walk_turtle(walk);

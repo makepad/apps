@@ -28,6 +28,7 @@ fab-elec-import = { path = "../elec/import" }
 fab-elec-mcu-pack = { path = "../elec/mcu/pack" }
 fab-elec-mcu-rt = { path = "../elec/mcu/rt" }
 makepad-csg-cad = { path = "../../../../libs/csg/csg_cad" }
+makepad-csg-graph = { path = "../../../../libs/csg/csg_graph" }
 makepad-csg-sdf = { path = "../../../../libs/csg/csg_sdf" }
 fab-printability = { path = "../printability" }
 fab-printer-link = { path = "../printer_link" }

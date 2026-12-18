@@ -1120,8 +1120,147 @@
                 vec![[50.0, 50.0, 40.0], [90.0, 50.0, 40.0]],
                 vec![[90.0, 50.0, 40.0], [90.0, 90.0, 40.0]],
             ]),
+            surface: None,
             tint: Vec::new(),
         }]);
         let pivot = orbit_at(&mut state, &mut cx, None);
         assert!((pivot - vec3(0.07, 0.07, 0.04)).length() < 1e-5, "expected picked face centre, got {pivot:?}");
+    }
+
+    #[test]
+    fn period_frames_selected_feature_not_just_owning_object() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let pane = PaneId::PRIMARY;
+        let mut state = AppState::default();
+        state.plate.bed_max = [350.0, 320.0];
+        let mut scene = Scene::empty();
+        let a_id = ElementId::from_index(0);
+        // Large 200 x 200 x 100 mm body centred at (0.10, 0.10, 0.05).
+        let a_bounds = Aabb { min: vec3(0.0, 0.0, 0.0), max: vec3(0.20, 0.20, 0.10) };
+        scene.elements.push(Element { id: a_id, name: "part/body".into(), bounds: aabb_empty(), ranges: Vec::new(), triangle_count: 0 });
+        scene.set_field_bounds(a_id, a_bounds);
+        scene.bounds = a_bounds;
+        state.plate.parts.push(PlatePart {
+            object: "part/body".into(),
+            element: Some(a_id),
+            printed: true,
+            model_from_printer: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            ..Default::default()
+        });
+        state.scene = std::sync::Arc::new(scene);
+        state.scene_state.select_only(a_id);
+        state.params.parts.push(std::sync::Arc::new(crate::params::PartParamsView {
+            object: "part/body".into(),
+            boxes: vec![crate::params::ObjectBox {
+                object: "part/corner_boss".into(),
+                min: [170.0, 170.0, 80.0],
+                max: [190.0, 190.0, 100.0],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+
+        let press_period = |state: &mut AppState, cx: &mut Cx| -> Camera {
+            let mut nav = Navigator::default();
+            nav.handle(
+                cx,
+                &ViewportInput {
+                    rect: TEST_RECT,
+                    kind: ViewportInputKind::KeyDown { key: KeyCode::Period, mods: KeyModifiers::default(), repeat: false },
+                    hit: None,
+                },
+                state,
+            );
+            // Advance glide to completion.
+            for step in 1..=60 {
+                nav.handle(
+                    cx,
+                    &ViewportInput {
+                        rect: TEST_RECT,
+                        kind: ViewportInputKind::Frame { dt: 1.0 / 60.0, time: step as f64 / 60.0 },
+                        hit: None,
+                    },
+                    state,
+                );
+            }
+            *state.view.camera(pane)
+        };
+
+        // 1. Whole object only -> frames body centre (0.10, 0.10, 0.05).
+        let cam_body = press_period(&mut state, &mut cx);
+        assert!((cam_body.target - aabb_center(&a_bounds)).length() < 1e-4, "body centre: {:?}", cam_body.target);
+
+        // 2. Focused feature (`params.focus`) on the corner -> frames boss centre (0.18, 0.18, 0.09) closer than body.
+        state.params.focus = Some("part/corner_boss".into());
+        let cam_feat = press_period(&mut state, &mut cx);
+        assert!((cam_feat.target - vec3(0.18, 0.18, 0.09)).length() < 1e-4, "focused feature centre: {:?}", cam_feat.target);
+        assert!(cam_feat.distance() < cam_body.distance() * 0.5, "should zoom in to feature: {} vs {}", cam_feat.distance(), cam_body.distance());
+
+        // 3. Tree-selected feature (`source.selected` without `params.focus`) -> still frames that feature.
+        state.params.focus = None;
+        state.source.instance = "part".into();
+        state.source.selected = Some("corner_boss".into());
+        let cam_tree = press_period(&mut state, &mut cx);
+        assert!((cam_tree.target - vec3(0.18, 0.18, 0.09)).length() < 1e-4, "tree feature centre: {:?}", cam_tree.target);
+        state.source.selected = None;
+
+        // 4. Picked face on top-left corner -> frames the picked face, NOT the whole body.
+        state.picks.list = std::sync::Arc::new(vec![crate::tools::picks::PickView {
+            id: "p_face".into(),
+            kind: "face".into(),
+            label: "body.top_pocket".into(),
+            object: "part/body".into(),
+            at: Some(([20.0, 180.0, 100.0], [0.0, 0.0, 1.0])),
+            bounds: None,
+            outline: std::sync::Arc::new(vec![
+                vec![[10.0, 170.0, 100.0], [30.0, 170.0, 100.0], [30.0, 190.0, 100.0], [10.0, 190.0, 100.0]],
+            ]),
+            surface: Some(std::sync::Arc::new(crate::tools::picks::PickSurface {
+                positions: vec![[10.0, 170.0, 100.0], [30.0, 170.0, 100.0], [30.0, 190.0, 100.0], [10.0, 190.0, 100.0]],
+                indices: vec![0, 1, 2, 0, 2, 3],
+            })),
+            tint: Vec::new(),
+        }]);
+        let cam_face = press_period(&mut state, &mut cx);
+        assert!((cam_face.target - vec3(0.02, 0.18, 0.10)).length() < 1e-4, "picked face centre: {:?}", cam_face.target);
+
+        // 5. Picked single vertex (`at` only) -> centres cleanly on vertex with sane camera distance & ortho clip planes.
+        state.picks.list = std::sync::Arc::new(vec![crate::tools::picks::PickView {
+            id: "p_vtx".into(),
+            kind: "spot".into(),
+            label: "v0".into(),
+            object: "part/body".into(),
+            at: Some(([195.0, 5.0, 100.0], [0.0, 0.0, 1.0])),
+            bounds: None,
+            outline: std::sync::Arc::new(Vec::new()),
+            surface: None,
+            tint: Vec::new(),
+        }]);
+        state.view.camera_mut(pane).ortho = true;
+        let cam_vtx = press_period(&mut state, &mut cx);
+        assert!((cam_vtx.target - vec3(0.195, 0.005, 0.10)).length() < 1e-4, "picked vertex centre: {:?}", cam_vtx.target);
+        assert!(cam_vtx.distance().is_finite() && cam_vtx.distance() > 0.01);
+        assert!(cam_vtx.far > cam_vtx.near + 0.2, "ortho clip planes must keep full body unclipped: near={} far={}", cam_vtx.near, cam_vtx.far);
+
+        // 6. Selected measurement (with no picks/parts selected) -> frames the measurement.
+        state.picks.list = std::sync::Arc::new(Vec::new());
+        state.scene_state.selection.set.clear();
+        state.view.camera_mut(pane).ortho = false;
+        state.measurements.push(Measurement {
+            name: None,
+            kind: MeasureKind::Distance,
+            points: vec![vec3(0.01, 0.02, 0.03), vec3(0.05, 0.02, 0.03)],
+            value: 0.04,
+            label: "40.0 mm".into(),
+            circle: None,
+            gap: None,
+            normals: Vec::new(),
+        });
+        state.selected_measure = Some(0);
+        let cam_meas = press_period(&mut state, &mut cx);
+        assert!((cam_meas.target - vec3(0.03, 0.02, 0.03)).length() < 1e-4, "selected measurement centre: {:?}", cam_meas.target);
     }

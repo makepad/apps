@@ -837,7 +837,7 @@ pub fn sketch_preview(c: &Compiled, live: &fab::api::SketchLive) -> Option<(Stri
             set.smooth,
             set.closed,
             set.handles.clone(),
-            set.shape.map(|s| s.to_text()),
+            set.shape.map(|s| s.to_text()).or_else(|| set.text.as_ref().map(|t| t.to_text())),
             set.plane.map(to_model_plane),
             set.project.as_ref().map(to_model_project),
         );

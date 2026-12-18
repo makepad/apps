@@ -40,10 +40,9 @@ script_mod! {
         // clips where the view narrows and scrolls sideways (drag it, or the wheel), its left end
         // the area's editor selector (the notch layer draws it there) and a rule.
         strip := mod.widgets.FabEditorBar{
-            cursor: MouseCursor.Default
             bar := View{
                 width: Fill height: Fit flow: Right align: Align{y: 0.5}
-                padding: Inset{top: 8 bottom: 8 left: 0 right: 0} spacing: 1
+                padding: Inset{top: 0 bottom: 0 left: 0 right: 0} spacing: 1
                 a11y: {role: "toolbar" label: "Mechanics actions"}
                 // Leftmost mode switch (shared with FabStage's toolbar), followed by a vertical rule.
                 mode_group := mod.widgets.FabViewportModeGroup{}
@@ -161,7 +160,8 @@ impl FabMechActions {
     /// The strip's height as just drawn (its area holds only after the draw); a height that
     /// changed asks for one more draw. One rect read per draw.
     fn measure(&mut self, cx: &mut Cx2d) {
-        let strip_h = self.view.widget(cx, ids!(strip)).area().rect(cx).size.y;
+        let h = self.view.widget(cx, ids!(strip)).area().rect(cx).size.y;
+        let strip_h = if h > 0.0 { h + crate::ui::area_notch::TOOLBAR_MARGIN_TOP } else { 0.0 };
         if (strip_h - self.strip_h).abs() > 0.25 {
             self.strip_h = strip_h;
             self.view.redraw(cx);
@@ -170,7 +170,12 @@ impl FabMechActions {
 
     /// Select the part under a right-click (unless it already is) and open the menu on it.
     pub(super) fn open_context(&self, cx: &mut Cx, state: &AppState, pane: PaneId, at: DVec2) {
-        if !state.mech.ready || self.view.widget(cx, ids!(strip)).area().rect(cx).contains(at) {
+        let over_strip = self
+            .view
+            .widget(cx, ids!(strip))
+            .borrow::<crate::ui::widgets::FabToolScroll>()
+            .is_some_and(|s| s.contains_pill(cx, at));
+        if !state.mech.ready || over_strip {
             return;
         }
         let rect = self.view.area().rect(cx);

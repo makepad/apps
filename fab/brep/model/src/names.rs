@@ -84,6 +84,12 @@ pub fn classify(k: &Kernel, b: &mut Body, key: Key, op: &BrepOp) -> Result<Vec<N
             let frame = Frame { origin: [w.x * start, w.y * start, w.z * start], u: [u.x, u.y, u.z], v: [v.x, v.y, v.z] };
             Some((sketch_curves(k, sketch, &frame)?.into_iter().flatten().collect::<Vec<_>>(), frame.origin, [w.x, w.y, w.z]))
         }
+        BrepOp::Text { text, size, spacing, line_height, align, valign, font, kerning, uppercase, plane, .. } => {
+            let sketch = crate::profile::text_sketch_for(text, *size, *spacing, *line_height, *align, *valign, font, *kerning, *uppercase)?;
+            let (u, v, w) = plane_frame(*plane);
+            let frame = Frame { origin: [0.0; 3], u: [u.x, u.y, u.z], v: [v.x, v.y, v.z] };
+            Some((sketch_curves(k, &sketch, &frame)?.into_iter().flatten().collect::<Vec<_>>(), frame.origin, [w.x, w.y, w.z]))
+        }
         BrepOp::Revolve { sketch, .. } => {
             let frame = Frame { origin: [0.0; 3], u: [1.0, 0.0, 0.0], v: [0.0, 1.0, 0.0] };
             Some((sketch_curves(k, sketch, &frame)?.into_iter().flatten().collect::<Vec<_>>(), [0.0; 3], [0.0, 0.0, 1.0]))
@@ -246,7 +252,7 @@ pub fn classify(k: &Kernel, b: &mut Body, key: Key, op: &BrepOp) -> Result<Vec<N
                 _ => Face::Wall,
             })),
             BrepOp::Sphere { .. } | BrepOp::Torus { .. } => Some(Role::Named(Face::Wall)),
-            BrepOp::Extrude { .. } => {
+            BrepOp::Extrude { .. } | BrepOp::Text { .. } => {
                 let Some((curves, origin, w)) = sides.as_ref() else { continue };
                 match normal {
                     Some(n) if dot(n, *w) > 0.999 => Some(Role::Named(Face::Top)),

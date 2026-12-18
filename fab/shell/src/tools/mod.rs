@@ -43,6 +43,7 @@ pub mod post_op;
 pub mod primitive;
 pub mod sculpt;
 pub mod section;
+pub mod text_editor;
 pub mod session;
 pub mod sketch;
 pub mod sketch_geom;
@@ -884,61 +885,87 @@ pub fn apply(cx: &mut Cx, state: &mut AppState, action: &ShellAction) -> bool {
     changed
 }
 
-fn creation_ime_config() -> makepad_widgets_core::makepad_platform::ime::TextInputConfig {
+fn creation_ime_config(multiline_text: bool) -> makepad_widgets_core::makepad_platform::ime::TextInputConfig {
     use makepad_widgets_core::makepad_platform::ime::{
         AutoCapitalize, AutoCorrect, InputMode, ReturnKeyType, SoftKeyboardConfig, TextInputConfig,
     };
-    TextInputConfig {
-        soft_keyboard: SoftKeyboardConfig {
-            input_mode: InputMode::Decimal,
-            autocapitalize: AutoCapitalize::None,
-            autocorrect: AutoCorrect::Disabled,
-            return_key_type: ReturnKeyType::Done,
-        },
-        is_multiline: false,
-        submit_on_enter: true,
-        ..Default::default()
+    if multiline_text {
+        TextInputConfig {
+            soft_keyboard: SoftKeyboardConfig {
+                input_mode: InputMode::Text,
+                autocapitalize: AutoCapitalize::None,
+                autocorrect: AutoCorrect::Disabled,
+                return_key_type: ReturnKeyType::Default,
+            },
+            is_multiline: true,
+            submit_on_enter: false,
+            ..Default::default()
+        }
+    } else {
+        TextInputConfig {
+            soft_keyboard: SoftKeyboardConfig {
+                input_mode: InputMode::Decimal,
+                autocapitalize: AutoCapitalize::None,
+                autocorrect: AutoCorrect::Disabled,
+                return_key_type: ReturnKeyType::Done,
+            },
+            is_multiline: false,
+            submit_on_enter: true,
+            ..Default::default()
+        }
     }
 }
 
-/// True while inline `Tab` textual dimension input is active (during creation or post-operation adjustment).
+/// True while inline viewport text input (`Tab` dimension entry or inline 3D text editing) is active.
 pub fn creation_text_active() -> bool {
-    primitive::text_input_active() || sketch::text_input_active() || post_op::active()
+    primitive::text_input_active()
+        || sketch::text_input_active()
+        || sketch::text_editing()
+        || post_op::active()
 }
 
 /// Keep the OS text input context (`ShowTextIME` / `HideTextIME`) aligned with whether inline
-/// `Tab` dimension entry is active. macOS AppKit only forwards keystrokes to `NSTextInputContext`
-/// (emitting `Event::TextInput`) while the window's IME is active.
+/// viewport typing (`Tab` dimension entry or inline 3D text editing) wants keystrokes.
+/// macOS AppKit only forwards keystrokes to `NSTextInputContext` (emitting `Event::TextInput`)
+/// while the window's IME is active.
 pub fn sync_creation_ime(cx: &mut Cx) {
-    let active = creation_text_active();
-    let was = session::with(|s| {
-        let prev = s.creation_ime_active;
-        s.creation_ime_active = active;
+    let want_ime = creation_text_active() && !cx.key_focus_takes_text();
+    let is_text = sketch::text_editing();
+    let (was, was_text) = session::with(|s| {
+        let prev = (s.creation_ime_active, s.creation_ime_is_text);
+        s.creation_ime_active = want_ime;
+        s.creation_ime_is_text = is_text;
         prev
     });
-    if active && !was && !cx.key_focus_takes_text() {
-        cx.show_text_ime_with_config(Area::Empty, Rect::default(), creation_ime_config());
-    } else if !active && was && !cx.key_focus_takes_text() {
+    if want_ime && (!was || was_text != is_text) {
+        cx.show_text_ime_with_config(Area::Empty, Rect::default(), creation_ime_config(is_text));
+    } else if !want_ime && was && !cx.key_focus_takes_text() {
         cx.hide_text_ime();
     }
 }
 
-/// Anchor the OS text input context on the focused dimension pill during overlay draw.
+/// Anchor the OS text input context on the focused dimension pill or inline 3D text caret during draw.
 pub fn sync_creation_ime_rect(cx: &mut Cx, area: Area, cursor_rect: Rect) {
     if !creation_text_active() || cx.key_focus_takes_text() {
         return;
     }
-    session::with(|s| s.creation_ime_active = true);
-    cx.show_text_ime_with_config(area, cursor_rect, creation_ime_config());
+    let is_text = sketch::text_editing();
+    session::with(|s| {
+        s.creation_ime_active = true;
+        s.creation_ime_is_text = is_text;
+    });
+    cx.show_text_ime_with_config(area, cursor_rect, creation_ime_config(is_text));
 }
 
 /// Route `Tab`, `Enter`, `Escape`, `Backspace`, arrow nudges, and bare typing swallows at the app
-/// level during primitive/sketch creation or post-operation Tab numeric adjustment (leaving
-/// character insertion to `Event::TextInput`).
+/// level during inline 3D text editing, primitive/sketch creation, or post-operation Tab adjustment
+/// (leaving character insertion to `Event::TextInput`).
 pub fn handle_creation_key(cx: &mut Cx, state: &AppState, ke: &KeyEvent) -> bool {
     let pane = state.view.active_plate();
     let handled = if post_op::active() {
         post_op::handle_key_event(cx, ke.key_code, ke.modifiers, ke.is_repeat, false)
+    } else if sketch::text_editing() {
+        text_editor::handle_key(cx, ke.key_code, ke.modifiers, ke.is_repeat)
     } else if primitive::active(state)
         && primitive::handle_key_event(cx, state, pane, ke.key_code, ke.modifiers, ke.is_repeat, false)
     {
@@ -967,10 +994,12 @@ pub fn handle_creation_key(cx: &mut Cx, state: &AppState, ke: &KeyEvent) -> bool
     handled
 }
 
-/// Route OS `Event::TextInput` characters into the active creation or post-operation dimension field.
+/// Route OS `Event::TextInput` characters into inline 3D text editing or creation/post-op dimension pills.
 pub fn handle_creation_text(cx: &mut Cx, state: &AppState, text: &str) -> bool {
     let handled = if post_op::active() {
         post_op::handle_text_input(cx, text)
+    } else if sketch::text_editing() {
+        text_editor::handle_text(cx, text)
     } else if primitive::text_input_active() {
         primitive::handle_text_input(cx, state, text)
     } else if sketch::text_input_active() {

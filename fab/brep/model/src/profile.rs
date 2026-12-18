@@ -155,7 +155,7 @@ fn catmull_rom_curve(f: &Frame, raw: &[P2]) -> Result<Curve, BrepError> {
         f.at(pts[idx])
     };
     let spans = if closed { n } else { n - 1 };
-    let to_cp = |p: Point3| CPoint::new(p.x, p.y, p.z, 1.0);
+    let to_cp = CPoint::from_point;
     let mut cp = Vec::with_capacity(2 * spans + 2);
     cp.push(to_cp(at(0)));
     for i in 0..spans as isize {
@@ -212,13 +212,14 @@ fn cubic_piece(p0: P2, mut c1: P2, mut c2: P2, p3: P2) -> Piece {
     Piece::CubicChain(vec![[p0, c1, c2, p3]])
 }
 
-/// Whether two adjacent cubic Bezier spans meet with symmetric C1 tangents (eligible to coalesce
-/// into a single double-knot cubic B-spline without introducing a crease or redundant seam edge).
-fn is_c1_cubic_join(prev: &[P2; 4], next: &[P2; 4]) -> bool {
+/// Whether two adjacent cubic Bezier spans meet with collinear G1 tangents (eligible to coalesce
+/// into a single double-knot non-uniform cubic B-spline with zero geometric error and no redundant
+/// interior seam edge). Returns the exact knot-interval ratio `h_next / h_prev = |v_out| / |v_in|`.
+fn g1_cubic_join_ratio(prev: &[P2; 4], next: &[P2; 4]) -> Option<f64> {
     let p = prev[3];
     let q = next[0];
     if len(sub(p, q)) > 1e-4 {
-        return false;
+        return None;
     }
     let v_in = sub(p, prev[2]);
     let v_out = sub(next[1], q);
@@ -228,24 +229,68 @@ fn is_c1_cubic_join(prev: &[P2; 4], next: &[P2; 4]) -> bool {
     let ch_b = len(sub(next[3], next[0])).max(1e-3);
     // Keep nudged zero-tangent sharp corners as distinct C0 B-rep edges.
     if li <= 5e-3 * ch_a || lo <= 5e-3 * ch_b {
-        return false;
-    }
-    let tol = (2e-3_f64).max(5e-3 * li.max(lo));
-    if len(sub(v_in, v_out)) > tol {
-        return false;
+        return None;
     }
     let cos = (v_in[0] * v_out[0] + v_in[1] * v_out[1]) / (li * lo);
-    cos >= 0.999
+    if cos < 0.9995 {
+        return None;
+    }
+    let ratio = lo / li;
+    if !(0.05..=20.0).contains(&ratio) {
+        return None;
+    }
+    // Check that the B-spline's interpolated junction point `(lo * c2_prev + li * c1_next) / (li + lo)`
+    // matches `p` within sub-micron accuracy (exact when tangents are collinear).
+    let inv = 1.0 / (li + lo);
+    let mid = [(lo * prev[2][0] + li * next[1][0]) * inv, (lo * prev[2][1] + li * next[1][1]) * inv];
+    if len(sub(mid, p)) > 1e-3 {
+        return None;
+    }
+    Some(ratio)
 }
 
-/// Coalesce consecutive C1-symmetric cubic Bezier pieces (including across a closed loop's
-/// start/end seam) into single double-knot cubic B-splines while preserving sharp C0 corners.
+/// True when coalescing `prev` followed by `next` keeps every knot span in the combined chain
+/// within a well-conditioned ratio (`[0.02, 50.0]` relative to span 0).
+fn can_coalesce_cubic_chains(prev: &[[P2; 4]], next: &[[P2; 4]]) -> bool {
+    let (Some(last), Some(first)) = (prev.last(), next.first()) else {
+        return false;
+    };
+    let Some(join_ratio) = g1_cubic_join_ratio(last, first) else {
+        return false;
+    };
+    let mut h = 1.0_f64;
+    let mut lo = 1.0_f64;
+    let mut hi = 1.0_f64;
+    for w in prev.windows(2) {
+        let Some(r) = g1_cubic_join_ratio(&w[0], &w[1]) else {
+            return false;
+        };
+        h *= r;
+        lo = lo.min(h);
+        hi = hi.max(h);
+    }
+    h *= join_ratio;
+    lo = lo.min(h);
+    hi = hi.max(h);
+    for w in next.windows(2) {
+        let Some(r) = g1_cubic_join_ratio(&w[0], &w[1]) else {
+            return false;
+        };
+        h *= r;
+        lo = lo.min(h);
+        hi = hi.max(h);
+    }
+    hi / lo <= 200.0
+}
+
+/// Coalesce consecutive G1 cubic Bezier pieces (including across a closed loop's start/end seam)
+/// into single double-knot non-uniform cubic B-splines while preserving sharp C0 corners.
 fn coalesce_cubics(pieces: Vec<Piece>) -> Vec<Piece> {
     let mut out: Vec<Piece> = Vec::with_capacity(pieces.len());
     for piece in pieces {
         match (out.last_mut(), piece) {
             (Some(Piece::CubicChain(prev)), Piece::CubicChain(mut next))
-                if !prev.is_empty() && !next.is_empty() && is_c1_cubic_join(prev.last().unwrap(), &next[0]) =>
+                if can_coalesce_cubic_chains(prev, &next) =>
             {
                 prev.append(&mut next);
             }
@@ -253,15 +298,13 @@ fn coalesce_cubics(pieces: Vec<Piece>) -> Vec<Piece> {
         }
     }
     if out.len() >= 2 {
-        let wrap_c1 = match (out.last(), out.first()) {
-            (Some(Piece::CubicChain(last)), Some(Piece::CubicChain(first)))
-                if !last.is_empty() && !first.is_empty() =>
-            {
-                is_c1_cubic_join(last.last().unwrap(), &first[0])
+        let wrap_g1 = match (out.last(), out.first()) {
+            (Some(Piece::CubicChain(last)), Some(Piece::CubicChain(first))) => {
+                can_coalesce_cubic_chains(last, first)
             }
             _ => false,
         };
-        if wrap_c1 {
+        if wrap_g1 {
             if let Some(Piece::CubicChain(mut tail)) = out.pop() {
                 if let Some(Piece::CubicChain(first)) = out.first_mut() {
                     tail.append(first);
@@ -273,16 +316,14 @@ fn coalesce_cubics(pieces: Vec<Piece>) -> Vec<Piece> {
     out
 }
 
-/// Exact C1 cubic Bezier chain as a single degree-3 B-spline with double interior knots.
+/// Exact G1 cubic Bezier chain as a single degree-3 B-spline with double interior knots whose
+/// interval ratios `h_i / h_{i-1} = |v_out| / |v_in|` preserve each Bezier span identically.
 fn cubic_chain_curve(f: &Frame, spans: &[[P2; 4]]) -> Result<Curve, BrepError> {
     let m = spans.len();
     if m == 0 {
         return Err(input("a cubic curve needs at least one span"));
     }
-    let to_cp = |p: P2| {
-        let q = f.at(p);
-        CPoint::new(q.x, q.y, q.z, 1.0)
-    };
+    let to_cp = |p: P2| CPoint::from_point(f.at(p));
     let mut cp = Vec::with_capacity(2 * m + 2);
     cp.push(to_cp(spans[0][0]));
     for s in spans {
@@ -290,12 +331,23 @@ fn cubic_chain_curve(f: &Frame, spans: &[[P2; 4]]) -> Result<Curve, BrepError> {
         cp.push(to_cp(s[2]));
     }
     cp.push(to_cp(spans[m - 1][3]));
+    let mut steps = Vec::with_capacity(m);
+    let mut h = 1.0_f64;
+    steps.push(h);
+    for w in spans.windows(2) {
+        let r = g1_cubic_join_ratio(&w[0], &w[1]).unwrap_or(1.0);
+        h *= r;
+        steps.push(h);
+    }
+    let total: f64 = steps.iter().sum();
+    let scale = (m as f64) / total.max(1e-12);
     let mut u = Vec::with_capacity(2 * m + 6);
     u.extend([0.0, 0.0, 0.0, 0.0]);
-    for i in 1..m {
-        let k = i as f64;
-        u.push(k);
-        u.push(k);
+    let mut acc = 0.0;
+    for step in &steps[..m - 1] {
+        acc += step * scale;
+        u.push(acc);
+        u.push(acc);
     }
     let end = m as f64;
     u.extend([end, end, end, end]);
@@ -637,6 +689,38 @@ fn shape_pieces(shape: &Shape) -> Result<Vec<Piece>, BrepError> {
             None => Err(input("an Offset of an Ellipse, a Path or a filleted Polygon is not available in a brep profile yet; offset a Rect, Circle, Slot, Regular or sharp Polygon")),
         },
     }
+}
+
+/// Build an exact 2D glyph-outline [`Sketch`] matching `Op::Text`'s layout (`cap_height`,
+/// `spacing`, `line_height`, `align`, `valign`, `kerning`, `uppercase`) for [`makepad_csg_graph::BrepOp::Text`].
+pub fn text_sketch_for(
+    text: &str,
+    size: f64,
+    spacing: f64,
+    line_height: f64,
+    align: makepad_csg_graph::Align,
+    valign: Option<f64>,
+    font: &makepad_csg_graph::Font,
+    kerning: bool,
+    uppercase: bool,
+) -> Result<Sketch, BrepError> {
+    let align_f = match align {
+        makepad_csg_graph::Align::Left => 0.0,
+        makepad_csg_graph::Align::Center => 0.5,
+        makepad_csg_graph::Align::Right => 1.0,
+    };
+    let style = makepad_csg_cad::TextStyle {
+        cap_height: size,
+        spacing,
+        line_height,
+        align: align_f,
+        valign: valign.unwrap_or(if align_f == 0.5 { 0.5 } else { 0.0 }),
+        kerning,
+        uppercase,
+    };
+    let resolved = makepad_csg_graph::font::resolve(font);
+    makepad_csg_cad::text_sketch_with(resolved.as_ref(), text, &style)
+        .map_err(input)
 }
 
 /// Each shape of a sketch as a closed chain of exact curves, in `frame`.

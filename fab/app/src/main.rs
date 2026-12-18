@@ -1202,6 +1202,21 @@ impl App {
                     changed = true;
                 }
             }
+            ShellAction::NewProject(kind) => {
+                self.new_project(cx, *kind);
+                changed = true;
+            }
+            ShellAction::StartAiProject(prompt) => {
+                let prompt = prompt.trim();
+                if !prompt.is_empty() {
+                    let _ = shell_chat::retarget(self, cx);
+                    self.chat.outbox().say(prompt.to_string());
+                    cx.action(ShellAction::ShowAi(true));
+                    self.ui.redraw(cx);
+                    cx.new_next_frame();
+                    changed = true;
+                }
+            }
             ShellAction::SetTool(t) if *t != Tool::Select => {
                 if self.pending_modify.take().is_some() {
                     fab::tools::session::with(|s| s.hint = String::new());
@@ -1874,6 +1889,10 @@ impl App {
                     self.pop_mark(cx);
                     return true;
                 }
+                KeyCode::KeyZ if m.is_primary() && !m.shift && !cx.key_focus_takes_text() && fab::tools::sketch::text_editing() => {
+                    fab::tools::text_editor::handle_undo(cx);
+                    return true;
+                }
                 KeyCode::KeyZ if m.is_primary() && !cx.key_focus_takes_text() => {
                     self.history_step(cx, !m.shift);
                     return true;
@@ -2371,19 +2390,17 @@ impl App {
                 _ => {}
             }
         }
-        // Drawing and 3D primitive creation shortcuts (Design mode, outside Sculpt/Paint/Force,
-        // modal transforms, and active spline point edits).
+        // Drawing, 3D primitive, and pick-filter shortcuts (Design mode, outside modal transforms
+        // and active spline point edits).
         if model_keys
             && self.state.ui.in_mode(PlateMode::Design)
             && !self.state.slice_blocks_edits()
             && !fab::tools::transform::modal_active()
             && !fab::tools::sketch::changing()
-            && !m.control
-            && !m.logo
         {
-            let shift_only = m.shift && !m.alt;
-            let alt_only = m.alt && !m.shift;
-            if alt_only {
+            let ctrl_only = m.control && !m.logo && !m.alt && !m.shift;
+            let shift_only = m.shift && !m.control && !m.logo && !m.alt;
+            if ctrl_only {
                 let prim = match ke.key_code {
                     KeyCode::Key1 => Some(fab::api::PrimitiveKind::Box),
                     KeyCode::Key2 => Some(fab::api::PrimitiveKind::Cylinder),
@@ -2395,6 +2412,41 @@ impl App {
                 if let Some(kind) = prim {
                     fab::tools::primitive::activate_or_cycle(cx, self.state.tool, kind, ke.is_repeat);
                     return true;
+                }
+                match ke.key_code {
+                    KeyCode::KeyO => {
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, Some(fab::api::ShapeKind::Circle), true, false, None, ke.is_repeat);
+                        return true;
+                    }
+                    KeyCode::KeyQ => {
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, Some(fab::api::ShapeKind::Rect), true, false, None, ke.is_repeat);
+                        return true;
+                    }
+                    KeyCode::KeyL => {
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, None, false, false, None, ke.is_repeat);
+                        return true;
+                    }
+                    KeyCode::KeyP => {
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, None, true, false, None, ke.is_repeat);
+                        return true;
+                    }
+                    KeyCode::KeyA => {
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, Some(fab::api::ShapeKind::Arc), true, false, None, ke.is_repeat);
+                        return true;
+                    }
+                    KeyCode::KeyG => {
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, Some(fab::api::ShapeKind::Polygon), true, false, Some(6), ke.is_repeat);
+                        return true;
+                    }
+                    KeyCode::KeyS => {
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, Some(fab::api::ShapeKind::Spiral), true, false, None, ke.is_repeat);
+                        return true;
+                    }
+                    KeyCode::KeyT => {
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, None, false, true, None, ke.is_repeat);
+                        return true;
+                    }
+                    _ => {}
                 }
             }
             if plain {
@@ -2419,52 +2471,17 @@ impl App {
                     cx.action(fab::tools::picks::PickAction::Filter(kind));
                     return true;
                 }
-                match ke.key_code {
-                    KeyCode::KeyO => {
-                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, Some(fab::api::ShapeKind::Circle), true, false, None, ke.is_repeat);
-                        return true;
-                    }
-                    KeyCode::KeyR => {
-                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, Some(fab::api::ShapeKind::Rect), true, false, None, ke.is_repeat);
-                        return true;
-                    }
-                    KeyCode::KeyL => {
-                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, None, false, false, None, ke.is_repeat);
-                        return true;
-                    }
-                    KeyCode::KeyP => {
-                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, None, true, false, None, ke.is_repeat);
-                        return true;
-                    }
-                    KeyCode::KeyA => {
-                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, Some(fab::api::ShapeKind::Arc), true, false, None, ke.is_repeat);
-                        return true;
-                    }
-                    KeyCode::KeyT => {
-                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, None, false, true, None, ke.is_repeat);
-                        return true;
-                    }
-                    KeyCode::KeyI if !ke.is_repeat => {
-                        if self.state.picks.list.iter().any(|p| p.kind == "face")
-                            || fab::tools::picks::active(&self.state)
-                        {
-                            fab::tools::sketch::start_face_inset_op(cx, &self.state);
-                            return true;
-                        }
-                    }
-                    _ => {}
+                if ke.key_code == KeyCode::KeyI
+                    && !ke.is_repeat
+                    && (self.state.picks.list.iter().any(|p| p.kind == "face")
+                        || fab::tools::picks::active(&self.state))
+                {
+                    fab::tools::sketch::start_face_inset_op(cx, &self.state);
+                    return true;
                 }
             }
             if shift_only {
                 match ke.key_code {
-                    KeyCode::KeyP => {
-                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, Some(fab::api::ShapeKind::Polygon), true, false, Some(6), ke.is_repeat);
-                        return true;
-                    }
-                    KeyCode::KeyS => {
-                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, Some(fab::api::ShapeKind::Spiral), true, false, None, ke.is_repeat);
-                        return true;
-                    }
                     KeyCode::KeyF => {
                         if fab::tools::sketch::start_offset_op(cx, &self.state) {
                             return true;
@@ -2531,16 +2548,14 @@ impl App {
                 cx.action(GizmoModal::Finish(ke.key_code != KeyCode::Escape));
                 return true;
             }
-            if (plain && matches!(ke.key_code, KeyCode::KeyG | KeyCode::KeyS))
-                || (shifted && ke.key_code == KeyCode::KeyR)
-            {
+            if plain && matches!(ke.key_code, KeyCode::KeyG | KeyCode::KeyR | KeyCode::KeyS) {
                 return true;
             }
         }
-        // G, Shift+R and S with a spline's control points picked: theirs (after the pointer), not the gizmo's
+        // G, R and S with a spline's control points picked: theirs (after the pointer), not the gizmo's
         let point_edit = match ke.key_code {
             KeyCode::KeyG if plain => Some(fab::tools::sketch::EditKind::Grab),
-            KeyCode::KeyR if shifted => Some(fab::tools::sketch::EditKind::Turn),
+            KeyCode::KeyR if plain => Some(fab::tools::sketch::EditKind::Turn),
             KeyCode::KeyS if plain => Some(fab::tools::sketch::EditKind::Scale),
             _ => None,
         };
@@ -2555,21 +2570,18 @@ impl App {
         // a spline change after the pointer: X, Y, Z keep it to an axis; Enter applies, Escape
         // puts it back. Delete takes selected splines out.
         if (plain || shifted) && model_keys && fab::tools::sketch::changing() {
-            // (Shift and an axis: the plane across it; a spline lies on its level, so across X
-            // is along Y, across Y along X, across Z free)
-            let (x, y) = if shifted { (Some(fab::tools::sketch::Axis::Y), Some(fab::tools::sketch::Axis::X)) } else { (Some(fab::tools::sketch::Axis::X), Some(fab::tools::sketch::Axis::Y)) };
-            if shifted && ke.key_code == KeyCode::KeyZ {
-                fab::tools::sketch::free_axis(cx);
-                return true;
-            }
             let axis = match ke.key_code {
-                KeyCode::KeyX => x,
-                KeyCode::KeyY => y,
+                KeyCode::KeyX => Some(fab::tools::sketch::Axis::X),
+                KeyCode::KeyY => Some(fab::tools::sketch::Axis::Y),
                 KeyCode::KeyZ => Some(fab::tools::sketch::Axis::Z),
                 _ => None,
             };
             if let Some(axis) = axis {
-                return fab::tools::sketch::axis_key(cx, axis);
+                return if shifted {
+                    fab::tools::sketch::plane_key(cx, axis)
+                } else {
+                    fab::tools::sketch::axis_key(cx, axis)
+                };
             }
             if matches!(ke.key_code, KeyCode::ReturnKey | KeyCode::Escape) {
                 fab::tools::sketch::finish(cx, &self.state, ke.key_code == KeyCode::ReturnKey);
@@ -2582,20 +2594,20 @@ impl App {
             && !cx.key_focus_takes_text() && fab::tools::sketch::delete_selected(cx, &self.state) {
             return true;
         }
-        // G, Shift+R, S with a part (or face pick in Shape mode) selected in Select: modal transform following the pointer
+        // G, R, S with a part (or face pick in Shape mode) selected in Select: modal transform following the pointer
         let face_gizmo_ready = self.state.ui.gizmo == GizmoMode::Shape
             && self.state.params.command.is_none()
             && !self.state.picks.list.is_empty()
             && self.state.picks.list.iter().all(|p| p.kind == "face");
-        if (plain || shifted) && model_keys && !ke.is_repeat && self.state.tool == Tool::Select
+        if plain && model_keys && !ke.is_repeat && self.state.tool == Tool::Select
             && (matches!(self.state.ui.gizmo, GizmoMode::Off | GizmoMode::Move | GizmoMode::Rotate | GizmoMode::Scale) && fab::ui::parts::active_part(&self.state).is_some()
                 || face_gizmo_ready)
             && !cx.key_focus_takes_text()
         {
             let kind = match ke.key_code {
-                KeyCode::KeyG if plain => Some(0),
-                KeyCode::KeyR if shifted => Some(1),
-                KeyCode::KeyS if plain => Some(2),
+                KeyCode::KeyG => Some(0),
+                KeyCode::KeyR => Some(1),
+                KeyCode::KeyS => Some(2),
                 _ => None,
             };
             if let Some(kind) = kind {
@@ -2637,7 +2649,7 @@ impl App {
             KeyCode::KeyK if plain && self.state.ui.in_mode(PlateMode::Design) => Some(GizmoMode::Sculpt),
             KeyCode::KeyW if plain && model_keys => Some(GizmoMode::Off),
             KeyCode::KeyG if plain && model_keys => Some(GizmoMode::Move),
-            KeyCode::KeyR if shifted && model_keys => Some(GizmoMode::Rotate),
+            KeyCode::KeyR if plain && model_keys => Some(GizmoMode::Rotate),
             KeyCode::KeyS if plain && model_keys => Some(GizmoMode::Scale),
             KeyCode::KeyE if plain && model_keys => Some(GizmoMode::Shape),
             _ => None,
@@ -6758,48 +6770,86 @@ impl App {
         self.after_views.retain(|id, _| pending.contains_key(id));
     }
 
-    /// File > New Plate: the plate on the bed is saved (it stays in Open Recent), an empty one
-    /// takes its place. Dismisses any temporary layout (such as a fullscreen Project browser),
-    /// stays on the current Plate workspace (or switches to 3D modeling) in Design mode, and
-    /// ensures Project browser, Slicer, and Printers tabs are not open.
+    /// File > New: reopen the app launch view (3D view on the left, Project browser docked on the
+    /// right) so the user can choose a new project type (`Design`, `Print`, `Electronics`),
+    /// prompt the AI, or open an existing project from the browser.
     fn new_plate(&mut self, cx: &mut Cx) {
+        let was_modeling = self.state.modeling();
+        if self.state.print.test_mode {
+            cx.action(fab::print::PrintAction::TestMode(false));
+        }
+        if self.state.render_mode() == fab::api::RenderMode::Slice {
+            cx.action(ShellAction::SetRenderMode(self.state.normal_mode()));
+        }
+        self.state.open_startup_view();
+        self.sync_modeling_plate_state(cx, was_modeling);
+        self.ui.redraw(cx);
+        cx.redraw_all();
+    }
+
+    /// Start a new empty project in the chosen workflow (`Design`, `Print`, or `Electronics`).
+    /// Dismisses any temporary layout, smoothly closes the Project browser dock (plus Slicer
+    /// and Printers tabs if open), and switches directly into the chosen mode or workspace.
+    fn new_project(&mut self, cx: &mut Cx, kind: fab::api::NewProjectKind) {
+        use fab::api::NewProjectKind;
         use fab::ui::areas::WorkspaceOp;
         use fab::ui::editors::Editor;
         self.bed_asked(cx);
         self.send_typing();
         self.model_command("new", &[], false);
         let list = &self.state.ui.workspaces;
-        let base = list.after_dismiss();
-        let shown = if list.get(base).is_some_and(|d| d.shows(fab::ui::editors::Family::Plate) && d.mode.is_none()) {
-            base
-        } else {
-            list.of_origin(fab::workspaces::Origin::Design).unwrap_or(base)
-        };
-        let to_close: Vec<_> = list
-            .get(shown)
-            .map(|d| {
-                let all = d.tree.instances();
-                let unwanted: Vec<_> = all
-                    .iter()
-                    .copied()
-                    .filter(|(_, i)| matches!(i.editor, Editor::Plates | Editor::Slicer | Editor::Printer))
-                    .collect();
-                if unwanted.len() < all.len() { unwanted } else { Vec::new() }
-            })
-            .unwrap_or_default();
         if list.temp_shown() {
             cx.action(ShellAction::EditWorkspaces(fab::workspaces::ListOp::Dismiss));
         }
-        cx.action(ShellAction::SwitchWorkspace(shown));
-        if !self.state.ui.in_mode(PlateMode::Design) {
-            cx.action(ShellAction::SetPlateMode(PlateMode::Design));
-        }
-        if !to_close.is_empty() {
-            cx.action(ShellAction::LayoutGroup(true));
-            for (area, instance) in to_close {
-                cx.action(ShellAction::EditAreas(WorkspaceOp::CloseTab { area, instance }));
+        match kind {
+            NewProjectKind::Design | NewProjectKind::Print => {
+                let base = list.after_dismiss();
+                let shown = if list.get(base).is_some_and(|d| d.shows(fab::ui::editors::Family::Plate) && d.mode.is_none()) {
+                    base
+                } else {
+                    list.of_origin(fab::workspaces::Origin::Design).unwrap_or(base)
+                };
+                let to_close: Vec<_> = list
+                    .get(shown)
+                    .map(|d| {
+                        let all = d.tree.instances();
+                        let unwanted: Vec<_> = all
+                            .iter()
+                            .copied()
+                            .filter(|(_, i)| matches!(i.editor, Editor::Plates | Editor::Slicer | Editor::Printer))
+                            .collect();
+                        if unwanted.len() < all.len() { unwanted } else { Vec::new() }
+                    })
+                    .unwrap_or_default();
+                if shown != list.current {
+                    cx.action(ShellAction::SwitchWorkspace(shown));
+                }
+                if !self.state.ui.in_mode(PlateMode::Design) {
+                    cx.action(ShellAction::SetPlateMode(PlateMode::Design));
+                }
+                if self.state.print.test_mode {
+                    cx.action(fab::print::PrintAction::TestMode(false));
+                }
+                if kind == NewProjectKind::Design {
+                    cx.action(ShellAction::SetModeling(true));
+                    if self.state.render_mode() == fab::api::RenderMode::Slice {
+                        cx.action(ShellAction::SetRenderMode(self.state.normal_mode()));
+                    }
+                } else {
+                    cx.action(ShellAction::SetModeling(false));
+                }
+                if !to_close.is_empty() {
+                    cx.action(ShellAction::LayoutGroup(true));
+                    for (area, instance) in to_close {
+                        cx.action(ShellAction::EditAreas(WorkspaceOp::CloseTab { area, instance }));
+                    }
+                    cx.action(ShellAction::LayoutGroup(false));
+                }
             }
-            cx.action(ShellAction::LayoutGroup(false));
+            NewProjectKind::Electronics => {
+                cx.action(ShellAction::ClosePlates);
+                cx.action(ShellAction::SetWorkspace(Workspace::Electronics));
+            }
         }
     }
 
@@ -9933,6 +9983,16 @@ impl AppMain for App {
                 // a driven run (tests) starts from no preference unless one is named
                 let load_view = !driven || std::env::var_os("FAB_VIEW_PREFS").is_some();
                 self.apply_startup_prefs(fab::api::StartupPrefs::load(load_view));
+                let explicit_open = std::env::args().skip(1).any(|a| {
+                    a == "--open"
+                        || a.starts_with("--open=")
+                        || a == "--demo"
+                        || a.starts_with("--demo=")
+                        || !a.starts_with('-')
+                });
+                if !driven && !explicit_open {
+                    self.state.open_startup_view();
+                }
                 self.model_choices = (fab_elec_parts::model_board::choices_changed(), kicad_models::load_choices());
                 // A lane's test instance is not the person: it neither brings back nor changes the
                 // machine's plates, unless it asks for a plate store of its own (`FAB_PLATES=1`,
@@ -10013,6 +10073,25 @@ impl AppMain for App {
             }
         }
         // (while the Keymap reference listens for a new chord, a press is that chord, not a shortcut)
+        if !fab::ui::keymap::capturing() && !cx.key_focus_takes_text() && fab::tools::sketch::text_editing() {
+            match event {
+                Event::TextCopy(e) => {
+                    if let Some(sel) = fab::tools::text_editor::handle_copy() {
+                        *e.response.borrow_mut() = Some(sel);
+                        self.text_clipboard_handled = true;
+                        return;
+                    }
+                }
+                Event::TextCut(e) => {
+                    if let Some(sel) = fab::tools::text_editor::handle_cut(cx) {
+                        *e.response.borrow_mut() = Some(sel);
+                        self.text_clipboard_handled = true;
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
         if let Event::TextInput(te) = event {
             if !fab::ui::keymap::capturing() && !cx.key_focus_takes_text()
                 && fab::tools::handle_creation_text(cx, &self.state, &te.input)
@@ -11338,7 +11417,8 @@ fn app_construction_skips_shell_prefs_and_startup_prefs_apply_before_first_draw(
         assert_eq!(state.view.look, fab::view_prefs::default_look());
         assert_eq!(details(state), (DragDetail::Realtime, SlicedDetail::Fast, TracedDetail::Fast, true));
         assert_eq!(navigation(state), (NavScheme::Fab, false, PART_SIDE_W));
-        assert!(state.ui.code_shown());
+        assert!(!state.ui.code_shown());
+        assert!(state.ui.workspaces.current().tree.showing(fab::ui::editors::Editor::Plates).is_some());
         assert!(!state.view.camera(state.view.lead_plate()).ortho);
     }
 

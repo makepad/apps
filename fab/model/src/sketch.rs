@@ -2850,23 +2850,25 @@ fn place_on_plane(expr: &str, pl: SketchPlane) -> String {
 /// side; below 0: shrunk, a corner sharp once its rounding is used up). None for any other
 /// spline, whose points are its outline (a polygon, a star, a sharp rectangle: exact already),
 /// or a shape grown to nothing.
-/// Parse a text shape tag (`text <cx> <cy> <size> <mono> <turn> <escaped_text>`).
-pub fn parse_text_shape(shape: &str) -> Option<(String, f64, bool, [f64; 2], f64)> {
-    let rest = shape.strip_prefix("text ")?;
-    let mut iter = rest.splitn(6, ' ');
-    let cx: f64 = iter.next()?.parse().ok()?;
-    let cy: f64 = iter.next()?.parse().ok()?;
-    let size: f64 = iter.next()?.parse().ok()?;
-    let mono = match iter.next()? {
-        "1" | "mono" | "true" => true,
-        "0" | "sans" | "false" => false,
-        _ => return None,
-    };
-    let turn: f64 = iter.next()?.parse().ok()?;
-    let raw = iter.next().unwrap_or("");
-    if ![cx, cy, size, turn].iter().all(|v| v.is_finite()) || size <= 0.0 {
-        return None;
-    }
+/// Parsed text shape metadata stored in `// shape <name>: text ...` or `text2 ...`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParsedTextShape {
+    pub text: String,
+    pub size: f64,
+    pub center: [f64; 2],
+    pub turn: f64,
+    pub font: String,
+    pub style: String,
+    pub weight: u16,
+    pub italic: bool,
+    pub spacing: f64,
+    pub line_height: f64,
+    pub align: u8,
+    pub kerning: bool,
+    pub uppercase: bool,
+}
+
+fn unescape_text_body(raw: &str) -> String {
     let mut text = String::with_capacity(raw.len());
     let mut chars = raw.chars();
     while let Some(c) = chars.next() {
@@ -2884,7 +2886,158 @@ pub fn parse_text_shape(shape: &str) -> Option<(String, f64, bool, [f64; 2], f64
             text.push(c);
         }
     }
-    Some((text, size, mono, [cx, cy], turn))
+    text
+}
+
+fn pct_decode_token(tok: &str) -> String {
+    if tok == "-" {
+        return String::new();
+    }
+    let bytes = tok.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| tok.to_string())
+}
+
+/// Parse a text shape tag (`text ...` legacy or `text2 ...` full typography).
+pub fn parse_text_shape(shape: &str) -> Option<ParsedTextShape> {
+    if let Some(rest) = shape.strip_prefix("text2 ") {
+        let mut iter = rest.splitn(14, ' ');
+        let cx: f64 = iter.next()?.parse().ok()?;
+        let cy: f64 = iter.next()?.parse().ok()?;
+        let size: f64 = iter.next()?.parse().ok()?;
+        let turn: f64 = iter.next()?.parse().ok()?;
+        let spacing: f64 = iter.next()?.parse().ok()?;
+        let line_height: f64 = iter.next()?.parse().ok()?;
+        let align: u8 = iter.next()?.parse().ok()?;
+        let weight: u16 = iter.next()?.parse().ok()?;
+        let italic = iter.next()? == "1";
+        let kerning = iter.next()? != "0";
+        let uppercase = iter.next()? == "1";
+        let font = pct_decode_token(iter.next()?);
+        let style = pct_decode_token(iter.next()?);
+        let raw = iter.next().unwrap_or("");
+        if ![cx, cy, size, turn, spacing, line_height].iter().all(|v| v.is_finite()) || size <= 0.0 {
+            return None;
+        }
+        return Some(ParsedTextShape {
+            text: unescape_text_body(raw),
+            size,
+            center: [cx, cy],
+            turn,
+            font: if font.is_empty() { "IBM Plex Sans".to_string() } else { font },
+            style: if style.is_empty() { "Regular".to_string() } else { style },
+            weight: weight.clamp(100, 900),
+            italic,
+            spacing,
+            line_height: line_height.clamp(0.4, 6.0),
+            align: align.min(2),
+            kerning,
+            uppercase,
+        });
+    }
+    let rest = shape.strip_prefix("text ")?;
+    let mut iter = rest.splitn(6, ' ');
+    let cx: f64 = iter.next()?.parse().ok()?;
+    let cy: f64 = iter.next()?.parse().ok()?;
+    let size: f64 = iter.next()?.parse().ok()?;
+    let mono = match iter.next()? {
+        "1" | "mono" | "true" => true,
+        "0" | "sans" | "false" => false,
+        _ => return None,
+    };
+    let turn: f64 = iter.next()?.parse().ok()?;
+    let raw = iter.next().unwrap_or("");
+    if ![cx, cy, size, turn].iter().all(|v| v.is_finite()) || size <= 0.0 {
+        return None;
+    }
+    Some(ParsedTextShape {
+        text: unescape_text_body(raw),
+        size,
+        center: [cx, cy],
+        turn,
+        font: if mono { "Liberation Mono".to_string() } else { "IBM Plex Sans".to_string() },
+        style: if mono { "Regular".to_string() } else { "SemiBold".to_string() },
+        weight: if mono { 400 } else { 600 },
+        italic: false,
+        spacing: 0.0,
+        line_height: 1.6,
+        align: 1,
+        kerning: true,
+        uppercase: false,
+    })
+}
+
+fn push_text_typography_opts(t: &ParsedTextShape, opts: &mut Vec<String>) {
+    if t.spacing.abs() > 1e-4 {
+        opts.push(format!("spacing: {}", mm(t.spacing)));
+    }
+    if (t.line_height - 1.6).abs() > 1e-4 {
+        opts.push(format!("line_height: {:.3}", t.line_height).trim_end_matches('0').trim_end_matches('.').to_string());
+    }
+    let align_sym = match t.align {
+        0 => "@left",
+        2 => "@right",
+        _ => "@center",
+    };
+    opts.push(format!("align: {align_sym}"));
+    if t.align != 1 {
+        opts.push("valign: 0.5".to_string());
+    }
+    let fam = t.font.trim();
+    if fam.eq_ignore_ascii_case("Liberation Mono") || fam.eq_ignore_ascii_case("mono") {
+        if t.style.eq_ignore_ascii_case("Regular") && !t.italic && t.weight == 400 {
+            opts.push("font: @mono".to_string());
+        } else {
+            opts.push(format!("font: {}", splash_string_lit(fam)));
+            opts.push(format!("style: {}", splash_string_lit(&t.style)));
+            opts.push(format!("weight: {}", t.weight));
+            if t.italic {
+                opts.push("italic: true".to_string());
+            }
+        }
+    } else if fam.is_empty() || fam.eq_ignore_ascii_case("IBM Plex Sans") || fam.eq_ignore_ascii_case("sans") {
+        if t.style.eq_ignore_ascii_case("SemiBold") && !t.italic && t.weight == 600 {
+            opts.push("font: @sans".to_string());
+        } else {
+            opts.push(format!("font: {}", splash_string_lit("IBM Plex Sans")));
+            if !t.style.is_empty() {
+                opts.push(format!("style: {}", splash_string_lit(&t.style)));
+            }
+            opts.push(format!("weight: {}", t.weight));
+            if t.italic {
+                opts.push("italic: true".to_string());
+            }
+        }
+    } else {
+        opts.push(format!("font: {}", splash_string_lit(fam)));
+        if !t.style.is_empty() {
+            opts.push(format!("style: {}", splash_string_lit(&t.style)));
+        }
+        opts.push(format!("weight: {}", t.weight));
+        if t.italic {
+            opts.push("italic: true".to_string());
+        }
+    }
+    if !t.kerning {
+        opts.push("kerning: false".to_string());
+    }
+    if t.uppercase {
+        opts.push("uppercase: true".to_string());
+    }
 }
 
 fn splash_string_lit(s: &str) -> String {
@@ -2903,18 +3056,42 @@ fn splash_string_lit(s: &str) -> String {
     out
 }
 
-/// Emit `m.text({text: ..., size: ..., depth: <height_expr>, ...})` positioned on `sp`'s plane,
-/// centre, `z`, and `turn`.
-fn text_extrude_expr(sp: &Spline, height_val: f64, height_expr: &str) -> Option<String> {
-    let (text, size, mono, center, turn) = parse_text_shape(sp.shape.as_deref()?)?;
-    if text.trim().is_empty() {
+/// Emit local `@xz` `m.brep.text({text: ..., size: ..., depth: <height_expr>, ...})` positioned
+/// at `sp`'s local 2D centre `(center[0], base_z_expr, -center[1])` and in-plane `turn` (before
+/// any `sp.plane` placement so `{edges: {top: true}}` / `{edges: {bottom: true}}` operate cleanly
+/// in local upright coordinates even for 3-axis rotated text).
+fn text_local_brep_expr(sp: &Spline, height_expr: &str, base_z_expr: &str) -> Option<String> {
+    let t = parse_text_shape(sp.shape.as_deref()?)?;
+    if t.text.trim().is_empty() {
         return None;
     }
-    let font = if mono { "@mono" } else { "@sans" };
+    let mut opts = vec![
+        format!("text: {}", splash_string_lit(&t.text)),
+        format!("size: {}", mm(t.size)),
+        format!("depth: {height_expr}"),
+    ];
+    push_text_typography_opts(&t, &mut opts);
+    opts.push("plane: @xz".to_string());
+    if base_z_expr != "0" || t.center[0].abs() > 1e-4 || t.center[1].abs() > 1e-4 {
+        opts.push(format!("at: [{}, {base_z_expr}, {}]", mm(t.center[0]), mm(-t.center[1])));
+    }
+    if t.turn.abs() > 1e-4 {
+        opts.push(format!("rotate: [0°, {}, 0°]", deg(t.turn)));
+    }
+    Some(format!("m.brep.text({{{}}})", opts.join(" ")))
+}
+
+/// Emit `m.brep.text({text: ..., size: ..., depth: <height_expr>, ...})` positioned on `sp`'s
+/// plane, centre, `z`, and `turn`.
+fn text_extrude_expr(sp: &Spline, height_val: f64, height_expr: &str) -> Option<String> {
+    let t = parse_text_shape(sp.shape.as_deref()?)?;
+    if t.text.trim().is_empty() {
+        return None;
+    }
     let z0 = if height_val < 0.0 { sp.z + height_val } else { sp.z };
     let (at, rot) = if let Some(pl) = sp.plane {
-        let origin = pl.to_plate(center, z0);
-        let (sn, cs) = turn.to_radians().sin_cos();
+        let origin = pl.to_plate(t.center, z0);
+        let (sn, cs) = t.turn.to_radians().sin_cos();
         let u = [
             pl.u[0] * cs + pl.v[0] * sn,
             pl.u[1] * cs + pl.v[1] * sn,
@@ -2927,23 +3104,22 @@ fn text_extrude_expr(sp: &Spline, height_val: f64, height_expr: &str) -> Option<
         ];
         SketchPlane { origin, u, v, normal: pl.normal }.to_script_at_rotate()
     } else {
-        ([center[0], z0, -center[1]], [0.0, turn, 0.0])
+        ([t.center[0], z0, -t.center[1]], [0.0, t.turn, 0.0])
     };
     let mut opts = vec![
-        format!("text: {}", splash_string_lit(&text)),
-        format!("size: {}", mm(size)),
+        format!("text: {}", splash_string_lit(&t.text)),
+        format!("size: {}", mm(t.size)),
         format!("depth: {height_expr}"),
-        "align: @center".to_string(),
-        format!("font: {font}"),
-        "plane: @xz".to_string(),
     ];
+    push_text_typography_opts(&t, &mut opts);
+    opts.push("plane: @xz".to_string());
     if at.iter().any(|v| v.abs() > 1e-4) {
         opts.push(format!("at: [{}, {}, {}]", mm(at[0]), mm(at[1]), mm(at[2])));
     }
     if rot.iter().any(|v| v.abs() > 1e-4) {
         opts.push(format!("rotate: [{}, {}, {}]", deg(rot[0]), deg(rot[1]), deg(rot[2])));
     }
-    Some(format!("m.text({{{}}})", opts.join(" ")))
+    Some(format!("m.brep.text({{{}}})", opts.join(" ")))
 }
 
 /// Emit an exact B-rep Splash expression extruding closed spline `sp` from local height `z_start`
@@ -3711,11 +3887,11 @@ impl Sketch {
                     return Err("Extrude: the spline must be closed".into());
                 }
                 if let Some(sh) = sp.shape.as_deref() {
-                    if let Some((text, size, ..)) = parse_text_shape(sh) {
-                        if text.trim().is_empty() {
+                    if let Some(t) = parse_text_shape(sh) {
+                        if t.text.trim().is_empty() {
                             return Err("Extrude: enter at least one character of text".into());
                         }
-                        if size <= 0.0 {
+                        if t.size <= 0.0 {
                             return Err("Extrude: text size must be above zero".into());
                         }
                     }
@@ -4397,6 +4573,13 @@ impl Sketch {
                     sketch_text(&scaled_xy(p, c, at(k_for_z(za))), curved), mm(za), sketch_text(&scaled_xy(p, c, at(k_for_z(zb))), curved), mm(zb));
                 format!("m.brep.subtract({}, {})", loft(&outer, z0, z1), loft(&inner, z0 - 1.0, z1 + 1.0))
             }
+            // text extrusion: exact B-rep glyph curves in local @xz space (placed onto sp.plane
+            // after top/bottom bevels & chamfers in `source()`)
+            Make::Extrude { of: s, .. } if self.spline(s).and_then(|sp| text_local_brep_expr(sp, "ABS_HEIGHT", "BASE_Z")).is_some() => {
+                self.spline(s)
+                    .and_then(|sp| text_local_brep_expr(sp, "ABS_HEIGHT", "BASE_Z"))
+                    .unwrap_or_default()
+            }
             // tapered or twisted: a loft from the base outline to the scaled/rotated top outline
             // (ordered strictly bottom-to-top for both positive and negative signed heights)
             Make::Extrude { of: s, height, taper, twist, .. } if !taper_is_straight(*taper) || twist.abs() > 1e-6 => {
@@ -4745,31 +4928,13 @@ impl Sketch {
                 // an extrusion: its height and bevels as params, each with a handle (from its
                 // middle along signed height; down from the top and up from the bottom at its rightmost point)
                 (Make::Extrude { of: s, height, top, bottom, top_chamfer, bottom_chamfer, taper, .. }, Some(sp)) => {
-                    if let Some(text_expr) = text_extrude_expr(sp, *height, &format!("{n}_h")) {
-                        let c = sp.centre();
-                        out.push_str(&format!("let {n}_height = param({}, min: -400mm, max: 400mm, label: \"Height\", group: \"{n}\")\n", mm(*height)));
-                        out.push_str(&format!("let {n}_h = if {n}_height < 0 {{ 0mm - {n}_height }} else {{ {n}_height }}\n"));
-                        let post = self.post_ops_for(n);
-                        let done_lhs = post.map_or_else(|| format!("{n}_done"), |(b, _)| b.to_string());
-                        out.push_str(&format!("let {done_lhs} = {text_expr}\n"));
-                        if let Some((_, body)) = post {
-                            out.push_str(body);
-                            if !body.ends_with('\n') {
-                                out.push('\n');
-                            }
-                        }
-                        if sp.plane.is_none() {
-                            let (cx, cy) = (mm(c[0]), mm(-c[1]));
-                            out.push_str(&format!("handle({n}_height, Arrow{{from: [{cx}, {s}.z, {cy}] to: [{cx}, {s}.z + {n}_height, {cy}]}})\n"));
-                        }
-                        out.push_str(&format!("object({n}_done, name: \"{n}\")\n"));
-                        continue;
-                    }
                     let c = sp.centre();
                     let edge = sp.points.iter().copied().fold([f64::MIN, 0.0], |a, p| if p[0] > a[0] { p } else { a });
                     let (lo, hi) = sp.points.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
                     let span_cap = |scale: [f64; 2]| -> f64 {
-                        if let Some(cap) = sp.shape.as_deref().and_then(|text| {
+                        if let Some(t) = sp.shape.as_deref().and_then(parse_text_shape) {
+                            (t.size.abs() * 0.12).max(0.2)
+                        } else if let Some(cap) = sp.shape.as_deref().and_then(|text| {
                             let mut w = text.split_whitespace();
                             let kind = w.next()?;
                             let nums: Vec<f64> = w.map(|v| v.parse().ok()).collect::<Option<_>>()?;
@@ -6899,17 +7064,7 @@ pub fn changes(instance: &str, file: &str, new: bool, renew: bool, sketch: &Sket
             out.push(place(PlaceArg::Print(!w.sheet)));
         }
         // an extrusion's or loft's height/bevels are the script's own: no value kept beside it
-        if let Make::Extrude { of, .. } = &s.make {
-            let is_text = sketch
-                .spline(of)
-                .and_then(|sp| sp.shape.as_deref())
-                .and_then(parse_text_shape)
-                .is_some();
-            let params: &[&str] = if is_text { &["height"] } else { &["height", "top", "bottom"] };
-            for p in params {
-                out.push(Change::Param { instance: instance.into(), name: format!("{}_{p}", s.name), value: None });
-            }
-        } else if matches!(s.make, Make::ExtrudeRegion { .. }) {
+        if matches!(s.make, Make::Extrude { .. } | Make::ExtrudeRegion { .. }) {
             for p in ["height", "top", "bottom"] {
                 out.push(Change::Param { instance: instance.into(), name: format!("{}_{p}", s.name), value: None });
             }

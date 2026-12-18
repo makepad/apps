@@ -267,6 +267,13 @@ pub enum Named {
     Vertex(Vec<String>),
 }
 
+/// Compact triangle surface of a picked or hovered exact face, in the solid's model frame (mm).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FaceSurface {
+    pub positions: Vec<P3>,
+    pub indices: Vec<u32>,
+}
+
 /// One pick.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pick {
@@ -297,6 +304,9 @@ pub struct Pick {
     pub named: Option<Named>,
     /// What the view draws of it, in `on`'s model frame: an edge's curve, a face's outline.
     pub outline: Vec<Vec<P3>>,
+    /// On an exact face pick, the face's own triangle mesh in `on`'s model frame (mm) so the
+    /// viewport can highlight the face surface itself rather than its boundary edges.
+    pub surface: Option<Arc<FaceSurface>>,
     /// On a part drawn from its field, the features the view tints and how strongly
     /// ([`makepad_csg_sdf::SdfNode::Id`]): an edit's, or a crease's two at half.
     pub tint: Vec<(u32, f32)>,
@@ -378,9 +388,14 @@ pub struct Picks {
     dropped: Vec<String>,
     /// The exact bodies read on the build `on`, by resolved solid (`None`: not exact).
     exact: Vec<(String, Option<Arc<fab_model::eval::ExactBody>>)>,
+    /// Cached per-triangle face meshes read on the build `on`, by resolved solid.
+    exact_meshes: Vec<(String, Option<Arc<(Arc<makepad_csg_graph::TriMesh>, Arc<Vec<u32>>)>>)>,
     /// Those read on the build before, until the picks follow the newer one: what a renamed
     /// solid's key was called.
     before: Vec<(String, Option<Arc<fab_model::eval::ExactBody>>)>,
+    /// Face surface extracted by the most recent `Gesture::Hover` query (taken once by the host
+    /// to avoid JSON-serializing triangle arrays on every pointer move).
+    pub last_hover_surface: Option<Arc<FaceSurface>>,
 }
 
 /// What is asked for: a pick named by the AI, or by the view's ray.
@@ -985,8 +1000,8 @@ impl Session {
                 format!("The whole printed object `{}` ({}{}).{}", first.short, first.builder, size(&first), wall_words),
             ),
             Kind::Face | Kind::Edge | Kind::Chain | Kind::Vertex => {
-                let (label, write, what, (selector, written), outline, editable_bevel, exact_at) = self.describe_exact(want, &first, want.at)?;
-                return Ok(Pick { id: String::new(), kind: want.kind, object, on: want.on.clone(), solids, at: exact_at.or(at), bounds: first.bounds, label, write, what: format!("{what}{wall_words}"), selector: Some(selector), written, named: want.named.clone(), outline, tint, tick, editable_bevel });
+                let (label, write, what, (selector, written), outline, surface, editable_bevel, exact_at) = self.describe_exact(want, &first, want.at)?;
+                return Ok(Pick { id: String::new(), kind: want.kind, object, on: want.on.clone(), solids, at: exact_at.or(at), bounds: first.bounds, label, write, what: format!("{what}{wall_words}"), selector: Some(selector), written, named: want.named.clone(), outline, surface, tint, tick, editable_bevel });
             }
         };
         // On an exact solid, also outline Feature and Body picks so hovering/clicking in Feature
@@ -1028,7 +1043,7 @@ impl Session {
         } else {
             Vec::new()
         };
-        Ok(Pick { id: String::new(), kind: want.kind, object, on: want.on.clone(), solids, at, bounds: first.bounds, label, write, what, selector: None, written: None, named: None, outline, tint, tick, editable_bevel: false })
+        Ok(Pick { id: String::new(), kind: want.kind, object, on: want.on.clone(), solids, at, bounds: first.bounds, label, write, what, selector: None, written: None, named: None, outline, surface: None, tint, tick, editable_bevel: false })
     }
 
     /// Fallback corner-vertex ray pick when the ray grazes outside a silhouette corner (missing
@@ -1383,6 +1398,7 @@ impl Session {
         };
         if !current && !self.picks.exact.is_empty() {
             self.picks.before = std::mem::take(&mut self.picks.exact);
+            self.picks.exact_meshes.clear();
         }
         if let Some((_, b)) = self.picks.exact.iter().find(|(o, _)| o == on) {
             return Ok(b.clone());
@@ -1392,6 +1408,58 @@ impl Session {
             self.picks.exact.push((on.to_string(), b.clone()));
         }
         Ok(b)
+    }
+
+    fn exact_face_mesh(&mut self, on: &str) -> Option<Arc<(Arc<makepad_csg_graph::TriMesh>, Arc<Vec<u32>>)>> {
+        let current = match (&self.picks.on, &self.shown_last()) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if !current && !self.picks.exact_meshes.is_empty() {
+            self.picks.exact_meshes.clear();
+        }
+        if let Some((_, m)) = self.picks.exact_meshes.iter().find(|(o, _)| o == on) {
+            return m.clone();
+        }
+        let m = self.eval.object_exact_face_mesh(on).ok().flatten().map(Arc::new);
+        if current {
+            self.picks.exact_meshes.push((on.to_string(), m.clone()));
+        }
+        m
+    }
+
+    fn exact_face_surface(&mut self, on: &str, ids: &[u32]) -> Option<Arc<FaceSurface>> {
+        if ids.is_empty() {
+            return None;
+        }
+        let pair = self.exact_face_mesh(on)?;
+        let (mesh, tri_face) = (&pair.0, &pair.1);
+        if mesh.triangles.len() != tri_face.len() {
+            return None;
+        }
+        let mut remap = std::collections::HashMap::<u32, u32>::new();
+        let mut positions = Vec::new();
+        let mut indices = Vec::new();
+        for (tri, &fid) in mesh.triangles.iter().zip(tri_face.iter()) {
+            if !ids.contains(&fid) {
+                continue;
+            }
+            for &vi in tri {
+                let Some(&p) = mesh.vertices.get(vi as usize) else {
+                    return None;
+                };
+                let out_i = *remap.entry(vi).or_insert_with(|| {
+                    let idx = positions.len() as u32;
+                    positions.push([p.x, p.y, p.z]);
+                    idx
+                });
+                indices.push(out_i);
+            }
+        }
+        if indices.is_empty() {
+            return None;
+        }
+        Some(Arc::new(FaceSurface { positions, indices }))
     }
 
     /// On exact solid `on`, what model point `p` (and optional model-space view ray
@@ -1709,10 +1777,11 @@ impl Session {
     }
 
     /// An exact pick (face, edge, chain or vertex) found by its names on this build: what to write,
-    /// what it is, its selector (as text and as names), outline, whether it is an editable bevel
-    /// face, and an optional snapped exact `(point, normal)` override (used for corner vertices).
+    /// what it is, its selector (as text and as names), outline, optional face triangle surface,
+    /// whether it is an editable bevel face, and an optional snapped exact `(point, normal)`
+    /// override (used for corner vertices).
     /// `at`: where it was pointed at (it chooses among an edge's pieces).
-    fn describe_exact(&mut self, want: &Want, first: &Facts, at: Option<P3>) -> Result<(String, Vec<String>, String, (String, Option<Written>), Vec<Vec<P3>>, bool, Option<(P3, P3)>), String> {
+    fn describe_exact(&mut self, want: &Want, first: &Facts, at: Option<P3>) -> Result<(String, Vec<String>, String, (String, Option<Written>), Vec<Vec<P3>>, Option<Arc<FaceSurface>>, bool, Option<(P3, P3)>), String> {
         let b = self.exact_body(&want.on)?.ok_or_else(|| format!("`{}` is no longer an exact solid", short(&want.on)))?;
         let named = want.named.clone().ok_or("an exact pick without its names")?;
         let statement = |f: &Facts| f.statement.as_ref().map_or(String::new(), |(place, text)| format!(" at {place} `{text}`"));
@@ -1741,6 +1810,7 @@ impl Session {
                     pieces.iter().map(|f| f.id).collect()
                 };
                 let outline = b.edges.iter().filter(|e| e.faces.iter().any(|f| ids.contains(f))).map(|e| e.points.clone()).collect();
+                let surface = self.exact_face_surface(&want.on, &ids);
                 let area: f64 = pieces.iter().map(|f| f.size).sum();
                 let normal = face.normal.map_or(String::new(), |n| format!(", facing [{:.2} {:.2} {:.2}]", n[0], n[1], n[2]));
                 let split = if pieces.len() > 1 { format!(", in {} pieces", pieces.len()) } else { String::new() };
@@ -1757,7 +1827,7 @@ impl Session {
                     }
                     None => name.clone(),
                 };
-                Ok((label, write, what, (name, written), outline, bevel_info.is_some(), None))
+                Ok((label, write, what, (name, written), outline, surface, bevel_info.is_some(), None))
             }
             Named::Edge(pair) => {
                 let pieces = inspect::edges_between(&b, &pair[0], &pair[1]);
@@ -1793,7 +1863,7 @@ impl Session {
                 };
                 let named = |text: &str| edge.faces.iter().find_map(|f| inspect::face_named(&b, *f, text)).cloned();
                 let written = named(&pair[0]).zip(named(&pair[1])).map(|(a, c)| Written::new(&b, WrittenNames::Edge([a, c], inspect::edge_near(&b, [pair[0].as_str(), pair[1].as_str()], edge), chain)));
-                Ok((pair.join(", "), write, what, (selector, written), outline, false, None))
+                Ok((pair.join(", "), write, what, (selector, written), outline, None, false, None))
             }
             Named::EdgeNear(near_pt) => {
                 let probe_pt = at.unwrap_or(near_pt);
@@ -1828,7 +1898,7 @@ impl Session {
                 };
                 let written = Some(Written::new(&b, WrittenNames::EdgeNear(edge.at, chain)));
                 let label = format!("edge ({:.1}, {:.1}, {:.1})", edge.at[0], edge.at[1], edge.at[2]);
-                Ok((label, write, what, (selector, written), outline, false, None))
+                Ok((label, write, what, (selector, written), outline, None, false, None))
             }
             Named::Vertex(faces) => {
                 let vertex = if faces.is_empty() {
@@ -1876,7 +1946,7 @@ impl Session {
                 } else {
                     format!("corner ({} faces)", faces.len())
                 };
-                Ok((label, write, what, (selector, written), outline, false, Some((vertex.at, vertex.dir))))
+                Ok((label, write, what, (selector, written), outline, None, false, Some((vertex.at, vertex.dir))))
             }
         }
     }
@@ -2124,6 +2194,7 @@ impl Session {
         }
         self.picks.on = self.shown_last();
         let mut before = std::mem::take(&mut self.picks.exact);
+        self.picks.exact_meshes.clear();
         if before.is_empty() {
             before = std::mem::take(&mut self.picks.before);
         }
@@ -2221,10 +2292,15 @@ impl Session {
 
     fn point_result(&mut self, want: Option<Want>, gesture: Gesture, normal: Option<P3>, drain: bool) -> Result<S, String> {
         if matches!(gesture, Gesture::Hover) {
-            // the view draws what a click would take: its outline too
+            // the view draws what a click would take: its outline (and face surface) too
             return Ok(match want {
                 Some(w) => {
                     let pick = self.describe_hit(&w, normal)?;
+                    self.picks.last_hover_surface = if pick.kind == Kind::Face {
+                        pick.surface.clone()
+                    } else {
+                        None
+                    };
                     let mut f = vec![("hover", pick.value())];
                     if !pick.outline.is_empty() {
                         f.push(("outline", arr(pick.outline.iter().map(|line| arr(line.iter().map(|p| arr(p.iter().map(|x| n(*x)))))))));
@@ -2243,7 +2319,10 @@ impl Session {
                     }
                     obj(f)
                 }
-                None => obj(vec![("hover", S::Nil)]),
+                None => {
+                    self.picks.last_hover_surface = None;
+                    obj(vec![("hover", S::Nil)])
+                }
             });
         }
         let adding = matches!(gesture, Gesture::Click { add: true });
@@ -2287,6 +2366,7 @@ impl Session {
 
     /// A host operation, never dispatched by tool name. A marked view supplies its own hit.
     pub fn view_pick(&mut self, request: ViewPick) -> Reply {
+        self.picks.last_hover_surface = None;
         self.picks_follow_build();
         let result = match request {
             ViewPick::Retain(on) => {

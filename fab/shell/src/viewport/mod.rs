@@ -358,6 +358,18 @@ pub struct DrawFabPickLines {
     halo: Vec4f,
 }
 
+/// The picks' highlighted faces in the composite (see `dsl.rs`).
+#[derive(Script, ScriptHook, Debug)]
+#[repr(C)]
+pub struct DrawFabPickFaces {
+    #[deref]
+    draw_vars: DrawVars,
+    #[live]
+    color: Vec4f,
+    #[live(0.36)]
+    alpha: f32,
+}
+
 /// A resin printer's layer image on the parts' cut (see `dsl.rs`).
 #[derive(Script, ScriptHook, Debug)]
 #[repr(C)]
@@ -498,6 +510,11 @@ impl DrawGeometry for DrawFabLines {
     }
 }
 impl DrawGeometry for DrawFabPickLines {
+    fn vars(&mut self) -> &mut DrawVars {
+        &mut self.draw_vars
+    }
+}
+impl DrawGeometry for DrawFabPickFaces {
     fn vars(&mut self) -> &mut DrawVars {
         &mut self.draw_vars
     }
@@ -667,6 +684,19 @@ fn pick_overlay_key(state: &AppState, pane: PaneId) -> u64 {
         same_cam.hash(&mut h);
         if same_cam {
             under.object.hash(&mut h);
+            under.words.hash(&mut h);
+            if let Some(surface) = &under.surface {
+                true.hash(&mut h);
+                surface.positions.len().hash(&mut h);
+                surface.indices.len().hash(&mut h);
+                for p in surface.positions.iter().take(8) {
+                    p[0].to_bits().hash(&mut h);
+                    p[1].to_bits().hash(&mut h);
+                    p[2].to_bits().hash(&mut h);
+                }
+            } else {
+                false.hash(&mut h);
+            }
             if let Some((obj, lines)) = &under.outline {
                 obj.hash(&mut h);
                 lines.len().hash(&mut h);
@@ -720,13 +750,94 @@ fn pick_lines(state: &AppState, pane: PaneId) -> [Vec<Vec<Vec3f>>; 4] {
         }
     }
     if let (Some(under), None, None) = (&picks.under, &picks.other, &picks.menu) {
-        if let Some((object, lines)) = under.outline.as_ref().filter(|_| under.view.0 == *state.view.camera(pane)) {
-            world(object, None, lines, &mut out[1]);
+        if under.surface.is_none() {
+            if let Some((object, lines)) = under.outline.as_ref().filter(|_| under.view.0 == *state.view.camera(pane)) {
+                world(object, None, lines, &mut out[1]);
+            }
         }
     }
     for pick in picks.list.iter() {
+        // Exact face picks highlight their surface triangles (`pick_faces`) instead of boundary edges.
+        if pick.kind == "face" && pick.surface.is_some() {
+            continue;
+        }
         let lit = picks.lit.as_deref() == Some(pick.id.as_str());
         world(&pick.object, Some(pick.label.as_str()), &pick.outline, &mut out[if lit { 3 } else { 2 }]);
+    }
+    out
+}
+
+/// Exact face surface highlights in world space, by group:
+/// 0 = hovered face under the pointer (skipped if already selected),
+/// 1 = selected faces,
+/// 2 = selected face whose chat chip is hovered (`lit`).
+fn pick_faces(state: &AppState, pane: PaneId) -> [(Vec<u32>, Vec<f32>); 3] {
+    use crate::tools::picks::{on_plate_for, PickSurface};
+    let picks = &state.picks;
+    let mut out: [(Vec<u32>, Vec<f32>); 3] = Default::default();
+    let append = |object: &str, label: Option<&str>, surface: &PickSurface, dst: &mut (Vec<u32>, Vec<f32>)| {
+        if surface.positions.is_empty() || surface.indices.len() < 3 {
+            return;
+        }
+        if state.plate.parts.iter().any(|p| p.object == object && p.hidden) {
+            return;
+        }
+        let Some(world_pos): Option<Vec<Vec3f>> = surface
+            .positions
+            .iter()
+            .map(|p| on_plate_for(state, object, label, *p).map(crate::tools::transform::mm_to_world))
+            .collect()
+        else {
+            return;
+        };
+        let mut normals = vec![Vec3f::default(); world_pos.len()];
+        let base = (dst.1.len() / VERTEX_STRIDE) as u32;
+        for tri in surface.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            let (Some(&a), Some(&b), Some(&c)) = (world_pos.get(i0), world_pos.get(i1), world_pos.get(i2)) else {
+                continue;
+            };
+            let e1 = b - a;
+            let e2 = c - a;
+            let n = vec3(
+                e1.y * e2.z - e1.z * e2.y,
+                e1.z * e2.x - e1.x * e2.z,
+                e1.x * e2.y - e1.y * e2.x,
+            );
+            normals[i0] += n;
+            normals[i1] += n;
+            normals[i2] += n;
+            dst.0.extend_from_slice(&[base + tri[0], base + tri[1], base + tri[2]]);
+        }
+        dst.1.reserve(world_pos.len() * VERTEX_STRIDE);
+        for (p, n) in world_pos.iter().zip(normals.iter()) {
+            let len = n.length();
+            let nu = if len > 1e-12 { *n * (1.0 / len) } else { vec3(0.0, 0.0, 1.0) };
+            dst.1.extend_from_slice(&[p.x, p.y, p.z, 0.0, nu.x, nu.y, nu.z, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        }
+    };
+    if let (Some(under), None, None) = (&picks.under, &picks.other, &picks.menu) {
+        if under.view.0 == *state.view.camera(pane) {
+            if let Some(surface) = &under.surface {
+                let already_selected = picks.list.iter().any(|pick| {
+                    pick.kind == "face"
+                        && pick.object == under.object
+                        && under.words == format!("{} {}", pick.kind, pick.label)
+                });
+                if !already_selected {
+                    append(&under.object, None, surface, &mut out[0]);
+                }
+            }
+        }
+    }
+    for pick in picks.list.iter() {
+        if pick.kind != "face" {
+            continue;
+        }
+        if let Some(surface) = &pick.surface {
+            let lit = picks.lit.as_deref() == Some(pick.id.as_str());
+            append(&pick.object, Some(pick.label.as_str()), surface, &mut out[if lit { 2 } else { 1 }]);
+        }
     }
     out
 }
@@ -1087,6 +1198,13 @@ pub struct FabViewport {
     draw_pick_lines: DrawFabPickLines,
     #[live]
     draw_pick_lit: DrawFabPickLines,
+    /// The picks' highlighted faces: what a click would take, the picks, the one whose chat chip is lit.
+    #[live]
+    draw_pick_face_under: DrawFabPickFaces,
+    #[live]
+    draw_pick_face: DrawFabPickFaces,
+    #[live]
+    draw_pick_face_lit: DrawFabPickFaces,
     #[live]
     draw_resin_layer: DrawFabResinLayer,
     #[live]
@@ -1367,6 +1485,9 @@ pub struct FabViewport {
     /// The picks' outlines as lines, by [`PickLines`] group: the vertices they were made of.
     #[rust]
     pick_geometry: [Option<(Vec<f32>, Geometry)>; 4],
+    /// The picks' highlighted faces as triangle meshes, by group: hover, selected, lit.
+    #[rust]
+    pick_face_geometry: [Option<(Vec<u32>, Vec<f32>, Geometry)>; 3],
     /// The quad a resin layer's image lies on: the stack's footprint on the bed (its pixels and
     /// their pitch), lifted to each layer's top as it draws.
     #[rust]
@@ -2707,12 +2828,17 @@ impl FabViewport {
         // rig: `nooutline` draws no layer outline (the skins' statistics of the 9x reference)
         let outline = print::outline_at(state, print_frame).filter(|_| !rig_mode().split_whitespace().any(|w| w == "nooutline"));
         let resin = state.resin_shown().and_then(|r| Some((r, r.image.as_ref().filter(|im| !im.is_empty())?, r.texture.as_ref()?)));
+        let face_picks = pick_faces(state, self.pane);
+        let no_face_picks = face_picks.iter().all(|(idx, _)| idx.is_empty());
+        if no_face_picks {
+            self.pick_face_geometry = Default::default();
+        }
         let picks = pick_lines(state, self.pane);
         let no_picks = picks.iter().all(|g| g.is_empty());
         if no_picks {
             self.pick_geometry = Default::default();
         }
-        if !show_grid && !show_axes && volume.is_none() && outline.is_none() && resin.is_none() && ring.is_none() && no_picks {
+        if !show_grid && !show_axes && volume.is_none() && outline.is_none() && resin.is_none() && ring.is_none() && no_picks && no_face_picks {
             return;
         }
         let radius = if aabb_is_empty(&state.scene.bounds) {
@@ -2846,6 +2972,32 @@ impl FabViewport {
             // A line two points wide, one through its joints.
             self.draw_head_ring.draw_vars.set_uniform(cx.cx, live_id!(u_px), &[px[0], px[1], px[2], 1.0]);
             self.draw_head_ring.draw_geometry(cx.cx, gid);
+            self.draw_calls += 1;
+        }
+        // Highlighted faces, drawn before pick lines so edges/gizmo lines stay crisp on top.
+        for (group, (index, vertices)) in face_picks.into_iter().enumerate() {
+            if index.is_empty() {
+                self.pick_face_geometry[group] = None;
+                continue;
+            }
+            if self.pick_face_geometry[group]
+                .as_ref()
+                .is_none_or(|(idx, v, _)| *idx != index || *v != vertices)
+            {
+                let g = self.pick_face_geometry[group]
+                    .take()
+                    .map_or_else(|| Geometry::new(cx.cx), |(_, _, g)| g);
+                g.update(cx.cx, index.clone(), vertices.clone());
+                self.pick_face_geometry[group] = Some((index, vertices, g));
+            }
+            let gid = self.pick_face_geometry[group].as_ref().unwrap().2.geometry_id();
+            let draw = match group {
+                0 => &mut self.draw_pick_face_under,
+                1 => &mut self.draw_pick_face,
+                _ => &mut self.draw_pick_face_lit,
+            };
+            draw.draw_vars.set_texture(0, &self.aux_texture);
+            draw.draw_geometry(cx.cx, gid);
             self.draw_calls += 1;
         }
         // The picks' outlines, over the parts: a run behind something dimmed and dashed. Their
@@ -6322,6 +6474,7 @@ mod pick_overlay_key_tests {
             words: "edge op2.bottom, op2.side(0)".into(),
             view: (cam, rect),
             outline: Some(("merge1/merged_done".into(), vec![vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]])),
+            surface: None,
             object: "merge1/merged_done".into(),
             tint: Vec::new(),
             tick: None,
@@ -6345,6 +6498,134 @@ mod pick_overlay_key_tests {
         state.picks.lit = Some("p1".into());
         let k_lit = pick_overlay_key(&state, pane);
         assert_ne!(k_lit, k_picked, "highlighting a pick chip invalidates composite cache");
+    }
+
+    #[test]
+    fn selected_and_hovered_faces_highlight_surface_instead_of_boundary_edges() {
+        use crate::tools::picks::{PickSurface, PickView, Under};
+        let mut state = AppState::default();
+        let pane = PaneId::PLATE_ZERO;
+        let cam = *state.view.camera(pane);
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(800.0, 600.0) };
+        state.plate.parts.push(PlatePart {
+            object: "box1/box1".into(),
+            script: "box1".into(),
+            name: "box1".into(),
+            model_from_printer: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            ..Default::default()
+        });
+
+        let right_surface = Arc::new(PickSurface {
+            positions: vec![
+                [10.0, -10.0, -10.0],
+                [10.0, 10.0, -10.0],
+                [10.0, 10.0, 10.0],
+                [10.0, -10.0, 10.0],
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        });
+        let top_surface = Arc::new(PickSurface {
+            positions: vec![
+                [-10.0, -10.0, 10.0],
+                [10.0, -10.0, 10.0],
+                [10.0, 10.0, 10.0],
+                [-10.0, 10.0, 10.0],
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        });
+        let outline = Arc::new(vec![
+            vec![[10.0, -10.0, -10.0], [10.0, 10.0, -10.0]],
+            vec![[10.0, 10.0, -10.0], [10.0, 10.0, 10.0]],
+        ]);
+
+        // 1. Selected face with surface mesh highlights its triangles (group 1) and emits NO pick_lines.
+        state.picks.list = Arc::new(vec![PickView {
+            id: "p1".into(),
+            kind: "face".into(),
+            label: "box1.right".into(),
+            object: "box1/box1".into(),
+            at: Some(([10.0, 0.0, 0.0], [1.0, 0.0, 0.0])),
+            bounds: None,
+            outline: outline.clone(),
+            surface: Some(right_surface.clone()),
+            tint: Vec::new(),
+        }]);
+        let lines = pick_lines(&state, pane);
+        assert!(lines[2].is_empty() && lines[3].is_empty(), "selected face with surface must not draw boundary edges");
+        let faces = pick_faces(&state, pane);
+        assert!(faces[0].0.is_empty());
+        assert_eq!(faces[1].0.len(), 6, "selected face emits 2 triangles (6 indices)");
+        assert_eq!(faces[1].1.len(), 4 * VERTEX_STRIDE, "selected face emits 4 world vertices");
+        assert!(faces[2].0.is_empty());
+
+        // 2. Chat-chip hover moves the face highlight to group 2 (lit) without re-enabling edges.
+        state.picks.lit = Some("p1".into());
+        assert!(pick_lines(&state, pane)[3].is_empty());
+        let faces_lit = pick_faces(&state, pane);
+        assert!(faces_lit[1].0.is_empty());
+        assert_eq!(faces_lit[2].0.len(), 6);
+        state.picks.lit = None;
+
+        // 3. Hovering a different face highlights group 0 and suppresses hover boundary edges.
+        state.picks.under = Some(Under {
+            at: dvec2(400.0, 200.0),
+            words: "face box1.top".into(),
+            view: (cam, rect),
+            outline: Some(("box1/box1".into(), (*outline).clone())),
+            surface: Some(top_surface.clone()),
+            object: "box1/box1".into(),
+            tint: Vec::new(),
+            tick: None,
+            point: None,
+        });
+        let k_top = pick_overlay_key(&state, pane);
+        assert!(pick_lines(&state, pane)[1].is_empty(), "hovered face with surface must not draw boundary edges");
+        let faces_hover = pick_faces(&state, pane);
+        assert_eq!(faces_hover[0].0.len(), 6, "hovered face highlights in group 0");
+        assert_eq!(faces_hover[1].0.len(), 6, "selected face stays highlighted in group 1");
+
+        // 4. Hovering the SAME already-selected face suppresses duplicate hover tint to avoid muddy blending.
+        state.picks.under.as_mut().unwrap().words = "face box1.right".into();
+        state.picks.under.as_mut().unwrap().surface = Some(right_surface);
+        let k_right = pick_overlay_key(&state, pane);
+        assert_ne!(k_top, k_right, "switching hovered face surface invalidates composite cache");
+        let faces_same = pick_faces(&state, pane);
+        assert!(faces_same[0].0.is_empty(), "hovering already-selected face must not double-tint");
+        assert_eq!(faces_same[1].0.len(), 6);
+
+        // 5. Edge picks still draw via pick_lines and emit nothing in pick_faces.
+        state.picks.under = None;
+        state.picks.list = Arc::new(vec![PickView {
+            id: "p2".into(),
+            kind: "edge".into(),
+            label: "box1.right, box1.top".into(),
+            object: "box1/box1".into(),
+            at: None,
+            bounds: None,
+            outline: outline.clone(),
+            surface: None,
+            tint: Vec::new(),
+        }]);
+        assert_eq!(pick_lines(&state, pane)[2].len(), 2, "edge pick keeps outline lines");
+        assert!(pick_faces(&state, pane).iter().all(|(idx, _)| idx.is_empty()));
+
+        // 6. Face pick without surface mesh gracefully falls back to outline lines.
+        state.picks.list = Arc::new(vec![PickView {
+            id: "p3".into(),
+            kind: "face".into(),
+            label: "box1.right".into(),
+            object: "box1/box1".into(),
+            at: None,
+            bounds: None,
+            outline,
+            surface: None,
+            tint: Vec::new(),
+        }]);
+        assert_eq!(pick_lines(&state, pane)[2].len(), 2, "face without surface falls back to outline");
     }
 
     #[test]

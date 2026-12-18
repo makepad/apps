@@ -372,11 +372,9 @@ script_mod! {
         flow: Down
         // Header styled like the Parts/Part sidebar: title, inline search, flat Repair mesh action,
         // and minimize/expand chevron.
-        side_bar := mod.widgets.FabEditorBar{
+        side_bar := mod.widgets.FabCardBar{
             padding: Inset{left: 4 right: 2}
             spacing: 4
-            draw_bg +: { line: 0.0 }
-            rule +: { visible: false }
             title := mod.widgets.FabLabel{
                 width: Fit text: "Printability"
                 draw_text +: { text_style: theme.font_bold{font_size: fab.font_size_ui} }

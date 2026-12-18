@@ -4876,6 +4876,255 @@ fn sketch_text_extrudes_cleanly_on_bed_and_3d_face() {
     assert!((b2.min[0] - 120.0).abs() < 0.1 && (b2.max[0] - 123.0).abs() < 0.1, "vertical +X face text extrudes along +X from 120 to 123: {b2:?}");
 }
 
+#[test]
+fn text2_system_font_and_typography_options_extrude_cleanly() {
+    use crate::sketch::{Make, Sketch, Solid, Spline};
+    let make_sketch = |shape: &str| Sketch {
+        splines: vec![Spline {
+            name: "spline1".into(),
+            points: vec![[80.0, 70.0], [120.0, 70.0], [120.0, 90.0], [80.0, 90.0]],
+            z: 0.0,
+            smooth: false,
+            closed: true,
+            handles: Vec::new(),
+            shape: Some(shape.into()),
+            plane: None,
+            project: None,
+        }],
+        solids: vec![Solid {
+            name: "extrude1".into(),
+            make: Make::Extrude {
+                of: "spline1".into(),
+                height: 4.0,
+                top: 0.0,
+                bottom: 0.0,
+                top_chamfer: false,
+                bottom_chamfer: false,
+                taper: [1.0, 1.0],
+                twist: 0.0,
+            },
+        }],
+        tail: Vec::new(),
+    };
+    let tight = make_sketch("text2 100 80 14 0 0 1.15 1 700 0 1 0 Helvetica%20Neue Bold ab\\ncd");
+    let wide = make_sketch("text2 100 80 14 0 3 2.0 1 700 0 1 1 Helvetica%20Neue Bold ab\\ncd");
+    assert_eq!(Sketch::parse(&wide.source()), Some(wide.clone()));
+
+    let (mut m1, mut e1) = setup();
+    let (_, _, ev1) = apply(&mut m1, &mut e1, "t1", crate::sketch::changes("sketch1", "sketch1.cad.splash", true, false, &tight));
+    let b1 = ev1.plate.placed_parts().find(|p| p.name == "extrude1").expect("tight text placed").bounds();
+
+    let (mut m2, mut e2) = setup();
+    let (_, _, ev2) = apply(&mut m2, &mut e2, "t2", crate::sketch::changes("sketch1", "sketch1.cad.splash", true, false, &wide));
+    let b2 = ev2.plate.placed_parts().find(|p| p.name == "extrude1").expect("wide text placed").bounds();
+
+    let w1 = b1.max[0] - b1.min[0];
+    let w2 = b2.max[0] - b2.min[0];
+    let h1 = b1.max[1] - b1.min[1];
+    let h2 = b2.max[1] - b2.min[1];
+    assert!((b2.max[2] - 4.0).abs() < 0.05, "extrudes cleanly to 4mm: {b2:?}");
+    assert!(w2 > w1 + 2.5, "tracking + uppercase widens 3D B-rep text: {w2:.2} vs {w1:.2}");
+    assert!(h2 > h1 + 8.0, "line_height increases 3D B-rep multi-line height: {h2:.2} vs {h1:.2}");
+}
+
+#[test]
+fn sketch_text_rotates_and_extrudes_cleanly_on_all_three_axes() {
+    use crate::sketch::{Make, Sketch, SketchPlane, Solid, Spline};
+    // 1. Standing upright via +90° rotation around plate X: u=+X, v=+Z, normal=-Y.
+    let plane_x90 = SketchPlane {
+        origin: [80.0, 60.0, 20.0],
+        u: [1.0, 0.0, 0.0],
+        v: [0.0, 0.0, 1.0],
+        normal: [0.0, -1.0, 0.0],
+    };
+    // 2. Standing upright via +90° rotation around plate Y: u=-Z, v=+Y, normal=+X.
+    let plane_y90 = SketchPlane {
+        origin: [150.0, 60.0, 20.0],
+        u: [0.0, 0.0, -1.0],
+        v: [0.0, 1.0, 0.0],
+        normal: [1.0, 0.0, 0.0],
+    };
+    // 3. Combined arbitrary 3-axis rotation (Rx 45°, Ry 35°, Rz 25°) in plate space.
+    let r = crate::eval::rotation_xyz([45.0, 35.0, 25.0]);
+    let plane_3axis = SketchPlane {
+        origin: [110.0, 120.0, 30.0],
+        u: [r[0][0], r[1][0], r[2][0]],
+        v: [r[0][1], r[1][1], r[2][1]],
+        normal: [r[0][2], r[1][2], r[2][2]],
+    };
+    let mk_text = |name: &str, label: &str, turn: f64, plane: SketchPlane| Spline {
+        name: name.into(),
+        points: vec![[-15.0, -6.0], [15.0, -6.0], [15.0, 6.0], [-15.0, 6.0]],
+        z: 0.0,
+        smooth: false,
+        closed: true,
+        handles: Vec::new(),
+        shape: Some(format!("text 0 0 12 0 {turn} {label}")),
+        plane: Some(plane),
+        project: None,
+    };
+    let mk_ext = |name: &str, of: &str, h: f64| Solid {
+        name: name.into(),
+        make: Make::Extrude {
+            of: of.into(),
+            height: h,
+            top: 0.0,
+            bottom: 0.0,
+            top_chamfer: false,
+            bottom_chamfer: false,
+            taper: [1.0, 1.0],
+            twist: 0.0,
+        },
+    };
+    let sketch = Sketch {
+        splines: vec![
+            mk_text("spline1", "FAB", 0.0, plane_x90),
+            mk_text("spline2", "HI", 0.0, plane_y90),
+            mk_text("spline3", "3D", 15.0, plane_3axis),
+        ],
+        solids: vec![
+            mk_ext("extrude1", "spline1", 4.0),
+            mk_ext("extrude2", "spline2", 3.0),
+            mk_ext("extrude3", "spline3", 4.0),
+        ],
+        tail: Vec::new(),
+    };
+    let src = sketch.source();
+    let parsed = Sketch::parse(&src).expect("3-axis rotated text sketch parses back");
+    assert_eq!(parsed.splines.len(), 3);
+    assert_eq!(parsed.solids.len(), 3);
+
+    let (mut m, mut e) = setup();
+    let (_, _, ev) = apply(&mut m, &mut e, "text-3axis", crate::sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sketch));
+    let bounds = |object: &str| {
+        ev.plate
+            .placed_parts()
+            .find(|p| p.object == format!("sketch1/{object}") || p.name == object)
+            .unwrap_or_else(|| panic!("{object} placed"))
+            .bounds()
+    };
+    // X +90°: normal = -Y, so 4mm depth spans y in [56, 60] and upright cap height spans Z around 20.
+    let bx = bounds("extrude1");
+    assert!((bx.min[1] - 56.0).abs() < 0.1 && (bx.max[1] - 60.0).abs() < 0.1, "X-tilted 90° text extrudes 4mm along -Y: {bx:?}");
+    assert!((bx.max[2] - bx.min[2]) > 8.0 && ((bx.min[2] + bx.max[2]) * 0.5 - 20.0).abs() < 2.0, "X-tilted 90° text stands upright in Z: {bx:?}");
+    // Y +90°: normal = +X, so 3mm depth spans x in [150, 153] and width spans Z around 20.
+    let by = bounds("extrude2");
+    assert!((by.min[0] - 150.0).abs() < 0.1 && (by.max[0] - 153.0).abs() < 0.1, "Y-tilted 90° text extrudes 3mm along +X: {by:?}");
+    assert!((by.max[2] - by.min[2]) > 8.0 && ((by.min[2] + by.max[2]) * 0.5 - 20.0).abs() < 3.0, "Y-tilted 90° text spans Z: {by:?}");
+    // Combined 3-axis rotation: non-trivial extent on all 3 axes near origin [110, 120, 30].
+    let b3 = bounds("extrude3");
+    assert!((b3.max[0] - b3.min[0]) > 5.0 && (b3.max[1] - b3.min[1]) > 5.0 && (b3.max[2] - b3.min[2]) > 5.0, "3-axis rotated text spans all 3 axes: {b3:?}");
+    let c3 = [(b3.min[0] + b3.max[0]) * 0.5, (b3.min[1] + b3.max[1]) * 0.5, (b3.min[2] + b3.max[2]) * 0.5];
+    assert!((c3[0] - 110.0).abs() < 5.0 && (c3[1] - 120.0).abs() < 5.0 && (c3[2] - 30.0).abs() < 5.0, "3-axis rotated text stays centered near origin: {c3:?}");
+}
+
+#[test]
+fn extruded_text_supports_top_bottom_and_individual_edge_bevel_and_chamfer() {
+    use crate::sketch::{Make, Sketch, SketchPlane, Solid, Spline};
+    use makepad_csg_graph::edges::{Face, Role};
+    let mk_text = |name: &str, text: &str, size: f64, center: [f64; 2], plane: Option<SketchPlane>| {
+        let shape = format!("text {} {} {} 0 0 {text}", center[0], center[1], size);
+        Spline {
+            name: name.into(),
+            points: vec![[center[0] - 10.0, center[1] - 5.0], [center[0] + 10.0, center[1] - 5.0], [center[0] + 10.0, center[1] + 5.0], [center[0] - 10.0, center[1] + 5.0]],
+            z: 0.0,
+            smooth: false,
+            closed: true,
+            handles: Vec::new(),
+            shape: Some(shape),
+            plane,
+            project: None,
+        }
+    };
+    let r = crate::eval::rotation_xyz([45.0, 30.0, 15.0]);
+    let plane_3axis = Some(SketchPlane {
+        origin: [110.0, 120.0, 30.0],
+        u: [r[0][0], r[1][0], r[2][0]],
+        v: [r[0][1], r[1][1], r[2][1]],
+        normal: [r[0][2], r[1][2], r[2][2]],
+    });
+    let sketch = Sketch {
+        splines: vec![
+            mk_text("spline1", "FAB", 14.0, [90.0, 80.0], None),
+            mk_text("spline2", "FAB", 14.0, [160.0, 80.0], None),
+            mk_text("spline3", "HI", 14.0, [0.0, 0.0], plane_3axis),
+        ],
+        solids: vec![
+            Solid {
+                name: "plain".into(),
+                make: Make::Extrude { of: "spline1".into(), height: 4.0, top: 0.0, bottom: 0.0, top_chamfer: false, bottom_chamfer: false, taper: [1.0, 1.0], twist: 0.0 },
+            },
+            Solid {
+                name: "beveled".into(),
+                make: Make::Extrude { of: "spline2".into(), height: 4.0, top: 0.25, bottom: 0.25, top_chamfer: false, bottom_chamfer: true, taper: [1.0, 1.0], twist: 0.0 },
+            },
+            Solid {
+                name: "tilted".into(),
+                make: Make::Extrude { of: "spline3".into(), height: 4.0, top: 0.25, bottom: 0.25, top_chamfer: true, bottom_chamfer: false, taper: [1.0, 1.0], twist: 0.0 },
+            },
+        ],
+        tail: Vec::new(),
+    };
+    let generated = sketch.source();
+    assert!(generated.contains("m.brep.text("), "extruded text builds via exact m.brep.text:\n{generated}");
+    let parsed = Sketch::parse(&generated).expect("beveled extruded text sketch parses back");
+    assert_eq!(parsed.solids.len(), 3);
+    match &parsed.solids[1].make {
+        Make::Extrude { top, bottom, top_chamfer, bottom_chamfer, .. } => {
+            assert!((*top - 0.25).abs() < 1e-3 && !*top_chamfer, "top round bevel round-trips");
+            assert!((*bottom - 0.25).abs() < 1e-3 && *bottom_chamfer, "bottom chamfer round-trips");
+        }
+        other => panic!("expected Extrude, got {other:?}"),
+    }
+
+    let (mut m, mut e) = setup();
+    let (_, _, ev) = apply(&mut m, &mut e, "text-bevel", crate::sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sketch));
+    assert!(ev.warnings.is_empty(), "extruded text bevel/chamfer warnings: {:?}", ev.warnings);
+    let exact_of = |name: &str| {
+        let obj = ev
+            .plate
+            .placed_parts()
+            .find(|p| p.name == name || p.object == format!("sketch1/{name}"))
+            .unwrap_or_else(|| panic!("{name} placed"))
+            .object
+            .clone();
+        e.object_exact(&obj).unwrap().unwrap_or_else(|| panic!("{name} ({obj}) is exact B-rep"))
+    };
+    let plain_exact = exact_of("plain");
+    let beveled_exact = exact_of("beveled");
+    let tilted_exact = exact_of("tilted");
+    assert!(beveled_exact.measure.volume < plain_exact.measure.volume * 0.995, "beveled+chamfered text removes material: beveled={} plain={}", beveled_exact.measure.volume, plain_exact.measure.volume);
+    assert!(beveled_exact.measure.volume > plain_exact.measure.volume * 0.5, "beveled+chamfered text stays solid: beveled={} plain={}", beveled_exact.measure.volume, plain_exact.measure.volume);
+    assert!(tilted_exact.measure.volume > 10.0, "tilted beveled text builds solid: {}", tilted_exact.measure.volume);
+    assert!(plain_exact.faces.iter().any(|f| f.names.iter().any(|n| matches!(n.role, Role::Named(Face::Top)))));
+    assert!(plain_exact.faces.iter().any(|f| f.names.iter().any(|n| matches!(n.role, Role::Named(Face::Bottom)))));
+    assert!(plain_exact.faces.iter().any(|f| f.names.iter().any(|n| matches!(n.role, Role::Side(_)))));
+    assert!(!plain_exact.edges.is_empty(), "plain text exposes selectable exact edges");
+
+    // Individual sub-element edge fillet and chamfer on `m.brep.text` work directly too.
+    let base_body = "let t = m.brep.text({text: \"F\" size: 14mm depth: 4mm align: @center plane: @xz})\n";
+    for (op_name, stmt) in [
+        ("edge_fillet", "let r = m.brep.fillet(t, 0.3mm, {edges: m.edge(t.top, t.side(0))})\nobject(r)\n"),
+        ("edge_chamfer", "let r = m.brep.chamfer(t, 0.3mm, {edges: m.edge(t.top, t.side(0))})\nobject(r)\n"),
+    ] {
+        let (mut m2, mut e2) = setup();
+        let head2 = m2.head();
+        let (_, eval_res) = m2
+            .apply(
+                &mut e2,
+                op_name,
+                head2,
+                &[sc(Edit::Program { source: src(&format!("{base_body}{stmt}")) })],
+                None,
+            )
+            .unwrap_or_else(|err| panic!("text {op_name} apply failed: {err}"));
+        let (_, ev2) = eval_res.expect("evaluation produced");
+        assert!(ev2.warnings.is_empty(), "text {op_name} warnings: {:?}", ev2.warnings);
+        let ex2 = e2.object_exact("t/r").unwrap().expect("t/r is exact B-rep");
+        assert!(ex2.measure.volume > 10.0, "text {op_name} volume positive: {}", ex2.measure.volume);
+    }
+}
+
 /// A round-cornered rectangle and a circle build from their exact outlines (straight sides and
 /// true arcs, not their points): bevelled, tapered and as a wall, each the size it is drawn.
 #[test]

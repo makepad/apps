@@ -3211,6 +3211,16 @@ impl Evaluator {
         self.graph.brep_centroid(&last[g].graph, node).transpose().map_err(|f| f.message)
     }
 
+    /// Cached tessellation of exact body `name` (`instance/solid`) paired with each triangle's
+    /// face id matching [`Self::object_exact`]. `Ok(None)`: not an exact body or unsupported.
+    pub fn object_exact_face_mesh(&self, name: &str) -> Result<Option<(Arc<TriMesh>, Arc<Vec<u32>>)>, String> {
+        let (last, g, node) = self.solid_node(name)?;
+        match self.graph.brep_face_mesh(&last[g].graph, node) {
+            None => Ok(None),
+            Some(res) => res.map(Some).map_err(|f| f.message),
+        }
+    }
+
     /// An exact body's properties, edges and faces (`instance/solid`). `Ok(None)`: the solid is
     /// not an exact body, or a mesh operation made it one no longer.
     pub fn object_exact(&self, name: &str) -> Result<Option<ExactBody>, String> {

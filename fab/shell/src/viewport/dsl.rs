@@ -1935,6 +1935,60 @@ script_mod! {
         }
     }
 
+    // The picks' highlighted faces (`tools::picks`): an exact part's picked or hovered face
+    // tinted across its surface triangles against `aux` so occluded portions never bleed through.
+    mod.draw.DrawFabPickFaces = mod.std.set_type_default() do #(DrawFabPickFaces::script_shader(vm)){
+        alpha_blend: true
+        depth_write: false
+        cull_mode: @None
+        vertex_pos: vertex_position(vec4f)
+        fb0: fragment_output(0, vec4f)
+        draw_call: uniform_buffer(draw.DrawCallUniforms)
+        draw_pass: uniform_buffer(draw.DrawPassUniforms)
+        draw_list: uniform_buffer(draw.DrawListUniforms)
+        geom: vertex_buffer(mod.fab_geom.FabVertex, mod.fab_geom.FabGeom)
+        aux: texture_2d(float)
+        v_view: varying(vec3f)
+        v_clip: varying(vec4f)
+        v_vnormal: varying(vec3f)
+
+        vertex: fn() {
+            let view4 = self.draw_pass.camera_view * vec4(self.geom.pos.x, self.geom.pos.y, self.geom.pos.z, 1.0)
+            let clip = self.draw_pass.camera_projection * view4
+            self.v_view = view4.xyz
+            self.v_clip = clip
+            self.v_vnormal = (self.draw_pass.camera_view * vec4(self.geom.normal.x, self.geom.normal.y, self.geom.normal.z, 0.0)).xyz
+            self.vertex_pos = clip
+        }
+
+        pixel: fn() -> vec4f {
+            let ndc = self.v_clip.xy / max(self.v_clip.w, 0.000001)
+            let uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5)
+            let g = self.aux.sample_nearest(uv)
+            let my = length(self.v_view)
+            if g.w != 0.0 {
+                if g.x < my - (my * 0.001 + 0.0002) {
+                    discard()
+                }
+            }
+            let persp = clamp((self.draw_pass.camera_projection * vec4(0.0, 0.0, -1.0, 0.0)).w, 0.0, 1.0)
+            let vdir = normalize(self.v_view * persp + vec3(0.0, 0.0, persp - 1.0))
+            let nlen = length(self.v_vnormal)
+            var rim = 0.0
+            if nlen > 0.0001 {
+                let ndv = abs(dot(self.v_vnormal / nlen, vdir))
+                rim = pow(1.0 - clamp(ndv, 0.0, 1.0), 2.0)
+            }
+            let alpha = clamp(self.alpha * self.color.w * (0.90 + 0.30 * rim), 0.0, 0.92)
+            let col = self.color.xyz.mix(vec3(1.0, 1.0, 1.0), 0.14 * rim)
+            return vec4(col * alpha, alpha)
+        }
+
+        fragment: fn() {
+            self.fb0 = self.pixel()
+        }
+    }
+
     // =====================================================================
     // The composite back into the 2D pass.
     // =====================================================================
@@ -2035,6 +2089,10 @@ script_mod! {
         draw_pick_under: mod.draw.DrawFabPickLines{ color: fab.color_vp_measure halo: #x0a0a0ad9 }
         draw_pick_lines: mod.draw.DrawFabPickLines{ color: fab.color_accent halo: #x0a0a0ad9 }
         draw_pick_lit: mod.draw.DrawFabPickLines{ color: #xffffffff halo: #x0a0a0ad9 }
+        // The picks' highlighted faces: what a click would take, the picks, the one whose chip is lit.
+        draw_pick_face_under: mod.draw.DrawFabPickFaces{ color: fab.color_vp_measure alpha: 0.24 }
+        draw_pick_face: mod.draw.DrawFabPickFaces{ color: fab.color_accent alpha: 0.36 }
+        draw_pick_face_lit: mod.draw.DrawFabPickFaces{ color: #x9ad4ffff alpha: 0.50 }
         draw_resin_layer: mod.draw.DrawFabResinLayer{ lit: #x8cd9ff screen: #x0d121a73 }
         draw_see: mod.draw.DrawFabSeeThrough{}
         draw_see_up: mod.draw.DrawFabSeeUp{}

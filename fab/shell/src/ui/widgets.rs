@@ -1367,31 +1367,53 @@ script_mod! {
             scroll_bar_x.use_vertical_finger_scroll: true
             scroll_bar_x.show_handle: false
         }
+        draw_pill: mod.draw.FabFloatBg{}
         draw_mask +: {
-            color: uniform(fab.color_toolbar)
-            pixel: fn() { return vec4(self.color.xyz * self.color.w, self.color.w) }
+            color: uniform(fab.color_float)
+            border_color: uniform(fab.color_float_border)
+            radius: uniform(fab.radius_lg)
+            bar_offset_x: instance(0.0)
+            bar_width: instance(0.0)
+            pixel: fn() {
+                let bw = max(self.bar_width, self.rect_size.x)
+                let p = self.pos * self.rect_size + vec2(self.bar_offset_x, 0.0)
+                let sdf = Sdf2d.viewport(p)
+                sdf.box(0.5, 0.5, bw - 1.0, self.rect_size.y - 1.0, self.radius)
+                sdf.fill_keep(self.color)
+                sdf.stroke(self.border_color, 1.0)
+                return sdf.result
+            }
         }
     }
 
+    // Segmented floating tab toolbar at the top of every docked editor: wraps each contiguous
+    // group of controls in its own rounded floating pill (`FabFloatBg`) with no connecting empty
+    // bar across flexible gaps, automatically merging into one scrollable bar when narrow.
     mod.widgets.FabEditorBar = mod.widgets.FabToolScroll{
         mask: true
-        width: Fill height: #(crate::ui::area_notch::TOOLBAR_H)
-        flow: Right align: Align{y: 0.5} spacing: 6
-        // its ground (a shade above the panel's) and a subtle line along its foot, a whole point
-        // on device pixels
-        show_bg: true
-        draw_bg +: {
-            color: uniform(fab.color_toolbar)
-            line: uniform(0.15)
-            pixel: fn() {
-                let foot = step(self.rect_size.y - 1.0, self.pos.y * self.rect_size.y) * self.line
-                let g = self.color
-                return vec4(g.xyz * g.w * (1.0 - foot), g.w + foot * (1.0 - g.w))
-            }
+        segmented: true
+        width: Fill height: #(crate::ui::area_notch::TOOLBAR_BAR_H)
+        margin: Inset{
+            left: #(crate::ui::area_notch::TOOLBAR_MARGIN_X)
+            right: #(crate::ui::area_notch::TOOLBAR_MARGIN_X)
+            top: #(crate::ui::area_notch::TOOLBAR_MARGIN_TOP)
+            bottom: #(crate::ui::area_notch::TOOLBAR_MARGIN_BOTTOM)
         }
+        flow: Right align: Align{y: 0.5} spacing: 6
+        show_bg: false
         padding: Inset{left: #(crate::ui::area_notch::TOOLBAR_SLOT) right: #(crate::ui::area_notch::TOOLBAR_END)}
-        // a rule after the selector: what follows is this editor's own
+        // a rule after the selector: hidden automatically when the selector sits alone in its pill
         rule := mod.widgets.FabVRule{}
+    }
+
+    // Embedded flat header bar inside an already-floating sidebar card (Parts/Part, Printability):
+    // keeps horizontal scroll without duplicating outer margins or drop shadow.
+    mod.widgets.FabCardBar = mod.widgets.FabToolScroll{
+        mask: false
+        width: Fill height: #(crate::ui::area_notch::TOOLBAR_BAR_H)
+        flow: Right align: Align{y: 0.5} spacing: 4
+        show_bg: false
+        padding: Inset{left: 2 right: 2}
     }
 
     // A search field (a toolbar's): at rest only its magnifier, a button at the toolbar's right
@@ -2728,39 +2750,308 @@ pub fn set_branch_expanded(cx: &mut Cx, branch: &WidgetRef, expanded: bool) {
     }
 }
 
+/// Horizontal anchor for one floating toolbar segment so left and right pills track dock
+/// resize/maximize animations smoothly without trailing frames.
+#[derive(Clone, Copy, Debug)]
+enum PillAnchor {
+    Left(f64, f64),
+    Right(f64, f64),
+    Full,
+}
+
+impl PillAnchor {
+    fn approx_eq(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Full, Self::Full) => true,
+            (Self::Left(a, b), Self::Left(c, d)) | (Self::Right(a, b), Self::Right(c, d)) => {
+                (a - c).abs() <= 0.5 && (b - d).abs() <= 0.5
+            }
+            _ => false,
+        }
+    }
+
+    fn rect(self, bar: Rect) -> Rect {
+        let right = bar.pos.x + bar.size.x;
+        let (x0, x1) = match self {
+            Self::Left(a, b) => (bar.pos.x + a, bar.pos.x + b),
+            Self::Right(far, near) => (right - far, right - near),
+            Self::Full => (bar.pos.x, right),
+        };
+        let x0 = x0.clamp(bar.pos.x, right);
+        let x1 = x1.clamp(x0, right);
+        Rect { pos: dvec2(x0, bar.pos.y), size: dvec2(x1 - x0, bar.size.y) }
+    }
+}
+
+fn is_empty_toolbar_spacer(id: LiveId, view: &View) -> bool {
+    !view.show_bg
+        && view.children.is_empty()
+        && matches!(view.walk.width, Size::Fill { .. })
+        && id != live_id!(tab_strip)
+}
+
+fn is_transparent_toolbar_wrapper(view: &View) -> bool {
+    !view.show_bg
+        && !view.children.is_empty()
+        && matches!(view.walk.width, Size::Fill { .. })
+        && matches!(view.layout.flow, Flow::Right { .. })
+}
+
+fn collect_toolbar_spans(
+    cx: &Cx,
+    children: &[(LiveId, WidgetRef)],
+    skip_rule: bool,
+    out: &mut Vec<(f64, f64)>,
+) {
+    for (id, child) in children {
+        if skip_rule && *id == live_id!(rule) {
+            continue;
+        }
+        if !child.visible() {
+            continue;
+        }
+        if let Some(tip) = child.borrow::<makepad_widgets_core::tip::Tip>() {
+            let mut inner: Vec<(LiveId, WidgetRef)> = Vec::new();
+            tip.children(&mut |cid, w| inner.push((cid, w)));
+            if !inner.is_empty() {
+                collect_toolbar_spans(cx, &inner, false, out);
+                continue;
+            }
+        }
+        if let Some(view) = child.borrow::<View>() {
+            if is_empty_toolbar_spacer(*id, &view) {
+                continue;
+            }
+            if is_transparent_toolbar_wrapper(&view) {
+                collect_toolbar_spans(cx, &view.children, false, out);
+                continue;
+            }
+        }
+        let area = child.area();
+        if area.is_valid(cx) {
+            let r = area.rect(cx);
+            if r.size.x > 0.5 && r.size.y > 0.5 {
+                out.push((r.pos.x, r.pos.x + r.size.x));
+            }
+        }
+    }
+}
+
 #[derive(Script, ScriptHook, Widget)]
 pub struct FabToolScroll {
     #[deref]
     view: View,
-    /// Its side padding covered with the editor ground, drawn over what scrolled under it.
+    /// Its side padding covered with the pill ground while horizontally scrolling.
     #[live]
     mask: bool,
+    /// Draw individual floating pills around contiguous control groups, leaving empty gaps open.
+    #[live]
+    segmented: bool,
+    #[live]
+    draw_pill: DrawQuad,
     #[live]
     draw_mask: DrawQuad,
+    #[rust]
+    pills: Vec<PillAnchor>,
+    #[rust]
+    pill_areas: Vec<Area>,
+    #[rust]
+    overflowing: bool,
+}
+
+impl FabToolScroll {
+    /// Current screen-space rectangles of the floating toolbar pills.
+    pub fn pill_rects(&self, cx: &Cx) -> Vec<Rect> {
+        let bar = self.view.area().rect(cx);
+        if bar.size.x <= 0.0 || bar.size.y <= 0.0 {
+            return Vec::new();
+        }
+        if !self.segmented {
+            return vec![bar];
+        }
+        self.pills
+            .iter()
+            .map(|p| p.rect(bar))
+            .filter(|r| r.size.x > 1.0)
+            .collect()
+    }
+
+    /// True when `at` falls inside any visible floating pill of this toolbar.
+    pub fn contains_pill(&self, cx: &Cx, at: DVec2) -> bool {
+        if !self.view.visible {
+            return false;
+        }
+        if !self.segmented || self.overflowing {
+            return self.view.area().clipped_rect(cx).contains(at);
+        }
+        if !self.pill_areas.is_empty() {
+            return self.pill_areas.iter().any(|a| a.clipped_rect(cx).contains(at));
+        }
+        self.pill_rects(cx).into_iter().any(|r| r.contains(at))
+    }
+
+    fn compute_pills(&mut self, cx: &mut Cx, rect: Rect, overflowing: bool) -> (Vec<PillAnchor>, bool) {
+        let pad = self.view.layout.padding;
+        let pill_pad = pad.right.max(crate::ui::area_notch::TOOLBAR_END);
+        let right = rect.pos.x + rect.size.x;
+        let mut spans = Vec::new();
+        collect_toolbar_spans(cx, &self.view.children, true, &mut spans);
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        // Merge pills when their padded edges come within `MERGE_GAP` of each other so adjacent
+        // controls in a group stay together and separate pills merge smoothly on narrow panes.
+        const MERGE_GAP: f64 = 12.0;
+        let slot_end = rect.pos.x + pad.left;
+        let has_left_control = spans
+            .first()
+            .is_some_and(|&(x0, _)| x0 - pill_pad <= slot_end + MERGE_GAP + 14.0);
+        let show_rule = has_left_control || overflowing;
+        let mut rule_changed = false;
+        if let Some((_, rule)) = self.view.children.iter().find(|(id, _)| *id == live_id!(rule)) {
+            if rule.visible() != show_rule {
+                rule.set_visible(cx, show_rule);
+                rule_changed = true;
+            }
+        }
+
+        if overflowing {
+            return (vec![PillAnchor::Full], rule_changed);
+        }
+
+        let mut merged: Vec<(f64, f64)> = Vec::new();
+        if pad.left > 0.5 {
+            merged.push((rect.pos.x, slot_end.min(right)));
+        }
+        for (cx0, cx1) in spans {
+            let p0 = (cx0 - pill_pad).max(rect.pos.x);
+            let p1 = (cx1 + pill_pad).min(right);
+            if p1 <= p0 + 0.5 {
+                continue;
+            }
+            // Account for the `rule` width (1px + 2 * 6px spacing) between the chip slot and first item.
+            let join_gap = if merged.len() == 1 && merged[0].1 <= slot_end + 0.5 && show_rule {
+                MERGE_GAP + 14.0
+            } else {
+                MERGE_GAP
+            };
+            if let Some(last) = merged.last_mut() {
+                if p0 <= last.1 + join_gap {
+                    last.1 = last.1.max(p1);
+                    continue;
+                }
+            }
+            merged.push((p0, p1));
+        }
+
+        let anchors = merged
+            .into_iter()
+            .map(|(mut x0, mut x1)| {
+                if x0 <= rect.pos.x + 2.0 {
+                    x0 = rect.pos.x;
+                }
+                if x1 >= right - 2.0 {
+                    x1 = right;
+                }
+                if x0 <= rect.pos.x + 0.5 && x1 >= right - 0.5 {
+                    PillAnchor::Full
+                } else if (right - x1) <= 2.0 && (x0 - rect.pos.x) > 4.0 {
+                    PillAnchor::Right(right - x0, right - x1)
+                } else {
+                    PillAnchor::Left(x0 - rect.pos.x, x1 - rect.pos.x)
+                }
+            })
+            .collect();
+        (anchors, rule_changed)
+    }
 }
 
 impl Widget for FabToolScroll {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        let ours = matches!(event, Event::MouseDown(e) if self.view.area().clipped_rect(cx).contains(e.abs));
-        if ours {
+        if !self.view.visible {
+            self.view.handle_event(cx, event, scope);
+            return;
+        }
+        let drag_scroll = matches!(
+            event,
+            Event::MouseDown(e) if (!self.segmented || self.overflowing) && self.contains_pill(cx, e.abs)
+        );
+        if drag_scroll {
             cx.set_mouse_drag_scrolling(true);
         }
-        self.view.handle_event(cx, event, scope);
-        if ours {
+        let skip_gap_scroll = self.segmented
+            && !self.overflowing
+            && matches!(event, Event::Scroll(e) if !self.contains_pill(cx, e.abs));
+        if !skip_gap_scroll {
+            self.view.handle_event(cx, event, scope);
+        }
+        if drag_scroll {
             cx.set_mouse_drag_scrolling(false);
+        }
+        // Absorb hover/clicks strictly over each floating pill's background so padding inside a
+        // pill never leaks clicks through to the 3D scene while the empty gap stays pass-through.
+        if self.segmented {
+            for &area in &self.pill_areas {
+                match event.hits(cx, area) {
+                    Hit::FingerHoverIn(_) | Hit::FingerHoverOver(_) | Hit::FingerDown(_) => {
+                        cx.set_cursor(MouseCursor::Default);
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        if !self.view.visible {
+            self.pill_areas.clear();
+            return DrawStep::done();
+        }
+        self.pill_areas.clear();
+        if self.segmented && !self.pills.is_empty() {
+            let peek = cx.peek_walk_turtle(walk);
+            if peek.size.x > 1.0 && peek.size.y > 1.0 {
+                for &anchor in &self.pills {
+                    let r = anchor.rect(peek);
+                    if r.size.x > 1.0 {
+                        self.draw_pill.draw_vars.area = Area::Empty;
+                        self.draw_pill.draw_abs(cx, r);
+                        self.pill_areas.push(self.draw_pill.area());
+                    }
+                }
+            }
+        }
         while self.view.draw_walk(cx, scope, walk).is_step() {}
-        if self.mask {
-            let rect = self.view.area().rect(cx);
+        let rect = self.view.area().rect(cx);
+        let overflowing = self
+            .view
+            .scroll_extent()
+            .is_some_and(|e| e.max().x > 1.0 || e.pos.x > 0.5);
+        if self.segmented && rect.size.x > 1.0 && rect.size.y > 1.0 {
+            let (new_pills, rule_changed) = self.compute_pills(cx.cx, rect, overflowing);
+            let pills_changed = new_pills.len() != self.pills.len()
+                || new_pills
+                    .iter()
+                    .zip(self.pills.iter())
+                    .any(|(a, b)| !a.approx_eq(*b));
+            if pills_changed || rule_changed || self.overflowing != overflowing {
+                self.pills = new_pills;
+                self.overflowing = overflowing;
+                self.view.redraw(cx);
+            }
+        } else {
+            self.overflowing = overflowing;
+        }
+        if self.mask && (!self.segmented || self.overflowing) {
             let pad = self.view.layout.padding;
-            // (above the foot line, which stays)
-            let h = (rect.size.y - 1.0).max(0.0);
+            let h = rect.size.y.max(0.0);
             self.draw_mask.new_draw_call(cx);
-            for (x, w) in [(rect.pos.x, pad.left), (rect.pos.x + rect.size.x - pad.right, pad.right)] {
+            for (x, w, off_x) in [
+                (rect.pos.x, pad.left, 0.0),
+                (rect.pos.x + rect.size.x - pad.right, pad.right, (rect.size.x - pad.right).max(0.0)),
+            ] {
                 if w > 0.0 {
+                    self.draw_mask.set_dyn_instance(cx.cx, live_id!(bar_offset_x), &[off_x as f32]);
+                    self.draw_mask.set_dyn_instance(cx.cx, live_id!(bar_width), &[rect.size.x as f32]);
                     self.draw_mask.draw_abs(cx, Rect { pos: dvec2(x, rect.pos.y), size: dvec2(w, h) });
                 }
             }

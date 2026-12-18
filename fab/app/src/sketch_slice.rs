@@ -163,6 +163,90 @@ fn point_in_poly_2d(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
     inside
 }
 
+fn dist_point_to_seg_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let ab = [b[0] - a[0], b[1] - a[1]];
+    let l2 = ab[0] * ab[0] + ab[1] * ab[1];
+    if l2 < 1e-12 {
+        return (p[0] - a[0]).hypot(p[1] - a[1]);
+    }
+    let t = (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / l2).clamp(0.0, 1.0);
+    let q = [a[0] + ab[0] * t, a[1] + ab[1] * t];
+    (p[0] - q[0]).hypot(p[1] - q[1])
+}
+
+/// True when `p` lies inside closed polygon `poly` or within `tol` mm of its boundary.
+fn point_in_or_near_poly_2d(p: [f64; 2], poly: &[[f64; 2]], tol: f64) -> bool {
+    if point_in_poly_2d(p, poly) {
+        return true;
+    }
+    let n = poly.len();
+    for i in 0..n {
+        if dist_point_to_seg_2d(p, poly[i], poly[(i + 1) % n]) <= tol {
+            return true;
+        }
+    }
+    false
+}
+
+/// Exact `[min_w, max_w]` span of `part.mesh` vertices along `pl.normal` (falling back to AABB).
+fn mesh_w_span(part: &Part, pl: &SketchPlane, fallback: (f64, f64)) -> (f64, f64) {
+    if part.mesh.positions.is_empty() {
+        return fallback;
+    }
+    let (mut w0, mut w1) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &p in &part.mesh.positions {
+        let w = to_plane_uvw(pl, p)[2];
+        w0 = w0.min(w);
+        w1 = w1.max(w);
+    }
+    if w0.is_finite() && w1.is_finite() { (w0, w1) } else { fallback }
+}
+
+/// Cross-section `(u, v)` points where `mesh` triangles intersect the plane `w = plane_w` in `pl`.
+fn plane_cross_section_uv(mesh: &PartMesh, pl: &SketchPlane, plane_w: f64) -> Vec<[f64; 2]> {
+    let mut out = Vec::new();
+    for &[ia, ib, ic] in &mesh.triangles {
+        let (Some(&pa), Some(&pb), Some(&pc)) = (
+            mesh.positions.get(ia as usize),
+            mesh.positions.get(ib as usize),
+            mesh.positions.get(ic as usize),
+        ) else {
+            continue;
+        };
+        let uvwa = to_plane_uvw(pl, pa);
+        let uvwb = to_plane_uvw(pl, pb);
+        let uvwc = to_plane_uvw(pl, pc);
+        let pts = [(uvwa, uvwa[2] - plane_w), (uvwb, uvwb[2] - plane_w), (uvwc, uvwc[2] - plane_w)];
+        for e in 0..3 {
+            let (u0, d0) = pts[e];
+            let (u1, d1) = pts[(e + 1) % 3];
+            if d0.abs() <= 1e-4 {
+                out.push([u0[0], u0[1]]);
+            }
+            if (d0 > 1e-6 && d1 < -1e-6) || (d0 < -1e-6 && d1 > 1e-6) {
+                let t = d0 / (d0 - d1);
+                out.push([u0[0] + (u1[0] - u0[0]) * t, u0[1] + (u1[1] - u0[1]) * t]);
+            }
+        }
+    }
+    out
+}
+
+/// CCW Splash `Polygon` rectangle on a cutting plane for half-space planar slicing.
+fn planar_slab_sketch(u0: f64, v0: f64, u1: f64, v1: f64) -> String {
+    format!(
+        "Polygon{{points: [[{}, {}] [{}, {}] [{}, {}] [{}, {}]]}}",
+        fmt_mm(u0),
+        fmt_mm(v0),
+        fmt_mm(u1),
+        fmt_mm(v0),
+        fmt_mm(u1),
+        fmt_mm(v1),
+        fmt_mm(u0),
+        fmt_mm(v1),
+    )
+}
+
 /// Project a 3D plate point into `pl`'s `(u, v, w)` coordinates.
 fn to_plane_uvw(pl: &SketchPlane, p: [f64; 3]) -> [f64; 3] {
     let d = [p[0] - pl.origin[0], p[1] - pl.origin[1], p[2] - pl.origin[2]];
@@ -282,6 +366,10 @@ fn effective_cutter_spline(sp: &Spline, target_obj: &str) -> (Spline, SketchPlan
 /// Prepared cutter prism specification for one drawing object against one 3D target.
 struct PreparedCutter {
     closed: bool,
+    /// True when a positioned closed planar shape slices the solid along its plane (`w = plane_w`)
+    /// into `+normal` and `-normal` halves instead of cookie-cutting along `pl.normal`.
+    planar_cut: bool,
+    plane_w: f64,
     is_text: bool,
     sp: Spline,
     plane: SketchPlane,
@@ -328,7 +416,11 @@ impl PreparedCutter {
 
     fn contains_3d(&self, p: [f64; 3]) -> bool {
         let uvw = to_plane_uvw(&self.plane, p);
-        point_in_poly_2d([uvw[0], uvw[1]], &self.poly_2d)
+        if self.planar_cut {
+            uvw[2] >= self.plane_w
+        } else {
+            point_in_poly_2d([uvw[0], uvw[1]], &self.poly_2d)
+        }
     }
 }
 
@@ -342,6 +434,8 @@ fn prepare_cutter(
 ) -> Result<Option<PreparedCutter>, String> {
     let (eff_sp, pl) = effective_cutter_spline(sp, target_obj);
     let (tu0, tu1, w0, w1) = bounds_in_plane(&part.bounds(), &pl);
+    let (mesh_w0, mesh_w1) = mesh_w_span(part, &pl, (w0, w1));
+    let plane_w = eff_sp.z;
     let span_w = (w1 - w0).abs();
     let pad_w = (span_w * 0.25).clamp(5.0, 50.0);
     let w_lo = w0 - pad_w;
@@ -353,6 +447,47 @@ fn prepare_cutter(
     } else {
         open_slice_half_space(&eff_sp, (tu0, tu1))?
     };
+
+    // A positioned closed planar shape (e.g. a Rectangle, Circle, or Polygon raised or tilted in
+    // 3D space) whose plane slices through the solid and covers the solid's cross-section on that
+    // plane acts as a cutting plane, splitting the solid into its +normal and -normal halves.
+    if eff_sp.closed && !is_text && sp.project.is_none() {
+        let plane_cuts_solid = mesh_w0 < plane_w - 0.05 && mesh_w1 > plane_w + 0.05;
+        if plane_cuts_solid {
+            let cross_uv = plane_cross_section_uv(&part.mesh, &pl, plane_w);
+            let covers_cross = !cross_uv.is_empty()
+                && cross_uv.iter().all(|&uv| point_in_or_near_poly_2d(uv, &poly_2d, 0.15));
+            let surrounds_all = !samples.is_empty()
+                && samples.iter().all(|&p| {
+                    let uvw = to_plane_uvw(&pl, p);
+                    point_in_or_near_poly_2d([uvw[0], uvw[1]], &poly_2d, 0.15)
+                });
+            if covers_cross || surrounds_all {
+                let span_uv = (tu1[0] - tu0[0]).hypot(tu1[1] - tu0[1]);
+                let pad_uv = (span_uv * 0.5 + 15.0).max(20.0);
+                let slab_sketch = planar_slab_sketch(
+                    tu0[0] - pad_uv,
+                    tu0[1] - pad_uv,
+                    tu1[0] + pad_uv,
+                    tu1[1] + pad_uv,
+                );
+                let slab_h = ((w1 - plane_w) + pad_w).max(2.0);
+                return Ok(Some(PreparedCutter {
+                    closed: true,
+                    planar_cut: true,
+                    plane_w,
+                    is_text: false,
+                    sp: eff_sp,
+                    plane: pl,
+                    sketch_expr: slab_sketch,
+                    poly_2d,
+                    w_lo: plane_w,
+                    h_total: slab_h,
+                    inner_hit: None,
+                }));
+            }
+        }
+    }
 
     let mut n_in = 0usize;
     let mut n_out = 0usize;
@@ -412,6 +547,8 @@ fn prepare_cutter(
 
     Ok(Some(PreparedCutter {
         closed: eff_sp.closed,
+        planar_cut: false,
+        plane_w,
         is_text,
         sp: eff_sp,
         plane: pl,
@@ -609,7 +746,7 @@ pub fn slice_plan(
             }
             piece_specs.push(("a".into(), mean_point(&in_pts, target_center), vec![(0, true)]));
             piece_specs.push(("b".into(), mean_point(&out_pts, target_center), vec![(0, false)]));
-        } else if cutters.iter().all(|ct| ct.closed) {
+        } else if cutters.iter().all(|ct| ct.closed && !ct.planar_cut) {
             // Multiple closed cookie-cutters: each inner cutout is a separate piece plus one outer body.
             let mut out_all = Vec::new();
             for (ci, ct) in cutters.iter().enumerate() {
@@ -1141,5 +1278,157 @@ mod tests {
             mesh_volume_mm3(&p.mesh)
         }).sum();
         assert!(((vol_vert - expected_box_vol) / expected_box_vol).abs() < 0.01, "front-plane cut conserves volume: {vol_vert}");
+    }
+
+    #[test]
+    fn slice_with_positioned_horizontal_tilted_and_multi_cutting_planes() {
+        let (mut model, mut eval) = empty_model(Modelling::Exact);
+        // 40 x 40 x 30 mm box (X/Y: ±20 mm, Z: 0..30 mm).
+        let box_src = format!(
+            "{}let blk = m.brep.box({{size: [40mm, 30mm, 40mm] at: [0mm, 15mm, 0mm]}})\nobject(blk)\n",
+            fab_model::program::EMPTY
+        );
+        let add_box = |name: &str, at: [f64; 2]| Change::AddInstance {
+            file: format!("{name}.cad.splash"),
+            source: Some(box_src.clone()),
+            name: Some(name.into()),
+            at: Some(at),
+        };
+        let mk_rect = |name: &str, cx: f64, cy: f64, w: f64, h: f64, z: f64, plane: Option<SketchPlane>| {
+            let sh = SketchShape {
+                kind: ShapeKind::Rect,
+                center: [cx, cy],
+                size: [w, h],
+                corner: 0.0,
+                sides: 4,
+                turn: 0.0,
+                height: 0.0,
+            };
+            let (pts, smooth) = sh.outline();
+            Spline {
+                name: name.into(),
+                points: pts,
+                z,
+                smooth,
+                closed: true,
+                handles: Vec::new(),
+                shape: Some(sh.to_text()),
+                plane,
+                project: None,
+            }
+        };
+
+        let mut sk = Sketch::default();
+        // 1. Oversized horizontal rectangle lifted to Z = 12 mm (splits b_horiz into 12mm + 18mm halves).
+        sk.splines.push(mk_rect("cut_horiz", 100.0, 100.0, 80.0, 80.0, 12.0, None));
+        // 2. Oversized rectangle tilted 45° around X centered at [180, 100, 15] AND shifted +2 mm along normal (z = 2.0).
+        let s2 = std::f64::consts::FRAC_1_SQRT_2;
+        let tilt_45 = SketchPlane {
+            origin: [180.0, 100.0, 15.0],
+            u: [1.0, 0.0, 0.0],
+            v: [0.0, s2, s2],
+            normal: [0.0, -s2, s2],
+        };
+        sk.splines.push(mk_rect("cut_tilt", 0.0, 0.0, 90.0, 90.0, 2.0, Some(tilt_45)));
+        // 3. Smaller 40x40 rectangle tilted 45° across the top-front corner of b_corner at [100, 180].
+        let corner_pl = SketchPlane {
+            origin: [100.0, 190.0, 20.0],
+            u: [1.0, 0.0, 0.0],
+            v: [0.0, s2, -s2],
+            normal: [0.0, s2, s2],
+        };
+        sk.splines.push(mk_rect("cut_corner", 0.0, 0.0, 50.0, 40.0, 0.0, Some(corner_pl)));
+        // 4. Two crossing cutting planes (horizontal Z=15 + vertical YZ at X=180) dicing b_multi into 4 quarters.
+        sk.splines.push(mk_rect("cut_m_horiz", 180.0, 180.0, 80.0, 80.0, 15.0, None));
+        let vert_yz = SketchPlane {
+            origin: [180.0, 180.0, 15.0],
+            u: [0.0, 1.0, 0.0],
+            v: [0.0, 0.0, 1.0],
+            normal: [1.0, 0.0, 0.0],
+        };
+        sk.splines.push(mk_rect("cut_m_vert", 0.0, 0.0, 80.0, 80.0, 0.0, Some(vert_yz)));
+        // 5. Oversized horizontal rectangle hovering above the solid at Z = 50 mm (must refuse cleanly).
+        sk.splines.push(mk_rect("cut_above", 100.0, 100.0, 80.0, 80.0, 50.0, None));
+
+        let mut init_changes = vec![
+            add_box("b_horiz", [100.0, 100.0]),
+            add_box("b_tilt", [180.0, 100.0]),
+            add_box("b_corner", [100.0, 180.0]),
+            add_box("b_multi", [180.0, 180.0]),
+        ];
+        init_changes.extend(sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sk));
+        let (c, ev) = apply(&mut model, &mut eval, "setup-planes", &init_changes);
+
+        let expected_vol = 40.0 * 40.0 * 30.0;
+
+        // A. Hovering plane above the solid refuses cleanly.
+        let err = slice_plan(&c, &ev, &[("sketch1".into(), "cut_above".into())], &["b_horiz/blk".into()])
+            .expect_err("plane above solid should refuse cleanly");
+        assert!(err.contains("does not cross"), "helpful error: {err}");
+
+        // B. Horizontal cutting plane at Z = 12 mm splits b_horiz into exact 12 mm + 18 mm slabs.
+        let p_h = slice_plan(&c, &ev, &[("sketch1".into(), "cut_horiz".into())], &["b_horiz/blk".into()])
+            .expect("horizontal cutting plane slice");
+        assert_eq!(p_h.created.len(), 2);
+        let (c, ev) = apply(&mut model, &mut eval, "slice-horiz", &p_h.changes);
+        let mut heights: Vec<f64> = Vec::new();
+        let mut vol_h = 0.0;
+        for (i, o) in &p_h.created {
+            let p = ev.plate.placed_parts().find(|p| p.object == format!("{i}/{o}")).unwrap();
+            assert_eq!(p.mesh.open_edges(), 0, "horizontal slab watertight");
+            let bb = p.bounds();
+            heights.push(bb.max[2] - bb.min[2]);
+            vol_h += mesh_volume_mm3(&p.mesh);
+        }
+        heights.sort_by(|a, b| a.total_cmp(b));
+        assert!((heights[0] - 12.0).abs() < 0.1 && (heights[1] - 18.0).abs() < 0.1, "slab heights 12 & 18 mm: {heights:?}");
+        assert!(((vol_h - expected_vol) / expected_vol).abs() < 0.01, "horizontal plane conserves volume: {vol_h}");
+
+        // C. Tilted 45° plane shifted +2 mm along normal splits b_tilt into 2 watertight angled wedges.
+        let p_t = slice_plan(&c, &ev, &[("sketch1".into(), "cut_tilt".into())], &["b_tilt/blk".into()])
+            .expect("tilted cutting plane slice");
+        assert_eq!(p_t.created.len(), 2);
+        let (c, ev) = apply(&mut model, &mut eval, "slice-tilt", &p_t.changes);
+        let vols_t: Vec<f64> = p_t.created.iter().map(|(i, o)| {
+            let p = ev.plate.placed_parts().find(|p| p.object == format!("{i}/{o}")).unwrap();
+            assert_eq!(p.mesh.open_edges(), 0, "tilted wedge watertight");
+            mesh_volume_mm3(&p.mesh)
+        }).collect();
+        // Because plane was shifted +2mm along normal, one wedge is strictly smaller than the other.
+        assert!((vols_t[0] - vols_t[1]).abs() > 1_000.0, "normal offset shifts cut plane asymmetrically: {vols_t:?}");
+        assert!(((vols_t[0] + vols_t[1] - expected_vol) / expected_vol).abs() < 0.01, "tilted plane conserves volume: {vols_t:?}");
+
+        // D. Corner cutting plane slices off a 45° corner wedge cleanly.
+        let p_c = slice_plan(&c, &ev, &[("sketch1".into(), "cut_corner".into())], &["b_corner/blk".into()])
+            .expect("corner cutting plane slice");
+        assert_eq!(p_c.created.len(), 2);
+        let (c, ev) = apply(&mut model, &mut eval, "slice-corner", &p_c.changes);
+        let vols_c: Vec<f64> = p_c.created.iter().map(|(i, o)| {
+            let p = ev.plate.placed_parts().find(|p| p.object == format!("{i}/{o}")).unwrap();
+            assert_eq!(p.mesh.open_edges(), 0, "corner piece watertight");
+            mesh_volume_mm3(&p.mesh)
+        }).collect();
+        let small = vols_c[0].min(vols_c[1]);
+        // Corner triangle: plane y + z = 210 across corner (200, 30) gives legs 20 x 20 mm along Y/Z,
+        // length 40 mm along X => 0.5 * 20 * 20 * 40 = 8000 mm³.
+        assert!((small - 8000.0).abs() < 50.0, "corner wedge matches exact ~8000 mm³ volume: {vols_c:?}");
+        assert!(((vols_c[0] + vols_c[1] - expected_vol) / expected_vol).abs() < 0.01, "corner cut conserves volume: {vols_c:?}");
+
+        // E. Two orthogonal cutting planes dice b_multi into 4 watertight quarters.
+        let p_m = slice_plan(
+            &c,
+            &ev,
+            &[("sketch1".into(), "cut_m_horiz".into()), ("sketch1".into(), "cut_m_vert".into())],
+            &["b_multi/blk".into()],
+        )
+        .expect("multi-plane slice");
+        assert_eq!(p_m.created.len(), 4, "2 orthogonal cutting planes produce 4 quarters");
+        let (_, ev) = apply(&mut model, &mut eval, "slice-multi-planes", &p_m.changes);
+        let vol_m: f64 = p_m.created.iter().map(|(i, o)| {
+            let p = ev.plate.placed_parts().find(|p| p.object == format!("{i}/{o}")).unwrap();
+            assert_eq!(p.mesh.open_edges(), 0, "multi-plane quarter watertight");
+            mesh_volume_mm3(&p.mesh)
+        }).sum();
+        assert!(((vol_m - expected_vol) / expected_vol).abs() < 0.01, "multi-plane cut conserves volume: {vol_m}");
     }
 }

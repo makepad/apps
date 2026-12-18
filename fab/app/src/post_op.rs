@@ -412,6 +412,10 @@ pub(crate) fn kind_fields(kind: &LastOpKind) -> Option<(String, Vec<DimField>, u
             SketchSolidTransformOp::RotateZ { deg, .. } => {
                 Some(("Rotate Z".into(), vec![DimField::deg("Angle", *deg, -360.0, 360.0)], 0))
             }
+            SketchSolidTransformOp::Tilt { axis, deg, .. } => {
+                let lbl = if *axis == 0 { "Tilt X" } else { "Tilt Y" };
+                Some((lbl.into(), vec![DimField::deg(lbl, *deg, -360.0, 360.0)], 0))
+            }
             SketchSolidTransformOp::Scale { factor, uniform, axis_focus, .. } => {
                 if *uniform {
                     Some(("Scale".into(), vec![DimField::factor("Scale", factor[0], 0.02, 50.0)], 0))
@@ -585,6 +589,10 @@ pub(crate) fn kind_fields(kind: &LastOpKind) -> Option<(String, Vec<DimField>, u
             }
             SketchDirectOp::Rotate { deg } => {
                 Some(("Rotate Sketch".into(), vec![DimField::deg("Angle", *deg, -360.0, 360.0)], 0))
+            }
+            SketchDirectOp::Tilt { axis, deg, .. } => {
+                let lbl = if *axis == 0 { "Tilt X" } else { "Tilt Y" };
+                Some((lbl.into(), vec![DimField::deg(lbl, *deg, -360.0, 360.0)], 0))
             }
             SketchDirectOp::Scale { factor, uniform, axis_focus } => {
                 if *uniform {
@@ -1185,7 +1193,8 @@ pub(crate) fn apply_values_to_kind(kind: &LastOpKind, values: &[f64]) -> LastOpK
                     }
                 }
             }
-            SketchSolidTransformOp::RotateZ { deg, .. } => {
+            SketchSolidTransformOp::RotateZ { deg, .. }
+            | SketchSolidTransformOp::Tilt { deg, .. } => {
                 if let Some(&a) = values.first() {
                     *deg = round3(a);
                 }
@@ -1354,7 +1363,8 @@ pub(crate) fn apply_values_to_kind(kind: &LastOpKind, values: &[f64]) -> LastOpK
                     }
                 }
             }
-            SketchDirectOp::Rotate { deg } => {
+            SketchDirectOp::Rotate { deg }
+            | SketchDirectOp::Tilt { deg, .. } => {
                 if let Some(&a) = values.first() {
                     *deg = round3(a);
                 }
@@ -1573,6 +1583,10 @@ fn gpu_nudge_between(committed: &LastOpKind, target: &LastOpKind) -> Option<(Ele
             (SketchSolidTransformOp::RotateZ { deg: a0, pivot }, SketchSolidTransformOp::RotateZ { deg: a1, .. }) => {
                 Some((*element, pose_rotate_z_about_mm(*pivot, a1 - a0)))
             }
+            (SketchSolidTransformOp::Tilt { axis, deg: a0, pivot }, SketchSolidTransformOp::Tilt { deg: a1, .. }) => {
+                let p_m = vec3((pivot[0] / 1000.0) as f32, (pivot[1] / 1000.0) as f32, (pivot[2] / 1000.0) as f32);
+                Some((*element, fab::tools::transform::pose_tilt(p_m, *axis, a1 - a0)))
+            }
             (SketchSolidTransformOp::Scale { factor: f0, .. }, SketchSolidTransformOp::Scale { factor: f1, .. }) => {
                 let rel = [
                     f1[0] / f0[0].max(1e-4),
@@ -1648,6 +1662,10 @@ pub(crate) fn compute_changes(kind: &LastOpKind, base: &BaseSnapshot) -> Result<
             let delta_pose = match op {
                 SketchSolidTransformOp::Move { delta, .. } => pose_translate_mm(*delta),
                 SketchSolidTransformOp::RotateZ { deg, pivot } => pose_rotate_z_about_mm(*pivot, *deg),
+                SketchSolidTransformOp::Tilt { axis, deg, pivot } => {
+                    let p_m = vec3((pivot[0] / 1000.0) as f32, (pivot[1] / 1000.0) as f32, (pivot[2] / 1000.0) as f32);
+                    fab::tools::transform::pose_tilt(p_m, *axis, *deg)
+                }
                 SketchSolidTransformOp::Scale { factor, .. } => pose_scale_about_mm(*pivot_mm, *factor),
             };
             let action = fab::tools::transform::sketch_move_from_base(
@@ -1696,7 +1714,8 @@ pub(crate) fn compute_changes(kind: &LastOpKind, base: &BaseSnapshot) -> Result<
                 SketchDirectOp::Move { delta, allow_z, .. } => {
                     if *allow_z { vec![delta[0], delta[1], delta[2]] } else { vec![delta[0], delta[1]] }
                 }
-                SketchDirectOp::Rotate { deg } => vec![*deg],
+                SketchDirectOp::Rotate { deg }
+                | SketchDirectOp::Tilt { deg, .. } => vec![*deg],
                 SketchDirectOp::Scale { factor, uniform, .. } => {
                     if *uniform { vec![factor[0]] } else { vec![factor[0], factor[1]] }
                 }

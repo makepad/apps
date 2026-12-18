@@ -29,7 +29,7 @@ fn card_id(menu: u64, key: &str) -> LiveId {
 
 pub(crate) fn file_menu(state: &AppState) -> Vec<MenuItem> {
     let mut items = vec![
-        MenuItem::new(live_id!(file_new_plate), "New Plate").key(&keymap::shortcut(Key::New)),
+        MenuItem::new(live_id!(file_new_plate), "New…").key(&keymap::shortcut(Key::New)),
         MenuItem::new(live_id!(file_open), "Open…").key(&keymap::shortcut(Key::Open)),
     ];
     // The plates edited last; the plate list has them all with their pictures.
@@ -115,7 +115,7 @@ pub(crate) fn view_menu(state: &AppState) -> Vec<MenuItem> {
     let active = v.plate_number(v.camera_root(v.active_plate()));
     let paired = |pair| active.and_then(|n| state.ui.workspaces.paired(n, pair));
     let underside = paired(PlatePair::Underside).and_then(|(_, i)| v.plate_pane(i.n));
-    let has_sel = !state.scene_state.selection.set.is_empty();
+    let has_sel = state.selection_bounds().is_some();
     // What the Sliced view draws: its toolpaths (a resin printer's layers are none); the printed
     // surface draws neither travel nor the parts under it.
     let play = &state.print.play;

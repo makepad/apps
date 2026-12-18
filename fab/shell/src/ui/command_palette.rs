@@ -52,7 +52,7 @@ pub const COMMANDS: &[(&str, &str, Option<Key>)] = &[
     ("copy", "Copy", Some(Key::Copy)),
     ("paste", "Paste", Some(Key::Paste)),
     ("select all", "Select All", Some(Key::SelectAll)),
-    ("new plate", "New Plate", Some(Key::New)),
+    ("new plate", "New…", Some(Key::New)),
     ("open", "Open…", Some(Key::Open)),
     ("import", "Import Meshes…", Some(Key::Import)),
     ("browse plates", "Project Browser…", Some(Key::Plates)),

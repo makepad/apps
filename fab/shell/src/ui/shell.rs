@@ -1211,9 +1211,12 @@ pub struct FabShell {
     /// what their drop does rides it ([`UiState::drop_chip`]).
     #[rust]
     file_drag: Option<(Vec<std::path::PathBuf>, DVec2)>,
-    /// Active smooth collapse animation when a docked area is closing.
+    /// Active smooth collapse/maximize/restore animation for docked areas.
     #[rust]
     collapse_anim: Option<DockCollapseAnim>,
+    /// Last laid-out size of `main.dock` (captured after `view.draw_walk` while its `RectArea` is live).
+    #[rust]
+    last_dock_size: DVec2,
     #[rust]
     chip_list: Option<DrawList2d>,
     #[live]
@@ -1229,9 +1232,9 @@ pub struct FabShell {
 /// Below this width a pinned side column keeps at most a third of its split.
 pub const NARROW: f64 = 1100.0;
 
-/// Duration (seconds) of a docked area's smooth collapse when closed.
+/// Duration (seconds) of a docked area's smooth collapse/maximize/restore glide.
 const DOCK_COLLAPSE_SECS: f64 = 0.28;
-/// Smooth S-curve ease-in-out for collapsing a closed dock pane (responsive start, fluid glide, soft settle).
+/// Smooth S-curve ease-in-out for dock splitter animations (responsive start, fluid glide, soft settle).
 const DOCK_COLLAPSE_EASE: makepad_widgets_core::animator::Ease = makepad_widgets_core::animator::Ease::InOutQuad;
 
 struct ClosedSplit {
@@ -1241,16 +1244,100 @@ struct ClosedSplit {
     closing_tabs: Vec<LiveId>,
 }
 
-struct DockCollapseAnim {
-    target: WorkspaceDef,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DockAnimKind {
+    Close,
+    Maximize(AreaId),
+    Restore(AreaId),
+}
+
+struct AnimatedSplit {
     splitter_dock_id: LiveId,
-    collapse_a: bool,
+    side_a: bool,
     start_pane: f64,
+    end_pane: f64,
+}
+
+struct DockCollapseAnim {
+    kind: DockAnimKind,
+    target: WorkspaceDef,
+    splits: Vec<AnimatedSplit>,
     closing_areas: Vec<AreaId>,
     closing_tabs: Vec<LiveId>,
+    duration: f64,
     elapsed: f64,
     last_time: Option<f64>,
     next_frame: NextFrame,
+}
+
+struct AncestorSplit {
+    split_id: AreaId,
+    axis: SplitterAxis,
+    align: SplitterAlign,
+    /// True when the sibling pane being collapsed/expanded is side A (`target` lives in side B).
+    side_a: bool,
+}
+
+/// Collects every ancestor split along the path from root down to `target` (root-to-leaf order).
+fn ancestor_splits_of(tree: &AreaTree, target: AreaId) -> Vec<AncestorSplit> {
+    fn walk(tree: &AreaTree, target: AreaId, out: &mut Vec<AncestorSplit>) -> bool {
+        match tree {
+            AreaTree::Area { id, .. } => *id == target,
+            AreaTree::Split { id, axis, align, a, b } => {
+                if walk(a, target, out) {
+                    out.push(AncestorSplit { split_id: *id, axis: *axis, align: *align, side_a: false });
+                    true
+                } else if walk(b, target, out) {
+                    out.push(AncestorSplit { split_id: *id, axis: *axis, align: *align, side_a: true });
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(tree, target, &mut out);
+    out.reverse();
+    out
+}
+
+fn collect_other_areas_and_tabs(tree: &AreaTree, keep: AreaId, areas: &mut Vec<AreaId>, tabs: &mut Vec<LiveId>) {
+    match tree {
+        AreaTree::Area { id, tabs: insts, .. } => {
+            if *id != keep {
+                areas.push(*id);
+                for inst in insts {
+                    tabs.push(inst.tab());
+                }
+            }
+        }
+        AreaTree::Split { a, b, .. } => {
+            collect_other_areas_and_tabs(a, keep, areas, tabs);
+            collect_other_areas_and_tabs(b, keep, areas, tabs);
+        }
+    }
+}
+
+/// Mirrors `Splitter::resolve()` for Fab's dock sash floors so Restore animations land on the exact
+/// un-maximized pixel position with zero jump on commit.
+fn resolve_dock_split_pos(axis: SplitterAxis, align: SplitterAlign, span: f64) -> f64 {
+    let span = span.max(0.0);
+    let asked = match align {
+        SplitterAlign::FromA(p) => p,
+        SplitterAlign::FromB(p) => span - p,
+        SplitterAlign::Weighted(w) => w * span,
+    };
+    let (min_a, min_b) = match axis {
+        SplitterAxis::Horizontal => (FIRST_PANE_WIDTH, SECOND_PANE_FLOOR),
+        SplitterAxis::Vertical => (FIRST_PANE_HEIGHT, SECOND_PANE_FLOOR),
+    };
+    let ceiling = span - min_b;
+    if min_a <= ceiling {
+        asked.clamp(min_a, ceiling)
+    } else {
+        span * 0.5
+    }
 }
 
 fn collect_area_ids_and_tabs(tree: &AreaTree, areas: &mut Vec<AreaId>, tabs: &mut Vec<LiveId>) {
@@ -1938,6 +2025,10 @@ impl FabShell {
         self.view.redraw(cx);
     }
 
+    fn effective_maximized(&self) -> Option<AreaId> {
+        self.collapse_anim.as_ref().map_or(self.maximized, |a| a.target.maximized)
+    }
+
     fn is_closing_area(&self, area: AreaId) -> bool {
         self.collapse_anim.as_ref().is_some_and(|a| a.closing_areas.contains(&area))
     }
@@ -1946,43 +2037,305 @@ impl FabShell {
         self.collapse_anim.as_ref().is_some_and(|a| a.closing_tabs.contains(&tab))
     }
 
-    /// Cancels an active dock-collapse animation without committing its target tree,
-    /// restoring normal splitter clamping.
-    fn cancel_collapse(&mut self, cx: &mut Cx) {
-        if let Some(anim) = self.collapse_anim.take() {
-            self.view.dock(cx, ids!(main.dock)).set_splitter_unclamp(cx, anim.splitter_dock_id, false);
+    fn extend_closing_tabs_from_layout(&self, closing_areas: &[AreaId], closing_tabs: &mut Vec<LiveId>) {
+        for (set, item) in &self.layout {
+            if let DockItem::Tabs { tabs, .. } = item {
+                if self.area_of_set(*set).is_some_and(|a| closing_areas.contains(&a)) {
+                    for &tab in tabs {
+                        if !closing_tabs.contains(&tab) {
+                            closing_tabs.push(tab);
+                        }
+                    }
+                }
+            }
         }
     }
 
-    /// Starts a smooth eased collapse animation if `def` closes one side of a single split
-    /// that is currently laid out in the dock.
-    fn try_start_collapse(&mut self, cx: &mut Cx, def: &WorkspaceDef) -> bool {
+    /// Cancels an active dock splitter animation without committing its target tree,
+    /// restoring normal splitter clamping.
+    fn cancel_collapse(&mut self, cx: &mut Cx) {
+        if let Some(anim) = self.collapse_anim.take() {
+            let dock = self.view.dock(cx, ids!(main.dock));
+            for split in &anim.splits {
+                dock.set_splitter_unclamp(cx, split.splitter_dock_id, false);
+            }
+            if let DockAnimKind::Restore(prev) = anim.kind {
+                self.maximized = Some(prev);
+            }
+        }
+    }
+
+    /// Starts a smooth eased dock splitter animation for closing a docked area, maximizing an
+    /// area, restoring a maximized area, or reversing a maximize/restore mid-flight.
+    fn try_start_collapse(&mut self, cx: &mut Cx, def: &WorkspaceDef, state: Option<&mut AppState>) -> bool {
         let same_ws = self.shown.is_some_and(|(id, _)| id == def.id);
         let single_area_closed = same_ws
             && self.areas.as_ref().is_some_and(|old| old.areas().len() == def.tree.areas().len() + 1);
         if self.compact
             || self.page.is_some()
-            || self.maximized.is_some()
-            || def.maximized.is_some()
             || self.drag.is_some()
             || self.corner.is_some()
+            || !same_ws
         {
             return false;
         }
-        if !same_ws {
-            return false;
-        }
-        let Some(old_tree) = self.areas.as_ref() else {
+        let Some(old_tree) = self.areas.clone() else {
             return false;
         };
-        let Some(mut closed) = diff_closed_split(old_tree, &def.tree) else {
+        let prev_max = self.effective_maximized();
+        let dock = self.view.dock(cx, ids!(main.dock));
+
+        // 1. Maximizing an area (from rest or reversing a mid-flight Restore).
+        if let Some(target_area) = def.maximized {
+            if prev_max != Some(target_area)
+                && same_tree_structure(&old_tree, &def.tree)
+                && (self.maximized.is_none() || self.collapse_anim.is_some())
+            {
+                let ancestors = ancestor_splits_of(&old_tree, target_area);
+                if ancestors.is_empty() {
+                    return false;
+                }
+                let mut splits = Vec::with_capacity(ancestors.len());
+                for anc in &ancestors {
+                    let sid = Self::split_dock_id(&old_tree, anc.split_id);
+                    if !dock.contains_item(sid) {
+                        return false;
+                    }
+                    let Some((_, pos, span)) = dock.splitter_info(sid) else {
+                        return false;
+                    };
+                    if span <= 1.0 {
+                        return false;
+                    }
+                    let start_pane = if anc.side_a { pos } else { (span - pos).max(0.0) };
+                    splits.push(AnimatedSplit {
+                        splitter_dock_id: sid,
+                        side_a: anc.side_a,
+                        start_pane,
+                        end_pane: 0.0,
+                    });
+                }
+                if splits.iter().all(|s| s.start_pane <= 1.0) {
+                    return false;
+                }
+                let mut duration = DOCK_COLLAPSE_SECS;
+                if let Some(prev) = self.collapse_anim.take() {
+                    let max_frac = splits
+                        .iter()
+                        .filter_map(|s| {
+                            prev.splits
+                                .iter()
+                                .find(|p| p.splitter_dock_id == s.splitter_dock_id && p.end_pane > 1.0)
+                                .map(|p| (s.start_pane / p.end_pane).clamp(0.0, 1.0))
+                        })
+                        .fold(0.0_f64, f64::max);
+                    if max_frac > 0.0 {
+                        duration = DOCK_COLLAPSE_SECS * max_frac.clamp(0.35, 1.0);
+                    }
+                    for old_s in &prev.splits {
+                        if !splits.iter().any(|s| s.splitter_dock_id == old_s.splitter_dock_id) {
+                            dock.set_splitter_unclamp(cx, old_s.splitter_dock_id, false);
+                        }
+                    }
+                }
+                let mut closing_areas = Vec::new();
+                let mut closing_tabs = Vec::new();
+                collect_other_areas_and_tabs(&old_tree, target_area, &mut closing_areas, &mut closing_tabs);
+                self.extend_closing_tabs_from_layout(&closing_areas, &mut closing_tabs);
+                for split in &splits {
+                    dock.set_splitter_unclamp(cx, split.splitter_dock_id, true);
+                }
+                self.collapse_anim = Some(DockCollapseAnim {
+                    kind: DockAnimKind::Maximize(target_area),
+                    target: def.clone(),
+                    splits,
+                    closing_areas,
+                    closing_tabs,
+                    duration,
+                    elapsed: 0.0,
+                    last_time: None,
+                    next_frame: cx.new_next_frame(),
+                });
+                self.screen_stale = true;
+                self.nubs(cx);
+                return true;
+            }
+            return false;
+        }
+
+        // 2. Restoring from a maximized area (from steady-state maximized or reversing mid-Maximize).
+        if let Some(prev_area) = prev_max {
+            if !same_tree_structure(&old_tree, &def.tree) {
+                return false;
+            }
+            let ancestors = ancestor_splits_of(&def.tree, prev_area);
+            if ancestors.is_empty() {
+                return false;
+            }
+            let live_dock_size = dock.area().rect(cx).size;
+            let dock_size = if live_dock_size.x > 1.0 && live_dock_size.y > 1.0 {
+                live_dock_size
+            } else {
+                self.last_dock_size
+            };
+            if dock_size.x <= 1.0 || dock_size.y <= 1.0 {
+                return false;
+            }
+            // Compute the exact target pixel span of each ancestor's sibling pane from the
+            // un-maximized presentation (which includes narrow clamping if active).
+            let saved_max = self.maximized;
+            self.maximized = None;
+            if self.collapse_anim.is_none() {
+                if let Some(state) = state {
+                    self.update_part_placement(state, Some(def));
+                }
+            }
+            let mut map = self.present_now(&def.tree, &[]);
+            let mut avail = dock_size;
+            let mut targets = Vec::with_capacity(ancestors.len());
+            for anc in &ancestors {
+                let sid = Self::split_dock_id(&def.tree, anc.split_id);
+                let (axis, align) = match map.get(&sid) {
+                    Some(DockItem::Splitter { axis, align, .. }) => (*axis, *align),
+                    _ => (anc.axis, anc.align),
+                };
+                let span = match axis {
+                    SplitterAxis::Horizontal => avail.x,
+                    SplitterAxis::Vertical => avail.y,
+                };
+                let pos = resolve_dock_split_pos(axis, align, span);
+                let end_pane = if anc.side_a { pos } else { (span - pos).max(0.0) };
+                let child_span = if anc.side_a {
+                    (span - pos - DOCK_SPLITTER_W).max(0.0)
+                } else {
+                    pos
+                };
+                match axis {
+                    SplitterAxis::Horizontal => avail.x = child_span,
+                    SplitterAxis::Vertical => avail.y = child_span,
+                }
+                targets.push((sid, anc.side_a, end_pane));
+            }
+            if targets.iter().all(|(_, _, end_pane)| *end_pane <= 1.0) {
+                self.maximized = saved_max;
+                return false;
+            }
+
+            if self.collapse_anim.is_some() {
+                // Mid-flight reversal from Maximize: splitters are already laid out in the dock.
+                let mut splits = Vec::with_capacity(targets.len());
+                for &(sid, side_a, end_pane) in &targets {
+                    if !dock.contains_item(sid) {
+                        self.maximized = saved_max;
+                        return false;
+                    }
+                    let Some((_, pos, span)) = dock.splitter_info(sid) else {
+                        self.maximized = saved_max;
+                        return false;
+                    };
+                    if span <= 1.0 {
+                        self.maximized = saved_max;
+                        return false;
+                    }
+                    let start_pane = if side_a { pos } else { (span - pos).max(0.0) };
+                    splits.push(AnimatedSplit {
+                        splitter_dock_id: sid,
+                        side_a,
+                        start_pane,
+                        end_pane,
+                    });
+                }
+                let prev = self.collapse_anim.take().unwrap();
+                for old_s in &prev.splits {
+                    if !splits.iter().any(|s| s.splitter_dock_id == old_s.splitter_dock_id) {
+                        dock.set_splitter_unclamp(cx, old_s.splitter_dock_id, false);
+                    }
+                }
+                for split in &splits {
+                    dock.set_splitter_unclamp(cx, split.splitter_dock_id, true);
+                }
+                let max_frac = splits
+                    .iter()
+                    .filter(|s| s.end_pane > 1.0)
+                    .map(|s| ((s.end_pane - s.start_pane).abs() / s.end_pane).clamp(0.0, 1.0))
+                    .fold(0.0_f64, f64::max);
+                let duration = if max_frac > 0.0 {
+                    DOCK_COLLAPSE_SECS * max_frac.clamp(0.35, 1.0)
+                } else {
+                    DOCK_COLLAPSE_SECS
+                };
+                let mut closing_areas = Vec::new();
+                let mut closing_tabs = Vec::new();
+                collect_other_areas_and_tabs(&def.tree, prev_area, &mut closing_areas, &mut closing_tabs);
+                self.extend_closing_tabs_from_layout(&closing_areas, &mut closing_tabs);
+                self.collapse_anim = Some(DockCollapseAnim {
+                    kind: DockAnimKind::Restore(prev_area),
+                    target: def.clone(),
+                    splits,
+                    closing_areas,
+                    closing_tabs,
+                    duration,
+                    elapsed: 0.0,
+                    last_time: None,
+                    next_frame: cx.new_next_frame(),
+                });
+                self.screen_stale = true;
+                self.nubs(cx);
+                return true;
+            }
+
+            // Steady-state Restore: load the full split tree with every ancestor sibling clamped
+            // cleanly to 0px so frame 0 matches the maximized view with zero snap, then expand.
+            let mut splits = Vec::with_capacity(targets.len());
+            for &(sid, side_a, end_pane) in &targets {
+                if let Some(DockItem::Splitter { align, .. }) = map.get_mut(&sid) {
+                    *align = if side_a {
+                        SplitterAlign::FromA(0.0)
+                    } else {
+                        SplitterAlign::FromB(0.0)
+                    };
+                }
+                splits.push(AnimatedSplit {
+                    splitter_dock_id: sid,
+                    side_a,
+                    start_pane: 0.0,
+                    end_pane,
+                });
+            }
+            for split in &splits {
+                dock.set_splitter_unclamp(cx, split.splitter_dock_id, true);
+            }
+            self.areas = Some(def.tree.clone());
+            self.review_elec = self.shows_elec();
+            let mut closing_areas = Vec::new();
+            let mut closing_tabs = Vec::new();
+            collect_other_areas_and_tabs(&def.tree, prev_area, &mut closing_areas, &mut closing_tabs);
+            self.collapse_anim = Some(DockCollapseAnim {
+                kind: DockAnimKind::Restore(prev_area),
+                target: def.clone(),
+                splits,
+                closing_areas,
+                closing_tabs,
+                duration: DOCK_COLLAPSE_SECS,
+                elapsed: 0.0,
+                last_time: None,
+                next_frame: cx.new_next_frame(),
+            });
+            self.apply_layout(cx, map);
+            return true;
+        }
+
+        // 3. Closing one side of a single split.
+        if self.collapse_anim.is_some() || self.maximized.is_some() {
+            return false;
+        }
+        let Some(mut closed) = diff_closed_split(&old_tree, &def.tree) else {
             if single_area_closed {
                 log!("fab dock collapse skipped: diff_closed_split mismatch");
             }
             return false;
         };
-        let splitter_dock_id = Self::split_dock_id(old_tree, closed.split_id);
-        let dock = self.view.dock(cx, ids!(main.dock));
+        let splitter_dock_id = Self::split_dock_id(&old_tree, closed.split_id);
         if !dock.contains_item(splitter_dock_id) {
             if single_area_closed {
                 log!("fab dock collapse skipped: missing splitter item {:?}", splitter_dock_id);
@@ -2002,26 +2355,20 @@ impl FabShell {
         if start_pane <= 1.0 {
             return false;
         }
-        // Include any transient tabs currently attached to the closing area(s).
-        for (set, item) in &self.layout {
-            if let DockItem::Tabs { tabs, .. } = item {
-                if self.area_of_set(*set).is_some_and(|a| closed.closing_areas.contains(&a)) {
-                    for &tab in tabs {
-                        if !closed.closing_tabs.contains(&tab) {
-                            closed.closing_tabs.push(tab);
-                        }
-                    }
-                }
-            }
-        }
+        self.extend_closing_tabs_from_layout(&closed.closing_areas, &mut closed.closing_tabs);
         dock.set_splitter_unclamp(cx, splitter_dock_id, true);
         self.collapse_anim = Some(DockCollapseAnim {
+            kind: DockAnimKind::Close,
             target: def.clone(),
-            splitter_dock_id,
-            collapse_a: closed.collapse_a,
-            start_pane,
+            splits: vec![AnimatedSplit {
+                splitter_dock_id,
+                side_a: closed.collapse_a,
+                start_pane,
+                end_pane: 0.0,
+            }],
             closing_areas: closed.closing_areas,
             closing_tabs: closed.closing_tabs,
+            duration: DOCK_COLLAPSE_SECS,
             elapsed: 0.0,
             last_time: None,
             next_frame: cx.new_next_frame(),
@@ -2031,12 +2378,15 @@ impl FabShell {
         true
     }
 
-    /// Commits the target workspace of an active dock-collapse animation immediately.
+    /// Commits the target workspace of an active dock splitter animation immediately.
     fn finish_collapse(&mut self, cx: &mut Cx, state: Option<&mut AppState>) {
         let Some(anim) = self.collapse_anim.take() else {
             return;
         };
-        self.view.dock(cx, ids!(main.dock)).set_splitter_unclamp(cx, anim.splitter_dock_id, false);
+        let dock = self.view.dock(cx, ids!(main.dock));
+        for split in &anim.splits {
+            dock.set_splitter_unclamp(cx, split.splitter_dock_id, false);
+        }
         if let Some(state) = state {
             self.update_part_placement(state, Some(&anim.target));
         }
@@ -2047,40 +2397,54 @@ impl FabShell {
         }
     }
 
-    /// Advances the active dock-collapse animation by one frame along [`DOCK_COLLAPSE_EASE`].
+    /// Advances the active dock splitter animation by one frame along [`DOCK_COLLAPSE_EASE`].
     fn step_collapse(&mut self, cx: &mut Cx, time: f64, state: Option<&mut AppState>) {
-        let (done, splitter_dock_id, align) = {
+        let updates: Option<Vec<(LiveId, SplitterAlign)>> = {
             let Some(anim) = self.collapse_anim.as_mut() else {
                 return;
             };
             // Clamp per-frame dt so a heavy 3D viewport resize frame never skips most of the glide.
             let dt = anim.last_time.map_or(1.0 / 60.0, |t| (time - t).clamp(0.0, 0.025));
             anim.last_time = Some(time);
-            anim.elapsed = (anim.elapsed + dt).min(DOCK_COLLAPSE_SECS);
-            let t = (anim.elapsed / DOCK_COLLAPSE_SECS).clamp(0.0, 1.0);
+            anim.elapsed = (anim.elapsed + dt).min(anim.duration);
+            let t = (anim.elapsed / anim.duration.max(1e-4)).clamp(0.0, 1.0);
             let eased = DOCK_COLLAPSE_EASE.map(t);
-            let remaining = anim.start_pane * (1.0 - eased);
-            if t >= 1.0 - 1e-4 || remaining <= 0.5 {
-                (true, anim.splitter_dock_id, SplitterAlign::FromA(0.0))
+            let done = t >= 1.0 - 1e-4
+                || anim.splits.iter().all(|s| {
+                    let cur = s.start_pane + (s.end_pane - s.start_pane) * eased;
+                    (cur - s.end_pane).abs() <= 0.5
+                });
+            if done {
+                None
             } else {
                 anim.next_frame = cx.new_next_frame();
-                let align = if anim.collapse_a {
-                    SplitterAlign::FromA(remaining)
-                } else {
-                    SplitterAlign::FromB(remaining)
-                };
-                (false, anim.splitter_dock_id, align)
+                let list = anim
+                    .splits
+                    .iter()
+                    .map(|s| {
+                        let pane = (s.start_pane + (s.end_pane - s.start_pane) * eased).max(0.0);
+                        let align = if s.side_a {
+                            SplitterAlign::FromA(pane)
+                        } else {
+                            SplitterAlign::FromB(pane)
+                        };
+                        (s.splitter_dock_id, align)
+                    })
+                    .collect();
+                Some(list)
             }
         };
-        if done {
+        let Some(updates) = updates else {
             self.finish_collapse(cx, state);
             return;
-        }
-        if let Some(DockItem::Splitter { align: stored, .. }) = self.layout.get_mut(&splitter_dock_id) {
-            *stored = align;
-        }
+        };
         let dock = self.view.dock(cx, ids!(main.dock));
-        dock.set_splitter_align(cx, splitter_dock_id, align, false);
+        for (splitter_dock_id, align) in updates {
+            if let Some(DockItem::Splitter { align: stored, .. }) = self.layout.get_mut(&splitter_dock_id) {
+                *stored = align;
+            }
+            dock.set_splitter_align(cx, splitter_dock_id, align, false);
+        }
         dock.redraw(cx);
         self.view.widget(cx, ids!(area_nubs)).redraw(cx);
         self.view.redraw(cx);
@@ -2344,12 +2708,16 @@ impl FabShell {
         let dock = self.view.dock(cx, ids!(main.dock));
         // a page over the workspace has Back, not an area's nub
         let layout = if self.page.is_some() { &DockMap::new() } else { &self.layout };
+        let effective_max = self.effective_maximized();
         let total_areas = self.areas.as_ref().map_or(0, |tree| tree.areas().len());
-        let closing_count = self.collapse_anim.as_ref().map_or(0, |a| a.closing_areas.len());
+        let closing_count = match self.collapse_anim.as_ref().map(|a| a.kind) {
+            Some(DockAnimKind::Close) => self.collapse_anim.as_ref().map_or(0, |a| a.closing_areas.len()),
+            _ => 0,
+        };
         let remaining_areas = total_areas.saturating_sub(closing_count);
         let maximize = if self.compact {
             None
-        } else if self.maximized.is_some() {
+        } else if effective_max.is_some() {
             Some(true)
         } else if remaining_areas > 1 {
             Some(false)
@@ -2377,8 +2745,8 @@ impl FabShell {
         areas.sort_by_key(|(set, _)| self.area_of_set(*set).map_or(u32::MAX, |a| a.0));
         let areas = areas.into_iter().map(|(_, nub)| nub).collect();
         if let Some(mut nubs) = self.view.widget(cx, ids!(area_nubs)).borrow_mut::<FabAreaNotches>() {
-            // A maximized area shows no sibling or sash to split or join with: no corners.
-            nubs.set_corners_enabled(cx, !self.compact && self.maximized.is_none());
+            // A maximized or animating area shows no sibling or sash to split or join with: no corners.
+            nubs.set_corners_enabled(cx, !self.compact && effective_max.is_none() && self.collapse_anim.is_none());
             nubs.set_areas(cx, dock, areas);
         }
         self.sync_focus(cx);
@@ -2656,7 +3024,7 @@ impl FabShell {
         let max_toggled = nubs.borrow::<FabAreaNotches>().and_then(|n| n.max_clicked(cx, actions));
         if let Some(tab) = max_toggled {
             if let Some(area) = self.area_of_shown_tab(tab) {
-                let maximize = self.maximized.is_none();
+                let maximize = self.effective_maximized().is_none();
                 if maximize {
                     self.set_focused_area(cx, Some(area), false, true);
                 }
@@ -3569,6 +3937,7 @@ impl Widget for FabShell {
             }
             if actions.iter().any(|a| match a.downcast_ref::<ShellAction>() {
                 Some(ShellAction::ShowAi(true)) => true,
+                Some(ShellAction::StartAiProject(p)) if !p.trim().is_empty() => true,
                 // App::handle_actions already applied ToggleAi before widgets handle Actions.
                 Some(ShellAction::ToggleAi) => state.is_some_and(|s| s.ui.ai_visible()),
                 _ => false,
@@ -3722,13 +4091,10 @@ impl Widget for FabShell {
                     anim.target = def.clone();
                 }
                 animating_collapse = true;
-            } else {
-                if self.collapse_anim.is_some() {
-                    self.cancel_collapse(cx);
-                }
-                if !relay && self.try_start_collapse(cx, def) {
-                    animating_collapse = true;
-                }
+            } else if !relay && self.try_start_collapse(cx, def, scope.data.get_mut::<AppState>()) {
+                animating_collapse = true;
+            } else if self.collapse_anim.is_some() {
+                self.cancel_collapse(cx);
             }
         } else if self.collapse_anim.is_some() {
             self.cancel_collapse(cx);
@@ -3790,6 +4156,10 @@ impl Widget for FabShell {
         let step = self.view.draw_walk(cx, scope, walk);
         if step.is_step() {
             return step;
+        }
+        let dock_size = self.view.dock(cx, ids!(main.dock)).area().rect(cx).size;
+        if dock_size.x > 1.0 && dock_size.y > 1.0 {
+            self.last_dock_size = dock_size;
         }
         if let Some(section) = self.pending_analysis_section {
             self.open_analysis_section(cx, section);

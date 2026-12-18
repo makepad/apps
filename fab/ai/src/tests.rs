@@ -4656,20 +4656,30 @@ fn any_pick_resolves_vertex_edge_and_face() {
     // 1. Hover + click near corner [10, 10, 10] resolves Vertex with snapped vertex_at.
     let hv = s.view_pick(ViewPick::Point { hit: Some(hit_at([9.6, 10.0, 9.6])), kind: "any".into(), gesture: Gesture::Hover });
     assert!(hv.ok && hv.text.contains("kind: \"vertex\"") && hv.text.contains("vertex_at"), "expected vertex hover: {}", hv.text);
+    assert!(s.picks.last_hover_surface.is_none(), "vertex hover must not carry face surface");
     let cv = s.view_pick(ViewPick::Point { hit: Some(hit_at([9.6, 10.0, 9.6])), kind: "any".into(), gesture: Gesture::Click { add: false } });
     assert!(cv.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Vertex, "expected vertex pick: {}", cv.text);
+    assert!(s.picks.list[0].surface.is_none(), "vertex pick must not carry face surface");
 
     // 2. Hover + click along top-front edge midpoint [0, 10, 10] resolves Edge.
     let he = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "any".into(), gesture: Gesture::Hover });
     assert!(he.ok && he.text.contains("kind: \"edge\""), "expected edge hover: {}", he.text);
+    assert!(s.picks.last_hover_surface.is_none(), "edge hover must not carry face surface");
     let ce = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "any".into(), gesture: Gesture::Click { add: false } });
     assert!(ce.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Edge, "expected edge pick: {}", ce.text);
+    assert!(s.picks.list[0].surface.is_none(), "edge pick must not carry face surface");
 
-    // 3. Hover + click on top face interior [0, 10, 0] resolves Face.
+    // 3. Hover + click on top face interior [0, 10, 0] resolves Face with surface triangles.
     let hf = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "any".into(), gesture: Gesture::Hover });
     assert!(hf.ok && hf.text.contains("kind: \"face\""), "expected face hover: {}", hf.text);
+    let hover_surf = s.picks.last_hover_surface.clone().expect("face hover must populate last_hover_surface");
+    assert!(hover_surf.indices.len() >= 6 && hover_surf.indices.len() % 3 == 0, "top face hover surface has triangles");
+    assert!(hover_surf.positions.iter().all(|p| (p[1] - 10.0).abs() < 1e-4), "top face hover surface vertices lie on y=10: {:?}", hover_surf.positions);
     let cf = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "any".into(), gesture: Gesture::Click { add: false } });
     assert!(cf.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Face, "expected face pick: {}", cf.text);
+    let pick_surf = s.picks.list[0].surface.as_ref().expect("selected face must populate Pick.surface");
+    assert_eq!(pick_surf.indices.len(), hover_surf.indices.len());
+    assert!(pick_surf.positions.iter().all(|p| (p[1] - 10.0).abs() < 1e-4), "selected top face vertices lie on y=10");
 
     // 4. Oblique view grazing a side face near a sharp vertical edge still picks that single edge
     //    (even when 3D distance along the tilted face exceeds the 6px 3D sphere!), and Shift-clicking

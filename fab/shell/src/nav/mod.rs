@@ -521,84 +521,172 @@ impl Navigator {
     }
 }
 
-/// World-space (metres) centre of the active selection, preferring the most specific selected
-/// feature first: picked sub-element(s) (face, edge, vertex, feature) -> focused feature ->
-/// selected sketch curve/vertices -> selected 3D object(s) (including live poses).
-pub fn selected_orbit_pivot(state: &AppState) -> Option<Vec3f> {
+fn aabb_of_mm_box(
+    min_mm: [f64; 3],
+    max_mm: [f64; 3],
+    pose: Option<&crate::model::state::Pose>,
+) -> Option<Aabb> {
+    if !min_mm.iter().chain(max_mm.iter()).all(|v| v.is_finite())
+        || min_mm[0] > max_mm[0]
+        || min_mm[1] > max_mm[1]
+        || min_mm[2] > max_mm[2]
+    {
+        return None;
+    }
+    let mut out = aabb_empty();
+    for bits in 0..8 {
+        let mut p = vec3(
+            (if bits & 1 == 0 { min_mm[0] } else { max_mm[0] } * 0.001) as f32,
+            (if bits & 2 == 0 { min_mm[1] } else { max_mm[1] } * 0.001) as f32,
+            (if bits & 4 == 0 { min_mm[2] } else { max_mm[2] } * 0.001) as f32,
+        );
+        if let Some(pose) = pose {
+            p = crate::model::state::pose_apply(pose, p);
+        }
+        if p.is_finite() {
+            out = aabb_union_point(&out, p);
+        }
+    }
+    (!aabb_is_empty(&out)).then_some(out)
+}
+
+/// World-space (metres) bounding box of the active selection, preferring the most specific
+/// selected feature first: picked sub-element(s) (face, edge, vertex, feature, body) -> focused /
+/// selected feature in the Parts tree -> selected 2D sketch vertices/curves/regions -> selected
+/// measurement -> selected 3D object(s) (honouring live poses).
+pub fn selected_bounds(state: &AppState) -> Option<Aabb> {
     // 1. Sub-element picks (selected faces, edges, vertices, features, bodies).
     if !state.picks.list.is_empty() {
-        let mut lo = [f64::MAX; 3];
-        let mut hi = [f64::MIN; 3];
+        let mut b = aabb_empty();
         let mut push_mm = |p: [f64; 3]| {
             if p.iter().all(|v| v.is_finite()) {
-                for k in 0..3 {
-                    lo[k] = lo[k].min(p[k]);
-                    hi[k] = hi[k].max(p[k]);
+                let w = vec3((p[0] * 0.001) as f32, (p[1] * 0.001) as f32, (p[2] * 0.001) as f32);
+                if w.is_finite() {
+                    b = aabb_union_point(&b, w);
                 }
             }
         };
         for pick in state.picks.list.iter() {
-            let mut had_outline = false;
+            let mut had_geom = false;
+            if let Some(surface) = &pick.surface {
+                for &pt in &surface.positions {
+                    if let Some(q) = crate::tools::picks::on_plate_for(state, &pick.object, Some(&pick.label), pt) {
+                        push_mm(q);
+                        had_geom = true;
+                    }
+                }
+            }
             for line in pick.outline.iter() {
                 for &pt in line {
                     if let Some(q) = crate::tools::picks::on_plate_for(state, &pick.object, Some(&pick.label), pt) {
                         push_mm(q);
-                        had_outline = true;
+                        had_geom = true;
                     }
                 }
             }
-            if !had_outline {
-                if let Some((pt, _)) = pick.at {
-                    if let Some(q) = crate::tools::picks::on_plate_for(state, &pick.object, Some(&pick.label), pt) {
-                        push_mm(q);
-                    }
-                } else if let Some((b_lo, b_hi)) = pick.bounds {
-                    for pt in [b_lo, b_hi] {
+            if !had_geom {
+                if let Some((b_lo, b_hi)) = pick.bounds {
+                    for bits in 0..8 {
+                        let pt = [
+                            if bits & 1 == 0 { b_lo[0] } else { b_hi[0] },
+                            if bits & 2 == 0 { b_lo[1] } else { b_hi[1] },
+                            if bits & 4 == 0 { b_lo[2] } else { b_hi[2] },
+                        ];
                         if let Some(q) = crate::tools::picks::on_plate_for(state, &pick.object, Some(&pick.label), pt) {
                             push_mm(q);
+                            had_geom = true;
                         }
                     }
                 }
             }
+            if !had_geom {
+                if let Some((pt, _)) = pick.at {
+                    if let Some(q) = crate::tools::picks::on_plate_for(state, &pick.object, Some(&pick.label), pt) {
+                        push_mm(q);
+                    }
+                }
+            }
         }
-        if lo[0] <= hi[0] {
-            return Some(vec3(
-                ((lo[0] + hi[0]) * 0.5 * 0.001) as f32,
-                ((lo[1] + hi[1]) * 0.5 * 0.001) as f32,
-                ((lo[2] + hi[2]) * 0.5 * 0.001) as f32,
-            ));
+        if !aabb_is_empty(&b) {
+            return Some(b);
         }
     }
 
-    // 2. Focused feature in the Parts / Features tree or viewport.
-    if let Some(focus) = state.params.focus.as_deref() {
-        for pp in &state.params.parts {
-            if let Some(b) = pp.object_box(focus) {
-                let mut c = vec3(
-                    ((b.min[0] + b.max[0]) * 0.5 * 0.001) as f32,
-                    ((b.min[1] + b.max[1]) * 0.5 * 0.001) as f32,
-                    ((b.min[2] + b.max[2]) * 0.5 * 0.001) as f32,
-                );
-                if let Some(el) = state.plate.parts.iter().find(|p| p.object == pp.object).and_then(|p| p.element) {
-                    if let Some(pose) = state.scene_state.pose(el) {
-                        c = crate::model::state::pose_apply(&pose, c);
+    // 2. Focused or tree-selected feature in the Parts / Features outliner or viewport.
+    if state.scene_state.selection.set.len() <= 1 {
+        let focus_owned: Option<String> = state.params.focus.clone().or_else(|| {
+            let id = state.source.selected.as_deref()?;
+            if let Some(f) = state.source.feature(id) {
+                if !f.object.is_empty() {
+                    return Some(f.object.clone());
+                }
+            }
+            (!state.source.instance.is_empty()).then(|| format!("{}/{id}", state.source.instance))
+        });
+        if let Some(focus) = focus_owned.as_deref() {
+            let sel_el = state.scene_state.selection.set.iter().next().copied();
+            for pp in &state.params.parts {
+                let el = state.plate.parts.iter().find(|p| p.object == pp.object).and_then(|p| p.element);
+                if let (Some(sel), Some(part_el)) = (sel_el, el) {
+                    if part_el != sel {
+                        continue;
                     }
                 }
-                if c.is_finite() {
-                    return Some(c);
+                if let Some(ob) = pp.object_box(focus) {
+                    let pose = el.and_then(|e| state.scene_state.pose(e));
+                    if let Some(b) = aabb_of_mm_box(ob.min, ob.max, pose.as_ref()) {
+                        return Some(b);
+                    }
+                }
+            }
+            if let Some(area) = state.params.areas.iter().find(|a| a.object == focus) {
+                let mut b = aabb_empty();
+                for body in area.shown_bodies(&state.params) {
+                    for pt in body.positions {
+                        if pt.iter().all(|v| v.is_finite()) {
+                            let w = vec3((pt[0] * 0.001) as f32, (pt[1] * 0.001) as f32, (pt[2] * 0.001) as f32);
+                            if w.is_finite() {
+                                b = aabb_union_point(&b, w);
+                            }
+                        }
+                    }
+                }
+                if !aabb_is_empty(&b) {
+                    return Some(b);
                 }
             }
         }
     }
 
-    // 3. Selected 2D sketch vertices, curves, or regions.
-    if let Some(p) = crate::tools::sketch::selected_pivot_world(state) {
-        if p.is_finite() {
-            return Some(p);
+    // 3. Selected 2D sketch vertices, curves, text, or overlapping regions/segments.
+    if let Some(b) = crate::tools::sketch::selected_bounds_world(state) {
+        if !aabb_is_empty(&b) && b.min.is_finite() && b.max.is_finite() {
+            return Some(b);
         }
     }
 
-    // 4. Selected 3D object(s), honouring live poses.
+    // 4. Selected measurement.
+    if let Some(m) = state.selected_measure.and_then(|i| state.measurements.get(i)) {
+        let mut b = aabb_empty();
+        for &p in &m.points {
+            if p.is_finite() {
+                b = aabb_union_point(&b, p);
+            }
+        }
+        if let Some(c) = &m.circle {
+            let center = vec3(c.center[0] as f32, c.center[1] as f32, c.center[2] as f32);
+            let r = (c.radius as f32).max(0.0);
+            if center.is_finite() && r.is_finite() {
+                let pad = vec3(r, r, r);
+                b = aabb_union(&b, &Aabb { min: center - pad, max: center + pad });
+            }
+        }
+        if !aabb_is_empty(&b) {
+            return Some(b);
+        }
+    }
+
+    // 5. Selected 3D object(s), honouring live poses.
     if !state.scene_state.selection.set.is_empty() {
         let mut b = aabb_empty();
         for &id in &state.scene_state.selection.set {
@@ -616,20 +704,35 @@ pub fn selected_orbit_pivot(state: &AppState) -> Option<Vec3f> {
                 });
             if let Some(eb) = el_bounds {
                 if let Some(pose) = state.scene_state.pose(id) {
-                    let c = crate::model::state::pose_apply(&pose, aabb_center(&eb));
-                    let half = (eb.max - eb.min) * 0.5;
-                    b = aabb_union(&b, &Aabb { min: c - half, max: c + half });
+                    for bits in 0..8 {
+                        let c = vec3(
+                            if bits & 1 == 0 { eb.min.x } else { eb.max.x },
+                            if bits & 2 == 0 { eb.min.y } else { eb.max.y },
+                            if bits & 4 == 0 { eb.min.z } else { eb.max.z },
+                        );
+                        let p = crate::model::state::pose_apply(&pose, c);
+                        if p.is_finite() {
+                            b = aabb_union_point(&b, p);
+                        }
+                    }
                 } else {
                     b = aabb_union(&b, &eb);
                 }
             }
         }
         if !aabb_is_empty(&b) {
-            return Some(aabb_center(&b));
+            return Some(b);
         }
     }
 
     None
+}
+
+/// World-space (metres) centre of the active selection, preferring the most specific selected
+/// feature first: picked sub-element(s) (face, edge, vertex, feature) -> focused feature ->
+/// selected sketch curve/vertices -> selected measurement -> selected 3D object(s) (including live poses).
+pub fn selected_orbit_pivot(state: &AppState) -> Option<Vec3f> {
+    selected_bounds(state).map(|b| aabb_center(&b))
 }
 
 impl Navigator {
@@ -833,7 +936,8 @@ impl Navigator {
                 // click also selects the part. The Force tool's double-click
                 // opens a load's editor instead.
                 let force = state.force_tool() && state.heatmap_part().is_some();
-                if button == PointerButton::Primary && tap_count >= 2 && !mods.shift && !force {
+                let on_text = crate::tools::sketch::double_click_targets_text(state, input.rect, self.pane, pos, input.hit);
+                if button == PointerButton::Primary && tap_count >= 2 && !mods.shift && !force && !on_text {
                     if let Some(hit) = input.hit {
                         let mut to = *state.view.camera(self.pane);
                         orbit::recenter(&mut to, hit.point);
@@ -1525,6 +1629,12 @@ impl NavController for Navigator {
         let preset = state.view.pane(self.pane).preset;
         let mut to = self.heading(state);
         to.frame_bounds(&bounds, aspect);
+        // Keep clip planes wide enough for the whole scene so framing a small feature on a large
+        // object never slices away the surrounding geometry in orthographic or perspective views.
+        let clip = aabb_union(&bounds, &state.scene.bounds);
+        if !aabb_is_empty(&clip) {
+            to.fit_clip_planes(&clip, aspect);
+        }
         self.glide(
             state,
             to,

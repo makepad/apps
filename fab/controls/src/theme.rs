@@ -958,6 +958,12 @@ pub fn script_mod(vm: &mut ScriptVm) {
         let dimmed = mix_rgb(input_text_c, well_bg, 0.36);
         ink_reading(&well_surfaces, dimmed, READABLE)
     };
+    // Dimmed inline placeholder ink for empty AI/prompt inputs: noticeably quieter than both
+    // typed text (`color_text_input`) and unfocused values (`color_value_unfocused`), while
+    // preserving well polarity across dark, light, and inverted-well sheets.
+    let input_placeholder_c =
+        (input_dim_c & 0xffff_ff00) | (((input_dim_c & 0xff) as f64 * 0.45).round() as u32);
+    let input_placeholder = ScriptValue::from_color(input_placeholder_c);
     let value_unfocused = ScriptValue::from_color(value_unfocused_c);
     script_eval!(vm, {
         use mod.prelude.widgets.*
@@ -1047,6 +1053,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
             color_text_input: #(input_text)
             color_text_input_dim: #(input_dim)
             color_text_input_muted: #(input_muted)
+            color_text_input_placeholder: #(input_placeholder)
             color_value_unfocused: #(value_unfocused)
             // a disabled button's text and icon: a dark wash over its ground, not a dimmed ink
             color_disabled_ink: #x00000066

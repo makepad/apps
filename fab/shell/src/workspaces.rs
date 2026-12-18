@@ -46,6 +46,9 @@ const TRANSPORT_START_H: f64 = 77.0;
 pub const CODE_START_W: f64 = 440.0;
 /// The AI assistant's starting dock width when opened on the right edge of a workspace.
 pub const AI_START_W: f64 = 380.0;
+/// The Project browser's starting dock width on the right edge of the startup view (matches
+/// `AI_START_W` so replacing the Project browser with AI chat preserves exact dock geometry).
+pub const PLATES_START_W: f64 = AI_START_W;
 
 impl Origin {
     /// The caption's starting order.
@@ -121,22 +124,16 @@ impl Origin {
     /// width once the person sized it).
     fn arrangement(self, code: (bool, Option<f64>)) -> AreaTree {
         use AreaTree as T;
-        use SplitterAlign::{FromA, FromB, Weighted};
+        use SplitterAlign::FromB;
         use SplitterAxis::{Horizontal, Vertical};
         let plate = || T::area(Editor::Viewport);
         let tree = match self {
             Origin::Design => {
-                // left: the plates (the parts list and the program are a person's to add); the
-                // picked part in the plate view's sidebar; right: the slicer and the printers over
-                // the overrides and strength; the program beside the plate while its toggle is on
-                let (code, width) = code;
-                let plate = plate();
-                let centre = if code { T::split(Horizontal, FromB(width.unwrap_or(CODE_START_W)), plate, T::area(Editor::Code)) } else { plate };
-                let left = T::area(Editor::Plates);
-                let top = T::stack(&[Editor::Slicer, Editor::Printer], 0);
-                let below = T::area(Editor::Overrides);
-                let right = T::split(Vertical, Weighted(0.5), top, below);
-                T::split(Horizontal, FromA(250.0), left, T::split(Horizontal, FromB(320.0), centre, right))
+                // Main area on the left with the 3D view; Project browser docked on the right.
+                // (Program/Code can still be toggled on via View > Code; Slicer/Printers/Overrides
+                // open on demand rather than cluttering startup.)
+                let _ = code;
+                T::split(Horizontal, FromB(PLATES_START_W), plate(), T::area(Editor::Plates))
             }
             Origin::Mechanics => plate(),
             Origin::Monitor => {
@@ -610,6 +607,33 @@ impl Workspaces {
         self.current = id;
         self.rev += 1;
         true
+    }
+
+    /// Prepares the app's opening view: switches to the Design workspace with the 3D view on the
+    /// left and the Project browser docked on the right, without mutating other workspaces or
+    /// writing to disk.
+    pub fn open_startup_view(&mut self) {
+        if let Some(t) = self.temp.take() {
+            self.clear_history(t.def.id);
+            self.forget_plates_of(&t.def.tree);
+        }
+        let id = if let Some(id) = self.of_origin(Origin::Design) {
+            id
+        } else {
+            let id = self.fresh_id();
+            let def = WorkspaceDef::of(Origin::Design, id);
+            self.list.insert(0, def);
+            id
+        };
+        self.current = id;
+        let startup_tree = Origin::Design.tree().0;
+        if let Some(def) = self.get_mut(id) {
+            def.tree = startup_tree;
+            def.mode = Some(PlateMode::Design);
+            def.maximized = None;
+            def.shape = def.shape.wrapping_add(1);
+        }
+        self.rev = self.rev.wrapping_add(1);
     }
 
     /// Applies a list op; the workspace to show after it when that changes (`Some`), and whether

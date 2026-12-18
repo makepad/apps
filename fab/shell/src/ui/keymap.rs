@@ -68,7 +68,7 @@ keymap! {
     ViewPie => ("Q", "View pie: the views around the pointer (release Q on one, or click it)", "Navigation", Viewport),
     Select => ("W", "Select", "Design / Monitor", Global),
     Move => ("G", "Move on the plate", "Design / Monitor", Global),
-    Rotate => ("Shift+R", "Turn about Z", "Design / Monitor (outside Sculpt)", Global),
+    Rotate => ("R", "Turn about Z", "Design / Monitor (outside Sculpt)", Global),
     Scale => ("S", "Scale", "Design / Monitor", Global),
     Shape => ("E", "Edit shape: drag the part's handles", "Design / Monitor", Global),
     PickVertex => ("1", "Select vertices", "Design / Monitor", Global),
@@ -98,24 +98,24 @@ keymap! {
     Delete => ("Delete / Backspace", "Delete the selected measurement or parts", "Parts list / viewport", ContextFocus),
     Rename => ("F2", "Rename a part, script node or measurement", "Parts list", ContextFocus),
     RenameClick => ("Double-click", "Rename a part, script node or measurement", "Parts list", Global),
-    SketchSpline => ("P", "Draw spline", "Drawing", Global),
-    SketchPolyline => ("L", "Draw line / polyline (press again to cycle Polyline / Spline)", "Drawing", Global),
-    SketchArc => ("A", "Draw arc (press again to cycle 3-Point / Center / Tangent)", "Drawing", Global),
-    SketchRect => ("R", "Draw rectangle (press again to cycle Corner / Center / 3-Point)", "Drawing", Global),
-    SketchCircle => ("O", "Draw circle (press again to cycle Center / 2-Point / 3-Point / Tangent)", "Drawing", Global),
-    SketchPolygon => ("Shift+P", "Draw polygon (press again to cycle Inscribed / Circumscribed / Edge)", "Drawing", Global),
-    SketchSpiral => ("Shift+S", "Draw spiral (press again to toggle CCW / CW)", "Drawing", Global),
-    SketchText => ("T", "Place sketch text", "Drawing", Global),
+    SketchSpline => ("Ctrl+P", "Draw spline", "Drawing", Global),
+    SketchPolyline => ("Ctrl+L", "Draw line / polyline (press again to cycle Polyline / Spline)", "Drawing", Global),
+    SketchArc => ("Ctrl+A", "Draw arc (press again to cycle 3-Point / Center / Tangent)", "Drawing", Global),
+    SketchRect => ("Ctrl+Q", "Draw rectangle (press again to cycle Corner / Center / 3-Point)", "Drawing", Global),
+    SketchCircle => ("Ctrl+O", "Draw circle (press again to cycle Center / 2-Point / 3-Point / Tangent)", "Drawing", Global),
+    SketchPolygon => ("Ctrl+G", "Draw polygon (press again to cycle Inscribed / Circumscribed / Edge)", "Drawing", Global),
+    SketchSpiral => ("Ctrl+S", "Draw spiral (press again to toggle CCW / CW)", "Drawing", Global),
+    SketchText => ("Ctrl+T", "Place sketch text", "Drawing", Global),
     OffsetCurve => ("Shift+F", "Offset selected curve(s)", "Drawing", Global),
     BridgeSplines => ("Shift+J", "Bridge selected open spline(s)", "Drawing", Global),
     EdgeLoopCut => ("Ctrl+R", "Edge loop cut (Scroll: cuts, MMB / LMB: execute)", "Design / Monitor", Global),
     CycleCreationMode => ("Space", "Cycle creation mode (Corner / Center / 2-Point / 3-Point)", "Drawing", Global),
     SplineInsertVertex => ("Ctrl+LMB click", "Insert vertex on a spline segment", "Drawing", Viewport),
-    PrimBox => ("Alt+1", "Create Box (press again to cycle Corner / Center / 3-Point)", "3D Primitives", Global),
-    PrimCylinder => ("Alt+2", "Create Cylinder (press again to cycle Center / 2-Point / 3-Point)", "3D Primitives", Global),
-    PrimSphere => ("Alt+3", "Create Sphere (press again to cycle Center / 2-Point / 3-Point)", "3D Primitives", Global),
-    PrimCone => ("Alt+4", "Create Cone (press again to cycle Center / 2-Point / 3-Point)", "3D Primitives", Global),
-    PrimTorus => ("Alt+5", "Create Torus (press again to cycle Center / 2-Point / 3-Point)", "3D Primitives", Global),
+    PrimBox => ("Ctrl+1", "Create Box (press again to cycle Corner / Center / 3-Point)", "3D Primitives", Global),
+    PrimCylinder => ("Ctrl+2", "Create Cylinder (press again to cycle Center / 2-Point / 3-Point)", "3D Primitives", Global),
+    PrimSphere => ("Ctrl+3", "Create Sphere (press again to cycle Center / 2-Point / 3-Point)", "3D Primitives", Global),
+    PrimCone => ("Ctrl+4", "Create Cone (press again to cycle Center / 2-Point / 3-Point)", "3D Primitives", Global),
+    PrimTorus => ("Ctrl+5", "Create Torus (press again to cycle Center / 2-Point / 3-Point)", "3D Primitives", Global),
     SectionFlip => ("F", "Flip the section", "Section tool", Global),
     SectionPlace => ("LMB click", "Face to cut", "Section tool", Viewport),
     SectionOffset => ("Drag handle", "Offset section", "Section tool", Viewport),
@@ -194,7 +194,7 @@ keymap! {
     NextWorkspace => ("Ctrl+PageDown", "The workspace right of the shown one", "App", Global),
     Undo => ("Cmd/Ctrl+Z", "Undo", "App", Global),
     Redo => ("Cmd/Ctrl+Shift+Z", "Redo", "App", Global),
-    New => ("Cmd/Ctrl+N", "New plate", "App", Global),
+    New => ("Cmd/Ctrl+N", "New project", "App", Global),
     Save => ("Cmd/Ctrl+S", "Save the plate", "App", Global),
     SaveAs => ("Cmd/Ctrl+Shift+S", "Save the plate as a new file", "App", Global),
     Export3mf => ("Cmd/Ctrl+E", "Export 3MF", "App", Global),
@@ -836,23 +836,34 @@ mod tests {
     }
 
     #[test]
-    fn default_drawing_shortcuts_are_o_r_l_without_conflicts() {
+    fn default_drawing_and_primitive_shortcuts_use_ctrl_and_r_rotates_without_conflicts() {
         use ShortcutId as Key;
-        assert_eq!(entry(Key::SketchCircle).chord, "O");
-        assert_eq!(entry(Key::SketchRect).chord, "R");
-        assert_eq!(entry(Key::SketchPolyline).chord, "L");
+        assert_eq!(entry(Key::Rotate).chord, "R");
+        assert_eq!(entry(Key::EdgeLoopCut).chord, "Ctrl+R");
+        assert_eq!(entry(Key::SketchPolyline).chord, "Ctrl+L");
+        assert_eq!(entry(Key::SketchSpline).chord, "Ctrl+P");
+        assert_eq!(entry(Key::SketchArc).chord, "Ctrl+A");
+        assert_eq!(entry(Key::SketchRect).chord, "Ctrl+Q");
+        assert_eq!(entry(Key::SketchCircle).chord, "Ctrl+O");
+        assert_eq!(entry(Key::SketchPolygon).chord, "Ctrl+G");
+        assert_eq!(entry(Key::SketchSpiral).chord, "Ctrl+S");
+        assert_eq!(entry(Key::SketchText).chord, "Ctrl+T");
+        assert_eq!(entry(Key::PrimBox).chord, "Ctrl+1");
+        assert_eq!(entry(Key::PrimCylinder).chord, "Ctrl+2");
+        assert_eq!(entry(Key::PrimSphere).chord, "Ctrl+3");
+        assert_eq!(entry(Key::PrimCone).chord, "Ctrl+4");
+        assert_eq!(entry(Key::PrimTorus).chord, "Ctrl+5");
         assert_eq!(entry(Key::OrbitSelection).chord, "Shift+O");
-        assert_eq!(entry(Key::Rotate).chord, "Shift+R");
         assert_eq!(entry(Key::SliceView).chord, "Shift+L");
         assert_eq!(entry(Key::Bool).chord, "B");
         assert_eq!(entry(Key::Paint).chord, "Shift+B");
         assert_eq!(entry(Key::PaintBrush).chord, "Shift+B");
-        // None of O, R, L, B may collide with Navigation or Design / Monitor shortcuts.
-        let shared = ["Navigation", "Design / Monitor", "Design / Monitor (outside Sculpt)", "Drawing"];
+        // Every shape, primitive, edge-loop, and bare transform key must be collision-free across shared contexts.
+        let shared = ["Navigation", "Design / Monitor", "Design / Monitor (outside Sculpt)", "Drawing", "3D Primitives"];
         let mut seen: HashSet<&str> = HashSet::new();
         for e in KEYMAP.iter().filter(|e| shared.contains(&e.context)) {
             for alt in e.chord.split(" / ") {
-                if matches!(alt, "O" | "R" | "L" | "B" | "Shift+O" | "Shift+R" | "Shift+L" | "Shift+B") {
+                if alt.starts_with("Ctrl+") || matches!(alt, "G" | "R" | "S" | "B" | "Shift+O" | "Shift+L" | "Shift+B") {
                     assert!(seen.insert(alt), "shortcut {alt} collides across shared contexts ({})", e.name);
                 }
             }

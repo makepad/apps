@@ -78,6 +78,7 @@ fn drive(proto: &str, role: &str, written: &dyn Fn(&str) -> Option<String>) -> O
         }
         ("BrepSphere", "wall") => sized(vec![("radius", 1.0)], None),
         ("BrepExtrude", "top") => sized(vec![("height", if written("both").as_deref() == Some("true") { 2.0 } else { 1.0 })], None),
+        ("BrepText", "top") => sized(vec![("depth", 1.0)], None),
         _ => None,
     }
 }

@@ -33,6 +33,7 @@ pub enum PostOpAction {
 pub enum SketchSolidTransformOp {
     Move { delta: [f64; 3], axis_focus: usize, allow_z: bool },
     RotateZ { deg: f64, pivot: [f64; 2] },
+    Tilt { axis: u8, deg: f64, pivot: [f64; 3] },
     Scale { factor: [f64; 3], uniform: bool, axis_focus: usize, pivot: [f64; 2] },
 }
 
@@ -54,6 +55,7 @@ pub enum SketchGripKind {
 pub enum SketchDirectOp {
     Move { delta: [f64; 3], axis_focus: usize, allow_z: bool },
     Rotate { deg: f64 },
+    Tilt { axis: u8, deg: f64, origin_3d: [f64; 3], axis_vec: [f64; 3] },
     Scale { factor: [f64; 2], uniform: bool, axis_focus: usize },
     VertexTangent { point_index: usize, turn_deg: f64, softness: f64, focus_softness: bool },
 }

@@ -898,6 +898,7 @@ object(pa, name: "Probe")
             check_slice: d.check_slice.clone(), source_files: d.source_files.clone(), source_problem: d.source_problem.clone(),
             capped: d.capped.clone(),
             measures: d.measures.clone(),
+            hover_surface: d.hover_surface.clone(),
         }
     }
 

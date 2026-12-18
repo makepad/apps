@@ -479,7 +479,7 @@ script_mod! {
             side_close := ToolIcon{ visible: false a11y: {label: "Minimize parts"} draw_icon +: { svg: crate_resource("self://resources/icons/chevron_up.svg") } }
             side_open := ToolIcon{ visible: false a11y: {label: "Expand parts"} draw_icon +: { svg: crate_resource("self://resources/icons/chevron_down.svg") } }
         }
-        hr := mod.widgets.FabHr{}
+        hr := mod.widgets.FabHr{ visible: false }
         empty := View{
             width: Fill
             height: Fit

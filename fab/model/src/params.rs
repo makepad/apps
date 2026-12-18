@@ -693,7 +693,7 @@ fn field_anchor(op: &Op, field: &str, index: Option<usize>, bounds: Option<(V3, 
                 Anchor::linear([0.0; 3], scale(w, *height), 1.0)
             }
         }
-        (Op::Text { plane, depth, .. }, "depth", None) => Anchor::linear([0.0; 3], scale(plane_w(*plane), *depth), 1.0),
+        (Op::Text { plane, depth, .. } | Op::Brep { op: BrepOp::Text { plane, depth, .. }, .. }, "depth", None) => Anchor::linear([0.0; 3], scale(plane_w(*plane), *depth), 1.0),
         (Op::Gear { plane, gear, .. }, "thickness", None) => Anchor::linear([0.0; 3], scale(plane_w(*plane), gear.thickness), 1.0),
         (Op::Gear { gear, .. }, "teeth", None) => Anchor::Count { at: [gear.module * (gear.teeth as f64 + 2.0) / 2.0, 0.0, 0.0], axis: [1.0, 0.0, 0.0] },
         (Op::Thread { length, .. }, "length", None) => Anchor::linear([0.0; 3], [0.0, *length, 0.0], 1.0),

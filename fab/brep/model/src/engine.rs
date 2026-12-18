@@ -78,6 +78,9 @@ enum Want {
     Entities,
     /// The mesh within this chord with each triangle's face, and the faces.
     FaceMesh(f64),
+    /// Any already-cached mesh of the body (finest chord first; else `AT_CHORD`) paired with each
+    /// triangle's face id, without re-tessellating what the viewport already holds.
+    CachedFaceMesh,
     At([f64; 3], f64),
 }
 
@@ -551,6 +554,13 @@ impl BrepEngine for Moded {
             Answer::Entities(e, f) => Ok((e, f)),
             _ => Err(gone()),
         }
+    }
+    fn face_mesh(&self, steps: Vec<BrepStep>) -> Option<Result<(Arc<TriMesh>, Arc<Vec<u32>>), BrepFailure>> {
+        Some(match self.ask(steps, Want::CachedFaceMesh, None) {
+            Ok(Answer::FaceMesh(mesh, tri_face, _)) => Ok((mesh, tri_face)),
+            Ok(_) => Err(gone()),
+            Err(e) => Err(e),
+        })
     }
     fn at(&self, steps: Vec<BrepStep>, p: [f64; 3], reach: f64) -> Result<BrepAt, BrepFailure> {
         match self.ask(steps, Want::At(p, reach), None)? {
@@ -1184,6 +1194,16 @@ impl Worker {
                     return Ok(Answer::FaceMesh(m.0.clone(), m.1.clone(), faces.clone()));
                 }
             }
+            Want::CachedFaceMesh => {
+                if let Some((_, m)) = meshes
+                    .iter_mut()
+                    .filter(|((k, _), _)| *k == last_key)
+                    .min_by(|((_, a), _), ((_, b), _)| f64::from_bits(*a).total_cmp(&f64::from_bits(*b)))
+                {
+                    m.2 = *clock;
+                    return Ok(Answer::FaceMesh(m.0.clone(), m.1.clone(), Vec::new()));
+                }
+            }
             Want::At(p, reach) => {
                 if let (Some((edges, faces)), true) = (&kept.entities, meshed(meshes)) {
                     return Ok(Answer::At(at(meshes, &last_key, edges, faces, *p, *reach)));
@@ -1273,6 +1293,14 @@ impl Worker {
                 };
                 let faces = kept.entities.as_ref().map(|e| e.1.clone()).unwrap_or_default();
                 Answer::FaceMesh(mesh.0, mesh.1, faces)
+            }
+            Want::CachedFaceMesh => {
+                if let Some(job) = &job {
+                    job.stage("meshing", None, None);
+                }
+                let mesh = mesh_of(k, copy, &kept.body, AT_CHORD)?;
+                keep(meshes, AT_CHORD, mesh.clone())?;
+                Answer::FaceMesh(mesh.0, mesh.1, Vec::new())
             }
             Want::At(p, reach) => {
                 if kept.entities.is_none() {
@@ -1443,7 +1471,7 @@ impl Worker {
         let mut k = ops::renewed(&self.kernel, seed(key), mode);
         let mut out = ops::copy_body(&mut k, body(key)?, 1)?;
         let names = match &step.op {
-            BrepOp::Box { .. } | BrepOp::Sphere { .. } | BrepOp::Cylinder { .. } | BrepOp::Torus { .. } | BrepOp::Extrude { .. } | BrepOp::Revolve { .. } | BrepOp::Sweep { .. } | BrepOp::Loft { .. } => {
+            BrepOp::Box { .. } | BrepOp::Sphere { .. } | BrepOp::Cylinder { .. } | BrepOp::Torus { .. } | BrepOp::Extrude { .. } | BrepOp::Revolve { .. } | BrepOp::Sweep { .. } | BrepOp::Loft { .. } | BrepOp::Text { .. } => {
                 names::classify(&k, &mut out, *key, &step.op)?
             }
             // The faces keep their order and names. The placement also names its input's own roles
@@ -1749,6 +1777,14 @@ impl Worker {
                     .collect();
                 let b = ops::loft(k, &list, 3.min(list.len() - 1).max(1))?;
                 ops::check_solid(&b, "loft")?;
+                Ok(b)
+            }
+            BrepOp::Text { text, size, depth, spacing, line_height, align, valign, font, kerning, uppercase, plane } => {
+                let sketch = crate::profile::text_sketch_for(text, *size, *spacing, *line_height, *align, *valign, font, *kerning, *uppercase)?;
+                let (u, v, w) = plane_frame(*plane);
+                let frame = Frame { origin: [0.0; 3], u: [u.x, u.y, u.z], v: [v.x, v.y, v.z] };
+                let b = ops::extrude(k, &sketch, &frame, [w.x, w.y, w.z], *depth)?;
+                ops::check_solid(&b, "text")?;
                 Ok(b)
             }
             BrepOp::Boolean { mode: boolean } => {
@@ -2178,6 +2214,7 @@ fn op_kind(op: &BrepOp) -> Option<&'static str> {
         BrepOp::Revolve { .. } => "revolves",
         BrepOp::Sweep { .. } => "sweeps",
         BrepOp::Loft { .. } => "lofts",
+        BrepOp::Text { .. } => "text",
         BrepOp::Boolean { .. } => "booleans",
         BrepOp::Fillet { .. } => "fillets",
         BrepOp::Chamfer { .. } => "chamfers",
@@ -2205,6 +2242,7 @@ fn op_name(op: &BrepOp) -> &'static str {
         BrepOp::Revolve { .. } => "revolve",
         BrepOp::Sweep { .. } => "sweep",
         BrepOp::Loft { .. } => "loft",
+        BrepOp::Text { .. } => "text",
         BrepOp::Boolean { .. } => "boolean",
         BrepOp::Fillet { .. } => "fillet",
         BrepOp::Chamfer { .. } => "chamfer",

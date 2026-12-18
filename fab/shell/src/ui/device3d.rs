@@ -25,36 +25,15 @@ script_mod! {
 
     mod.widgets.FabDevice3dBase = #(FabDevice3d::register_widget(vm))
     mod.widgets.FabDevice3d = set_type_default() do mod.widgets.FabDevice3dBase{
-        width: Fill height: Fill flow: Down
+        width: Fill height: Fill flow: Overlay
         event_order: EventOrder.Up
-        // the editor's toolbar, as every editor's (its area's selector at the left end): how the
-        // product shows (assembled or as a kit), the case and the shot. Its camera is the Plate
-        // view's: the axis gizmo, the view pie (Q), the numpad, Home and the View menu.
-        editor_bar := mod.widgets.FabEditorBar{
-            assembled := Segment{text: "Assembled"}
-            kit := Segment{text: "Kit"}
-            mod.widgets.FabVRule{}
-            case := Segment{
-                text: "Case" independent: true
-                padding: Inset{left: 10 right: 10 top: 0 bottom: 0}
-                draw_bg +: {color_active: fab.color_button_active}
-                draw_text +: {color_active: fab.color_text_on_accent}
-            }
-            // the rare product shot: this view traced, the everyday view raster
-            shot := Segment{
-                text: "Product shot" independent: true
-                padding: Inset{left: 10 right: 10 top: 0 bottom: 0}
-                draw_bg +: {color_active: fab.color_button_active}
-                draw_text +: {color_active: fab.color_text_on_accent}
-            }
-        }
         body := View{
             width: Fill height: Fill flow: Overlay
             device_viewport := FabViewport{selects_parts: true}
             corners := View{
                 new_batch: true
                 width: Fill height: Fit flow: Right
-                padding: 8
+                padding: Inset{left: 8 right: 8 top: #(crate::ui::area_notch::TOOLBAR_H + 8.0) bottom: 8}
                 // the instant shows only in the recorder
                 readout := View{width: Fill height: Fit}
                 right := View{
@@ -74,6 +53,30 @@ script_mod! {
                         prev := ViewButton{text: "Back"}
                         step_label := mod.widgets.FabLabel{text: "" padding: Inset{left: 6 right: 6}}
                         next := ViewButton{text: "Next"}
+                    }
+                }
+            }
+            // Floating tab toolbar overlaid above the 3D viewport: how the product shows
+            // (assembled or as a kit), the case, and the shot.
+            editor_bar_layer := View{
+                new_batch: true
+                width: Fill height: Fit
+                editor_bar := mod.widgets.FabEditorBar{
+                    assembled := Segment{text: "Assembled"}
+                    kit := Segment{text: "Kit"}
+                    mod.widgets.FabVRule{}
+                    case := Segment{
+                        text: "Case" independent: true
+                        padding: Inset{left: 10 right: 10 top: 0 bottom: 0}
+                        draw_bg +: {color_active: fab.color_button_active}
+                        draw_text +: {color_active: fab.color_text_on_accent}
+                    }
+                    // the rare product shot: this view traced, the everyday view raster
+                    shot := Segment{
+                        text: "Product shot" independent: true
+                        padding: Inset{left: 10 right: 10 top: 0 bottom: 0}
+                        draw_bg +: {color_active: fab.color_button_active}
+                        draw_text +: {color_active: fab.color_text_on_accent}
                     }
                 }
             }

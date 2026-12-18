@@ -437,11 +437,18 @@ fn pie_hit_at(pie: &GizmoPie, pointer: DVec2) -> PieHit {
 
 thread_local! {
     static PIE_ANCHOR: std::cell::Cell<Option<(PaneId, DVec2)>> = const { std::cell::Cell::new(None) };
+    static PIE_OPENED_AT: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether the 3D gizmo's center pie menu is currently open on any viewport.
 pub fn pie_active() -> bool {
     PIE_ANCHOR.with(|c| c.get().is_some())
+}
+
+/// True when the center pie menu was opened within the double-click window (~380 ms),
+/// allowing a fast second click on a selected text object's center hub to enter inline text editing.
+pub fn pie_recently_opened() -> bool {
+    PIE_OPENED_AT.with(|c| c.get().is_some_and(|t| t.elapsed() <= std::time::Duration::from_millis(380)))
 }
 
 /// The `(pane, centre)` in window points where the 3D gizmo's pie menu is currently open.
@@ -728,7 +735,7 @@ fn polygon_centroid_2d(pts: &[[f64; 2]]) -> [f64; 2] {
 }
 
 /// Shortest signed angle delta `to - from` wrapped into `(-180, 180]` degrees.
-fn angle_delta_deg(from: f64, to: f64) -> f64 {
+pub(crate) fn angle_delta_deg(from: f64, to: f64) -> f64 {
     let mut d = to - from;
     while d > 180.0 {
         d -= 360.0;
@@ -820,10 +827,34 @@ pub(crate) fn sketch_solid(state: &AppState, part: &PlatePart) -> Option<(String
         .cloned()
 }
 
+/// Whether tilting a sketch solid of `make` should rotate its defining splines' 3D `SketchPlane`
+/// directly (preserving editable text/shapes and aligned sketch overlays) rather than falling back
+/// to placement-level `PartAction::Tilt`.
+fn sketch_solid_tilts_via_plane(state: &AppState, instance: &str, make: &SketchMake) -> bool {
+    match make {
+        SketchMake::Extrude { .. } | SketchMake::Wall { .. } | SketchMake::Loft { .. } => true,
+        SketchMake::Sweep { path, .. } => state
+            .plate
+            .sketches
+            .iter()
+            .find(|s| s.instance == instance && s.name == *path)
+            .is_some_and(|s| s.project.is_none()),
+        SketchMake::Lathe { .. } | SketchMake::ExtrudeRegion { .. } => false,
+    }
+}
+
 /// True when moving/rotating/scaling `part` should rewrite its sketch splines directly (unlinked
 /// base solid). Linked instances transform independently via placement edits while sharing geometry.
 fn moves_as_sketch(state: &AppState, part: &PlatePart) -> bool {
-    !crate::ui::parts::is_linked_instance(state, part)
+    if crate::ui::parts::is_linked_instance(state, part) {
+        return false;
+    }
+    if (part.turn[0].abs() > 1e-3 || part.turn[1].abs() > 1e-3)
+        && sketch_solid(state, part).is_some_and(|(inst, _, m)| !sketch_solid_tilts_via_plane(state, &inst, &m))
+    {
+        return false;
+    }
+    true
 }
 
 /// The splines a sketch's solid is made from (a wall's rim follows its outline: not one).
@@ -882,29 +913,66 @@ fn world_mm(p: Vec3f) -> [f64; 3] {
     [r(p.x), r(p.y), r(p.z)]
 }
 
+/// Promote a horizontal bed spline (`plane == None`) onto an equivalent local-centered 3D
+/// `SketchPlane` (`origin = [cx, cy, s.z]`, `u = +X`, `v = +Y`, `normal = +Z`, `z = 0`), leaving
+/// every 3D point, `SketchText`, and `SketchShape` geometrically identical so arbitrary 3D
+/// rotations compose cleanly without losing editability.
+pub(crate) fn promote_horizontal_spline(s: &SketchSpline) -> SketchSpline {
+    if s.plane.is_some() {
+        return s.clone();
+    }
+    let c = s
+        .text
+        .as_ref()
+        .map(|t| t.center)
+        .or_else(|| s.shape.map(|sh| sh.center))
+        .unwrap_or_else(|| if s.points.is_empty() { [0.0, 0.0] } else { centroid_2d(&s.points) });
+    let plane = SketchPlane {
+        origin: [c[0], c[1], s.z],
+        u: [1.0, 0.0, 0.0],
+        v: [0.0, 1.0, 0.0],
+        normal: [0.0, 0.0, 1.0],
+    };
+    let mut out = s.clone();
+    out.plane = Some(plane);
+    out.z = 0.0;
+    for p in &mut out.points {
+        p[0] -= c[0];
+        p[1] -= c[1];
+    }
+    if let Some(txt) = &mut out.text {
+        txt.center = [txt.center[0] - c[0], txt.center[1] - c[1]];
+    }
+    if let Some(sh) = &mut out.shape {
+        sh.center = [sh.center[0] - c[0], sh.center[1] - c[1]];
+    }
+    out
+}
+
 /// Spline `s` through `pose` (plate metres): its points and level moved (or its 3D workplane
-/// transformed when `s.plane` is `Some`); a shape keeps its parameters while the pose keeps it
-/// one (its own axes still square), else it is a free spline of its points.
+/// transformed when `s.plane` is `Some`, or promoted onto a 3D `SketchPlane` when `pose` tilts a
+/// horizontal spline out of the XY plane); a shape or text keeps its parameters while the pose
+/// keeps it one (its own axes still square), else it is a free spline of its points.
 pub(crate) fn spline_posed(s: &SketchSpline, pose: &Pose) -> SketchSpline {
+    let lin = |d: [f64; 3]| -> ([f64; 3], f64) {
+        let v = [
+            pose[0][0] as f64 * d[0] + pose[0][1] as f64 * d[1] + pose[0][2] as f64 * d[2],
+            pose[1][0] as f64 * d[0] + pose[1][1] as f64 * d[1] + pose[1][2] as f64 * d[2],
+            pose[2][0] as f64 * d[0] + pose[2][1] as f64 * d[1] + pose[2][2] as f64 * d[2],
+        ];
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if l > 1e-9 { ([v[0] / l, v[1] / l, v[2] / l], l) } else { (d, 1.0) }
+    };
     if let Some(pl) = s.plane {
         let new_origin = world_mm(pose_apply(pose, mm_to_world(pl.origin)));
-        let lin = |d: [f64; 3]| -> ([f64; 3], f64) {
-            let v = [
-                pose[0][0] as f64 * d[0] + pose[0][1] as f64 * d[1] + pose[0][2] as f64 * d[2],
-                pose[1][0] as f64 * d[0] + pose[1][1] as f64 * d[1] + pose[1][2] as f64 * d[2],
-                pose[2][0] as f64 * d[0] + pose[2][1] as f64 * d[1] + pose[2][2] as f64 * d[2],
-            ];
-            let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-            if l > 1e-9 { ([v[0] / l, v[1] / l, v[2] / l], l) } else { (d, 1.0) }
-        };
         let (u, su) = lin(pl.u);
         let (_, sv) = lin(pl.v);
         let (n, sn) = lin(pl.normal);
-        let v = [
-            n[1] * u[2] - n[2] * u[1],
-            n[2] * u[0] - n[0] * u[2],
-            n[0] * u[1] - n[1] * u[0],
-        ];
+        let vx = n[1] * u[2] - n[2] * u[1];
+        let vy = n[2] * u[0] - n[0] * u[2];
+        let vz = n[0] * u[1] - n[1] * u[0];
+        let vl = (vx * vx + vy * vy + vz * vz).sqrt();
+        let v = if vl > 1e-9 { [vx / vl, vy / vl, vz / vl] } else { pl.v };
         let new_plane = Some(SketchPlane { origin: new_origin, u, v, normal: n });
         let z = ((s.z * sn) * 1000.0).round() / 1000.0;
         let scaled = (su - 1.0).abs() > 1e-4 || (sv - 1.0).abs() > 1e-4 || (sn - 1.0).abs() > 1e-4;
@@ -944,6 +1012,14 @@ pub(crate) fn spline_posed(s: &SketchSpline, pose: &Pose) -> SketchSpline {
         }
         let points = s.points.iter().map(|p| [p[0] * su, p[1] * sv]).collect();
         return SketchSpline { points, z, shape: None, plane: new_plane, ..s.clone() };
+    }
+    let (nu, _) = lin([1.0, 0.0, 0.0]);
+    let (nv, _) = lin([0.0, 1.0, 0.0]);
+    let (nn, _) = lin([0.0, 0.0, 1.0]);
+    let stays_horizontal_up = nn[2] > 1.0 - 1e-4 && nu[2].abs() < 1e-4 && nv[2].abs() < 1e-4;
+    if !stays_horizontal_up {
+        let promoted = promote_horizontal_spline(s);
+        return spline_posed(&promoted, pose);
     }
     let at = |p: [f64; 2]| world_mm(pose_apply(pose, mm_to_world([p[0], p[1], s.z])));
     let z = at(s.points.first().copied().unwrap_or([0.0; 2]))[2];
@@ -1549,12 +1625,235 @@ fn ray_plane_uv(ray: &Ray, origin_mm: [f64; 3], u: [f64; 3], v: [f64; 3], normal
 }
 
 /// Angle (degrees) of `ray`'s intersection with plane `(origin_mm, axis)` in orthonormal basis `(e1, e2)`.
-fn ray_ring_angle(ray: &Ray, origin_mm: [f64; 3], e1: [f64; 3], e2: [f64; 3], axis: [f64; 3]) -> Option<f64> {
+pub(crate) fn ray_ring_angle(ray: &Ray, origin_mm: [f64; 3], e1: [f64; 3], e2: [f64; 3], axis: [f64; 3]) -> Option<f64> {
     let [x, y] = ray_plane_uv(ray, origin_mm, e1, e2, axis)?;
     if x.hypot(y) < 1e-3 {
         return None;
     }
     Some(y.atan2(x).to_degrees())
+}
+
+/// Closest point on 3D triangle `(a, b, c)` to query point `p`.
+fn closest_point_on_triangle(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
+    let ab = sub3(b, a);
+    let ac = sub3(c, a);
+    let ap = sub3(p, a);
+    let d1 = dot3(ab, ap);
+    let d2 = dot3(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = sub3(p, b);
+    let d3 = dot3(ab, bp);
+    let d4 = dot3(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return add3(a, scale3(ab, v));
+    }
+    let cp = sub3(p, c);
+    let d5 = dot3(ab, cp);
+    let d6 = dot3(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return add3(a, scale3(ac, w));
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return add3(b, scale3(sub3(c, b), w));
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    add3(add3(a, scale3(ab, v)), scale3(ac, w))
+}
+
+/// Area-weighted centroid of triangulated face surface(s). Planar faces return their exact 2D area
+/// centroid; curved faces (fillets, cylinders, spheres) snap onto the surface near the centroid.
+fn face_surface_centroid(
+    tris: &[([f64; 3], [f64; 3], [f64; 3])],
+    n: [f64; 3],
+    at: Option<[f64; 3]>,
+) -> Option<[f64; 3]> {
+    let mut sum = [0.0; 3];
+    let mut total_area = 0.0;
+    let mut n_min = f64::INFINITY;
+    let mut n_max = f64::NEG_INFINITY;
+    for &(a, b, c) in tris {
+        let cr = cross3(sub3(b, a), sub3(c, a));
+        let area = 0.5 * dot3(cr, cr).sqrt();
+        if area > 1e-9 && area.is_finite() {
+            let tc = scale3(add3(add3(a, b), c), 1.0 / 3.0);
+            sum = add3(sum, scale3(tc, area));
+            total_area += area;
+            for pt in [a, b, c] {
+                let d = dot3(pt, n);
+                n_min = n_min.min(d);
+                n_max = n_max.max(d);
+            }
+        }
+    }
+    if total_area <= 1e-9 {
+        return None;
+    }
+    let centroid = scale3(sum, 1.0 / total_area);
+    if (n_max - n_min) < 0.25 {
+        return Some(centroid);
+    }
+    // Curved face: bias tie-breaking slightly toward click point so 360-degree cylinders/spheres
+    // land at mid-height on the visible side instead of arbitrarily on the far side.
+    let query = match at {
+        Some(q) => add3(scale3(centroid, 0.95), scale3(q, 0.05)),
+        None => centroid,
+    };
+    let mut best = centroid;
+    let mut best_d2 = f64::INFINITY;
+    for &(a, b, c) in tris {
+        let cp = closest_point_on_triangle(query, a, b, c);
+        let d = sub3(cp, query);
+        let d2 = dot3(d, d);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best = cp;
+        }
+    }
+    Some(best)
+}
+
+/// Stitch open B-rep edge polylines end-to-end into closed loops (preserving already-closed loops).
+fn stitch_closed_loops(polylines: &[Vec<[f64; 3]>]) -> Vec<Vec<[f64; 3]>> {
+    const TOL2: f64 = 1e-2 * 1e-2;
+    let mut closed: Vec<Vec<[f64; 3]>> = Vec::new();
+    let mut open: Vec<Vec<[f64; 3]>> = Vec::new();
+    for poly in polylines {
+        if poly.len() < 2 {
+            continue;
+        }
+        let d0 = sub3(poly[0], *poly.last().unwrap());
+        if poly.len() >= 4 && dot3(d0, d0) < TOL2 {
+            closed.push(poly[..poly.len() - 1].to_vec());
+        } else {
+            open.push(poly.clone());
+        }
+    }
+    let mut used = vec![false; open.len()];
+    for start in 0..open.len() {
+        if used[start] {
+            continue;
+        }
+        used[start] = true;
+        let mut chain = open[start].clone();
+        loop {
+            let head = chain[0];
+            let tail = *chain.last().unwrap();
+            let close_d = sub3(head, tail);
+            if chain.len() >= 4 && dot3(close_d, close_d) < TOL2 {
+                chain.pop();
+                closed.push(chain);
+                break;
+            }
+            let mut found = None;
+            for (idx, edge) in open.iter().enumerate() {
+                if used[idx] {
+                    continue;
+                }
+                let e0 = edge[0];
+                let e1 = *edge.last().unwrap();
+                let d_fwd = sub3(tail, e0);
+                if dot3(d_fwd, d_fwd) < TOL2 {
+                    found = Some((idx, false));
+                    break;
+                }
+                let d_rev = sub3(tail, e1);
+                if dot3(d_rev, d_rev) < TOL2 {
+                    found = Some((idx, true));
+                    break;
+                }
+            }
+            let Some((idx, rev)) = found else { break };
+            used[idx] = true;
+            if rev {
+                chain.extend(open[idx].iter().rev().skip(1).copied());
+            } else {
+                chain.extend(open[idx].iter().skip(1).copied());
+            }
+        }
+    }
+    closed
+}
+
+/// Area-weighted 2D polygon centroid from stitched face outline loops, falling back to
+/// arc-length-weighted segment centroid (never biased by dense curve tessellation).
+fn outline_face_centroid(
+    outline: &[Vec<[f64; 3]>],
+    u: [f64; 3],
+    v: [f64; 3],
+    n: [f64; 3],
+) -> Option<[f64; 3]> {
+    let ref0 = outline.iter().find_map(|p| p.first().copied())?;
+    // Arc-length-weighted plane offset along `n`.
+    let mut seg_len_sum = 0.0;
+    let mut seg_pos_sum = [0.0; 3];
+    for poly in outline {
+        for w in poly.windows(2) {
+            let seg = sub3(w[1], w[0]);
+            let l = dot3(seg, seg).sqrt();
+            if l > 1e-9 && l.is_finite() {
+                let mid = scale3(add3(w[0], w[1]), 0.5);
+                seg_pos_sum = add3(seg_pos_sum, scale3(mid, l));
+                seg_len_sum += l;
+            }
+        }
+    }
+    let arc_centroid = if seg_len_sum > 1e-9 {
+        scale3(seg_pos_sum, 1.0 / seg_len_sum)
+    } else {
+        ref0
+    };
+    let n_avg = dot3(arc_centroid, n);
+
+    let loops = stitch_closed_loops(outline);
+    let mut best_area = 0.0_f64;
+    let mut best_uv: Option<[f64; 2]> = None;
+    for lp in &loops {
+        if lp.len() < 3 {
+            continue;
+        }
+        let pts2: Vec<[f64; 2]> = lp
+            .iter()
+            .map(|&p| {
+                let d = sub3(p, ref0);
+                [dot3(d, u), dot3(d, v)]
+            })
+            .collect();
+        let mut a2 = 0.0;
+        for i in 0..pts2.len() {
+            let p = pts2[i];
+            let q = pts2[(i + 1) % pts2.len()];
+            a2 += p[0] * q[1] - q[0] * p[1];
+        }
+        let area = 0.5 * a2.abs();
+        if area > best_area {
+            best_area = area;
+            best_uv = Some(polygon_centroid_2d(&pts2));
+        }
+    }
+    if let Some(uv_center) = best_uv.filter(|_| best_area > 1e-4) {
+        let base_on_plane = add3(ref0, scale3(n, n_avg - dot3(ref0, n)));
+        Some(add3(add3(base_on_plane, scale3(u, uv_center[0])), scale3(v, uv_center[1])))
+    } else if seg_len_sum > 1e-9 {
+        Some(arc_centroid)
+    } else {
+        None
+    }
 }
 
 /// Build a [`FaceTarget`] when one or more faces on one part are picked in Edit shape mode
@@ -1578,6 +1877,7 @@ fn face_target(state: &AppState) -> Option<(usize, FaceTarget)> {
     let last = picks.last()?;
 
     let mut outline: Vec<Vec<[f64; 3]>> = Vec::new();
+    let mut surface_tris: Vec<([f64; 3], [f64; 3], [f64; 3])> = Vec::new();
     for p in picks.iter() {
         for poly in p.outline.iter() {
             let mapped: Vec<[f64; 3]> = poly
@@ -1588,9 +1888,26 @@ fn face_target(state: &AppState) -> Option<(usize, FaceTarget)> {
                 outline.push(mapped);
             }
         }
+        if let Some(surf) = &p.surface {
+            let mapped: Vec<Option<[f64; 3]>> = surf
+                .positions
+                .iter()
+                .map(|&pt| super::picks::on_plate(state, &first.object, pt))
+                .collect();
+            for tri in surf.indices.chunks_exact(3) {
+                if let (Some(Some(a)), Some(Some(b)), Some(Some(c))) = (
+                    mapped.get(tri[0] as usize),
+                    mapped.get(tri[1] as usize),
+                    mapped.get(tri[2] as usize),
+                ) {
+                    surface_tris.push((*a, *b, *c));
+                }
+            }
+        }
     }
 
-    // Average outward normals across picked faces; fall back to Newell normal of the first loop.
+    // Average outward normals across picked faces; fall back to area-weighted surface normal or
+    // Newell normal of the first stitched outline loop.
     let mut n_sum = [0.0; 3];
     for p in picks.iter() {
         if let Some((_, nm)) = p.at {
@@ -1599,89 +1916,60 @@ fn face_target(state: &AppState) -> Option<(usize, FaceTarget)> {
             }
         }
     }
-    let normal = unit3(n_sum).or_else(|| {
-        let loop0 = outline.first()?;
-        if loop0.len() < 3 {
-            return None;
-        }
-        let mut nn = [0.0; 3];
-        for i in 0..loop0.len() {
-            let a = loop0[i];
-            let b = loop0[(i + 1) % loop0.len()];
-            nn[0] += (a[1] - b[1]) * (a[2] + b[2]);
-            nn[1] += (a[2] - b[2]) * (a[0] + b[0]);
-            nn[2] += (a[0] - b[0]) * (a[1] + b[1]);
-        }
-        unit3(nn)
-    })?;
+    let normal = unit3(n_sum)
+        .or_else(|| {
+            if surface_tris.is_empty() {
+                return None;
+            }
+            let mut nn = [0.0; 3];
+            for &(a, b, c) in &surface_tris {
+                nn = add3(nn, cross3(sub3(b, a), sub3(c, a)));
+            }
+            unit3(nn)
+        })
+        .or_else(|| {
+            let loops = stitch_closed_loops(&outline);
+            let loop0 = loops.first().or_else(|| outline.first())?;
+            if loop0.len() < 3 {
+                return None;
+            }
+            let mut nn = [0.0; 3];
+            for i in 0..loop0.len() {
+                let a = loop0[i];
+                let b = loop0[(i + 1) % loop0.len()];
+                nn[0] += (a[1] - b[1]) * (a[2] + b[2]);
+                nn[1] += (a[2] - b[2]) * (a[0] + b[0]);
+                nn[2] += (a[0] - b[0]) * (a[1] + b[1]);
+            }
+            unit3(nn)
+        })?;
     let frame = face_basis(normal);
     let [u, v, n] = frame;
+    let at_plate = last.at.and_then(|(q, _)| super::picks::on_plate(state, &first.object, q));
 
-    // Geometric centroid of the picked face outline(s) projected onto the face plane, falling back
-    // to `pick.at`, pick bounds, or part center.
-    let origin = if !outline.is_empty() {
-        let mut pts_all: Vec<[f64; 3]> = Vec::new();
-        for poly in &outline {
-            // Skip duplicate closing endpoint when averaging vertices.
-            let len = if poly.len() > 2 && dot3(sub3(poly[0], *poly.last().unwrap()), sub3(poly[0], *poly.last().unwrap())) < 1e-6 {
-                poly.len() - 1
-            } else {
-                poly.len()
-            };
-            pts_all.extend_from_slice(&poly[..len]);
-        }
-        if let Some(&ref0) = pts_all.first() {
-            let n_avg = pts_all.iter().map(|&p| dot3(p, n)).sum::<f64>() / pts_all.len() as f64;
-            // Use area-weighted centroid of the largest single loop when single face picked;
-            // otherwise vertex mean across all picked face outlines.
-            let largest = outline
-                .iter()
-                .max_by_key(|poly| poly.len())
-                .filter(|poly| poly.len() >= 3 && picks.len() == 1);
-            let uv_center = if let Some(poly) = largest {
-                let len = if dot3(sub3(poly[0], *poly.last().unwrap()), sub3(poly[0], *poly.last().unwrap())) < 1e-6 {
-                    poly.len() - 1
-                } else {
-                    poly.len()
-                };
-                let pts2: Vec<[f64; 2]> = poly[..len]
-                    .iter()
-                    .map(|&p| {
-                        let d = sub3(p, ref0);
-                        [dot3(d, u), dot3(d, v)]
-                    })
-                    .collect();
-                polygon_centroid_2d(&pts2)
-            } else {
-                let pts2: Vec<[f64; 2]> = pts_all
-                    .iter()
-                    .map(|&p| {
-                        let d = sub3(p, ref0);
-                        [dot3(d, u), dot3(d, v)]
-                    })
-                    .collect();
-                centroid_2d(&pts2)
-            };
-            let base_on_plane = add3(ref0, scale3(n, n_avg - dot3(ref0, n)));
-            add3(add3(base_on_plane, scale3(u, uv_center[0])), scale3(v, uv_center[1]))
-        } else {
-            last.at
-                .and_then(|(q, _)| super::picks::on_plate(state, &first.object, q))
-                .unwrap_or_else(|| part.center())
-        }
-    } else if let Some((q, _)) = last.at {
-        super::picks::on_plate(state, &first.object, q).unwrap_or_else(|| part.center())
-    } else if let Some((lo, hi)) = last.bounds {
-        let mid = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
-        super::picks::on_plate(state, &first.object, mid).unwrap_or_else(|| part.center())
-    } else {
-        part.center()
-    };
+    // Geometric area-weighted centroid of the picked face(s): prefer exact surface triangulation,
+    // then stitched outline loops / arc-length-weighted outline, then pick point / bounds / part center.
+    let origin = face_surface_centroid(&surface_tris, n, at_plate)
+        .or_else(|| outline_face_centroid(&outline, u, v, n))
+        .or(at_plate)
+        .or_else(|| {
+            let (lo, hi) = last.bounds?;
+            let mid = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
+            super::picks::on_plate(state, &first.object, mid)
+        })
+        .unwrap_or_else(|| part.center());
 
     let mut max_u = 0.0_f64;
     let mut max_v = 0.0_f64;
     for poly in &outline {
         for &p in poly {
+            let rel = sub3(p, origin);
+            max_u = max_u.max(dot3(rel, u).abs());
+            max_v = max_v.max(dot3(rel, v).abs());
+        }
+    }
+    for &(a, b, c) in &surface_tris {
+        for p in [a, b, c] {
             let rel = sub3(p, origin);
             max_u = max_u.max(dot3(rel, u).abs());
             max_v = max_v.max(dot3(rel, v).abs());
@@ -2360,6 +2648,7 @@ impl FabPartGizmo {
             frame,
         });
         PIE_ANCHOR.with(|c| c.set(Some((self.pane, centre))));
+        PIE_OPENED_AT.with(|c| c.set(Some(std::time::Instant::now())));
         crate::ui::redraw(cx, &[ids!(part_gizmo), ids!(ai_prompt)]);
     }
 
@@ -2375,6 +2664,7 @@ impl FabPartGizmo {
     pub(crate) fn close_pie(&mut self, cx: &mut Cx) {
         if self.pie.take().is_some() {
             PIE_ANCHOR.with(|c| c.set(None));
+            PIE_OPENED_AT.with(|c| c.set(None));
             crate::ui::redraw(cx, &[ids!(part_gizmo), ids!(ai_prompt)]);
         }
     }
@@ -2454,6 +2744,13 @@ impl FabPartGizmo {
                 e.handled.set(self.area);
                 let (hit, has_extrude) = self.pie.as_ref().map_or((PieHit::Outside, false), |pie| (pie_hit_at(pie, e.abs), pie.has_extrude));
                 if e.button.is_primary() {
+                    if pie_recently_opened() && !e.modifiers.shift && matches!(hit, PieHit::Hub) {
+                        if let Some((k, from_3d)) = super::sketch::selected_or_active_text_key(state) {
+                            self.close_pie(cx);
+                            super::sketch::begin_text_edit(cx, state, k, self.pane, from_3d);
+                            return true;
+                        }
+                    }
                     if let PieHit::Slice(slice) = hit {
                         if e.modifiers.shift {
                             slice.toggle(state, has_extrude);
@@ -2823,7 +3120,6 @@ impl FabPartGizmo {
                 let d = self.drag.clone().filter(|_| self.modal)?;
                 let is_feature = d.feature.is_some();
                 let is_face = d.face.is_some();
-                let sketch = !is_feature && !is_face && state.plate.parts.get(d.part).is_some_and(|p| sketch_solid(state, p).is_some() && moves_as_sketch(state, p));
                 let h = match (d.handle, axis, plane) {
                     (h, ..) if is_move(h) => match (axis, plane) {
                         (0, false) | (1, true) => Handle::MoveX,
@@ -2831,7 +3127,7 @@ impl FabPartGizmo {
                         (2, false) if is_feature || is_face || state.modeling() => Handle::MoveZ,
                         _ => Handle::MoveFree,
                     },
-                    (Handle::Turn | Handle::Tilt(_), 0 | 1, _) if !sketch => Handle::Tilt(axis),
+                    (Handle::Turn | Handle::Tilt(_), 0 | 1, _) => Handle::Tilt(axis),
                     (Handle::Turn | Handle::Tilt(_), ..) => Handle::Turn,
                     (h, ..) if is_scale(h) => {
                         if is_face {
@@ -3438,83 +3734,93 @@ impl FabPartGizmo {
                     return;
                 }
                 // an unlinked sketch's solid: its splines go where it goes, the solid with them
+                // (solids without a per-spline 3D workplane, such as Lathe / ExtrudeRegion, fall
+                // through on 3D Tilt to placement-level `PartAction::Tilt`).
                 if let Some(part) = state.plate.parts.get(drag.part) {
                     if moves_as_sketch(state, part) {
                         if let Some((instance, name, make)) = sketch_solid(state, part) {
-                            let did = match drag.handle {
-                                Handle::Tilt(_) => false,
-                                Handle::Turn => drag.turn != 0.0,
-                                Handle::Scale | Handle::ScaleAxis(_) | Handle::ScalePlane(_) => drag.by.iter().any(|b| (b - 1.0).abs() > 1e-4),
-                                _ => drag.offset != [0.0; 3],
-                            };
-                            if did {
-                                let names = inputs(&make);
-                                let base_splines: Vec<SketchSpline> = state
-                                    .plate
-                                    .sketches
-                                    .iter()
-                                    .filter(|s| s.instance == instance && names.contains(&s.name.as_str()))
-                                    .cloned()
-                                    .collect();
-                                let anchor_mm = [
-                                    drag.pivot[0] + drag.offset[0],
-                                    drag.pivot[1] + drag.offset[1],
-                                    drag.pivot[2] + drag.offset[2],
-                                ];
-                                let op = match drag.handle {
-                                    Handle::Turn => super::post_op::SketchSolidTransformOp::RotateZ {
-                                        deg: drag.turn,
-                                        pivot: [drag.pivot[0], drag.pivot[1]],
-                                    },
-                                    Handle::Scale | Handle::ScaleAxis(_) | Handle::ScalePlane(_) => {
-                                        let uniform = matches!(drag.handle, Handle::Scale)
-                                            && (drag.by[0] - drag.by[1]).abs() < 1e-4
-                                            && (drag.by[1] - drag.by[2]).abs() < 1e-4;
-                                        let axis_focus = match drag.handle {
-                                            Handle::ScaleAxis(a) => a as usize,
-                                            Handle::ScalePlane(0) => 1,
-                                            _ => 0,
-                                        };
-                                        super::post_op::SketchSolidTransformOp::Scale {
-                                            factor: drag.by,
-                                            uniform,
-                                            axis_focus,
-                                            pivot: [drag.pivot[0], drag.pivot[1]],
-                                        }
-                                    }
-                                    _ => {
-                                        let axis_focus = match drag.handle {
-                                            Handle::MoveY => 1,
-                                            Handle::MoveZ => 2,
-                                            _ => 0,
-                                        };
-                                        super::post_op::SketchSolidTransformOp::Move {
-                                            delta: drag.offset,
-                                            axis_focus,
-                                            allow_z: state.modeling(),
-                                        }
-                                    }
+                            let use_sketch = !matches!(drag.handle, Handle::Tilt(_))
+                                || sketch_solid_tilts_via_plane(state, &instance, &make);
+                            if use_sketch {
+                                let did = match drag.handle {
+                                    Handle::Tilt(_) | Handle::Turn => drag.turn != 0.0,
+                                    Handle::Scale | Handle::ScaleAxis(_) | Handle::ScalePlane(_) => drag.by.iter().any(|b| (b - 1.0).abs() > 1e-4),
+                                    _ => drag.offset != [0.0; 3],
                                 };
-                                if let Some(element) = part.element {
-                                    super::post_op::stage_gesture(super::post_op::GestureHint::SketchSolidTransform {
-                                        instance: instance.clone(),
-                                        object: drag.object.clone(),
-                                        element,
-                                        base_splines,
-                                        base_make: Some((name.clone(), make.clone())),
-                                        base_placement: placement(part),
-                                        op,
-                                        pivot_mm: drag.pivot,
-                                        anchor_mm,
-                                        pane: self.pane,
-                                    });
+                                if did {
+                                    let names = inputs(&make);
+                                    let base_splines: Vec<SketchSpline> = state
+                                        .plate
+                                        .sketches
+                                        .iter()
+                                        .filter(|s| s.instance == instance && names.contains(&s.name.as_str()))
+                                        .cloned()
+                                        .collect();
+                                    let anchor_mm = [
+                                        drag.pivot[0] + drag.offset[0],
+                                        drag.pivot[1] + drag.offset[1],
+                                        drag.pivot[2] + drag.offset[2],
+                                    ];
+                                    let op = match drag.handle {
+                                        Handle::Turn => super::post_op::SketchSolidTransformOp::RotateZ {
+                                            deg: drag.turn,
+                                            pivot: [drag.pivot[0], drag.pivot[1]],
+                                        },
+                                        Handle::Tilt(axis) => super::post_op::SketchSolidTransformOp::Tilt {
+                                            axis,
+                                            deg: drag.turn,
+                                            pivot: drag.pivot,
+                                        },
+                                        Handle::Scale | Handle::ScaleAxis(_) | Handle::ScalePlane(_) => {
+                                            let uniform = matches!(drag.handle, Handle::Scale)
+                                                && (drag.by[0] - drag.by[1]).abs() < 1e-4
+                                                && (drag.by[1] - drag.by[2]).abs() < 1e-4;
+                                            let axis_focus = match drag.handle {
+                                                Handle::ScaleAxis(a) => a as usize,
+                                                Handle::ScalePlane(0) => 1,
+                                                _ => 0,
+                                            };
+                                            super::post_op::SketchSolidTransformOp::Scale {
+                                                factor: drag.by,
+                                                uniform,
+                                                axis_focus,
+                                                pivot: [drag.pivot[0], drag.pivot[1]],
+                                            }
+                                        }
+                                        _ => {
+                                            let axis_focus = match drag.handle {
+                                                Handle::MoveY => 1,
+                                                Handle::MoveZ => 2,
+                                                _ => 0,
+                                            };
+                                            super::post_op::SketchSolidTransformOp::Move {
+                                                delta: drag.offset,
+                                                axis_focus,
+                                                allow_z: state.modeling(),
+                                            }
+                                        }
+                                    };
+                                    if let Some(element) = part.element {
+                                        super::post_op::stage_gesture(super::post_op::GestureHint::SketchSolidTransform {
+                                            instance: instance.clone(),
+                                            object: drag.object.clone(),
+                                            element,
+                                            base_splines,
+                                            base_make: Some((name.clone(), make.clone())),
+                                            base_placement: placement(part),
+                                            op,
+                                            pivot_mm: drag.pivot,
+                                            anchor_mm,
+                                            pane: self.pane,
+                                        });
+                                    }
+                                    cx.action(sketch_moved(state, part, &instance, &name, &make, &drag));
+                                } else {
+                                    Self::restore_part(state, &drag);
                                 }
-                                cx.action(sketch_moved(state, part, &instance, &name, &make, &drag));
-                            } else {
-                                Self::restore_part(state, &drag);
+                                crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr), ids!(tool_overlay)]);
+                                return;
                             }
-                            crate::ui::redraw(cx, &[ids!(viewport), ids!(part_gizmo), ids!(shape_handles), ids!(tab_part), ids!(xr), ids!(tool_overlay)]);
-                            return;
                         }
                     }
                 }
@@ -3642,6 +3948,10 @@ impl FabPartGizmo {
         if !design_overlay_active(self.visible, state) { return DrawStep::done(); }
         let rect = cx.walk_turtle(walk);
         cx.add_rect_area(&mut self.area, rect);
+        if super::sketch::text_editing() {
+            self.close_pie(cx);
+            return DrawStep::done();
+        }
         let Some(Target { part: i, feature, face }) = Self::wanted(state).or_else(|| self.drag.as_ref().map(|d| Target { part: d.part, feature: d.feature.clone(), face: d.face.clone() })) else {
             if self.pie_valid(state) {
                 self.draw_pie_menu(cx, state);
@@ -3692,10 +4002,7 @@ impl FabPartGizmo {
             },
             None => live_pivot(state, rest, size[2]),
         };
-        let Some(mut shapes) = self.build_shapes(cx, state, base, tilt_mid, size, part.max_mm, state.modeling(), Some(&axes)) else { return DrawStep::done() };
-        if sketch_solid(state, rest).is_some() && moves_as_sketch(state, rest) {
-            shapes.tilt = [Vec::new(), Vec::new()];
-        }
+        let Some(shapes) = self.build_shapes(cx, state, base, tilt_mid, size, part.max_mm, state.modeling(), Some(&axes)) else { return DrawStep::done() };
         self.shapes = Some(shapes.clone());
         self.mode = state.ui.gizmo;
         self.handles = state.ui.gizmo_handles;
@@ -4232,6 +4539,7 @@ mod tests {
             at: Some(([30.0, 20.0, -30.0], [0.0, 1.0, 0.0])),
             bounds: None,
             outline: std::sync::Arc::new(outline),
+            surface: None,
             tint: Vec::new(),
         }]);
 
@@ -4265,9 +4573,111 @@ mod tests {
             at: None,
             bounds: None,
             outline: std::sync::Arc::default(),
+            surface: None,
             tint: Vec::new(),
         }]);
         assert!(FabPartGizmo::wanted(&state).is_none(), "edge pick must not activate face gizmo");
+    }
+
+    #[test]
+    fn face_gizmo_centers_on_beveled_face_with_open_edge_outlines_and_surface() {
+        let mut state = AppState::default();
+        state.ui.enter(Workspace::Design);
+        state.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+        state.apply_core(&ShellAction::SetTool(Tool::Select));
+        state.ui.gizmo = GizmoMode::Shape;
+        let part = PlatePart {
+            element: Some(ElementId(1)),
+            object: "box1/box1_box".into(),
+            script: "box1".into(),
+            name: "box1_box".into(),
+            min_mm: [0.0, 0.0, 0.0],
+            max_mm: [60.0, 60.0, 80.0],
+            origin: [30.0, 30.0, 0.0],
+            // Model frame (Y up, Z front) -> plate frame (Z up, Y back):
+            // plate = [x, -z, y] => model_from_printer = [[1,0,0,0],[0,0,1,0],[0,-1,0,0]]
+            model_from_printer: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+            ],
+            ..Default::default()
+        };
+        state.plate.parts.push(part);
+        state.apply_core(&ShellAction::SelectOnly(ElementId(1)));
+
+        // Right face (+X at x=60, plate y in [0, 60] => model z in [-60, 0], plate z in [0, 80] => model y in [0, 80])
+        // with a small 6mm corner fillet at the top-back corner (y=60, z=80) tessellated into 16 points,
+        // while the 4 straight edges have only 2 points each (matching B-rep PickView.outline!).
+        let mut fillet_arc = Vec::new();
+        for i in 0..=15 {
+            let a = (i as f64 / 15.0) * std::f64::consts::FRAC_PI_2;
+            let py = 54.0 + 6.0 * a.sin();
+            let pz = 74.0 + 6.0 * a.cos();
+            fillet_arc.push([60.0, pz, -py]);
+        }
+        let edges = vec![
+            vec![[60.0, 0.0, 0.0], [60.0, 0.0, -60.0]],          // bottom straight edge (2 pts)
+            vec![[60.0, 0.0, -60.0], [60.0, 74.0, -60.0]],       // right straight edge (2 pts)
+            fillet_arc,                                          // tiny top-right corner fillet (16 pts!)
+            vec![[60.0, 80.0, -54.0], [60.0, 80.0, 0.0]],        // top straight edge (2 pts)
+            vec![[60.0, 80.0, 0.0], [60.0, 0.0, 0.0]],           // left straight edge (2 pts)
+        ];
+        // 1. With open B-rep edge polylines only (`surface: None`), gizmo must still sit near face center (~[60, 30, 40]),
+        // NOT pulled onto the 16-vertex corner fillet at [60, 58, 78].
+        state.picks.list = std::sync::Arc::new(vec![crate::tools::picks::PickView {
+            id: "p_right".into(),
+            kind: "face".into(),
+            label: "face box1_box.right".into(),
+            object: "box1/box1_box".into(),
+            at: Some(([60.0, 20.0, -20.0], [1.0, 0.0, 0.0])),
+            bounds: None,
+            outline: std::sync::Arc::new(edges.clone()),
+            surface: None,
+            tint: Vec::new(),
+        }]);
+        let face_outline = FabPartGizmo::wanted(&state).unwrap().face.unwrap();
+        assert!((face_outline.origin[0] - 60.0).abs() < 1e-4, "on +X face plane: {:?}", face_outline.origin);
+        assert!((face_outline.origin[1] - 30.0).abs() < 1.5, "centered in Y, not pulled to corner: {:?}", face_outline.origin);
+        assert!((face_outline.origin[2] - 40.0).abs() < 1.5, "centered in Z, not pulled to corner: {:?}", face_outline.origin);
+
+        // 2. With triangulated `surface` mesh populated, gizmo uses exact area-weighted triangle centroid.
+        let mut verts = vec![
+            [60.0, 0.0, 0.0],
+            [60.0, 0.0, -60.0],
+            [60.0, 74.0, -60.0],
+            [60.0, 80.0, -54.0],
+            [60.0, 80.0, 0.0],
+        ];
+        let mut tris = vec![0u32, 1, 2, 0, 2, 3, 0, 3, 4];
+        // Add dense tiny triangles right near the corner fillet to prove triangle count doesn't bias centroid.
+        for i in 0..12 {
+            let base = verts.len() as u32;
+            let t0 = i as f64 / 12.0;
+            let t1 = (i + 1) as f64 / 12.0;
+            verts.push([60.0, 74.0 + 6.0 * t0, -60.0 + 6.0 * t0]);
+            verts.push([60.0, 74.0 + 6.0 * t1, -60.0 + 6.0 * t1]);
+            verts.push([60.0, 74.0 + 6.0 * (0.5 * (t0 + t1)), -59.5]);
+            tris.extend_from_slice(&[base, base + 1, base + 2]);
+        }
+        state.picks.list = std::sync::Arc::new(vec![crate::tools::picks::PickView {
+            id: "p_right".into(),
+            kind: "face".into(),
+            label: "face box1_box.right".into(),
+            object: "box1/box1_box".into(),
+            at: Some(([60.0, 20.0, -20.0], [1.0, 0.0, 0.0])),
+            bounds: None,
+            outline: std::sync::Arc::new(edges),
+            surface: Some(std::sync::Arc::new(crate::tools::picks::PickSurface {
+                positions: verts,
+                indices: tris,
+            })),
+            tint: Vec::new(),
+        }]);
+        let face_surf = FabPartGizmo::wanted(&state).unwrap().face.unwrap();
+        assert!((face_surf.origin[0] - 60.0).abs() < 1e-4, "on +X face plane: {:?}", face_surf.origin);
+        assert!((face_surf.origin[1] - 30.0).abs() < 1.5, "surface centroid centered in Y: {:?}", face_surf.origin);
+        assert!((face_surf.origin[2] - 40.0).abs() < 1.5, "surface centroid centered in Z: {:?}", face_surf.origin);
     }
 
     #[test]
@@ -4583,5 +4993,142 @@ mod tests {
         crate::tools::session::with(|s| { s.sketch = crate::tools::sketch::SketchDraft::default(); });
         test.draw_sized(dvec2(1000.0, 700.0));
         assert!(!pie_active(), "deselecting the 2D sketch automatically closes the pie menu");
+    }
+
+    #[test]
+    fn extruded_text_can_rotate_on_all_three_axes_via_gizmo_and_modal_keys() {
+        use crate::ui::shell::tests::PartTest;
+
+        let mut test = PartTest::new(|vm| {
+            script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabPartGizmo{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let el = ElementId(42);
+        let text = SketchText {
+            text: "FAB".into(),
+            size: 14.0,
+            center: [100.0, 80.0],
+            turn: 0.0,
+            ..Default::default()
+        };
+        let base_spline = SketchSpline {
+            instance: "sketch1".into(),
+            name: "spline1".into(),
+            points: text.bounding_box_points(),
+            z: 0.0,
+            smooth: false,
+            closed: true,
+            handles: Vec::new(),
+            shape: None,
+            text: Some(text.clone()),
+            plane: None,
+            project: None,
+        };
+        let make = SketchMake::Extrude {
+            of: "spline1".into(),
+            height: 4.0,
+            top: 0.0,
+            bottom: 0.0,
+            top_chamfer: false,
+            bottom_chamfer: false,
+            taper: [1.0, 1.0],
+            twist: 0.0,
+        };
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.enter(Workspace::Design);
+            s.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+            s.apply_core(&ShellAction::SetModeling(true));
+            s.tool = Tool::Select;
+            s.ui.gizmo = GizmoMode::Off;
+            s.ui.gizmo_handles = GizmoHandles { move_axes: false, rotate: true, scale: false, extrude: false };
+            s.plate.sketches.push(base_spline.clone());
+            s.plate.sketch_solids.push(("sketch1".into(), "extrude1".into(), make.clone()));
+            s.plate.parts.push(PlatePart {
+                object: "sketch1/extrude1".into(),
+                script: "sketch1".into(),
+                name: "extrude1".into(),
+                element: Some(el),
+                min_mm: [85.0, 73.0, 0.0],
+                max_mm: [115.0, 87.0, 4.0],
+                printed: true,
+                ..Default::default()
+            });
+            s.scene_state.selection.set.insert(el);
+            s.scene_state.selection.active = Some(el);
+        }
+        test.draw_sized(dvec2(1000.0, 700.0));
+
+        // 1. Extruded text gizmo exposes all 3 orthogonal rotation rings (Z, X, Y).
+        {
+            let g = test.root.borrow::<FabPartGizmo>().unwrap();
+            let sh = g.shapes.as_ref().expect("part gizmo shapes built for extruded text");
+            assert!(!sh.ring.is_empty(), "Z rotation ring present on extruded text");
+            assert!(!sh.tilt[0].is_empty(), "X rotation ring present on extruded text");
+            assert!(!sh.tilt[1].is_empty(), "Y rotation ring present on extruded text");
+        }
+
+        // 2. spline_posed preserves SketchText across X (+90°), Y (+45°), Z (+30°), and 180° flip.
+        let pivot = mm_to_world([100.0, 80.0, 2.0]);
+        let tilted_x = spline_posed(&base_spline, &pose_tilt(pivot, 0, 90.0));
+        let pl_x = tilted_x.plane.expect("X tilt promotes horizontal text to 3D SketchPlane");
+        assert_eq!(tilted_x.text.as_ref().map(|t| t.text.as_str()), Some("FAB"));
+        assert!((pl_x.origin[0] - 100.0).abs() < 1e-2 && (pl_x.origin[1] - 82.0).abs() < 1e-2 && (pl_x.origin[2] - 2.0).abs() < 1e-2, "origin rotated about mid pivot: {:?}", pl_x.origin);
+        assert!((pl_x.u[0] - 1.0).abs() < 1e-4 && (pl_x.v[2] - 1.0).abs() < 1e-4 && (pl_x.normal[1] + 1.0).abs() < 1e-4, "X +90° basis: {pl_x:?}");
+
+        let tilted_xy = spline_posed(&tilted_x, &pose_tilt(pivot, 1, 45.0));
+        let pl_xy = tilted_xy.plane.expect("Y tilt keeps 3D SketchPlane");
+        assert_eq!(tilted_xy.text.as_ref().map(|t| t.text.as_str()), Some("FAB"));
+        let cross_xy = [
+            pl_xy.u[1] * pl_xy.v[2] - pl_xy.u[2] * pl_xy.v[1],
+            pl_xy.u[2] * pl_xy.v[0] - pl_xy.u[0] * pl_xy.v[2],
+            pl_xy.u[0] * pl_xy.v[1] - pl_xy.u[1] * pl_xy.v[0],
+        ];
+        assert!((cross_xy[0] - pl_xy.normal[0]).abs() < 1e-4 && (cross_xy[1] - pl_xy.normal[1]).abs() < 1e-4 && (cross_xy[2] - pl_xy.normal[2]).abs() < 1e-4, "right-handed orthonormal plane after XY tilt");
+
+        let tilted_xyz = spline_posed(&tilted_xy, &pose_turn_shift(pivot, 30.0, vec3(0.0, 0.0, 0.0)));
+        assert!(tilted_xyz.plane.is_some() && tilted_xyz.text.as_ref().map(|t| t.text.as_str()) == Some("FAB"));
+
+        let flipped_180 = spline_posed(&base_spline, &pose_tilt(pivot, 0, 180.0));
+        let pl_180 = flipped_180.plane.expect("180° X flip promotes to inverted 3D SketchPlane");
+        assert!((pl_180.normal[2] + 1.0).abs() < 1e-4, "180° flip points normal to -Z: {:?}", pl_180.normal);
+
+        // 3. Modal R -> X / Y / Z switches handles on extruded text and commits PartAction::SketchMove with tilted plane.
+        let start_acts = test.cx.capture_actions(|cx| { cx.action(GizmoModal::Start(1)); });
+        {
+            let mut state = test.state.borrow_mut();
+            test.root.handle_event(&mut test.cx, &Event::Actions(start_acts), &mut Scope::with_data(&mut *state));
+            let g = test.root.borrow::<FabPartGizmo>().unwrap();
+            assert_eq!(g.drag.as_ref().map(|d| d.handle), Some(Handle::Turn));
+        }
+        let x_acts = test.cx.capture_actions(|cx| { cx.action(GizmoModal::Axis { axis: 0, plane: false }); });
+        {
+            let mut state = test.state.borrow_mut();
+            test.root.handle_event(&mut test.cx, &Event::Actions(x_acts), &mut Scope::with_data(&mut *state));
+            let g = test.root.borrow::<FabPartGizmo>().unwrap();
+            assert_eq!(g.drag.as_ref().map(|d| d.handle), Some(Handle::Tilt(0)), "modal R -> X switches extruded text to Tilt(0)");
+        }
+        let y_acts = test.cx.capture_actions(|cx| { cx.action(GizmoModal::Axis { axis: 1, plane: false }); });
+        {
+            let mut state = test.state.borrow_mut();
+            test.root.handle_event(&mut test.cx, &Event::Actions(y_acts), &mut Scope::with_data(&mut *state));
+            let mut g = test.root.borrow_mut::<FabPartGizmo>().unwrap();
+            assert_eq!(g.drag.as_ref().map(|d| d.handle), Some(Handle::Tilt(1)), "modal R -> Y switches extruded text to Tilt(1)");
+            g.drag.as_mut().unwrap().turn = 45.0;
+        }
+        let fin = test.cx.capture_actions(|cx| { cx.action(GizmoModal::Finish(true)); });
+        let commit_acts = test.cx.capture_actions(|cx| {
+            let mut state = test.state.borrow_mut();
+            test.root.handle_event(cx, &Event::Actions(fin), &mut Scope::with_data(&mut *state));
+        });
+        let moved = commit_acts.iter().find_map(|a| match a.downcast_ref::<PartAction>() {
+            Some(PartAction::SketchMove { instance, splines, .. }) => Some((instance.clone(), splines.clone())),
+            _ => None,
+        }).expect("committing Y tilt on extruded text emits PartAction::SketchMove");
+        assert_eq!(moved.0, "sketch1");
+        assert_eq!(moved.1.len(), 1);
+        assert!(moved.1[0].plane.is_some(), "committed SketchMove promotes text spline to 3D SketchPlane");
+        assert_eq!(moved.1[0].text.as_ref().map(|t| t.text.as_str()), Some("FAB"));
     }
 }

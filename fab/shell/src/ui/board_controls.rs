@@ -16,8 +16,15 @@ script_mod! {
         width: Fill height: Fill flow: Down
         padding: Inset{left: theme.prop_pad right: theme.prop_pad top: 0 bottom: 6}
         show_bg: true draw_bg +: { color: fab.color_editor }
-        // the toolbar: the area's editor selector, across the panel's side insets
-        editor_bar := mod.widgets.FabEditorBar{margin: Inset{left: 0.0 - theme.prop_pad right: 0.0 - theme.prop_pad}}
+        // the floating toolbar: the area's editor selector, inset evenly from the panel edges
+        editor_bar := mod.widgets.FabEditorBar{
+            margin: Inset{
+                left: #(crate::ui::area_notch::TOOLBAR_MARGIN_X) - theme.prop_pad
+                right: #(crate::ui::area_notch::TOOLBAR_MARGIN_X) - theme.prop_pad
+                top: #(crate::ui::area_notch::TOOLBAR_MARGIN_TOP)
+                bottom: #(crate::ui::area_notch::TOOLBAR_MARGIN_BOTTOM)
+            }
+        }
         body := View{
             width: Fill height: Fill flow: Down
             panel := mod.widgets.ControlsPanel{height: Fill radius: fab.radius radius_lg: fab.radius_lg}

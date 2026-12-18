@@ -674,6 +674,7 @@ fn op_icon(name: &'static str, g: Group) -> &'static str {
         "Split" => "self://resources/icons/split_pins.svg",
         "Shell" | "BrepShell" => "self://resources/icons/shell.svg",
         "Offset" | "BrepOffset" => "self://resources/icons/offset.svg",
+        "Text" | "BrepText" => "self://resources/icons/label.svg",
         _ => group_icon(g),
     }
 }

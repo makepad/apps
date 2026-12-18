@@ -14,7 +14,7 @@
 //! once, on the click's answer.
 
 use super::*;
-use fab::tools::picks::{OtherList, OtherRow, PickAction, PickView, Under};
+use fab::tools::picks::{OtherList, OtherRow, PickAction, PickSurface, PickView, Under};
 use makepad_model::json::{self, Value};
 
 /// A draft that lost selectors, shown and marked: the next pick names the first again.
@@ -75,9 +75,23 @@ fn step_hit(part: &PlatePart, on: &str, hit: fab::model::RayHit, dir: [f64; 3], 
     Some(fab_ai::picks::ViewHit { object: part.object.clone(), on: on.into(), at, normal: normal.map(|x| x / norm), dir, depth, pixel: (pixel[0] + depth * pixel[1]) * length(dir) })
 }
 
+fn pick_surface(s: &Arc<fab_ai::picks::FaceSurface>) -> Arc<PickSurface> {
+    Arc::new(PickSurface { positions: s.positions.clone(), indices: s.indices.clone() })
+}
+
 /// A pick as the view draws it.
 fn view(p: &fab_ai::picks::Pick) -> PickView {
-    PickView { id: p.id.clone(), kind: p.kind.name().to_string(), label: p.label.clone(), object: p.object.clone(), at: p.at, bounds: p.bounds, outline: Arc::new(p.outline.clone()), tint: p.tint.clone() }
+    PickView {
+        id: p.id.clone(),
+        kind: p.kind.name().to_string(),
+        label: p.label.clone(),
+        object: p.object.clone(),
+        at: p.at,
+        bounds: p.bounds,
+        outline: Arc::new(p.outline.clone()),
+        surface: p.surface.as_ref().map(pick_surface),
+        tint: p.tint.clone(),
+    }
 }
 
 /// The chat's chips: one per pick, its detail what the model is told.
@@ -359,15 +373,19 @@ impl App {
                     }
                 }
                 let outline = outline.map(|lines| (object.clone(), lines));
+                let kind_word = words(pick, "kind")?;
+                let surface = (kind_word == "face")
+                    .then(|| done.hover_surface.as_ref().map(pick_surface))
+                    .flatten();
                 // a part drawn from its field: the features to tint, a crease's tick
                 let tint = v.field("tint").and_then(|f| f.value.items()).map(|rows| rows.iter().filter_map(|r| Some((r.items()?.first()?.number()? as u32, r.items()?.get(1)?.number()? as f32))).collect()).unwrap_or_default();
                 let tick = v.field("tick").and_then(|f| f.value.items()).and_then(|t| Some((point(t.first()?)?, point(t.get(1)?)?)));
                 let vertex_point = v.field("vertex_at").and_then(|f| point(&f.value));
-                Some(Under { at: hover.at, words: format!("{} {}", words(pick, "kind")?, words(pick, "label")?), view: hover.view, outline, object, tint, tick, point: vertex_point })
+                Some(Under { at: hover.at, words: format!("{kind_word} {}", words(pick, "label")?), view: hover.view, outline, surface, object, tint, tick, point: vertex_point })
             });
             if under.is_some() || self.state.picks.under.is_some() {
-                // the view draws its tint and outline: it records again only when they change
-                let shown = |u: &Option<Under>| u.as_ref().map(|u| (u.object.clone(), u.tint.clone(), u.outline.clone()));
+                // the view draws its tint, face surface and outline: it records again only when they change
+                let shown = |u: &Option<Under>| u.as_ref().map(|u| (u.object.clone(), u.words.clone(), u.tint.clone(), u.outline.clone(), u.surface.clone()));
                 let view = shown(&under) != shown(&self.state.picks.under);
                 self.state.picks.under = under;
                 if view {

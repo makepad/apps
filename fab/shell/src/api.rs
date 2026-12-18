@@ -3897,49 +3897,245 @@ impl SketchShape {
     }
 }
 
-const SKETCH_FONT_SANS: &[u8] = include_bytes!("../../../../../widgets/resources/IBMPlexSans-SemiBold.ttf");
-const SKETCH_FONT_MONO: &[u8] = include_bytes!("../../../../../widgets/resources/LiberationMono-Regular.ttf");
+fn pct_encode_token(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return "-".to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for b in trimmed.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
 
-/// Vector text drawn in the Sketch tool on the bed or any 3D face, stored in `// shape <name>: text ...`.
+fn pct_decode_token(tok: &str) -> String {
+    if tok == "-" {
+        return String::new();
+    }
+    let bytes = tok.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| tok.to_string())
+}
+
+fn unescape_sketch_text(raw: &str) -> String {
+    let mut unescaped = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => unescaped.push('\n'),
+                Some('\\') => unescaped.push('\\'),
+                Some(other) => {
+                    unescaped.push('\\');
+                    unescaped.push(other);
+                }
+                None => unescaped.push('\\'),
+            }
+        } else {
+            unescaped.push(c);
+        }
+    }
+    unescaped
+}
+
+/// Vector text drawn in the Sketch tool on the bed or any 3D face, stored in `// shape <name>: text2 ...`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SketchText {
     pub text: String,
     /// Capital height in millimetres.
     pub size: f64,
-    /// `false` = Sans (`IBMPlexSans-SemiBold`), `true` = Mono (`LiberationMono-Regular`).
+    /// Legacy monospace flag (synced with `font`).
     pub mono: bool,
-    /// Centre in sketch plane coordinates (mm).
+    /// Font family name (`"IBM Plex Sans"`, `"Liberation Mono"`, or any installed system font).
+    pub font: String,
+    /// Font cut / style name (e.g. `"Regular"`, `"SemiBold"`, `"Bold"`, `"Italic"`, `"Condensed Bold"`).
+    pub style: String,
+    /// CSS weight (`100..=900`).
+    pub weight: u16,
+    /// Italic cut flag.
+    pub italic: bool,
+    /// Extra letter tracking in millimetres (may be negative).
+    pub spacing: f64,
+    /// Line height as a factor of cap height.
+    pub line_height: f64,
+    /// Horizontal alignment: `0` = Left, `1` = Center, `2` = Right.
+    pub align: u8,
+    /// Optical pair kerning (`kern` / GPOS).
+    pub kerning: bool,
+    /// Render text in uppercase without mutating `text`.
+    pub uppercase: bool,
+    /// Anchor / centre in sketch plane coordinates (mm).
     pub center: [f64; 2],
     /// Rotation counter-clockwise on the sketch plane (degrees).
     pub turn: f64,
 }
 
+impl Default for SketchText {
+    fn default() -> Self {
+        Self {
+            text: "Fab".to_string(),
+            size: 16.0,
+            mono: false,
+            font: makepad_csg_graph::font::BUILTIN_SANS.to_string(),
+            style: "SemiBold".to_string(),
+            weight: 600,
+            italic: false,
+            spacing: 0.0,
+            line_height: 1.4,
+            align: 1,
+            kerning: true,
+            uppercase: false,
+            center: [0.0, 0.0],
+            turn: 0.0,
+        }
+    }
+}
+
 impl SketchText {
-    fn font_bytes(&self) -> &'static [u8] {
-        if self.mono { SKETCH_FONT_MONO } else { SKETCH_FONT_SANS }
+    pub fn graph_font(&self) -> makepad_csg_graph::Font {
+        let fam = self.font.trim();
+        if self.mono && (fam.is_empty() || fam.eq_ignore_ascii_case("mono") || fam.eq_ignore_ascii_case(makepad_csg_graph::font::BUILTIN_MONO)) {
+            return makepad_csg_graph::Font::Mono;
+        }
+        if fam.is_empty() || fam.eq_ignore_ascii_case("sans") || fam.eq_ignore_ascii_case(makepad_csg_graph::font::BUILTIN_SANS) {
+            if self.style.eq_ignore_ascii_case("SemiBold") && self.weight == 600 && !self.italic {
+                return makepad_csg_graph::Font::Sans;
+            }
+            return makepad_csg_graph::Font::System {
+                family: makepad_csg_graph::font::BUILTIN_SANS.to_string(),
+                style: self.style.clone(),
+                weight: self.weight,
+                italic: self.italic,
+            };
+        }
+        makepad_csg_graph::Font::System {
+            family: fam.to_string(),
+            style: self.style.clone(),
+            weight: self.weight,
+            italic: self.italic,
+        }
     }
 
-    fn place_pt(&self, p: [f64; 2]) -> [f64; 2] {
+    pub fn display_family(&self) -> &str {
+        let fam = self.font.trim();
+        if self.mono && (fam.is_empty() || fam.eq_ignore_ascii_case("mono")) {
+            makepad_csg_graph::font::BUILTIN_MONO
+        } else if fam.is_empty() || fam.eq_ignore_ascii_case("sans") {
+            makepad_csg_graph::font::BUILTIN_SANS
+        } else {
+            fam
+        }
+    }
+
+    pub fn display_cut(&self) -> &str {
+        if self.style.trim().is_empty() { "Regular" } else { self.style.as_str() }
+    }
+
+    pub fn text_style(&self) -> makepad_csg_cad::TextStyle {
+        makepad_csg_cad::TextStyle {
+            cap_height: self.size.clamp(1.0, 500.0),
+            spacing: self.spacing.clamp(-20.0, 100.0),
+            line_height: self.line_height.clamp(0.4, 6.0),
+            align: match self.align {
+                0 => 0.0,
+                2 => 1.0,
+                _ => 0.5,
+            },
+            valign: 0.5,
+            kerning: self.kerning,
+            uppercase: self.uppercase,
+        }
+    }
+
+    /// Map a local glyph-space point `[gx, gy]` (mm) into sketch plane coordinates (mm).
+    pub fn place_pt(&self, p: [f64; 2]) -> [f64; 2] {
         let (s, c) = self.turn.to_radians().sin_cos();
         [self.center[0] + p[0] * c - p[1] * s, self.center[1] + p[0] * s + p[1] * c]
     }
 
+    /// Inverse of [`Self::place_pt`]: sketch plane point (mm) → local glyph-space `[gx, gy]` (mm).
+    pub fn unplace_pt(&self, p: [f64; 2]) -> [f64; 2] {
+        let dx = p[0] - self.center[0];
+        let dy = p[1] - self.center[1];
+        let (s, c) = self.turn.to_radians().sin_cos();
+        [dx * c + dy * s, -dx * s + dy * c]
+    }
+
+    /// Switch font family while keeping the closest matching cut (`weight`, `italic`) in the new family.
+    pub fn set_font_family(&mut self, family: &str) {
+        let fam = family.trim();
+        if fam.is_empty() {
+            return;
+        }
+        let cut = makepad_csg_graph::font::best_cut_for(fam, &self.style, self.weight, self.italic);
+        self.font = fam.to_string();
+        self.mono = fam.eq_ignore_ascii_case("mono") || fam.eq_ignore_ascii_case(makepad_csg_graph::font::BUILTIN_MONO);
+        self.style = cut.style;
+        self.weight = cut.weight;
+        self.italic = cut.italic;
+    }
+
+    /// Switch font cut within the current family.
+    pub fn set_cut(&mut self, cut: &makepad_csg_graph::font::SystemCut) {
+        self.style = cut.style.clone();
+        self.weight = cut.weight;
+        self.italic = cut.italic;
+    }
+
+    /// Switch horizontal alignment (`0` Left, `1` Center, `2` Right) while keeping the visual text
+    /// box anchored in place on the plane.
+    pub fn set_align(&mut self, next_align: u8) {
+        let next = next_align.min(2);
+        if next == self.align {
+            return;
+        }
+        let old_f = match self.align { 0 => 0.0, 2 => 1.0, _ => 0.5 };
+        let new_f = match next { 0 => 0.0, 2 => 1.0, _ => 0.5 };
+        if let Some(layout) = self.layout() {
+            let dx_local = (new_f - old_f) * layout.widest;
+            let (s, c) = self.turn.to_radians().sin_cos();
+            self.center[0] += dx_local * c;
+            self.center[1] += dx_local * s;
+        }
+        self.align = next;
+    }
+
+    /// Full shaped layout in local glyph millimetres (succeeds even when `text` is empty so
+    /// inline 3D caret and selection highlight always render cleanly).
+    pub fn layout(&self) -> Option<makepad_csg_cad::TextLayout> {
+        let resolved = makepad_csg_graph::font::resolve(&self.graph_font());
+        makepad_csg_cad::layout_text(resolved.as_ref(), &self.text, &self.text_style()).ok()
+    }
+
     /// Flattened glyph regions (outer loop + hole loops) in sketch plane millimetres, matching
-    /// `m.text({align: @center, plane: @xz})` 1:1.
+    /// `m.brep.text(...)` 1:1.
     pub fn glyph_regions(&self) -> Vec<makepad_csg_cad::Region> {
-        let size = self.size.clamp(1.0, 400.0);
         if self.text.trim().is_empty() {
             return Vec::new();
         }
-        let style = makepad_csg_cad::TextStyle {
-            cap_height: size,
-            spacing: 0.0,
-            line_height: 1.6,
-            align: 0.5,
-            valign: 0.5,
-        };
+        let resolved = makepad_csg_graph::font::resolve(&self.graph_font());
+        let style = self.text_style();
         let tol = makepad_csg_cad::Tolerance::default();
-        let Ok(mut regions) = makepad_csg_cad::text_regions(self.font_bytes(), &self.text, &style, &tol) else {
+        let Ok(mut regions) = makepad_csg_cad::text_regions_with(resolved.as_ref(), &self.text, &style, &tol) else {
             return Vec::new();
         };
         for r in &mut regions {
@@ -3958,20 +4154,15 @@ impl SketchText {
     /// Tight 4-corner bounding box in sketch plane millimetres (used as the spline's `points` for
     /// picking, snapping, and transform gizmos).
     pub fn bounding_box_points(&self) -> Vec<[f64; 2]> {
-        let size = self.size.clamp(1.0, 400.0);
-        let style = makepad_csg_cad::TextStyle {
-            cap_height: size,
-            spacing: 0.0,
-            line_height: 1.6,
-            align: 0.5,
-            valign: 0.5,
-        };
+        let size = self.size.clamp(1.0, 500.0);
+        let style = self.text_style();
+        let resolved = makepad_csg_graph::font::resolve(&self.graph_font());
         let tol = makepad_csg_cad::Tolerance::default();
         let mut lo = [f64::MAX; 2];
         let mut hi = [f64::MIN; 2];
         let mut any = false;
         if !self.text.trim().is_empty() {
-            if let Ok(regions) = makepad_csg_cad::text_regions(self.font_bytes(), &self.text, &style, &tol) {
+            if let Ok(regions) = makepad_csg_cad::text_regions_with(resolved.as_ref(), &self.text, &style, &tol) {
                 for r in &regions {
                     for &p in &r.outer {
                         lo[0] = lo[0].min(p[0]);
@@ -3986,6 +4177,10 @@ impl SketchText {
         let (x0, y0, x1, y1) = if any && hi[0] > lo[0] && hi[1] > lo[1] {
             let pad = (size * 0.08).clamp(0.4, 2.0);
             (lo[0] - pad, lo[1] - pad, hi[0] + pad, hi[1] + pad)
+        } else if let Some(layout) = makepad_csg_cad::layout_text(resolved.as_ref(), &self.text, &style).ok() {
+            let (b0, b1) = layout.bounds();
+            let pad = (size * 0.08).clamp(0.4, 2.0);
+            (b0[0] - pad, b0[1] - pad, b1[0] + pad, b1[1] + pad)
         } else {
             let hw = (size * 0.35 * self.text.chars().count().max(1) as f64).max(size * 0.5);
             let hh = size * 0.5;
@@ -3994,7 +4189,7 @@ impl SketchText {
         [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].into_iter().map(|p| self.place_pt(p)).collect()
     }
 
-    /// Serialize into `// shape <name>: text <cx> <cy> <size> <mono> <turn> <escaped_text>`.
+    /// Serialize into `// shape <name>: text2 <cx> <cy> <size> <turn> <spacing> <line_height> <align> <weight> <italic> <kerning> <uppercase> <font> <style> <escaped_text>`.
     pub fn to_text(&self) -> String {
         let r = |v: f64| {
             let x = (v * 1000.0).round() / 1000.0;
@@ -4010,17 +4205,64 @@ impl SketchText {
             }
         }
         format!(
-            "text {} {} {} {} {} {}",
+            "text2 {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
             r(self.center[0]),
             r(self.center[1]),
             r(self.size),
-            if self.mono { 1 } else { 0 },
             r(self.turn),
+            r(self.spacing),
+            r(self.line_height),
+            self.align.min(2),
+            self.weight.clamp(100, 900),
+            u8::from(self.italic),
+            u8::from(self.kerning),
+            u8::from(self.uppercase),
+            pct_encode_token(self.display_family()),
+            pct_encode_token(self.display_cut()),
             escaped,
         )
     }
 
     pub fn from_text(text: &str) -> Option<SketchText> {
+        if let Some(rest) = text.strip_prefix("text2 ") {
+            let mut iter = rest.splitn(14, ' ');
+            let cx: f64 = iter.next()?.parse().ok()?;
+            let cy: f64 = iter.next()?.parse().ok()?;
+            let size: f64 = iter.next()?.parse().ok()?;
+            let turn: f64 = iter.next()?.parse().ok()?;
+            let spacing: f64 = iter.next()?.parse().ok()?;
+            let line_height: f64 = iter.next()?.parse().ok()?;
+            let align: u8 = iter.next()?.parse().ok()?;
+            let weight: u16 = iter.next()?.parse().ok()?;
+            let italic = iter.next()? == "1";
+            let kerning = iter.next()? != "0";
+            let uppercase = iter.next()? == "1";
+            let font = pct_decode_token(iter.next()?);
+            let style = pct_decode_token(iter.next()?);
+            let raw = iter.next().unwrap_or("");
+            if ![cx, cy, size, turn, spacing, line_height].iter().all(|v| v.is_finite()) || size <= 0.0 {
+                return None;
+            }
+            let font = if font.is_empty() { makepad_csg_graph::font::BUILTIN_SANS.to_string() } else { font };
+            let mono = font.eq_ignore_ascii_case("mono") || font.eq_ignore_ascii_case(makepad_csg_graph::font::BUILTIN_MONO);
+            let style = if style.is_empty() { "Regular".to_string() } else { style };
+            return Some(SketchText {
+                text: unescape_sketch_text(raw),
+                size,
+                mono,
+                font,
+                style,
+                weight: weight.clamp(100, 900),
+                italic,
+                spacing,
+                line_height: line_height.clamp(0.4, 6.0),
+                align: align.min(2),
+                kerning,
+                uppercase,
+                center: [cx, cy],
+                turn,
+            });
+        }
         let rest = text.strip_prefix("text ")?;
         let mut iter = rest.splitn(6, ' ');
         let cx: f64 = iter.next()?.parse().ok()?;
@@ -4037,24 +4279,26 @@ impl SketchText {
         if ![cx, cy, size, turn].iter().all(|v| v.is_finite()) || size <= 0.0 {
             return None;
         }
-        let mut unescaped = String::with_capacity(raw.len());
-        let mut chars = raw.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('n') => unescaped.push('\n'),
-                    Some('\\') => unescaped.push('\\'),
-                    Some(other) => {
-                        unescaped.push('\\');
-                        unescaped.push(other);
-                    }
-                    None => unescaped.push('\\'),
-                }
+        Some(SketchText {
+            text: unescape_sketch_text(raw),
+            size,
+            mono,
+            font: if mono {
+                makepad_csg_graph::font::BUILTIN_MONO.to_string()
             } else {
-                unescaped.push(c);
-            }
-        }
-        Some(SketchText { text: unescaped, size, mono, center: [cx, cy], turn })
+                makepad_csg_graph::font::BUILTIN_SANS.to_string()
+            },
+            style: if mono { "Regular".to_string() } else { "SemiBold".to_string() },
+            weight: if mono { 400 } else { 600 },
+            italic: false,
+            spacing: 0.0,
+            line_height: 1.6,
+            align: 1,
+            kerning: true,
+            uppercase: false,
+            center: [cx, cy],
+            turn,
+        })
     }
 }
 
@@ -6214,6 +6458,77 @@ impl AppState {
         done
     }
 
+    /// Prepares the opening view: Design workspace in Design mode with the 3D view on the left
+    /// and the Project browser docked on the right.
+    pub fn open_startup_view(&mut self) {
+        self.ui.workspaces.open_startup_view();
+        self.ui.plate_mode = PlateMode::Design;
+        self.ui.modeling = true;
+        self.ui.lay_flat = false;
+        self.ui.page = None;
+    }
+
+    /// Close the Project browser (`Editor::Plates`) tab/dock in the current workspace. When
+    /// Project browser occupies its own right-hand dock split, `FabShell` smoothly collapses it.
+    pub fn close_plates(&mut self) -> bool {
+        let tree = &self.ui.workspaces.current().tree;
+        let Some(area) = tree.showing(Editor::Plates) else { return false };
+        let Some(instance) = tree
+            .stack_of(area)
+            .and_then(|(tabs, _)| tabs.into_iter().find(|i| i.editor == Editor::Plates))
+        else {
+            return false;
+        };
+        let done = self.ui.workspaces.edit(WorkspaceOp::CloseTab { area, instance }).is_ok();
+        if done && !self.ui.workspaces.temp_shown() {
+            self.ui.workspaces.save();
+        }
+        done
+    }
+
+    /// Replace the Project browser (`Editor::Plates`) in-place with the AI assistant
+    /// (`Editor::Ai`), keeping the exact right-hand dock slot and width. Falls back to opening
+    /// the AI assistant dock if Project browser is not currently shown.
+    pub fn replace_plates_with_ai(&mut self) -> bool {
+        let ws = self.ui.workspaces.current();
+        let Some(plates_area) = ws.tree.showing(Editor::Plates) else {
+            return self.show_ai(true);
+        };
+        let plates_inst = ws
+            .tree
+            .stack_of(plates_area)
+            .and_then(|(tabs, _)| tabs.into_iter().find(|i| i.editor == Editor::Plates));
+        let existing_ai = ws.tree.showing(Editor::Ai);
+        let mut changed = false;
+        if existing_ai.is_some() {
+            if let Some(inst) = plates_inst {
+                changed |= self
+                    .ui
+                    .workspaces
+                    .edit(WorkspaceOp::CloseTab { area: plates_area, instance: inst })
+                    .is_ok();
+            }
+            changed |= self.show_ai(true);
+        } else {
+            if ws.maximized.is_some_and(|m| m != plates_area) {
+                changed |= self.ui.workspaces.edit(WorkspaceOp::Maximize { area: None }).is_ok();
+            }
+            // Select Plates first so SetEditor replaces Plates rather than an unrelated front tab.
+            if let Some(inst) = plates_inst {
+                let _ = self.ui.workspaces.edit(WorkspaceOp::Select { area: plates_area, instance: inst });
+            }
+            changed |= self
+                .ui
+                .workspaces
+                .edit(WorkspaceOp::SetEditor { area: plates_area, editor: Editor::Ai })
+                .is_ok();
+            if changed && !self.ui.workspaces.temp_shown() {
+                self.ui.workspaces.save();
+            }
+        }
+        changed
+    }
+
     /// Show or hide Fab's docked AI assistant (`Editor::Ai`) in the current workspace. Opening
     /// brings an existing AI tab to the front (clearing maximize if another area hid it) or splits
     /// a full-height right-hand dock pane at the remembered width. Closing saves the split width
@@ -6857,8 +7172,7 @@ impl AppState {
     }
 
     pub fn selection_bounds(&self) -> Option<Aabb> {
-        self.scene
-            .bounds_of(self.scene_state.selection.set.iter().copied())
+        crate::nav::selected_bounds(self)
     }
 
     /// Ask the Parts outliner to unfold and scroll to the current selection (part, feature, or measurement).
@@ -7274,6 +7588,15 @@ impl AppState {
             }
             // the shell brings the Plates panel forward
             ShowPlates => false,
+            ClosePlates => self.close_plates(),
+            NewProject(_) => false,
+            StartAiProject(prompt) => {
+                if prompt.trim().is_empty() {
+                    false
+                } else {
+                    self.replace_plates_with_ai()
+                }
+            }
             ShowKeymapHelp(open) => {
                 self.ui.keymap_help_open = *open;
                 true
@@ -7327,7 +7650,13 @@ impl AppState {
                 self.ui.about_tab = self::AboutTab::ModelSources;
                 true
             }
-            SetModeling(on) => std::mem::replace(&mut self.ui.modeling, *on) != *on,
+            SetModeling(on) => {
+                let changed = std::mem::replace(&mut self.ui.modeling, *on) != *on;
+                if *on {
+                    self.ui.lay_flat = false;
+                }
+                changed
+            }
             SetAnalysisLens(lens) => {
                 let changed = std::mem::replace(&mut self.ui.analysis_lens, *lens) != *lens;
                 if self.analysis_mode() {
@@ -7880,6 +8209,13 @@ pub enum ShellAction {
     ToggleCommandPalette,
     /// Bring the Plates panel forward (File > Browse Plates…).
     ShowPlates,
+    /// Close the Project browser (`Editor::Plates`) dock smoothly (e.g. after selecting a project).
+    ClosePlates,
+    /// Start a new empty project in the chosen workflow (`Design`, `Print`, or `Electronics`).
+    NewProject(NewProjectKind),
+    /// Submit a project description from the Project browser's top AI input: replaces the
+    /// Project browser in-place with the AI chat and sends the prompt.
+    StartAiProject(String),
     /// The system's open dialog (File > Open…), with Fab's file filters; its answer is `OpenFile`.
     OpenDialog,
     /// The system's save dialog (File > Save Plate As…); the plate is saved where it says and
@@ -7921,6 +8257,14 @@ pub enum ShellAction {
     /// The plate parts that glow with a live part's light: replaces the whole list (empty: none).
     SetPartGlows(Arc<[PartGlow]>),
     Quit,
+}
+
+/// Workflow kind chosen when starting a new project from the Project browser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewProjectKind {
+    Design,
+    Print,
+    Electronics,
 }
 
 /// Convenience for widgets: find every `ShellAction` in an actions list.

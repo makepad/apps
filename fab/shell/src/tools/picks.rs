@@ -32,6 +32,13 @@ use std::sync::Arc;
 
 type V3 = [f64; 3];
 
+/// Compact triangle surface of a picked or hovered exact face, in the solid's model frame (mm).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PickSurface {
+    pub positions: Vec<V3>,
+    pub indices: Vec<u32>,
+}
+
 /// One pick as the view draws it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PickView {
@@ -48,6 +55,9 @@ pub struct PickView {
     pub bounds: Option<(V3, V3)>,
     /// An exact part's face outline or edge curves, in that frame.
     pub outline: Arc<Vec<Vec<V3>>>,
+    /// On an exact face pick, the face's triangle mesh in that frame so the viewport highlights
+    /// the face surface itself rather than its boundary edges.
+    pub surface: Option<Arc<PickSurface>>,
     /// On a part drawn from its field, the features it lights up and how strongly
     /// (`csg_sdf::SdfNode::Id` ids): an edit's, a crease's two at half.
     pub tint: Vec<(u32, f32)>,
@@ -390,6 +400,8 @@ pub struct Under {
     /// On an exact part: the printed object, and the outline of what a click would take there
     /// (model frame).
     pub outline: Option<(String, Vec<Vec<V3>>)>,
+    /// On an exact face hover: the face's triangle mesh in `object`'s model frame (mm).
+    pub surface: Option<Arc<PickSurface>>,
     /// The printed object it is on.
     pub object: String,
     /// On a part drawn from its field: as [`PickView::tint`]; on a crease, its point and way
@@ -892,7 +904,7 @@ mod tests {
     fn marking_menu_lays_out_and_strokes() {
         let pick = |kind: &str| PickView {
             id: String::new(), kind: kind.into(), label: String::new(), object: String::new(),
-            at: None, bounds: None, outline: Arc::default(), tint: Vec::new(),
+            at: None, bounds: None, outline: Arc::default(), surface: None, tint: Vec::new(),
         };
         let slots = |items: &[MenuItem]| {
             let mut slots: Vec<_> = items.iter().map(|item| (item.slot, item.command)).collect();

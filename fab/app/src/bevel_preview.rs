@@ -112,6 +112,9 @@ pub fn extrude_mesh(
     taper: [f64; 2],
     twist: f64,
 ) -> Option<RenderMesh> {
+    if let Some(ref text) = spline.text {
+        return extrude_text_mesh(spline, text, height, top, bottom, top_chamfer, bottom_chamfer);
+    }
     if !spline.closed
         || !height.is_finite()
         || height <= 1e-4
@@ -508,6 +511,316 @@ pub fn extrude_mesh(
     Some(RenderMesh { positions, normals, indices })
 }
 
+/// Instant procedural watertight mesh preview for extruded text (outer glyph loops + holes) with
+/// top/bottom fillets or chamfers, supporting both positive/negative heights and 3D workplanes.
+fn extrude_text_mesh(
+    spline: &SketchSpline,
+    text: &fab::api::SketchText,
+    height: f64,
+    top: f64,
+    bottom: f64,
+    top_chamfer: bool,
+    bottom_chamfer: bool,
+) -> Option<RenderMesh> {
+    if !height.is_finite() || height.abs() <= 1e-4 {
+        return None;
+    }
+    let regions = text.glyph_regions();
+    if regions.is_empty() {
+        return None;
+    }
+    let (z0, h_abs) = if height < 0.0 { (spline.z + height, -height) } else { (spline.z, height) };
+    let z1 = z0 + h_abs;
+
+    let (mut r_bot, mut r_top) = (bottom.max(0.0), top.max(0.0));
+    let sum = r_bot + r_top;
+    if sum > h_abs * 0.96 && sum > 1e-9 {
+        let f = h_abs * 0.96 / sum;
+        r_bot *= f;
+        r_top *= f;
+    }
+
+    let push_f32 = |p: [f64; 3], nrm: [f64; 3]| -> ([f32; 3], [f32; 3]) {
+        let len = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]).sqrt().max(1e-12);
+        (
+            [p[0] as f32, p[1] as f32, p[2] as f32],
+            [(nrm[0] / len) as f32, (nrm[1] / len) as f32, (nrm[2] / len) as f32],
+        )
+    };
+
+    let clean_loop_pts = |raw: &[[f64; 2]]| -> Vec<[f64; 2]> {
+        let mut pts: Vec<[f64; 2]> = Vec::with_capacity(raw.len());
+        for &p in raw {
+            if pts.last().is_none_or(|prev| (prev[0] - p[0]).hypot(prev[1] - p[1]) > 1e-4) {
+                pts.push(p);
+            }
+        }
+        while pts.len() > 2 && (pts[0][0] - pts[pts.len() - 1][0]).hypot(pts[0][1] - pts[pts.len() - 1][1]) <= 1e-4 {
+            pts.pop();
+        }
+        pts
+    };
+
+    let build_loop_geom = |pts: &[[f64; 2]]| -> Option<(Vec<[f64; 2]>, Vec<[f64; 2]>, Vec<Slot>, f64)> {
+        let n = pts.len();
+        if n < 3 {
+            return None;
+        }
+        let mut edge_normals = Vec::with_capacity(n);
+        for i in 0..n {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let len = dx.hypot(dy);
+            if len <= 1e-9 {
+                return None;
+            }
+            // Right-hand normal points outward from solid material for BOTH CCW outer and CW hole.
+            edge_normals.push([dy / len, -dx / len]);
+        }
+        let mut miters = Vec::with_capacity(n);
+        for i in 0..n {
+            let n_in = edge_normals[(i + n - 1) % n];
+            let n_out = edge_normals[i];
+            let mx = n_in[0] + n_out[0];
+            let my = n_in[1] + n_out[1];
+            let ml = mx.hypot(my);
+            let mv = if ml > 1e-9 {
+                let ux = mx / ml;
+                let uy = my / ml;
+                let denom = (ux * n_in[0] + uy * n_in[1]).max(0.4);
+                let scale = (1.0 / denom).min(2.2);
+                [ux * scale, uy * scale]
+            } else {
+                n_out
+            };
+            miters.push(mv);
+        }
+        let mut max_d = f64::INFINITY;
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let ex = pts[j][0] - pts[i][0];
+            let ey = pts[j][1] - pts[i][1];
+            let len2 = ex * ex + ey * ey;
+            let shrink = (miters[i][0] - miters[j][0]) * ex + (miters[i][1] - miters[j][1]) * ey;
+            if shrink > 1e-9 {
+                max_d = max_d.min(0.85 * len2 / shrink);
+            }
+        }
+        let mut slots = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let n_in = edge_normals[(i + n - 1) % n];
+            let n_out = edge_normals[i];
+            let dot = n_in[0] * n_out[0] + n_in[1] * n_out[1];
+            if dot < 0.85 {
+                slots.push(Slot { p: pts[i], mv: miters[i], n_xy: n_in, loop_idx: i });
+                slots.push(Slot { p: pts[i], mv: miters[i], n_xy: n_out, loop_idx: i });
+            } else {
+                let nx = n_in[0] + n_out[0];
+                let ny = n_in[1] + n_out[1];
+                let nl = nx.hypot(ny).max(1e-9);
+                slots.push(Slot { p: pts[i], mv: miters[i], n_xy: [nx / nl, ny / nl], loop_idx: i });
+            }
+        }
+        Some((edge_normals, miters, slots, max_d.max(0.0)))
+    };
+
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let half_pi = std::f64::consts::FRAC_PI_2;
+
+    for r in &regions {
+        let outer = clean_loop_pts(&r.outer);
+        let Some((_, outer_miters, outer_slots, outer_max_d)) = build_loop_geom(&outer) else {
+            continue;
+        };
+        let mut holes_geom = Vec::with_capacity(r.holes.len());
+        let mut region_max_d = outer_max_d;
+        for h in &r.holes {
+            let hpts = clean_loop_pts(h);
+            if let Some((_, hm, hs, hmd)) = build_loop_geom(&hpts) {
+                region_max_d = region_max_d.min(hmd);
+                holes_geom.push((hpts, hm, hs));
+            }
+        }
+        let (lo, hi) = r.bounds();
+        region_max_d = region_max_d.min(((hi[0] - lo[0]).min(hi[1] - lo[1]) * 0.45).max(0.0));
+        let d_bot = r_bot.min(region_max_d).min(h_abs * 0.48);
+        let d_top = r_top.min(region_max_d).min(h_abs * 0.48);
+        let z_wall_lo = z0 + d_bot;
+        let z_wall_hi = (z1 - d_top).max(z_wall_lo);
+
+        let emit_wall_and_bevels = |slots: &[Slot],
+                                    positions: &mut Vec<[f32; 3]>,
+                                    normals: &mut Vec<[f32; 3]>,
+                                    indices: &mut Vec<u32>| {
+            let sn = slots.len();
+            let mut strips: Vec<Vec<Vec<([f32; 3], [f32; 3])>>> = Vec::new();
+            if d_bot > 1e-4 {
+                if bottom_chamfer {
+                    let mut r0 = Vec::with_capacity(sn);
+                    let mut r1 = Vec::with_capacity(sn);
+                    for s in slots {
+                        let p0 = [s.p[0] - s.mv[0] * d_bot, s.p[1] - s.mv[1] * d_bot, z0];
+                        let p1 = [s.p[0], s.p[1], z_wall_lo];
+                        let nrm = [s.n_xy[0], s.n_xy[1], -1.0];
+                        r0.push(push_f32(p0, nrm));
+                        r1.push(push_f32(p1, nrm));
+                    }
+                    strips.push(vec![r0, r1]);
+                } else {
+                    let mut rings = Vec::with_capacity(ARC_SEGS + 1);
+                    for k in 0..=ARC_SEGS {
+                        let psi = half_pi * (k as f64 / ARC_SEGS as f64);
+                        let inset = d_bot * (1.0 - psi.sin());
+                        let dz = d_bot * (1.0 - psi.cos());
+                        let mut ring = Vec::with_capacity(sn);
+                        for s in slots {
+                            let p = [s.p[0] - s.mv[0] * inset, s.p[1] - s.mv[1] * inset, z0 + dz];
+                            let nrm = [s.n_xy[0] * psi.sin(), s.n_xy[1] * psi.sin(), -psi.cos()];
+                            ring.push(push_f32(p, nrm));
+                        }
+                        rings.push(ring);
+                    }
+                    strips.push(rings);
+                }
+            }
+            {
+                let mut r0 = Vec::with_capacity(sn);
+                let mut r1 = Vec::with_capacity(sn);
+                for s in slots {
+                    let nrm = [s.n_xy[0], s.n_xy[1], 0.0];
+                    r0.push(push_f32([s.p[0], s.p[1], z_wall_lo], nrm));
+                    r1.push(push_f32([s.p[0], s.p[1], z_wall_hi], nrm));
+                }
+                strips.push(vec![r0, r1]);
+            }
+            if d_top > 1e-4 {
+                if top_chamfer {
+                    let mut r0 = Vec::with_capacity(sn);
+                    let mut r1 = Vec::with_capacity(sn);
+                    for s in slots {
+                        let p0 = [s.p[0], s.p[1], z_wall_hi];
+                        let p1 = [s.p[0] - s.mv[0] * d_top, s.p[1] - s.mv[1] * d_top, z1];
+                        let nrm = [s.n_xy[0], s.n_xy[1], 1.0];
+                        r0.push(push_f32(p0, nrm));
+                        r1.push(push_f32(p1, nrm));
+                    }
+                    strips.push(vec![r0, r1]);
+                } else {
+                    let mut rings = Vec::with_capacity(ARC_SEGS + 1);
+                    for k in 0..=ARC_SEGS {
+                        let psi = half_pi * (1.0 - k as f64 / ARC_SEGS as f64);
+                        let inset = d_top * (1.0 - psi.sin());
+                        let dz = d_top * (1.0 - psi.cos());
+                        let mut ring = Vec::with_capacity(sn);
+                        for s in slots {
+                            let p = [s.p[0] - s.mv[0] * inset, s.p[1] - s.mv[1] * inset, z1 - dz];
+                            let nrm = [s.n_xy[0] * psi.sin(), s.n_xy[1] * psi.sin(), psi.cos()];
+                            ring.push(push_f32(p, nrm));
+                        }
+                        rings.push(ring);
+                    }
+                    strips.push(rings);
+                }
+            }
+            for strip in &strips {
+                let base_idx = positions.len() as u32;
+                for ring in strip {
+                    for &(p, nrm) in ring {
+                        positions.push(p);
+                        normals.push(nrm);
+                    }
+                }
+                for row in 0..strip.len().saturating_sub(1) {
+                    let row0 = base_idx + (row * sn) as u32;
+                    let row1 = base_idx + ((row + 1) * sn) as u32;
+                    for si in 0..sn {
+                        let sj = (si + 1) % sn;
+                        if slots[si].loop_idx == slots[sj].loop_idx {
+                            continue;
+                        }
+                        let a = row0 + si as u32;
+                        let b = row0 + sj as u32;
+                        let d = row1 + sj as u32;
+                        let e = row1 + si as u32;
+                        indices.extend_from_slice(&[a, b, d, a, d, e]);
+                    }
+                }
+            }
+        };
+
+        emit_wall_and_bevels(&outer_slots, &mut positions, &mut normals, &mut indices);
+        for (_, _, hs) in &holes_geom {
+            emit_wall_and_bevels(hs, &mut positions, &mut normals, &mut indices);
+        }
+
+        let inset_pts = |pts: &[[f64; 2]], miters: &[[f64; 2]], d: f64| -> Vec<[f64; 2]> {
+            pts.iter().zip(miters).map(|(p, mv)| [p[0] - mv[0] * d, p[1] - mv[1] * d]).collect()
+        };
+
+        for (z, up, d) in [(z0, false, d_bot), (z1, true, d_top)] {
+            let mut cap = r.clone();
+            cap.outer = inset_pts(&outer, &outer_miters, d);
+            cap.holes = holes_geom.iter().map(|(hpts, hm, _)| inset_pts(hpts, hm, d)).collect();
+            let (pts, tris) = cap.triangulate();
+            if tris.is_empty() {
+                // If an aggressive bevel drag collapses the inset polygon, fall back to the
+                // original cap so the preview stays solid while dragging.
+                let (pts, tris) = r.triangulate();
+                let base = positions.len() as u32;
+                let nrm = [0.0f32, 0.0, if up { 1.0 } else { -1.0 }];
+                for p in &pts {
+                    positions.push([p[0] as f32, p[1] as f32, z as f32]);
+                    normals.push(nrm);
+                }
+                for [a, b, c] in tris {
+                    if up {
+                        indices.extend_from_slice(&[base + a, base + b, base + c]);
+                    } else {
+                        indices.extend_from_slice(&[base + a, base + c, base + b]);
+                    }
+                }
+            } else {
+                let base = positions.len() as u32;
+                let nrm = [0.0f32, 0.0, if up { 1.0 } else { -1.0 }];
+                for p in &pts {
+                    positions.push([p[0] as f32, p[1] as f32, z as f32]);
+                    normals.push(nrm);
+                }
+                for [a, b, c] in tris {
+                    if up {
+                        indices.extend_from_slice(&[base + a, base + b, base + c]);
+                    } else {
+                        indices.extend_from_slice(&[base + a, base + c, base + b]);
+                    }
+                }
+            }
+        }
+    }
+
+    if indices.is_empty() {
+        return None;
+    }
+    if let Some(pl) = spline.plane {
+        for p in &mut positions {
+            let q = pl.to_plate([p[0] as f64, p[1] as f64], p[2] as f64);
+            *p = [q[0] as f32, q[1] as f32, q[2] as f32];
+        }
+        for n in &mut normals {
+            let q = [
+                pl.u[0] * n[0] as f64 + pl.v[0] * n[1] as f64 + pl.normal[0] * n[2] as f64,
+                pl.u[1] * n[0] as f64 + pl.v[1] * n[1] as f64 + pl.normal[1] * n[2] as f64,
+                pl.u[2] * n[0] as f64 + pl.v[2] * n[1] as f64 + pl.normal[2] * n[2] as f64,
+            ];
+            *n = [q[0] as f32, q[1] as f32, q[2] as f32];
+        }
+    }
+    Some(RenderMesh { positions, normals, indices })
+}
+
 fn extract_base_loop(spline: &SketchSpline) -> Option<Vec<BasePt>> {
     if spline.text.is_some() {
         return None;
@@ -786,7 +1099,7 @@ fn ear_clip(pts: &[[f64; 2]]) -> Vec<[usize; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fab::api::SketchShape;
+    use fab::api::{SketchPlane, SketchShape, SketchText};
 
     fn rect_spline(corner: f64) -> SketchSpline {
         let shape = SketchShape {
@@ -973,5 +1286,49 @@ mod tests {
         let cx = 0.5 * (moved.positions.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min) + moved.positions.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max));
         let cy = 0.5 * (moved.positions.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min) + moved.positions.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max));
         assert!((cx - 50.0).abs() < 0.2 && (cy + 30.0).abs() < 0.2, "placed center mismatch: ({cx}, {cy})");
+    }
+
+    #[test]
+    fn extrude_preview_covers_beveled_and_chamfered_text() {
+        let txt = SketchText { text: "FAB".into(), size: 14.0, center: [90.0, 80.0], turn: 15.0, ..Default::default() };
+        let sp = SketchSpline {
+            instance: "sketch1".into(),
+            name: "t1".into(),
+            points: txt.bounding_box_points(),
+            z: 2.0,
+            smooth: false,
+            closed: true,
+            handles: Vec::new(),
+            shape: None,
+            text: Some(txt.clone()),
+            plane: None,
+            project: None,
+        };
+        for (height, z0, z1) in [(6.0, 2.0f32, 8.0f32), (-5.0, -3.0f32, 2.0f32)] {
+            for (top, bottom, tch, bch) in [
+                (0.0, 0.0, false, false),
+                (0.35, 0.0, false, false),
+                (0.35, 0.25, false, true),
+                (0.35, 0.25, true, false),
+            ] {
+                let m = extrude_mesh(&sp, height, top, bottom, tch, bch, [1.0, 1.0], 0.0)
+                    .unwrap_or_else(|| panic!("text preview failed for h={height} top={top} bot={bottom}"));
+                check_mesh(&m, z0, z1);
+            }
+        }
+        // 3D tilted SketchPlane text preview produces finite normals and spans all 3 axes.
+        let mut tilted = sp;
+        tilted.z = 0.0;
+        tilted.plane = Some(SketchPlane {
+            origin: [110.0, 120.0, 30.0],
+            u: [1.0, 0.0, 0.0],
+            v: [0.0, 0.0, 1.0],
+            normal: [0.0, -1.0, 0.0],
+        });
+        let mt = extrude_mesh(&tilted, 4.0, 0.25, 0.25, true, false, [1.0, 1.0], 0.0).expect("tilted text preview");
+        assert!(!mt.positions.is_empty() && mt.indices.len() >= 12);
+        let min_y = mt.positions.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+        let max_y = mt.positions.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+        assert!((min_y - 116.0).abs() < 1e-2 && (max_y - 120.0).abs() < 1e-2, "tilted text preview extrudes along -Y: [{min_y}, {max_y}]");
     }
 }

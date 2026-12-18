@@ -67,11 +67,45 @@ pub type Key = (String, String);
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EditKind {
     Grab,
+    /// Planar 3D move constrained to the plane perpendicular to the given axis (`Axis::X` = YZ/VN,
+    /// `Axis::Y` = XZ/UN, `Axis::Z` = XY/UV).
+    GrabPlane(Axis),
     Turn,
+    /// 3D tilt of whole sketch spline(s) / text about the sketch plane's local U (`0`) or V (`1`) axis.
+    Tilt(u8),
     Scale,
     /// Direct drag on a single vertex's Bezier tangent handle (`out == true` for outgoing,
     /// `out == false` for incoming): rotates tangent direction and scales softness together.
     Tangent { out: bool },
+}
+
+/// Live 3D axis guide + numeric HUD readout during sketch gizmo drags and modal `G`/`R`/`S` transforms.
+#[derive(Clone, Debug)]
+pub struct TransformHud {
+    pub axis_guide: Option<(DVec2, DVec2, usize)>,
+    pub label: String,
+    pub anchor: DVec2,
+    pub color_idx: Option<usize>,
+}
+
+/// 3D tilt tracking state for [`EditKind::Tilt`] drags on 2D sketches and text.
+#[derive(Clone, Copy, Debug)]
+pub struct TiltState {
+    pub origin: [f64; 3],
+    pub frame: [[f64; 3]; 3],
+    pub prev: Option<f64>,
+    pub deg: f64,
+}
+
+impl Default for TiltState {
+    fn default() -> Self {
+        Self {
+            origin: [0.0; 3],
+            frame: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            prev: None,
+            deg: 0.0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -103,8 +137,10 @@ pub struct Change {
     /// The splines it changes as they were when it began: a live preview rebuilds the plate's
     /// with the change in them, so the change reads from these (else it would compound).
     pub base: Vec<SketchSpline>,
-    /// Whether Shift was held on the latest move (snaps vertex rotate to 15° and softness to 25%).
+    /// Whether Shift was held on the latest move (snaps vertex rotate to 15°, tilt to 5°, and softness to 25%).
     pub shift: bool,
+    /// 3D tilt pivot, plane frame, previous ray-ring angle, and accumulated tilt degrees.
+    pub tilt: TiltState,
 }
 
 /// Workplane mode while sketching in 3D space.
@@ -169,6 +205,24 @@ pub struct SketchDraft {
     pub text_size: f64,
     /// Monospace toggle for newly placed Sketch Text (`false` = Sans, `true` = Mono).
     pub text_mono: bool,
+    /// Active font family name for newly placed Sketch Text.
+    pub text_font: String,
+    /// Active font cut / style name for newly placed Sketch Text.
+    pub text_style: String,
+    /// Active CSS font weight (100..=900) for newly placed Sketch Text.
+    pub text_weight: u16,
+    /// Active italic flag for newly placed Sketch Text.
+    pub text_italic: bool,
+    /// Extra tracking (mm) for newly placed Sketch Text.
+    pub text_spacing: f64,
+    /// Line height multiplier for newly placed Sketch Text.
+    pub text_line_height: f64,
+    /// Horizontal alignment (`0` Left, `1` Center, `2` Right) for newly placed Sketch Text.
+    pub text_align: u8,
+    /// Optical pair kerning toggle for newly placed Sketch Text.
+    pub text_kerning: bool,
+    /// All-caps toggle for newly placed Sketch Text.
+    pub text_uppercase: bool,
     pub anchor: Option<[f64; 2]>,
     pub sketch: Option<String>,
     pub selected: Vec<Key>,
@@ -257,6 +311,25 @@ pub struct SketchDraft {
     pub face_inset_op: Option<super::face_inset::FaceInsetOp>,
     /// Pending press on the sketch/vertex gizmo center hub (click -> pie menu, drag -> free move).
     pub center_press: Option<SketchCenterPress>,
+    /// Active inline text-editing mode entered by double-clicking 2D or 3D text in the viewport.
+    pub text_edit: Option<ActiveTextEdit>,
+}
+
+/// Active inline text-editing session entered by placing text or double-clicking 2D/3D text.
+#[derive(Clone, Debug)]
+pub struct ActiveTextEdit {
+    pub key: Key,
+    pub base: SketchSpline,
+    pub current: SketchText,
+    pub pane: PaneId,
+    pub cursor: usize,
+    pub anchor: usize,
+    pub desired_x: Option<f64>,
+    pub dragging: bool,
+    pub is_new: bool,
+    pub from_3d: bool,
+    pub blink_epoch: f64,
+    pub undo_stack: Vec<(String, usize, usize)>,
 }
 
 /// Pending left-press on the sketch or vertex gizmo center hub: drags past
@@ -1603,7 +1676,8 @@ pub fn with_bevel_style(m: &SketchMake, is_top: bool, v: f64, chamfer: bool) -> 
 /// Signed drag offset (positive inward into the solid, negative outward past the rim) converted
 /// into `(depth_mm, is_chamfer)`.
 pub fn bevel_from_signed(signed: f64, max_depth: f64, prev_chamfer: bool) -> (f64, bool) {
-    let v = (signed.abs().clamp(0.0, max_depth.max(0.0)) * 10.0).round() / 10.0;
+    let steps = if max_depth > 0.0 && max_depth <= 2.5 { 20.0 } else { 10.0 };
+    let v = (signed.abs().clamp(0.0, max_depth.max(0.0)) * steps).round() / steps;
     let chamfer = if v > 0.0 { signed < 0.0 } else { prev_chamfer };
     (v, chamfer)
 }
@@ -1754,9 +1828,6 @@ fn loft_ends<'a>(state: &'a AppState, instance: &str, of: &[String]) -> Option<(
 /// never overlaps 2D sketch vertices when the bevel is 0.
 pub fn bevel_knobs(state: &AppState, rect: Rect, pane: PaneId, d: &SketchDraft) -> Vec<BevelKnob> {
     let Some((s, Some((_, make)))) = lift_target(state, d) else { return Vec::new() };
-    if s.text.is_some() {
-        return Vec::new();
-    }
     let held = d.lift.as_ref();
     if let SketchMake::Loft { ref of, top, bottom, top_chamfer, bottom_chamfer, wall } = make {
         if wall.is_some() {
@@ -1856,6 +1927,10 @@ pub fn bevel_knobs(state: &AppState, rect: Rect, pane: PaneId, d: &SketchDraft) 
 /// at that end (scaled by `taper` on the top edge, and tightened to the 12-point spline wall's
 /// minimum curvature radius for ellipses so drags never overshoot B-rep curvature limits).
 fn bevel_most(s: &SketchSpline, height: f64, is_top: bool, taper: [f64; 2]) -> f64 {
+    if let Some(ref text) = s.text {
+        let cap_limit = (text.size.abs() * 0.12).max(0.2);
+        return (height.abs() * 0.4).min(cap_limit).max(0.0);
+    }
     let scale = if is_top { taper } else { [1.0, 1.0] };
     let cap_limit = match s.shape {
         Some(sh) if sh.kind == ShapeKind::Circle => {
@@ -2569,8 +2644,8 @@ pub fn overlapping_slice_targets(state: &AppState, sel: &[&SketchSpline]) -> Vec
                 v: [0.0, 1.0, 0.0],
                 normal: [0.0, 0.0, 1.0],
             });
-            let (mut tu0, mut tv0) = (f64::INFINITY, f64::INFINITY);
-            let (mut tu1, mut tv1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+            let (mut tu0, mut tv0, mut tw0) = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
+            let (mut tu1, mut tv1, mut tw1) = (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
             for i in 0..8 {
                 let c = [
                     if i & 1 == 0 { part.min_mm[0] } else { part.max_mm[0] },
@@ -2580,10 +2655,13 @@ pub fn overlapping_slice_targets(state: &AppState, sel: &[&SketchSpline]) -> Vec
                 let d = [c[0] - pl.origin[0], c[1] - pl.origin[1], c[2] - pl.origin[2]];
                 let u = d[0] * pl.u[0] + d[1] * pl.u[1] + d[2] * pl.u[2];
                 let v = d[0] * pl.v[0] + d[1] * pl.v[1] + d[2] * pl.v[2];
+                let w = d[0] * pl.normal[0] + d[1] * pl.normal[1] + d[2] * pl.normal[2];
                 tu0 = tu0.min(u);
                 tv0 = tv0.min(v);
+                tw0 = tw0.min(w);
                 tu1 = tu1.max(u);
                 tv1 = tv1.max(v);
+                tw1 = tw1.max(w);
             }
             let ring = curve_with_handles(&s.points, &s.handles, s.smooth, s.closed, 8);
             if ring.is_empty() {
@@ -2599,8 +2677,18 @@ pub fn overlapping_slice_targets(state: &AppState, sel: &[&SketchSpline]) -> Vec
             }
             let pad = 0.5;
             if su0 <= tu1 + pad && su1 + pad >= tu0 && sv0 <= tv1 + pad && sv1 + pad >= tv0 {
-                hits = true;
-                break;
+                // An oversized closed shape that completely surrounds the target's UV bounds cuts
+                // along its plane, so require the plane to actually intersect the solid's W span.
+                let surrounds_uv = s.closed
+                    && s.text.is_none()
+                    && su0 < tu0 - pad
+                    && su1 > tu1 + pad
+                    && sv0 < tv0 - pad
+                    && sv1 > tv1 + pad;
+                if !surrounds_uv || (tw0 < s.z - 0.05 && tw1 > s.z + 0.05) {
+                    hits = true;
+                    break;
+                }
             }
         }
         if hits && !out.contains(&part.object) {
@@ -3990,7 +4078,19 @@ impl Default for SketchDraft {
             circle_mode: CircleMode::Center, arc_mode: ArcMode::ThreePoint,
             rect_mode: RectMode::Corner, poly_mode: PolyMode::Inscribed,
             shape_points: Vec::new(), tangent_refs: Vec::new(), hover_tangent: None, hover_tangent_plane: None, arc_sweep_hint: None,
-            text_mode: false, text_value: "Fab".into(), text_size: 16.0, text_mono: false,
+            text_mode: false,
+            text_value: "Text".into(),
+            text_size: 16.0,
+            text_mono: false,
+            text_font: makepad_csg_graph::font::BUILTIN_SANS.into(),
+            text_style: "SemiBold".into(),
+            text_weight: 600,
+            text_italic: false,
+            text_spacing: 0.0,
+            text_line_height: 1.4,
+            text_align: 1,
+            text_kerning: true,
+            text_uppercase: false,
             anchor: None, sketch: None,
             selected: Vec::new(), picked: None, picked_points: Vec::new(), change: None, grip: None, lift: None,
             fills: Vec::new(), selected_regions: Vec::new(), selected_segments: Vec::new(), selected_end: None,
@@ -4007,6 +4107,7 @@ impl Default for SketchDraft {
             edge_loop_op: None,
             face_inset_op: None,
             center_press: None,
+            text_edit: None,
         }
     }
 }
@@ -4041,9 +4142,9 @@ pub fn composed_selection(state: &AppState, d: &SketchDraft) -> ComposedSelectio
     }
 }
 
-/// World-space (metres) centre of the currently selected 2D sketch vertices, splines, or
-/// overlapping regions/segments — used by viewport navigation to orbit around the selection.
-pub fn selected_pivot_world(state: &AppState) -> Option<Vec3f> {
+/// World-space (metres) bounding box of the currently selected 2D sketch vertices, splines,
+/// inline-edited text, or overlapping regions/segments — used by viewport framing (`.`) and orbit.
+pub fn selected_bounds_world(state: &AppState) -> Option<Aabb> {
     let d = draft();
     let mut lo = [f64::MAX; 3];
     let mut hi = [f64::MIN; 3];
@@ -4055,7 +4156,12 @@ pub fn selected_pivot_world(state: &AppState) -> Option<Vec3f> {
             }
         }
     }
-    if !d.picked_points.is_empty() {
+    if let Some(te) = &d.text_edit {
+        for pt in te.current.bounding_box_points() {
+            push(&mut lo, &mut hi, te.base.point_3d(pt, 0.0));
+        }
+    }
+    if lo[0] > hi[0] && !d.picked_points.is_empty() {
         if let Some(s) = d.picked.as_ref().and_then(|k| find(state, k)) {
             for &idx in &d.picked_points {
                 if let Some(&pt) = s.points.get(idx) {
@@ -4090,14 +4196,19 @@ pub fn selected_pivot_world(state: &AppState) -> Option<Vec3f> {
         }
     }
     if lo[0] <= hi[0] {
-        Some(vec3(
-            ((lo[0] + hi[0]) * 0.5 * 0.001) as f32,
-            ((lo[1] + hi[1]) * 0.5 * 0.001) as f32,
-            ((lo[2] + hi[2]) * 0.5 * 0.001) as f32,
-        ))
+        Some(Aabb {
+            min: vec3((lo[0] * 0.001) as f32, (lo[1] * 0.001) as f32, (lo[2] * 0.001) as f32),
+            max: vec3((hi[0] * 0.001) as f32, (hi[1] * 0.001) as f32, (hi[2] * 0.001) as f32),
+        })
     } else {
         None
     }
+}
+
+/// World-space (metres) centre of the currently selected 2D sketch vertices, splines, or
+/// overlapping regions/segments — used by viewport navigation to orbit around the selection.
+pub fn selected_pivot_world(state: &AppState) -> Option<Vec3f> {
+    selected_bounds_world(state).map(|b| aabb_center(&b))
 }
 
 /// Clear all 2D sketch selections (whole splines, overlapping fill regions, and line segments).
@@ -4580,20 +4691,38 @@ pub fn text_spline(base: &SketchSpline, text: SketchText) -> SketchSpline {
     SketchSpline { points, smooth: false, closed: true, handles: Vec::new(), shape: None, text: Some(text), ..base.clone() }
 }
 
+pub fn draft_text_template(d: &SketchDraft, center: [f64; 2], size: f64) -> SketchText {
+    let label = if d.text_value.trim().is_empty() { "Text".to_string() } else { d.text_value.clone() };
+    SketchText {
+        text: label,
+        size: size.clamp(1.0, 500.0),
+        mono: d.text_mono,
+        font: d.text_font.clone(),
+        style: d.text_style.clone(),
+        weight: d.text_weight,
+        italic: d.text_italic,
+        spacing: d.text_spacing,
+        line_height: d.text_line_height,
+        align: d.text_align,
+        kerning: d.text_kerning,
+        uppercase: d.text_uppercase,
+        center,
+        turn: 0.0,
+    }
+}
+
 /// Preview/commit `SketchText` for a click or drag from `a` to `b` on the active sketch plane.
 pub fn drawn_text(d: &SketchDraft, a: [f64; 2], b: [f64; 2]) -> SketchText {
     if let Some(SketchDimEntry { mode: SketchDimMode::Text { center }, input }) = d.dim_entry.as_ref() {
-        let label = if d.text_value.trim().is_empty() { "Fab".to_string() } else { d.text_value.clone() };
-        return SketchText { text: label, size: input.value(0).clamp(2.0, 200.0), mono: d.text_mono, center: *center, turn: 0.0 };
+        return draft_text_template(d, *center, input.value(0));
     }
     let drag = (b[0] - a[0]).hypot(b[1] - a[1]);
     let size = if drag >= 2.0 {
-        (drag.clamp(2.0, 200.0) * 10.0).round() / 10.0
+        (drag.clamp(2.0, 500.0) * 10.0).round() / 10.0
     } else {
-        d.text_size.clamp(2.0, 200.0)
+        d.text_size.clamp(1.0, 500.0)
     };
-    let label = if d.text_value.trim().is_empty() { "Fab".to_string() } else { d.text_value.clone() };
-    SketchText { text: label, size, mono: d.text_mono, center: a, turn: 0.0 }
+    draft_text_template(d, a, size)
 }
 
 /// Resolve the live `SketchShape` defined by an active `Tab` textual dimension entry.
@@ -5592,6 +5721,10 @@ pub fn apply_post_op_direct_edit(
                 })
                 .collect()
         }
+        SketchDirectOp::Tilt { origin_3d, axis_vec, .. } => {
+            let deg = values.first().copied().unwrap_or(0.0);
+            base_splines.iter().map(|s| tilt_spline_about(s, *origin_3d, *axis_vec, deg)).collect()
+        }
         SketchDirectOp::Rotate { .. } => {
             let deg = values.first().copied().unwrap_or(0.0);
             let (sn, cs) = deg.to_radians().sin_cos();
@@ -5958,18 +6091,25 @@ pub fn commit_dim_input(cx: &mut Cx, state: &AppState) -> bool {
             true
         }
         SketchDimMode::Text { center } => {
-            let label = if d_snap.text_value.trim().is_empty() { "Fab".to_string() } else { d_snap.text_value.clone() };
-            let txt = SketchText {
-                text: label,
-                size: entry.input.value(0).clamp(2.0, 200.0),
-                mono: d_snap.text_mono,
-                center: *center,
-                turn: 0.0,
-            };
+            let txt = draft_text_template(&d_snap, *center, entry.input.value(0));
             let points = txt.bounding_box_points();
             let instance = target(state);
             let name = next_spline_name(state, &instance);
-            let k = (instance.clone(), name);
+            let k = (instance.clone(), name.clone());
+            let base = SketchSpline {
+                instance: instance.clone(),
+                name,
+                points: points.clone(),
+                z: cur_z,
+                smooth: false,
+                closed: true,
+                handles: Vec::new(),
+                shape: None,
+                text: Some(txt.clone()),
+                plane: cur_pl,
+                project: None,
+            };
+            let text_len = txt.text.len();
             session::with(|s| {
                 if let Some(host) = s.sketch.draw_surface_target.take() {
                     s.sketch.surface_hosts.insert(k.clone(), host);
@@ -5978,7 +6118,7 @@ pub fn commit_dim_input(cx: &mut Cx, state: &AppState) -> bool {
                 s.sketch.text_size = txt.size;
                 s.sketch.sketch = Some(instance.clone());
                 s.sketch.selected = vec![k.clone()];
-                s.sketch.fills = vec![k];
+                s.sketch.fills = vec![k.clone()];
                 s.sketch.selected_regions.clear();
                 s.sketch.selected_segments.clear();
                 s.sketch.selected_end = None;
@@ -5986,6 +6126,20 @@ pub fn commit_dim_input(cx: &mut Cx, state: &AppState) -> bool {
                 s.sketch.picked_points.clear();
                 s.sketch.hover = None;
                 s.sketch.snapped = None;
+                s.sketch.text_edit = Some(ActiveTextEdit {
+                    key: k,
+                    base,
+                    current: txt.clone(),
+                    pane: state.view.active_plate(),
+                    cursor: text_len,
+                    anchor: 0,
+                    desired_x: None,
+                    dragging: false,
+                    is_new: true,
+                    from_3d: false,
+                    blink_epoch: Cx::time_now(),
+                    undo_stack: Vec::new(),
+                });
             });
             cx.action(PartAction::SketchAdd {
                 instance,
@@ -6001,8 +6155,10 @@ pub fn commit_dim_input(cx: &mut Cx, state: &AppState) -> bool {
                 },
             });
             cx.action(ShellAction::SetTool(Tool::Select));
-            cx.set_cursor(MouseCursor::Default);
-            crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+            cx.set_key_focus(Area::Empty);
+            super::sync_creation_ime(cx);
+            cx.set_cursor(MouseCursor::Text);
+            crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport), ids!(part_gizmo), ids!(ai_prompt)]);
             true
         }
         _ => {
@@ -6070,12 +6226,12 @@ pub fn activate_tool(cx: &mut Cx, shape: Option<ShapeKind>, smooth: bool, text_m
 
 /// Activate a sketch drawing tool, or if the same tool is already active, cycle through its
 /// creation-mode sub-options on a fresh key press (`!is_repeat`):
-/// - Line (`L`): Polyline ↔ Spline
-/// - Circle (`O`): Center → 2-Point → 3-Point → Tangent
-/// - Rectangle (`R`): Corner → Center → 3-Point
-/// - Arc (`A`): 3-Point → Center → Tangent
-/// - Polygon (`Shift+P`): Inscribed → Circumscribed → Edge
-/// - Spiral (`Shift+S`): CCW ↔ CW
+/// - Line (`Ctrl+L`): Polyline ↔ Spline
+/// - Circle (`Ctrl+O`): Center → 2-Point → 3-Point → Tangent
+/// - Rectangle (`Ctrl+Q`): Corner → Center → 3-Point
+/// - Arc (`Ctrl+A`): 3-Point → Center → Tangent
+/// - Polygon (`Ctrl+G`): Inscribed → Circumscribed → Edge
+/// - Spiral (`Ctrl+S`): CCW ↔ CW
 pub fn activate_or_cycle_tool(
     cx: &mut Cx,
     current_tool: Tool,
@@ -6701,8 +6857,216 @@ fn per_mm(state: &AppState, rect: Rect, pane: PaneId, c: [f64; 2], z: f64) -> Op
     per_mm_on(state, rect, pane, None, c, z)
 }
 
+/// Rotate 3D vector `v` by `deg` degrees right-handedly about unit vector `axis`.
+fn rotate_vec_around_axis(v: [f64; 3], axis: [f64; 3], deg: f64) -> [f64; 3] {
+    let (sn, cs) = deg.to_radians().sin_cos();
+    let k_dot_v = axis[0] * v[0] + axis[1] * v[1] + axis[2] * v[2];
+    let cx = axis[1] * v[2] - axis[2] * v[1];
+    let cy = axis[2] * v[0] - axis[0] * v[2];
+    let cz = axis[0] * v[1] - axis[1] * v[0];
+    let omc = 1.0 - cs;
+    [
+        v[0] * cs + cx * sn + axis[0] * k_dot_v * omc,
+        v[1] * cs + cy * sn + axis[1] * k_dot_v * omc,
+        v[2] * cs + cz * sn + axis[2] * k_dot_v * omc,
+    ]
+}
+
+fn norm3_unit(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if l > 1e-9 { [v[0] / l, v[1] / l, v[2] / l] } else { fallback }
+}
+
+/// Tilt a 2D sketch spline (including `SketchText` and `SketchShape`) in 3D about `origin_3d`
+/// around unit `axis_vec` by `deg` degrees, promoting horizontal bed splines onto a 3D
+/// `SketchPlane` while preserving all text, shape, and curve parameters.
+pub(crate) fn tilt_spline_about(s: &SketchSpline, origin_3d: [f64; 3], axis_vec: [f64; 3], deg: f64) -> SketchSpline {
+    if !deg.is_finite() || deg.abs() < 1e-6 {
+        return s.clone();
+    }
+    let axis = norm3_unit(axis_vec, [1.0, 0.0, 0.0]);
+    let mut promoted = super::transform::promote_horizontal_spline(s);
+    let Some(pl) = promoted.plane else {
+        return promoted;
+    };
+    let rel = [
+        pl.origin[0] - origin_3d[0],
+        pl.origin[1] - origin_3d[1],
+        pl.origin[2] - origin_3d[2],
+    ];
+    let rot_rel = rotate_vec_around_axis(rel, axis, deg);
+    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    let new_origin = [
+        r3(origin_3d[0] + rot_rel[0]),
+        r3(origin_3d[1] + rot_rel[1]),
+        r3(origin_3d[2] + rot_rel[2]),
+    ];
+    let u = norm3_unit(rotate_vec_around_axis(pl.u, axis, deg), pl.u);
+    let n = norm3_unit(rotate_vec_around_axis(pl.normal, axis, deg), pl.normal);
+    let v = norm3_unit(
+        [
+            n[1] * u[2] - n[2] * u[1],
+            n[2] * u[0] - n[0] * u[2],
+            n[0] * u[1] - n[1] * u[0],
+        ],
+        pl.v,
+    );
+    promoted.plane = Some(SketchPlane { origin: new_origin, u, v, normal: n });
+    promoted
+}
+
+/// Effective tilt degrees for an active [`EditKind::Tilt`] change (Shift snaps to 5°).
+pub fn effective_tilt_deg(e: &Change) -> f64 {
+    let raw = e.tilt.deg;
+    let v = if e.shift {
+        (raw / 5.0).round() * 5.0
+    } else {
+        (raw * 10.0).round() / 10.0
+    };
+    if v.abs() < 1e-6 { 0.0 } else { v }
+}
+
+/// Effective in-plane rotation degrees for an active whole-shape [`EditKind::Turn`] change.
+pub fn effective_turn_deg(e: &Change) -> f64 {
+    let (a, b) = (e.from - e.pivot, e.to - e.pivot);
+    let raw_hand = {
+        let (x, y) = (e.per_mm[0], e.per_mm[1]);
+        x.x * y.y - x.y * y.x
+    };
+    let hand = if raw_hand.abs() < 1e-9 { 1.0 } else { raw_hand.signum() };
+    (angle_delta(a, b) * hand).to_degrees()
+}
+
+/// Ray-plane tilt angle (degrees) for tilting about local U (`axis == 0`) or V (`axis == 1`) of `frame`.
+fn sketch_tilt_angle(
+    state: &AppState,
+    rect: Rect,
+    pane: PaneId,
+    pos: DVec2,
+    origin_3d: [f64; 3],
+    frame: [[f64; 3]; 3],
+    axis: u8,
+) -> Option<f64> {
+    let ray = ViewProjector::new(*state.view.camera(pane), rect).ray(pos);
+    let [u, v, n] = frame;
+    if axis == 0 {
+        super::transform::ray_ring_angle(&ray, origin_3d, v, n, u)
+    } else {
+        super::transform::ray_ring_angle(&ray, origin_3d, n, u, v)
+    }
+}
+
+fn plane_origin_and_frame(plane: Option<SketchPlane>, c: [f64; 2], z: f64) -> ([f64; 3], [[f64; 3]; 3]) {
+    let frame = plane.unwrap_or_else(|| SketchPlane::horizontal(z));
+    let origin = match plane {
+        Some(pl) => pl.to_plate(c, z),
+        None => [c[0], c[1], z],
+    };
+    (origin, [frame.u, frame.v, frame.normal])
+}
+
+/// Ray-plane intersection in plate mm against the plane `(origin_3d, normal)`.
+fn ray_plane_3d_mm(
+    state: &AppState,
+    rect: Rect,
+    pane: PaneId,
+    pos: DVec2,
+    origin_3d: [f64; 3],
+    normal: [f64; 3],
+) -> Option<[f64; 3]> {
+    let ray = ViewProjector::new(*state.view.camera(pane), rect).ray(pos);
+    let o = [ray.origin.x as f64 * 1000.0, ray.origin.y as f64 * 1000.0, ray.origin.z as f64 * 1000.0];
+    let d = [ray.dir.x as f64, ray.dir.y as f64, ray.dir.z as f64];
+    let denom = d[0] * normal[0] + d[1] * normal[1] + d[2] * normal[2];
+    if denom.abs() < 0.06 {
+        return None;
+    }
+    let num = (origin_3d[0] - o[0]) * normal[0]
+        + (origin_3d[1] - o[1]) * normal[1]
+        + (origin_3d[2] - o[2]) * normal[2];
+    let t = num / denom;
+    if t <= 0.0 || !t.is_finite() {
+        return None;
+    }
+    Some([o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t])
+}
+
+/// Exact 3D ray-to-axis delta (mm) along unit `axis_dir` through `origin_3d`, falling back cleanly
+/// to screen-projected `per_mm` when looking nearly straight down the axis.
+fn grab_axis_delta_mm(
+    state: &AppState,
+    rect: Rect,
+    pane: PaneId,
+    origin_3d: [f64; 3],
+    axis_dir: [f64; 3],
+    from: DVec2,
+    to: DVec2,
+    per_mm: DVec2,
+) -> f64 {
+    let cam = *state.view.camera(pane);
+    let view = cam.target - cam.eye;
+    let vlen = view.length() as f64;
+    let view_dot = if vlen > 1e-6 {
+        ((view.x as f64 * axis_dir[0] + view.y as f64 * axis_dir[1] + view.z as f64 * axis_dir[2]) / vlen).abs()
+    } else {
+        1.0
+    };
+    if view_dot < 0.92 {
+        if let (Some(a), Some(b)) = (
+            height_on_axis(state, rect, pane, from, origin_3d, axis_dir),
+            height_on_axis(state, rect, pane, to, origin_3d, axis_dir),
+        ) {
+            let delta = b - a;
+            if delta.is_finite() && delta.abs() < 5000.0 {
+                return delta;
+            }
+        }
+    }
+    if per_mm.lengthsquared() < 1e-9 {
+        0.0
+    } else {
+        dot(to - from, per_mm) / per_mm.lengthsquared()
+    }
+}
+
+/// Exact 3D delta expressed in local `frame = [u, v, n]` coordinates when dragging in a constrained
+/// coordinate plane (`Some(normal_axis)`) or in the camera-facing view plane (`None`).
+fn grab_plane_delta_local(
+    state: &AppState,
+    rect: Rect,
+    pane: PaneId,
+    origin_3d: [f64; 3],
+    frame: [[f64; 3]; 3],
+    normal_axis: Option<Axis>,
+    from: DVec2,
+    to: DVec2,
+) -> Option<[f64; 3]> {
+    let normal = match normal_axis {
+        Some(ax) => frame[ax as usize],
+        None => {
+            let fwd = state.view.camera(pane).forward();
+            norm3_unit([fwd.x as f64, fwd.y as f64, fwd.z as f64], [0.0, 0.0, 1.0])
+        }
+    };
+    let p0 = ray_plane_3d_mm(state, rect, pane, from, origin_3d, normal)?;
+    let p1 = ray_plane_3d_mm(state, rect, pane, to, origin_3d, normal)?;
+    let d3 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+    if d3[0].hypot(d3[1]).hypot(d3[2]) > 5000.0 {
+        return None;
+    }
+    let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mut out = [dot3(d3, frame[0]), dot3(d3, frame[1]), dot3(d3, frame[2])];
+    if let Some(ax) = normal_axis {
+        out[ax as usize] = 0.0;
+    }
+    Some(out)
+}
+
 /// The splines as the change under way leaves them (the ones it changes; none without one).
 pub fn changed(state: &AppState, d: &SketchDraft) -> Vec<SketchSpline> {
+    if let Some(te) = &d.text_edit {
+        return vec![text_spline(&te.base, te.current.clone())];
+    }
     if let Some(ag) = &d.grip {
         return find(state, &ag.key)
             .map(|s| {
@@ -6722,13 +7086,16 @@ pub fn changed(state: &AppState, d: &SketchDraft) -> Vec<SketchSpline> {
         let v = e.per_mm[a as usize];
         if v.lengthsquared() < 1e-9 { 0.0 } else { dot(e.to - e.from, v) / v.lengthsquared() }
     };
-    let by = if e.kind == EditKind::Grab {
-        d.grab_by.unwrap_or_else(|| match e.axis {
-            Some(Axis::X) => [along(Axis::X), 0.0, 0.0],
-            Some(Axis::Y) => [0.0, along(Axis::Y), 0.0],
-            Some(Axis::Z) if !e.points => [0.0, 0.0, along(Axis::Z)],
-            Some(Axis::Z) => [0.0; 3],
-            None => [e.to_plane[0] - e.from_plane[0], e.to_plane[1] - e.from_plane[1], 0.0],
+    let is_grab = matches!(e.kind, EditKind::Grab | EditKind::GrabPlane(_));
+    let by = if is_grab {
+        d.grab_by.unwrap_or_else(|| match (e.kind, e.axis) {
+            (EditKind::Grab, Some(Axis::X)) => [along(Axis::X), 0.0, 0.0],
+            (EditKind::Grab, Some(Axis::Y)) => [0.0, along(Axis::Y), 0.0],
+            (EditKind::Grab, Some(Axis::Z)) if !e.points => [0.0, 0.0, along(Axis::Z)],
+            (EditKind::Grab, Some(Axis::Z)) => [0.0; 3],
+            (EditKind::GrabPlane(Axis::X), _) if !e.points => [0.0, along(Axis::Y), along(Axis::Z)],
+            (EditKind::GrabPlane(Axis::Y), _) if !e.points => [along(Axis::X), 0.0, along(Axis::Z)],
+            _ => [e.to_plane[0] - e.from_plane[0], e.to_plane[1] - e.from_plane[1], 0.0],
         })
     } else {
         [0.0; 3]
@@ -6736,20 +7103,21 @@ pub fn changed(state: &AppState, d: &SketchDraft) -> Vec<SketchSpline> {
     // the turn and the scale read the pointer about the pivot on screen; a turn's sense follows
     // how the plate's X and Y lie on screen (seen from below, the other way)
     let (a, b) = (e.from - e.pivot, e.to - e.pivot);
-    let hand = { let (x, y) = (e.per_mm[0], e.per_mm[1]); (x.x * y.y - x.y * y.x).signum() };
+    let raw_hand = { let (x, y) = (e.per_mm[0], e.per_mm[1]); x.x * y.y - x.y * y.x };
+    let hand = if raw_hand.abs() < 1e-9 { 1.0 } else { raw_hand.signum() };
     let turn = angle_delta(a, b) * hand;
     let ratio = if a.length() > 1.0 { b.length() / a.length() } else { 1.0 };
     let scale = match e.axis { Some(Axis::X) => [ratio, 1.0], Some(Axis::Y) => [1.0, ratio], _ => [ratio, ratio] };
     let (sn, cs) = turn.sin_cos();
     let map = |p: [f64; 2]| -> [f64; 2] {
         match e.kind {
-            EditKind::Grab => [p[0] + by[0], p[1] + by[1]],
+            EditKind::Grab | EditKind::GrabPlane(_) => [p[0] + by[0], p[1] + by[1]],
             EditKind::Turn => {
                 let (x, y) = (p[0] - mid[0], p[1] - mid[1]);
                 [mid[0] + x * cs - y * sn, mid[1] + x * sn + y * cs]
             }
             EditKind::Scale => [mid[0] + (p[0] - mid[0]) * scale[0], mid[1] + (p[1] - mid[1]) * scale[1]],
-            EditKind::Tangent { .. } => p,
+            EditKind::Tilt(_) | EditKind::Tangent { .. } => p,
         }
     };
     if e.points {
@@ -6847,7 +7215,7 @@ pub fn changed(state: &AppState, d: &SketchDraft) -> Vec<SketchSpline> {
                             handles[idx][0] = if snapped_turn.abs() < 1e-6 { 0.0 } else { snapped_turn };
                         }
                     }
-                    EditKind::Grab => {}
+                    EditKind::Grab | EditKind::GrabPlane(_) | EditKind::Tilt(_) => {}
                 }
                 let handles = normalize_handles(handles, s.smooth);
                 return vec![SketchSpline { handles, ..s.clone() }];
@@ -6869,10 +7237,38 @@ pub fn changed(state: &AppState, d: &SketchDraft) -> Vec<SketchSpline> {
         let points = s.points.iter().enumerate().map(|(i, p)| if d.picked_points.contains(&i) { map(*p) } else { *p }).collect();
         return vec![SketchSpline { points, ..s.clone() }];
     }
+    if let EditKind::Tilt(axis) = e.kind {
+        let deg = effective_tilt_deg(e);
+        let axis_vec = e.tilt.frame[(axis as usize).min(1)];
+        return d
+            .selected
+            .iter()
+            .filter_map(|k| look(state, d, k))
+            .map(|s| tilt_spline_about(&s, e.tilt.origin, axis_vec, deg))
+            .collect();
+    }
+    let shared_plane = middle(state, d, false).and_then(|(_, _, pl)| pl);
+    let gizmo_frame = shared_plane.unwrap_or_else(|| SketchPlane::horizontal(0.0));
+    let world_d3 = [
+        gizmo_frame.u[0] * by[0] + gizmo_frame.v[0] * by[1] + gizmo_frame.normal[0] * by[2],
+        gizmo_frame.u[1] * by[0] + gizmo_frame.v[1] * by[1] + gizmo_frame.normal[1] * by[2],
+        gizmo_frame.u[2] * by[0] + gizmo_frame.v[2] * by[1] + gizmo_frame.normal[2] * by[2],
+    ];
+    let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     d.selected.iter().filter_map(|k| look(state, d, k)).map(|s| {
+        // When moving a mixed-plane selection, project the 3D displacement into each spline's own frame.
+        let s_by = if is_grab && s.plane != shared_plane {
+            let sf = s.plane.unwrap_or_else(|| SketchPlane::horizontal(0.0));
+            [dot3(world_d3, sf.u), dot3(world_d3, sf.v), dot3(world_d3, sf.normal)]
+        } else {
+            by
+        };
+        let map_s = |p: [f64; 2]| -> [f64; 2] {
+            if is_grab { [p[0] + s_by[0], p[1] + s_by[1]] } else { map(p) }
+        };
         // Design models free of the plate: only Print clamps sketch elevation to Z >= 0.
-        let z = if e.kind == EditKind::Grab {
-            let next = s.z + by[2];
+        let z = if is_grab {
+            let next = s.z + s_by[2];
             if state.modeling() || s.plane.is_some() { next } else { next.max(0.0) }
         } else {
             s.z
@@ -6880,18 +7276,18 @@ pub fn changed(state: &AppState, d: &SketchDraft) -> Vec<SketchSpline> {
         // a text sketch keeps its centre, rotation, and cap size
         if let Some(txt) = &s.text {
             let mut out = txt.clone();
-            out.center = map(txt.center);
+            out.center = map_s(txt.center);
             match e.kind {
                 EditKind::Turn => out.turn = ((txt.turn + turn.to_degrees()) * 1000.0).round() / 1000.0,
                 EditKind::Scale => out.size = (txt.size * ratio).clamp(2.0, 400.0),
-                EditKind::Grab | EditKind::Tangent { .. } => {}
+                EditKind::Grab | EditKind::GrabPlane(_) | EditKind::Tilt(_) | EditKind::Tangent { .. } => {}
             }
             return SketchSpline { z, ..text_spline(&s, out) };
         }
         // a shape keeps its parameters: its middle moves, its turn and its size change
         if let Some(shape) = s.shape {
             let mut out = shape;
-            out.center = map(shape.center);
+            out.center = map_s(shape.center);
             match e.kind {
                 EditKind::Turn => out.turn = shape.turn + turn.to_degrees(),
                 // Scale along the constrained axis (or uniformly) and snap balanced aspect states
@@ -6939,11 +7335,11 @@ pub fn changed(state: &AppState, d: &SketchDraft) -> Vec<SketchSpline> {
                         out.height = shape.height * ratio;
                     }
                 }
-                EditKind::Grab | EditKind::Tangent { .. } => {}
+                EditKind::Grab | EditKind::GrabPlane(_) | EditKind::Tilt(_) | EditKind::Tangent { .. } => {}
             }
             return SketchSpline { z, ..shaped(&s, out) };
         }
-        SketchSpline { points: s.points.iter().map(|p| map(*p)).collect(), z, ..s.clone() }
+        SketchSpline { points: s.points.iter().map(|p| map_s(*p)).collect(), z, ..s.clone() }
     }).collect()
 }
 
@@ -6964,13 +7360,19 @@ pub struct VertexWidget {
 pub struct Widget {
     pub at: DVec2,
     pub arms: [Option<DVec2>; 3],
+    /// Planar 3D move squares perpendicular to X (`[0]` = YZ/VN), Y (`[1]` = XZ/UN), and
+    /// Z (`[2]` = XY/UV) for whole-shape positioning in 3D space (empty in vertex edit mode).
+    pub planes: [Option<[DVec2; 4]>; 3],
     pub ring: Vec<DVec2>,
+    /// Orthogonal 3D tilt rings about local U (`[0]`, red X) and local V (`[1]`, green Y)
+    /// for whole-shape / text rotation in 3D space (empty in vertex edit mode).
+    pub tilt: [Vec<DVec2>; 2],
     pub square: Option<DVec2>,
     pub vertex: Option<VertexWidget>,
 }
 
 pub fn widget(state: &AppState, rect: Rect, pane: PaneId, d: &SketchDraft) -> Option<Widget> {
-    if d.selected.is_empty() || d.change.as_ref().is_some_and(|e| e.started && !e.held) {
+    if d.text_edit.is_some() || d.selected.is_empty() || d.change.as_ref().is_some_and(|e| e.started && !e.held) {
         return None;
     }
     // the picked points' (they stay on their plane: no Z), else the selected splines'; while a
@@ -6978,7 +7380,7 @@ pub fn widget(state: &AppState, rect: Rect, pane: PaneId, d: &SketchDraft) -> Op
     let points = !d.picked_points.is_empty();
     let moved = changed(state, d);
     let (c, z, plane) = match moved.as_slice() {
-        moved if !moved.is_empty() && d.change.as_ref().is_some_and(|e| e.held && e.kind == EditKind::Grab) => {
+        moved if !moved.is_empty() && d.change.as_ref().is_some_and(|e| e.held && matches!(e.kind, EditKind::Grab | EditKind::GrabPlane(_))) => {
             if points {
                 let s = &moved[0];
                 let picked: Vec<[f64; 2]> = d.picked_points.iter().filter_map(|&i| s.points.get(i).copied()).collect();
@@ -6998,15 +7400,64 @@ pub fn widget(state: &AppState, rect: Rect, pane: PaneId, d: &SketchDraft) -> Op
     if points {
         arms[2] = None;
     }
+    let planes = if points {
+        [None; 3]
+    } else {
+        let mk_plane = |a: usize, b: usize, third: usize| -> Option<[DVec2; 4]> {
+            let (ea, eb) = (arms[a]?, arms[b]?);
+            let (mut va, mut vb) = (ea - at, eb - at);
+            let denom = va.length() * vb.length();
+            if denom < 1e-6 || (va.x * vb.y - va.y * vb.x).abs() / denom <= 0.22 {
+                return None;
+            }
+            // If the 3rd positive axis arm cuts through the (+a, +b) quadrant from this camera
+            // angle, mirror the planar square to (-a, -b) (same geometric plane, completely clear).
+            if let Some(ec) = arms[third] {
+                let mid = at + va * 0.45 + vb * 0.45;
+                if to_segment(mid, at + (ec - at) * 0.2, ec) <= REACH * 1.4 {
+                    va = dvec2(-va.x, -va.y);
+                    vb = dvec2(-vb.x, -vb.y);
+                }
+            }
+            Some([
+                at + va * 0.34 + vb * 0.34,
+                at + va * 0.56 + vb * 0.34,
+                at + va * 0.56 + vb * 0.56,
+                at + va * 0.34 + vb * 0.56,
+            ])
+        };
+        [mk_plane(1, 2, 0), mk_plane(0, 2, 1), mk_plane(0, 1, 2)]
+    };
     let mm = (per[0].length() + per[1].length()) * 0.5;
-    if mm < 1e-6 {
-        return Some(Widget { at, arms, ring: Vec::new(), square: None, vertex: None });
+    let mm_iso = per[0].length().max(per[1].length()).max(per[2].length()).max(mm);
+    if mm_iso < 1e-6 {
+        return Some(Widget { at, arms, planes, ring: Vec::new(), tilt: [Vec::new(), Vec::new()], square: None, vertex: None });
     }
-    let r = RING / mm;
+    let r = if points { RING / mm.max(1e-6) } else { RING / mm_iso };
     let ring: Vec<DVec2> = (0..=48).filter_map(|i| {
         let a = i as f64 / 48.0 * std::f64::consts::TAU;
         screen_on(state, rect, pane, plane, [c[0] + r * a.cos(), c[1] + r * a.sin()], z)
     }).collect();
+    let tilt = if points {
+        [Vec::new(), Vec::new()]
+    } else {
+        let (center_3d, [u, v, n]) = plane_origin_and_frame(plane, c, z);
+        let mk_ring = |e1: [f64; 3], e2: [f64; 3]| -> Vec<DVec2> {
+            (0..=48)
+                .filter_map(|i| {
+                    let a = i as f64 / 48.0 * std::f64::consts::TAU;
+                    let (ca, sa) = (r * a.cos(), r * a.sin());
+                    let p3 = [
+                        center_3d[0] + e1[0] * ca + e2[0] * sa,
+                        center_3d[1] + e1[1] * ca + e2[1] * sa,
+                        center_3d[2] + e1[2] * ca + e2[2] * sa,
+                    ];
+                    screen_3d(state, rect, pane, p3)
+                })
+                .collect()
+        };
+        [mk_ring(v, n), mk_ring(n, u)]
+    };
     if points && d.picked_points.len() == 1 {
         let live = if !moved.is_empty() && d.change.as_ref().is_some_and(|e| e.points) {
             moved.first().cloned()
@@ -7042,7 +7493,7 @@ pub fn widget(state: &AppState, rect: Rect, pane: PaneId, d: &SketchDraft) -> Op
                     z,
                 );
                 let vertex = Some(VertexWidget { turn, scale, tangents, ring_tick, scale_track: t0.zip(t1) });
-                return Some(Widget { at, arms, ring, square, vertex });
+                return Some(Widget { at, arms, planes: [None; 3], ring, tilt: [Vec::new(), Vec::new()], square, vertex });
             }
         }
     }
@@ -7050,7 +7501,7 @@ pub fn widget(state: &AppState, rect: Rect, pane: PaneId, d: &SketchDraft) -> Op
     // center of the (+U, +V) axis rectangle stays clear for the extrusion arrow.
     let q = 5.0 * std::f64::consts::FRAC_PI_4;
     let square = screen_on(state, rect, pane, plane, [c[0] + r * q.cos(), c[1] + r * q.sin()], z);
-    Some(Widget { at, arms, ring, square, vertex: None })
+    Some(Widget { at, arms, planes, ring, tilt, square, vertex: None })
 }
 
 fn dot(a: DVec2, b: DVec2) -> f64 {
@@ -7152,8 +7603,34 @@ fn widget_at(w: &Widget, state: &AppState, rect: Rect, pane: PaneId, d: &SketchD
     if (pos - w.at).length() <= REACH * 1.4 {
         return Some((EditKind::Grab, None));
     }
-    if rt && to_polyline(pos, &w.ring) <= REACH * 0.75 {
-        return Some((EditKind::Turn, None));
+    if mv {
+        for (i, axis) in [Axis::X, Axis::Y, Axis::Z].into_iter().enumerate() {
+            if let Some(quad) = w.planes[i] {
+                if inside(&quad, pos) {
+                    return Some((EditKind::GrabPlane(axis), None));
+                }
+            }
+        }
+    }
+    if rt {
+        let mut best: Option<(EditKind, f64)> = None;
+        let reach = REACH * 0.75;
+        let candidates = [
+            (EditKind::Turn, &w.ring),
+            (EditKind::Tilt(0), &w.tilt[0]),
+            (EditKind::Tilt(1), &w.tilt[1]),
+        ];
+        for (kind, pts) in candidates {
+            if pts.len() >= 2 {
+                let d_ring = to_polyline(pos, pts);
+                if d_ring <= reach && best.is_none_or(|(_, bd)| d_ring < bd) {
+                    best = Some((kind, d_ring));
+                }
+            }
+        }
+        if let Some((kind, _)) = best {
+            return Some((kind, None));
+        }
     }
     None
 }
@@ -7455,10 +7932,27 @@ fn spline_at(state: &AppState, rect: Rect, pane: PaneId, pos: DVec2, hit: Option
             }
             continue;
         }
-        let depth = plane_frame_ray_depth(&ray, s.plane, s.z).unwrap_or(f64::MAX);
-        if hit_depth.is_some_and(|hd| hd + 5e-4 < depth) {
-            continue;
+        let plane_depth = plane_frame_ray_depth(&ray, s.plane, s.z);
+        if let Some(depth) = plane_depth {
+            if hit_depth.is_some_and(|hd| hd + 5e-4 < depth) {
+                continue;
+            }
         }
+        let edge_on_visible = |pts_2d: &[[f64; 2]]| -> bool {
+            if plane_depth.is_some() {
+                return true;
+            }
+            let Some(hd) = hit_depth else { return true };
+            pts_2d.iter().any(|&p| {
+                let Some(sc) = screen_on(state, rect, pane, s.plane, p, s.z) else { return false };
+                if (sc - pos).length() > REACH * 2.5 {
+                    return false;
+                }
+                let p3 = sketch_point_3d(s.plane, p, s.z);
+                let d = (vec3((p3[0] * 1e-3) as f32, (p3[1] * 1e-3) as f32, (p3[2] * 1e-3) as f32) - ray.origin).dot(ray.dir) as f64;
+                d > 0.0 && d <= hd + 5e-3
+            })
+        };
         if let Some(txt) = &s.text {
             for r in txt.glyph_regions() {
                 for loop_pts in std::iter::once(&r.outer).chain(&r.holes) {
@@ -7467,15 +7961,16 @@ fn spline_at(state: &AppState, rect: Rect, pane: PaneId, pos: DVec2, hit: Option
                         line.push(first);
                     }
                     let dist = to_polyline(pos, &line);
-                    if dist <= REACH && best.as_ref().is_none_or(|b| dist < b.1) {
+                    if dist <= REACH && best.as_ref().is_none_or(|b| dist < b.1) && edge_on_visible(loop_pts) {
                         best = Some((key(s), dist));
                     }
                 }
             }
         }
-        let line: Vec<DVec2> = curve_with_handles(&s.points, &s.handles, s.smooth, s.closed, PER).into_iter().filter_map(|p| screen_on(state, rect, pane, s.plane, p, s.z)).collect();
+        let curve_2d = curve_with_handles(&s.points, &s.handles, s.smooth, s.closed, PER);
+        let line: Vec<DVec2> = curve_2d.iter().filter_map(|p| screen_on(state, rect, pane, s.plane, *p, s.z)).collect();
         let dist = to_polyline(pos, &line);
-        if dist <= REACH && best.as_ref().is_none_or(|b| dist < b.1) {
+        if dist <= REACH && best.as_ref().is_none_or(|b| dist < b.1) && edge_on_visible(&curve_2d) {
             best = Some((key(s), dist));
         }
     }
@@ -7910,7 +8405,7 @@ pub fn open_selected(cx: &mut Cx, state: &AppState) -> bool {
 /// Which on-canvas handle is under `pos` (in hit-test priority order), for hover highlight,
 /// cursor feedback, and tooltips.
 pub fn hover_at(state: &AppState, rect: Rect, pane: PaneId, pos: DVec2, d: &SketchDraft) -> Option<HoverWidget> {
-    if d.change.is_some() || d.grip.is_some() || d.lift.is_some() {
+    if d.text_edit.is_some() || d.change.is_some() || d.grip.is_some() || d.lift.is_some() {
         return None;
     }
     if let Some(lw) = lathe_wall_knob(state, rect, pane, d) {
@@ -8001,7 +8496,7 @@ pub fn extrude_handle_at(state: &AppState, rect: Rect, pane: PaneId, pos: DVec2)
         return false;
     }
     let d = draft();
-    if d.lift.is_some() || d.grip.is_some() || d.center_press.is_some() || d.offset_op.is_some() || d.bridge_op.is_some() || d.edge_loop_op.is_some() || d.face_inset_op.is_some() {
+    if d.text_edit.is_some() || d.lift.is_some() || d.grip.is_some() || d.center_press.is_some() || d.offset_op.is_some() || d.bridge_op.is_some() || d.edge_loop_op.is_some() || d.face_inset_op.is_some() {
         return true;
     }
     if d.change.is_some() || (active(state) && (!d.points.is_empty() || d.anchor.is_some())) {
@@ -8022,7 +8517,8 @@ pub fn extrude_handle_at(state: &AppState, rect: Rect, pane: PaneId, pos: DVec2)
 /// True while the pointer is hovering or actively dragging any on-canvas sketch or extrusion handle.
 pub fn handle_busy() -> bool {
     session::with(|s| {
-        s.sketch.hover_widget.is_some()
+        s.sketch.text_edit.is_some()
+            || s.sketch.hover_widget.is_some()
             || s.sketch.lift.is_some()
             || s.sketch.grip.is_some()
             || s.sketch.change.is_some()
@@ -8044,7 +8540,7 @@ fn hover_cursor(w: HoverWidget) -> MouseCursor {
         HoverWidget::Twist { .. }
         | HoverWidget::SheetFill { .. }
         | HoverWidget::EndShape { .. }
-        | HoverWidget::Widget { kind: EditKind::Turn | EditKind::Tangent { .. }, vertex: Some(_), .. } => MouseCursor::Hand,
+        | HoverWidget::Widget { kind: EditKind::Turn | EditKind::Tilt(_) | EditKind::Tangent { .. }, .. } => MouseCursor::Hand,
         HoverWidget::ShapeGrip { grip: Grip::Height, .. } => MouseCursor::NsResize,
         HoverWidget::ShapeGrip { .. } | HoverWidget::Vertex { .. } | HoverWidget::Widget { .. } => MouseCursor::Move,
     }
@@ -8059,6 +8555,406 @@ fn nav_uses_secondary_while_sketching(nav: NavScheme) -> bool {
 /// adjust the number of evenly spaced cuts without zooming the camera).
 pub fn owns_scroll(state: &AppState) -> bool {
     editing(state) && session::with(|s| s.sketch.edge_loop_op.is_some())
+}
+
+/// True while inline text-editing mode (entered by double-clicking 2D or 3D text) is active.
+pub fn text_editing() -> bool {
+    session::with(|s| s.sketch.text_edit.is_some())
+}
+
+/// Snapshot of the active inline text-editing session, if any.
+pub fn active_text_edit() -> Option<ActiveTextEdit> {
+    session::with(|s| s.sketch.text_edit.clone())
+}
+
+/// Intersect pointer ray at `pos` with `(plane, z)` in sketch-plane 2D mm.
+pub fn point_on_plane(
+    state: &AppState,
+    rect: Rect,
+    pos: DVec2,
+    plane: Option<SketchPlane>,
+    z: f64,
+    pane: PaneId,
+) -> Option<[f64; 2]> {
+    on_plane_frame(state, rect, pos, plane, z, pane)
+}
+
+/// Active typography sample for the contextual toolbar: active inline edit, selected 2D text
+/// spline(s), selected 3D extruded text part, or the Sketch Text tool draft when active.
+/// Returns `Some((text, is_tool_draft_only))`.
+pub fn contextual_text(state: &AppState) -> Option<(SketchText, bool)> {
+    let d = draft();
+    if let Some(te) = &d.text_edit {
+        return Some((te.current.clone(), false));
+    }
+    if editing(state) {
+        if !d.selected.is_empty() && d.selected.iter().all(|k| find(state, k).is_some_and(|s| s.text.is_some())) {
+            if let Some(t) = d.selected.first().and_then(|k| find(state, k)).and_then(|s| s.text.clone()) {
+                return Some((t, false));
+            }
+        }
+        if let Some((k, true)) = selected_or_active_text_key(state) {
+            if let Some(t) = find(state, &k).and_then(|s| s.text.clone()) {
+                return Some((t, false));
+            }
+        }
+    }
+    if active(state) && d.text_mode {
+        return Some((draft_text_template(&d, [0.0, 0.0], d.text_size), true));
+    }
+    None
+}
+
+fn sync_draft_from_text(s: &mut SketchDraft, t: &SketchText) {
+    s.text_value = t.text.clone();
+    s.text_size = t.size;
+    s.text_mono = t.mono;
+    s.text_font = t.font.clone();
+    s.text_style = t.style.clone();
+    s.text_weight = t.weight;
+    s.text_italic = t.italic;
+    s.text_spacing = t.spacing;
+    s.text_line_height = t.line_height;
+    s.text_align = t.align;
+    s.text_kerning = t.kerning;
+    s.text_uppercase = t.uppercase;
+}
+
+/// Apply a typography mutation from the contextual toolbar to whatever text is active:
+/// - active inline 3D edit (`update_text_edit`),
+/// - selected 2D text spline(s) or selected 3D extruded text (`SketchPreview` if `preview_only`, else `SketchSet`),
+/// - or Sketch Text tool defaults when placing new text.
+pub fn apply_contextual_text(
+    cx: &mut Cx,
+    state: &AppState,
+    preview_only: bool,
+    mut mutate: impl FnMut(&mut SketchText),
+) -> bool {
+    if text_editing() {
+        return update_text_edit(cx, |t| mutate(t));
+    }
+    let d = draft();
+    // 1. Selected 2D text splines
+    let sel_2d: Vec<SketchSpline> = if editing(state)
+        && !d.selected.is_empty()
+        && d.selected.iter().all(|k| find(state, k).is_some_and(|s| s.text.is_some()))
+    {
+        d.selected.iter().filter_map(|k| find(state, k).cloned()).collect()
+    } else {
+        Vec::new()
+    };
+    if !sel_2d.is_empty() {
+        let mut by_inst: Vec<(String, Vec<SketchSpline>)> = Vec::new();
+        let mut first_updated: Option<SketchText> = None;
+        for sp in sel_2d {
+            let Some(mut t) = sp.text.clone() else { continue };
+            mutate(&mut t);
+            t.size = t.size.clamp(1.0, 500.0);
+            t.spacing = t.spacing.clamp(-20.0, 100.0);
+            t.line_height = t.line_height.clamp(0.4, 6.0);
+            if first_updated.is_none() {
+                first_updated = Some(t.clone());
+            }
+            let updated = text_spline(&sp, t);
+            if let Some((_, list)) = by_inst.iter_mut().find(|(i, _)| *i == sp.instance) {
+                list.push(updated);
+            } else {
+                by_inst.push((sp.instance.clone(), vec![updated]));
+            }
+        }
+        if let Some(t) = &first_updated {
+            session::with(|s| sync_draft_from_text(&mut s.sketch, t));
+        }
+        for (instance, splines) in by_inst {
+            if preview_only {
+                cx.action(PartAction::SketchPreview(Some(SketchLive { instance, splines, remake: None })));
+            } else {
+                cx.action(PartAction::SketchSet { instance, splines });
+            }
+        }
+        crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+        return true;
+    }
+    // 2. Selected 3D extruded text object
+    if let Some((k, true)) = selected_or_active_text_key(state) {
+        if let Some(sp) = find(state, &k).cloned() {
+            if let Some(mut t) = sp.text.clone() {
+                mutate(&mut t);
+                t.size = t.size.clamp(1.0, 500.0);
+                t.spacing = t.spacing.clamp(-20.0, 100.0);
+                t.line_height = t.line_height.clamp(0.4, 6.0);
+                session::with(|s| sync_draft_from_text(&mut s.sketch, &t));
+                let updated = text_spline(&sp, t);
+                if preview_only {
+                    cx.action(PartAction::SketchPreview(Some(SketchLive {
+                        instance: sp.instance,
+                        splines: vec![updated],
+                        remake: None,
+                    })));
+                } else {
+                    cx.action(PartAction::SketchSet { instance: sp.instance, splines: vec![updated] });
+                }
+                crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+                return true;
+            }
+        }
+    }
+    // 3. Sketch Text tool creation defaults
+    if active(state) && d.text_mode {
+        session::with(|s| {
+            let mut t = draft_text_template(&s.sketch, [0.0, 0.0], s.sketch.text_size);
+            mutate(&mut t);
+            t.size = t.size.clamp(1.0, 500.0);
+            t.spacing = t.spacing.clamp(-20.0, 100.0);
+            t.line_height = t.line_height.clamp(0.4, 6.0);
+            sync_draft_from_text(&mut s.sketch, &t);
+        });
+        crate::ui::redraw(cx, &[ids!(tool_overlay)]);
+        return true;
+    }
+    false
+}
+
+/// The underlying `SketchText` spline for an extruded 3D text `PlatePart`, if `part` is one.
+pub fn text_spline_of_part<'a>(state: &'a AppState, part: &PlatePart) -> Option<&'a SketchSpline> {
+    let (instance, _, SketchMake::Extrude { of, .. }) = super::transform::sketch_solid(state, part)? else {
+        return None;
+    };
+    state
+        .plate
+        .sketches
+        .iter()
+        .find(|s| s.instance == instance && s.name == of && s.text.is_some())
+}
+
+/// If the current 2D sketch selection or active 3D part selection is a single text object,
+/// return `(key, from_3d)`.
+pub fn selected_or_active_text_key(state: &AppState) -> Option<(Key, bool)> {
+    if !editing(state) {
+        return None;
+    }
+    let d = draft();
+    if d.selected.len() == 1 {
+        let k = &d.selected[0];
+        if find(state, k).is_some_and(|s| s.text.is_some()) {
+            return Some((k.clone(), false));
+        }
+    }
+    let part = state
+        .scene_state
+        .selection
+        .active
+        .and_then(|el| state.plate.part_of(el))
+        .and_then(|i| state.plate.parts.get(i))?;
+    let sp = text_spline_of_part(state, part)?;
+    Some((key(sp), true))
+}
+
+/// Resolve the text spline `(key, from_3d)` under a primary double-click at `pos` / `hit`.
+fn text_at_double_click(
+    state: &AppState,
+    rect: Rect,
+    pane: PaneId,
+    pos: DVec2,
+    hit: Option<RayHit>,
+    d: &SketchDraft,
+) -> Option<(Key, bool)> {
+    if !editing(state) {
+        return None;
+    }
+    if let Some(h) = hit {
+        if let Some(part) = state.plate.part_of(h.element).and_then(|i| state.plate.parts.get(i)) {
+            if let Some(sp) = text_spline_of_part(state, part) {
+                return Some((key(sp), true));
+            }
+        }
+    }
+    if let Some(k) = spline_at(state, rect, pane, pos, hit).or_else(|| fill_at(state, rect, pane, pos, hit)) {
+        if find(state, &k).is_some_and(|s| s.text.is_some()) {
+            return Some((k, false));
+        }
+    }
+    if d.selected.len() == 1 {
+        let k = &d.selected[0];
+        if find(state, k).is_some_and(|s| s.text.is_some()) {
+            if let Some(w) = widget(state, rect, pane, d) {
+                if (pos - w.at).length() <= REACH * 1.6 {
+                    return Some((k.clone(), false));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// True when a primary double-click at `(pos, hit)` hits a 2D or 3D text object (so the camera
+/// navigator skips recentering and lets text editing take the gesture).
+pub fn double_click_targets_text(
+    state: &AppState,
+    rect: Rect,
+    pane: PaneId,
+    pos: DVec2,
+    hit: Option<RayHit>,
+) -> bool {
+    if !editing(state) || active(state) {
+        return false;
+    }
+    let d = draft();
+    text_at_double_click(state, rect, pane, pos, hit, &d).is_some()
+}
+
+/// Enter inline text-editing mode for text spline `key` (2D sketch text or 3D extruded text).
+pub fn begin_text_edit(cx: &mut Cx, state: &AppState, key: Key, pane: PaneId, from_3d: bool) -> bool {
+    if !editing(state) || state.slice_blocks_edits() {
+        return false;
+    }
+    let Some(base) = find(state, &key).cloned() else {
+        return false;
+    };
+    let Some(txt) = base.text.clone() else {
+        return false;
+    };
+    session::with(|s| {
+        s.sketch.change = None;
+        s.sketch.center_press = None;
+        s.sketch.lift = None;
+        s.sketch.grip = None;
+        s.sketch.hover_widget = None;
+        s.sketch.grab_by = None;
+        s.sketch.snapped = None;
+        s.sketch.dim_entry = None;
+        sync_draft_from_text(&mut s.sketch, &txt);
+        s.sketch.sketch = Some(key.0.clone());
+        s.sketch.selected_regions.clear();
+        s.sketch.selected_segments.clear();
+        s.sketch.selected_end = None;
+        s.sketch.picked = None;
+        s.sketch.picked_points.clear();
+        if from_3d {
+            s.sketch.selected.clear();
+            s.sketch.fills.clear();
+        } else {
+            s.sketch.selected = vec![key.clone()];
+            s.sketch.fills = vec![key.clone()];
+        }
+        let text_len = txt.text.len();
+        s.sketch.text_edit = Some(ActiveTextEdit {
+            key: key.clone(),
+            base,
+            current: txt,
+            pane,
+            cursor: text_len,
+            anchor: 0,
+            desired_x: None,
+            dragging: false,
+            is_new: false,
+            from_3d,
+            blink_epoch: Cx::time_now(),
+            undo_stack: Vec::new(),
+        });
+    });
+    cx.set_key_focus(Area::Empty);
+    super::sync_creation_ime(cx);
+    if !from_3d {
+        cx.action(ShellAction::SelectSet(Vec::new()));
+    } else if state.picks.sequential || super::picks::active(state) {
+        cx.action(crate::ui::stage::StageAction::Gizmo(GizmoMode::Off));
+    }
+    crate::ui::redraw(
+        cx,
+        &[ids!(tool_overlay), ids!(tab_viewport), ids!(part_gizmo), ids!(ai_prompt)],
+    );
+    true
+}
+
+/// Apply a live edit (`text`, font, cut, `size`, tracking, line height, alignment, etc.)
+/// to the active inline text-editing session.
+pub fn update_text_edit(cx: &mut Cx, mutate: impl FnOnce(&mut SketchText)) -> bool {
+    let updated = session::with(|s| {
+        let Some(te) = &mut s.sketch.text_edit else { return None };
+        mutate(&mut te.current);
+        te.current.size = te.current.size.clamp(1.0, 500.0);
+        te.current.spacing = te.current.spacing.clamp(-20.0, 100.0);
+        te.current.line_height = te.current.line_height.clamp(0.4, 6.0);
+        let len = te.current.text.len();
+        te.cursor = te.cursor.min(len);
+        te.anchor = te.anchor.min(len);
+        te.blink_epoch = Cx::time_now();
+        let cur_snap = te.current.clone();
+        let out = (te.key.0.clone(), te.current.text.trim().is_empty(), text_spline(&te.base, cur_snap.clone()));
+        sync_draft_from_text(&mut s.sketch, &cur_snap);
+        Some(out)
+    });
+    let Some((instance, empty, spline)) = updated else {
+        return false;
+    };
+    if !empty {
+        cx.action(PartAction::SketchPreview(Some(SketchLive {
+            instance,
+            splines: vec![spline],
+            remake: None,
+        })));
+    }
+    crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+    true
+}
+
+/// Commit (`apply == true`) or cancel (`apply == false`) the active inline text-editing session.
+pub fn finish_text_edit(cx: &mut Cx, apply: bool) -> bool {
+    let taken = session::with(|s| s.sketch.text_edit.take());
+    let Some(te) = taken else {
+        return false;
+    };
+    super::sync_creation_ime(cx);
+    let changed_text = te.base.text.as_ref() != Some(&te.current);
+    if apply && !te.current.text.trim().is_empty() && changed_text {
+        let updated = text_spline(&te.base, te.current);
+        cx.action(PartAction::SketchSet {
+            instance: te.key.0,
+            splines: vec![updated],
+        });
+    } else {
+        cx.action(PartAction::SketchPreview(None));
+    }
+    crate::ui::redraw(
+        cx,
+        &[ids!(tool_overlay), ids!(tab_viewport), ids!(part_gizmo), ids!(ai_prompt)],
+    );
+    true
+}
+
+/// Screen bounding box `(lo, hi)` of the active inline text-editing target (2D glyph box or 3D extrusion box).
+pub fn text_edit_screen_bounds(state: &AppState, rect: Rect, pane: PaneId) -> Option<(DVec2, DVec2)> {
+    let te = active_text_edit()?;
+    let live = text_spline(&te.base, te.current);
+    let extrude_h = if te.from_3d {
+        state
+            .plate
+            .sketch_solids
+            .iter()
+            .find_map(|(inst, _, make)| match make {
+                SketchMake::Extrude { of, height, .. } if *inst == te.key.0 && *of == te.key.1 => Some(*height),
+                _ => None,
+            })
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let mut lo = dvec2(f64::MAX, f64::MAX);
+    let mut hi = dvec2(f64::MIN, f64::MIN);
+    let mut any = false;
+    for &p in &live.points {
+        for z_off in [0.0, extrude_h] {
+            if let Some(s) = screen_on(state, rect, pane, live.plane, p, live.z + z_off) {
+                lo.x = lo.x.min(s.x);
+                lo.y = lo.y.min(s.y);
+                hi.x = hi.x.max(s.x);
+                hi.y = hi.y.max(s.y);
+                any = true;
+            }
+        }
+    }
+    any.then_some((lo, hi))
 }
 
 /// Whether the press is the splines' (the navigator leaves it to [`handle`]): a change under
@@ -8124,6 +9020,15 @@ pub fn owns_input(state: &AppState, input: &ViewportInput, pane: PaneId) -> bool
             _ => false,
         };
     }
+    if let Some(te) = &d.text_edit {
+        if te.pane == pane {
+            return match input.kind {
+                ViewportInputKind::PointerDown { button: PointerButton::Primary, .. } => true,
+                ViewportInputKind::PointerMove { .. } | ViewportInputKind::PointerUp { button: PointerButton::Primary, .. } => te.dragging,
+                _ => false,
+            };
+        }
+    }
     if d.face_inset_op.is_some() {
         return matches!(
             input.kind,
@@ -8133,7 +9038,12 @@ pub fn owns_input(state: &AppState, input: &ViewportInput, pane: PaneId) -> bool
         );
     }
     match input.kind {
-        ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, mods, .. } => {
+        ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, mods, tap_count } => {
+            if !active(state) && tap_count >= 2 && !mods.shift && !mods.control && !mods.logo && !mods.alt
+                && text_at_double_click(state, input.rect, pane, pos, input.hit, &d).is_some()
+            {
+                return true;
+            }
             let arr = arrangement(state);
             d.change.is_some()
                 || d.dim_entry.as_ref().is_some_and(|e| matches!(e.mode, SketchDimMode::WallParams { .. }))
@@ -8180,7 +9090,8 @@ pub fn lift_or_grip_active() -> bool {
 pub fn cancel_active_edit(cx: &mut Cx) -> bool {
     let had = session::with(|s| {
         let wall_dim = matches!(s.sketch.dim_entry, Some(SketchDimEntry { mode: SketchDimMode::WallParams { .. }, .. }));
-        let had = s.sketch.lift.is_some()
+        let had = s.sketch.text_edit.is_some()
+            || s.sketch.lift.is_some()
             || s.sketch.grip.is_some()
             || s.sketch.offset_op.is_some()
             || s.sketch.bridge_op.is_some()
@@ -8191,6 +9102,7 @@ pub fn cancel_active_edit(cx: &mut Cx) -> bool {
             || s.sketch.project_pick
             || s.sketch.slice_pick
             || wall_dim;
+        s.sketch.text_edit = None;
         s.sketch.lift = None;
         s.sketch.center_press = None;
         s.sketch.grip = None;
@@ -8235,6 +9147,7 @@ pub fn modal(cx: &mut Cx, state: &AppState, kind: EditKind) -> bool {
             kind, points, held: false, axis: None, started: false, from: DVec2::default(), to: DVec2::default(),
             pivot: DVec2::default(), from_plane: [0.0; 2], to_plane: [0.0; 2], per_mm: [DVec2::default(); 3], base,
             shift: false,
+            tilt: TiltState::default(),
         });
     });
     true
@@ -8242,16 +9155,145 @@ pub fn modal(cx: &mut Cx, state: &AppState, kind: EditKind) -> bool {
 
 /// Shift Z during a change after the pointer: free over its plane again.
 pub fn free_axis(cx: &mut Cx) {
-    edit(cx, |d| if let Some(e) = &mut d.change { e.axis = None; });
+    edit(cx, |d| {
+        if let Some(e) = &mut d.change {
+            if matches!(e.kind, EditKind::GrabPlane(_)) {
+                e.kind = EditKind::Grab;
+            }
+            e.axis = None;
+        }
+    });
 }
 
-/// X, Y or Z during a change after the pointer: it keeps to that axis (again: free).
+/// X, Y or Z during a change after the pointer: keeps Move/Scale to that axis, or switches
+/// whole-shape Rotate between Tilt X, Tilt Y, and in-plane Turn Z.
 pub fn axis_key(cx: &mut Cx, axis: Axis) -> bool {
     if !changing() {
         return false;
     }
-    edit(cx, |d| if let Some(e) = &mut d.change { e.axis = if e.axis == Some(axis) { None } else { Some(axis) }; });
+    edit(cx, |d| {
+        if let Some(e) = &mut d.change {
+            if !e.points && matches!(e.kind, EditKind::Turn | EditKind::Tilt(_)) {
+                let next = match axis {
+                    Axis::X => if e.kind == EditKind::Tilt(0) { EditKind::Turn } else { EditKind::Tilt(0) },
+                    Axis::Y => if e.kind == EditKind::Tilt(1) { EditKind::Turn } else { EditKind::Tilt(1) },
+                    Axis::Z => EditKind::Turn,
+                };
+                e.kind = next;
+                e.axis = None;
+                e.from = e.to;
+                e.tilt.prev = None;
+                e.tilt.deg = 0.0;
+            } else if !e.points && matches!(e.kind, EditKind::Grab | EditKind::GrabPlane(_)) {
+                if matches!(e.kind, EditKind::GrabPlane(_)) {
+                    e.kind = EditKind::Grab;
+                    e.axis = Some(axis);
+                } else {
+                    e.axis = if e.axis == Some(axis) { None } else { Some(axis) };
+                }
+            } else {
+                e.axis = if e.axis == Some(axis) { None } else { Some(axis) };
+            }
+        }
+    });
     true
+}
+
+/// Shift+X, Shift+Y, or Shift+Z during a change after the pointer: constrains whole-shape Move
+/// to the plane perpendicular to `axis` (YZ, XZ, or XY), or keeps vertex Move in its 2D plane.
+pub fn plane_key(cx: &mut Cx, axis: Axis) -> bool {
+    if !changing() {
+        return false;
+    }
+    edit(cx, |d| {
+        if let Some(e) = &mut d.change {
+            if !e.points && matches!(e.kind, EditKind::Grab | EditKind::GrabPlane(_)) {
+                e.kind = if e.kind == EditKind::GrabPlane(axis) {
+                    EditKind::Grab
+                } else {
+                    EditKind::GrabPlane(axis)
+                };
+                e.axis = None;
+            } else if e.points && e.kind == EditKind::Grab {
+                match axis {
+                    Axis::X => e.axis = if e.axis == Some(Axis::Y) { None } else { Some(Axis::Y) },
+                    Axis::Y => e.axis = if e.axis == Some(Axis::X) { None } else { Some(Axis::X) },
+                    Axis::Z => e.axis = None,
+                }
+            }
+        }
+    });
+    true
+}
+
+/// Live 3D axis guide line and readout for an active sketch gizmo drag or modal `G`/`R`/`S` edit.
+pub fn active_transform_hud(state: &AppState, rect: Rect, pane: PaneId, d: &SketchDraft) -> Option<TransformHud> {
+    let e = d.change.as_ref().filter(|e| e.started)?;
+    if e.points && d.picked_points.len() == 1 && matches!(e.kind, EditKind::Turn | EditKind::Scale | EditKind::Tangent { .. }) {
+        return None;
+    }
+    let (mid, z, pl) = middle(state, d, e.points)?;
+    let (origin_3d, frame) = plane_origin_and_frame(pl, mid, z);
+    let guide_for = |ax: usize| -> Option<(DVec2, DVec2, usize)> {
+        let dir = frame[ax];
+        let a = screen_3d(state, rect, pane, [origin_3d[0] - dir[0] * 120.0, origin_3d[1] - dir[1] * 120.0, origin_3d[2] - dir[2] * 120.0])?;
+        let b = screen_3d(state, rect, pane, [origin_3d[0] + dir[0] * 120.0, origin_3d[1] + dir[1] * 120.0, origin_3d[2] + dir[2] * 120.0])?;
+        Some((a, b, ax))
+    };
+    let anchor = e.to + dvec2(14.0, -10.0);
+    match e.kind {
+        EditKind::Grab | EditKind::GrabPlane(_) => {
+            let delta = d.grab_by.unwrap_or([e.to_plane[0] - e.from_plane[0], e.to_plane[1] - e.from_plane[1], 0.0]);
+            let (guide, label, color_idx) = match (e.kind, e.axis) {
+                (EditKind::Grab, Some(Axis::X)) => (guide_for(0), format!("X {:+.1} mm", delta[0]), Some(0)),
+                (EditKind::Grab, Some(Axis::Y)) => (guide_for(1), format!("Y {:+.1} mm", delta[1]), Some(1)),
+                (EditKind::Grab, Some(Axis::Z)) => (guide_for(2), format!("Z {:+.1} mm", delta[2]), Some(2)),
+                (EditKind::GrabPlane(Axis::X), _) => (None, format!("YZ {:+.1}, {:+.1} mm", delta[1], delta[2]), Some(0)),
+                (EditKind::GrabPlane(Axis::Y), _) => (None, format!("XZ {:+.1}, {:+.1} mm", delta[0], delta[2]), Some(1)),
+                (EditKind::GrabPlane(Axis::Z), _) => (None, format!("XY {:+.1}, {:+.1} mm", delta[0], delta[1]), Some(2)),
+                _ => {
+                    let lbl = if delta[2].abs() > 0.05 {
+                        format!("Move {:+.1}, {:+.1}, {:+.1} mm", delta[0], delta[1], delta[2])
+                    } else {
+                        format!("Move {:+.1}, {:+.1} mm", delta[0], delta[1])
+                    };
+                    (None, lbl, None)
+                }
+            };
+            Some(TransformHud { axis_guide: guide, label, anchor, color_idx })
+        }
+        EditKind::Turn => {
+            let deg = effective_turn_deg(e);
+            let label = if e.held {
+                format!("Z {deg:+.1}°")
+            } else {
+                format!("Rotate Z {deg:+.1}°  (X/Y/Z axis)")
+            };
+            Some(TransformHud { axis_guide: (!e.held).then(|| guide_for(2)).flatten(), label, anchor, color_idx: Some(2) })
+        }
+        EditKind::Tilt(a) => {
+            let deg = effective_tilt_deg(e);
+            let idx = (a as usize).min(1);
+            let ax = if idx == 0 { "X" } else { "Y" };
+            let label = if e.held {
+                format!("{ax} {deg:+.1}°")
+            } else {
+                format!("Rotate {ax} {deg:+.1}°  (X/Y/Z axis)")
+            };
+            Some(TransformHud { axis_guide: (!e.held).then(|| guide_for(idx)).flatten(), label, anchor, color_idx: Some(idx) })
+        }
+        EditKind::Scale => {
+            let (a, b) = (e.from - e.pivot, e.to - e.pivot);
+            let ratio = if a.length() > 1.0 { b.length() / a.length() } else { 1.0 };
+            let (guide, label, color_idx) = match e.axis {
+                Some(Axis::X) => (guide_for(0), format!("Scale X {ratio:.2}×"), Some(0)),
+                Some(Axis::Y) => (guide_for(1), format!("Scale Y {ratio:.2}×"), Some(1)),
+                _ => (None, format!("Scale {ratio:.2}×"), None),
+            };
+            Some(TransformHud { axis_guide: guide, label, anchor, color_idx })
+        }
+        EditKind::Tangent { .. } => None,
+    }
 }
 
 /// The splines as the change under way leaves them, shown live with their solids (the app
@@ -8321,17 +9363,19 @@ pub fn finish(cx: &mut Cx, state: &AppState, apply: bool) {
                                 })
                             } else {
                                 match e.kind {
-                                    EditKind::Grab => {
-                                        let delta = d.grab_by.unwrap_or_else(|| match e.axis {
-                                            Some(Axis::X) => [along(Axis::X), 0.0, 0.0],
-                                            Some(Axis::Y) => [0.0, along(Axis::Y), 0.0],
-                                            Some(Axis::Z) if !e.points => [0.0, 0.0, along(Axis::Z)],
-                                            Some(Axis::Z) => [0.0; 3],
-                                            None => [e.to_plane[0] - e.from_plane[0], e.to_plane[1] - e.from_plane[1], 0.0],
+                                    EditKind::Grab | EditKind::GrabPlane(_) => {
+                                        let delta = d.grab_by.unwrap_or_else(|| match (e.kind, e.axis) {
+                                            (EditKind::Grab, Some(Axis::X)) => [along(Axis::X), 0.0, 0.0],
+                                            (EditKind::Grab, Some(Axis::Y)) => [0.0, along(Axis::Y), 0.0],
+                                            (EditKind::Grab, Some(Axis::Z)) if !e.points => [0.0, 0.0, along(Axis::Z)],
+                                            (EditKind::Grab, Some(Axis::Z)) => [0.0; 3],
+                                            (EditKind::GrabPlane(Axis::X), _) if !e.points => [0.0, along(Axis::Y), along(Axis::Z)],
+                                            (EditKind::GrabPlane(Axis::Y), _) if !e.points => [along(Axis::X), 0.0, along(Axis::Z)],
+                                            _ => [e.to_plane[0] - e.from_plane[0], e.to_plane[1] - e.from_plane[1], 0.0],
                                         });
-                                        let axis_focus = match e.axis {
-                                            Some(Axis::Y) => 1,
-                                            Some(Axis::Z) if !e.points => 2,
+                                        let axis_focus = match (e.kind, e.axis) {
+                                            (EditKind::Grab, Some(Axis::Y)) | (EditKind::GrabPlane(Axis::X), _) => 1,
+                                            (EditKind::Grab, Some(Axis::Z)) if !e.points => 2,
                                             _ => 0,
                                         };
                                         Some(crate::tools::post_op::SketchDirectOp::Move {
@@ -8341,6 +9385,12 @@ pub fn finish(cx: &mut Cx, state: &AppState, apply: bool) {
                                         })
                                     }
                                     EditKind::Turn => Some(crate::tools::post_op::SketchDirectOp::Rotate { deg: turn_deg }),
+                                    EditKind::Tilt(axis) => Some(crate::tools::post_op::SketchDirectOp::Tilt {
+                                        axis,
+                                        deg: effective_tilt_deg(e),
+                                        origin_3d: e.tilt.origin,
+                                        axis_vec: e.tilt.frame[(axis as usize).min(1)],
+                                    }),
                                     EditKind::Scale => {
                                         let factor = match e.axis {
                                             Some(Axis::X) => [ratio, 1.0],
@@ -8365,9 +9415,13 @@ pub fn finish(cx: &mut Cx, state: &AppState, apply: bool) {
                                 } else {
                                     mid
                                 };
-                                let anchor_mm = match pl {
-                                    Some(p) => p.to_plate(anchor_2d, z),
-                                    None => [anchor_2d[0], anchor_2d[1], z],
+                                let anchor_mm = if matches!(e.kind, EditKind::Tilt(_)) {
+                                    e.tilt.origin
+                                } else {
+                                    match pl {
+                                        Some(p) => p.to_plate(anchor_2d, z),
+                                        None => [anchor_2d[0], anchor_2d[1], z],
+                                    }
                                 };
                                 crate::tools::post_op::stage_gesture(crate::tools::post_op::GestureHint::SketchDirectEdit {
                                     instance: inst.clone(),
@@ -8849,6 +9903,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                         per_mm: cp.per,
                         base: cp.base,
                         shift: mods.shift,
+                        tilt: TiltState::default(),
                     };
                     edit(cx, |d| {
                         d.center_press = None;
@@ -8886,66 +9941,105 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
     if let Some(e) = d.change.clone() {
         match input.kind {
             ViewportInputKind::PointerMove { pos, mods, .. } => {
-                let (_, z, pl) = middle(state, &d, e.points).unwrap_or(([0.0; 2], 0.0, None));
-                let mut plane = on_plane_frame(state, input.rect, pos, pl, z, pane).unwrap_or(e.to_plane);
+                let (mid_c, z, pl) = middle(state, &d, e.points).unwrap_or(([0.0; 2], 0.0, None));
+                let (origin_3d, frame) = plane_origin_and_frame(pl, mid_c, z);
+                let hit_plane = on_plane_frame(state, input.rect, pos, pl, z, pane);
+                let mut plane = hit_plane.unwrap_or(e.to_plane);
                 let mut grab_by: Option<[f64; 3]> = None;
                 let mut snapped = None;
                 let mut hover_close = false;
-                if e.started && e.kind == EditKind::Grab {
+                if e.started && matches!(e.kind, EditKind::Grab | EditKind::GrabPlane(_)) {
                     let allow_snap = snap_enabled(&d, mods.shift);
                     let along = |a: Axis| {
-                        let v = e.per_mm[a as usize];
-                        if v.lengthsquared() < 1e-9 { 0.0 } else { dot(pos - e.from, v) / v.lengthsquared() }
+                        let idx = a as usize;
+                        grab_axis_delta_mm(state, input.rect, pane, origin_3d, frame[idx], e.from, pos, e.per_mm[idx])
                     };
+                    let snap_z_delta = |dz_raw: f64, snapped_out: &mut Option<Snapped>| -> f64 {
+                        if !allow_snap {
+                            return dz_raw;
+                        }
+                        let base_z = e.base.first().map_or(z, |s| s.z);
+                        let want_z = base_z + dz_raw;
+                        let per_z = e.per_mm[2].length().max(1e-6);
+                        let crossing_zero = base_z.abs() > 1e-4 && base_z * want_z <= 0.0;
+                        let zero_reach = if crossing_zero { SNAP_AXIS_CROSS } else { SNAP_AXIS };
+                        if want_z.abs() * per_z <= zero_reach {
+                            *snapped_out = Some(Snapped {
+                                at: mid_c,
+                                z: 0.0,
+                                plane: pl,
+                                what: if pl.is_some() { "Plane" } else { "Bed (Z = 0)" },
+                                kind: SnapKind::AxisZ,
+                                guide: None,
+                            });
+                            return -base_z;
+                        }
+                        let mut best_z: Option<(f64, f64)> = None;
+                        for s in &state.plate.sketches {
+                            if d.selected.iter().any(|k| k.0 == s.instance && k.1 == s.name) || s.plane != pl {
+                                continue;
+                            }
+                            let px = (s.z - want_z).abs() * per_z;
+                            if px <= SNAP && best_z.is_none_or(|b| px < b.1) {
+                                best_z = Some((s.z, px));
+                            }
+                        }
+                        if let Some((tz, _)) = best_z {
+                            *snapped_out = Some(Snapped {
+                                at: mid_c,
+                                z: tz,
+                                plane: pl,
+                                what: "Align Z",
+                                kind: SnapKind::AxisZ,
+                                guide: None,
+                            });
+                            tz - base_z
+                        } else {
+                            want_z.round() - base_z
+                        }
+                    };
+                    let edge_on_free = !e.points
+                        && e.kind == EditKind::Grab
+                        && e.axis.is_none()
+                        && {
+                            let fwd = state.view.camera(pane).forward();
+                            let view_dot_n = (fwd.x as f64 * frame[2][0] + fwd.y as f64 * frame[2][1] + fwd.z as f64 * frame[2][2]).abs();
+                            view_dot_n < 0.25 || hit_plane.is_none()
+                        };
+                    if edge_on_free {
+                        let mut dloc = grab_plane_delta_local(state, input.rect, pane, origin_3d, frame, None, e.from, pos)
+                            .unwrap_or([along(Axis::X), along(Axis::Y), along(Axis::Z)]);
+                        if allow_snap {
+                            dloc[0] = (mid_c[0] + dloc[0]).round() - mid_c[0];
+                            dloc[1] = (mid_c[1] + dloc[1]).round() - mid_c[1];
+                            dloc[2] = snap_z_delta(dloc[2], &mut snapped);
+                        }
+                        plane = [e.from_plane[0] + dloc[0], e.from_plane[1] + dloc[1]];
+                        grab_by = Some(dloc);
+                    } else if let EditKind::GrabPlane(norm_ax @ (Axis::X | Axis::Y)) = e.kind {
+                        if !e.points {
+                            let mut dloc = grab_plane_delta_local(state, input.rect, pane, origin_3d, frame, Some(norm_ax), e.from, pos)
+                                .unwrap_or_else(|| match norm_ax {
+                                    Axis::X => [0.0, along(Axis::Y), along(Axis::Z)],
+                                    Axis::Y => [along(Axis::X), 0.0, along(Axis::Z)],
+                                    Axis::Z => unreachable!(),
+                                });
+                            if allow_snap {
+                                if norm_ax != Axis::X {
+                                    dloc[0] = (mid_c[0] + dloc[0]).round() - mid_c[0];
+                                }
+                                if norm_ax != Axis::Y {
+                                    dloc[1] = (mid_c[1] + dloc[1]).round() - mid_c[1];
+                                }
+                                dloc[2] = snap_z_delta(dloc[2], &mut snapped);
+                            }
+                            plane = [e.from_plane[0] + dloc[0], e.from_plane[1] + dloc[1]];
+                            grab_by = Some(dloc);
+                        }
+                    } else {
                     match e.axis {
                         Some(Axis::Z) if !e.points => {
-                            let mut dz = along(Axis::Z);
-                            if allow_snap {
-                                let base_z = e.base.first().map_or(z, |s| s.z);
-                                let want_z = base_z + dz;
-                                let per_z = e.per_mm[2].length().max(1e-6);
-                                let crossing_zero = base_z.abs() > 1e-4 && base_z * want_z <= 0.0;
-                                let zero_reach = if crossing_zero { SNAP_AXIS_CROSS } else { SNAP_AXIS };
-                                if want_z.abs() * per_z <= zero_reach {
-                                    dz = -base_z;
-                                    if let Some((mid, _, pl)) = middle(state, &d, false) {
-                                        snapped = Some(Snapped {
-                                            at: mid,
-                                            z: 0.0,
-                                            plane: pl,
-                                            what: if pl.is_some() { "Plane" } else { "Bed (Z = 0)" },
-                                            kind: SnapKind::AxisZ,
-                                            guide: None,
-                                        });
-                                    }
-                                } else {
-                                    let mut best_z: Option<(f64, f64)> = None;
-                                    for s in &state.plate.sketches {
-                                        if d.selected.iter().any(|k| k.0 == s.instance && k.1 == s.name) || s.plane != pl {
-                                            continue;
-                                        }
-                                        let px = (s.z - want_z).abs() * per_z;
-                                        if px <= SNAP && best_z.is_none_or(|b| px < b.1) {
-                                            best_z = Some((s.z, px));
-                                        }
-                                    }
-                                    if let Some((tz, _)) = best_z {
-                                        dz = tz - base_z;
-                                        if let Some((mid, _, pl)) = middle(state, &d, false) {
-                                            snapped = Some(Snapped {
-                                                at: mid,
-                                                z: tz,
-                                                plane: pl,
-                                                what: "Align Z",
-                                                kind: SnapKind::AxisZ,
-                                                guide: None,
-                                            });
-                                        }
-                                    } else {
-                                        dz = want_z.round() - base_z;
-                                    }
-                                }
-                            }
+                            let dz = snap_z_delta(along(Axis::Z), &mut snapped);
                             grab_by = Some([0.0, 0.0, dz]);
                         }
                         Some(Axis::Z) => {
@@ -9069,6 +10163,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                             }
                         }
                     }
+                    }
                 }
                 session::with(|s| {
                     s.sketch.snapped = snapped;
@@ -9077,23 +10172,59 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                 });
                 let start = (!e.started).then(|| {
                     let (c, z, pl) = middle(state, &d, e.points).unwrap_or(([0.0; 2], 0.0, None));
-                    (screen_on(state, input.rect, pane, pl, c, z).unwrap_or(pos), per_mm_on(state, input.rect, pane, pl, c, z).unwrap_or([DVec2::default(); 3]))
+                    let (origin_3d, frame) = plane_origin_and_frame(pl, c, z);
+                    (
+                        screen_on(state, input.rect, pane, pl, c, z).unwrap_or(pos),
+                        per_mm_on(state, input.rect, pane, pl, c, z).unwrap_or([DVec2::default(); 3]),
+                        origin_3d,
+                        frame,
+                    )
                 });
+                let tilt_update = match e.kind {
+                    EditKind::Tilt(a) => {
+                        let (origin_3d, frame, prev_opt, prev_deg, prev_to, per_mm) = if let Some((_, per, o3, fr)) = start {
+                            (o3, fr, None, 0.0, pos, per)
+                        } else {
+                            (e.tilt.origin, e.tilt.frame, e.tilt.prev, e.tilt.deg, e.to, e.per_mm)
+                        };
+                        let ang = sketch_tilt_angle(state, input.rect, pane, pos, origin_3d, frame, a);
+                        let (next_prev, next_deg) = if let Some(ang) = ang {
+                            let d_deg = prev_opt.map_or(0.0, |prev| super::transform::angle_delta_deg(prev, ang));
+                            (Some(ang), prev_deg + d_deg)
+                        } else {
+                            // Edge-on view fallback: project screen delta onto the longer in-plane drag direction.
+                            let alt = if a == 0 {
+                                if per_mm[1].length() >= per_mm[2].length() { per_mm[1] } else { per_mm[2] }
+                            } else if per_mm[0].length() >= per_mm[2].length() {
+                                per_mm[0]
+                            } else {
+                                per_mm[2]
+                            };
+                            let dir = if alt.length() > 1e-6 { alt.normalize() } else { dvec2(1.0, 0.0) };
+                            let d_deg = dot(pos - prev_to, dir) * 0.6;
+                            (None, prev_deg + d_deg)
+                        };
+                        Some((origin_3d, frame, next_prev, next_deg))
+                    }
+                    _ => None,
+                };
                 edit(cx, |d| if let Some(e) = &mut d.change {
-                    if let Some((pivot, per)) = start {
+                    if let Some((pivot, per, origin_3d, frame)) = start {
                         (e.started, e.from, e.from_plane, e.pivot, e.per_mm) = (true, pos, plane, pivot, per);
+                        e.tilt.origin = origin_3d;
+                        e.tilt.frame = frame;
+                    }
+                    if let Some((origin_3d, frame, next_prev, next_deg)) = tilt_update {
+                        e.tilt = TiltState { origin: origin_3d, frame, prev: next_prev, deg: next_deg };
                     }
                     (e.to, e.to_plane, e.shift) = (pos, plane, mods.shift);
                 });
                 preview(cx, state);
-                let cursor = if e.points && d.picked_points.len() == 1 {
-                    match e.kind {
-                        EditKind::Turn | EditKind::Tangent { .. } => MouseCursor::Grabbing,
-                        EditKind::Scale => MouseCursor::EwResize,
-                        EditKind::Grab => MouseCursor::Move,
-                    }
-                } else {
-                    MouseCursor::Move
+                let cursor = match e.kind {
+                    EditKind::Tilt(_) => MouseCursor::Grabbing,
+                    EditKind::Turn | EditKind::Tangent { .. } if e.points && d.picked_points.len() == 1 => MouseCursor::Grabbing,
+                    EditKind::Scale if e.points && d.picked_points.len() == 1 => MouseCursor::EwResize,
+                    _ => MouseCursor::Move,
                 };
                 return Some(InputResponse { cursor: Some(cursor), ..InputResponse::consumed() });
             }
@@ -9526,6 +10657,27 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
             _ => return None,
         }
     }
+    // Active inline 3D text editing: click/drag inside text moves caret/selection; click outside commits.
+    if let Some(te) = &d.text_edit {
+        if te.pane == pane {
+            match input.kind {
+                ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, mods, tap_count } => {
+                    return super::text_editor::handle_pointer_down(cx, state, input.rect, pane, pos, mods, tap_count);
+                }
+                ViewportInputKind::PointerMove { pos, .. } => {
+                    if let Some(resp) = super::text_editor::handle_pointer_move(cx, state, input.rect, pane, pos) {
+                        return Some(resp);
+                    }
+                }
+                ViewportInputKind::PointerUp { button: PointerButton::Primary, .. } => {
+                    if let Some(resp) = super::text_editor::handle_pointer_up() {
+                        return Some(resp);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     // Inline Tab textual dimension input during sketch creation (shapes, text, spline segments)
     // or while a Sheet/Wall dim entry is already open (opening a fresh Wall dim falls back via
     // PostOpAction::RequestOpen so fresher post-op adjustments like Rotate/Move take priority).
@@ -9654,7 +10806,21 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                 let points = txt.bounding_box_points();
                 let instance = target(state);
                 let name = next_spline_name(state, &instance);
-                let k = (instance.clone(), name);
+                let k = (instance.clone(), name.clone());
+                let base = SketchSpline {
+                    instance: instance.clone(),
+                    name,
+                    points: points.clone(),
+                    z: cur_z,
+                    smooth: false,
+                    closed: true,
+                    handles: Vec::new(),
+                    shape: None,
+                    text: Some(txt.clone()),
+                    plane: cur_pl,
+                    project: None,
+                };
+                let text_len = txt.text.len();
                 session::with(|s| {
                     if let Some(host) = s.sketch.draw_surface_target.take() {
                         s.sketch.surface_hosts.insert(k.clone(), host);
@@ -9669,7 +10835,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                     s.sketch.text_size = txt.size;
                     s.sketch.sketch = Some(instance.clone());
                     s.sketch.selected = vec![k.clone()];
-                    s.sketch.fills = vec![k];
+                    s.sketch.fills = vec![k.clone()];
                     s.sketch.selected_regions.clear();
                     s.sketch.selected_segments.clear();
                     s.sketch.selected_end = None;
@@ -9677,6 +10843,20 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                     s.sketch.picked_points.clear();
                     s.sketch.hover = None;
                     s.sketch.snapped = None;
+                    s.sketch.text_edit = Some(ActiveTextEdit {
+                        key: k,
+                        base,
+                        current: txt.clone(),
+                        pane,
+                        cursor: text_len,
+                        anchor: 0,
+                        desired_x: None,
+                        dragging: false,
+                        is_new: true,
+                        from_3d: false,
+                        blink_epoch: Cx::time_now(),
+                        undo_stack: Vec::new(),
+                    });
                 });
                 cx.action(PartAction::SketchAdd {
                     instance,
@@ -9692,9 +10872,11 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                     },
                 });
                 cx.action(ShellAction::SetTool(Tool::Select));
-                cx.set_cursor(MouseCursor::Default);
-                crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
-                return Some(InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() });
+                cx.set_key_focus(Area::Empty);
+                super::sync_creation_ime(cx);
+                cx.set_cursor(MouseCursor::Text);
+                crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport), ids!(part_gizmo), ids!(ai_prompt)]);
+                return Some(InputResponse { cursor: Some(MouseCursor::Text), ..InputResponse::consumed() });
             }
             ViewportInputKind::KeyDown { key: KeyCode::Escape, .. } => {
                 session::with(|s| {
@@ -10082,6 +11264,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                                 per_mm: per,
                                 base: vec![updated],
                                 shift: mods.shift,
+                                tilt: TiltState::default(),
                             });
                         });
                         preview(cx, state);
@@ -10098,7 +11281,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                     let plane = on_plane_frame(state, input.rect, pos, pl, z, pane).unwrap_or(c);
                     let per = per_mm_on(state, input.rect, pane, pl, c, z).unwrap_or([DVec2::default(); 3]);
                     let base = base(state, &d);
-                    edit(cx, |d| { d.hover_widget = None; d.grab_by = None; d.change = Some(Change { kind, points, held: true, axis: None, started: true, from: pos, to: pos, pivot: w.at, from_plane: plane, to_plane: plane, per_mm: per, base, shift: mods.shift }); });
+                    edit(cx, |d| { d.hover_widget = None; d.grab_by = None; d.change = Some(Change { kind, points, held: true, axis: None, started: true, from: pos, to: pos, pivot: w.at, from_plane: plane, to_plane: plane, per_mm: per, base, shift: mods.shift, tilt: TiltState::default() }); });
                     return Some(InputResponse { cursor: Some(MouseCursor::Grabbing), ..InputResponse::consumed() });
                 }
             }
@@ -10155,10 +11338,25 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                     }
                     if d.picked_points.contains(&i) {
                         d.grab_by = None;
-                        d.change = Some(Change { kind: EditKind::Grab, points: true, held: true, axis: None, started: true, from: pos, to: pos, pivot: pos, from_plane: plane, to_plane: plane, per_mm: per, base: snapshot, shift: mods.shift });
+                        d.change = Some(Change { kind: EditKind::Grab, points: true, held: true, axis: None, started: true, from: pos, to: pos, pivot: pos, from_plane: plane, to_plane: plane, per_mm: per, base: snapshot, shift: mods.shift, tilt: TiltState::default() });
                     }
                 });
                 return Some(InputResponse { cursor: Some(MouseCursor::Move), ..InputResponse::consumed() });
+            }
+            // Double-clicking any 2D sketch text or 3D extruded text enters inline text editing mode.
+            if !active(state)
+                && !drawing
+                && tap_count >= 2
+                && !mods.shift
+                && !mods.control
+                && !mods.logo
+                && !mods.alt
+            {
+                if let Some((k, from_3d)) = text_at_double_click(state, input.rect, pane, pos, input.hit, &d) {
+                    if begin_text_edit(cx, state, k, pane, from_3d) {
+                        return Some(InputResponse::consumed());
+                    }
+                }
             }
             // the widget: a drag along an axis, over the plane, about the upright, from the middle
             // (of the picked points, else of the selected splines); clicking the center hub opens
@@ -10193,16 +11391,19 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                             ..InputResponse::consumed()
                         });
                     }
-                    let cursor = if points && d.picked_points.len() == 1 {
-                        match kind {
-                            EditKind::Turn | EditKind::Tangent { .. } => MouseCursor::Grabbing,
-                            EditKind::Scale => MouseCursor::EwResize,
-                            EditKind::Grab => MouseCursor::Move,
-                        }
-                    } else {
-                        MouseCursor::Move
+                    let (origin_3d, frame) = plane_origin_and_frame(pl, c, z);
+                    let tilt_prev = match kind {
+                        EditKind::Tilt(a) => sketch_tilt_angle(state, input.rect, pane, pos, origin_3d, frame, a),
+                        _ => None,
                     };
-                    edit(cx, |d| { d.hover_widget = None; d.grab_by = None; d.change = Some(Change { kind, points, held: true, axis, started: true, from: pos, to: pos, pivot: w.at, from_plane: plane, to_plane: plane, per_mm: per, base, shift: mods.shift }); });
+                    let tilt = TiltState { origin: origin_3d, frame, prev: tilt_prev, deg: 0.0 };
+                    let cursor = match kind {
+                        EditKind::Tilt(_) => MouseCursor::Grabbing,
+                        EditKind::Turn | EditKind::Tangent { .. } if points && d.picked_points.len() == 1 => MouseCursor::Grabbing,
+                        EditKind::Scale if points && d.picked_points.len() == 1 => MouseCursor::EwResize,
+                        _ => MouseCursor::Move,
+                    };
+                    edit(cx, |d| { d.hover_widget = None; d.grab_by = None; d.change = Some(Change { kind, points, held: true, axis, started: true, from: pos, to: pos, pivot: w.at, from_plane: plane, to_plane: plane, per_mm: per, base, shift: mods.shift, tilt }); });
                     return Some(InputResponse { cursor: Some(cursor), ..InputResponse::consumed() });
                 }
             }
@@ -12051,6 +13252,7 @@ mod tests {
                 per_mm: [dvec2(2.0, 0.0), dvec2(0.0, 2.0), dvec2(0.0, -2.0)],
                 base: vec![sp],
                 shift: false,
+                tilt: TiltState::default(),
             }),
             ..Default::default()
         };
@@ -12502,6 +13704,7 @@ mod tests {
                 per_mm: [DVec2::default(); 3],
                 base: vec![base_sp],
                 shift: false,
+                tilt: TiltState::default(),
             });
         });
         let drag_to_start = ViewportInput {
@@ -12662,6 +13865,7 @@ mod tests {
             per_mm: per,
             base: vec![sp.clone()],
             shift: false,
+            tilt: TiltState::default(),
         });
         let turned = changed(&state, &d);
         assert_eq!(turned.len(), 1);
@@ -12698,6 +13902,7 @@ mod tests {
             per_mm: per,
             base: vec![sp.clone()],
             shift: false,
+            tilt: TiltState::default(),
         });
         let pointy = changed(&state, &d);
         assert_eq!(pointy[0].handles[1][1], 0.0, "dragging inward reaches exact pointy (0.0)");
@@ -12722,6 +13927,7 @@ mod tests {
             per_mm: per,
             base: vec![pointy[0].clone()],
             shift: false,
+            tilt: TiltState::default(),
         });
         let soft = changed(&state, &d);
         assert!(soft[0].handles[1][1] > 1.2, "dragging outward from 0.0 recovers cleanly to soft (>1.2), got {}", soft[0].handles[1][1]);
@@ -12766,6 +13972,7 @@ mod tests {
             per_mm: per,
             base: vec![sp.clone()],
             shift: false,
+            tilt: TiltState::default(),
         });
         let dragged = changed(&state, &d);
         assert_eq!(dragged.len(), 1);
@@ -12803,6 +14010,7 @@ mod tests {
             per_mm: per,
             base: vec![poly.clone()],
             shift: true,
+            tilt: TiltState::default(),
         });
         let softened_poly = changed(&state, &d);
         assert!(softened_poly[0].handles[1][1] >= 0.75, "scaling straight vertex outward softens it: {:?}", softened_poly[0].handles);
@@ -12829,6 +14037,7 @@ mod tests {
             per_mm: per_mid,
             base: vec![sp.clone()],
             shift: false,
+            tilt: TiltState::default(),
         });
         let multi = changed(&state, &d);
         assert!(multi[0].handles.is_empty(), "multi-vertex scale modifies positions, not single-vertex handle");
@@ -13466,9 +14675,11 @@ mod tests {
 
     #[test]
     fn sketch_text_round_trips_places_on_bed_and_transforms_cleanly() {
-        let txt = SketchText { text: "FAB 3D".into(), size: 18.0, mono: false, center: [110.0, 90.0], turn: 15.0 };
+        let txt = SketchText { text: "FAB 3D".into(), size: 18.0, center: [110.0, 90.0], turn: 15.0, ..Default::default() };
         let encoded = txt.to_text();
-        assert!(encoded.starts_with("text "));
+        assert!(encoded.starts_with("text2 "));
+        let legacy = SketchText::from_text("text 110 90 18 0 15 FAB 3D").expect("decodes legacy text tag");
+        assert_eq!(legacy.text, "FAB 3D");
         let decoded = SketchText::from_text(&encoded).expect("round-trips SketchText");
         assert_eq!(decoded, txt);
 
@@ -14172,6 +15383,7 @@ mod tests {
                 per_mm: per,
                 base: vec![state.plate.sketches[1].clone()],
                 shift: false,
+                tilt: TiltState::default(),
             });
         });
         let mv_connect = ViewportInput {
@@ -14224,6 +15436,7 @@ mod tests {
                     per_mm: per,
                     base: vec![state.plate.sketches[1].clone()],
                     shift: false,
+                    tilt: TiltState::default(),
                 });
             });
             let mv_z = ViewportInput {
@@ -14273,6 +15486,7 @@ mod tests {
                 per_mm: per,
                 base: vec![state.plate.sketches[1].clone()],
                 shift: false,
+                tilt: TiltState::default(),
             });
         });
         let mv_whole = ViewportInput {
@@ -16062,6 +17276,354 @@ mod tests {
             .copied()
             .expect("clicking already-picked single vertex opens pie menu");
         assert!(!v_req.has_extrude, "vertex pie menu omits Extrude");
+
+        session::with(|s| { s.sketch = SketchDraft::default(); });
+    }
+
+    #[test]
+    fn sketch_text_exposes_all_three_rotation_rings_and_tilts_in_3d() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut state = AppState::default();
+        state.ui.enter(Workspace::Design);
+        state.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+        state.apply_core(&ShellAction::SetModeling(true));
+        state.tool = Tool::Select;
+        state.ui.gizmo = GizmoMode::Off;
+        state.ui.gizmo_handles = GizmoHandles { move_axes: false, rotate: true, scale: false, extrude: false };
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(1000.0, 800.0) };
+        let pane = PaneId::PLATE_ZERO;
+
+        let txt = SketchText {
+            text: "FAB".into(),
+            size: 16.0,
+            center: [100.0, 80.0],
+            turn: 0.0,
+            ..Default::default()
+        };
+        let sp = SketchSpline {
+            instance: "sketch1".into(),
+            name: "text1".into(),
+            points: txt.bounding_box_points(),
+            z: 0.0,
+            smooth: false,
+            closed: true,
+            handles: Vec::new(),
+            shape: None,
+            text: Some(txt),
+            plane: None,
+            project: None,
+        };
+        state.plate.sketches.push(sp.clone());
+        let k = ("sketch1".to_string(), "text1".to_string());
+        session::with(|s| {
+            s.sketch = SketchDraft::default();
+            s.sketch.selected = vec![k.clone()];
+        });
+
+        // 1. 2D SketchText widget exposes all 3 rotation rings (Z, X, Y) when Rotate mode is active.
+        let d0 = draft();
+        let w = widget(&state, rect, pane, &d0).expect("2D text sketch widget");
+        assert!(!w.ring.is_empty(), "Z rotation ring present on 2D text");
+        assert!(!w.tilt[0].is_empty(), "X rotation ring present on 2D text");
+        assert!(!w.tilt[1].is_empty(), "Y rotation ring present on 2D text");
+
+        // All 3 rings are hoverable / hittable (avoid intersections by sampling distinct quadrants).
+        assert!(
+            w.ring.iter().any(|&pt| matches!(hover_at(&state, rect, pane, pt, &d0), Some(HoverWidget::Widget { kind: EditKind::Turn, .. }))),
+            "Z ring is hittable on 2D text"
+        );
+        assert!(
+            w.tilt[0].iter().any(|&pt| matches!(hover_at(&state, rect, pane, pt, &d0), Some(HoverWidget::Widget { kind: EditKind::Tilt(0), .. }))),
+            "X tilt ring is hittable on 2D text"
+        );
+        assert!(
+            w.tilt[1].iter().any(|&pt| matches!(hover_at(&state, rect, pane, pt, &d0), Some(HoverWidget::Widget { kind: EditKind::Tilt(1), .. }))),
+            "Y tilt ring is hittable on 2D text"
+        );
+
+        // 2. Tilting 2D text on X (+90°) then Y (+45°) preserves SketchText and builds orthonormal 3D planes.
+        let x90 = tilt_spline_about(&sp, [100.0, 80.0, 0.0], [1.0, 0.0, 0.0], 90.0);
+        let pl_x = x90.plane.expect("X tilt promotes 2D text to 3D SketchPlane");
+        assert_eq!(x90.text.as_ref().map(|t| t.text.as_str()), Some("FAB"));
+        assert!((pl_x.u[0] - 1.0).abs() < 1e-4 && (pl_x.v[2] - 1.0).abs() < 1e-4 && (pl_x.normal[1] + 1.0).abs() < 1e-4);
+
+        let xy = tilt_spline_about(&x90, pl_x.origin, [0.0, 1.0, 0.0], 45.0);
+        let pl_xy = xy.plane.expect("Y tilt preserves 3D SketchPlane");
+        assert_eq!(xy.text.as_ref().map(|t| t.text.as_str()), Some("FAB"));
+        let cross = [
+            pl_xy.u[1] * pl_xy.v[2] - pl_xy.u[2] * pl_xy.v[1],
+            pl_xy.u[2] * pl_xy.v[0] - pl_xy.u[0] * pl_xy.v[2],
+            pl_xy.u[0] * pl_xy.v[1] - pl_xy.u[1] * pl_xy.v[0],
+        ];
+        assert!((cross[0] - pl_xy.normal[0]).abs() < 1e-4 && (cross[1] - pl_xy.normal[1]).abs() < 1e-4 && (cross[2] - pl_xy.normal[2]).abs() < 1e-4);
+
+        // 3. Modal Rotate (R) switches between Tilt X, Tilt Y, and Turn Z with X / Y / Z keys.
+        assert!(modal(&mut cx, &state, EditKind::Turn));
+        assert_eq!(draft().change.as_ref().map(|c| c.kind), Some(EditKind::Turn));
+        assert!(axis_key(&mut cx, Axis::X));
+        assert_eq!(draft().change.as_ref().map(|c| c.kind), Some(EditKind::Tilt(0)));
+        assert!(axis_key(&mut cx, Axis::Y));
+        assert_eq!(draft().change.as_ref().map(|c| c.kind), Some(EditKind::Tilt(1)));
+        assert!(axis_key(&mut cx, Axis::Z));
+        assert_eq!(draft().change.as_ref().map(|c| c.kind), Some(EditKind::Turn));
+        finish(&mut cx, &state, false);
+
+        // 4. Post-op Tab numeric adjustment works for SketchDirectOp::Tilt.
+        let op = crate::tools::post_op::SketchDirectOp::Tilt {
+            axis: 0,
+            deg: 30.0,
+            origin_3d: [100.0, 80.0, 0.0],
+            axis_vec: [1.0, 0.0, 0.0],
+        };
+        let adjusted = apply_post_op_direct_edit(&[sp.clone()], &[], [100.0, 80.0], &op, &[90.0], true);
+        let pl_adj = adjusted[0].plane.expect("post-op Tilt produces 3D SketchPlane");
+        assert!((pl_adj.v[2] - 1.0).abs() < 1e-4 && (pl_adj.normal[1] + 1.0).abs() < 1e-4);
+
+        session::with(|s| { s.sketch = SketchDraft::default(); });
+    }
+
+    #[test]
+    fn extruded_text_exposes_top_and_bottom_bevel_knobs_and_clamps_to_text_size() {
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(1000.0, 800.0) };
+        let pane = PaneId::PLATE_ZERO;
+        let txt = SketchText { text: "FAB".into(), size: 14.0, center: [100.0, 80.0], turn: 0.0, ..Default::default() };
+        let sp_flat = SketchSpline {
+            instance: "sketch1".into(),
+            name: "text1".into(),
+            points: txt.bounding_box_points(),
+            z: 0.0,
+            smooth: false,
+            closed: true,
+            handles: Vec::new(),
+            shape: None,
+            text: Some(txt.clone()),
+            plane: None,
+            project: None,
+        };
+        let mut sp_tilted = sp_flat.clone();
+        sp_tilted.name = "text2".into();
+        sp_tilted.plane = Some(SketchPlane {
+            origin: [110.0, 120.0, 30.0],
+            u: [1.0, 0.0, 0.0],
+            v: [0.0, 0.0, 1.0],
+            normal: [0.0, -1.0, 0.0],
+        });
+
+        let mut state = AppState::default();
+        state.ui.enter(Workspace::Design);
+        state.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+        state.apply_core(&ShellAction::SetModeling(true));
+        state.tool = Tool::Select;
+        state.plate.sketches.push(sp_flat.clone());
+        state.plate.sketches.push(sp_tilted.clone());
+        let mk_ext = |of: &str| SketchMake::Extrude {
+            of: of.into(),
+            height: 6.0,
+            top: 0.25,
+            bottom: 0.25,
+            top_chamfer: false,
+            bottom_chamfer: true,
+            taper: [1.0, 1.0],
+            twist: 0.0,
+        };
+        state.plate.sketch_solids.push(("sketch1".into(), "ext1".into(), mk_ext("text1")));
+        state.plate.sketch_solids.push(("sketch1".into(), "ext2".into(), mk_ext("text2")));
+        state.plate.parts.push(PlatePart {
+            element: Some(ElementId(41)),
+            object: "sketch1/ext1".into(),
+            script: "sketch1".into(),
+            name: "ext1".into(),
+            ..Default::default()
+        });
+        state.plate.parts.push(PlatePart {
+            element: Some(ElementId(42)),
+            object: "sketch1/ext2".into(),
+            script: "sketch1".into(),
+            name: "ext2".into(),
+            ..Default::default()
+        });
+
+        let expected_max = (14.0 * 0.12_f64).max(0.2).min(6.0 * 0.4);
+        assert!((bevel_most(&sp_flat, 6.0, true, [1.0, 1.0]) - expected_max).abs() < 1e-6);
+        assert!((bevel_most(&sp_flat, 6.0, false, [1.0, 1.0]) - expected_max).abs() < 1e-6);
+        assert_eq!(bevel_from_signed(0.24, expected_max, false), (0.25, false));
+        assert_eq!(bevel_from_signed(-0.24, expected_max, false), (0.25, true));
+
+        let d0 = SketchDraft::default();
+        for (eid, label) in [(ElementId(41), "flat"), (ElementId(42), "tilted")] {
+            state.scene_state.select_only(eid);
+            let knobs = bevel_knobs(&state, rect, pane, &d0);
+            assert_eq!(knobs.len(), 2, "{label} extruded text exposes top and bottom bevel knobs");
+            let top = knobs.iter().find(|k| k.is_top).unwrap_or_else(|| panic!("{label} text missing top knob"));
+            let bot = knobs.iter().find(|k| !k.is_top).unwrap_or_else(|| panic!("{label} text missing bottom knob"));
+            assert!((top.value - 0.25).abs() < 1e-6 && !top.chamfer);
+            assert!((bot.value - 0.25).abs() < 1e-6 && bot.chamfer);
+        }
+    }
+
+    #[test]
+    fn shape_can_be_freely_positioned_and_rotated_in_3d_space_for_plane_cutting() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut state = AppState::default();
+        state.ui.enter(Workspace::Design);
+        state.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+        state.apply_core(&ShellAction::SetModeling(true));
+        state.tool = Tool::Select;
+        state.ui.gizmo = GizmoMode::Off;
+        state.ui.gizmo_handles = GizmoHandles { move_axes: true, rotate: false, scale: false, extrude: false };
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(1000.0, 800.0) };
+        let pane = PaneId::PLATE_ZERO;
+        // Oblique 3/4 view so X, Y, Z arms and all 3 planar move squares are visible.
+        state.view.camera_mut(pane).eye = vec3(0.28, -0.14, 0.20);
+        state.view.camera_mut(pane).target = vec3(0.10, 0.10, 0.0);
+
+        let rect_sh = SketchShape {
+            kind: ShapeKind::Rect,
+            center: [100.0, 100.0],
+            size: [80.0, 80.0],
+            corner: 0.0,
+            sides: 4,
+            turn: 0.0,
+            height: 0.0,
+        };
+        let (pts, smooth) = rect_sh.outline();
+        let sp = SketchSpline {
+            instance: "sketch1".into(),
+            name: "plane_rect".into(),
+            points: pts,
+            z: 0.0,
+            smooth,
+            closed: true,
+            handles: Vec::new(),
+            shape: Some(rect_sh),
+            text: None,
+            plane: None,
+            project: None,
+        };
+        state.plate.sketches.push(sp.clone());
+        let k = ("sketch1".to_string(), "plane_rect".to_string());
+        session::with(|s| {
+            s.sketch = SketchDraft::default();
+            s.sketch.selected = vec![k.clone()];
+        });
+
+        // 1. Move gizmo exposes all 3 axis arms + all 3 planar move squares (YZ, XZ, XY).
+        let d0 = draft();
+        let w = widget(&state, rect, pane, &d0).expect("rect widget");
+        assert!(w.arms.iter().all(Option::is_some), "all 3 Move axis arms visible in 3/4 view");
+        assert!(w.planes.iter().all(Option::is_some), "all 3 planar move squares (YZ, XZ, XY) visible");
+        let xz_quad = w.planes[1].expect("XZ planar square");
+        let xz_mid = (xz_quad[0] + xz_quad[1] + xz_quad[2] + xz_quad[3]) * 0.25;
+        assert!(
+            matches!(hover_at(&state, rect, pane, xz_mid, &d0), Some(HoverWidget::Widget { kind: EditKind::GrabPlane(Axis::Y), .. })),
+            "hovering XZ square resolves EditKind::GrabPlane(Axis::Y)"
+        );
+
+        // 2. Dragging the XZ planar square moves the shape in BOTH X and Z simultaneously.
+        let down_xz = ViewportInput { rect, kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: xz_mid, mods: KeyModifiers::default(), tap_count: 1 }, hit: None };
+        assert!(handle(&mut cx, &down_xz, &state, pane).is_some());
+        assert_eq!(draft().change.as_ref().map(|c| c.kind), Some(EditKind::GrabPlane(Axis::Y)));
+        let up_pt = screen_3d(&state, rect, pane, [115.0, 100.0, 22.0]).expect("target screen");
+        let base_pt = screen_3d(&state, rect, pane, [100.0, 100.0, 0.0]).expect("base screen");
+        let target_pos = xz_mid + (up_pt - base_pt);
+        let mv_xz = ViewportInput { rect, kind: ViewportInputKind::PointerMove { pos: target_pos, delta: target_pos - xz_mid, buttons: 1, mods: KeyModifiers::default() }, hit: None };
+        assert!(handle(&mut cx, &mv_xz, &state, pane).is_some());
+        let moved_xz = changed(&state, &draft());
+        assert!(moved_xz[0].z > 10.0, "XZ planar drag raises shape in Z: z={}", moved_xz[0].z);
+        let c_xz = moved_xz[0].shape.expect("keeps Rect shape").center;
+        assert!((c_xz[0] - 100.0).abs() > 5.0, "XZ planar drag also moves X: {c_xz:?}");
+        assert!((c_xz[1] - 100.0).abs() < 1e-6, "XZ planar drag locks Y: {c_xz:?}");
+        finish(&mut cx, &state, false);
+
+        // 3. Edge-on side view: free center drag moves smoothly in Z instead of stalling on grazing plane.
+        state.view.camera_mut(pane).eye = vec3(0.10, -0.25, 0.005);
+        state.view.camera_mut(pane).target = vec3(0.10, 0.10, 0.005);
+        let w_side = widget(&state, rect, pane, &draft()).expect("side widget");
+        let down_c = ViewportInput { rect, kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: w_side.at, mods: KeyModifiers::default(), tap_count: 1 }, hit: None };
+        let drag_up = w_side.at + dvec2(12.0, -40.0);
+        let mv_up = ViewportInput { rect, kind: ViewportInputKind::PointerMove { pos: drag_up, delta: drag_up - w_side.at, buttons: 1, mods: KeyModifiers::default() }, hit: None };
+        assert!(handle(&mut cx, &down_c, &state, pane).is_some());
+        assert!(handle(&mut cx, &mv_up, &state, pane).is_some());
+        let moved_side = changed(&state, &draft());
+        assert!(moved_side[0].z > 5.0, "edge-on free drag raises horizontal shape smoothly in 3D: z={}", moved_side[0].z);
+        finish(&mut cx, &state, false);
+
+        // 4. Modal G + Shift+Y enters GrabPlane(Axis::Y) (XZ) and G + Z enters Axis::Z; HUD reports active axis.
+        assert!(modal(&mut cx, &state, EditKind::Grab));
+        assert!(plane_key(&mut cx, Axis::Y));
+        assert_eq!(draft().change.as_ref().map(|c| c.kind), Some(EditKind::GrabPlane(Axis::Y)));
+        assert!(axis_key(&mut cx, Axis::Z));
+        assert_eq!(draft().change.as_ref().map(|c| (c.kind, c.axis)), Some((EditKind::Grab, Some(Axis::Z))));
+        finish(&mut cx, &state, false);
+
+        // 5. Rotate mode exposes all 3 rotation rings on Rect; tilting preserves Rect shape + orthonormal plane.
+        state.view.camera_mut(pane).eye = vec3(0.28, -0.14, 0.20);
+        state.view.camera_mut(pane).target = vec3(0.10, 0.10, 0.0);
+        state.ui.gizmo_handles = GizmoHandles { move_axes: false, rotate: true, scale: false, extrude: false };
+        let d_rot = draft();
+        let w_rot = widget(&state, rect, pane, &d_rot).expect("rot widget");
+        assert!(!w_rot.ring.is_empty() && !w_rot.tilt[0].is_empty() && !w_rot.tilt[1].is_empty());
+        let tilted = tilt_spline_about(&sp, [100.0, 100.0, 0.0], [1.0, 0.0, 0.0], 45.0);
+        let pl_t = tilted.plane.expect("tilted rect has 3D SketchPlane");
+        assert_eq!(tilted.shape.map(|s| s.kind), Some(ShapeKind::Rect));
+        assert!((pl_t.normal[2] - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-4);
+
+        // 6. Mixed-plane multi-selection moves both horizontal & tilted shapes by identical 3D world Z delta.
+        let mut sp2 = tilted.clone();
+        sp2.name = "tilted_rect".into();
+        state.plate.sketches.push(sp2.clone());
+        let k2 = ("sketch1".to_string(), "tilted_rect".to_string());
+        let p0_before = sp.point_3d(centroid(&sp.points), 0.0);
+        let p1_before = sp2.point_3d(centroid(&sp2.points), 0.0);
+        session::with(|s| {
+            s.sketch = SketchDraft::default();
+            s.sketch.selected = vec![k.clone(), k2.clone()];
+            s.sketch.grab_by = Some([0.0, 0.0, 10.0]);
+            s.sketch.change = Some(Change {
+                kind: EditKind::Grab,
+                points: false,
+                held: true,
+                axis: Some(Axis::Z),
+                started: true,
+                from: dvec2(100.0, 100.0),
+                to: dvec2(100.0, 80.0),
+                pivot: dvec2(100.0, 100.0),
+                from_plane: [0.0; 2],
+                to_plane: [0.0; 2],
+                per_mm: [dvec2(1.0, 0.0), dvec2(0.0, -1.0), dvec2(0.0, -1.0)],
+                base: vec![sp.clone(), sp2.clone()],
+                shift: false,
+                tilt: TiltState::default(),
+            });
+        });
+        let moved_both = changed(&state, &draft());
+        assert_eq!(moved_both.len(), 2);
+        let p0_after = moved_both[0].point_3d(centroid(&moved_both[0].points), 0.0);
+        let p1_after = moved_both[1].point_3d(centroid(&moved_both[1].points), 0.0);
+        assert!((p0_after[2] - p0_before[2] - 10.0).abs() < 1e-4, "horizontal moved +10 Z: {p0_before:?} -> {p0_after:?}");
+        assert!(
+            (p1_after[0] - p1_before[0]).abs() < 1e-4
+                && (p1_after[1] - p1_before[1]).abs() < 1e-4
+                && (p1_after[2] - p1_before[2] - 10.0).abs() < 1e-4,
+            "tilted moved identical +10 world Z: {p1_before:?} -> {p1_after:?}"
+        );
+
+        // 7. Oversized cutting plane overlaps a 3D box only when its elevation intersects the box.
+        state.plate.parts.push(PlatePart {
+            element: Some(ElementId(99)),
+            object: "box1/blk".into(),
+            script: "box1".into(),
+            name: "blk".into(),
+            min_mm: [80.0, 80.0, 0.0],
+            max_mm: [120.0, 120.0, 20.0],
+            ..Default::default()
+        });
+        let mut cut_inside = sp.clone();
+        cut_inside.z = 10.0;
+        let mut cut_above = sp.clone();
+        cut_above.z = 35.0;
+        assert_eq!(overlapping_slice_targets(&state, &[&cut_inside]), vec!["box1/blk".to_string()]);
+        assert!(overlapping_slice_targets(&state, &[&cut_above]).is_empty());
 
         session::with(|s| { s.sketch = SketchDraft::default(); });
     }

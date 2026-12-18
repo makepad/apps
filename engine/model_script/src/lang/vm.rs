@@ -238,7 +238,7 @@ fn brep_faces(proto: &str) -> (&'static [&'static str], &'static [&'static str])
         "BrepBox" => (&["top", "bottom", "left", "right", "front", "back"], &[]),
         "BrepCylinder" => (&["wall", "top", "bottom"], &[]),
         "BrepSphere" | "BrepTorus" => (&["wall"], &[]),
-        "BrepExtrude" => (&["top", "bottom"], &["side"]),
+        "BrepExtrude" | "BrepText" => (&["top", "bottom"], &["side"]),
         "BrepRevolve" | "BrepSweep" => (&["start", "end"], &["side"]),
         "BrepLoft" => (&["start", "end"], &["side"]),
         "BrepFillet" | "BrepChamfer" => (&[], &["face", "corner"]),

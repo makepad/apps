@@ -108,6 +108,37 @@ script_mod! {
         }
     }
 
+    mod.draw.DrawToolQuad = mod.std.set_type_default() do #(DrawToolQuad::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        color: #x3b82f655
+        p0: vec2(0.0, 0.0)
+        p1: vec2(1.0, 0.0)
+        p2: vec2(1.0, 1.0)
+        p3: vec2(0.0, 1.0)
+
+        edge_dist: fn(p: vec2f, a: vec2f, b: vec2f) -> float {
+            let e = b - a
+            let len = max(length(e), 0.0001)
+            return ((p.x - a.x) * e.y - (p.y - a.y) * e.x) / len
+        }
+
+        pixel: fn() {
+            let p = self.pos * self.rect_size
+            let d0 = self.edge_dist(p, self.p0, self.p1)
+            let d1 = self.edge_dist(p, self.p1, self.p2)
+            let d2 = self.edge_dist(p, self.p2, self.p3)
+            let d3 = self.edge_dist(p, self.p3, self.p0)
+            let inside_ccw = max(max(d0, d1), max(d2, d3))
+            let inside_cw = max(max(-d0, -d1), max(-d2, -d3))
+            let d = min(inside_ccw, inside_cw)
+            let a = clamp(0.5 - d, 0.0, 1.0) * self.color.w
+            if a <= 0.001 {
+                discard()
+            }
+            return vec4(self.color.xyz * a, a)
+        }
+    }
+
     mod.widgets.FabToolOverlayBase = #(FabToolOverlay::register_widget(vm))
     mod.widgets.FabToolOverlay = set_type_default() do mod.widgets.FabToolOverlayBase{
         width: Fill
@@ -126,6 +157,7 @@ script_mod! {
         draw_marker: mod.draw.DrawToolMarker{}
         draw_panel: mod.draw.DrawToolPanel{}
         draw_marquee: mod.draw.DrawToolMarquee{ color: fab.color_accent }
+        draw_quad: mod.draw.DrawToolQuad{}
         draw_text: mod.draw.DrawText{
             text_style: theme.font_bold{
                 font_size: fab.font_size_small
@@ -178,6 +210,23 @@ pub struct DrawToolPanel {
     draw_super: DrawQuad,
     #[live]
     pub color: Vec4f,
+}
+
+#[derive(Script, ScriptHook, Debug)]
+#[repr(C)]
+pub struct DrawToolQuad {
+    #[deref]
+    draw_super: DrawQuad,
+    #[live]
+    pub color: Vec4f,
+    #[live]
+    pub p0: Vec2f,
+    #[live]
+    pub p1: Vec2f,
+    #[live]
+    pub p2: Vec2f,
+    #[live]
+    pub p3: Vec2f,
 }
 
 /// Where the view's top-left lines start: right of the tool rail (its 10 pt inset and 38 pt
@@ -255,6 +304,8 @@ pub struct FabToolOverlay {
     #[live]
     draw_marquee: DrawToolPanel,
     #[live]
+    draw_quad: DrawToolQuad,
+    #[live]
     draw_text: DrawText,
     #[live]
     draw_text_small: DrawText,
@@ -264,6 +315,8 @@ pub struct FabToolOverlay {
     pub pane: PaneId,
     #[rust]
     next_frame: NextFrame,
+    #[rust]
+    blink_timer: Timer,
     #[rust]
     last_time: f64,
     #[rust]
@@ -399,25 +452,25 @@ impl FabToolOverlay {
             let lit = picks.lit.as_deref() == Some(pick.id.as_str());
             let quiet = !lit && quiet_bevel_obj == Some(pick.object.as_str());
             let color = if lit { vec4(1.0, 1.0, 1.0, 1.0) } else { self.color_accent };
-            let words = format!("{} {}", pick.kind, pick.label);
-            if let Some(p) = pick.at.and_then(|(p, _)| on_plate_for(state, &pick.object, Some(pick.label.as_str()), p)).and_then(at) {
-                let is_vertex = pick.kind == "vertex";
-                let r = if lit { 8.0 } else if quiet { if is_vertex { 4.8 } else { 3.5 } } else { 6.0 };
-                self.marker(cx, p, r + 1.5, halo, DISC, true);
-                self.marker(cx, p, r, color, DISC, !lit && !quiet && !is_vertex);
-                if !quiet {
-                    self.halo_text(cx, p + dvec2(r + 5.0, -8.0), &words, color);
+            if matches!(pick.kind.as_str(), "vertex" | "spot") {
+                if let Some(p) = pick.at.and_then(|(p, _)| on_plate_for(state, &pick.object, Some(pick.label.as_str()), p)).and_then(at) {
+                    let r = if lit { 7.5 } else if quiet { 4.8 } else { 5.8 };
+                    self.marker(cx, p, r + 1.5, halo, DISC, true);
+                    self.marker(cx, p, r, color, DISC, false);
                 }
-            } else if let Some((lo, hi)) = pick.bounds {
-                let corner = |c: usize| on_plate_for(state, &pick.object, Some(pick.label.as_str()), [if c & 1 == 0 { lo[0] } else { hi[0] }, if c & 2 == 0 { lo[1] } else { hi[1] }, if c & 4 == 0 { lo[2] } else { hi[2] }]).and_then(at);
-                let corners: Vec<Option<DVec2>> = (0..8).map(corner).collect();
-                for (a, b) in [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)] {
-                    if let (Some(a), Some(b)) = (corners[a], corners[b]) {
-                        self.seg(cx, a, b, color, if lit { 2.0 } else { 1.3 }, true);
+            } else if pick.at.is_none()
+                && pick.outline.is_empty()
+                && pick.surface.is_none()
+                && pick.tint.is_empty()
+            {
+                if let Some((lo, hi)) = pick.bounds {
+                    let corner = |c: usize| on_plate_for(state, &pick.object, Some(pick.label.as_str()), [if c & 1 == 0 { lo[0] } else { hi[0] }, if c & 2 == 0 { lo[1] } else { hi[1] }, if c & 4 == 0 { lo[2] } else { hi[2] }]).and_then(at);
+                    let corners: Vec<Option<DVec2>> = (0..8).map(corner).collect();
+                    for (a, b) in [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)] {
+                        if let (Some(a), Some(b)) = (corners[a], corners[b]) {
+                            self.seg(cx, a, b, color, if lit { 2.0 } else { 1.3 }, true);
+                        }
                     }
-                }
-                if let Some(top) = corners.iter().flatten().copied().reduce(|a, p| if p.y < a.y { p } else { a }) {
-                    self.halo_text(cx, top + dvec2(6.0, -18.0), &words, color);
                 }
             }
         }
@@ -683,6 +736,96 @@ impl FabToolOverlay {
                 }
             }
             k += gap;
+        }
+    }
+
+    fn fill_quad(&mut self, cx: &mut Cx2d, pts: [DVec2; 4], color: Vec4f) {
+        let min_x = pts.iter().map(|p| p.x).fold(f64::INFINITY, f64::min) - 1.5;
+        let min_y = pts.iter().map(|p| p.y).fold(f64::INFINITY, f64::min) - 1.5;
+        let max_x = pts.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max) + 1.5;
+        let max_y = pts.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max) + 1.5;
+        if !(max_x > min_x && max_y > min_y) {
+            return;
+        }
+        let pos = dvec2(min_x, min_y);
+        let size = dvec2(max_x - min_x, max_y - min_y);
+        self.draw_quad.color = color;
+        self.draw_quad.p0 = vec2((pts[0].x - pos.x) as f32, (pts[0].y - pos.y) as f32);
+        self.draw_quad.p1 = vec2((pts[1].x - pos.x) as f32, (pts[1].y - pos.y) as f32);
+        self.draw_quad.p2 = vec2((pts[2].x - pos.x) as f32, (pts[2].y - pos.y) as f32);
+        self.draw_quad.p3 = vec2((pts[3].x - pos.x) as f32, (pts[3].y - pos.y) as f32);
+        self.draw_quad.draw_abs(cx, Rect { pos, size });
+    }
+
+    /// Render the inline 3D text editing caret, perspective-projected selection highlights, edit
+    /// frame, and OS IME anchor directly on the 2D or 3D text's plane.
+    fn draw_inline_text_edit(&mut self, cx: &mut Cx2d, state: &AppState, rect: Rect) {
+        let Some(te) = super::sketch::active_text_edit() else { return };
+        if te.pane != self.pane {
+            return;
+        }
+        let Some(layout) = te.current.layout() else { return };
+        let extra_h = super::text_editor::edit_plane_z_offset(state, &te, self.pane);
+        let z = te.base.z + extra_h;
+        let pane = self.pane;
+        let proj = ViewProjector::new(*state.view.camera(pane), rect);
+        let to_screen = |local: [f64; 2]| -> Option<DVec2> {
+            let pl_pt = te.current.place_pt(local);
+            let p3 = match te.base.plane {
+                Some(pl) => pl.to_plate(pl_pt, z),
+                None => [pl_pt[0], pl_pt[1], z],
+            };
+            proj.project(super::transform::mm_to_world(p3))
+        };
+        let accent = self.color_accent;
+        // Subtle dashed edit frame around the active text bounds (even when temporarily empty).
+        let (b0, b1) = layout.bounds();
+        let pad = (te.current.size * 0.14).clamp(0.6, 3.0);
+        let frame_pts: Vec<DVec2> = [
+            [b0[0] - pad, b0[1] - pad],
+            [b1[0] + pad, b0[1] - pad],
+            [b1[0] + pad, b1[1] + pad],
+            [b0[0] - pad, b1[1] + pad],
+        ]
+        .into_iter()
+        .filter_map(to_screen)
+        .collect();
+        if frame_pts.len() == 4 {
+            self.polyline(cx, &frame_pts, true, vec4(accent.x, accent.y, accent.z, 0.72), 1.4, true);
+        }
+
+        // Perspective-projected selection highlights across all selected lines.
+        if te.cursor != te.anchor {
+            let sel_col = vec4(accent.x, accent.y, accent.z, 0.34);
+            let sel_edge = vec4(accent.x, accent.y, accent.z, 0.75);
+            for (r0, r1) in layout.selection_rects(te.anchor, te.cursor) {
+                if let (Some(q0), Some(q1), Some(q2), Some(q3)) = (
+                    to_screen([r0[0], r0[1]]),
+                    to_screen([r1[0], r0[1]]),
+                    to_screen([r1[0], r1[1]]),
+                    to_screen([r0[0], r1[1]]),
+                ) {
+                    self.fill_quad(cx, [q0, q1, q2, q3], sel_col);
+                    self.polyline(cx, &[q0, q1, q2, q3], true, sel_edge, 1.0, false);
+                }
+            }
+        }
+
+        // Crisp blinking 3D-projected caret + OS IME anchor rect.
+        let (c_bot, c_top) = layout.caret_segment(te.cursor);
+        if let (Some(a), Some(b)) = (to_screen(c_bot), to_screen(c_top)) {
+            let elapsed = (Cx::time_now() - te.blink_epoch).max(0.0);
+            let caret_on = elapsed < 0.55 || ((elapsed * 2.0) as u64) % 2 == 0;
+            if caret_on {
+                let halo = vec4(0.04, 0.05, 0.07, 0.90);
+                self.seg(cx, a, b, halo, 4.0, false);
+                self.seg(cx, a, b, vec4(1.0, 1.0, 1.0, 0.98), 2.0, false);
+            }
+            let min_x = a.x.min(b.x);
+            let min_y = a.y.min(b.y);
+            let h = (a.y - b.y).abs().max(14.0);
+            let ime_rect = Rect { pos: dvec2(min_x, min_y), size: dvec2(2.0, h) };
+            super::sync_creation_ime_rect(cx, self.area, ime_rect);
         }
     }
 
@@ -1641,8 +1784,17 @@ impl FabToolOverlay {
                     self.polyline(cx, &line, false, vec4(shape_lit.x, shape_lit.y, shape_lit.z, 0.32), 1.25, true);
                 }
             } else if let Some(txt) = &s.text {
-                let col = if selected || part_base { shape_lit } else { shape_idle };
-                let fill_col = if selected {
+                let editing_this = d.text_edit.as_ref().is_some_and(|te| te.key.0 == s.instance && te.key.1 == s.name);
+                let col = if editing_this {
+                    widget_col
+                } else if selected || part_base {
+                    shape_lit
+                } else {
+                    shape_idle
+                };
+                let fill_col = if editing_this {
+                    vec4(widget_col.x, widget_col.y, widget_col.z, 0.28)
+                } else if selected {
                     vec4(shape_lit.x, shape_lit.y, shape_lit.z, 0.34)
                 } else {
                     vec4(shape_idle.x, shape_idle.y, shape_idle.z, 0.14)
@@ -1660,19 +1812,24 @@ impl FabToolOverlay {
                         }
                     }
                     if !loops.is_empty() {
-                        self.hatch_loops(cx, &loops, if selected { 4.5 } else { 6.5 }, fill_col);
+                        self.hatch_loops(cx, &loops, if selected || editing_this { 4.5 } else { 6.5 }, fill_col);
                         for ring in &loops {
-                            if selected {
+                            if selected || editing_this {
                                 self.polyline(cx, ring, true, halo, 3.8, false);
                             }
-                            self.polyline(cx, ring, true, col, if selected { 2.2 } else { 1.6 }, false);
+                            self.polyline(cx, ring, true, col, if selected || editing_this { 2.2 } else { 1.6 }, false);
                         }
                     }
                 }
-                if selected {
+                if selected || editing_this {
                     let bbox: Vec<DVec2> = s.points.iter().filter_map(|p| on_pl(s.plane, *p, s.z)).collect();
                     if bbox.len() >= 3 {
-                        self.polyline(cx, &bbox, true, vec4(shape_lit.x, shape_lit.y, shape_lit.z, 0.42), 1.2, true);
+                        let box_col = if editing_this {
+                            vec4(widget_col.x, widget_col.y, widget_col.z, 0.92)
+                        } else {
+                            vec4(shape_lit.x, shape_lit.y, shape_lit.z, 0.42)
+                        };
+                        self.polyline(cx, &bbox, true, box_col, if editing_this { 1.8 } else { 1.2 }, true);
                     }
                 }
             } else if !in_overlap || selected {
@@ -2053,11 +2210,17 @@ impl FabToolOverlay {
             let axis = d.change.as_ref().and_then(|e| e.axis);
             let drag_kind = d.change.as_ref().filter(|e| e.held).map(|e| e.kind);
             let (base_mv, base_rt, base_sc, _) = super::sketch::sketch_gizmo_modes(state, rect, pane, &d);
-            let show_mv = base_mv || drag_kind == Some(EditKind::Grab);
-            let show_rt = base_rt || drag_kind == Some(EditKind::Turn);
+            let show_mv = base_mv || matches!(drag_kind, Some(EditKind::Grab | EditKind::GrabPlane(_)));
+            let show_rt = base_rt || matches!(drag_kind, Some(EditKind::Turn | EditKind::Tilt(_)));
             let show_sc = base_sc || drag_kind == Some(EditKind::Scale);
             let ring_hot = drag_kind == Some(EditKind::Turn)
                 || matches!(d.hover_widget, Some(HoverWidget::Widget { kind: EditKind::Turn, .. }));
+            let tilt_hot = [
+                drag_kind == Some(EditKind::Tilt(0))
+                    || matches!(d.hover_widget, Some(HoverWidget::Widget { kind: EditKind::Tilt(0), .. })),
+                drag_kind == Some(EditKind::Tilt(1))
+                    || matches!(d.hover_widget, Some(HoverWidget::Widget { kind: EditKind::Tilt(1), .. })),
+            ];
             let scale_hot = drag_kind == Some(EditKind::Scale)
                 || matches!(d.hover_widget, Some(HoverWidget::Widget { kind: EditKind::Scale, .. }));
             let tan_in_hot = drag_kind == Some(EditKind::Tangent { out: false })
@@ -2110,13 +2273,13 @@ impl FabToolOverlay {
                 }
             }
             if show_rt {
-                if ring_hot {
-                    self.polyline(cx, &w.ring, false, halo, 3.6, false);
-                }
-                let ring_col = if ring_hot { widget_hot } else { vec4(widget_col.x, widget_col.y, widget_col.z, 0.88) };
-                self.polyline(cx, &w.ring, false, ring_col, if ring_hot { 2.2 } else { 1.5 }, false);
-                // Rotation direction cue on the vertex ring (with tangent chevrons when active/hovered).
                 if let Some(vw) = w.vertex {
+                    if ring_hot {
+                        self.polyline(cx, &w.ring, false, halo, 3.6, false);
+                    }
+                    let ring_col = if ring_hot { widget_hot } else { vec4(widget_col.x, widget_col.y, widget_col.z, 0.88) };
+                    self.polyline(cx, &w.ring, false, ring_col, if ring_hot { 2.2 } else { 1.5 }, false);
+                    // Rotation direction cue on the vertex ring (with tangent chevrons when active/hovered).
                     if let Some(tick) = vw.ring_tick {
                         let rad = tick - w.at;
                         let rlen = rad.length();
@@ -2134,14 +2297,78 @@ impl FabToolOverlay {
                             self.halo_text(cx, tick + dvec2(14.0, -8.0), &format!("Rotate {sign}{:.0}°", vw.turn), widget_hot);
                         }
                     }
+                } else {
+                    // Whole-shape / 2D text 3-axis rotation sphere: blue Z/N ring + red X/U & green Y/V tilt rings.
+                    if drag_kind.is_none_or(|k| k == EditKind::Turn) {
+                        if ring_hot {
+                            self.polyline(cx, &w.ring, false, halo, 3.8, false);
+                        }
+                        let z_col = if ring_hot { widget_hot } else { vec4(colours[2].x, colours[2].y, colours[2].z, 0.88) };
+                        self.polyline(cx, &w.ring, false, z_col, if ring_hot { 2.4 } else { 1.7 }, false);
+                    }
+                    for (k, pts) in w.tilt.iter().enumerate() {
+                        if pts.len() >= 2 && drag_kind.is_none_or(|dk| dk == EditKind::Tilt(k as u8)) {
+                            let hot = tilt_hot[k];
+                            if hot {
+                                self.polyline(cx, pts, false, halo, 3.8, false);
+                            }
+                            let c_ax = colours[k];
+                            let col = if hot { widget_hot } else { vec4(c_ax.x, c_ax.y, c_ax.z, 0.85) };
+                            self.polyline(cx, pts, false, col, if hot { 2.4 } else { 1.7 }, false);
+                        }
+                    }
+                    if let Some(e) = d.change.as_ref().filter(|e| e.held) {
+                        match e.kind {
+                            EditKind::Turn => {
+                                let deg = super::sketch::effective_turn_deg(e);
+                                self.halo_text(cx, e.to + dvec2(14.0, -8.0), &format!("Z {deg:+.1}°"), widget_hot);
+                            }
+                            EditKind::Tilt(a) => {
+                                let deg = super::sketch::effective_tilt_deg(e);
+                                let lbl = if a == 0 { "X" } else { "Y" };
+                                self.halo_text(cx, e.to + dvec2(14.0, -8.0), &format!("{lbl} {deg:+.1}°"), widget_hot);
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
             if show_mv {
+                // Translucent planar 3D move squares (YZ red, XZ green, XY blue) for whole-shape positioning in space.
+                for (i, quad) in w.planes.iter().enumerate() {
+                    let Some(quad) = quad else { continue };
+                    let pl_axis = [super::sketch::Axis::X, super::sketch::Axis::Y, super::sketch::Axis::Z][i];
+                    let active = drag_kind == Some(EditKind::GrabPlane(pl_axis));
+                    let hovered = matches!(d.hover_widget, Some(HoverWidget::Widget { kind: EditKind::GrabPlane(a), .. }) if a == pl_axis);
+                    if drag_kind.is_some() && !active {
+                        continue;
+                    }
+                    let c = colours[i];
+                    let fill_a = if active { 0.42 } else if hovered { 0.34 } else { 0.16 };
+                    let edge_a = if active || hovered { 0.98 } else { 0.72 };
+                    let fill = vec4(c.x, c.y, c.z, fill_a);
+                    let edge = if active || hovered { widget_hot } else { vec4(c.x, c.y, c.z, edge_a) };
+                    self.hatch(cx, quad, 3.0, fill);
+                    self.polyline(cx, quad, true, halo, if active || hovered { 2.8 } else { 2.0 }, false);
+                    self.polyline(cx, quad, true, edge, if active || hovered { 1.9 } else { 1.2 }, false);
+                }
                 for (i, end) in w.arms.iter().enumerate() {
                     let Some(end) = end else { continue };
-                    let on_axis = axis.is_some_and(|a| a as usize == i);
-                    self.seg(cx, w.at, *end, colours[i], if on_axis { 3.0 } else { 2.0 }, false);
-                    self.marker(cx, *end, 4.5, colours[i], DISC, false);
+                    let ax = [super::sketch::Axis::X, super::sketch::Axis::Y, super::sketch::Axis::Z][i];
+                    let on_axis = axis.is_some_and(|a| a as usize == i)
+                        || matches!(d.hover_widget, Some(HoverWidget::Widget { kind: EditKind::Grab, axis: Some(a), .. }) if a == ax);
+                    let dir = *end - w.at;
+                    let len = dir.length();
+                    let col = if on_axis { widget_hot } else { colours[i] };
+                    let sw = if on_axis { 2.8 } else { 2.1 };
+                    self.seg(cx, w.at, *end, halo, sw + 1.8, false);
+                    self.seg(cx, w.at, *end, col, sw, false);
+                    if len > 4.0 {
+                        let dn = dir / len;
+                        self.arrow_head(cx, *end, dn, 7.5, 4.6, sw, col);
+                    } else {
+                        self.marker(cx, *end, 4.5, col, DISC, false);
+                    }
                 }
             }
             if show_sc {
@@ -2176,6 +2403,22 @@ impl FabToolOverlay {
             }
             let center_hov = matches!(d.hover_widget, Some(HoverWidget::Widget { kind: EditKind::Grab, axis: None, .. }));
             self.marker(cx, w.at, if center_hov { 7.0 } else { 6.0 }, if center_hov { widget_hot } else { widget_col }, DISC, true);
+        }
+        // Live 3D axis guide & readout for modal G/R/S and active Move/Scale drags.
+        if let Some(hud) = super::sketch::active_transform_hud(state, rect, pane, &d) {
+            let colours = [vec4(0.94, 0.30, 0.33, 1.0), vec4(0.45, 0.80, 0.25, 1.0), vec4(0.25, 0.55, 0.98, 1.0)];
+            if let Some((a, b, idx)) = hud.axis_guide {
+                let c = colours[idx.min(2)];
+                self.seg(cx, a, b, vec4(c.x, c.y, c.z, 0.55), 1.4, true);
+            }
+            let already_drawn_rot = d.change.as_ref().is_some_and(|e| e.held && matches!(e.kind, EditKind::Turn | EditKind::Tilt(_)));
+            if !already_drawn_rot {
+                let col = hud.color_idx.map_or(widget_hot, |i| {
+                    let c = colours[i.min(2)];
+                    vec4((c.x + 0.35).min(1.0), (c.y + 0.35).min(1.0), (c.z + 0.35).min(1.0), 1.0)
+                });
+                self.halo_text(cx, hud.anchor, &hud.label, col);
+            }
         }
         // What the pointer snapped to: visual axis/alignment guide line, distinct marker glyph,
         // and crisp label.
@@ -2817,10 +3060,20 @@ impl FabToolOverlay {
                                     };
                                     (title, "Drag handle to rotate & adjust smoothness · Shift snaps")
                                 }
-                                (None, EditKind::Grab, None) if move_on => ("Move 2D shape".to_string(), "Drag to move · Click for gizmo pie"),
+                                (None, EditKind::Grab, None) if move_on => ("Move shape in 3D".to_string(), "Drag to move · Click for gizmo pie"),
                                 (None, EditKind::Grab, None) => ("Gizmo menu".to_string(), "Click for gizmo pie"),
                                 (None, EditKind::Grab, Some(a)) => (format!("Move shape along {a:?}"), "Drag along axis"),
-                                (None, EditKind::Turn, _) => ("Rotate 2D shape".to_string(), "Drag ring to turn on plane"),
+                                (_, EditKind::GrabPlane(a), _) => {
+                                    let pl = match a {
+                                        super::sketch::Axis::X => "YZ",
+                                        super::sketch::Axis::Y => "XZ",
+                                        super::sketch::Axis::Z => "XY",
+                                    };
+                                    (format!("Move shape in {pl} plane"), "Drag freely across plane")
+                                }
+                                (None, EditKind::Turn, _) => ("Rotate around Z".to_string(), "Drag ring to rotate on plane"),
+                                (_, EditKind::Tilt(0), _) => ("Rotate around X".to_string(), "Drag ring to tilt around X · Shift snaps 5°"),
+                                (_, EditKind::Tilt(_), _) => ("Rotate around Y".to_string(), "Drag ring to tilt around Y · Shift snaps 5°"),
                                 (None, EditKind::Scale, _) => ("Scale 2D shape".to_string(), "Drag square to scale shape"),
                                 (None, EditKind::Tangent { .. }, _) => ("Spline tangent".to_string(), "Drag handle to reshape spline"),
                             };
@@ -2848,14 +3101,24 @@ impl FabToolOverlay {
                     EditKind::Turn => "Rotate vertex · Shift snaps 15°",
                     EditKind::Scale => "Scale vertex (pointy ↔ soft) · Shift snaps 25%",
                     EditKind::Tangent { .. } => "Spline tangent · Shift snaps",
-                    EditKind::Grab => "Move vertex",
+                    EditKind::Grab | EditKind::GrabPlane(_) | EditKind::Tilt(_) => "Move vertex",
                 };
                 self.halo_text(cx, e.to + dvec2(14.0, 10.0), &format!("{what} · click or Enter applies · Esc"), widget_col);
             } else {
                 let what = match (e.kind, e.axis) {
                     (super::sketch::EditKind::Grab, None) => "Move".to_string(),
                     (super::sketch::EditKind::Grab, Some(a)) => format!("Move along {a:?}"),
-                    (super::sketch::EditKind::Turn, _) => "Turn".to_string(),
+                    (super::sketch::EditKind::GrabPlane(a), _) => {
+                        let pl = match a {
+                            super::sketch::Axis::X => "YZ",
+                            super::sketch::Axis::Y => "XZ",
+                            super::sketch::Axis::Z => "XY",
+                        };
+                        format!("Move in {pl} plane")
+                    }
+                    (super::sketch::EditKind::Turn, _) => format!("Rotate Z {:+.1}°", super::sketch::effective_turn_deg(e)),
+                    (super::sketch::EditKind::Tilt(0), _) => format!("Rotate X {:+.1}°", super::sketch::effective_tilt_deg(e)),
+                    (super::sketch::EditKind::Tilt(_), _) => format!("Rotate Y {:+.1}°", super::sketch::effective_tilt_deg(e)),
                     (super::sketch::EditKind::Scale, None) => "Scale".to_string(),
                     (super::sketch::EditKind::Scale, Some(a)) => format!("Scale along {a:?}"),
                     (super::sketch::EditKind::Tangent { .. }, _) => "Tangent".to_string(),
@@ -4594,6 +4857,14 @@ impl Widget for FabToolOverlay {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if self.blink_timer.is_event(event).is_some() {
+            if super::sketch::text_editing() {
+                self.area.redraw(cx);
+            } else {
+                cx.stop_timer(self.blink_timer);
+                self.blink_timer = Timer::empty();
+            }
+        }
         if let Some(ne) = self.next_frame.is_event(event) {
             let dt = if self.last_time > 0.0 {
                 (ne.time - self.last_time).clamp(0.0, 0.25) as f32
@@ -4763,6 +5034,7 @@ impl Widget for FabToolOverlay {
                         line_y += (drawn.size.y + 4.0).max(20.0);
                     }
                     self.draw_post_op_dim(cx, &proj, rect);
+                    self.draw_inline_text_edit(cx, state, rect);
                 }
                 self.notice_revision = state.ui.notices.revision;
                 self.preview_shown = state.plate.preview;
@@ -4780,6 +5052,14 @@ impl Widget for FabToolOverlay {
         }
         if wants_frames {
             self.next_frame = cx.new_next_frame();
+        }
+        if super::sketch::active_text_edit().is_some_and(|te| te.pane == self.pane) {
+            if self.blink_timer.is_empty() {
+                self.blink_timer = cx.start_interval(0.5);
+            }
+        } else if !self.blink_timer.is_empty() {
+            cx.stop_timer(self.blink_timer);
+            self.blink_timer = Timer::empty();
         }
         DrawStep::done()
     }
@@ -4851,7 +5131,7 @@ mod tests {
             state.ui.gizmo = GizmoMode::Shape;
             state.plate.preview = true;
             state.picks.list = Arc::new(vec![picks::PickView { id: "edge".into(), kind: "edge".into(), label: "Edge".into(),
-                object: "body".into(), at: None, bounds: None, outline: Arc::default(), tint: Vec::new() }]);
+                object: "body".into(), at: None, bounds: None, outline: Arc::default(), surface: None, tint: Vec::new() }]);
             state.picks.repeat = Some(picks::Repeat { command: "round".into(), value: 2., words: "Round 2 mm".into() });
         }
         test.draw();

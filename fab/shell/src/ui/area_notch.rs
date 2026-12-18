@@ -285,16 +285,26 @@ impl CornerPress {
 /// The height of the tab bar a nub sits in (`FabPanelTabBar`).
 pub(crate) const BAR_H: f64 = 28.0;
 
-/// A panel editor's toolbar (`widgets::FabEditorBar`): its height, and the room at its left end
-/// its area's nub takes (the chip, 22 wide, `TOOL_INSET` in, then a gap before the bar's rule).
-pub(crate) const TOOLBAR_H: f64 = 40.0;
+/// Outer inset around every floating tab toolbar (`widgets::FabEditorBar`).
+pub(crate) const TOOLBAR_MARGIN_X: f64 = 10.0;
+pub(crate) const TOOLBAR_MARGIN_TOP: f64 = 10.0;
+pub(crate) const TOOLBAR_MARGIN_BOTTOM: f64 = 4.0;
+/// Height of the floating tab toolbar pill itself.
+pub(crate) const TOOLBAR_BAR_H: f64 = 36.0;
+/// Total vertical reach from the area's top edge to the floating toolbar's bottom edge
+/// (`TOOLBAR_MARGIN_TOP + TOOLBAR_BAR_H`): overlays below it measure from here.
+pub(crate) const TOOLBAR_H: f64 = TOOLBAR_MARGIN_TOP + TOOLBAR_BAR_H;
+/// Room at the floating toolbar's left end reserved for its area's editor-switcher chip.
 pub(crate) const TOOLBAR_SLOT: f64 = 34.0;
 /// The inset a toolbar keeps at its right end, matching the left nub's inset.
 pub(crate) const TOOLBAR_END: f64 = TOOL_INSET;
 const TOOL_INSET: f64 = 6.0;
 /// Where a toolbar's nub draws from its editor's top-left: its chip (the template's 8, 4 in,
-/// 20 high) `TOOL_INSET` in and centred in the toolbar's height.
-const TOOL_AT: DVec2 = DVec2 { x: TOOL_INSET - 8.0, y: (TOOLBAR_H - 20.0) / 2.0 - 4.0 };
+/// 20 high) `TOOL_INSET` inside the floating toolbar's left edge and vertically centred in the pill.
+const TOOL_AT: DVec2 = DVec2 {
+    x: TOOLBAR_MARGIN_X + TOOL_INSET - 8.0,
+    y: TOOLBAR_MARGIN_TOP + (TOOLBAR_BAR_H - 20.0) / 2.0 - 4.0,
+};
 
 /// Where a nub sits in its area, and its look there.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -903,7 +913,10 @@ impl Widget for FabAreaNotches {
                     let at = if area.bar {
                         dvec2(rect.pos.x + rect.size.x - 24.0, rect.pos.y - BAR_H + (BAR_H - 20.0) / 2.0)
                     } else {
-                        dvec2(rect.pos.x + rect.size.x - 32.0, rect.pos.y + 6.0)
+                        dvec2(
+                            rect.pos.x + rect.size.x - TOOLBAR_MARGIN_X - 26.0,
+                            rect.pos.y + TOOLBAR_MARGIN_TOP + (TOOLBAR_BAR_H - 20.0) / 2.0,
+                        )
                     };
                     let walk = max_btn.walk(cx).with_abs_pos(at);
                     max_btn.draw_walk_all(cx, scope, walk);

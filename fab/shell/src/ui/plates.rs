@@ -1,9 +1,11 @@
-//! The Plates panel, the first tab on the left: New plate and a search at the top, then every
-//! plate as a card in a grid (as many columns as the panel's width holds), the most recently
-//! edited first, each with its picture, its name (a `*` while its
-//! edits are not in its file), its printer, when it was last edited and where it came from;
-//! then the demos. A click puts a plate on the bed (the one it replaces keeps every edit); a
-//! demo opens as it ships and its first edit makes the person's own plate. A plate's menu
+//! The Plates (Project browser) panel, docked on the right at startup: new-project options
+//! (Design, Print, Electronics) and search in the toolbar, a top AI project-prompt input
+//! (submitting replaces the Project browser in-place with the AI chat), then every plate as a
+//! card in a grid (as many columns as the panel's width holds), the most recently edited first,
+//! each with its picture, its name (a `*` while its edits are not in its file), its printer,
+//! when it was last edited and where it came from; then the demos. Selecting a project opens it
+//! on the bed and smoothly closes the Project browser dock; a demo opens as it ships and its
+//! first edit makes the person's own plate. A plate's menu
 //! (right-click or its ⋯) duplicates it, renames it, takes it off the list with its files kept,
 //! or, after a confirm in a dialog at the window's centre (`FabTrashAsk`), moves its files to the
 //! Trash. A marquee over the cards (or Cmd/Shift-click) marks several plates: Delete, or a marked
@@ -49,7 +51,7 @@ fn lines(list: &PlateList, query: &str) -> Vec<Line> {
     let mut out = vec![Line::Head("Plates")];
     let plates: Vec<usize> = (0..list.plates.len()).filter(|&i| matches(all[i], query)).collect();
     if plates.is_empty() {
-        out.push(Line::Note(if list.plates.is_empty() { "No plates yet. New plate starts one; a demo becomes your own plate when you edit it." } else { "No plate matches." }));
+        out.push(Line::Note(if list.plates.is_empty() { "No projects yet. Start a new Design, Print, or Electronics project above, or pick a demo below." } else { "No project matches." }));
     }
     out.extend(plates.into_iter().map(Line::Card));
     let demos: Vec<usize> = (list.plates.len()..all.len()).filter(|&i| matches(all[i], query)).collect();
@@ -144,6 +146,35 @@ script_mod! {
         width: 24
         height: 22
         draw_icon +: {color: fab.color_text_dim}
+    }
+
+    // Momentary outlined action button for the three new-project options (Design, Print,
+    // Electronics): neutral hairline outline with no solid accent fill so it reads as an
+    // action rather than an active toggle.
+    let NewProjectBtn = mod.widgets.FabButton{
+        height: 24
+        padding: Inset{left: 8 right: 8 top: 0 bottom: 0}
+        draw_bg +: {
+            color: vec4(0.0, 0.0, 0.0, 0.0)
+            color_hover: fab.color_button_hover
+            color_down: fab.color_button_down
+            color_focus: vec4(0.0, 0.0, 0.0, 0.0)
+            color_disabled: vec4(0.0, 0.0, 0.0, 0.0)
+            border_radius: fab.radius
+            border_size: 1.0
+            border_color: fab.color_group_border
+            border_color_hover: fab.color_border_light
+            border_color_down: fab.color_border_light
+            border_color_focus: fab.color_focus_ring
+            border_color_disabled: fab.color_group_border
+        }
+        draw_text +: {
+            color: fab.color_flat_ink
+            color_hover: fab.color_flat_ink_hover
+            color_down: fab.color_flat_ink_down
+            color_focus: fab.color_flat_ink_focus
+            color_disabled: fab.color_disabled_ink
+        }
     }
 
     // A plate's card: its picture (or a quiet cube until it has one) with its menu in the
@@ -295,12 +326,123 @@ script_mod! {
                 return sdf.result
             }
         }
-        // the toolbar: the area's editor selector, then New plate and the search
+        // the toolbar: the area's editor selector, the 3 new-project actions, and the search
         tools := mod.widgets.FabEditorBar{
-            new := mod.widgets.FabButtonAccent{ text: "New plate" height: #(crate::ui::widgets::SEARCH_REST) a11y: {label: "New plate"} }
+            new_label := mod.widgets.FabLabelSmall{
+                text: "New"
+                margin: Inset{right: 1}
+            }
+            new_projects := View{
+                width: Fit
+                height: Fit
+                flow: Right
+                align: Align{y: 0.5}
+                spacing: 4
+                FabTip{ text: "Start a new 3D design project"
+                    new_design := NewProjectBtn{ text: "Design" a11y: {label: "New design project"} }
+                }
+                FabTip{ text: "Start a new print plate project"
+                    new_print := NewProjectBtn{ text: "Print" a11y: {label: "New print project"} }
+                }
+                FabTip{ text: "Start a new electronics project"
+                    new_electronics := NewProjectBtn{ text: "Electronics" a11y: {label: "New electronics project"} }
+                }
+            }
             search := mod.widgets.FabSearch{
                 width: Fill{min: 60}
-                row +: { input +: { empty_text: "Search plates" a11y: {label: "Search plates"} } }
+                row +: { input +: { empty_text: "Search projects" a11y: {label: "Search projects"} } }
+            }
+        }
+        // Top AI project prompt: submitting replaces the Project browser with the AI chat.
+        ai_bar := View{
+            width: Fill
+            height: Fit
+            padding: Inset{left: 10 right: 10 top: 4 bottom: 6}
+            ai_box := View{
+                width: Fill
+                height: Fit
+                flow: Right
+                spacing: 6
+                padding: Inset{left: 8 right: 6 top: 6 bottom: 6}
+                align: Align{x: 0.0 y: 0.0}
+                show_bg: true
+                draw_bg +: {
+                    pixel: fn() {
+                        let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                        sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, fab.radius_lg)
+                        sdf.fill_keep(fab.color_input_field)
+                        sdf.stroke(fab.color_group_border, 1.0)
+                        return sdf.result
+                    }
+                }
+                spark := mod.widgets.FabIcon{
+                    width: 14
+                    height: 14
+                    margin: Inset{top: 4}
+                    icon_walk: Walk{ width: 14 height: 14 }
+                    draw_icon +: {
+                        color: fab.color_accent
+                        svg: crate_resource("self://resources/icons/spark.svg")
+                    }
+                }
+                ai_input := TextInputFlat{
+                    width: Fill
+                    height: Fit
+                    min_height: 36.0
+                    margin: 0.0
+                    padding: Inset{left: 0 right: 2 top: 2 bottom: 2}
+                    is_multiline: true
+                    submit_on_enter: true
+                    empty_text: "Describe your project, ask the agent to research measurements online, etc."
+                    a11y: {label: "Describe your project for the AI assistant"}
+                    draw_bg +: {
+                        color: vec4(0.0, 0.0, 0.0, 0.0)
+                        color_hover: vec4(0.0, 0.0, 0.0, 0.0)
+                        color_focus: vec4(0.0, 0.0, 0.0, 0.0)
+                        color_down: vec4(0.0, 0.0, 0.0, 0.0)
+                        color_empty: vec4(0.0, 0.0, 0.0, 0.0)
+                        color_2: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
+                        border_size: 0.0
+                        border_color: vec4(0.0, 0.0, 0.0, 0.0)
+                        border_color_hover: vec4(0.0, 0.0, 0.0, 0.0)
+                        border_color_focus: vec4(0.0, 0.0, 0.0, 0.0)
+                        border_color_down: vec4(0.0, 0.0, 0.0, 0.0)
+                        border_color_empty: vec4(0.0, 0.0, 0.0, 0.0)
+                        border_color_disabled: vec4(0.0, 0.0, 0.0, 0.0)
+                        border_color_2: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
+                    }
+                    draw_text +: {
+                        color: fab.color_text_input
+                        color_hover: fab.color_text_input_hover
+                        color_focus: fab.color_text_input_hover
+                        color_down: fab.color_text_input_down
+                        color_disabled: fab.color_text_input_muted
+                        color_empty: fab.color_text_input_placeholder
+                        color_empty_hover: fab.color_text_input_placeholder
+                        color_empty_focus: fab.color_text_input_placeholder
+                        text_style: theme.font_regular{
+                            font_size: fab.font_size_ui
+                        }
+                    }
+                    draw_cursor +: {
+                        color: fab.color_text_input
+                    }
+                }
+                FabTip{ text: "Start project in AI chat (Enter)"
+                    ai_send := mod.widgets.FabIconButton{
+                        width: 22
+                        height: 22
+                        margin: Inset{top: 1}
+                        a11y: {label: "Send project prompt to AI assistant"}
+                        icon_walk: Walk{ width: 13 height: 13 }
+                        draw_icon +: {
+                            color: fab.color_text_dim
+                            color_hover: fab.color_accent
+                            color_down: fab.color_accent
+                            svg: crate_resource("self://resources/icons/go_to.svg")
+                        }
+                    }
+                }
             }
         }
         mod.widgets.FabHr{}
@@ -433,11 +575,12 @@ impl FabPlatesPanel {
         }
     }
 
-    fn open(&mut self, cx: &mut Cx, card: &PlateCard, state: &AppState) {
+    pub(crate) fn open(&mut self, cx: &mut Cx, card: &PlateCard, state: &AppState) {
         let on_bed = state.plates.on_bed.as_deref() == Some(card.id.as_str()) && state.plates.on_demo == card.demo;
         if !on_bed {
             cx.action(open_action(card));
         }
+        cx.action(ShellAction::ClosePlates);
     }
 
     fn open_menu_for(&mut self, cx: &mut Cx, card: &PlateCard, anchor: Rect) {
@@ -541,6 +684,7 @@ impl FabPlatesPanel {
         let Some(plate) = self.menu_for.take() else { return };
         if id == live_id!(plate_open) {
             cx.action(ShellAction::OpenPlate(plate));
+            cx.action(ShellAction::ClosePlates);
         } else if id == live_id!(plate_duplicate) {
             cx.action(ShellAction::DuplicatePlate(plate));
         } else if id == live_id!(plate_rename) {
@@ -668,8 +812,27 @@ impl Widget for FabPlatesPanel {
         if let Some(id) = menu_picked(actions, PLATE_MENU) {
             self.picked(cx, id);
         }
-        if self.view.button(cx, ids!(tools.new)).clicked(actions) {
-            cx.action(ShellAction::Command("new plate".into()));
+        if self.view.button(cx, ids!(tools.new_projects.new_design)).clicked(actions) {
+            cx.action(ShellAction::NewProject(NewProjectKind::Design));
+        }
+        if self.view.button(cx, ids!(tools.new_projects.new_print)).clicked(actions) {
+            cx.action(ShellAction::NewProject(NewProjectKind::Print));
+        }
+        if self.view.button(cx, ids!(tools.new_projects.new_electronics)).clicked(actions) {
+            cx.action(ShellAction::NewProject(NewProjectKind::Electronics));
+        }
+        let ai_input = self.view.text_input(cx, ids!(ai_bar.ai_box.ai_input));
+        let ai_submit = ai_input
+            .returned(actions)
+            .map(|(text, _)| text)
+            .or_else(|| self.view.button(cx, ids!(ai_bar.ai_box.ai_send)).clicked(actions).then(|| ai_input.text()));
+        if let Some(raw) = ai_submit {
+            let prompt = raw.trim().to_string();
+            if !prompt.is_empty() {
+                ai_input.set_text(cx, "");
+                cx.action(ShellAction::StartAiProject(prompt));
+                self.view.redraw(cx);
+            }
         }
         if let Some(text) = self.view.text_input(cx, ids!(tools.search.row.input)).changed(actions) {
             self.query = text;
@@ -881,7 +1044,7 @@ mod tests {
         };
         let g = |s: &str| Line::Group(s.to_string());
         assert_eq!(lines(&list, ""), vec![Line::Head("Plates"), Line::Card(0), Line::Head("Demos"), Line::Card(1), Line::Card(4), g("Studio"), Line::Card(2), Line::Card(5), g("Showpieces"), Line::Card(3)]);
-        assert_eq!(lines(&list, "puppet"), vec![Line::Head("Plates"), Line::Note("No plate matches."), Line::Head("Demos"), g("Studio"), Line::Card(5)]);
+        assert_eq!(lines(&list, "puppet"), vec![Line::Head("Plates"), Line::Note("No project matches."), Line::Head("Demos"), g("Studio"), Line::Card(5)]);
     }
 }
 

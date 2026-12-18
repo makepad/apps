@@ -1044,12 +1044,21 @@ mod tests {
 
     #[test]
     fn area_width_matches_default_design_and_narrow_splits() {
-        let (mut tree, _) = Origin::Design.tree();
-        let plate = tree.lead_plate_area(None).unwrap();
-        let code = tree.showing(Editor::Code).unwrap();
         let width = |tree: &AreaTree, area, room, narrow, alone| {
             tree.area_width(area, room, narrow, alone, 3.0, (216.0, 50.0))
         };
+
+        // Default startup Design: 3D view on the left, Project browser docked on the right (380pt).
+        let (startup, _) = Origin::Design.tree();
+        let startup_plate = startup.lead_plate_area(None).unwrap();
+        let startup_plates = startup.showing(Editor::Plates).unwrap();
+        assert_eq!(width(&startup, startup_plate, 1600.0, false, None), Some(1220.0));
+        assert_eq!(width(&startup, startup_plates, 1600.0, false, None), Some(377.0));
+
+        // Nested 4-pane Design layout (with Parts/Plates left, Code centre-right, Slicer/Overrides right).
+        let mut tree = crate::workspaces::design_with_parts((true, None));
+        let plate = tree.lead_plate_area(None).unwrap();
+        let code = tree.showing(Editor::Code).unwrap();
         for (room, expected) in [(1594.0, 581.0), (1600.0, 587.0), (1500.0, 487.0), (1700.0, 687.0)] {
             assert_eq!(width(&tree, plate, room, false, None), Some(expected));
         }

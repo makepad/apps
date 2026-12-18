@@ -506,7 +506,8 @@ mod tests {
         assert_eq!(state.ui.nav, NavScheme::Fab);
         assert!(!state.ui.invert_wheel);
         assert_eq!(state.ui.part_side_w, PART_SIDE_W);
-        assert!(state.ui.code_shown(), "workspace construction ignores the saved code split");
+        assert!(!state.ui.code_shown(), "default Design opens without Code split");
+        assert!(state.ui.workspaces.current().tree.showing(crate::ui::editors::Editor::Plates).is_some(), "default Design opens with Project browser");
         assert_eq!(state.view.look, default_look());
         assert!(!state.view.camera(pane).ortho);
         assert_eq!(state.model_sources, Default::default());
@@ -523,7 +524,8 @@ mod tests {
         assert_eq!(state.ui.modelling, Modelling::Exact, "startup restores the saved Exact preference");
         assert!(state.ui.invert_wheel);
         assert_eq!(state.ui.part_side_w, 420.0);
-        assert!(!state.ui.code_shown(), "Design restores the saved code split");
+        assert!(!state.ui.code_shown(), "Design restores without Code split");
+        assert_eq!(load_code(), (false, Some(520.0)), "saved code toggle width still loads");
         assert_eq!(state.view.look, PartLook::Mesh);
         assert_eq!(state.ui.workspaces.rev, 1);
         assert_eq!(state.ui.workspaces.instance_rev, 1);

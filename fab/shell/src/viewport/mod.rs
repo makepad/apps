@@ -735,7 +735,8 @@ fn pick_lines(state: &AppState, pane: PaneId) -> [Vec<Vec<Vec3f>>; 4] {
     };
     let mut out: [Vec<Vec<Vec3f>>; 4] = Default::default();
     if crate::tools::picks::active(state)
-        && picks.filter.has_subelement()
+        && picks.filter.has_edge()
+        && !picks.filter.is_any_preset()
         && state.params.command.is_none()
     {
         let has_sel = !state.scene_state.selection.set.is_empty();
@@ -757,8 +758,8 @@ fn pick_lines(state: &AppState, pane: PaneId) -> [Vec<Vec<Vec3f>>; 4] {
         }
     }
     for pick in picks.list.iter() {
-        // Exact face picks highlight their surface triangles (`pick_faces`) instead of boundary edges.
-        if pick.kind == "face" && pick.surface.is_some() {
+        // Exact face/feature picks highlight their surface triangles (`pick_faces`) instead of boundary edges.
+        if matches!(pick.kind.as_str(), "face" | "feature") && pick.surface.is_some() {
             continue;
         }
         let lit = picks.lit.as_deref() == Some(pick.id.as_str());
@@ -820,7 +821,7 @@ fn pick_faces(state: &AppState, pane: PaneId) -> [(Vec<u32>, Vec<f32>); 3] {
         if under.view.0 == *state.view.camera(pane) {
             if let Some(surface) = &under.surface {
                 let already_selected = picks.list.iter().any(|pick| {
-                    pick.kind == "face"
+                    matches!(pick.kind.as_str(), "face" | "feature")
                         && pick.object == under.object
                         && under.words == format!("{} {}", pick.kind, pick.label)
                 });
@@ -831,7 +832,7 @@ fn pick_faces(state: &AppState, pane: PaneId) -> [(Vec<u32>, Vec<f32>); 3] {
         }
     }
     for pick in picks.list.iter() {
-        if pick.kind != "face" {
+        if !matches!(pick.kind.as_str(), "face" | "feature") {
             continue;
         }
         if let Some(surface) = &pick.surface {
@@ -6626,6 +6627,35 @@ mod pick_overlay_key_tests {
             tint: Vec::new(),
         }]);
         assert_eq!(pick_lines(&state, pane)[2].len(), 2, "face without surface falls back to outline");
+
+        // 7. Feature picks with surface mesh highlight their triangles (group 1) and suppress boundary edges.
+        state.picks.list = Arc::new(vec![PickView {
+            id: "p4".into(),
+            kind: "feature".into(),
+            label: "extrude1".into(),
+            object: "box1/box1".into(),
+            at: None,
+            bounds: None,
+            outline: Arc::new(vec![vec![[10.0, -10.0, -10.0], [10.0, 10.0, -10.0]]]),
+            surface: Some(top_surface.clone()),
+            tint: Vec::new(),
+        }]);
+        let feat_lines = pick_lines(&state, pane);
+        assert!(feat_lines[2].is_empty() && feat_lines[3].is_empty(), "selected feature with surface must not draw boundary edges");
+        assert_eq!(pick_faces(&state, pane)[1].0.len(), 6, "selected feature highlights its surface triangles");
+
+        // 8. Topology edge wireframe (out[0]) is suppressed in Face-only and Any modes, shown in Edge mode.
+        state.plate.parts[0].sub_topology = Some(Arc::new(crate::api::PartSubTopology {
+            edges: vec![vec![[10.0, -10.0, -10.0], [10.0, 10.0, -10.0]]],
+            vertices: Vec::new(),
+        }));
+        state.ui.gizmo = crate::api::GizmoMode::Shape;
+        state.picks.filter = crate::tools::picks::PickFilter::FACE_ONLY;
+        assert!(pick_lines(&state, pane)[0].is_empty(), "face-only mode must not draw sharp-edge wireframe");
+        state.picks.filter = crate::tools::picks::PickFilter::ANY;
+        assert!(pick_lines(&state, pane)[0].is_empty(), "any mode must not draw all-edges blue wireframe");
+        state.picks.filter = crate::tools::picks::PickFilter::EDGE_ONLY;
+        assert_eq!(pick_lines(&state, pane)[0].len(), 1, "edge-only mode still draws selectable edge guides");
     }
 
     #[test]

@@ -1084,16 +1084,17 @@ script_mod! {
             return self.draw_pass.camera_projection * (self.draw_pass.camera_view * self.world)
         }
         pixel: fn() {
+            let dpi = max(self.draw_pass.dpi_factor, 1.0)
             let lo = min(self.shadow_offset, vec2(0.0, 0.0)) - vec2(self.shadow_radius, self.shadow_radius)
             let hi = max(self.shadow_offset, vec2(0.0, 0.0)) + vec2(self.shadow_radius, self.shadow_radius)
             // this pixel in the card's own points (0,0 its top left)
             let p = self.pos * (self.rect_size + hi - lo) + lo
             let shade = GaussShadow.rounded_box_shadow(self.shadow_offset, self.rect_size + self.shadow_offset, p, self.shadow_radius * 0.5, self.radius)
-            let sdf = Sdf2d.viewport(p)
+            let sdf = Sdf2d.viewport_px(p, dpi)
             sdf.clear(self.shadow_color * shade)
             sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, self.radius)
             sdf.fill_keep(self.color)
-            sdf.stroke(self.border_color, 1.0)
+            sdf.stroke(self.border_color, 0.5)
             return sdf.result * self.fade
         }
     }
@@ -1375,12 +1376,13 @@ script_mod! {
             bar_offset_x: instance(0.0)
             bar_width: instance(0.0)
             pixel: fn() {
+                let dpi = max(self.draw_pass.dpi_factor, 1.0)
                 let bw = max(self.bar_width, self.rect_size.x)
                 let p = self.pos * self.rect_size + vec2(self.bar_offset_x, 0.0)
-                let sdf = Sdf2d.viewport(p)
+                let sdf = Sdf2d.viewport_px(p, dpi)
                 sdf.box(0.5, 0.5, bw - 1.0, self.rect_size.y - 1.0, self.radius)
                 sdf.fill_keep(self.color)
-                sdf.stroke(self.border_color, 1.0)
+                sdf.stroke(self.border_color, 0.5)
                 return sdf.result
             }
         }

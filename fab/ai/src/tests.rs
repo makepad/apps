@@ -4710,6 +4710,16 @@ fn any_pick_resolves_vertex_edge_and_face() {
     assert!(e2.ok && s.picks.list.len() == 2 && s.picks.list.iter().all(|p| p.kind == Kind::Edge), "Shift-add must accumulate multiple edges: {}", e2.text);
     let eb = s.edge_bevel_plan(&[]).expect("multi-edge bevel plan succeeds");
     assert_eq!(eb.round.picks.len(), 2);
+
+    // 5. Feature hover + click on an exact solid populate surface triangles (while retaining outline fallback).
+    let hfeat = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "feature".into(), gesture: Gesture::Hover });
+    assert!(hfeat.ok && hfeat.text.contains("kind: \"feature\""), "expected feature hover: {}", hfeat.text);
+    let feat_hover_surf = s.picks.last_hover_surface.clone().expect("feature hover must populate last_hover_surface");
+    assert!(feat_hover_surf.indices.len() >= 6 && feat_hover_surf.indices.len() % 3 == 0);
+    let cfeat = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "feature".into(), gesture: Gesture::Click { add: false } });
+    assert!(cfeat.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Feature, "expected feature pick: {}", cfeat.text);
+    assert!(s.picks.list[0].surface.is_some(), "selected feature must populate Pick.surface");
+    assert!(!s.picks.list[0].outline.is_empty(), "selected feature retains outline fallback");
 }
 
 #[test]

@@ -2101,6 +2101,14 @@ impl App {
                 fab::tools::sketch::cancel_project_pick(cx);
                 return true;
             }
+            if fab::tools::sketch::is_offset_active() {
+                fab::tools::sketch::cancel_offset_op(cx);
+                return true;
+            }
+            if fab::tools::sketch::is_bridge_active() {
+                fab::tools::sketch::cancel_bridge_op(cx);
+                return true;
+            }
             if fab::tools::sketch::is_edge_loop_active() {
                 fab::tools::sketch::cancel_edge_loop_op(cx);
                 return true;
@@ -2382,6 +2390,16 @@ impl App {
                     fab::tools::sketch::step_face_inset(cx, step);
                     return true;
                 }
+                KeyCode::Minus | KeyCode::NumpadSubtract if !m.shift => {
+                    if fab::tools::sketch::face_inset_allows_signed()
+                        && !fab::tools::sketch::face_inset_has_typed()
+                    {
+                        fab::tools::sketch::face_inset_push_char(cx, '-');
+                    } else {
+                        fab::tools::sketch::step_face_inset(cx, -0.5);
+                    }
+                    return true;
+                }
                 KeyCode::Minus | KeyCode::NumpadSubtract | KeyCode::ArrowDown => {
                     let step = if m.shift { 0.1 } else { 0.5 };
                     fab::tools::sketch::step_face_inset(cx, -step);
@@ -2473,7 +2491,8 @@ impl App {
                 }
                 if ke.key_code == KeyCode::KeyI
                     && !ke.is_repeat
-                    && (self.state.picks.list.iter().any(|p| p.kind == "face")
+                    && (self.state.picks.list.iter().any(|p| matches!(p.kind.as_str(), "face" | "feature" | "edge" | "chain"))
+                        || fab::tools::sketch::selected(&self.state).iter().any(|s| s.text.is_none() && s.points.len() >= 2)
                         || fab::tools::picks::active(&self.state))
                 {
                     fab::tools::sketch::start_face_inset_op(cx, &self.state);
@@ -2511,6 +2530,34 @@ impl App {
                 fab::tools::sketch::start_edge_loop_op(cx, &self.state);
             }
             return true;
+        }
+        // Active Offset Curve mode keyboard controls (Esc cancels, Enter commits).
+        if fab::tools::sketch::is_offset_active() && !m.control && !m.logo && !m.alt && !ke.is_repeat {
+            match ke.key_code {
+                KeyCode::Escape => {
+                    fab::tools::sketch::cancel_offset_op(cx);
+                    return true;
+                }
+                KeyCode::ReturnKey | KeyCode::NumpadEnter => {
+                    fab::tools::sketch::commit_offset_op(cx, &self.state);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        // Active Bridge Splines mode keyboard controls (Esc cancels, Enter commits).
+        if fab::tools::sketch::is_bridge_active() && !m.control && !m.logo && !m.alt && !ke.is_repeat {
+            match ke.key_code {
+                KeyCode::Escape => {
+                    fab::tools::sketch::cancel_bridge_op(cx);
+                    return true;
+                }
+                KeyCode::ReturnKey | KeyCode::NumpadEnter => {
+                    fab::tools::sketch::commit_bridge_op(cx, &self.state);
+                    return true;
+                }
+                _ => {}
+            }
         }
         // Active Edge Loop Cut mode keyboard controls (Esc cancels, Enter executes, +/- adjusts count).
         if fab::tools::sketch::is_edge_loop_active() && !m.control && !m.logo && !m.alt {
@@ -8306,7 +8353,7 @@ impl App {
                         return;
                     }
                 };
-                let sketch_edit = matches!(a, PartAction::SketchRemake { .. } | PartAction::SketchSet { .. });
+                let sketch_edit = matches!(a, PartAction::SketchRemake { .. } | PartAction::SketchSet { .. } | PartAction::SketchBridge { .. });
                 if edits.is_empty() {
                     if sketch_edit && (self.previewing || self.taper_shown) {
                         if let Some(host) = &mut self.host {

@@ -1854,29 +1854,6 @@ script_mod! {
                             merge_cancel := mod.widgets.FabButton{ text: "Cancel" height: theme.prop_row_height }
                         }
                     }
-                    // The selected merged object's intersection seam bevel / chamfer control
-                    // (matching the extrusion bevel bar's Round / Chamfer UX).
-                    seam_bar := ToolRow{
-                        visible: false
-                        padding: Inset{left: 8 right: 8 top: 3 bottom: 3}
-                        spacing: 4
-                        a11y: {label: "Intersection bevel"}
-                        FabTip{ text: "Bevel size along the merged objects' intersection line (0: sharp intersection)"
-                            seam_val := mod.widgets.ValueInput{width: 148 height: theme.prop_row_height label: "Intersection" a11y: {label: "Intersection bevel"} min: 0.0 max: 200.0 step: 0.2 precision: 1 suffix: " mm"}
-                        }
-                        mod.widgets.FabButtonGroup{
-                            a11y: {role: "radio_group" label: "Intersection bevel style"}
-                            FabTip{ text: "Round intersection line (fillet)"
-                                seam_round := mod.widgets.FabSegmentTab{ text: "Round" a11y: {label: "Round intersection"} }
-                            }
-                            FabTip{ text: "Chamfered intersection line"
-                                seam_chamfer := mod.widgets.FabSegmentTab{ text: "Chamfer" a11y: {label: "Chamfer intersection"} }
-                            }
-                        }
-                        FabTip{ text: "Reset intersection bevel back to sharp (0.0 mm)"
-                            seam_reset := mod.widgets.FabButton{ text: "Reset" height: theme.prop_row_height visible: false }
-                        }
-                    }
                     // Contextual bar for picked edges / faces / features and live pick commands
                     // (Round, Chamfer, Pull, Hole, Shell, Offset, Mirror).
                     pick_bar := ToolRow{
@@ -3285,8 +3262,6 @@ struct ToolBarsKey {
     array: Option<ArrayBarKey>,
     /// Contextual overlapping objects bar (Combine / Subtract / Intersect + target-pick prompt).
     merge: Option<MergeBarKey>,
-    /// Selected merged object's intersection bevel (value bits, chamfer, max bits).
-    seam: Option<(u64, bool, u64)>,
     /// Selected subobject of a composed/boolean object: composition mode options.
     compose: Option<ComposeBarKey>,
     /// Number of selected linked instances eligible for "Make real".
@@ -3829,10 +3804,6 @@ pub struct FabStage {
     /// stay anchored to the style the drag began in even after live previews update `state.plate`.
     #[rust]
     bevel_drag_base: Option<(String, String, bool, bool)>,
-    /// Last synced active merged seam `(instance, value, chamfer, max)`, kept so a text edit in
-    /// `seam_bar` still commits on focus loss if the click that stole focus also deselected it.
-    #[rust]
-    last_seam: Option<(String, f64, bool, f64)>,
     /// Last synced active extrusion/loft `(instance, name, make)`, kept so a text edit in
     /// `bevel_bar` still commits on focus loss if the click that stole focus also deselected it.
     #[rust]
@@ -7219,55 +7190,6 @@ impl Widget for FabStage {
                 cx.redraw_area(v.area());
             }
         }
-        // Selected merged object's intersection seam bevel / chamfer (live preview while scrubbing).
-        let sb = v.widget(cx, ids!(model_ui.context.seam_bar));
-        let seam_ended_val = sb.value_input(cx, ids!(seam_val)).ended(actions).filter(|v| v.is_finite());
-        let active_seam_ctx = crate::tools::merge::active_seam(state)
-            .map(|s| (s.instance.clone(), s.value, s.chamfer, s.max))
-            .or_else(|| {
-                seam_ended_val?;
-                let (inst, val, ch, max) = self.last_seam.as_ref()?;
-                state
-                    .plate
-                    .merged_seams
-                    .iter()
-                    .find(|s| s.instance == *inst)
-                    .map(|s| (s.instance.clone(), s.value, s.chamfer, s.max))
-                    .or_else(|| Some((inst.clone(), *val, *ch, *max)))
-            });
-        if let Some((seam_instance, seam_value, seam_chamfer, seam_max)) = active_seam_ctx {
-            let mut next = (seam_value, seam_chamfer);
-            let mut ended = false;
-            if let Some(val) = seam_ended_val {
-                next.0 = val.clamp(0.0, seam_max);
-                ended = true;
-            }
-            if sb.radio_button(cx, ids!(seam_round)).clicked(actions) {
-                next.1 = false;
-                ended = true;
-            }
-            if sb.radio_button(cx, ids!(seam_chamfer)).clicked(actions) {
-                next.1 = true;
-                ended = true;
-            }
-            if sb.button(cx, ids!(seam_reset)).clicked(actions) {
-                next.0 = 0.0;
-                ended = true;
-            }
-            // While a live preview is active, `state.plate.merged_seams` already carries the
-            // previewed value, so commit on release and let the app compare against committed state.
-            if next != (seam_value, seam_chamfer) || (ended && state.plate.preview) {
-                cx.action(PartAction::SeamBevel {
-                    instance: seam_instance,
-                    value: next.0,
-                    chamfer: next.1,
-                });
-            } else if ended {
-                cx.action(PartAction::SeamBevelPreview(None));
-            } else if let Some(val) = sb.value_input(cx, ids!(seam_val)).changed(actions).filter(|v| v.is_finite()) {
-                cx.action(PartAction::SeamBevelPreview(Some((seam_instance, val.clamp(0.0, seam_max), seam_chamfer))));
-            }
-        }
         // Contextual pick selection / active command bar (`pick_bar`).
         let pkb = v.widget(cx, ids!(model_ui.context.pick_bar));
         if let Some(cmd) = state.params.command.as_ref() {
@@ -8500,22 +8422,6 @@ impl Widget for FabStage {
                 } else {
                     None
                 },
-                seam: crate::tools::merge::active_seam(state)
-                    .filter(|_| design && !crate::tools::array::active() && compose_target.is_none() && state.params.command.is_none() && !(crate::tools::picks::active(state) && !state.picks.list.is_empty()))
-                    .map(|s| {
-                        let d = crate::tools::merge::draft();
-                        let (mut val, mut ch) = match &d.drag {
-                            Some(dr) if dr.object == s.object => (dr.value, dr.chamfer),
-                            _ => (s.value, s.chamfer),
-                        };
-                        if let Some((cap_mm, cap_ch)) = crate::tools::merge::live_cap_for(state, s) {
-                            if cap_ch == ch && val > cap_mm + 1e-6 {
-                                val = cap_mm;
-                                ch = cap_ch;
-                            }
-                        }
-                        (val.to_bits(), ch, s.max.to_bits())
-                    }),
                 compose: compose_target.as_ref().filter(|_| !crate::tools::array::active()).map(|t| {
                     use std::hash::{DefaultHasher, Hash, Hasher};
                     let mut h = DefaultHasher::new();
@@ -8701,12 +8607,6 @@ impl Widget for FabStage {
                     self.last_extrusion = None;
                 }
             }
-            let seam_bar = v.widget(cx, ids!(model_ui.context.seam_bar));
-            if let Some(s) = crate::tools::merge::active_seam(state) {
-                self.last_seam = Some((s.instance.clone(), s.value, s.chamfer, s.max));
-            } else if !seam_bar.value_input(cx, ids!(seam_val)).borrow().is_some_and(|f| f.is_interacting()) {
-                self.last_seam = None;
-            }
             if self.draw_keys.tools != Some(tools) {
                 self.draw_keys.tools = Some(tools);
                 let tv = v.view(cx, ids!(model_ui.left.tools));
@@ -8858,22 +8758,6 @@ impl Widget for FabStage {
                         None => format!("{} overlapping", mk.count),
                     };
                     mb.label(cx, ids!(merge_count)).set_text(cx, &text);
-                }
-                let seam_b = v.widget(cx, ids!(model_ui.context.seam_bar));
-                seam_b.set_visible(cx, tools.seam.is_some());
-                if let Some((val_bits, chamfer, max_bits)) = tools.seam {
-                    let val = f64::from_bits(val_bits);
-                    let field = seam_b.value_input(cx, ids!(seam_val));
-                    if let Some(mut f) = field.borrow_mut() {
-                        f.min = 0.0;
-                        f.max = f64::from_bits(max_bits);
-                    }
-                    if !field.borrow().is_some_and(|f| f.is_interacting()) {
-                        field.set_value(cx, val);
-                    }
-                    seam_b.radio_button(cx, ids!(seam_round)).set_active(cx, !chamfer, Animate::No);
-                    seam_b.radio_button(cx, ids!(seam_chamfer)).set_active(cx, chamfer, Animate::No);
-                    seam_b.widget(cx, ids!(seam_reset)).set_visible(cx, val > 0.0);
                 }
                 let pkb = v.widget(cx, ids!(model_ui.context.pick_bar));
                 pkb.set_visible(cx, tools.pick_context.is_some());
@@ -11443,9 +11327,7 @@ mod tests {
         }
         test.draw_sized(dvec2(1200.0, 700.0));
         let pkb = test.root.widget(&test.cx, ids!(model_ui.context.pick_bar));
-        let sb = test.root.widget(&test.cx, ids!(model_ui.context.seam_bar));
         assert!(pkb.visible(), "pick_bar appears when an edge is selected");
-        assert!(!sb.visible(), "seam_bar yields while pick_bar shows edge actions");
         assert!(pkb.widget(&test.cx, ids!(pk_round_tip)).visible());
         assert!(pkb.widget(&test.cx, ids!(pk_chamfer_tip)).visible());
         assert!(!pkb.widget(&test.cx, ids!(pk_pull_tip)).visible());
@@ -12189,18 +12071,15 @@ mod tests {
             out
         };
 
-        // 1. Whole merged object selected (no subobject focused): seam_bar visible, compose_bar hidden.
+        // 1. Whole merged object selected (no subobject focused): compose_bar hidden.
         test.draw_sized(dvec2(1100.0, 720.0));
         let cb = test.root.widget(&test.cx, ids!(model_ui.context.compose_bar));
-        let sb = test.root.widget(&test.cx, ids!(model_ui.context.seam_bar));
         assert!(!cb.visible(), "compose_bar hidden when whole object is selected");
-        assert!(sb.visible(), "seam_bar visible when whole merged object is selected");
 
-        // 2. Focus subobject op2: compose_bar shows with Combine active and hides seam_bar.
+        // 2. Focus subobject op2: compose_bar shows with Combine active.
         test.state.borrow_mut().params.focus = Some("merge1/op2".into());
         test.draw_sized(dvec2(1100.0, 720.0));
         assert!(cb.visible(), "compose_bar visible when subobject op2 is focused");
-        assert!(!sb.visible(), "seam_bar yields while subobject compose_bar is shown");
         assert_eq!(cb.label(&test.cx, ids!(compose_label)).text(), "op2");
         assert!(cb.radio_button(&test.cx, ids!(cm_combine)).active(&test.cx));
         assert!(!cb.radio_button(&test.cx, ids!(cm_subtract)).active(&test.cx));
@@ -12253,11 +12132,10 @@ mod tests {
         assert_eq!(cb.radio_button(&test.cx, ids!(cm_subtract)).text(), "Carve");
         assert!(cb.radio_button(&test.cx, ids!(cm_subtract)).active(&test.cx));
 
-        // 6. Unfocusing returns to whole-object seam_bar.
+        // 6. Unfocusing hides compose_bar.
         test.state.borrow_mut().params.focus = None;
         test.draw_sized(dvec2(1100.0, 720.0));
         assert!(!cb.visible());
-        assert!(sb.visible());
     }
 
     #[test]
@@ -13496,80 +13374,9 @@ mod tests {
             all
         };
 
-        // 1. Scrub `seam_val` in the top `seam_bar`; live preview updates `state.plate.merged_seams`
-        //    and sets `state.plate.preview = true` before MouseUp. Releasing must emit `SeamBevel`
-        //    (commit), NEVER `SeamBevelPreview(None)` (cancel/revert on deselect).
-        let seam_val = test.root.widget(&test.cx, ids!(model_ui.context.seam_bar.seam_val));
-        let seam_val_rect = seam_val.area().rect(&test.cx);
-        let start = seam_val_rect.pos + seam_val_rect.size * 0.5;
         let mut t = 1.0;
-        let _ = dispatch_part_actions(&mut test, Event::MouseDown(MouseDownEvent { abs: start, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: t }));
-        t += 0.02;
-        let _ = dispatch_part_actions(&mut test, Event::MouseMove(MouseMoveEvent { abs: dvec2(start.x + 8.0, start.y), lock_delta: Default::default(), window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: t }));
-        t += 0.02;
-        let move_acts = dispatch_part_actions(&mut test, Event::MouseMove(MouseMoveEvent { abs: dvec2(start.x + 60.0, start.y), lock_delta: Default::default(), window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: t }));
-        let preview_val = move_acts
-            .iter()
-            .rev()
-            .find_map(|a| match a {
-                PartAction::SeamBevelPreview(Some((inst, v, false))) if inst == "merge1" => Some(*v),
-                _ => None,
-            })
-            .expect("scrubbing seam_val emits live SeamBevelPreview");
-        assert!(preview_val > 1.0, "expected positive seam preview value, got {preview_val}");
 
-        {
-            let mut s = test.state.borrow_mut();
-            s.plate.preview = true;
-            s.plate.revision += 1;
-            s.plate.merged_seams[0].value = preview_val;
-        }
-        test.draw_incremental(size);
-        t += 0.02;
-        let up_acts = dispatch_part_actions(&mut test, Event::MouseUp(MouseUpEvent { abs: dvec2(start.x + 60.0, start.y), button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: t }));
-        assert!(
-            up_acts.iter().any(|a| matches!(a, PartAction::SeamBevel { instance, value, chamfer: false } if instance == "merge1" && (*value - preview_val).abs() < 1e-6)),
-            "releasing seam_val after live preview must commit SeamBevel({preview_val}), got {up_acts:?}"
-        );
-        assert!(
-            !up_acts.iter().any(|a| matches!(a, PartAction::SeamBevelPreview(None))),
-            "releasing seam_val after live preview must not cancel preview, got {up_acts:?}"
-        );
-
-        // 2. Switching Round -> Chamfer while preview is still active commits SeamBevel(chamfer: true).
-        let ch_rect = test.root.widget(&test.cx, ids!(model_ui.context.seam_bar.seam_chamfer)).area().rect(&test.cx);
-        let ch_pt = ch_rect.pos + ch_rect.size * 0.5;
-        t += 0.1;
-        let _ = dispatch_part_actions(&mut test, Event::MouseDown(MouseDownEvent { abs: ch_pt, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time: t }));
-        t += 0.02;
-        let ch_acts = dispatch_part_actions(&mut test, Event::MouseUp(MouseUpEvent { abs: ch_pt, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time: t }));
-        assert!(
-            ch_acts.iter().any(|a| matches!(a, PartAction::SeamBevel { instance, value, chamfer: true } if instance == "merge1" && (*value - preview_val).abs() < 1e-6)),
-            "clicking Chamfer radio button commits SeamBevel(chamfer: true), got {ch_acts:?}"
-        );
-
-        // 3. Typing a value in `seam_val` and losing focus AFTER selection is cleared still commits
-        //    via `last_seam` rather than dropping the edit on deselect.
-        {
-            let mut s = test.state.borrow_mut();
-            s.plate.preview = false;
-            s.plate.revision += 1;
-            s.plate.merged_seams[0].value = 2.0;
-            s.plate.merged_seams[0].chamfer = false;
-        }
-        test.draw_incremental(size);
-        let seam_uid = test.root.value_input(&test.cx, ids!(model_ui.context.seam_bar.seam_val)).widget_uid();
-        {
-            test.state.borrow_mut().scene_state.selection = Default::default();
-        }
-        let ended_acts = test.cx.capture_actions(|cx| cx.widget_action(seam_uid, ValueInputAction::Ended(12.5)));
-        let deselect_acts = dispatch_part_actions(&mut test, Event::Actions(ended_acts));
-        assert!(
-            deselect_acts.iter().any(|a| matches!(a, PartAction::SeamBevel { instance, value, chamfer: false } if instance == "merge1" && (*value - 12.5).abs() < 1e-6)),
-            "seam_val focus-loss commit after deselect must still emit SeamBevel(12.5), got {deselect_acts:?}"
-        );
-
-        // 4. 3D cyan seam handle drag (`tools/merge.rs`) with GizmoMode::Move active: when a live
+        // 3D cyan seam handle drag (`tools/merge.rs`) with GizmoMode::Move active: when a live
         //    preview arrives mid-drag and dispatches `ShellAction::SceneUpdated { frame: false }`,
         //    the active drag must NOT be wiped by `reset_for_scene()`; further dragging must keep
         //    tracking and MouseUp must commit `PartAction::SeamBevel`.

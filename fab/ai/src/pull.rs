@@ -378,11 +378,19 @@ impl Session {
         })
     }
 
-    /// A flat face no written value moves: a pull step of its own on the picked step (`by` the
+    /// A face no written value moves: a pull step of its own on the picked step (`by` the
     /// face's travel), the step keeping its name; once written, its `by`.
+    /// Supports both flat faces (linear normal sweep) and cylindrical/conical band faces
+    /// (concentric radial extrude).
     fn pull_step(p: &Pick, name: &str, face: &makepad_csg_graph::BrepEntity, inst: &Instance, solid: &Solid, params: &[PartParams]) -> Result<Plan, String> {
-        let Some(normal) = face.normal else {
-            return Err(format!("no written value moves `{name}` on its own, and only a flat face pulls by a step of its own: `{name}` is curved"));
+        let normal = match face.normal {
+            Some(n) => n,
+            None if matches!(face.kind, "cone" | "cylinder" | "extrusion" | "revolution" | "offset" | "nurbs") => {
+                p.at.and_then(|(_, n)| unit(n)).unwrap_or([0.0, 1.0, 0.0])
+            }
+            None => {
+                return Err(format!("no written value moves `{name}` on its own, and only a flat or cylindrical face pulls by a step of its own: `{name}` is curved"));
+            }
         };
         let sid = solid.id.clone();
         // the face the part's own pull step moves: that step's `by`, not a second pull
@@ -676,5 +684,144 @@ mod tests {
         assert!(r.ok, "2nd subtracted push failed: {}", r.text);
         let vol2 = s.exact_body("merge1/merged_done").unwrap().unwrap().measure.volume;
         assert!(((vol1 - vol2) - 1920.0).abs() < 20.0, "expected ~1920 mm^3 removed on 2nd push, got vol1={vol1} vol2={vol2} diff={}", vol1 - vol2);
+    }
+
+    #[test]
+    fn extrude_cylindrical_extrude_wall_grows_and_shrinks_concentrically() {
+        let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+        s.model = FabModel::load("t", "use mod.fab.*\n", Default::default()).unwrap();
+        // Extruded hollow ring (outer R=50, inner R=30, height H=40) — matches the user's `extrude1` & ring workflows.
+        let src = format!(
+            "{empty}\
+             let outer = m.brep.extrude({{sketch: Circle{{radius: 50mm}} plane: @xz height: 40mm}})\n\
+             let bore = m.brep.extrude({{sketch: Circle{{radius: 30mm}} plane: @xz height: 50mm at: [0, -5mm, 0]}})\n\
+             let ring = m.brep.subtract(outer, bore)\n\
+             object(ring, name: \"ring\")\n",
+            empty = fab_model::program::EMPTY,
+        );
+        let r = s.commit("add ring", vec![Change::AddInstance {
+            file: "ring1.cad.splash".into(),
+            source: Some(src),
+            name: Some("ring1".into()),
+            at: Some([175.0, 160.0]),
+        }]);
+        assert!(r.ok, "initial ring build failed: {}", r.text);
+        let pi = std::f64::consts::PI;
+        let expected_vol = |r_in: f64, r_out: f64, h: f64| pi * (r_out * r_out - r_in * r_in) * h;
+        let vol0 = s.exact_body("ring1/ring").unwrap().unwrap().measure.volume;
+        assert!((vol0 - expected_vol(30.0, 50.0, 40.0)).abs() < 500.0, "vol0={vol0}");
+
+        // Find the outer cylindrical face name (radius ~50).
+        let outer_name = {
+            let b = s.exact_body("ring1/ring").unwrap().unwrap();
+            let f = b.faces.iter().find(|f| f.normal.is_none() && (f.size - 2.0 * pi * 50.0 * 40.0).abs() < 1500.0)
+                .expect("outer cylindrical face found");
+            inspect::face_names(&b, f.id).first().map(|n| inspect::written(n, &b.parts, &b.sides)).expect("outer face has name")
+        };
+        let sel_args = makepad_model::json::parse(format!(r#"{{"set":[{{"solid":"ring1/ring","select":"{outer_name}"}}]}}"#).as_bytes()).unwrap();
+        let r = s.call("select", &sel_args, None);
+        assert!(r.ok, "select outer wall failed: {}", r.text);
+
+        // 1. Concentrically expand outer wall outward by +10 mm (R=50 -> R=60, bore R=30 untouched).
+        let plan = s.extrude_face_plan(&[]).expect("extrude_face_plan on cylindrical wall");
+        let r = s.commit("extrude ring outward", plan.template.changes(10.0));
+        assert!(r.ok, "outward concentric extrude failed: {}", r.text);
+        let vol1 = s.exact_body("ring1/ring").unwrap().unwrap().measure.volume;
+        let want1 = expected_vol(30.0, 60.0, 40.0);
+        assert!((vol1 - want1).abs() < 1500.0, "expected outward vol ~{want1}, got {vol1}");
+
+        // 2. Re-select outer wall and concentrically shrink inward by -15 mm (R=60 -> R=45, bore R=30 untouched).
+        let outer_name2 = {
+            let b = s.exact_body("ring1/ring").unwrap().unwrap();
+            let f = b.faces.iter().find(|f| f.normal.is_none() && (f.size - 2.0 * pi * 60.0 * 40.0).abs() < 2000.0)
+                .expect("expanded outer cylindrical face found");
+            inspect::face_names(&b, f.id).first().map(|n| inspect::written(n, &b.parts, &b.sides)).expect("expanded outer face still named")
+        };
+        let sel_args2 = makepad_model::json::parse(format!(r#"{{"set":[{{"solid":"ring1/ring","select":"{outer_name2}"}}]}}"#).as_bytes()).unwrap();
+        let r = s.call("select", &sel_args2, None);
+        assert!(r.ok, "re-select outer wall failed: {}", r.text);
+        let plan2 = s.extrude_face_plan(&[]).expect("2nd extrude_face_plan");
+        let r = s.commit("extrude ring inward", plan2.template.changes(-15.0));
+        assert!(r.ok, "inward concentric extrude failed: {}", r.text);
+        let vol2 = s.exact_body("ring1/ring").unwrap().unwrap().measure.volume;
+        let want2 = expected_vol(30.0, 45.0, 40.0);
+        assert!((vol2 - want2).abs() < 1500.0, "expected inward vol ~{want2}, got {vol2}");
+    }
+
+    #[test]
+    fn expanded_cylinder_cap_keeps_inner_disc_and_outer_ring_separately_selectable() {
+        let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+        s.model = FabModel::load("t", "use mod.fab.*\n", Default::default()).unwrap();
+        let src = format!(
+            "{empty}\
+             let cyl = m.brep.extrude({{sketch: Circle{{radius: 50mm}} plane: @xz height: 40mm}})\n\
+             object(cyl, name: \"cyl\")\n",
+            empty = fab_model::program::EMPTY,
+        );
+        let r = s.commit("add cyl", vec![Change::AddInstance {
+            file: "cyl1.cad.splash".into(),
+            source: Some(src),
+            name: Some("cyl1".into()),
+            at: Some([175.0, 160.0]),
+        }]);
+        assert!(r.ok, "initial cyl build failed: {}", r.text);
+        let pi = std::f64::consts::PI;
+        let wall_name = {
+            let b = s.exact_body("cyl1/cyl").unwrap().unwrap();
+            let f = b.faces.iter().find(|f| f.normal.is_none()).expect("outer wall");
+            inspect::face_names(&b, f.id).first().map(|n| inspect::written(n, &b.parts, &b.sides)).expect("wall name")
+        };
+        let sel = makepad_model::json::parse(format!(r#"{{"set":[{{"solid":"cyl1/cyl","select":"{wall_name}"}}]}}"#).as_bytes()).unwrap();
+        assert!(s.call("select", &sel, None).ok);
+        let plan = s.extrude_face_plan(&[]).expect("extrude_face_plan");
+        let r = s.commit("expand cyl outward", plan.template.changes(10.0));
+        assert!(r.ok, "expand failed: {}", r.text);
+
+        let b = s.exact_body("cyl1/cyl").unwrap().unwrap();
+        let want_vol = pi * 60.0 * 60.0 * 40.0;
+        assert!((b.measure.volume - want_vol).abs() < 1500.0, "volume mismatch: got {}, want {want_vol}", b.measure.volume);
+
+        // Front cap (normal ≈ +Y) should be split into inner disc (π*50^2) and outer ring (π*(60^2 - 50^2)).
+        let top_faces: Vec<_> = b.faces.iter().filter(|f| f.normal.is_some_and(|n| n[1] > 0.9)).collect();
+        let areas: Vec<f64> = top_faces.iter().map(|f| f.size).collect();
+        let names: Vec<Vec<String>> = top_faces
+            .iter()
+            .map(|f| inspect::face_names(&b, f.id).iter().map(|n| inspect::written(n, &b.parts, &b.sides)).collect())
+            .collect();
+        eprintln!("top_faces count={}, areas={areas:?}, names={names:?}", top_faces.len());
+        assert_eq!(top_faces.len(), 2, "expected inner disc + outer ring on front cap, got {areas:?} {names:?}");
+        let inner_want = pi * 50.0 * 50.0;
+        let ring_want = pi * (60.0 * 60.0 - 50.0 * 50.0);
+        assert!(areas.iter().any(|&a| (a - inner_want).abs() < 200.0), "missing inner disc (~{inner_want}) in {areas:?}");
+        assert!(areas.iter().any(|&a| (a - ring_want).abs() < 200.0), "missing outer ring (~{ring_want}) in {areas:?}");
+
+        // Picking on the inner disc vs outer ring via view_pick must yield distinct single-face picks!
+        use crate::picks::{Gesture, ViewHit, ViewPick};
+        let hit_at = |at: [f64; 3]| ViewHit {
+            object: "cyl1/cyl".into(),
+            on: "cyl1/cyl".into(),
+            at,
+            normal: [0.0, 1.0, 0.0],
+            dir: [0.0, -1.0, 0.0],
+            depth: 100.0,
+            pixel: 0.2,
+        };
+        let r_in = s.view_pick(ViewPick::Point {
+            hit: Some(hit_at([10.0, 40.0, 0.0])),
+            kind: "face".into(),
+            gesture: Gesture::Click { add: false },
+        });
+        assert!(r_in.ok && s.picks.list.len() == 1, "inner pick failed: {}", r_in.text);
+        let p_in = s.picks.list[0].clone();
+        assert!(p_in.what.contains("785"), "expected inner disc (~7854 mm²) pick, got: {}", p_in.what);
+
+        let r_out = s.view_pick(ViewPick::Point {
+            hit: Some(hit_at([55.0, 40.0, 0.0])),
+            kind: "face".into(),
+            gesture: Gesture::Click { add: false },
+        });
+        assert!(r_out.ok && s.picks.list.len() == 1, "outer ring pick failed: {}", r_out.text);
+        let p_out = s.picks.list[0].clone();
+        assert!(p_out.what.contains("345"), "expected outer ring (~3456 mm²) pick, got: {}", p_out.what);
     }
 }

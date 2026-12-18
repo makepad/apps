@@ -45,10 +45,11 @@ script_mod! {
             show_bg: true
             draw_bg +: {
                 pixel: fn() {
-                    let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                    let dpi = max(self.draw_pass.dpi_factor, 1.0)
+                    let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, dpi)
                     sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, fab.radius_lg)
                     sdf.fill_keep(fab.color_float)
-                    sdf.stroke(fab.color_float_border, 1.0)
+                    sdf.stroke(fab.color_float_border, 0.5)
                     return sdf.result
                 }
             }

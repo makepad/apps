@@ -939,6 +939,15 @@ pub fn script_mod(vm: &mut ScriptVm) {
     let text_active = ScriptValue::from_color(hot_ink);
     let menu_row_hover = ScriptValue::from_color(if is_light(palette.inks.text) { 0xffffff10 } else { 0x00000010 });
     let group_border = ScriptValue::from_color(if is_light(palette.inks.text) { 0xffffff1c } else { 0x0000001c });
+    // Subtle hairline outline for floating toolbars and cards: pulls the sheet's bevel edge
+    // gently back toward `color_float` (`palette.grounds.high`) so floating chrome reads cleanly
+    // without a harsh bright outline, while keeping each sheet's hue and staying opaque.
+    let float_border_c = vm
+        .value(theme_mod, id!(color_bevel_outset_2))
+        .as_color()
+        .map(|c| mix_rgb(palette.grounds.high, over(palette.grounds.high, c), 0.35))
+        .unwrap_or_else(|| mix_rgb(palette.grounds.high, plain_end(palette.grounds.high), 0.06));
+    let float_border = ScriptValue::from_color(float_border_c);
     let flat_icon_or_raw = if toned {
         script_eval!(vm, { use mod.pod.*; vec4(-1.0, -1.0, -1.0, -1.0) })
     } else {
@@ -1095,7 +1104,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
             // (one look for everything that floats: a toolbar over the view is a flyout's fill
             // and outline, as the menus and popovers)
             color_float: theme.color_surface_container_high
-            color_float_border: theme.color_bevel_outset_2
+            color_float_border: #(float_border)
             // the soft drop shadow under every floating card (toolbars, flyouts, menus)
             color_float_shadow: #x00000070
             // the shadow along a scrolled panel's top edge, under its toolbar
@@ -1366,5 +1375,34 @@ mod tests {
         let mid = [0x767676ff, 0x767676ff, 0x767676ff];
         let fitted = pick_flat_ink(mid, 0x767676ff, Some(0xddddddff), 0xddddddff, 0xddddddff);
         assert!(reads_on(0x767676ff, fitted) >= READABLE, "fitted #{:06x} must clear 4.5:1", fitted >> 8);
+    }
+
+    #[test]
+    fn float_border_is_subtler_than_bevel_outset() {
+        makepad_widgets_sheets::register();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.with_vm(|vm| {
+            makepad_widgets_core::script_mod(vm);
+            for name in ["macos-dark", "macos", "windows-dark", "omarchy"] {
+                desktop_style::install(vm, toned(StyleSheet::named(name).unwrap()));
+                vm.with_reload(makepad_widgets_core::script_mod);
+                script_mod(vm);
+                let theme = vm.module(id!(theme));
+                let fab = vm.module(id!(fab));
+                let float_bg = vm.value(fab, id!(color_float)).as_color().expect("color_float");
+                let float_border = vm.value(fab, id!(color_float_border)).as_color().expect("color_float_border");
+                let bevel = vm.value(theme, id!(color_bevel_outset_2)).as_color().expect("bevel_outset_2");
+                assert_eq!(float_border & 0xff, 0xff, "{name}: float border must stay opaque");
+                assert_ne!(float_border, float_bg, "{name}: float border must stay distinct from float fill");
+                assert!(
+                    reads_on(float_bg, float_border) < reads_on(float_bg, bevel),
+                    "{name}: float border #{:06x} should be subtler on #{:06x} than bevel #{:06x}",
+                    float_border >> 8,
+                    float_bg >> 8,
+                    bevel >> 8,
+                );
+            }
+        });
     }
 }

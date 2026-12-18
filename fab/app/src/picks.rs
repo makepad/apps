@@ -374,7 +374,7 @@ impl App {
                 }
                 let outline = outline.map(|lines| (object.clone(), lines));
                 let kind_word = words(pick, "kind")?;
-                let surface = (kind_word == "face")
+                let surface = matches!(kind_word.as_str(), "face" | "feature")
                     .then(|| done.hover_surface.as_ref().map(pick_surface))
                     .flatten();
                 // a part drawn from its field: the features to tint, a crease's tick

@@ -1755,21 +1755,7 @@ pub(crate) fn compute_changes(kind: &LastOpKind, base: &BaseSnapshot) -> Result<
                     plate_edit::edits(c, ev, &PartAction::SketchAdd { instance, section })
                 }
                 BridgeCommit::Join { primary, remove } => {
-                    let mut edits = plate_edit::edits(
-                        c,
-                        ev,
-                        &PartAction::SketchSet { instance: primary.instance.clone(), splines: vec![primary] },
-                    )?;
-                    if let Some((inst, name)) = remove {
-                        if let Ok(mut del) = plate_edit::edits(
-                            c,
-                            ev,
-                            &PartAction::SketchDelete { instance: inst, splines: vec![name] },
-                        ) {
-                            edits.append(&mut del);
-                        }
-                    }
-                    Ok(edits)
+                    plate_edit::edits(c, ev, &PartAction::SketchBridge { primary, remove })
                 }
             }
         }

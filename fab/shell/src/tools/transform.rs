@@ -626,6 +626,10 @@ struct FaceTarget {
     half_uv: [f64; 2],
     /// Face boundary polylines in plate mm for live wireframe preview during drags.
     outline: Vec<Vec<[f64; 3]>>,
+    /// Present for cylindrical walls and conical frustum bands (concentric radial extrude).
+    cylinder: Option<crate::tools::face_inset::CylinderInset>,
+    /// `+1.0` for outer walls (normal points away from axis), `-1.0` for inner bore walls.
+    radial_sign: f64,
 }
 
 /// What the gizmo works on: the active part, the feature of it in focus, or picked face(s).
@@ -1946,6 +1950,7 @@ fn face_target(state: &AppState) -> Option<(usize, FaceTarget)> {
     let frame = face_basis(normal);
     let [u, v, n] = frame;
     let at_plate = last.at.and_then(|(q, _)| super::picks::on_plate(state, &first.object, q));
+    let cylinder = crate::tools::face_inset::detect_cylinder_inset(&outline, at_plate);
 
     // Geometric area-weighted centroid of the picked face(s): prefer exact surface triangulation,
     // then stitched outline loops / arc-length-weighted outline, then pick point / bounds / part center.
@@ -1958,6 +1963,20 @@ fn face_target(state: &AppState) -> Option<(usize, FaceTarget)> {
             super::picks::on_plate(state, &first.object, mid)
         })
         .unwrap_or_else(|| part.center());
+
+    let (frame, radial_sign) = if let Some(cyl) = &cylinder {
+        let rel = sub3(origin, cyl.c_front);
+        let on_axis = add3(cyl.c_front, scale3(cyl.axis, dot3(rel, cyl.axis)));
+        let r_vec = sub3(origin, on_axis);
+        let sign = if dot3(normal, r_vec) >= 0.0 { 1.0 } else { -1.0 };
+        let frame = unit3(r_vec)
+            .map(|r_hat| face_basis(scale3(r_hat, sign)))
+            .unwrap_or(frame);
+        (frame, sign)
+    } else {
+        (frame, 1.0)
+    };
+    let [u, v, _n] = frame;
 
     let mut max_u = 0.0_f64;
     let mut max_v = 0.0_f64;
@@ -1987,6 +2006,8 @@ fn face_target(state: &AppState) -> Option<(usize, FaceTarget)> {
             frame,
             half_uv,
             outline,
+            cylinder,
+            radial_sign,
         },
     ))
 }
@@ -2357,7 +2378,22 @@ impl FabPartGizmo {
         let [u, v, n] = face.frame;
         let o = face.origin;
         match d.handle {
-            Handle::Extrude => add3(p, scale3(n, d.extrude_by)),
+            Handle::Extrude => {
+                if let Some(cyl) = &face.cylinder {
+                    let rel = sub3(p, cyl.c_front);
+                    let on_axis = add3(cyl.c_front, scale3(cyl.axis, dot3(rel, cyl.axis)));
+                    let radial = sub3(p, on_axis);
+                    let r = dot3(radial, radial).sqrt();
+                    if r > 1e-6 {
+                        let new_r = (r + face.radial_sign * d.extrude_by).max(0.05);
+                        add3(on_axis, scale3(radial, new_r / r))
+                    } else {
+                        p
+                    }
+                } else {
+                    add3(p, scale3(n, d.extrude_by))
+                }
+            }
             Handle::MoveX | Handle::MoveY | Handle::MoveZ | Handle::MoveFree | Handle::Ghost => add3(p, d.offset),
             Handle::Turn => add3(o, rodrigues3(sub3(p, o), n, d.turn.to_radians())),
             Handle::Tilt(0) => add3(o, rodrigues3(sub3(p, o), u, d.turn.to_radians())),
@@ -5130,5 +5166,81 @@ mod tests {
         assert_eq!(moved.1.len(), 1);
         assert!(moved.1[0].plane.is_some(), "committed SketchMove promotes text spline to 3D SketchPlane");
         assert_eq!(moved.1[0].text.as_ref().map(|t| t.text.as_str()), Some("FAB"));
+    }
+
+    #[test]
+    fn cylindrical_face_extrude_preview_expands_concentrically() {
+        let r = 50.0_f64;
+        let len = 40.0_f64;
+        let segs = 32usize;
+        let mk_ring = |x: f64| -> Vec<[f64; 3]> {
+            (0..=segs)
+                .map(|i| {
+                    let a = i as f64 / segs as f64 * std::f64::consts::TAU;
+                    [x, r * a.cos(), r * a.sin()]
+                })
+                .collect()
+        };
+        let outline = vec![mk_ring(0.0), mk_ring(len), vec![[0.0, r, 0.0], [len, r, 0.0]]];
+        let cyl = crate::tools::face_inset::detect_cylinder_inset(&outline, Some([len * 0.5, r, 0.0]))
+            .expect("detects cylindrical band");
+        let face = FaceTarget {
+            picks: vec!["p0".into()],
+            label: "wall".into(),
+            object: "p/extrude1".into(),
+            origin: [len * 0.5, r, 0.0],
+            frame: face_basis([0.0, 1.0, 0.0]),
+            half_uv: [r, len * 0.5],
+            outline: outline.clone(),
+            cylinder: Some(cyl),
+            radial_sign: 1.0,
+        };
+        let drag = Drag {
+            handle: Handle::Extrude,
+            part: 0,
+            object: face.object.clone(),
+            feature: None,
+            face: Some(face.clone()),
+            face_anchor: face.origin,
+            extrude_by: 15.0,
+            start_plate: [0.0; 2],
+            start_screen: dvec2(0.0, 0.0),
+            start_z: 0.0,
+            base: POSE_IDENTITY,
+            pivot: face.origin,
+            start_min_z: 0.0,
+            origin: face.origin,
+            dropped: false,
+            rotate: 0.0,
+            scale: [1.0; 3],
+            start_size: [100.0, 40.0, 0.0],
+            axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            centre: dvec2(0.0, 0.0),
+            along: dvec2(1.0, 0.0),
+            offset: [0.0; 3],
+            turn: 0.0,
+            by: [1.0; 3],
+            prev_angle: 0.0,
+            accum_angle: 0.0,
+            fine: [Fine::new(0.0); 3],
+            pointer: dvec2(0.0, 0.0),
+            sent: None,
+        };
+        // Every point on both rims expands concentrically from R=50 to R=65 while keeping X fixed.
+        for x in [0.0, len] {
+            for i in 0..segs {
+                let a = i as f64 / segs as f64 * std::f64::consts::TAU;
+                let p0 = [x, r * a.cos(), r * a.sin()];
+                let p1 = FabPartGizmo::face_preview_point(&face, &drag, p0);
+                assert!((p1[0] - x).abs() < 1e-6, "axial coord unchanged: {p0:?} -> {p1:?}");
+                let r1 = p1[1].hypot(p1[2]);
+                assert!((r1 - (r + 15.0)).abs() < 1e-6, "radius expanded concentrically to 65: got {r1}");
+            }
+        }
+        // Inner bore wall (radial_sign = -1.0): positive extrude shrinks radius toward axis (50 -> 35).
+        let mut bore = face.clone();
+        bore.radial_sign = -1.0;
+        let p_in = FabPartGizmo::face_preview_point(&bore, &drag, [0.0, r, 0.0]);
+        assert!((p_in[1].hypot(p_in[2]) - (r - 15.0)).abs() < 1e-6, "bore shrinks inward concentrically");
     }
 }

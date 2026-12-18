@@ -2353,6 +2353,241 @@ pub fn project_target_element(state: &AppState, target: &str) -> Option<ElementI
         .and_then(|p| p.element)
 }
 
+/// True when a spline is an open straight 2-point line segment (not a closed shape, arc, spiral, or
+/// custom-handled curve). Projecting a straight line onto a 3D solid intersects the target surface
+/// with the full plane spanned by the line and the projection direction (e.g. a horizontal line
+/// projected onto a cylinder yields a closed circle around the cylinder).
+pub fn is_straight_line_projection(
+    closed: bool,
+    has_shape: bool,
+    has_text: bool,
+    points: &[[f64; 2]],
+    handles: &[[f64; 2]],
+    smooth: bool,
+) -> bool {
+    if closed || has_shape || has_text || points.len() != 2 {
+        return false;
+    }
+    let len = (points[1][0] - points[0][0]).hypot(points[1][1] - points[0][1]);
+    if !len.is_finite() || len < 1e-4 {
+        return false;
+    }
+    if handles.len() == 2 {
+        return handles.iter().all(|h| h[0].abs() < 1e-4 && h[1].abs() < 1e-4);
+    }
+    !smooth || handles.is_empty()
+}
+
+/// Plane `(origin, unit_normal)` spanned by line segment `(a, b)` and projection direction `dir`.
+pub fn line_projection_plane(a: [f64; 3], b: [f64; 3], dir: [f64; 3]) -> Option<([f64; 3], [f64; 3])> {
+    let lx = b[0] - a[0];
+    let ly = b[1] - a[1];
+    let lz = b[2] - a[2];
+    let ll = (lx * lx + ly * ly + lz * lz).sqrt();
+    if !ll.is_finite() || ll < 1e-6 {
+        return None;
+    }
+    let ld = [lx / ll, ly / ll, lz / ll];
+    let nx = ld[1] * dir[2] - ld[2] * dir[1];
+    let ny = ld[2] * dir[0] - ld[0] * dir[2];
+    let nz = ld[0] * dir[1] - ld[1] * dir[0];
+    let nl = (nx * nx + ny * ny + nz * nz).sqrt();
+    if !nl.is_finite() || nl < 1e-4 {
+        return None;
+    }
+    let origin = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5];
+    Some((origin, [nx / nl, ny / nl, nz / nl]))
+}
+
+/// Intersect triangle `(a, b, c)` (mm) with plane `(origin, unit_normal)` returning the intersection
+/// segment endpoints and outward unit face normal when the plane crosses the triangle.
+pub fn triangle_plane_segment(
+    a: [f64; 3],
+    b: [f64; 3],
+    c: [f64; 3],
+    origin: [f64; 3],
+    normal: [f64; 3],
+) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
+    let signed = |p: [f64; 3]| {
+        let d = (p[0] - origin[0]) * normal[0]
+            + (p[1] - origin[1]) * normal[1]
+            + (p[2] - origin[2]) * normal[2];
+        // Tiny consistent tie-break keeps every vertex strictly off the plane so shared edges
+        // between adjacent triangles slice identically with zero gaps or duplicates.
+        if d.abs() < 1e-7 { 1e-7 } else { d }
+    };
+    let da = signed(a);
+    let db = signed(b);
+    let dc = signed(c);
+    let sa = da > 0.0;
+    let sb = db > 0.0;
+    let sc = dc > 0.0;
+    if sa == sb && sb == sc {
+        return None;
+    }
+    let lerp = |p: [f64; 3], q: [f64; 3], dp: f64, dq: f64| {
+        let t = dp / (dp - dq);
+        [
+            p[0] + (q[0] - p[0]) * t,
+            p[1] + (q[1] - p[1]) * t,
+            p[2] + (q[2] - p[2]) * t,
+        ]
+    };
+    let (p0, p1) = if sa != sb && sa != sc {
+        (lerp(a, b, da, db), lerp(a, c, da, dc))
+    } else if sb != sa && sb != sc {
+        (lerp(b, a, db, da), lerp(b, c, db, dc))
+    } else {
+        (lerp(c, a, dc, da), lerp(c, b, dc, db))
+    };
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let dz = p1[2] - p0[2];
+    if (dx * dx + dy * dy + dz * dz) < 1e-10 {
+        return None;
+    }
+    let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let fx = e1[1] * e2[2] - e1[2] * e2[1];
+    let fy = e1[2] * e2[0] - e1[0] * e2[2];
+    let fz = e1[0] * e2[1] - e1[1] * e2[0];
+    let fl = (fx * fx + fy * fy + fz * fz).sqrt();
+    let fnrm = if fl > 1e-9 { [fx / fl, fy / fl, fz / fl] } else { normal };
+    Some((p0, p1, fnrm))
+}
+
+/// Chain unordered plane-triangle intersection segments `(p0, p1, face_normal)` into ordered loops
+/// and open polylines (largest perimeter first). Closed loops repeat their first point at the end.
+pub fn plane_segments_to_loops(
+    segs: &[([f64; 3], [f64; 3], [f64; 3])],
+) -> (Vec<Vec<[f64; 3]>>, Vec<Vec<[f64; 3]>>) {
+    use std::collections::HashMap;
+    if segs.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    const CELL: f64 = 0.05;
+    const WELD: f64 = 0.08;
+    const WELD2: f64 = WELD * WELD;
+    let key_of = |p: [f64; 3]| -> [i64; 3] {
+        [
+            (p[0] / CELL).floor() as i64,
+            (p[1] / CELL).floor() as i64,
+            (p[2] / CELL).floor() as i64,
+        ]
+    };
+    let mut grid: HashMap<[i64; 3], Vec<(usize, u8)>> = HashMap::with_capacity(segs.len() * 2);
+    for (i, &(p0, p1, _)) in segs.iter().enumerate() {
+        grid.entry(key_of(p0)).or_default().push((i, 0));
+        grid.entry(key_of(p1)).or_default().push((i, 1));
+    }
+    let find_next = |pt: [f64; 3], used: &[bool]| -> Option<(usize, u8)> {
+        let base = key_of(pt);
+        let mut best: Option<(f64, usize, u8)> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(list) = grid.get(&[base[0] + dx, base[1] + dy, base[2] + dz]) {
+                        for &(si, end) in list {
+                            if used[si] {
+                                continue;
+                            }
+                            let ep = if end == 0 { segs[si].0 } else { segs[si].1 };
+                            let d2 = (ep[0] - pt[0]).powi(2) + (ep[1] - pt[1]).powi(2) + (ep[2] - pt[2]).powi(2);
+                            if d2 <= WELD2 && best.is_none_or(|b| d2 < b.0) {
+                                best = Some((d2, si, end));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(_, si, end)| (si, end))
+    };
+
+    let mut used = vec![false; segs.len()];
+    let mut chains: Vec<(f64, Vec<[f64; 3]>, Vec<[f64; 3]>)> = Vec::new();
+    for start in 0..segs.len() {
+        if used[start] {
+            continue;
+        }
+        used[start] = true;
+        let (a, b, n0) = segs[start];
+        let mut pts = vec![a, b];
+        let mut nrms = vec![n0, n0];
+        // Walk forward from `b`.
+        while let Some((si, end)) = find_next(*pts.last().unwrap(), &used) {
+            used[si] = true;
+            let (p0, p1, n) = segs[si];
+            let next_pt = if end == 0 { p1 } else { p0 };
+            pts.push(next_pt);
+            nrms.push(n);
+        }
+        // Walk backward from `a` if still open.
+        let gap2 = {
+            let (f, l) = (pts[0], *pts.last().unwrap());
+            (l[0] - f[0]).powi(2) + (l[1] - f[1]).powi(2) + (l[2] - f[2]).powi(2)
+        };
+        if gap2 > WELD2 {
+            let mut back_pts: Vec<[f64; 3]> = Vec::new();
+            let mut back_nrms: Vec<[f64; 3]> = Vec::new();
+            let mut cur = pts[0];
+            while let Some((si, end)) = find_next(cur, &used) {
+                used[si] = true;
+                let (p0, p1, n) = segs[si];
+                let prev_pt = if end == 0 { p1 } else { p0 };
+                back_pts.push(prev_pt);
+                back_nrms.push(n);
+                cur = prev_pt;
+            }
+            if !back_pts.is_empty() {
+                back_pts.reverse();
+                back_nrms.reverse();
+                back_pts.extend(pts);
+                back_nrms.extend(nrms);
+                pts = back_pts;
+                nrms = back_nrms;
+            }
+        }
+        if pts.len() < 2 {
+            continue;
+        }
+        // Smooth duplicate vertices that sit closer than 1e-3 mm (keep closing vertex).
+        let (f, l) = (pts[0], *pts.last().unwrap());
+        let is_closed = pts.len() >= 3
+            && (l[0] - f[0]).powi(2) + (l[1] - f[1]).powi(2) + (l[2] - f[2]).powi(2) <= 0.15 * 0.15;
+        if is_closed {
+            let last_i = pts.len() - 1;
+            pts[last_i] = f;
+            let nl = (
+                (nrms[0][0] + nrms[last_i][0]),
+                (nrms[0][1] + nrms[last_i][1]),
+                (nrms[0][2] + nrms[last_i][2]),
+            );
+            let len = (nl.0 * nl.0 + nl.1 * nl.1 + nl.2 * nl.2).sqrt();
+            if len > 1e-6 {
+                let avg = [nl.0 / len, nl.1 / len, nl.2 / len];
+                nrms[0] = avg;
+                nrms[last_i] = avg;
+            }
+        }
+        let perim: f64 = pts
+            .windows(2)
+            .map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2) + (w[1][2] - w[0][2]).powi(2)).sqrt())
+            .sum();
+        if perim > 1e-3 {
+            chains.push((perim, pts, nrms));
+        }
+    }
+    chains.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut out_pts = Vec::with_capacity(chains.len());
+    let mut out_nrms = Vec::with_capacity(chains.len());
+    for (_, p, n) in chains {
+        out_pts.push(p);
+        out_nrms.push(n);
+    }
+    (out_pts, out_nrms)
+}
+
 /// Project `s` onto `target_el` along unit direction `dir` (plate space) using the live BVH.
 pub fn project_spline_onto_element(
     state: &AppState,
@@ -2409,6 +2644,56 @@ pub fn project_spline_onto_element(
         }
         Some((pt, n))
     };
+
+    // Straight 2-point line projection onto a triangle mesh: intersect the target solid with the
+    // full plane spanned by the line and projection direction (e.g. a horizontal line projected onto
+    // a cylinder creates a closed circle wrapping all the way around the cylinder).
+    if !use_sdf && is_straight_line_projection(s.closed, s.shape.is_some(), s.text.is_some(), &s.points, &s.handles, s.smooth) {
+        let p0 = s.point_3d(s.points[0], 0.0);
+        let p1 = s.point_3d(s.points[1], 0.0);
+        if let Some((plane_orig, plane_nrm)) = line_projection_plane(p0, p1, dir) {
+            let mut tris = Vec::new();
+            state.scene.bvh.triangles_on_plane(
+                target_el,
+                vec3((plane_orig[0] * 1e-3) as f32, (plane_orig[1] * 1e-3) as f32, (plane_orig[2] * 1e-3) as f32),
+                vec3(plane_nrm[0] as f32, plane_nrm[1] as f32, plane_nrm[2] as f32),
+                &mut tris,
+            );
+            let mut segs = Vec::with_capacity(tris.len());
+            for (bi, ti) in tris {
+                let batch = &state.scene.batches[bi as usize];
+                let (va, vb, vc) = batch.triangle(ti);
+                let a = [va.x as f64 * 1000.0, va.y as f64 * 1000.0, va.z as f64 * 1000.0];
+                let b = [vb.x as f64 * 1000.0, vb.y as f64 * 1000.0, vb.z as f64 * 1000.0];
+                let c = [vc.x as f64 * 1000.0, vc.y as f64 * 1000.0, vc.z as f64 * 1000.0];
+                if let Some(seg) = triangle_plane_segment(a, b, c, plane_orig, plane_nrm) {
+                    segs.push(seg);
+                }
+            }
+            let (segments, normals) = plane_segments_to_loops(&segs);
+            if !segments.is_empty() {
+                let (center, center_normal) = if let Some((cp, cn)) = cast(sc) {
+                    (cp, cn)
+                } else {
+                    let first = &segments[0];
+                    let fnrm = &normals[0];
+                    let inv = 1.0 / first.len() as f64;
+                    let mut sp = [0.0; 3];
+                    let mut sn = [0.0; 3];
+                    for (p, n) in first.iter().zip(fnrm) {
+                        for k in 0..3 {
+                            sp[k] += p[k];
+                            sn[k] += n[k];
+                        }
+                    }
+                    let nl = (sn[0] * sn[0] + sn[1] * sn[1] + sn[2] * sn[2]).sqrt();
+                    let cn = if nl > 1e-9 { [sn[0] / nl, sn[1] / nl, sn[2] / nl] } else { [-dir[0], -dir[1], -dir[2]] };
+                    ([sp[0] * inv, sp[1] * inv, sp[2] * inv], cn)
+                };
+                return Some(ProjectedCurve { segments, normals, center, center_normal, dir, hit_ratio: 1.0 });
+            }
+        }
+    }
 
     let mut segments: Vec<Vec<[f64; 3]>> = Vec::new();
     let mut normals: Vec<Vec<[f64; 3]>> = Vec::new();
@@ -2480,18 +2765,20 @@ pub fn resolve_projection_for_hit(
 ) -> Option<(SketchSpline, ProjectedCurve)> {
     let pl = s.plane_frame();
     let dot_n = pl.normal[0] * hit_normal[0] + pl.normal[1] * hit_normal[1] + pl.normal[2] * hit_normal[2];
-    let primary_dir = if dot_n >= 0.0 {
-        [-pl.normal[0], -pl.normal[1], -pl.normal[2]]
-    } else {
-        pl.normal
-    };
-    let opposite_dir = [-primary_dir[0], -primary_dir[1], -primary_dir[2]];
-    for dir in [primary_dir, opposite_dir] {
-        if let Some(pc) = project_spline_onto_element(state, s, target_el, dir) {
-            if pc.hit_ratio >= 0.25 {
-                let mut next = s.clone();
-                next.project = Some(SketchProject { target: target_obj.to_string(), dir });
-                return Some((next, pc));
+    if dot_n.abs() >= 0.35 {
+        let primary_dir = if dot_n >= 0.0 {
+            [-pl.normal[0], -pl.normal[1], -pl.normal[2]]
+        } else {
+            pl.normal
+        };
+        let opposite_dir = [-primary_dir[0], -primary_dir[1], -primary_dir[2]];
+        for dir in [primary_dir, opposite_dir] {
+            if let Some(pc) = project_spline_onto_element(state, s, target_el, dir) {
+                if pc.hit_ratio >= 0.25 {
+                    let mut next = s.clone();
+                    next.project = Some(SketchProject { target: target_obj.to_string(), dir });
+                    return Some((next, pc));
+                }
             }
         }
     }
@@ -6632,6 +6919,20 @@ fn normalize_handles(handles: Vec<[f64; 2]>, smooth: bool) -> Vec<[f64; 2]> {
     }
 }
 
+/// Toggle vertex `idx` of a freeform spline between sharp corner (`scale = 0.0`) and smooth
+/// (`scale = 1.0`), preserving its tangent rotation angle.
+pub fn toggle_vertex_corner(s: &SketchSpline, idx: usize) -> Option<SketchSpline> {
+    if s.shape.is_some() || s.text.is_some() || s.points.len() < 3 || idx >= s.points.len() {
+        return None;
+    }
+    let mut handles: Vec<[f64; 2]> =
+        (0..s.points.len()).map(|i| vertex_handle_at(&s.handles, s.smooth, i)).collect();
+    let [turn_deg, scale] = handles[idx];
+    handles[idx] = [turn_deg, if scale > 1e-4 { 0.0 } else { 1.0 }];
+    let handles = normalize_handles(handles, s.smooth);
+    Some(SketchSpline { handles, ..s.clone() })
+}
+
 /// Unit tangent direction at vertex `i` after applying its `turn_deg` rotation (even when `scale == 0`).
 pub fn vertex_tangent_dir(points: &[[f64; 2]], handles: &[[f64; 2]], smooth: bool, closed: bool, i: usize) -> [f64; 2] {
     let n = points.len();
@@ -6926,6 +7227,72 @@ pub fn effective_tilt_deg(e: &Change) -> f64 {
     if v.abs() < 1e-6 { 0.0 } else { v }
 }
 
+/// Magnetic snap window (degrees) for spline vertex / tangent handle angles during free drag.
+const HANDLE_ANGLE_SNAP_DEG: f64 = 4.0;
+
+/// Snap a spline vertex's tangent rotation (`raw_turn_deg`, relative to `m_smooth`) to meaningful
+/// angles: with `shift`, strict `15°` increments; otherwise magnetically snaps within ±4° to
+/// neutral `0°`, workplane cardinal/45° axes (`0°, ±45°, ±90°, ±135°, 180°` on the absolute handle
+/// direction), and adjacent chord directions (`curr - prev`, `next - curr`).
+fn snap_handle_turn_deg(
+    raw_turn_deg: f64,
+    m_smooth: [f64; 2],
+    prev: [f64; 2],
+    curr: [f64; 2],
+    next: [f64; 2],
+    out: bool,
+    shift: bool,
+) -> f64 {
+    if shift {
+        let s = wrap_deg((raw_turn_deg / 15.0).round() * 15.0);
+        return if s.abs() < 1e-6 { 0.0 } else { s };
+    }
+    let sign = if out { 1.0 } else { -1.0 };
+    let base_len = m_smooth[0].hypot(m_smooth[1]);
+    let base_deg = if base_len > 1e-6 {
+        (m_smooth[1] * sign).atan2(m_smooth[0] * sign).to_degrees()
+    } else {
+        0.0
+    };
+    let abs_deg = wrap_deg(base_deg + raw_turn_deg);
+
+    let mut best_turn: Option<(f64, f64)> = None;
+    let mut consider_turn = |cand_turn: f64| {
+        let cand_turn = wrap_deg(cand_turn);
+        let err = wrap_deg(cand_turn - raw_turn_deg).abs();
+        if err <= HANDLE_ANGLE_SNAP_DEG && best_turn.is_none_or(|(be, _)| err < be) {
+            best_turn = Some((err, cand_turn));
+        }
+    };
+
+    // Neutral relative tangent.
+    consider_turn(0.0);
+
+    if base_len > 1e-6 {
+        // Workplane cardinal & 45° diagonal directions on the absolute tangent angle.
+        let nearest_45 = (abs_deg / 45.0).round() * 45.0;
+        consider_turn(nearest_45 - base_deg);
+
+        // Collinear with adjacent incoming/outgoing chord segments.
+        for seg in [
+            [curr[0] - prev[0], curr[1] - prev[1]],
+            [next[0] - curr[0], next[1] - curr[1]],
+        ] {
+            if seg[0].hypot(seg[1]) > 1e-6 {
+                let seg_deg = seg[1].atan2(seg[0]).to_degrees();
+                consider_turn(seg_deg - base_deg);
+                consider_turn(seg_deg + 180.0 - base_deg);
+            }
+        }
+    }
+
+    let snapped = match best_turn {
+        Some((_, t)) => t,
+        None => wrap_deg((raw_turn_deg * 2.0).round() * 0.5),
+    };
+    if snapped.abs() < 1e-6 { 0.0 } else { snapped }
+}
+
 /// Effective in-plane rotation degrees for an active whole-shape [`EditKind::Turn`] change.
 pub fn effective_turn_deg(e: &Change) -> f64 {
     let (a, b) = (e.from - e.pivot, e.to - e.pivot);
@@ -7126,16 +7493,23 @@ pub fn changed(state: &AppState, d: &SketchDraft) -> Vec<SketchSpline> {
         if d.picked_points.len() == 1 && s.shape.is_none() && s.points.len() >= 3 && matches!(e.kind, EditKind::Turn | EditKind::Scale | EditKind::Tangent { .. }) {
             let idx = d.picked_points[0];
             if idx < s.points.len() {
-                let mut handles: Vec<[f64; 2]> = (0..s.points.len()).map(|i| vertex_handle_at(&s.handles, s.smooth, i)).collect();
+                let n = s.points.len();
+                let at_p = |j: isize| -> [f64; 2] {
+                    if s.closed {
+                        s.points[j.rem_euclid(n as isize) as usize]
+                    } else {
+                        s.points[j.clamp(0, n as isize - 1) as usize]
+                    }
+                };
+                let prev = at_p(idx as isize - 1);
+                let curr = s.points[idx];
+                let next = at_p(idx as isize + 1);
+                let m_smooth = [0.5 * (next[0] - prev[0]), 0.5 * (next[1] - prev[1])];
+                let mut handles: Vec<[f64; 2]> = (0..n).map(|i| vertex_handle_at(&s.handles, s.smooth, i)).collect();
                 match e.kind {
                     EditKind::Turn => {
                         let raw = wrap_deg(handles[idx][0] + turn.to_degrees());
-                        let snapped = if e.shift {
-                            wrap_deg((raw / 15.0).round() * 15.0)
-                        } else {
-                            wrap_deg((raw * 2.0).round() * 0.5)
-                        };
-                        handles[idx][0] = if snapped.abs() < 1e-6 { 0.0 } else { snapped };
+                        handles[idx][0] = snap_handle_turn_deg(raw, m_smooth, prev, curr, next, true, e.shift);
                     }
                     EditKind::Scale => {
                         let mm = (e.per_mm[0].length() + e.per_mm[1].length()) * 0.5;
@@ -7161,18 +7535,6 @@ pub fn changed(state: &AppState, d: &SketchDraft) -> Vec<SketchSpline> {
                         handles[idx][1] = snapped.clamp(0.0, VERTEX_SCALE_MAX);
                     }
                     EditKind::Tangent { out } => {
-                        let n = s.points.len();
-                        let at_p = |j: isize| -> [f64; 2] {
-                            if s.closed {
-                                s.points[j.rem_euclid(n as isize) as usize]
-                            } else {
-                                s.points[j.clamp(0, n as isize - 1) as usize]
-                            }
-                        };
-                        let prev = at_p(idx as isize - 1);
-                        let curr = s.points[idx];
-                        let next = at_p(idx as isize + 1);
-                        let m_smooth = [0.5 * (next[0] - prev[0]), 0.5 * (next[1] - prev[1])];
                         let base_len = (m_smooth[0].hypot(m_smooth[1]) / 3.0).max(1e-4);
                         let v0 = [e.from_plane[0] - curr[0], e.from_plane[1] - curr[1]];
                         let v1 = [e.to_plane[0] - curr[0], e.to_plane[1] - curr[1]];
@@ -7207,12 +7569,7 @@ pub fn changed(state: &AppState, d: &SketchDraft) -> Vec<SketchSpline> {
                                     base_turn
                                 }
                             };
-                            let snapped_turn = if e.shift {
-                                wrap_deg((raw_turn / 15.0).round() * 15.0)
-                            } else {
-                                wrap_deg((raw_turn * 2.0).round() * 0.5)
-                            };
-                            handles[idx][0] = if snapped_turn.abs() < 1e-6 { 0.0 } else { snapped_turn };
+                            handles[idx][0] = snap_handle_turn_deg(raw_turn, m_smooth, prev, curr, next, out, e.shift);
                         }
                     }
                     EditKind::Grab | EditKind::GrabPlane(_) | EditKind::Tilt(_) => {}
@@ -8973,6 +9330,7 @@ pub fn owns_input(state: &AppState, input: &ViewportInput, pane: PaneId) -> bool
     }
     if d.offset_op.is_some() {
         return match input.kind {
+            ViewportInputKind::PointerDown { button: PointerButton::Middle, .. } => true,
             ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, .. } => {
                 offset_gizmo_screen(state, input.rect, pane, &d)
                     .is_some_and(|g| (g.knob - pos).length() <= TAPER_REACH + 4.0)
@@ -8988,6 +9346,7 @@ pub fn owns_input(state: &AppState, input: &ViewportInput, pane: PaneId) -> bool
     }
     if d.bridge_op.is_some() {
         return match input.kind {
+            ViewportInputKind::PointerDown { button: PointerButton::Middle, .. } => true,
             ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, .. } => {
                 bridge_gizmo_screen(state, input.rect, pane, &d)
                     .and_then(|g| bridge_gizmo_hit(&g, pos))
@@ -9032,7 +9391,7 @@ pub fn owns_input(state: &AppState, input: &ViewportInput, pane: PaneId) -> bool
     if d.face_inset_op.is_some() {
         return matches!(
             input.kind,
-            ViewportInputKind::PointerDown { button: PointerButton::Primary | PointerButton::Secondary, .. }
+            ViewportInputKind::PointerDown { button: PointerButton::Primary | PointerButton::Middle | PointerButton::Secondary, .. }
                 | ViewportInputKind::PointerUp { button: PointerButton::Primary | PointerButton::Secondary, .. }
                 | ViewportInputKind::PointerMove { .. }
         );
@@ -9490,12 +9849,13 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
     let crosshair = InputResponse { cursor: Some(MouseCursor::Crosshair), ..InputResponse::consumed() };
     let d = draft();
     // Interactive Offset Curve mode: drag the perpendicular handle to adjust signed distance live,
-    // Enter commits offset spline(s), Esc cancels.
+    // Enter / MMB commits offset spline(s), Esc cancels.
     if let Some(op) = d.offset_op.clone() {
         match input.kind {
-            ViewportInputKind::KeyDown { key: KeyCode::ReturnKey, repeat: false, .. } => {
+            ViewportInputKind::KeyDown { key: KeyCode::ReturnKey | KeyCode::NumpadEnter, repeat: false, .. }
+            | ViewportInputKind::PointerDown { button: PointerButton::Middle, .. } => {
                 commit_offset_op(cx, state);
-                return Some(InputResponse::consumed());
+                return Some(InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() });
             }
             ViewportInputKind::KeyDown { key: KeyCode::Escape, repeat: false, .. } => {
                 cancel_offset_op(cx);
@@ -9533,12 +9893,13 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
         }
     }
     // Interactive Bridge Splines mode: drag the midpoint smoothness gizmo (or either tangent arm)
-    // to tune transition smoothness live, Enter commits, Esc cancels.
+    // to tune transition smoothness live, Enter / MMB commits, Esc cancels.
     if let Some(op) = d.bridge_op.clone() {
         match input.kind {
-            ViewportInputKind::KeyDown { key: KeyCode::ReturnKey, repeat: false, .. } => {
+            ViewportInputKind::KeyDown { key: KeyCode::ReturnKey | KeyCode::NumpadEnter, repeat: false, .. }
+            | ViewportInputKind::PointerDown { button: PointerButton::Middle, .. } => {
                 commit_bridge_op(cx, state);
-                return Some(InputResponse::consumed());
+                return Some(InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() });
             }
             ViewportInputKind::KeyDown { key: KeyCode::Escape, repeat: false, .. } => {
                 cancel_bridge_op(cx);
@@ -9606,7 +9967,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                 }
                 return Some(InputResponse { cursor: Some(MouseCursor::Move), ..InputResponse::consumed() });
             }
-            ViewportInputKind::PointerDown { button: PointerButton::Primary, .. } => {
+            ViewportInputKind::PointerDown { button: PointerButton::Primary | PointerButton::Middle, .. } => {
                 commit_face_inset_op(cx, state);
                 return Some(InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() });
             }
@@ -10986,8 +11347,8 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
     if drawing_spline && d.shape.is_none() && d.points.len() >= 3 {
         if let ViewportInputKind::PointerDown { button: PointerButton::Primary, pos, mods, .. } = input.kind {
             if !mods.shift && close_hover_at(state, input.rect, pane, pos, &d).is_some() {
-                let done = end(cx, state, true);
-                return Some(if done { InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() } } else { crosshair });
+                let _done = end(cx, state, true);
+                return Some(crosshair);
             }
         }
     }
@@ -11285,10 +11646,32 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                     return Some(InputResponse { cursor: Some(MouseCursor::Grabbing), ..InputResponse::consumed() });
                 }
             }
-            // a control point of a selected spline: picked (Shift adds or takes it off), dragged;
-            // clicking an already-picked single vertex acts as the gizmo center hub (click -> pie,
-            // drag -> free move when Move is active).
+            // a control point of a selected spline: Cmd+click toggles sharp corner <-> smooth mode;
+            // plain click picks (Shift adds or takes it off) or drags; clicking an already-picked
+            // single vertex acts as the gizmo center hub (click -> pie, drag -> free move when Move is active).
             if let (false, Some((k, i))) = (drawing, point_at(state, input.rect, pane, pos, &d)) {
+                if mods.logo && !mods.control && !mods.alt {
+                    if let Some(orig) = find(state, &k) {
+                        if let Some(updated) = toggle_vertex_corner(orig, i) {
+                            let instance = updated.instance.clone();
+                            let closed = updated.closed;
+                            edit(cx, |d| {
+                                d.hover_widget = None;
+                                d.selected = vec![k.clone()];
+                                d.fills = if closed { vec![k.clone()] } else { Vec::new() };
+                                d.selected_regions.clear();
+                                d.selected_segments.clear();
+                                d.selected_end = None;
+                                d.picked = Some(k.clone());
+                                d.picked_points = vec![i];
+                                d.grab_by = None;
+                            });
+                            cx.action(PartAction::SketchSet { instance, splines: vec![updated] });
+                            crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+                            return Some(InputResponse { cursor: Some(MouseCursor::Hand), ..InputResponse::consumed() });
+                        }
+                    }
+                }
                 let (z, pl) = find(state, &k).map_or((0.0, None), |s| (s.z, s.plane));
                 let plane = on_plane_frame(state, input.rect, pos, pl, z, pane).unwrap_or([0.0; 2]);
                 let per = per_mm_on(state, input.rect, pane, pl, plane, z).unwrap_or([DVec2::default(); 3]);
@@ -11675,8 +12058,8 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
             }
             // drawing: on the first point (with three placed) it closes
             if !mods.shift && close_hover_at(state, input.rect, pane, pos, &d).is_some() {
-                let done = end(cx, state, true);
-                return Some(if done { InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() } } else { crosshair });
+                let _done = end(cx, state, true);
+                return Some(crosshair);
             }
             // First point of a spline/polyline locks onto the active screen-space or 3D surface
             // workplane so orbiting mid-sketch keeps all subsequent points on that plane.
@@ -11747,13 +12130,13 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
         }
         // a double click ends the spline open
         ViewportInputKind::PointerDown { button: PointerButton::Primary, .. } => {
-            let done = end(cx, state, false);
-            Some(if done { InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() } } else { crosshair })
+            let _done = end(cx, state, false);
+            Some(crosshair)
         }
         // a middle click ends the spline being drawn open
         ViewportInputKind::PointerDown { button: PointerButton::Middle, .. } if active(state) && d.points.len() >= 2 => {
-            let done = end(cx, state, false);
-            Some(if done { InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() } } else { crosshair })
+            let _done = end(cx, state, false);
+            Some(crosshair)
         }
         // a right-click / macOS two-finger trackpad click confirms/concludes the spline being drawn
         // (closes it if hovering the start point with 3+ points, otherwise concludes open).
@@ -11764,15 +12147,15 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                 return None;
             }
             let close = d.points.len() >= 3 && close_hover_at(state, input.rect, pane, pos, &d).is_some();
-            let done = end(cx, state, close);
-            Some(if done { InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() } } else { crosshair })
+            let _done = end(cx, state, close);
+            Some(crosshair)
         }
         ViewportInputKind::PointerUp { button: PointerButton::Secondary, pos, .. } if d.secondary_down.is_some() => {
             let p0 = session::with(|s| s.sketch.secondary_down.take());
             if drawing_spline && p0.is_some_and(|a| (pos - a).length() < crate::nav::DRAG_THRESHOLD_PT) {
                 let close = d.points.len() >= 3 && close_hover_at(state, input.rect, pane, pos, &d).is_some();
-                let done = end(cx, state, close);
-                return Some(if done { InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() } } else { crosshair });
+                let _done = end(cx, state, close);
+                return Some(crosshair);
             }
             None
         }
@@ -11934,9 +12317,9 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
             }
             None
         }
-        ViewportInputKind::KeyDown { key: KeyCode::ReturnKey, .. } if drawing_spline => {
-            let done = end(cx, state, false);
-            Some(if done { InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() } } else { InputResponse::consumed() })
+        ViewportInputKind::KeyDown { key: KeyCode::ReturnKey | KeyCode::NumpadEnter, .. } if drawing_spline => {
+            let _done = end(cx, state, false);
+            Some(crosshair)
         }
         ViewportInputKind::KeyDown { key: KeyCode::Backspace, .. } if shape_busy => {
             session::with(|s| { undo_shape_point(&mut s.sketch); });
@@ -12099,10 +12482,9 @@ fn commit_shape(
             plane: cur_pl,
         },
     });
-    cx.action(ShellAction::SetTool(Tool::Select));
-    cx.set_cursor(MouseCursor::Default);
+    cx.set_cursor(MouseCursor::Crosshair);
     crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
-    InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() }
+    InputResponse { cursor: Some(MouseCursor::Crosshair), ..InputResponse::consumed() }
 }
 
 /// The spline being drawn ended (closed or open) and written into the plate, into [`target`]'s
@@ -12130,8 +12512,7 @@ fn end(cx: &mut Cx, state: &AppState, closed: bool) -> bool {
                 s.sketch.hover_close = false;
             });
             cx.action(PartAction::SketchAdd { instance, section });
-            cx.action(ShellAction::SetTool(Tool::Select));
-            cx.set_cursor(MouseCursor::Default);
+            cx.set_cursor(MouseCursor::Crosshair);
             true
         }
         None => {
@@ -12286,25 +12667,73 @@ pub fn is_face_inset_active() -> bool {
     session::with(|s| s.sketch.face_inset_op.is_some())
 }
 
-/// Enter interactive Face Inset mode (`I`) for the currently selected face pick(s).
+pub fn face_inset_allows_signed() -> bool {
+    session::with(|s| s.sketch.face_inset_op.as_ref().is_some_and(|op| op.allow_signed))
+}
+
+pub fn face_inset_has_typed() -> bool {
+    session::with(|s| s.sketch.face_inset_op.as_ref().is_some_and(|op| !op.typed.is_empty()))
+}
+
+/// Enter interactive Inset mode (`I`) for the currently selected face(s), edge(s)/chain(s), or
+/// sketch curve(s)/shape(s).
 pub fn start_face_inset_op(cx: &mut Cx, state: &AppState) -> bool {
     if !editing(state) {
         return false;
     }
-    let faces = super::face_inset::extract_selected_faces(state);
-    if faces.is_empty() {
+    let has_pick_targets = state
+        .picks
+        .list
+        .iter()
+        .any(|p| matches!(p.kind.as_str(), "face" | "feature" | "edge" | "chain"));
+    let has_curve_targets = selected(state)
+        .iter()
+        .any(|s| s.text.is_none() && s.points.len() >= 2);
+    let mut faces = Vec::new();
+    let mut open_edges = Vec::new();
+    let mut curves = Vec::new();
+    if (super::picks::active(state) && has_pick_targets) || (has_pick_targets && !has_curve_targets) {
+        faces = super::face_inset::extract_selected_faces(state);
+        let (edge_faces, edges) = super::face_inset::extract_selected_edges(state);
+        faces.extend(edge_faces);
+        open_edges = edges;
+    } else if has_curve_targets {
+        curves = super::face_inset::extract_selected_curves(state);
+    }
+    if faces.is_empty() && open_edges.is_empty() && curves.is_empty() {
         cx.action(ShellAction::Notice {
             view: NoticeView::Plate,
-            text: "Inset: select a face first".into(),
+            text: "Inset: select a face, edge, or curve first".into(),
         });
         return false;
     }
-    let max_inset = faces
-        .iter()
-        .map(|f| f.max_inset)
-        .fold(f64::MAX, f64::min)
-        .max(0.1);
-    let inset = super::face_inset::default_inset_for(max_inset);
+    let has_closed = !faces.is_empty() || curves.iter().any(|c| c.is_closed);
+    let allow_signed = !has_closed;
+    let max_inset = if has_closed {
+        faces
+            .iter()
+            .map(|f| f.max_inset)
+            .chain(curves.iter().filter(|c| c.is_closed).map(|c| c.max_inset))
+            .fold(f64::MAX, f64::min)
+            .max(0.1)
+    } else {
+        open_edges
+            .iter()
+            .map(|e| e.max_inset)
+            .chain(curves.iter().map(|c| c.max_inset))
+            .fold(f64::MAX, f64::min)
+            .max(1.0)
+    };
+    let inset = if allow_signed {
+        super::face_inset::default_inset_for(max_inset.min(25.0))
+    } else {
+        super::face_inset::default_inset_for(max_inset)
+    };
+    let hint = if allow_signed {
+        "Inset / offset: move mouse or type mm (+/-), Click / Enter to apply, Esc to cancel"
+    } else {
+        "Inset: move mouse or type mm, Click / Enter to apply, Esc to cancel"
+    };
     let pane = state.view.active_plate();
     session::with(|s| {
         let d = &mut s.sketch;
@@ -12319,13 +12748,16 @@ pub fn start_face_inset_op(cx: &mut Cx, state: &AppState) -> bool {
         d.sweep_hover = None;
         d.face_inset_op = Some(super::face_inset::FaceInsetOp {
             faces,
+            open_edges,
+            curves,
             inset,
             max_inset,
+            allow_signed,
             drag_anchor: None,
             typed: String::new(),
             pane,
         });
-        s.hint = "Inset face: move mouse or type mm, Click / Enter to apply, Esc to cancel".into();
+        s.hint = hint.into();
     });
     crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(part_gizmo), ids!(tab_viewport)]);
     true
@@ -12347,12 +12779,25 @@ pub fn cancel_face_inset_op(cx: &mut Cx) -> bool {
     had
 }
 
+fn clamp_inset_value(val: f64, max_inset: f64, allow_signed: bool) -> f64 {
+    if allow_signed {
+        let clamped = val.clamp(-max_inset, max_inset);
+        if clamped.abs() < 0.1 {
+            if val < 0.0 { -0.1 } else { 0.1 }
+        } else {
+            clamped
+        }
+    } else {
+        val.clamp(0.1, max_inset)
+    }
+}
+
 /// Step the active Face Inset distance by `delta_mm`.
 pub fn step_face_inset(cx: &mut Cx, delta_mm: f64) {
     let changed = session::with(|s| {
         let Some(op) = s.sketch.face_inset_op.as_mut() else { return false };
         op.typed.clear();
-        let next = (op.inset + delta_mm).clamp(0.1, op.max_inset);
+        let next = clamp_inset_value(op.inset + delta_mm, op.max_inset, op.allow_signed);
         if (next - op.inset).abs() < 1e-6 {
             return false;
         }
@@ -12364,10 +12809,18 @@ pub fn step_face_inset(cx: &mut Cx, delta_mm: f64) {
     }
 }
 
-/// Append a numeric character (`'0'..='9'` or `'.'`) while Face Inset mode is active.
+/// Append a numeric character (`'0'..='9'`, `'.'`, or leading `'-'` when signed) while Inset mode
+/// is active.
 pub fn face_inset_push_char(cx: &mut Cx, ch: char) -> bool {
     let handled = session::with(|s| {
         let Some(op) = s.sketch.face_inset_op.as_mut() else { return false };
+        if ch == '-' {
+            if !op.allow_signed || !op.typed.is_empty() {
+                return false;
+            }
+            op.typed.push('-');
+            return true;
+        }
         if ch == '.' && op.typed.contains('.') {
             return true;
         }
@@ -12376,8 +12829,8 @@ pub fn face_inset_push_char(cx: &mut Cx, ch: char) -> bool {
         }
         op.typed.push(ch);
         if let Ok(val) = op.typed.parse::<f64>() {
-            if val.is_finite() && val >= 0.05 {
-                op.inset = val.clamp(0.1, op.max_inset);
+            if val.is_finite() && val.abs() >= 0.05 {
+                op.inset = clamp_inset_value(val, op.max_inset, op.allow_signed);
             }
         }
         true
@@ -12394,8 +12847,8 @@ pub fn face_inset_pop_char(cx: &mut Cx) -> bool {
         let Some(op) = s.sketch.face_inset_op.as_mut() else { return false };
         op.typed.pop();
         if let Ok(val) = op.typed.parse::<f64>() {
-            if val.is_finite() && val >= 0.05 {
-                op.inset = val.clamp(0.1, op.max_inset);
+            if val.is_finite() && val.abs() >= 0.05 {
+                op.inset = clamp_inset_value(val, op.max_inset, op.allow_signed);
             }
         }
         true
@@ -12406,7 +12859,7 @@ pub fn face_inset_pop_char(cx: &mut Cx) -> bool {
     handled
 }
 
-/// Commit the active Face Inset preview as editable curve(s) on the face surface and auto-select them.
+/// Commit the active Inset preview as editable curve(s) and auto-select them.
 pub fn commit_face_inset_op(cx: &mut Cx, state: &AppState) -> bool {
     let Some(op) = session::with(|s| {
         let taken = s.sketch.face_inset_op.take();
@@ -12443,17 +12896,37 @@ pub fn commit_face_inset_op(cx: &mut Cx, state: &AppState) -> bool {
         n
     };
 
-    let mut planned: Vec<(String, SketchSection, &super::face_inset::InsetFace)> = Vec::new();
+    // `(name, section, optional (host_object, proj_dir, needs_project))`
+    let mut planned: Vec<(String, SketchSection, Option<(String, [f64; 3], bool)>)> = Vec::new();
     for face in &op.faces {
         for section in super::face_inset::face_inset_sections(face, op.inset) {
             let name = alloc_name();
-            planned.push((name, section, face));
+            let dir = [-face.normal_plate[0], -face.normal_plate[1], -face.normal_plate[2]];
+            planned.push((name, section, Some((face.object.clone(), dir, !face.planar))));
+        }
+    }
+    for edge in &op.open_edges {
+        if let Some(section) = super::face_inset::open_edge_inset_section(edge, op.inset) {
+            let name = alloc_name();
+            let dir = [-edge.normal_plate[0], -edge.normal_plate[1], -edge.normal_plate[2]];
+            planned.push((name, section, Some((edge.object.clone(), dir, !edge.planar))));
+        }
+    }
+    for curve in &op.curves {
+        if let Some(section) = super::face_inset::curve_inset_section(curve, op.inset) {
+            let name = alloc_name();
+            let host = curve
+                .spline
+                .project
+                .as_ref()
+                .map(|p| (p.target.clone(), p.dir, true));
+            planned.push((name, section, host));
         }
     }
     if planned.is_empty() {
         cx.action(ShellAction::Notice {
             view: NoticeView::Plate,
-            text: "Inset distance collapses the face boundary — try a smaller inset".into(),
+            text: "Inset distance collapses the boundary — try a smaller inset".into(),
         });
         cx.set_cursor(MouseCursor::Default);
         crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
@@ -12461,12 +12934,15 @@ pub fn commit_face_inset_op(cx: &mut Cx, state: &AppState) -> bool {
     }
 
     let mut new_keys: Vec<Key> = Vec::with_capacity(planned.len());
-    for (name, _, face) in &planned {
+    for (name, _, host) in &planned {
         let k = (instance.clone(), name.clone());
         new_keys.push(k.clone());
-        session::with(|s| {
-            s.sketch.surface_hosts.insert(k, face.object.clone());
-        });
+        if let Some((host_obj, _, _)) = host {
+            let host_obj = host_obj.clone();
+            session::with(|s| {
+                s.sketch.surface_hosts.insert(k, host_obj);
+            });
+        }
     }
     session::with(|s| {
         s.sketch.sketch = Some(instance.clone());
@@ -12481,8 +12957,8 @@ pub fn commit_face_inset_op(cx: &mut Cx, state: &AppState) -> bool {
         s.sketch.snapped = None;
     });
 
-    if planned.len() == 1 && planned[0].2.planar {
-        let face = planned[0].2;
+    if planned.len() == 1 && op.faces.len() == 1 && op.open_edges.is_empty() && op.curves.is_empty() && op.faces[0].planar && op.faces[0].cylinder.is_none() {
+        let face = &op.faces[0];
         let anchor_mm = face.point_3d([
             face.anchor_2d[0] + face.inward_2d[0] * op.inset,
             face.anchor_2d[1] + face.inward_2d[1] * op.inset,
@@ -12495,21 +12971,48 @@ pub fn commit_face_inset_op(cx: &mut Cx, state: &AppState) -> bool {
             anchor_mm,
             pane: op.pane,
         });
+    } else if planned.len() == 1 && op.curves.len() == 1 && op.faces.is_empty() && op.open_edges.is_empty() {
+        let c = &op.curves[0];
+        let anchor_mm = c.point_3d(c.anchor_2d);
+        crate::tools::post_op::stage_gesture(crate::tools::post_op::GestureHint::SketchOffset {
+            instance: instance.clone(),
+            base_splines: vec![c.spline.clone()],
+            dist: op.inset * c.offset_sign,
+            anchor_mm,
+            pane: op.pane,
+        });
     }
 
-    for (name, section, face) in planned {
+    let mut sections: Vec<SketchSection> = Vec::with_capacity(planned.len());
+    let mut projects: Vec<(String, [f64; 3], Vec<String>)> = Vec::new();
+    for (name, section, host) in planned {
+        sections.push(section);
+        if let Some((host_obj, dir, true)) = host {
+            if let Some((_, _, names)) = projects.iter_mut().find(|(t, d, _)| *t == host_obj && *d == dir) {
+                names.push(name);
+            } else {
+                projects.push((host_obj, dir, vec![name]));
+            }
+        }
+    }
+    if sections.len() == 1 {
         cx.action(PartAction::SketchAdd {
             instance: instance.clone(),
-            section,
+            section: sections.pop().unwrap(),
         });
-        if !face.planar {
-            cx.action(PartAction::SketchProject {
-                instance: instance.clone(),
-                splines: vec![name],
-                target: face.object.clone(),
-                dir: [-face.normal_plate[0], -face.normal_plate[1], -face.normal_plate[2]],
-            });
-        }
+    } else {
+        cx.action(PartAction::SketchAddMany {
+            instance: instance.clone(),
+            sections,
+        });
+    }
+    for (target_obj, dir, splines) in projects {
+        cx.action(PartAction::SketchProject {
+            instance: instance.clone(),
+            splines,
+            target: target_obj,
+            dir,
+        });
     }
     cx.action(ShellAction::ClearSelection);
     cx.action(crate::tools::picks::PickAction::Clear);
@@ -12527,17 +13030,62 @@ pub fn face_inset_gizmo_screen(
     d: &SketchDraft,
 ) -> Option<FaceInsetGizmoScreen> {
     let op = d.face_inset_op.as_ref()?;
-    let first = op.faces.first()?;
-    let anchor = screen_on(state, rect, pane, first.plane, first.anchor_2d, first.z)?;
-    let tip_2d = [
-        first.anchor_2d[0] + first.inward_2d[0] * op.inset,
-        first.anchor_2d[1] + first.inward_2d[1] * op.inset,
-    ];
-    let knob = screen_on(state, rect, pane, first.plane, tip_2d, first.z)?;
+    let (anchor, knob) = if let Some(first) = op.faces.first() {
+        if let Some(cyl) = &first.cylinder {
+            let a = screen_3d(state, rect, pane, cyl.anchor_plate)?;
+            let tip_3d = [
+                cyl.anchor_plate[0] + cyl.axis[0] * op.inset,
+                cyl.anchor_plate[1] + cyl.axis[1] * op.inset,
+                cyl.anchor_plate[2] + cyl.axis[2] * op.inset,
+            ];
+            let k = screen_3d(state, rect, pane, tip_3d)?;
+            (a, k)
+        } else {
+            let a = screen_on(state, rect, pane, first.plane, first.anchor_2d, first.z)?;
+            let tip_2d = [
+                first.anchor_2d[0] + first.inward_2d[0] * op.inset,
+                first.anchor_2d[1] + first.inward_2d[1] * op.inset,
+            ];
+            let k = screen_on(state, rect, pane, first.plane, tip_2d, first.z)?;
+            (a, k)
+        }
+    } else if let Some(first) = op.curves.first() {
+        let a = screen_on(state, rect, pane, first.spline.plane, first.anchor_2d, first.spline.z)?;
+        let tip_2d = [
+            first.anchor_2d[0] + first.inward_2d[0] * op.inset,
+            first.anchor_2d[1] + first.inward_2d[1] * op.inset,
+        ];
+        let k = screen_on(state, rect, pane, first.spline.plane, tip_2d, first.spline.z)?;
+        (a, k)
+    } else if let Some(first) = op.open_edges.first() {
+        let a = screen_on(state, rect, pane, first.plane, first.anchor_2d, first.z)?;
+        let tip_2d = [
+            first.anchor_2d[0] + first.inward_2d[0] * op.inset,
+            first.anchor_2d[1] + first.inward_2d[1] * op.inset,
+        ];
+        let k = screen_on(state, rect, pane, first.plane, tip_2d, first.z)?;
+        (a, k)
+    } else {
+        return None;
+    };
     let mut previews = Vec::new();
     for face in &op.faces {
         for sec in super::face_inset::face_inset_sections(face, op.inset) {
             previews.push((sec, face.object.clone(), face.normal_plate, face.planar));
+        }
+    }
+    for edge in &op.open_edges {
+        if let Some(sec) = super::face_inset::open_edge_inset_section(edge, op.inset) {
+            previews.push((sec, edge.object.clone(), edge.normal_plate, edge.planar));
+        }
+    }
+    for curve in &op.curves {
+        if let Some(sec) = super::face_inset::curve_inset_section(curve, op.inset) {
+            let (host, norm, planar) = match &curve.spline.project {
+                Some(p) => (p.target.clone(), [-p.dir[0], -p.dir[1], -p.dir[2]], false),
+                None => (String::new(), [0.0, 0.0, 1.0], true),
+            };
+            previews.push((sec, host, norm, planar));
         }
     }
     Some(FaceInsetGizmoScreen {
@@ -12594,6 +13142,10 @@ pub fn set_offset_distance(cx: &mut Cx, distance: f64) {
     crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
 }
 
+pub fn is_offset_active() -> bool {
+    session::with(|s| s.sketch.offset_op.is_some())
+}
+
 pub fn cancel_offset_op(cx: &mut Cx) -> bool {
     let had = session::with(|s| s.sketch.offset_op.take().is_some());
     if had {
@@ -12613,23 +13165,40 @@ pub fn commit_offset_op(cx: &mut Cx, state: &AppState) -> bool {
     };
     let pane = state.view.active_plate();
     let single = op.keys.len() == 1;
+    let mut by_inst: Vec<(String, Vec<SketchSection>)> = Vec::new();
+    let mut single_base: Option<SketchSpline> = None;
     for k in &op.keys {
         let Some(s) = find(state, k) else { continue };
         if let Some(section) = super::curve_ops::offset_spline(s, op.distance) {
             if single {
-                crate::tools::post_op::stage_gesture(crate::tools::post_op::GestureHint::SketchOffset {
-                    instance: s.instance.clone(),
-                    base_splines: vec![s.clone()],
-                    dist: op.distance,
-                    anchor_mm,
-                    pane,
-                });
+                single_base = Some(s.clone());
             }
-            cx.action(PartAction::SketchAdd {
-                instance: s.instance.clone(),
-                section,
-            });
+            match by_inst.iter_mut().find(|(inst, _)| *inst == s.instance) {
+                Some((_, list)) => list.push(section),
+                None => by_inst.push((s.instance.clone(), vec![section])),
+            }
             added += 1;
+        }
+    }
+    if single && added == 1 {
+        if let Some(base) = single_base {
+            crate::tools::post_op::stage_gesture(crate::tools::post_op::GestureHint::SketchOffset {
+                instance: base.instance.clone(),
+                base_splines: vec![base],
+                dist: op.distance,
+                anchor_mm,
+                pane,
+            });
+        }
+    }
+    for (instance, mut sections) in by_inst {
+        if sections.len() == 1 {
+            cx.action(PartAction::SketchAdd {
+                instance,
+                section: sections.pop().unwrap(),
+            });
+        } else {
+            cx.action(PartAction::SketchAddMany { instance, sections });
         }
     }
     if added == 0 {
@@ -12776,6 +13345,10 @@ pub fn set_bridge_join(cx: &mut Cx, join: bool) {
     crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
 }
 
+pub fn is_bridge_active() -> bool {
+    session::with(|s| s.sketch.bridge_op.is_some())
+}
+
 pub fn cancel_bridge_op(cx: &mut Cx) -> bool {
     let had = session::with(|s| s.sketch.bridge_op.take().is_some());
     if had {
@@ -12806,34 +13379,15 @@ pub fn commit_bridge_op(cx: &mut Cx, state: &AppState) -> bool {
         super::curve_ops::BridgeCommit::Join { primary, remove } => {
             let keep_key = key(&primary);
             let closed = primary.closed;
-            if remove.is_none() {
-                crate::tools::post_op::stage_gesture(crate::tools::post_op::GestureHint::SketchBridge {
-                    instance: primary.instance.clone(),
-                    spline_a: s1.clone(),
-                    spline_b: s2.clone(),
-                    op: op.clone(),
-                    anchor_mm,
-                    pane,
-                });
-            }
-            cx.action(PartAction::SketchSet {
+            crate::tools::post_op::stage_gesture(crate::tools::post_op::GestureHint::SketchBridge {
                 instance: primary.instance.clone(),
-                splines: vec![primary],
+                spline_a: s1.clone(),
+                spline_b: s2.clone(),
+                op: op.clone(),
+                anchor_mm,
+                pane,
             });
-            if let Some((inst, name)) = remove {
-                crate::tools::post_op::stage_gesture(crate::tools::post_op::GestureHint::SketchBridge {
-                    instance: s1.instance.clone(),
-                    spline_a: s1.clone(),
-                    spline_b: s2.clone(),
-                    op: op.clone(),
-                    anchor_mm,
-                    pane,
-                });
-                cx.action(PartAction::SketchDelete {
-                    instance: inst,
-                    splines: vec![name],
-                });
-            }
+            cx.action(PartAction::SketchBridge { primary, remove });
             edit(cx, |d| {
                 d.selected = vec![keep_key.clone()];
                 d.fills = if closed { vec![keep_key] } else { Vec::new() };
@@ -13544,10 +14098,10 @@ mod tests {
             up_resp = handle(cx, &up, &state, pane);
         });
         let up_resp = up_resp.expect("rect up consumed");
-        assert_eq!(up_resp.cursor, Some(MouseCursor::Default), "shape creation returns arrow cursor");
-        assert_eq!(cx.mouse_cursor(), MouseCursor::Default, "cx cursor reset to arrow immediately");
+        assert_eq!(up_resp.cursor, Some(MouseCursor::Crosshair), "shape creation keeps crosshair cursor");
+        assert_eq!(cx.mouse_cursor(), MouseCursor::Crosshair, "cx cursor stays crosshair for continuous drawing");
         assert!(actions.iter().any(|a| matches!(a.downcast_ref::<PartAction>(), Some(PartAction::SketchAdd { .. }))), "SketchAdd emitted");
-        assert!(actions.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::SetTool(Tool::Select)))), "switches back to Select mode");
+        assert!(!actions.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::SetTool(Tool::Select)))), "stays in drawing tool");
         assert_eq!(draft().selected, vec![("sketch1".to_string(), "spline1".to_string())], "new shape stays selected");
 
         // Apply ShellAction::SetTool(Tool::Select) and verify pointer hover keeps arrow cursor cleanly.
@@ -13577,10 +14131,10 @@ mod tests {
         let actions = cx.capture_actions(|cx| {
             close_resp = handle(cx, &close_click, &state, pane);
         });
-        assert_eq!(close_resp.expect("spline close consumed").cursor, Some(MouseCursor::Default));
-        assert_eq!(cx.mouse_cursor(), MouseCursor::Default);
+        assert_eq!(close_resp.expect("spline close consumed").cursor, Some(MouseCursor::Crosshair));
+        assert_eq!(cx.mouse_cursor(), MouseCursor::Crosshair);
         assert!(actions.iter().any(|a| matches!(a.downcast_ref::<PartAction>(), Some(PartAction::SketchAdd { .. }))));
-        assert!(actions.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::SetTool(Tool::Select)))));
+        assert!(!actions.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::SetTool(Tool::Select)))));
     }
 
     #[test]
@@ -13642,13 +14196,13 @@ mod tests {
             let actions = cx.capture_actions(|cx| {
                 close_resp = handle(cx, &fast_close_click, &state, pane);
             });
-            assert_eq!(close_resp.expect("close click consumed").cursor, Some(MouseCursor::Default));
+            assert_eq!(close_resp.expect("close click consumed").cursor, Some(MouseCursor::Crosshair));
             assert!(!draft().hover_close);
             assert!(actions.iter().any(|a| matches!(
                 a.downcast_ref::<PartAction>(),
                 Some(PartAction::SketchAdd { section, .. }) if section.closed && section.smooth == smooth && section.points.len() == 3
             )));
-            assert!(actions.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::SetTool(Tool::Select)))));
+            assert!(!actions.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::SetTool(Tool::Select)))));
         }
 
         // Closing an already-created open polyline via close_selected sets closed: true and activates fill.

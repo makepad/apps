@@ -998,7 +998,7 @@ pub fn commit_dim_input(cx: &mut Cx, state: &AppState) -> bool {
             dim.finalize();
         }
         s.primitive.clear();
-        s.hint.clear();
+        s.hint = idle_hint(kind, &s.primitive);
         Some(d)
     });
     let Some(d) = finished else { return false };
@@ -1012,8 +1012,7 @@ pub fn commit_dim_input(cx: &mut Cx, state: &AppState) -> bool {
         size: Some(size),
         plane: d.plane,
     });
-    cx.action(ShellAction::SetTool(Tool::Select));
-    cx.set_cursor(MouseCursor::Default);
+    cx.set_cursor(MouseCursor::Crosshair);
     crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
     true
 }
@@ -1646,13 +1645,12 @@ fn commit_primitive(
 ) -> InputResponse {
     session::with(|s| {
         s.primitive.clear();
-        s.hint.clear();
+        s.hint = idle_hint(kind, &s.primitive);
     });
     cx.action(PartAction::AddPrimitive { kind, at, z, size, plane });
-    cx.action(ShellAction::SetTool(Tool::Select));
-    cx.set_cursor(MouseCursor::Default);
+    cx.set_cursor(MouseCursor::Crosshair);
     crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
-    InputResponse { cursor: Some(MouseCursor::Default), ..InputResponse::consumed() }
+    InputResponse { cursor: Some(MouseCursor::Crosshair), ..InputResponse::consumed() }
 }
 
 fn commit_secondary_phase(cx: &mut Cx, kind: PrimitiveKind, sp: SecondaryPhase, aspect_lock: bool) -> InputResponse {
@@ -2257,7 +2255,7 @@ mod tests {
             }
             other => panic!("expected sequential 40x20x35 Box, got {other:?}"),
         }
-        assert!(tools_set.contains(&Tool::Select));
+        assert!(!tools_set.contains(&Tool::Select), "primitive tool stays active for continuous placement");
 
         // 2. Click-move-click base -> Backspace back to Stage 1 -> re-pick base -> pull DOWN (-15 mm)!
         let (mut cx, mut state, rect, pane) = oblique_state(PrimitiveKind::Box);
@@ -2606,7 +2604,7 @@ mod tests {
             }
             other => panic!("expected exact Tab-scaled Box, got {other:?}"),
         }
-        assert!(tools_set.contains(&Tool::Select));
+        assert!(!tools_set.contains(&Tool::Select), "primitive tool stays active for continuous placement");
 
         // 2. Stage 2 Box Tab: finish base 40x20 -> Tab jumps straight to H -> type 18 -> Enter!
         let (mut cx, mut state, rect, pane) = test_state(PrimitiveKind::Box);

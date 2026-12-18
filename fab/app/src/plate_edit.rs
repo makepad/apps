@@ -909,6 +909,29 @@ fn sketch_edits(c: &Compiled, ev: &Evaluated, action: &PartAction) -> Option<Res
             });
             Ok(changes_preserving_paint(&c.strokes, instance, &file, new, renew, None, &sketch))
         }
+        PartAction::SketchAddMany { instance, sections } => {
+            let (file, mut sketch, new, renew) = match sketch_of(c, instance) {
+                Some((file, sketch, renew)) => (file, sketch, false, renew),
+                None if c.instance(instance).is_none() => (script_file(instance), Sketch::default(), true, false),
+                None => return Some(Err(format!("{instance} is not a sketch."))),
+            };
+            let old = (!new).then(|| sketch.clone());
+            for section in sections {
+                let name = sketch.free_name("spline");
+                sketch.splines.push(Spline {
+                    name,
+                    points: section.points.clone(),
+                    z: section.z,
+                    smooth: section.smooth,
+                    closed: section.closed,
+                    handles: section.handles.clone(),
+                    shape: section.text.as_ref().map(|t| t.to_text()).or_else(|| section.shape.map(|s| s.to_text())),
+                    plane: section.plane.map(to_model_plane),
+                    project: None,
+                });
+            }
+            Ok(changes_preserving_paint(&c.strokes, instance, &file, new, renew, old.as_ref(), &sketch))
+        }
         PartAction::SketchSet { instance, splines } | PartAction::SketchMove { instance, splines, .. } => {
             let Some((file, mut sketch, renew)) = sketch_of(c, instance) else { return Some(gone()) };
             let old = sketch.clone();
@@ -943,6 +966,40 @@ fn sketch_edits(c: &Compiled, ev: &Evaluated, action: &PartAction) -> Option<Res
             let Some((file, sketch, renew)) = sketch_of(c, instance) else { return Some(gone()) };
             let next = sketch.without(splines);
             Ok(changes_preserving_paint(&c.strokes, instance, &file, false, renew, Some(&sketch), &next))
+        }
+        PartAction::SketchBridge { primary, remove } => {
+            let Some((file, mut sketch, renew)) = sketch_of(c, &primary.instance) else { return Some(gone()) };
+            let old = sketch.clone();
+            let Some(s) = sketch.splines.iter_mut().find(|s| s.name == primary.name) else { return Some(gone()) };
+            (s.points, s.z, s.smooth, s.closed, s.handles, s.shape, s.plane, s.project) = (
+                primary.points.clone(),
+                primary.z,
+                primary.smooth,
+                primary.closed,
+                primary.handles.clone(),
+                primary.text.as_ref().map(|t| t.to_text()).or_else(|| primary.shape.map(|sh| sh.to_text())),
+                primary.plane.map(to_model_plane),
+                primary.project.as_ref().map(to_model_project),
+            );
+            let mut separate_remove: Option<(&str, &str)> = None;
+            if let Some((r_inst, r_name)) = remove.as_ref() {
+                if r_inst == &primary.instance {
+                    sketch = sketch.without(std::slice::from_ref(r_name));
+                } else {
+                    separate_remove = Some((r_inst.as_str(), r_name.as_str()));
+                }
+            }
+            if let Err(why) = resolve_sweep_projected_paths(ev, &mut sketch) {
+                return Some(Err(why));
+            }
+            let mut edits = changes_preserving_paint(&c.strokes, &primary.instance, &file, false, renew, Some(&old), &sketch);
+            if let Some((r_inst, r_name)) = separate_remove {
+                if let Some((r_file, r_sketch, r_renew)) = sketch_of(c, r_inst) {
+                    let r_next = r_sketch.without(&[r_name.to_string()]);
+                    edits.extend(changes_preserving_paint(&c.strokes, r_inst, &r_file, false, r_renew, Some(&r_sketch), &r_next));
+                }
+            }
+            Ok(edits)
         }
         PartAction::SketchProject { instance, splines, target, dir } => {
             let Some((file, mut sketch, renew)) = sketch_of(c, instance) else { return Some(gone()) };
@@ -3429,5 +3486,75 @@ mod tests {
         assert!(matches!(base_sk.solids[0].make, fab_model::sketch::Make::Wall { .. }), "base spline edit stays Wall");
         moved_base.points[1] = [40.0, 44.0];
         assert_eq!(base_sk.spline("rim1").unwrap().points[1], moved_base.points[1], "rim follows base spline");
+    }
+
+    #[test]
+    fn sketch_bridge_joins_same_sketch_splines_atomically() {
+        let mut m = FabModel::new("bridge-join");
+        let mut eval = Evaluator::new(Machine::dual_nozzle_350(), fab_model::Modelling::Exact);
+        let sk = fab_model::sketch::Sketch {
+            splines: vec![
+                fab_model::sketch::Spline {
+                    name: "s1".into(),
+                    points: vec![[10.0, 20.0], [30.0, 20.0]],
+                    z: 0.0,
+                    smooth: false,
+                    closed: false,
+                    handles: Vec::new(),
+                    shape: None,
+                    plane: None,
+                    project: None,
+                },
+                fab_model::sketch::Spline {
+                    name: "s2".into(),
+                    points: vec![[50.0, 20.0], [70.0, 20.0]],
+                    z: 0.0,
+                    smooth: false,
+                    closed: false,
+                    handles: Vec::new(),
+                    shape: None,
+                    plane: None,
+                    project: None,
+                },
+            ],
+            solids: Vec::new(),
+            tail: Vec::new(),
+        };
+        let (_, upd) = m.apply(
+            &mut eval,
+            "add-sk",
+            m.head(),
+            &fab_model::sketch::changes("sk1", "sk1.cad.splash", true, false, &sk),
+            None,
+        ).unwrap();
+        let (c1, ev1) = upd.unwrap();
+        let joined = fab::api::SketchSpline {
+            instance: "sk1".into(),
+            name: "s1".into(),
+            z: 0.0,
+            points: vec![[10.0, 20.0], [30.0, 20.0], [35.0, 20.0], [40.0, 20.0], [45.0, 20.0], [50.0, 20.0], [70.0, 20.0]],
+            smooth: true,
+            closed: false,
+            handles: Vec::new(),
+            shape: None,
+            text: None,
+            plane: None,
+            project: None,
+        };
+        let ch = edits(
+            &c1,
+            &ev1,
+            &PartAction::SketchBridge {
+                primary: joined.clone(),
+                remove: Some(("sk1".into(), "s2".into())),
+            },
+        ).expect("SketchBridge edits");
+        let (_, upd) = m.apply(&mut eval, "bridge-join", m.head(), &ch, None).unwrap();
+        let (c2, _) = upd.unwrap();
+        let (_, after, _) = sketch_of(&c2, "sk1").unwrap();
+        assert_eq!(after.splines.len(), 1, "second spline must be deleted and first kept");
+        assert_eq!(after.splines[0].name, "s1");
+        assert_eq!(after.splines[0].points.len(), 7, "joined bridge points must be preserved, not overwritten");
+        assert!(after.spline("s2").is_none(), "s2 must be removed atomically");
     }
 }

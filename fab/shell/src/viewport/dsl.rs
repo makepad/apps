@@ -1967,7 +1967,7 @@ script_mod! {
             let g = self.aux.sample_nearest(uv)
             let my = length(self.v_view)
             if g.w != 0.0 {
-                if g.x < my - (my * 0.001 + 0.0002) {
+                if g.x < my - (my * 0.003 + 0.0008) {
                     discard()
                 }
             }
@@ -2090,9 +2090,9 @@ script_mod! {
         draw_pick_lines: mod.draw.DrawFabPickLines{ color: fab.color_accent halo: #x0a0a0ad9 }
         draw_pick_lit: mod.draw.DrawFabPickLines{ color: #xffffffff halo: #x0a0a0ad9 }
         // The picks' highlighted faces: what a click would take, the picks, the one whose chip is lit.
-        draw_pick_face_under: mod.draw.DrawFabPickFaces{ color: fab.color_vp_measure alpha: 0.24 }
-        draw_pick_face: mod.draw.DrawFabPickFaces{ color: fab.color_accent alpha: 0.36 }
-        draw_pick_face_lit: mod.draw.DrawFabPickFaces{ color: #x9ad4ffff alpha: 0.50 }
+        draw_pick_face_under: mod.draw.DrawFabPickFaces{ color: fab.color_vp_measure alpha: 0.30 }
+        draw_pick_face: mod.draw.DrawFabPickFaces{ color: fab.color_accent alpha: 0.46 }
+        draw_pick_face_lit: mod.draw.DrawFabPickFaces{ color: #x9ad4ffff alpha: 0.60 }
         draw_resin_layer: mod.draw.DrawFabResinLayer{ lit: #x8cd9ff screen: #x0d121a73 }
         draw_see: mod.draw.DrawFabSeeThrough{}
         draw_see_up: mod.draw.DrawFabSeeUp{}

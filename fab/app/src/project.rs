@@ -873,6 +873,66 @@ pub fn sample_projected_path_3d(ev: &Evaluated, sp: &Spline) -> Result<Vec<[f64;
     if bounds.is_empty() {
         return Err(format!("Projection target '{}' is empty.", proj.target));
     }
+
+    // Straight 2-point line projection onto a triangle mesh: intersect the target solid with the
+    // full plane spanned by the line and projection direction (e.g. a horizontal line projected onto
+    // a cylinder creates a closed circle around the cylinder for sweeping).
+    if !part.mesh.triangles.is_empty()
+        && fab::tools::sketch::is_straight_line_projection(
+            sp.closed,
+            sp.shape.is_some(),
+            false,
+            &sp.points,
+            &sp.handles,
+            sp.smooth,
+        )
+    {
+        let a = sp.point_3d(sp.points[0], 0.0);
+        let b = sp.point_3d(sp.points[1], 0.0);
+        if let Some((plane_orig, plane_nrm)) = fab::tools::sketch::line_projection_plane(a, b, dir) {
+            let mut segs = Vec::new();
+            for &[ia, ib, ic] in &part.mesh.triangles {
+                let (Some(&va), Some(&vb), Some(&vc)) = (
+                    part.mesh.positions.get(ia as usize),
+                    part.mesh.positions.get(ib as usize),
+                    part.mesh.positions.get(ic as usize),
+                ) else {
+                    continue;
+                };
+                if let Some(seg) = fab::tools::sketch::triangle_plane_segment(va, vb, vc, plane_orig, plane_nrm) {
+                    segs.push(seg);
+                }
+            }
+            let (loops, _) = fab::tools::sketch::plane_segments_to_loops(&segs);
+            if let Some(loop_pts) = loops.into_iter().next() {
+                if loop_pts.len() >= 2 {
+                    let first = loop_pts[0];
+                    let last = *loop_pts.last().unwrap();
+                    let closed_loop = loop_pts.len() >= 3
+                        && ((last[0] - first[0]).powi(2) + (last[1] - first[1]).powi(2) + (last[2] - first[2]).powi(2)).sqrt() < 0.15;
+                    let mut out: Vec<[f64; 3]> = Vec::with_capacity(loop_pts.len());
+                    for p in loop_pts {
+                        let dup = out.last().is_some_and(|prev| {
+                            ((p[0] - prev[0]).powi(2) + (p[1] - prev[1]).powi(2) + (p[2] - prev[2]).powi(2)).sqrt() < 0.15
+                        });
+                        if !dup {
+                            out.push(p);
+                        }
+                    }
+                    if closed_loop && out.len() >= 3 {
+                        let l = *out.last().unwrap();
+                        if ((l[0] - first[0]).powi(2) + (l[1] - first[1]).powi(2) + (l[2] - first[2]).powi(2)).sqrt() < 0.15 {
+                            out.pop();
+                        }
+                        out.push(first);
+                    }
+                    if out.len() >= 2 {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+    }
     let field = ev.fields.get(idx).and_then(Option::as_ref);
     let sdf_fn = if part.mesh.triangles.is_empty() {
         field.and_then(PartField::on_plate)
@@ -1248,5 +1308,68 @@ mod tests {
         assert!((b.max[1] - b.min[1] - 27.0).abs() < 1.5, "ring Y span matches projected circle + tube: {b:?}");
         assert!((b.max[2] - b.min[2] - 27.0).abs() < 1.5, "ring Z span matches projected circle + tube: {b:?}");
         assert!(b.min[0] > 138.0 && b.max[0] < 165.0, "ring hugs the cone's +X surface (not the unprojected x=180 plane): {b:?}");
+    }
+
+    #[test]
+    fn projecting_horizontal_line_onto_cylinder_creates_closed_circle_loop() {
+        let (mut model, mut eval) = empty_model();
+        let cyl_src = format!(
+            "{}let cyl = m.brep.cylinder({{radius: 25mm height: 50mm}})\nobject(cyl)\n",
+            fab_model::program::EMPTY
+        );
+        let (_, _) = apply(
+            &mut model,
+            &mut eval,
+            "add-cyl",
+            &[Change::AddInstance {
+                file: "cyl1.cad.splash".into(),
+                source: Some(cyl_src),
+                name: Some("cyl1".into()),
+                at: Some([120.0, 100.0]),
+            }],
+        );
+        let side_plane = SketchPlane {
+            origin: [165.0, 100.0, 25.0],
+            u: [0.0, 1.0, 0.0],
+            v: [0.0, 0.0, 1.0],
+            normal: [1.0, 0.0, 0.0],
+        };
+        let line = Spline {
+            name: "line1".into(),
+            points: vec![[-10.0, 0.0], [10.0, 0.0]],
+            z: 0.0,
+            smooth: false,
+            closed: false,
+            handles: Vec::new(),
+            shape: None,
+            plane: Some(side_plane),
+            project: Some(SketchProject {
+                target: "cyl1/cyl".into(),
+                dir: [-1.0, 0.0, 0.0],
+            }),
+        };
+        let (_, ev) = apply(
+            &mut model,
+            &mut eval,
+            "add-line",
+            &sketch::changes(
+                "sketch1",
+                "sketch1.cad.splash",
+                true,
+                false,
+                &Sketch { splines: vec![line.clone()], solids: Vec::new(), tail: Vec::new() },
+            ),
+        );
+        let loop_pts = sample_projected_path_3d(&ev, &line).expect("line projects to circle on cylinder");
+        assert!(loop_pts.len() >= 16, "expected dense closed circle loop, got {} pts", loop_pts.len());
+        let first = loop_pts[0];
+        let last = *loop_pts.last().unwrap();
+        let gap = ((last[0] - first[0]).powi(2) + (last[1] - first[1]).powi(2) + (last[2] - first[2]).powi(2)).sqrt();
+        assert!(gap < 1e-4, "projected circle loop must close seamlessly, gap={gap}");
+        for p in &loop_pts {
+            let r = (p[0] - 120.0).hypot(p[1] - 100.0);
+            assert!((r - 25.0).abs() < 0.25, "point lies on R=25 cylinder surface: {p:?} (r={r:.3})");
+            assert!((p[2] - 25.0).abs() < 0.1, "point lies at line height z=25: {p:?}");
+        }
     }
 }

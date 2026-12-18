@@ -598,6 +598,13 @@ pub(crate) fn edge_near_text(near: [f64; 3], chain: bool) -> String {
     if chain { format!("{{{near} chain: true}}") } else { format!("{{{near}}}") }
 }
 
+/// Fallback selector `{near: [x y z]}` for a single exact face that has no top-level writable name
+/// (e.g. deeply nested boolean merges or revolves).
+pub(crate) fn face_near_text(near: [f64; 3]) -> String {
+    let near = format!("near: {}", makepad_script::syntax::write::list(near.map(|v| format!("{v:.2}mm"))));
+    format!("{{{near}}}")
+}
+
 /// Closest sharp edge on `b` to model-frame point `at` within 1 mm (used for positional
 /// `{near: [..]}` edge picks when an adjacent face has no top-level writable name).
 pub(crate) fn edge_near_point<'a>(b: &'a fab_model::eval::ExactBody, at: [f64; 3]) -> Option<&'a makepad_csg_graph::BrepEntity> {

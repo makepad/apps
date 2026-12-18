@@ -1965,7 +1965,7 @@ impl FabToolOverlay {
             let r = if og.dragging { 7.8 } else { 6.6 };
             self.marker(cx, og.knob, r + 1.6, halo, DIAMOND, false);
             self.marker(cx, og.knob, r, knob_col, DIAMOND, false);
-            let label = format!("Offset {:+.1} mm · Enter: apply", og.distance);
+            let label = format!("Offset {:+.1} mm · Enter / MMB: apply", og.distance);
             self.halo_text(cx, og.knob + dvec2(12.0, -14.0), &label, knob_col);
         }
         // Interactive Face Inset (`I`) live preview curves on the selected face(s) + HUD readout.
@@ -2063,9 +2063,9 @@ impl FabToolOverlay {
             self.marker(cx, bg.knob_sc, kr + 1.6, halo, DIAMOND, false);
             self.marker(cx, bg.knob_sc, kr, if k_hot { br_hot } else { br_col }, DIAMOND, false);
             let label = if bg.smoothness < 0.02 {
-                "Smoothness 0.00 (Straight) · Enter: apply".to_string()
+                "Smoothness 0.00 (Straight) · Enter / MMB: apply".to_string()
             } else {
-                format!("Smoothness {:.2} · Enter: apply", bg.smoothness)
+                format!("Smoothness {:.2} · Enter / MMB: apply", bg.smoothness)
             };
             self.halo_text(cx, bg.knob_sc + dvec2(12.0, -14.0), &label, if k_hot { br_hot } else { br_col });
         }
@@ -3098,9 +3098,9 @@ impl FabToolOverlay {
             let single_vertex = e.points && d.picked_points.len() == 1;
             if single_vertex && matches!(e.kind, EditKind::Turn | EditKind::Scale | EditKind::Tangent { .. }) {
                 let what = match e.kind {
-                    EditKind::Turn => "Rotate vertex · Shift snaps 15°",
+                    EditKind::Turn => "Rotate vertex · Snaps H/V/45°/chords · Shift 15°",
                     EditKind::Scale => "Scale vertex (pointy ↔ soft) · Shift snaps 25%",
-                    EditKind::Tangent { .. } => "Spline tangent · Shift snaps",
+                    EditKind::Tangent { .. } => "Spline tangent · Snaps H/V/45°/chords · Shift 15°",
                     EditKind::Grab | EditKind::GrabPlane(_) | EditKind::Tilt(_) => "Move vertex",
                 };
                 self.halo_text(cx, e.to + dvec2(14.0, 10.0), &format!("{what} · click or Enter applies · Esc"), widget_col);

@@ -1335,7 +1335,7 @@ pub fn tessellate(k: &Kernel, b: &mut Body, options: &TessOptions) -> Result<Tes
 }
 
 /// The outward normal of a face at parameters.
-fn oriented_normal(k: &Kernel, b: &Body, f: FaceId, uv: Point2) -> Result<Vec3, BrepError> {
+pub(crate) fn oriented_normal(k: &Kernel, b: &Body, f: FaceId, uv: Point2) -> Result<Vec3, BrepError> {
     let surface = b.face(f)?.surface.as_ref().ok_or_else(|| BrepError::Kernel("a face without a surface".into()))?;
     let (_, du, dv) = surface.evaluate_1st_derivatives(k, uv, false, false)?;
     let n = du.cross(dv);

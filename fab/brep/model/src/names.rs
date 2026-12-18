@@ -625,6 +625,41 @@ pub fn pull_caps(k: &Kernel, prism: &mut Body, normal: [f64; 3], on: [f64; 3], b
     Ok(out)
 }
 
+/// The names of a radial cylindrical/conical pull band: the curved wall lying at the target
+/// radius (`r0_target`..`r1_target` along `[c0, c0 + axis * length]`) carries `pulled`; the rest none.
+pub fn pull_radial_caps(
+    k: &Kernel,
+    band: &mut Body,
+    c0: [f64; 3],
+    axis: [f64; 3],
+    length: f64,
+    r0_target: f64,
+    r1_target: f64,
+    pulled: &Names,
+) -> Result<Vec<Names>, BrepError> {
+    crate::guard::check_entry(k, "pull_radial_caps")?;
+    let faces = faces_of(band)?;
+    let mut out = Vec::with_capacity(faces.len());
+    for f in faces {
+        let (_, n) = face_kind(k, band, f)?;
+        let wall = if n.is_none() {
+            let pt = p3(face_internal_point(k, band, f)?);
+            let rel = sub(pt, c0);
+            let t = dot(rel, axis);
+            let on_axis = [c0[0] + axis[0] * t, c0[1] + axis[1] * t, c0[2] + axis[2] * t];
+            let rad_vec = sub(pt, on_axis);
+            let r = dot(rad_vec, rad_vec).sqrt();
+            let frac = (t / length.max(1e-9)).clamp(-0.5, 1.5);
+            let r_exp = r0_target + (r1_target - r0_target) * frac;
+            (r - r_exp).abs() < (ON * 10.0).max(0.05)
+        } else {
+            false
+        };
+        out.push(if wall { pulled.clone() } else { Names::new() });
+    }
+    Ok(out)
+}
+
 /// Only the narrow cylinder carries names into the drilled body. Its far cap faces along
 /// the drill direction, and supplies the floor of a blind hole.
 pub fn hole_faces(k: &Kernel, shaft: &mut Body, key: Key, dir: [f64; 3], blind: bool) -> Result<Vec<Names>, BrepError> {

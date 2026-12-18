@@ -1541,8 +1541,14 @@ impl Worker {
                         let faces: Vec<FaceId> = found.iter().map(|i| order[*i]).collect();
                         let pulled: Names = found.iter().flat_map(|i| lists[0][*i].iter().cloned()).collect();
                         let prisms = ops::pull_prisms(&mut k, &mut inputs[0], &faces, *by)?;
-                        for (mut prism, normal, on) in prisms {
-                            lists.push(names::pull_caps(&k, &mut prism, normal, on, *by, &pulled)?);
+                        for (mut prism, shape) in prisms {
+                            let names = match shape {
+                                ops::PullShape::Flat { normal, on } => names::pull_caps(&k, &mut prism, normal, on, *by, &pulled)?,
+                                ops::PullShape::Radial { c0, axis, length, r0_target, r1_target, .. } => {
+                                    names::pull_radial_caps(&k, &mut prism, c0, axis, length, r0_target, r1_target, &pulled)?
+                                }
+                            };
+                            lists.push(names);
                             inputs.push(prism);
                         }
                     }

@@ -3237,6 +3237,8 @@ pub enum PartAction {
     /// A spline drawn with the sketch tool, added to sketch `instance` (made when there is none
     /// of that name), one undo step.
     SketchAdd { instance: String, section: SketchSection },
+    /// Multiple splines added to sketch `instance` in one atomic undo step (e.g. multi-select offset).
+    SketchAddMany { instance: String, sections: Vec<SketchSection> },
     /// Splines of sketch `instance` set (points dragged, splines moved, turned or scaled), one
     /// undo step.
     SketchSet { instance: String, splines: Vec<SketchSpline> },
@@ -3266,6 +3268,9 @@ pub enum PartAction {
     SketchPreview(Option<SketchLive>),
     /// Splines of sketch `instance` taken out, with the solids made of them, one undo step.
     SketchDelete { instance: String, splines: Vec<String> },
+    /// Commit a bridged spline atomically: writes `primary` and optionally deletes `remove`
+    /// (`(instance, spline_name)`) in one undo step without overwriting `primary` from stale state.
+    SketchBridge { primary: SketchSpline, remove: Option<(String, String)> },
     /// Project splines of sketch `instance` onto a 3D target object (`target` = `inst/obj`) along
     /// plate-space ray direction `dir`, one undo step.
     SketchProject { instance: String, splines: Vec<String>, target: String, dir: [f64; 3] },

@@ -359,6 +359,57 @@ impl Bvh {
         }
     }
 
+    /// Every triangle of `element` whose node bounds straddle the plane `(origin, normal)`.
+    pub fn triangles_on_plane(
+        &self,
+        element: ElementId,
+        origin: Vec3f,
+        normal: Vec3f,
+        out: &mut Vec<(u32, u32)>,
+    ) {
+        out.clear();
+        if self.nodes.is_empty() {
+            return;
+        }
+        let n_len = normal.length();
+        if n_len < 1e-9 || !n_len.is_finite() {
+            return;
+        }
+        let n = normal / n_len;
+        let nx = n.x.abs();
+        let ny = n.y.abs();
+        let nz = n.z.abs();
+        let eid = element.0;
+        let mut stack: Vec<u32> = Vec::with_capacity(48);
+        stack.push(0);
+        while let Some(ni) = stack.pop() {
+            let node = self.nodes[ni as usize];
+            let cx = 0.5 * (node.min[0] + node.max[0]);
+            let cy = 0.5 * (node.min[1] + node.max[1]);
+            let cz = 0.5 * (node.min[2] + node.max[2]);
+            let hx = 0.5 * (node.max[0] - node.min[0]);
+            let hy = 0.5 * (node.max[1] - node.min[1]);
+            let hz = 0.5 * (node.max[2] - node.min[2]);
+            let d = (cx - origin.x) * n.x + (cy - origin.y) * n.y + (cz - origin.z) * n.z;
+            let r = hx * nx + hy * ny + hz * nz;
+            if d.abs() > r + 1e-5 {
+                continue;
+            }
+            if node.count > 0 {
+                let from = node.first as usize;
+                let to = from + node.count as usize;
+                for p in &self.prims[from..to] {
+                    if p.element == eid {
+                        out.push((p.batch, p.tri));
+                    }
+                }
+            } else {
+                stack.push(node.first);
+                stack.push(node.first + 1);
+            }
+        }
+    }
+
     /// Every element whose world bounds intersect the frustum, sorted by id.
     pub fn frustum_elements(
         &self,

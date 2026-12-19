@@ -148,14 +148,15 @@
   (<https://en.wikipedia.org/wiki/List_of_RAL_colours>, CC BY-SA 4.0), which names no source for
   them. RAL is a trademark of RAL gGmbH,
   which is not affiliated with and does not endorse Fab.
-- Clear-sky atmosphere (`engine/hdri/src/atmosphere.rs`): the marching scheme follows wwwtyro's
-  glsl-atmosphere (<https://github.com/wwwtyro/glsl-atmosphere>), released into the public domain
-  under the Unlicense; the multiple scattering follows S. Hillaire, "A Scalable and Production
-  Ready Sky and Atmosphere Rendering Technique" (2020). Its data tables are measured figures: the
-  CIE 1931 2° colour-matching functions, and the sun's spectrum above the air and ozone's
-  absorption cross sections (after Serdyuchenko et al. 2014) as Eric Bruneton's precomputed
-  atmospheric scattering demo tabulates them (figures only, no code). The polynomial smooth
-  minimum in `engine/hdri/src/cloud_placed.rs` follows Inigo Quilez's article, reimplemented.
+- Clear-sky atmosphere (`engine/hdri/src/atmosphere.rs`, `engine/hdri/src/atmosphere_transport.rs`,
+  `engine/hdri/src/spectral_core.rs`): clean-room first-principles implementation using
+  cancellation-free spherical-shell geometry, composite 2-point Gauss-Legendre optical depth
+  integration, exact homogeneous step-transmittance weighting, molecular Rayleigh scattering
+  from Peck & Reeder (1972) dry-air refractivity and Bates (1984) / Bodhaine et al. (1999) King
+  depolarization factors, Planck blackbody solar irradiance, an analytic three-Gaussian Chappuis
+  ozone cross-section model, and CIE 1931 2° standard observer tables (`engine/hdri/src/spectrum.rs`).
+  The smooth union operator in `engine/hdri/src/smooth_join.rs` (used by
+  `engine/hdri/src/cloud_placed.rs`) is an original globally `C^2`-continuous cubic-kernel blend.
 
 ## Part models Fab reads or downloads for a person
 

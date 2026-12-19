@@ -396,7 +396,7 @@ impl Page {
         let init = ToWasmInit {
             // The GPU profiles carry no texture limit: 8192 is GpuInfo's default.
             // A full float target set (EXT_color_buffer_float) renders and blends RGBA16F too, as web_gl.js reports it.
-            gpu_info: WGpuInfo { min_uniform_vectors: gpu.uniforms, float_color_targets: gpu.float_targets, float16_blend_targets: gpu.float_targets, max_texture_size: 8192,
+            gpu_info: WGpuInfo { min_uniform_vectors: gpu.uniforms, float_color_targets: gpu.float_targets, float16_blend_targets: gpu.float_targets, max_texture_size: 8192, max_renderbuffer_size: 8192, unmasked_gpu: true,
                 // WebGL2's usual UNIFORM_BUFFER_OFFSET_ALIGNMENT and MAX_UNIFORM_BLOCK_SIZE (the page's defaults)
                 uniform_buffer_offset_alignment: 256, max_uniform_block_size: 65_536, vendor: gpu.vendor.into(), renderer: gpu.renderer.into() },
             cpu_cores: self.environment.cores,
@@ -1029,7 +1029,7 @@ impl Page {
         match i {
             Input::Gesture => return,
             Input::MouseDown { x, y, button } => self.send(ToWasmMouseDown { mouse: mouse(x, y, button) }),
-            Input::MouseMove { x, y } => self.send(ToWasmMouseMove { was_out: false, mouse: mouse(x, y, 0) }),
+            Input::MouseMove { x, y } => self.send(ToWasmMouseMove { was_out: false, mouse: mouse(x, y, 0), dx: 0.0, dy: 0.0 }),
             Input::MouseUp { x, y, button } => self.send(ToWasmMouseUp { mouse: mouse(x, y, button) }),
             Input::Touch { x, y, state } => self.send(ToWasmTouchUpdate { modifiers: 0, time: t, touches: vec![WTouchPoint { time: t, state, x, y, radius_x: 1.0, radius_y: 1.0, rotation_angle: 0.0, force: 1.0, uid: 1 }] }),
             Input::Scroll { x, y, dx, dy } => self.send(ToWasmScroll { x, y, modifiers: 0, is_touch: false, scroll_x: dx, scroll_y: dy, time: t }),

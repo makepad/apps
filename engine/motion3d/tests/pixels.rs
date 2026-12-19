@@ -432,9 +432,12 @@ fn tests(dir: &Path) -> Vec<Test> {
             },
         },
         Test {
+            // A pure white (albedo 1.0) box and floor under uniform ambient form
+            // a white furnace where multi-bounce AO refills the crease near 1.0;
+            // use a matte grey albedo so real contact darkening is observable.
             name: "ssao_darkens_contacts",
             renders: {
-                let doc = |post: &str| format!("use mod.scene.*; use mod.post; Scene3D{{ background: #000000 camera: Camera{{position: vec3(0, 3, 6) target: vec3(0, 0.3, 0) fov: 40}} post: [{post}] lights: [AmbientLight{{intensity: 1}}] children: [Mesh{{geometry: BoxGeometry{{}} position: vec3(0, 0.5, 0)}} Mesh{{geometry: PlaneGeometry{{width: 10 height: 10}} rotation: vec3(-90, 0, 0)}}] }}");
+                let doc = |post: &str| format!("use mod.scene.*; use mod.post; Scene3D{{ background: #000000 camera: Camera{{position: vec3(0, 3, 6) target: vec3(0, 0.3, 0) fov: 40}} post: [{post}] lights: [AmbientLight{{intensity: 1}}] children: [Mesh{{geometry: BoxGeometry{{}} position: vec3(0, 0.5, 0) material: MeshStandardMaterial{{color: #b0b0b0}}}} Mesh{{geometry: PlaneGeometry{{width: 10 height: 10}} rotation: vec3(-90, 0, 0) material: MeshStandardMaterial{{color: #b0b0b0}}}}] }}");
                 vec![(doc("SSAO{radius: 0.6 intensity: 1.5}"), 0.0, small()), (doc(""), 0.0, small())]
             },
             check: |p| {

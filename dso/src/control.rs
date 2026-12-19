@@ -117,7 +117,7 @@ fn listen(send: SyncSender<Request>) -> io::Result<()> {
     Ok(())
 }
 
-pub fn handle_event(cx: &mut Cx, _event: &Event) {
+pub fn handle_event(cx: &mut Cx, app: &mut crate::App) {
     #[cfg(target_os = "linux")]
     panel::update_lights(cx);
     let inbox = INBOX.get_or_init(start);
@@ -129,6 +129,10 @@ pub fn handle_event(cx: &mut Cx, _event: &Event) {
                 let _ = reply.send(Err((503, "Instrument was busy; request expired before execution".into())));
                 continue;
             }
+        }
+        // An eval can construct a custom layout using any of the panel widget types.
+        if !matches!(&req, Request::Network { op: NetworkOp::Call { method, .. }, .. } if method == "status") {
+            app.ensure_panels_loaded(cx);
         }
         let answer = cx.with_vm(|vm| {
             vm.capture_errors();

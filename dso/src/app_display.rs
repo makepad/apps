@@ -1,5 +1,15 @@
 use super::*;
 
+const PANEL_MOUNTS: [(&[LiveId], LiveId, LiveId); 7] = [
+    (ids!(scope_scene), id!(logic_mount), id!(logic_pane)),
+    (ids!(instrument_workspace), id!(meter_mount), id!(meter_panel)),
+    (ids!(instrument_workspace), id!(raw_mount), id!(raw_workspace)),
+    (ids!(instrument_workspace), id!(settings_mount), id!(settings_modal)),
+    (&[], id!(fixture_mount), id!(fixture_workspace)),
+    (&[], id!(usb_mount), id!(usb_gadget_workspace)),
+    (&[], id!(audio_mount), id!(audio_workspace)),
+];
+
 impl App {
     pub(super) fn handle_logic_actions(&mut self, cx: &mut Cx, actions: &Actions) {
         let Some(logic) = cx.get_global::<Instrument>().capture.as_ref().map(|c| c.logic()) else { return; };
@@ -132,12 +142,11 @@ impl App {
         cx.set_global(state);
         cx.with_vm(|vm| {
             vm.capture_errors();
-            vm.eval(ScriptMod::new(env!("CARGO_MANIFEST_DIR"), "dso_usb", "src/usb_gadget.splash", 0, 0, include_str!("usb_gadget.splash"), &[]));
-            vm.eval(ScriptMod::new(env!("CARGO_MANIFEST_DIR"), "dso_audio", "src/audio.splash", 0, 0, include_str!("audio.splash"), &[]));
             vm.eval(ScriptMod::new(env!("CARGO_MANIFEST_DIR"), "dso_panel", "src/instrument.splash", 0, 0, PANEL, &[]));
             for error in vm.take_errors() { error!("DSO panel: {}", error); }
             match capture::startup::splash() {
                 Ok(Some(source)) if !source.trim().is_empty() => {
+                    Self::register_panels(vm);
                     vm.capture_errors();
                     let result = vm.with_instruction_limit(1_000_000, |vm| {
                         vm.eval_transient(ScriptMod::new("", "dso-boot", "startup.splash", 0, 0, &source, &[]))
@@ -154,6 +163,71 @@ impl App {
         self.next = cx.new_next_frame();
     }
 
+    fn register_panels(vm: &mut ScriptVm) {
+        let dso = vm.module(id!(dso));
+        if vm.value(dso, id!(panels)).is_object() { return; }
+        vm.capture_errors();
+        logic_plot::script_mod(vm);
+        bus_timeline::script_mod(vm);
+        audio_plot::script_mod(vm);
+        usb_gadget_widgets::script_mod(vm);
+        replay_plot::script_mod(vm);
+        qr_widget::script_mod(vm);
+        vm.eval(ScriptMod::new(env!("CARGO_MANIFEST_DIR"), "dso_usb", "src/usb_gadget.splash", 0, 0, include_str!("usb_gadget.splash"), &[]));
+        vm.eval(ScriptMod::new(env!("CARGO_MANIFEST_DIR"), "dso_audio", "src/audio.splash", 0, 0, include_str!("audio.splash"), &[]));
+        vm.eval(ScriptMod::new(env!("CARGO_MANIFEST_DIR"), "dso_panels", "src/instrument_panels.splash", 0, 0, include_str!("instrument_panels.splash"), &[]));
+        for error in vm.take_errors() { error!("DSO panels: {}", error); }
+    }
+
+    pub(super) fn load_visible_panels(&mut self, cx: &mut Cx) {
+        let state = cx.get_global::<Instrument>();
+        if !state.focus || state.raw.source.is_some() || state.fixture.open || makepad_platform::first_present_seen() {
+            self.ensure_panels_loaded(cx);
+        }
+    }
+
+    pub(super) fn ensure_panels_loaded(&mut self, cx: &mut Cx) {
+        if self.panels_loaded || self.panel.is_empty() { return; }
+        // Replace slots in place to preserve overlay order and the logic pane's Fill weight.
+        let mounted = cx.with_vm(|vm| {
+            Self::register_panels(vm);
+            let dso = vm.module(id!(dso));
+            let Some(panels) = vm.value(dso, id!(panels)).as_object() else { return false; };
+            for (parent, slot, name) in PANEL_MOUNTS {
+                let host = if parent.is_empty() { self.panel.clone() } else { self.panel.widget(vm.cx_mut(), parent) };
+                let Some(mut view) = host.borrow_mut::<View>() else { continue; };
+                let Some(child) = view.children.iter_mut().find(|(id, _)| *id == slot) else { continue; };
+                let value = vm.value(panels, name);
+                let widget = WidgetRef::script_from_value(vm, value);
+                if widget.is_empty() { error!("DSO missing panel: {:?}", name); return false; }
+                *child = (name, widget);
+                vm.cx_mut().widget_tree_mark_dirty(view.widget_uid());
+            }
+            true
+        });
+        if !mounted { return; }
+        self.panels_loaded = true;
+        self.bind_panels(cx);
+        cx.get_global::<Instrument>().dirty = true;
+        self.panel.redraw(cx);
+    }
+
+    fn bind_panels(&mut self, cx: &mut Cx) {
+        self.shown_theme=None;
+        self.has_controls_drawer = !self.panel.widget(cx, ids!(controls_drawer)).is_empty();
+        self.has_settings_modal = !self.panel.widget(cx, ids!(settings_modal)).is_empty();
+        self.has_logic_pane = !self.panel.widget(cx, ids!(logic_plot)).is_empty();
+        self.panel.widget(cx, ids!(data_log_open)).set_visible(cx, cfg!(target_os = "macos"));
+        self.has_reset_confirm = !self.panel.widget(cx, ids!(reset_confirm)).is_empty();
+        self.has_channel_tabs = !self.panel.widget(cx, ids!(tab_ch1)).is_empty();
+        self.panel.widget(cx, ids!(desktop_navigation_hint)).set_visible(cx, matches!(cx.os_type(), OsType::Macos | OsType::Windows | OsType::LinuxWindow(_)));
+        self.preview_tiles = PREVIEWS.iter().map(|path| self.panel.widget(cx, path)).filter(|w| !w.is_empty()).collect();
+        self.preview_layer = self.panel.widget(cx, ids!(preview_layer));
+        if let Some(mut layer) = self.preview_layer.borrow_mut::<plot::DsoPreviewLayer>() {
+            layer.bind(&self.preview_tiles);
+        }
+    }
+
     pub(super) fn swap_layout(&mut self, cx: &mut Cx) {
         if let Some(panel) = cx.get_global::<Instrument>().pending_layout.take() {
             cx.get_global::<Instrument>().network.layout_changed();
@@ -163,15 +237,16 @@ impl App {
                 view.children.push((id!(instrument), panel.clone()));
                 cx.widget_tree_mark_dirty(view.widget_uid());
             }
+            let replacing = !self.panel.is_empty();
             self.panel = panel;
-            self.shown_theme=None;
-            self.has_controls_drawer = !self.panel.widget(cx, ids!(controls_drawer)).is_empty();
-            self.has_settings_modal = !self.panel.widget(cx, ids!(settings_modal)).is_empty();
-            self.has_logic_pane = !self.panel.widget(cx, ids!(logic_plot)).is_empty();
-            self.panel.widget(cx, ids!(data_log_open)).set_visible(cx, cfg!(target_os = "macos"));
-            self.has_reset_confirm = !self.panel.widget(cx, ids!(reset_confirm)).is_empty();
-            self.has_channel_tabs = !self.panel.widget(cx, ids!(tab_ch1)).is_empty();
-            self.panel.widget(cx, ids!(desktop_navigation_hint)).set_visible(cx, matches!(cx.os_type(), OsType::Macos | OsType::Windows | OsType::LinuxWindow(_)));
+            // Custom layouts own their whole tree, including minimal readout-only layouts.
+            self.panels_loaded = !self.panel.widget(cx, ids!(settings_modal)).is_empty()
+                || self.panel.widget(cx, ids!(settings_mount)).is_empty();
+            if self.panels_loaded {
+                self.bind_panels(cx);
+            } else if replacing {
+                self.ensure_panels_loaded(cx);
+            }
             self.settings_motion = SettingsMotion::default();
             self.settings_overflow = None;
             self.trigger_page = TriggerPage::Main;
@@ -179,11 +254,6 @@ impl App {
             self.shown_usb = None;
             self.settings_swipe = None;
             self.channel_page = ChannelPage::Views;
-            self.preview_tiles = PREVIEWS.iter().map(|path| self.panel.widget(cx, path)).filter(|w| !w.is_empty()).collect();
-            self.preview_layer = self.panel.widget(cx, ids!(preview_layer));
-            if let Some(mut layer) = self.preview_layer.borrow_mut::<plot::DsoPreviewLayer>() {
-                layer.bind(&self.preview_tiles);
-            }
             if matches!(cx.os_type(), OsType::Macos) {
                 self.panel.widget(cx, ids!(mac_lights_space)).set_visible(cx, true);
                 let handle = self.panel.widget(cx, ids!(caption_handle));
@@ -375,17 +445,17 @@ impl App {
 
     pub(super) fn tick(&mut self, cx: &mut Cx, force: bool) {
         if cx.get_global::<Instrument>().focus { self.theme_palette_open = false; }
-        self.sync_theme(cx);
         self.sync_screen(cx);
-        self.sync_settings_overflow(cx);
+        if !self.panels_loaded { self.load_visible_panels(cx); }
+        self.sync_theme(cx);
+        if self.panels_loaded { self.sync_settings_overflow(cx); }
         cx.get_global::<Instrument>().finish_download();
         cx.get_global::<Instrument>().finish_event_work();
         let state=cx.get_global::<Instrument>(); state.dirty |= state.fra.poll();
         #[cfg(target_os = "macos")]
         self.logger.tick(cx, &self.ui, &self.panel);
         self.tick_screenshot(cx);
-        if self.tick_usb_gadget(cx) { return; }
-        if self.tick_audio(cx) { return; }
+        if self.panels_loaded && (self.tick_usb_gadget(cx) || self.tick_audio(cx)) { return; }
         let state = cx.get_global::<Instrument>();
         if std::mem::take(&mut state.needs_display_clear) {
             for widget in std::iter::once(self.panel.widget(cx, ids!(plot))).chain(self.preview_tiles.iter().cloned()) {
@@ -395,7 +465,7 @@ impl App {
                 widget.redraw(cx);
             }
         }
-        let has_meter_workspace = !self.panel.widget(cx, ids!(fixture_workspace)).is_empty();
+        let has_meter_workspace = self.panels_loaded && !self.panel.widget(cx, ids!(fixture_workspace)).is_empty();
         let state = cx.get_global::<Instrument>();
         let open = !state.focus && !(has_meter_workspace && state.fixture.open);
         self.tick_settings_modal(cx, open);
@@ -407,7 +477,7 @@ impl App {
         self.tick_fixture(cx);
         self.tick_grid_meters(cx);
         self.tick_replay(cx);
-        self.tick_network(cx);
+        if self.panels_loaded { self.tick_network(cx); }
         let plot_widget = self.panel.widget(cx, ids!(plot));
         let (native_plot, moving) = plot_widget.borrow_mut::<plot::DsoPlot>()
             .map_or((false, false), |mut plot| (true, plot.tick_swipe(cx)));
@@ -505,6 +575,32 @@ impl App {
         if hide_hint { self.controls_hint_until = None; }
         if dirty {
             let trace_colors = state.trace_colors;
+            self.panel.widget(cx, ids!(touch_unlock)).set_visible(cx, touch_locked);
+            if self.last_touch_lock != touch_locked {
+                self.last_touch_lock = touch_locked;
+                self.cancel_raw_contact(cx);
+                self.settings_swipe = None;
+                self.unlock_contact = None;
+                if let Some(mut plot) = self.panel.widget(cx, ids!(plot)).borrow_mut::<plot::DsoPlot>() { plot.cancel_swipe(cx); }
+            }
+            let controls_toggle = self.panel.widget(cx, ids!(controls_toggle));
+            self.panel.widget(cx, ids!(fps_badge)).set_visible(cx, fps_visible);
+            controls_toggle.set_text(cx, if focus { "Settings" } else { "Close" });
+            let show_settings = cx.get_global::<Instrument>().raw.source.is_none();
+            controls_toggle.set_visible(cx, show_settings && (!self.has_settings_modal || focus) &&
+                (!focus || overlays_visible && (cfg!(target_os="macos") || meter || self.controls_hint_until.is_some())));
+            if let Some(mut plot) = self.panel.widget(cx, ids!(plot)).borrow_mut::<plot::DsoPlot>() {
+                plot.set_trace_colors(trace_colors);
+                for i in 0..4 {
+                    if !enabled[i] || frames[i].is_none() || meter {
+                        plot.clear_channel(i);
+                    }
+                }
+            }
+            self.panel.redraw(cx);
+        }
+        if dirty && self.panels_loaded {
+            let state = cx.get_global::<Instrument>();
             let depth = state.waterfall_depth;
             let groups = state.view_groups;
             let zoomed = state.wave_zoom;
@@ -526,22 +622,8 @@ impl App {
                 highlight_button(cx,&self.panel,id,(weight-pen).abs()<0.01);
             }
             highlight_button(cx, &self.panel, ids!(wave_zoom), zoomed);
-            self.panel.widget(cx, ids!(touch_unlock)).set_visible(cx, touch_locked);
             self.panel.widget(cx, ids!(touch_lock_toggle)).set_text(cx, if touch_locked { "Unlock touch" } else { "Lock touch" });
-            if self.last_touch_lock != touch_locked {
-                self.last_touch_lock = touch_locked;
-                self.cancel_raw_contact(cx);
-                self.settings_swipe = None;
-                self.unlock_contact = None;
-                if let Some(mut plot) = self.panel.widget(cx, ids!(plot)).borrow_mut::<plot::DsoPlot>() { plot.cancel_swipe(cx); }
-            }
             let group_target = if self.has_channel_tabs { Some(edit).filter(|c| enabled[c.index()]) } else { active_channel };
-            let controls_toggle = self.panel.widget(cx, ids!(controls_toggle));
-            self.panel.widget(cx, ids!(fps_badge)).set_visible(cx, fps_visible);
-            controls_toggle.set_text(cx, if focus { "Settings" } else { "Close" });
-            let show_settings = cx.get_global::<Instrument>().raw.source.is_none();
-            controls_toggle.set_visible(cx, show_settings && (!self.has_settings_modal || focus) &&
-                (!focus || overlays_visible && (cfg!(target_os="macos") || meter || self.controls_hint_until.is_some())));
             if !self.has_settings_modal { self.panel.widget(cx, ids!(controls_drawer)).set_visible(cx, !focus); }
             self.panel.widget(cx, ids!(render_settings)).set_visible(cx, !meter);
             self.panel.widget(cx, ids!(depth_controls)).set_visible(cx, waterfall && !meter);
@@ -641,15 +723,6 @@ impl App {
             self.panel.widget(cx, ids!(scope_panel)).set_visible(cx, !meter);
             self.panel.widget(cx, ids!(dc_summary)).set_visible(cx, !meter);
             self.panel.widget(cx, ids!(meter_panel)).set_visible(cx, meter);
-            if let Some(mut plot) = self.panel.widget(cx, ids!(plot)).borrow_mut::<plot::DsoPlot>() {
-                plot.set_trace_colors(trace_colors);
-                for i in 0..4 {
-                    if !enabled[i] || frames[i].is_none() || meter {
-                        plot.clear_channel(i);
-                    }
-                }
-            }
-            self.panel.redraw(cx);
         }
         if !cfg!(target_os="macos") && !dirty && hide_hint && focus && !meter {
             self.panel.widget(cx, ids!(controls_toggle)).set_visible(cx, false);
@@ -694,6 +767,7 @@ impl App {
             self.drawn_spectrum_result = spectrum_result;
             self.drawn_comparison = comparison_stamp;
         }
+        if !self.panels_loaded && focus { return; }
         let gallery = !self.theme_palette_open && channel_page && self.channel_page == ChannelPage::Views && !focus;
         let live_gallery = gallery && enabled[edit.index()];
         let detached = live_gallery && self.settings_motion.amount == 1.0 && !self.preview_layer.is_empty();
@@ -844,4 +918,62 @@ impl App {
         };
         label(cx, ids!(capture_rate), &capture_rate);
     }
+}
+
+#[test]
+fn deferred_panels_follow_the_current_layout() {
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.init_cx_os();
+    cx.set_global(Instrument::default());
+    let mut app = cx.with_vm(|vm| {
+        makepad_widgets::script_mod(vm);
+        plot::script_mod(vm);
+        splash_api::install(vm);
+        let mut app = App::script_new(vm);
+        let root = script_eval!(vm, {
+            use mod.widgets.*
+            View{instrument_host := View{}}
+        });
+        app.ui = WidgetRef::script_from_value(vm, root);
+        app
+    });
+    let install = |cx: &mut Cx, app: &mut App, source: &str| {
+        cx.with_vm(|vm| {
+            vm.capture_errors();
+            vm.eval_transient(ScriptMod::new("", "dso-test", "layout.splash", 0, 0, source, &[]));
+            assert_eq!(vm.take_errors().len(), 0);
+        });
+        app.swap_layout(cx);
+    };
+    install(&mut cx, &mut app, PANEL);
+    assert!(!app.panels_loaded);
+    let plot = app.panel.widget(&cx, ids!(plot));
+    assert!(!plot.is_empty());
+    for (_, slot, name) in PANEL_MOUNTS {
+        assert!(!app.panel.widget(&cx, &[slot]).is_empty());
+        assert!(app.panel.widget(&cx, &[name]).is_empty());
+    }
+    app.load_visible_panels(&mut cx);
+    assert!(!app.panels_loaded);
+    cx.get_global::<Instrument>().set_focus(false);
+    app.load_visible_panels(&mut cx);
+    assert!(app.has_settings_modal && app.has_channel_tabs && app.has_logic_pane);
+    for (_, slot, name) in PANEL_MOUNTS {
+        assert!(app.panel.widget(&cx, &[slot]).is_empty());
+        assert!(!app.panel.widget(&cx, &[name]).is_empty());
+    }
+    let modal = app.panel.widget(&cx, ids!(settings_modal));
+    app.ensure_panels_loaded(&mut cx);
+    assert_eq!(app.panel.widget(&cx, ids!(settings_modal)).widget_uid(), modal.widget_uid());
+    assert_eq!(app.panel.widget(&cx, ids!(plot)).widget_uid(), plot.widget_uid());
+
+    install(&mut cx, &mut app, "use mod.widgets.*\nmod.dso.layout(View{settings_mount := View{} settings_modal := View{custom := Label{}}})");
+    assert!(app.panels_loaded && app.has_settings_modal);
+    app.ensure_panels_loaded(&mut cx);
+    assert!(!app.panel.widget(&cx, ids!(custom)).is_empty());
+    assert!(!app.has_channel_tabs);
+    install(&mut cx, &mut app, include_str!("bin/dsoctl/voltage.splash"));
+    assert!(app.panels_loaded && !app.has_settings_modal);
+    install(&mut cx, &mut app, PANEL);
+    assert!(app.panels_loaded && app.has_settings_modal && app.has_channel_tabs);
 }

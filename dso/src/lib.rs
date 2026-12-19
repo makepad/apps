@@ -332,6 +332,7 @@ pub struct App {
     #[rust] next: NextFrame,
     #[rust] display_service_timer: Timer,
     #[rust] panel_has_scanout: bool,
+    #[rust] panels_loaded: bool,
     #[rust] has_controls_drawer: bool,
     #[rust] has_settings_modal: bool,
     #[rust] has_channel_tabs: bool,
@@ -632,12 +633,6 @@ impl AppMain for App {
     fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
         makepad_widgets::script_mod(vm);
         plot::script_mod(vm);
-        logic_plot::script_mod(vm);
-        bus_timeline::script_mod(vm);
-        audio_plot::script_mod(vm);
-        usb_gadget_widgets::script_mod(vm);
-        replay_plot::script_mod(vm);
-        qr_widget::script_mod(vm);
         log_window::script_mod(vm);
         safe_mode::script_mod(vm);
         splash_api::install(vm);
@@ -655,7 +650,7 @@ impl AppMain for App {
             self.sync_display_lease(cx);
             if self.display_service_timer.is_event(event).is_some() {
                 self.service_held_display(cx);
-                control::handle_event(cx, event);
+                control::handle_event(cx, self);
                 return;
             }
             if self.display_service_timer.is_empty() { self.swap_layout(cx); }
@@ -760,7 +755,11 @@ impl AppMain for App {
             shared_frames::before_draw(cx, safe, &mut self.shared_public_after);
         }
         self.match_event(cx, event);
+        // Settings and plot double-taps can open a menu between ticks.
+        if !self.panels_loaded && matches!(event, Event::Actions(_)) {
+            self.load_visible_panels(cx);
+        }
         self.ui.handle_event(cx, event, &mut Scope::empty());
-        control::handle_event(cx, event);
+        control::handle_event(cx, self);
     }
 }

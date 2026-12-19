@@ -323,6 +323,164 @@ impl TurnLayout {
     }
 }
 
+/// Cap face of a freshly extruded solid to auto-select once its build lands, enabling seamless
+/// `inset -> extrude -> inset` workflows.
+#[derive(Clone, Debug)]
+pub(crate) struct CapSelectTarget {
+    /// `(instance, object_name)` resolved via `clipboard::resolve_part_ids`.
+    pub(crate) object: (String, String),
+    /// Interior point on the cap face in plate coordinates (mm), or direct local model
+    /// coordinates when `in_model_space` is true.
+    pub(crate) point: [f64; 3],
+    /// Expected outward cap normal in the same frame as `point` (unit vector).
+    pub(crate) normal: [f64; 3],
+    /// When true, `point` and `normal` are already in the solid's local model frame (invariant to
+    /// drop/arrange placement for standalone `SketchMake` extrusions).
+    pub(crate) in_model_space: bool,
+}
+
+fn closed_spline_poly_2d(sp: &fab_model::sketch::Spline) -> Vec<[f64; 2]> {
+    let mut pts = fab::tools::sketch::curve_with_handles(&sp.points, &sp.handles, sp.smooth, true, 12);
+    if pts.len() > 1 {
+        let first = pts[0];
+        let last = *pts.last().unwrap();
+        if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-6 {
+            pts.pop();
+        }
+    }
+    pts
+}
+
+pub(crate) fn surface_extrude_cap_targets(
+    c: &fab_model::program::Compiled,
+    splines: &[(String, String)],
+    height: f64,
+    object: (String, String),
+) -> Vec<CapSelectTarget> {
+    if !height.is_finite() || height.abs() < 0.1 {
+        return Vec::new();
+    }
+    let mut unique: Vec<(String, String)> = Vec::with_capacity(splines.len());
+    for pair in splines {
+        if !unique.contains(pair) {
+            unique.push(pair.clone());
+        }
+    }
+    let mut loaded: Vec<fab_model::sketch::Spline> = Vec::with_capacity(unique.len());
+    for (inst, sp_name) in &unique {
+        let Some((_, sk, _)) = plate_edit::sketch_of(c, inst) else { continue };
+        let Some(sp) = sk.spline(sp_name).cloned() else { continue };
+        if sp.closed && sp.points.len() >= 3 {
+            loaded.push(sp);
+        }
+    }
+    if loaded.is_empty() {
+        return Vec::new();
+    }
+    let grouped = fab_model::sketch::group_coplanar_regions(&loaded);
+    let mut out = Vec::with_capacity(grouped.len());
+    for (outer_idx, hole_indices) in grouped {
+        let outer_sp = &loaded[outer_idx];
+        let outer_poly = closed_spline_poly_2d(outer_sp);
+        let hole_polys: Vec<Vec<[f64; 2]>> = hole_indices
+            .iter()
+            .map(|&hi| closed_spline_poly_2d(&loaded[hi]))
+            .collect();
+        let anchor_2d = fab::tools::sketch_regions::interior_anchor(&outer_poly, &hole_polys);
+        let point = outer_sp.point_3d(anchor_2d, height);
+        // For both upward union bosses (`height > 0`) and downward subtract pockets (`height < 0`),
+        // the exposed cap/floor face faces `+plane.normal`.
+        let normal = outer_sp.plane.map_or([0.0, 0.0, 1.0], |pl| pl.normal);
+        out.push(CapSelectTarget {
+            object: object.clone(),
+            point,
+            normal,
+            in_model_space: false,
+        });
+    }
+    out
+}
+
+pub(crate) fn sketch_make_cap_targets(
+    c: &fab_model::program::Compiled,
+    action: &PartAction,
+    created: &[(String, String)],
+) -> Vec<CapSelectTarget> {
+    let mut makes: Vec<(&str, &fab::api::SketchMake)> = Vec::new();
+    match action {
+        PartAction::SketchMake { instance, make } => makes.push((instance.as_str(), make)),
+        PartAction::SketchMakeMany { instance, makes: ms } => {
+            for m in ms {
+                makes.push((instance.as_str(), m));
+            }
+        }
+        PartAction::SketchMakeBatch { batches } => {
+            let mut grouped: Vec<(&str, Vec<&fab::api::SketchMake>)> = Vec::new();
+            for (instance, ms) in batches {
+                if ms.is_empty() {
+                    continue;
+                }
+                if let Some((_, list)) = grouped.iter_mut().find(|(i, _)| *i == instance.as_str()) {
+                    list.extend(ms.iter());
+                } else {
+                    grouped.push((instance.as_str(), ms.iter().collect()));
+                }
+            }
+            for (inst, ms) in grouped {
+                for m in ms {
+                    makes.push((inst, m));
+                }
+            }
+        }
+        _ => return Vec::new(),
+    }
+    if makes.len() != created.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for ((inst, make), obj) in makes.into_iter().zip(created.iter()) {
+        match make {
+            fab::api::SketchMake::Extrude { of, height, .. } if height.is_finite() && height.abs() >= 0.1 => {
+                let Some((_, sk, _)) = plate_edit::sketch_of(c, inst) else { continue };
+                let Some(sp) = sk.spline(of) else { continue };
+                if !sp.closed || sp.points.len() < 3 {
+                    continue;
+                }
+                let outer_poly = closed_spline_poly_2d(sp);
+                let anchor_2d = fab::tools::sketch_regions::interior_anchor(&outer_poly, &[]);
+                let pt_plate = sp.point_3d(anchor_2d, *height);
+                let n_base = sp.plane.map_or([0.0, 0.0, 1.0], |pl| pl.normal);
+                let n_plate = if *height >= 0.0 {
+                    n_base
+                } else {
+                    [-n_base[0], -n_base[1], -n_base[2]]
+                };
+                out.push(CapSelectTarget {
+                    object: obj.clone(),
+                    point: [pt_plate[0], pt_plate[2], -pt_plate[1]],
+                    normal: [n_plate[0], n_plate[2], -n_plate[1]],
+                    in_model_space: true,
+                });
+            }
+            fab::api::SketchMake::ExtrudeRegion { z, outer, holes, height, .. }
+                if height.is_finite() && height.abs() >= 0.1 && outer.len() >= 3 =>
+            {
+                let anchor_2d = fab::tools::sketch_regions::interior_anchor(outer, holes);
+                let pt_plate = [anchor_2d[0], anchor_2d[1], *z + *height];
+                let n_plate = [0.0, 0.0, if *height >= 0.0 { 1.0 } else { -1.0 }];
+                out.push(CapSelectTarget {
+                    object: obj.clone(),
+                    point: [pt_plate[0], pt_plate[2], -pt_plate[1]],
+                    normal: [n_plate[0], n_plate[2], -n_plate[1]],
+                    in_model_space: true,
+                });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 #[derive(Script, ScriptHook)]
 pub struct App {
     #[live]
@@ -364,6 +522,15 @@ pub struct App {
     /// Newly pasted 3D part IDs waiting for the next `ShellAction::SceneUpdated` (`(part_ids, keep_sketch)`).
     #[rust]
     select_parts_after: Option<(Vec<String>, bool)>,
+    /// Pending post-extrude cap face selection waiting for its `host.edit` job.
+    #[rust]
+    cap_select_job: Option<(u64, Vec<CapSelectTarget>)>,
+    /// Resolved cap face targets waiting for the next `ShellAction::SceneUpdated`.
+    #[rust]
+    cap_select_after: Option<Vec<(String, [f64; 3], [f64; 3], bool)>>,
+    /// Worker pick call ID for automatic post-extrude cap face selection.
+    #[rust]
+    cap_select_pick_id: Option<u64>,
     #[rust]
     calibration_job: Option<u64>,
     /// Active floating AI object-edit turn `(receipt, started)`.
@@ -702,6 +869,9 @@ pub struct App {
     /// What the command's last commit says once its plate shows: where it was held, and why.
     #[rust]
     round_said: Option<String>,
+    /// Why the command's last commit failed (`round_done` -> `host_done`).
+    #[rust]
+    round_fail: Option<String>,
     #[rust]
     round_rev: u64,
     /// The job of a typed commit refused for a lost selector: its strip line goes with the draft.
@@ -715,6 +885,11 @@ pub struct App {
     /// preview on screen across deselection until the committed plate arrives.
     #[rust]
     sketch_job: Option<u64>,
+    /// Label of the active sketch bevel/chamfer commit (`"Top bevel"`, `"Bottom chamfer"`, etc.)
+    /// so capped or refused bevels report cleanly in the plate notice bar instead of silently
+    /// resetting back to 0.
+    #[rust]
+    sketch_bevel_label: Option<(u64, String)>,
     /// Optimistic spline edits waiting on their `SketchSet` worker job so 2D splines and Bezier
     /// handles never snap back to pre-drag positions between mouse release and `HostAction::Done`.
     #[rust]
@@ -832,9 +1007,11 @@ pub struct App {
     /// The selection a ghost last showed under: changing it ends the ghost.
     #[rust]
     ghost_selection: Vec<String>,
-    /// The committed plate's notice, and whether a preview replaced it.
+    /// The committed plate's notice, whether it is an error, and whether a preview replaced it.
     #[rust]
     committed_notice: String,
+    #[rust]
+    committed_notice_error: bool,
     #[rust]
     notice_is_preview: bool,
     /// The chord exact parts are shown at (mm).
@@ -1107,6 +1284,7 @@ impl App {
                         fab::tools::sketch::edit(cx, |d| {
                             d.selected.clear();
                             d.fills.clear();
+                            d.inset_extrude_focus = false;
                             d.picked = None;
                             d.picked_points.clear();
                             d.change = None;
@@ -1116,6 +1294,9 @@ impl App {
                         });
                     }
                 }
+            }
+            if let Some(caps) = self.cap_select_after.take() {
+                self.request_cap_face_selection(caps);
             }
         }
         if self.state.model_sources.bits() != sources_before {
@@ -1236,8 +1417,11 @@ impl App {
 
     /// The standing plate notice for `ev`: bed/nozzle/below-plate blocking issues are only shown
     /// in Print/Plate view (`state.print_mode()`); Design and Product model/present free of the plate.
-    fn committed_notice_for(&self, ev: &fab_model::eval::Evaluated) -> String {
+    /// Returns `(message, is_error)` where `is_error` is true when a model solid failed validation
+    /// or is not closed.
+    fn committed_notice_for(&self, ev: &fab_model::eval::Evaluated) -> (String, bool) {
         let mut problems = Vec::new();
+        let mut is_error = false;
         if self.state.print_mode() {
             let blocking = ev.blocking_issues();
             if blocking > 0 {
@@ -1250,10 +1434,76 @@ impl App {
                 }
             }
         }
-        if let Some(w) = ev.warnings.first() {
-            problems.push(w.to_string());
+        if !ev.warnings.is_empty() {
+            // Prioritize hard modeling failures (open/non-closed solids or kernel errors).
+            let severe = |w: &String| w.contains("is not closed") || w.contains("failed") || w.contains("error");
+            let primary = ev.warnings.iter().find(|w| severe(w)).unwrap_or(&ev.warnings[0]);
+            if severe(primary) {
+                is_error = true;
+            }
+            if ev.warnings.len() == 1 {
+                problems.push(primary.to_string());
+            } else {
+                problems.push(format!("{primary} (+{} more)", ev.warnings.len() - 1));
+            }
         }
-        problems.join(" · ")
+        (problems.join(" · "), is_error)
+    }
+
+    fn request_cap_face_selection(&mut self, caps: Vec<(String, [f64; 3], [f64; 3], bool)>) {
+        let Some(host) = &mut self.host else { return };
+        let mut items = Vec::with_capacity(caps.len());
+        for (object, pt, norm, in_model_space) in caps {
+            let Some(part) = self.state.plate.parts.iter().find(|p| p.object == object) else {
+                continue;
+            };
+            let (at_m, norm_m) = if in_model_space {
+                (pt, norm)
+            } else {
+                let p_m = fab_model::params::xf_point(&part.model_from_printer, pt);
+                let n_m = fab_model::params::xf_dir(&part.model_from_printer, norm);
+                let l = (n_m[0] * n_m[0] + n_m[1] * n_m[1] + n_m[2] * n_m[2]).sqrt();
+                let n_unit = if l > 1e-9 { [n_m[0] / l, n_m[1] / l, n_m[2] / l] } else { norm };
+                (p_m, n_unit)
+            };
+            items.push(json::obj(vec![
+                ("solid", json::s(&object)),
+                ("kind", json::s("face")),
+                (
+                    "at",
+                    json::Value::Arr(vec![
+                        json::Value::F64(at_m[0]),
+                        json::Value::F64(at_m[1]),
+                        json::Value::F64(at_m[2]),
+                    ]),
+                ),
+                (
+                    "normal",
+                    json::Value::Arr(vec![
+                        json::Value::F64(norm_m[0]),
+                        json::Value::F64(norm_m[1]),
+                        json::Value::F64(norm_m[2]),
+                    ]),
+                ),
+                ("max_off", json::Value::F64(1.0)),
+            ]));
+        }
+        if items.is_empty() {
+            return;
+        }
+        let id = host.view_pick(fab_ai::picks::ViewPick::Select(json::obj(vec![
+            ("set", json::Value::Arr(items)),
+            ("best_effort", json::Value::Bool(true)),
+        ])));
+        self.cap_select_pick_id = Some(id);
+    }
+
+    fn apply_committed_notice(&mut self) {
+        if self.committed_notice_error {
+            self.state.ui.notices.stand_error(NoticeView::Plate, self.committed_notice.clone());
+        } else {
+            self.state.ui.notices.stand(NoticeView::Plate, self.committed_notice.clone());
+        }
     }
 
     /// Sync Design vs Print plate-blocking display state (red tint and standing warning notice)
@@ -1291,9 +1541,11 @@ impl App {
             }
         }
         if let Some(ev) = self.plate.clone() {
-            self.committed_notice = self.committed_notice_for(&ev);
+            let (text, is_err) = self.committed_notice_for(&ev);
+            self.committed_notice = text;
+            self.committed_notice_error = is_err;
             if !self.notice_is_preview {
-                self.state.ui.notices.stand(NoticeView::Plate, self.committed_notice.clone());
+                self.apply_committed_notice();
             }
             if ev.blocking_issues() > 0 {
                 if let Some(host) = &mut self.host {
@@ -2492,7 +2744,7 @@ impl App {
                 if ke.key_code == KeyCode::KeyI
                     && !ke.is_repeat
                     && (self.state.picks.list.iter().any(|p| matches!(p.kind.as_str(), "face" | "feature" | "edge" | "chain"))
-                        || fab::tools::sketch::selected(&self.state).iter().any(|s| s.text.is_none() && s.points.len() >= 2)
+                        || fab::tools::sketch::can_inset_selection(&self.state)
                         || fab::tools::picks::active(&self.state))
                 {
                     fab::tools::sketch::start_face_inset_op(cx, &self.state);
@@ -3477,6 +3729,7 @@ impl App {
             cx.redraw_all();
         }
         // A volume from the Overrides editor or a menu: picked once it is built, or why not in the status.
+        let mut fail_line: Option<String> = self.round_fail.take();
         if self.volume_call == Some(done.id) {
             self.volume_call = None;
             let reply = makepad_script::syntax::parse_value(&done.text).ok();
@@ -3485,7 +3738,7 @@ impl App {
                 Some(solid) => self.select_after = Some(solid),
                 None => {
                     log!("fab: settings volume refused: {}", done.text);
-                    self.state.ui.notices.say(NoticeView::Plate, model_host::reason(&done.text));
+                    fail_line = Some(format!("Settings volume failed: {}", modeling_failure_why(&done.text)));
                 }
             }
         }
@@ -3493,28 +3746,28 @@ impl App {
             self.study_job = None;
             if !done.ok {
                 log!("fab: study edit refused: {}", done.text);
-                self.state.ui.notices.say(NoticeView::Plate, study_edit::refusal(&done.text));
+                fail_line = Some(study_edit::refusal(&done.text));
             }
         }
         if self.test_lay == Some(done.id) {
             self.test_lay = None;
             if !done.ok {
                 log!("fab: test print lay refused: {}", done.text);
-                self.state.ui.notices.say(NoticeView::Plate, model_host::reason(&done.text));
+                fail_line = Some(format!("Lay flat failed: {}", modeling_failure_why(&done.text)));
             }
         }
         if self.reset_job == Some(done.id) {
             self.reset_job = None;
             if !done.ok {
                 log!("fab: box setting reset refused: {}", done.text);
-                self.state.ui.notices.say(NoticeView::Plate, format!("Not reset: {}", done.text));
+                fail_line = Some(format!("Reset failed: {}", modeling_failure_why(&done.text)));
             }
         }
         if self.paint_job == Some(done.id) {
             self.paint_job = None;
             if !done.ok {
                 log!("fab: paint edit refused: {}", done.text);
-                self.state.ui.notices.say(NoticeView::Plate, paint_edit::refusal(&done.text));
+                fail_line = Some(paint_edit::refusal(&done.text));
                 fab::tools::paint::cancel();
             }
         }
@@ -3522,7 +3775,7 @@ impl App {
             self.sculpt_jobs.pop_front();
             if !done.ok {
                 log!("fab: sculpt edit refused: {}", done.text);
-                self.state.ui.notices.say(NoticeView::Plate, paint_edit::refusal(&done.text));
+                fail_line = Some(paint_edit::refusal(&done.text));
             }
             // in the plate now (this job's plate swaps in below), or refused
             fab::tools::sculpt::landed();
@@ -3536,6 +3789,9 @@ impl App {
             self.place_job = None;
             if !done.ok || done.update.is_none() {
                 self.state.scene_state.set_nudge(None);
+                if !done.ok && model_host::reason(&done.text) != "cancelled" {
+                    fail_line = Some(format!("Move failed: {}", modeling_failure_why(&done.text)));
+                }
             }
         }
         if let Some((_, id, armed)) = &mut self.demo_card {
@@ -3676,10 +3932,10 @@ impl App {
             } else if !done.ok && model_host::reason(&done.text) != "cancelled" {
                 let why = model_host::reason(&done.text);
                 if let Some(pv) = self.param_view(&c.key) {
-                    cap_line = Some(cap_msg(Some(&pv), &pv.value, &why));
+                    fail_line = Some(cap_msg(Some(&pv), &pv.value, &why));
                     self.state.params.refuse(&c.key, pv.value.clone(), Cx::time_now());
                 } else if c.key.ends_with("/merged_seam") {
-                    cap_line = Some(merge::seam_cap_message(0.0, &why));
+                    fail_line = Some(merge::seam_cap_message(0.0, &why));
                 }
             }
         }
@@ -3712,8 +3968,20 @@ impl App {
         }
         if self.sketch_job.is_some_and(|id| id <= done.id) {
             self.sketch_job = None;
+            let bevel_label = self.sketch_bevel_label.take_if(|(id, _)| *id <= done.id).map(|(_, l)| l);
             if done.update.is_none() {
                 self.restore_committed(cx);
+                if !done.ok && model_host::reason(&done.text) != "cancelled" {
+                    if let Some(label) = bevel_label {
+                        fail_line = Some(format!("{label} failed: {}", modeling_failure_why(&done.text)));
+                    }
+                }
+            } else if let (Some(label), Some((hold, why))) = (bevel_label, &done.capped) {
+                if let Some(v) = hold.num() {
+                    let mag = format!("{:.2}", v.abs());
+                    let mag = mag.trim_end_matches('0').trim_end_matches('.');
+                    cap_line = Some(format!("{label} capped at {mag} mm: {}", fab::params::round_numbers(&fab::params::failure_reason(why), 2)));
+                }
             }
         }
         if done.update.is_none() && !done.ok && self.taper_shown {
@@ -3724,19 +3992,25 @@ impl App {
         }
         if (done.update.is_none() || !done.ok) && self.paste_job.as_ref().is_some_and(|(id, _, _, _)| *id == done.id) {
             let label = self.paste_job.take().map_or("Edit", |(_, l, _, _)| l);
-            if !done.ok {
-                self.state.ui.notices.say(NoticeView::Plate, format!("{label} failed: {}", model_host::reason(&done.text)));
+            if !done.ok && model_host::reason(&done.text) != "cancelled" {
+                fail_line = Some(format!("{label} failed: {}", modeling_failure_why(&done.text)));
             }
+        }
+        if (done.update.is_none() || !done.ok) && self.cap_select_job.as_ref().is_some_and(|(id, _)| *id == done.id) {
+            self.cap_select_job = None;
         }
         if (done.update.is_none() || !done.ok) && self.select_added_job.as_ref().is_some_and(|(id, _)| *id == done.id) {
             self.select_added_job = None;
-            if !done.ok {
-                self.state.ui.notices.say(NoticeView::Plate, format!("Duplicate failed: {}", model_host::reason(&done.text)));
+            if !done.ok && model_host::reason(&done.text) != "cancelled" {
+                fail_line = Some(format!("Duplicate failed: {}", modeling_failure_why(&done.text)));
             }
         }
         if switched {
             self.select_parts_after = None;
             self.select_added_job = None;
+            self.cap_select_job = None;
+            self.cap_select_after = None;
+            self.cap_select_pick_id = None;
         }
         if done.update.is_none() {
             if let Some((measurements, measures_structure)) = done.measures.clone() {
@@ -3855,6 +4129,19 @@ impl App {
                     self.select_parts_after = Some((part_ids, !valid_splines.is_empty()));
                 } else if !valid_splines.is_empty() {
                     cx.action(ShellAction::ClearSelection);
+                }
+            }
+            if let Some((_, targets)) = self.cap_select_job.take_if(|(id, _)| *id == done.id) {
+                let mut resolved = Vec::with_capacity(targets.len());
+                if let Some((c, _)) = &self.program {
+                    for t in targets {
+                        for part_id in clipboard::resolve_part_ids(c, std::slice::from_ref(&t.object)) {
+                            resolved.push((part_id, t.point, t.normal, t.in_model_space));
+                        }
+                    }
+                }
+                if !resolved.is_empty() {
+                    self.cap_select_after = Some(resolved);
                 }
             }
             if let Some((_, prior)) = self.select_added_job.take_if(|(id, _)| *id == done.id) {
@@ -3999,8 +4286,10 @@ impl App {
                 cx.action(ShellAction::FrameFrom { bounds, look: vec3(0.0, 0.0, 1.0), up: vec3(0.0, 1.0, 0.0) });
             }
             switch_watch::mark("scene");
-            self.committed_notice = self.committed_notice_for(&ev);
-            self.state.ui.notices.stand(NoticeView::Plate, self.committed_notice.clone());
+            let (text, is_err) = self.committed_notice_for(&ev);
+            self.committed_notice = text;
+            self.committed_notice_error = is_err;
+            self.apply_committed_notice();
             self.notice_is_preview = false;
             self.ui.window(cx, ids!(main_window)).set_title(cx, &format!("{} · Fab", self.status.name));
             self.refresh_steps(cx, true);
@@ -4015,34 +4304,30 @@ impl App {
                 None
             }
         });
+        let cancelled = model_host::reason(&done.text) == "cancelled";
         if let Some(message) = step_notice {
-            self.state.ui.notices.say(NoticeView::Plate, message);
+            self.notice_is_preview = false;
+            if !done.ok && done.update.is_none() {
+                self.state.ui.notices.error(NoticeView::Plate, message);
+            } else {
+                self.state.ui.notices.warn(NoticeView::Plate, message);
+            }
         } else if done.update.is_some() {
             if let Some(message) = cap_line.take() {
-                self.state.ui.notices.say(NoticeView::Plate, message);
+                self.state.ui.notices.warn(NoticeView::Plate, message);
             }
-        } else if !handled_print_setup_fail && !done.ok && !self.calls.pending.contains_key(&done.id) && !self.host.as_ref().and_then(|h| h.call_job(done.id)).and_then(|j| makepad_widgets::jobs::board().get(j)).is_some_and(|j| j.shown_elsewhere) {
-            // A command of Fab's own failed: say why (a job shown in a place of its own, a load
-            // on the view's progress card, says it there, and a cancelled load leaves the bed's
-            // line as it was).
-            let message = makepad_script::syntax::parse_value(&done.text)
-                .ok()
-                .and_then(|v| v.field("error").and_then(|f| f.value.string().map(str::to_string)))
-                .unwrap_or(done.text.clone());
-            // A failure the job strip already shows in full (its line is not cut short) is said
-            // once, there; a longer reason keeps its plain text.
-            let job_reason = model_host::job_reason(&done.text);
-            let on_strip = makepad_widgets::jobs::snapshot().iter().any(|j| {
-                matches!(&j.end, makepad_widgets::jobs::JobEnd::Failed { reason, .. } if *reason == job_reason) && j.line().chars().count() <= fab::ui::job_strip::JOB_LINE_CHARS
-            });
-            match cap_line.take() {
-                Some(m) => self.state.ui.notices.say(NoticeView::Plate, m),
-                None if on_strip => self.state.ui.notices.clear(NoticeView::Plate),
-                None => self.state.ui.notices.stand(NoticeView::Plate, message),
-            }
+        } else if !handled_print_setup_fail && !done.ok && !cancelled && !self.calls.pending.contains_key(&done.id) && !self.host.as_ref().and_then(|h| h.call_job(done.id)).and_then(|j| makepad_widgets::jobs::board().get(j)).is_some_and(|j| j.shown_elsewhere) {
+            // A modeling command of Fab's own failed: always surface a red status bar warning
+            // with the cleaned human-readable reason (even when the job strip also shows it).
+            let message = fail_line
+                .or_else(|| cap_line.take())
+                .unwrap_or_else(|| format!("Operation failed: {}", modeling_failure_why(&done.text)));
+            self.notice_is_preview = false;
+            self.state.ui.notices.error(NoticeView::Plate, message);
         }
         if self.delete_jobs.remove(&done.id) && done.ok {
             self.committed_notice.clear();
+            self.committed_notice_error = false;
         }
         self.request_reslice();
         if self.state.print.sending.len() > sending_before { cx.action(ShellAction::SetWorkspace(Workspace::Monitor)); }
@@ -4367,7 +4652,7 @@ impl App {
                         let changes = match changes_res {
                             Ok(ch) => ch,
                             Err(e) => {
-                                self.state.ui.notices.say(NoticeView::Plate, e);
+                                self.state.ui.notices.error(NoticeView::Plate, modeling_failure_why(&e));
                                 cx.redraw_all();
                                 return;
                             }
@@ -4451,7 +4736,7 @@ impl App {
                     }
                     Ok(_) => {}
                     Err(e) => {
-                        self.state.ui.notices.say(NoticeView::Plate, e);
+                        self.state.ui.notices.error(NoticeView::Plate, modeling_failure_why(&e));
                         cx.redraw_all();
                     }
                 }
@@ -4566,7 +4851,7 @@ impl App {
                 if good.is_none() && self.param_job.is_none() && self.committed_params.iter().find_map(|pp| pp.param(key)).is_some_and(|p| p.formula.is_none() && p.value == asked) {
                     self.param_action(cx, &P::Cancel { object: object.clone() });
                     if let Some(m) = said {
-                        self.state.ui.notices.say(NoticeView::Plate, m);
+                        self.state.ui.notices.error(NoticeView::Plate, m);
                     }
                     return;
                 }
@@ -4754,7 +5039,7 @@ impl App {
         }
         self.clear_lost(cx);
         if std::mem::take(&mut self.notice_is_preview) {
-            self.state.ui.notices.stand(NoticeView::Plate, self.committed_notice.clone());
+            self.apply_committed_notice();
         }
         let restore_sketch = std::mem::take(&mut self.sketch_restorable);
         if !self.previewing && !restore_sketch {
@@ -5277,7 +5562,7 @@ impl App {
                 let edit = fab_model::Edit::Rename { solid: id.clone(), to: to.clone() };
                 let Some(inst) = self.program.as_ref().and_then(|(p, _)| p.instance(&self.state.source.instance)) else { return };
                 if let Err(message) = makepad_model_script::lang::edit::apply(&inst.script.program, &edit) {
-                    self.state.ui.notices.say(NoticeView::Plate, message);
+                    self.state.ui.notices.error(NoticeView::Plate, format!("Rename failed: {}", modeling_failure_why(&message)));
                     self.ui.redraw(cx);
                     return;
                 }
@@ -5329,7 +5614,7 @@ impl App {
                         }
                     }
                     Err(message) => {
-                        self.state.ui.notices.say(NoticeView::Plate, message);
+                        self.state.ui.notices.error(NoticeView::Plate, modeling_failure_why(&message));
                         self.ui.redraw(cx);
                     }
                 }
@@ -5523,7 +5808,9 @@ impl App {
                     self.restore_committed(cx);
                     return;
                 }
-                Err(_) => {
+                Err(e) => {
+                    self.state.ui.notices.error(NoticeView::Plate, format!("Build failed: {}", modeling_failure_why(e)));
+                    self.notice_is_preview = true;
                     cx.redraw_all();
                     return;
                 }
@@ -5551,7 +5838,7 @@ impl App {
                 }
                 self.mark_lost(cx, &ev.lost, update.4.as_ref().map(|(c, _)| c), p.value.clone().map(|v| (p.key.clone(), v)));
                 if let Some(lost) = ev.lost.first() {
-                    self.state.ui.notices.say(NoticeView::Plate, format!("{} · draft built in {:.0} ms: {}", p.key, ev.millis, lost.hint));
+                    self.state.ui.notices.warn(NoticeView::Plate, format!("{} · draft built in {:.0} ms: {}", p.key, ev.millis, lost.hint));
                 } else {
                     self.state.ui.notices.clear(NoticeView::Plate);
                 }
@@ -5568,10 +5855,14 @@ impl App {
                                 held.message = if key.ends_with("/merged_seam") {
                                     merge::seam_cap_message(held.hold.num().unwrap_or(0.0), &held.why)
                                 } else {
-                                    pv.as_ref().map(|pv| fab::params::cap_message(pv, &held.hold, &held.why)).unwrap_or_else(|| held.why.clone())
+                                    pv.as_ref().map(|pv| fab::params::cap_message(pv, &held.hold, &held.why)).unwrap_or_else(|| modeling_failure_why(&held.why))
                                 };
                             }
-                            self.state.ui.notices.say(NoticeView::Plate, held.message.clone());
+                            if held.hold.num().is_some_and(|v| v.abs() <= 1e-6) {
+                                self.state.ui.notices.error(NoticeView::Plate, held.message.clone());
+                            } else {
+                                self.state.ui.notices.warn(NoticeView::Plate, held.message.clone());
+                            }
                         }
                         if !is_re_preview { self.cap_step(key); }
                     } else {
@@ -5599,7 +5890,7 @@ impl App {
                             if key.ends_with("/merged_seam") {
                                 merge::seam_cap_message(h.num().unwrap_or(0.0), why)
                             } else {
-                                pv.as_ref().map(|pv| fab::params::cap_message(pv, h, why)).unwrap_or_else(|| why.to_string())
+                                pv.as_ref().map(|pv| fab::params::cap_message(pv, h, why)).unwrap_or_else(|| modeling_failure_why(why))
                             }
                         };
                         let next = self.held.as_ref().filter(|h| h.key == *key)
@@ -5609,22 +5900,31 @@ impl App {
                                 held.why = e.clone();
                                 held.message = format_cap(&held.hold, e);
                                 held.next = None;
-                                self.state.ui.notices.say(NoticeView::Plate, held.message.clone());
+                                if held.hold.num().is_some_and(|v| v.abs() <= 1e-6) {
+                                    self.state.ui.notices.error(NoticeView::Plate, held.message.clone());
+                                } else {
+                                    self.state.ui.notices.warn(NoticeView::Plate, held.message.clone());
+                                }
                             }
                             if !is_re_preview { self.cap_step(key); }
                         } else {
                             let message = format_cap(&hold, e);
+                            let blocked_at_zero = hold.num().is_some_and(|v| v.abs() <= 1e-6);
                             self.state.params.cap(key, hold.clone(), Cx::time_now(), true);
-                            self.state.ui.notices.say(NoticeView::Plate, message.clone());
+                            if blocked_at_zero {
+                                self.state.ui.notices.error(NoticeView::Plate, message.clone());
+                            } else {
+                                self.state.ui.notices.warn(NoticeView::Plate, message.clone());
+                            }
                             self.held = Some(Held { key: key.clone(), hold, why: e.clone(), message, next: None });
                             self.cap_step(key);
                         }
                     } else {
-                        self.state.ui.notices.say(NoticeView::Plate, e.clone());
+                        self.state.ui.notices.error(NoticeView::Plate, modeling_failure_why(e));
                     }
                 }
             }
-            Err(e) => self.state.ui.notices.say(NoticeView::Plate, e.clone()),
+            Err(e) => self.state.ui.notices.error(NoticeView::Plate, modeling_failure_why(e)),
         }
         self.notice_is_preview = true;
         self.ui.redraw(cx);
@@ -7219,7 +7519,7 @@ impl App {
                 self.state.ui.notices.say(NoticeView::Plate, summary);
             }
             Err(why) => {
-                self.state.ui.notices.say(NoticeView::Plate, why);
+                self.state.ui.notices.error(NoticeView::Plate, why);
             }
         }
         cx.redraw_all();
@@ -7252,11 +7552,11 @@ impl App {
                     self.paste_job = Some((job, "Paste", plan.select_splines, plan.select_objects));
                     self.state.ui.notices.say(NoticeView::Plate, plan.summary);
                 } else {
-                    self.state.ui.notices.say(NoticeView::Plate, "The plate is not ready to paste yet.".into());
+                    self.state.ui.notices.error(NoticeView::Plate, "Paste failed: the plate is not ready yet.".into());
                 }
             }
             Err(why) => {
-                self.state.ui.notices.say(NoticeView::Plate, why);
+                self.state.ui.notices.error(NoticeView::Plate, format!("Paste failed: {}", modeling_failure_why(&why)));
             }
         }
         cx.redraw_all();
@@ -7778,7 +8078,7 @@ impl App {
                 }
                 self.restore_committed(cx);
                 if let Some(h) = held {
-                    self.state.ui.notices.say(NoticeView::Plate, h.message);
+                    self.state.ui.notices.error(NoticeView::Plate, h.message);
                 }
                 cx.redraw_all();
                 return;
@@ -7855,7 +8155,7 @@ impl App {
                     }
                 }
                 Err(msg) => {
-                    self.state.ui.notices.say(NoticeView::Plate, msg);
+                    self.state.ui.notices.error(NoticeView::Plate, format!("Convert to loft failed: {}", modeling_failure_why(&msg)));
                 }
             }
             cx.redraw_all();
@@ -7903,7 +8203,7 @@ impl App {
                     }
                 }
                 Err(msg) => {
-                    self.state.ui.notices.say(NoticeView::Plate, msg);
+                    self.state.ui.notices.error(NoticeView::Plate, format!("Edge loop cut failed: {}", modeling_failure_why(&msg)));
                 }
             }
             cx.redraw_all();
@@ -7956,6 +8256,12 @@ impl App {
                     let base_snap = self.capture_post_op_base();
                     let anchor_mm = self.post_op_anchor_for_spline(instance, spline);
                     let pane = self.state.view.active_plate();
+                    let cap_targets = surface_extrude_cap_targets(
+                        c,
+                        &[(instance.clone(), spline.clone())],
+                        *height,
+                        (plan.instance.clone(), plan.object_name.clone()),
+                    );
                     if let Some(host) = &mut self.host {
                         self.preview_floor = host.cancel_preview();
                         let job = host.edit(plan.changes);
@@ -7971,13 +8277,14 @@ impl App {
                             base_snap,
                         );
                         self.paste_job = Some((job, "Surface extrude", Vec::new(), vec![(plan.instance, plan.object_name)]));
+                        self.cap_select_job = (!cap_targets.is_empty()).then_some((job, cap_targets));
                         self.state.ui.notices.say(NoticeView::Plate, plan.summary);
                     } else {
-                        self.state.ui.notices.say(NoticeView::Plate, "The plate is not ready yet.".into());
+                        self.state.ui.notices.error(NoticeView::Plate, "Surface extrude failed: the plate is not ready yet.".into());
                     }
                 }
                 Err(msg) => {
-                    self.state.ui.notices.say(NoticeView::Plate, msg);
+                    self.state.ui.notices.error(NoticeView::Plate, format!("Surface extrude failed: {}", modeling_failure_why(&msg)));
                 }
             }
             cx.redraw_all();
@@ -8002,6 +8309,12 @@ impl App {
                         .map(|(i, s)| self.post_op_anchor_for_spline(i, s))
                         .unwrap_or_else(|| self.post_op_anchor_for_object(Some(target)));
                     let pane = self.state.view.active_plate();
+                    let cap_targets = surface_extrude_cap_targets(
+                        c,
+                        splines,
+                        *height,
+                        (plan.instance.clone(), plan.object_name.clone()),
+                    );
                     if let Some(host) = &mut self.host {
                         self.preview_floor = host.cancel_preview();
                         let job = host.edit(plan.changes);
@@ -8017,13 +8330,14 @@ impl App {
                             base_snap,
                         );
                         self.paste_job = Some((job, "Surface extrude", Vec::new(), vec![(plan.instance, plan.object_name)]));
+                        self.cap_select_job = (!cap_targets.is_empty()).then_some((job, cap_targets));
                         self.state.ui.notices.say(NoticeView::Plate, plan.summary);
                     } else {
-                        self.state.ui.notices.say(NoticeView::Plate, "The plate is not ready yet.".into());
+                        self.state.ui.notices.error(NoticeView::Plate, "Surface extrude failed: the plate is not ready yet.".into());
                     }
                 }
                 Err(msg) => {
-                    self.state.ui.notices.say(NoticeView::Plate, msg);
+                    self.state.ui.notices.error(NoticeView::Plate, format!("Surface extrude failed: {}", modeling_failure_why(&msg)));
                 }
             }
             cx.redraw_all();
@@ -8062,20 +8376,31 @@ impl App {
                             pane,
                             base_snap,
                         );
-                        self.paste_job = Some((job, "Project extrude", Vec::new(), vec![(plan.instance, plan.object_name)]));
+                        self.paste_job = Some((job, "Project extrude", Vec::new(), vec![(plan.instance.clone(), plan.object_name.clone())]));
+                        if let Some((point, normal)) = plan.cap_plate {
+                            self.cap_select_job = Some((
+                                job,
+                                vec![CapSelectTarget {
+                                    object: (plan.instance, plan.object_name),
+                                    point,
+                                    normal,
+                                    in_model_space: false,
+                                }],
+                            ));
+                        }
                         self.state.ui.notices.say(NoticeView::Plate, plan.summary);
                     } else {
-                        self.state.ui.notices.say(NoticeView::Plate, "The plate is not ready yet.".into());
+                        self.state.ui.notices.error(NoticeView::Plate, "Project extrude failed: the plate is not ready yet.".into());
                     }
                 }
                 Err(msg) => {
-                    self.state.ui.notices.say(NoticeView::Plate, msg);
+                    self.state.ui.notices.error(NoticeView::Plate, format!("Project extrude failed: {}", modeling_failure_why(&msg)));
                 }
             }
             cx.redraw_all();
             return;
         }
-        if let PartAction::SketchSlice { splines, targets } = a {
+        if let PartAction::SketchSlice { splines, targets, camera } = a {
             if self.state.ui.in_mode(PlateMode::Mechanics) || self.state.slice_blocks_edits() {
                 self.state.ui.notices.say(NoticeView::Plate, "Switch to Design to slice objects.".into());
                 cx.redraw_all();
@@ -8086,7 +8411,7 @@ impl App {
                 cx.redraw_all();
                 return;
             };
-            match sketch_slice::slice_plan(c, ev, splines, targets) {
+            match sketch_slice::slice_plan(c, ev, splines, targets, *camera) {
                 Ok(plan) => {
                     if let Some(host) = &mut self.host {
                         self.preview_floor = host.cancel_preview();
@@ -8094,11 +8419,11 @@ impl App {
                         self.paste_job = Some((job, "Slice", Vec::new(), plan.created));
                         self.state.ui.notices.say(NoticeView::Plate, plan.summary);
                     } else {
-                        self.state.ui.notices.say(NoticeView::Plate, "The plate is not ready yet.".into());
+                        self.state.ui.notices.error(NoticeView::Plate, "Slice failed: the plate is not ready yet.".into());
                     }
                 }
                 Err(msg) => {
-                    self.state.ui.notices.say(NoticeView::Plate, msg);
+                    self.state.ui.notices.error(NoticeView::Plate, format!("Slice failed: {}", modeling_failure_why(&msg)));
                 }
             }
             cx.redraw_all();
@@ -8127,11 +8452,11 @@ impl App {
                         self.paste_job = Some((job, "Compose", Vec::new(), vec![(plan.instance, plan.object_name)]));
                         self.state.ui.notices.say(NoticeView::Plate, plan.summary);
                     } else {
-                        self.state.ui.notices.say(NoticeView::Plate, "The plate is not ready to compose yet.".into());
+                        self.state.ui.notices.error(NoticeView::Plate, "Boolean failed: the plate is not ready yet.".into());
                     }
                 }
                 Err(msg) => {
-                    self.state.ui.notices.say(NoticeView::Plate, msg);
+                    self.state.ui.notices.error(NoticeView::Plate, format!("Boolean failed: {}", modeling_failure_why(&msg)));
                 }
             }
             cx.redraw_all();
@@ -8166,7 +8491,7 @@ impl App {
                     }
                 }
                 Err(message) => {
-                    self.state.ui.notices.say(NoticeView::Plate, message);
+                    self.state.ui.notices.error(NoticeView::Plate, format!("Boolean mode failed: {}", modeling_failure_why(&message)));
                     self.ui.redraw(cx);
                 }
             }
@@ -8339,6 +8664,11 @@ impl App {
                 }
                 let Some((program, _)) = &self.program else { return };
                 let created_sketch_solids = plate_edit::sketch_make_created(program, a);
+                let created_sketch_caps = if !created_sketch_solids.is_empty() {
+                    sketch_make_cap_targets(program, a, &created_sketch_solids)
+                } else {
+                    Vec::new()
+                };
                 let edits = match a {
                     PartAction::DuplicateParts { objects, copy } => {
                         plate_edit::duplicate_parts(program, &ev, objects, *copy, self.state.modeling())
@@ -8348,7 +8678,7 @@ impl App {
                 let edits = match edits {
                     Ok(edits) => edits,
                     Err(why) => {
-                        self.state.ui.notices.say(NoticeView::Plate, why);
+                        self.state.ui.notices.error(NoticeView::Plate, modeling_failure_why(&why));
                         cx.redraw_all();
                         return;
                     }
@@ -8377,7 +8707,74 @@ impl App {
                     });
                     let staged_hint = fab::tools::post_op::take_gesture();
                     let base_snap = self.capture_post_op_base();
-                    let job = self.host.as_mut().unwrap().edit(edits);
+                    let sketch_bevel_cap = match a {
+                        PartAction::SketchRemake { instance, name, make } => {
+                            let prev = plate_edit::sketch_of(program, instance).and_then(|(_, sk, _)| {
+                                let is_text = match make {
+                                    SketchMake::Extrude { of, .. } => sk
+                                        .splines
+                                        .iter()
+                                        .find(|s| s.name == *of)
+                                        .is_some_and(|s| s.shape.as_deref().is_some_and(|t| t.starts_with("text "))),
+                                    _ => false,
+                                };
+                                let pm = plate_edit::from_make(&sk.solids.iter().find(|s| s.name == *name)?.make);
+                                Some((pm, is_text))
+                            });
+                            prev.and_then(|(pm, is_text)| {
+                                let bevels = |m: &SketchMake| -> Option<(f64, f64)> {
+                                    match m {
+                                        SketchMake::Extrude { top, bottom, top_chamfer, bottom_chamfer, .. }
+                                        | SketchMake::ExtrudeRegion { top, bottom, top_chamfer, bottom_chamfer, .. }
+                                        | SketchMake::Loft { top, bottom, top_chamfer, bottom_chamfer, .. } => {
+                                            let s = |v: f64, ch: bool| if ch && v > 0.0 { -v } else { v };
+                                            Some((s(*top, *top_chamfer), s(*bottom, *bottom_chamfer)))
+                                        }
+                                        _ => None,
+                                    }
+                                };
+                                let (pt, pb) = bevels(&pm)?;
+                                let (nt, nb) = bevels(make)?;
+                                let top_chg = (nt - pt).abs() > 1e-4;
+                                let bot_chg = (nb - pb).abs() > 1e-4;
+                                let (is_top, prev_v, asked) = if top_chg && !bot_chg && nt.abs() > 1e-4 {
+                                    (true, pt, nt)
+                                } else if bot_chg && !top_chg && nb.abs() > 1e-4 {
+                                    (false, pb, nb)
+                                } else {
+                                    return None;
+                                };
+                                let good = if prev_v * asked > 0.0 && prev_v.abs() < asked.abs() { prev_v } else { 0.0 };
+                                let label = format!(
+                                    "{} {}",
+                                    if is_top { "Top" } else { "Bottom" },
+                                    if asked < 0.0 { "chamfer" } else { "bevel" }
+                                );
+                                let param_key = format!("{instance}/{name}_{}", if is_top { "top" } else { "bottom" });
+                                Some((
+                                    label,
+                                    model_host::SketchBevelCap {
+                                        instance: instance.clone(),
+                                        name: name.clone(),
+                                        param_key,
+                                        is_top,
+                                        make: make.clone(),
+                                        asked,
+                                        good,
+                                        decimals: if is_text { 2 } else { 1 },
+                                    },
+                                ))
+                            })
+                        }
+                        _ => None,
+                    };
+                    let job = if let Some((label, cap)) = sketch_bevel_cap {
+                        let id = self.host.as_mut().unwrap().edit_sketch_bevel(edits, cap);
+                        self.sketch_bevel_label = Some((id, label));
+                        id
+                    } else {
+                        self.host.as_mut().unwrap().edit(edits)
+                    };
                     post_op::stage_from_part_action(self, job, a, staged_hint, base_snap);
                     if let (Some(copy), Some(prior)) = (duplicate_kind, prior_objects) {
                         self.select_added_job = Some((job, prior));
@@ -8432,6 +8829,9 @@ impl App {
                             _ => "Edit",
                         };
                         self.paste_job = Some((job, label, Vec::new(), created_sketch_solids));
+                        if !created_sketch_caps.is_empty() {
+                            self.cap_select_job = Some((job, created_sketch_caps));
+                        }
                     }
                     if let PartAction::SetPrint { objects, print } = a {
                         self.eyes.extend(objects.iter().map(|object| (job, object.clone(), Eye::Print(*print))));
@@ -8491,7 +8891,7 @@ impl App {
                     self.select_after = Some(tool);
                 }
             }
-            Err(e) => self.state.ui.notices.say(NoticeView::Plate, e),
+            Err(e) => self.state.ui.notices.error(NoticeView::Plate, modeling_failure_why(&e)),
         }
     }
 
@@ -8685,7 +9085,7 @@ impl App {
         };
         log!("fab no trees: {area:?}: {said}");
         if refused {
-            self.state.ui.notices.say(NoticeView::Plate, said);
+            self.state.ui.notices.error(NoticeView::Plate, said);
         }
     }
 
@@ -8707,7 +9107,7 @@ impl App {
         };
         log!("fab settings here: {what}: {said}");
         if refused {
-            self.state.ui.notices.say(NoticeView::Plate, said);
+            self.state.ui.notices.error(NoticeView::Plate, said);
         }
         job
     }
@@ -9775,6 +10175,22 @@ fn switches_bed(tool: &str, args: &Value) -> bool {
 /// floats rounded for reading.
 fn shown_error(text: &str) -> String {
     fab::params::round_numbers(text, fab::params::ERROR_DECIMALS)
+}
+
+/// Extract a concise, user-facing explanation of why a modeling operation failed, stripping
+/// transport wrappers, script coordinates, and excessive floating-point precision.
+pub(crate) fn modeling_failure_why(raw: &str) -> String {
+    let reason = model_host::reason(raw);
+    let cleaned = fab::params::failure_reason(&reason);
+    let base = if cleaned.is_empty() { reason.as_str() } else { cleaned.as_str() };
+    let lines: Vec<&str> = base.lines().map(str::trim).filter(|l| !l.is_empty()).take(2).collect();
+    let joined = lines.join(" · ");
+    let rounded = fab::params::round_numbers(&joined, fab::params::ERROR_DECIMALS);
+    if rounded.is_empty() {
+        "could not build the requested geometry".to_string()
+    } else {
+        rounded
+    }
 }
 
 /// The chord (mm) an exact part is shown at: about half a pixel of a typical view, in steps, so a
@@ -11587,5 +12003,39 @@ struct TestViewMade {
 impl std::fmt::Debug for TestViewMade {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "TestViewMade({}, {} parts)", self.gen, self.plate.plate.parts.len())
+    }
+}
+
+#[cfg(test)]
+mod status_error_tests {
+    use super::*;
+
+    #[test]
+    fn modeling_failure_why_strips_wrapper_and_rounds_floats() {
+        let raw = r#"{error: "the project would not build, nothing committed: main.cad:42:9: fillet1 (Fillet): radius 12.000001 mm is too large (fits up to 3.499999 mm): a face it runs onto is narrower than that"}"#;
+        let why = modeling_failure_why(raw);
+        assert!(
+            !why.contains("nothing committed") && !why.contains("main.cad:42:9") && !why.contains("fillet1 (Fillet)"),
+            "expected cleaned reason, got: {why}"
+        );
+        assert!(why.contains("fits up to 3.500 mm") || why.contains("fits up to 3.5 mm"), "got: {why}");
+        assert!(why.contains("a face it runs onto is narrower than that"), "got: {why}");
+    }
+
+    #[test]
+    fn modeling_failure_why_handles_empty_input() {
+        assert_eq!(modeling_failure_why(""), "could not build the requested geometry");
+        assert_eq!(modeling_failure_why("   "), "could not build the requested geometry");
+    }
+
+    #[test]
+    fn seam_cap_message_cleans_wrapper_and_marks_zero_as_failed() {
+        let zero = merge::seam_cap_message(0.0, "the project would not build, nothing committed: a.cad:10:2: s (Fillet): edges do not meet smoothly");
+        assert!(zero.starts_with("Intersection bevel failed:"), "got: {zero}");
+        assert!(!zero.contains("a.cad:10:2"), "got: {zero}");
+
+        let partial = merge::seam_cap_message(2.5, "the project would not build, nothing committed: a.cad:10:2: s (Fillet): fits up to 2.51234 mm");
+        assert!(partial.starts_with("Intersection fillet held at 2.5 mm:"), "got: {partial}");
+        assert!(!partial.contains("a.cad:10:2"), "got: {partial}");
     }
 }

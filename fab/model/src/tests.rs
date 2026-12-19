@@ -8388,3 +8388,39 @@ fn amend_coalesces_into_single_undo_step_and_previews_from_base() {
     assert_eq!(model.undo_top(), None);
     assert!((model.state().project.places.first().map_or(0.0, |p| p.rotate[2]) - 0.0).abs() < 1e-6);
 }
+
+#[test]
+fn malayalam_bold_text_bevels_and_chamfers_reliably() {
+    // Regression test: global rolling-ball BrepFillet/BrepChamfer previously failed even at
+    // 0.10 mm on real system font glyphs (e, Q, 6, 8, 9) and took >15s on 'g'.
+    for ch in ["e", "Q", "6", "8", "9", "g", "Hello", "FAB"] {
+        let plain_src = format!(
+            "{}let t = m.brep.text({{text: \"{ch}\" size: 16mm depth: 6mm font: \"Malayalam MN\" weight: 700 align: @center plane: @xz}})\nobject(t)\n",
+            crate::program::EMPTY,
+        );
+        let (mut m0, mut e0) = setup();
+        let h0 = m0.head();
+        let (_, ev0) = m0
+            .apply(&mut e0, "p", h0, &[Change::AddInstance { file: "d.cad.splash".into(), source: Some(plain_src), name: Some("d".into()), at: Some([175.0, 160.0]) }], None)
+            .unwrap_or_else(|err| panic!("plain '{ch}' failed: {err}"));
+        let obj0 = ev0.unwrap().1.plate.placed_parts().next().unwrap().object.clone();
+        let v_plain = e0.object_exact(&obj0).unwrap().unwrap().measure.volume;
+
+        for (op, r) in [("fillet", 0.50), ("chamfer", 0.50)] {
+            let src = format!(
+                "{}let t = m.brep.text({{text: \"{ch}\" size: 16mm depth: 6mm font: \"Malayalam MN\" weight: 700 align: @center plane: @xz}})\nlet r = m.brep.{op}(t, {r}mm, {{edges: {{top: true}}}})\nobject(r)\n",
+                crate::program::EMPTY,
+            );
+            let (mut m, mut e) = setup();
+            let head = m.head();
+            let (_, ev) = m
+                .apply(&mut e, "d", head, &[Change::AddInstance { file: "d.cad.splash".into(), source: Some(src), name: Some("d".into()), at: Some([175.0, 160.0]) }], None)
+                .unwrap_or_else(|err| panic!("'{ch}' {op} {r}mm failed: {err}"));
+            let ev = ev.unwrap().1;
+            assert!(ev.warnings.is_empty(), "'{ch}' {op} warnings: {:?}", ev.warnings);
+            let obj = ev.plate.placed_parts().next().unwrap().object.clone();
+            let v = e.object_exact(&obj).unwrap().unwrap().measure.volume;
+            assert!(v < v_plain * 0.996 && v > v_plain * 0.5, "'{ch}' {op} {r}mm volume {v:.2} vs plain {v_plain:.2}");
+        }
+    }
+}

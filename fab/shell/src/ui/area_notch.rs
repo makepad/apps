@@ -116,6 +116,7 @@ script_mod! {
         color_outside: fab.color_text_active
         color_notice: fab.color_text_dim
         color_notice_warn: fab.color_warning
+        color_notice_error: fab.color_error
         Notice := View{
             new_batch: true
             width: Fit height: Fit
@@ -286,25 +287,33 @@ impl CornerPress {
 /// The height of the tab bar a nub sits in (`FabPanelTabBar`).
 pub(crate) const BAR_H: f64 = 28.0;
 
-/// Outer inset around every floating tab toolbar (`widgets::FabEditorBar`).
-pub(crate) const TOOLBAR_MARGIN_X: f64 = 10.0;
-pub(crate) const TOOLBAR_MARGIN_TOP: f64 = 10.0;
-pub(crate) const TOOLBAR_MARGIN_BOTTOM: f64 = 4.0;
-/// Height of the floating tab toolbar pill itself.
-pub(crate) const TOOLBAR_BAR_H: f64 = 36.0;
-/// Total vertical reach from the area's top edge to the floating toolbar's bottom edge
-/// (`TOOLBAR_MARGIN_TOP + TOOLBAR_BAR_H`): overlays below it measure from here.
-pub(crate) const TOOLBAR_H: f64 = TOOLBAR_MARGIN_TOP + TOOLBAR_BAR_H;
-/// Room at the floating toolbar's left end reserved for its area's editor-switcher chip.
+/// Old flat panel editor toolbar height (`widgets::FabEditorBar`), used by all non-3D editors.
+pub(crate) const TOOLBAR_H: f64 = 40.0;
+/// Outer inset around floating tab toolbars on 3D views (`widgets::FabFloatingEditorBar`).
+pub(crate) const TOOLBAR_FLOAT_MARGIN_X: f64 = 10.0;
+pub(crate) const TOOLBAR_FLOAT_MARGIN_TOP: f64 = 10.0;
+pub(crate) const TOOLBAR_FLOAT_MARGIN_BOTTOM: f64 = 4.0;
+/// Height of the floating tab toolbar pill itself on 3D views.
+pub(crate) const TOOLBAR_FLOAT_BAR_H: f64 = 36.0;
+/// Total vertical reach from a 3D view's top edge to its floating toolbar's bottom edge
+/// (`TOOLBAR_FLOAT_MARGIN_TOP + TOOLBAR_FLOAT_BAR_H`): overlays below it measure from here.
+pub(crate) const TOOLBAR_FLOAT_H: f64 = TOOLBAR_FLOAT_MARGIN_TOP + TOOLBAR_FLOAT_BAR_H;
+/// Room at a toolbar's left end reserved for its area's editor-switcher chip.
 pub(crate) const TOOLBAR_SLOT: f64 = 34.0;
 /// The inset a toolbar keeps at its right end, matching the left nub's inset.
 pub(crate) const TOOLBAR_END: f64 = TOOL_INSET;
 const TOOL_INSET: f64 = 6.0;
-/// Where a toolbar's nub draws from its editor's top-left: its chip (the template's 8, 4 in,
-/// 20 high) `TOOL_INSET` inside the floating toolbar's left edge and vertically centred in the pill.
-const TOOL_AT: DVec2 = DVec2 {
-    x: TOOLBAR_MARGIN_X + TOOL_INSET - 8.0,
-    y: TOOLBAR_MARGIN_TOP + (TOOLBAR_BAR_H - 20.0) / 2.0 - 4.0,
+/// Where a flat toolbar's nub draws from its editor's top-left: its chip (the template's 8, 4 in,
+/// 20 high) `TOOL_INSET` in and vertically centred in `TOOLBAR_H`.
+const TOOL_AT_FLAT: DVec2 = DVec2 {
+    x: TOOL_INSET - 8.0,
+    y: (TOOLBAR_H - 20.0) / 2.0 - 4.0,
+};
+/// Where a floating 3D-view toolbar's nub draws from its editor's top-left: its chip `TOOL_INSET`
+/// inside the floating pill's left edge and vertically centred in `TOOLBAR_FLOAT_BAR_H`.
+const TOOL_AT_FLOAT: DVec2 = DVec2 {
+    x: TOOLBAR_FLOAT_MARGIN_X + TOOL_INSET - 8.0,
+    y: TOOLBAR_FLOAT_MARGIN_TOP + (TOOLBAR_FLOAT_BAR_H - 20.0) / 2.0 - 4.0,
 };
 
 /// Where a nub sits in its area, and its look there.
@@ -330,6 +339,12 @@ pub(crate) fn in_toolbar(kind: LiveId) -> bool {
         Some(Plates | Parts | Part | Slicer | Settings | Printer | Calibrate | Mechanics | Features | Slice | Arm | Scan | Force
             | Overrides | TestPrints | Strength | Analysis | Library | Checks | BoardControls | Paint | Jobs | Code | Viewport | Device | Ai)
     )
+}
+
+/// Whether an editor uses the segmented floating tab toolbar (`FabFloatingEditorBar`) over a 3D view.
+/// All non-3D editors keep the classic full-width flat toolbar (`FabEditorBar`).
+pub(crate) fn is_floating_toolbar(kind: LiveId) -> bool {
+    matches!(Editor::of_kind(kind), Some(Editor::Viewport | Editor::Device))
 }
 
 #[derive(Script, Widget)]
@@ -367,6 +382,8 @@ pub struct FabAreaNotches {
     color_notice: Vec4f,
     #[live]
     color_notice_warn: Vec4f,
+    #[live]
+    color_notice_error: Vec4f,
     /// The tab of the area whose nub is being dragged, until the drag ends: its press opens no
     /// menu.
     #[rust]
@@ -511,7 +528,12 @@ impl FabAreaNotches {
             });
             let label = chip.label(cx, ids!(text));
             label.set_text(cx, &notice.text);
-            label.set_text_color(cx, if notice.standing { self.color_notice_warn } else { self.color_notice });
+            let color = match notice.severity {
+                crate::NoticeSeverity::Error => self.color_notice_error,
+                crate::NoticeSeverity::Warning => self.color_notice_warn,
+                crate::NoticeSeverity::Info => self.color_notice,
+            };
+            label.set_text_color(cx, color);
         }
     }
 
@@ -892,8 +914,13 @@ impl Widget for FabAreaNotches {
             }
             // (the plate view in Mechanics: its header strip is its toolbar, the chip as any)
             let place = if in_toolbar(area.kind) { Place::Tool } else if area.strip { Place::Strip } else { Place::Corner };
+            let floating = is_floating_toolbar(area.kind);
             if let Some(w) = self.notch(cx, area.tab, area.kind, place) {
-                let at = if place == Place::Tool { rect.pos + TOOL_AT } else { rect.pos };
+                let at = if place == Place::Tool {
+                    rect.pos + if floating { TOOL_AT_FLOAT } else { TOOL_AT_FLAT }
+                } else {
+                    rect.pos
+                };
                 let walk = w.walk(cx).with_abs_pos(at);
                 w.draw_walk_all(cx, scope, walk);
             }
@@ -913,11 +940,13 @@ impl Widget for FabAreaNotches {
                 if let Some(max_btn) = self.max_button(cx, area.tab, restore) {
                     let at = if area.bar {
                         dvec2(rect.pos.x + rect.size.x - 24.0, rect.pos.y - BAR_H + (BAR_H - 20.0) / 2.0)
-                    } else {
+                    } else if floating {
                         dvec2(
-                            rect.pos.x + rect.size.x - TOOLBAR_MARGIN_X - 26.0,
-                            rect.pos.y + TOOLBAR_MARGIN_TOP + (TOOLBAR_BAR_H - 20.0) / 2.0,
+                            rect.pos.x + rect.size.x - TOOLBAR_FLOAT_MARGIN_X - 26.0,
+                            rect.pos.y + TOOLBAR_FLOAT_MARGIN_TOP + (TOOLBAR_FLOAT_BAR_H - 20.0) / 2.0,
                         )
+                    } else {
+                        dvec2(rect.pos.x + rect.size.x - 32.0, rect.pos.y + 6.0)
                     };
                     let walk = max_btn.walk(cx).with_abs_pos(at);
                     max_btn.draw_walk_all(cx, scope, walk);

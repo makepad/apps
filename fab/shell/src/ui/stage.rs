@@ -96,7 +96,7 @@ fn truncate_toolbar_label(s: &str, max_chars: usize) -> String {
 const NAV_BOTTOM: f64 = 8.0;
 /// One row of Mechanics' header strip (a toolbar's height), and the gap under the strip before
 /// Mechanics' tools.
-const MECH_STRIP_ROW: f64 = crate::ui::area_notch::TOOLBAR_H;
+const MECH_STRIP_ROW: f64 = crate::ui::area_notch::TOOLBAR_FLOAT_H;
 const MECH_TOOLS_GAP: f64 = 12.0;
 const PANE_LABEL_LEFT: f64 = 56.0;
 const PANE_LABEL_PAD: f64 = 10.0;
@@ -803,7 +803,7 @@ script_mod! {
                 clip_x: false
                 clip_y: false
                 // under the view's toolbar, a gap clear of it
-                padding: Inset{left: 10 top: #(crate::ui::area_notch::TOOLBAR_H + 10.0)}
+                padding: Inset{left: 10 top: #(crate::ui::area_notch::TOOLBAR_FLOAT_H + 10.0)}
                 // Separate floating sub-toolbars (Sketch, 3D Primitives, Images) drawn behind
                 // `tools` and horizontally clipped at `tools`'s right edge so each card slides
                 // smoothly out to float 8 px to the right without shadow bleed or clipping.
@@ -979,7 +979,7 @@ script_mod! {
                 visible: false
                 width: Fill height: Fill flow: Right
                 align: Align{x: 1.0 y: 1.0}
-                padding: Inset{top: #(crate::ui::area_notch::TOOLBAR_H + 10.0) right: 10 bottom: 10}
+                padding: Inset{top: #(crate::ui::area_notch::TOOLBAR_FLOAT_H + 10.0) right: 10 bottom: 10}
                 // as high as its tests need, never past the view's room
                 tests_card := Float{
                     width: 380 height: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}} flow: Down
@@ -1009,7 +1009,7 @@ script_mod! {
                 visible: false
                 width: Fill height: Fill flow: Right
                 align: Align{x: 0.0 y: 0.0}
-                padding: Inset{top: #(crate::ui::area_notch::TOOLBAR_H + 10.0) right: #(PART_SIDE_RIGHT) bottom: 10}
+                padding: Inset{top: #(crate::ui::area_notch::TOOLBAR_FLOAT_H + 10.0) right: #(PART_SIDE_RIGHT) bottom: 10}
                 part_room := View{
                     width: Fit height: Fill flow: Down
                     align: Align{y: 0.0}
@@ -1090,7 +1090,7 @@ script_mod! {
                 visible: false
                 width: Fill height: Fill flow: Right
                 align: Align{x: 0.0 y: 0.0}
-                padding: Inset{top: #(crate::ui::area_notch::TOOLBAR_H + 10.0) right: 10 bottom: 10}
+                padding: Inset{top: #(crate::ui::area_notch::TOOLBAR_FLOAT_H + 10.0) right: 10 bottom: 10}
                 analysis_card := Float{
                     width: 340 height: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}} flow: Down
                     padding: Inset{left: 3 right: 3 top: 3 bottom: 3}
@@ -1107,7 +1107,7 @@ script_mod! {
                 flow: Down spacing: 6
                 align: Align{x: 0.5}
                 // dynamically updated in draw_walk to clear the left rail and right sidebar
-                padding: Inset{left: 58 right: 58 top: #(crate::ui::area_notch::TOOLBAR_H + 10.0)}
+                padding: Inset{left: 58 right: 58 top: #(crate::ui::area_notch::TOOLBAR_FLOAT_H + 10.0)}
                     // Contextual top bar shown while Measure is active.
                     measure_bar := ToolRow{
                         visible: false
@@ -1447,13 +1447,13 @@ script_mod! {
                         tx_align_group := mod.widgets.FabButtonGroup{
                             a11y: {role: "radio_group" label: "Text alignment"}
                             FabTip{ text: "Align left"
-                                tx_align_left := ModeIconTab{ a11y: {label: "Align left"} draw_icon +: { svg: crate_resource("self://resources/icons/align_left.svg") } }
+                                tx_align_left := ModeIconTab{ align: Align{x: 0.5 y: 0.5} icon_walk: Walk{ width: 13 height: 13 } a11y: {label: "Align left"} draw_icon +: { svg: crate_resource("self://resources/icons/align_left.svg") } }
                             }
                             FabTip{ text: "Align center"
-                                tx_align_center := ModeIconTab{ a11y: {label: "Align center"} draw_icon +: { svg: crate_resource("self://resources/icons/align_center.svg") } }
+                                tx_align_center := ModeIconTab{ align: Align{x: 0.5 y: 0.5} icon_walk: Walk{ width: 13 height: 13 } a11y: {label: "Align center"} draw_icon +: { svg: crate_resource("self://resources/icons/align_center.svg") } }
                             }
                             FabTip{ text: "Align right"
-                                tx_align_right := ModeIconTab{ a11y: {label: "Align right"} draw_icon +: { svg: crate_resource("self://resources/icons/align_right.svg") } }
+                                tx_align_right := ModeIconTab{ align: Align{x: 0.5 y: 0.5} icon_walk: Walk{ width: 13 height: 13 } a11y: {label: "Align right"} draw_icon +: { svg: crate_resource("self://resources/icons/align_right.svg") } }
                             }
                         }
                         VSep{}
@@ -2186,7 +2186,7 @@ script_mod! {
             height: Fill
             flow: Down
             align: Align{x: 1.0 y: 0.0}
-            padding: Inset{left: 8 right: 8 top: #(crate::ui::area_notch::TOOLBAR_H + 8.0) bottom: 8}
+            padding: Inset{left: 8 right: 8 top: #(crate::ui::area_notch::TOOLBAR_FLOAT_H + 8.0) bottom: 8}
             spacing: 4
             // the shot's progress while it traces
             shot_row := Float{
@@ -2305,7 +2305,7 @@ script_mod! {
             // sub-modes, Product with sub-modes) followed by a vertical rule, then the active
             // mode's own controls; at its right end the render mode and View options.
             // A held job keeps only the mode (it has no other look); Mechanics has its own bar.
-            modes_row := mod.widgets.FabEditorBar{
+            modes_row := mod.widgets.FabFloatingEditorBar{
                 // (a solid bar over the view, as every editor's toolbar)
                 // Leftmost item: 3D mode switch (Design / Print [sub-modes] / Product [sub-modes]),
                 // separated from the mode's controls by a vertical rule.
@@ -2336,7 +2336,7 @@ script_mod! {
                     FabTip{ text: #(format!("Pick vertices ({}): corner vertices to round or chamfer (Shift-click to combine)", keymap::shortcut(Key::PickVertex)))
                         k_vertex := ViewToggle{ independent: true a11y: {label: "Pick vertices"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_vertex.svg") } }
                     }
-                    FabTip{ text: #(format!("Pick edges ({}): edges, or creases on field parts (Shift-click to combine)", keymap::shortcut(Key::PickEdge)))
+                    FabTip{ text: #(format!("Pick edges ({}): edges, or creases on field parts (Alt-click for edge loop, Shift-click to combine)", keymap::shortcut(Key::PickEdge)))
                         k_edge := ViewToggle{ independent: true a11y: {label: "Pick edges"} draw_icon +: { svg: crate_resource("self://resources/icons/pick_edge.svg") } }
                     }
                     FabTip{ text: #(format!("Pick faces / features ({}): faces, or named features on field and mesh parts (Shift-click to combine)", keymap::shortcut(Key::PickFace)))
@@ -2543,7 +2543,7 @@ script_mod! {
                 flow: Right
                 align: Align{y: 0.5}
                 spacing: 20
-                margin: Inset{left: #(crate::ui::area_notch::TOOLBAR_MARGIN_X) top: 4}
+                margin: Inset{left: #(crate::ui::area_notch::TOOLBAR_FLOAT_MARGIN_X) top: 4}
                 padding: Inset{left: 10 right: 10 top: 3 bottom: 3}
                 // Each label sits right before its own slider, the value at the slider's end
                 View{
@@ -2596,7 +2596,7 @@ script_mod! {
             visible: false
             width: Fill height: Fill flow: Right
             align: Align{x: 1.0 y: 0.0}
-            padding: Inset{top: #(crate::ui::area_notch::TOOLBAR_H + 4.0) right: #(crate::ui::area_notch::TOOLBAR_MARGIN_X + crate::ui::area_notch::TOOLBAR_END)}
+            padding: Inset{top: #(crate::ui::area_notch::TOOLBAR_FLOAT_H + 4.0) right: #(crate::ui::area_notch::TOOLBAR_FLOAT_MARGIN_X + crate::ui::area_notch::TOOLBAR_END)}
             options_card := Float{
                 width: 284 height: Fit flow: Down
                 padding: 6 spacing: 4
@@ -6559,7 +6559,7 @@ impl Widget for FabStage {
         let sel = crate::tools::sketch::selected(state);
         let instance = sel.first().map(|s| s.instance.clone());
         let of: Vec<&SketchSpline> = sel.iter().copied().filter(|s| Some(&s.instance) == instance.as_ref()).collect();
-        let say = |cx: &mut Cx, why: &str| cx.action(ShellAction::Notice { view: NoticeView::Plate, text: why.into() });
+        let say = |cx: &mut Cx, why: &str| cx.action(ShellAction::NoticeError { view: NoticeView::Plate, text: why.into() });
         if sp.button(cx, ids!(sp_close)).clicked(actions) {
             crate::tools::sketch::close_selected(cx, state);
             self.draw_keys.tools = None;
@@ -7640,7 +7640,7 @@ impl Widget for FabStage {
             let product = plate_mode == Some(PlateMode::Product);
             self.sync_workspace_visibility(cx, state, plate_mode, slice);
             if product {
-                let size = cx.peek_walk_turtle(walk).size - dvec2(0.0, crate::ui::area_notch::TOOLBAR_H);
+                let size = cx.peek_walk_turtle(walk).size - dvec2(0.0, crate::ui::area_notch::TOOLBAR_FLOAT_H);
                 self.product_framer.sync(state, self.pane, size, false);
             }
             let v = &self.view;
@@ -7867,7 +7867,7 @@ impl Widget for FabStage {
             }
             let peek = cx.peek_walk_turtle(walk).size;
             if offered && active_tab == PartSideTab::Parts {
-                let avail_h = (peek.y - (crate::ui::area_notch::TOOLBAR_H + 20.0)).max(160.0);
+                let avail_h = (peek.y - (crate::ui::area_notch::TOOLBAR_FLOAT_H + 20.0)).max(160.0);
                 let mut clear_search = false;
                 if let Some(mut panel) = v.widget(cx, ids!(model_ui.part_side.part_room.part_card.side_body.parts)).borrow_mut::<crate::ui::parts::FabPartsPanel>() {
                     panel.set_sidebar_max_h(avail_h);
@@ -7941,7 +7941,7 @@ impl Widget for FabStage {
             }
             if analysis_shown {
                 let target_left = (peek.x - 10.0 - ANALYSIS_SIDE_W).max(0.0).round();
-                let avail_h = (peek.y - (crate::ui::area_notch::TOOLBAR_H + 20.0)).max(160.0);
+                let avail_h = (peek.y - (crate::ui::area_notch::TOOLBAR_FLOAT_H + 20.0)).max(160.0);
                 // Reserve vertical room for card padding (6) + FabEditorBar (34) + controls row (28) + spacing (6).
                 let scroll_max_h = (avail_h - 76.0).max(80.0).floor();
                 let geom = (target_left, scroll_max_h);
@@ -10451,9 +10451,10 @@ mod tests {
         let sl_rect = sp.button(&test.cx, ids!(sp_slice_accent)).area().rect(&test.cx);
         let acts = click_rect(&mut test, sl_rect, 1.0);
         assert!(
-            acts.iter().any(|a| matches!(a, PartAction::SketchSlice { splines, targets }
+            acts.iter().any(|a| matches!(a, PartAction::SketchSlice { splines, targets, camera }
                 if splines == &[("sketch1".to_string(), "spline2".to_string())]
-                && targets == &["sketch1/extrude1".to_string()])),
+                && targets == &["sketch1/extrude1".to_string()]
+                && camera.is_some())),
             "clicking Slice with selected solid + spline emits SketchSlice immediately: {acts:?}"
         );
 
@@ -10477,9 +10478,10 @@ mod tests {
             let _ = crate::tools::sketch::handle(cx, &vp_in, &st, PaneId::PLATE_ZERO);
         });
         assert!(
-            pick_acts.iter().any(|a| matches!(a.downcast_ref::<PartAction>(), Some(PartAction::SketchSlice { splines, targets })
+            pick_acts.iter().any(|a| matches!(a.downcast_ref::<PartAction>(), Some(PartAction::SketchSlice { splines, targets, camera })
                 if splines == &[("sketch1".to_string(), "spline2".to_string())]
-                && targets == &["box2/blk".to_string()])),
+                && targets == &["box2/blk".to_string()]
+                && camera.is_some())),
             "clicking target in slice_pick emits SketchSlice for clicked target"
         );
         assert!(!crate::tools::sketch::is_slice_picking(), "slice_pick cleared after target click");
@@ -10491,9 +10493,10 @@ mod tests {
         let sl_rect3 = sp.button(&test.cx, ids!(sp_slice_accent)).area().rect(&test.cx);
         let acts3 = click_rect(&mut test, sl_rect3, 1.4);
         assert!(
-            acts3.iter().any(|a| matches!(a, PartAction::SketchSlice { splines, targets }
+            acts3.iter().any(|a| matches!(a, PartAction::SketchSlice { splines, targets, camera }
                 if splines == &[("sketch1".to_string(), "spline2".to_string())]
-                && targets == &["sketch1/extrude1".to_string()])),
+                && targets == &["sketch1/extrude1".to_string()]
+                && camera.is_some())),
             "single overlapping solid slices in one click without extra target pick: {acts3:?}"
         );
         crate::tools::sketch::edit(&mut test.cx, |d| *d = Default::default());
@@ -12904,7 +12907,7 @@ mod tests {
         assert!(card_parts_rect.size.y > 90.0, "expanded Parts tab shows rows, got {}", card_parts_rect.size.y);
         assert!(!parts_view.view(&test.cx, ids!(footer)).visible(), "Parts card hides its own footer (shown in app status bar)");
         let parts_top = card_parts_rect.pos.y;
-        let expected_top = crate::ui::area_notch::TOOLBAR_H + 10.0;
+        let expected_top = crate::ui::area_notch::TOOLBAR_FLOAT_H + 10.0;
         assert!((parts_top - expected_top).abs() < 2.0, "sidebar card is top-aligned under the toolbar, got top={parts_top} (expected {expected_top})");
 
         // 2. With no part selected, Part tab is disabled and stays on Parts.

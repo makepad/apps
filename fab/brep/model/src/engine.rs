@@ -830,7 +830,7 @@ fn entities_of(k: &Kernel, copy: &mut Body, body: &Body, names: Option<&Vec<Name
             _ => Vec::new(),
         }
     };
-    let faces = query::faces(k, copy)?
+    let faces = query::faces_with_accuracy(k, copy, 1e-4)?
         .into_iter()
         .map(|f| Ok(BrepEntity { id: face(f.id)?.index(), kind: f.kind, size: f.area, at: f.centroid, normal: f.normal, convex: false, smooth: false, radius: None, names: named(f.id), faces: Vec::new(), points: Vec::new() }))
         .collect::<Result<Vec<BrepEntity>, BrepError>>()?;
@@ -1474,6 +1474,10 @@ impl Worker {
             BrepOp::Box { .. } | BrepOp::Sphere { .. } | BrepOp::Cylinder { .. } | BrepOp::Torus { .. } | BrepOp::Extrude { .. } | BrepOp::Revolve { .. } | BrepOp::Sweep { .. } | BrepOp::Loft { .. } | BrepOp::Text { .. } => {
                 names::classify(&k, &mut out, *key, &step.op)?
             }
+            _ if text_bevel_plan(steps, step).is_some() => {
+                let plan = text_bevel_plan(steps, step).unwrap();
+                names::classify(&k, &mut out, *key, plan.text_op)?
+            }
             // The faces keep their order and names. The placement also names its input's own roles
             // and any unambiguous ancestor roles (stopping before multi-operand booleans on
             // identity placements so sharp/zero-bevel wrappers never steal operand names).
@@ -1645,7 +1649,7 @@ impl Worker {
                 prepare(w)?;
                 let mut k = ops::renewed(&w.kernel, seed, mode);
                 if mode == Modelling::Exact {
-                    return Ok(StepBuild::Body(Rc::new(w.build(&mut k, step, mode)?), Trust::Exact, None));
+                    return Ok(StepBuild::Body(Rc::new(w.build(&mut k, prefix, step, mode)?), Trust::Exact, None));
                 }
                 #[cfg(test)]
                 if w.fail_fast_step == Some(step.key) {
@@ -1654,7 +1658,7 @@ impl Worker {
                 if w.fast != Shortcuts::FAST {
                     set_shortcuts(&mut k, w.fast);
                 }
-                let body = match w.build(&mut k, step, mode) {
+                let body = match w.build(&mut k, prefix, step, mode) {
                     Ok(body) => body,
                     // A clean geometric blend refusal where zero Fast boolean/trim/line/seam
                     // shortcuts fired will execute identically in Exact (`certify_fast` only emits
@@ -1674,14 +1678,11 @@ impl Worker {
                 Ok(StepBuild::Fast(Rc::new(body), hits(&k)))
             }, |w| {
                 if chain {
-                    w.build_steps(prefix, &Want::Body, cancel, Modelling::Exact)?;
-                    cancel.check()?;
-                    w.alias_exact_chain(prefix);
-                    return Ok(StepBuild::Rebuilt);
+                    return w.retry_unchecked_chain_exact(prefix, cancel);
                 }
                 prepare(w)?;
                 let mut k = ops::renewed(&w.kernel, seed, Modelling::Exact);
-                Ok(StepBuild::Body(Rc::new(w.build(&mut k, step, mode)?), Trust::Unchecked, None))
+                Ok(StepBuild::Body(Rc::new(w.build(&mut k, prefix, step, mode)?), Trust::Unchecked, None))
             })
         };
         body.map_err(|e| match e {
@@ -1690,6 +1691,119 @@ impl Worker {
             BrepError::Lost { index, message } => BrepError::Lost { index, message: format!("{name}: {message}") },
             other => other,
         })
+    }
+
+    /// Retry a Fast-failed step whose inputs include `Trust::Unchecked` steps on `Modelling::Exact`
+    /// kernels. When the unchecked suffix rests on already Level-2-validated (`Trust::Checked`) Fast
+    /// ancestors that have no cached `Exact` build, rebuild ONLY the unchecked suffix on top of
+    /// those validated ancestors instead of recomputing the entire verified history from scratch.
+    fn retry_unchecked_chain_exact(&mut self, prefix: &[BrepStep], cancel: &CancelToken) -> Result<StepBuild, BrepError> {
+        let Some(last) = prefix.last() else {
+            return Err(BrepError::Input("an empty recipe".into()));
+        };
+        let mut pending: HashSet<Key> = HashSet::from([last.key]);
+        let mut suffix: Vec<usize> = Vec::new();
+        let mut has_checked_boundary = false;
+        for (index, step) in prefix.iter().enumerate().rev() {
+            cancel.check()?;
+            if !pending.remove(&step.key) {
+                continue;
+            }
+            if step.key != last.key {
+                if let Some(kept) = self.bodies.get(&(step.key, Modelling::Fast)) {
+                    if kept.trust != Trust::Unchecked {
+                        if kept.trust == Trust::Checked && !self.bodies.contains_key(&(step.key, Modelling::Exact)) {
+                            has_checked_boundary = true;
+                        }
+                        continue;
+                    }
+                }
+            }
+            suffix.push(index);
+            for &input in &step.inputs {
+                pending.insert(input);
+            }
+            if pending.is_empty() {
+                break;
+            }
+        }
+        if !has_checked_boundary {
+            self.build_steps(prefix, &Want::Body, cancel, Modelling::Exact)?;
+            cancel.check()?;
+            self.alias_exact_chain(prefix);
+            return Ok(StepBuild::Rebuilt);
+        }
+        for idx in suffix.into_iter().rev() {
+            cancel.check()?;
+            let step = &prefix[idx];
+            let is_last = idx + 1 == prefix.len();
+            if identity_place(&step.op) {
+                let Some(&in_key) = step.inputs.first() else {
+                    return Err(BrepError::Input("needs a body".into()));
+                };
+                let body = self
+                    .bodies
+                    .get(&(in_key, Modelling::Fast))
+                    .map(|k| Rc::clone(&k.body))
+                    .ok_or_else(|| BrepError::Input("a step's input is missing".into()))?;
+                if is_last {
+                    return Ok(StepBuild::Body(body, Trust::Unchecked, None));
+                }
+                let weight = self.bodies[&(in_key, Modelling::Fast)].weight;
+                let fast = (step.key, Modelling::Fast);
+                self.shared.forget_measure(fast);
+                self.meshes.retain(|(body_key, _), _| *body_key != fast);
+                self.clock += 1;
+                if let Some(old) = self.bodies.insert(
+                    fast,
+                    Kept { body, weight, trust: Trust::Unchecked, verdict: None, used: self.clock, bounds: None, measure: None, centroid: None, entities: None, names: None },
+                ) {
+                    if Rc::strong_count(&old.body) == 1 {
+                        self.body_bytes -= old.weight;
+                    }
+                }
+                continue;
+            }
+            self.input_names = match (names_by(&step.op), step.inputs.first()) {
+                (true, Some(input)) => Some(self.names_of(&prefix[..=idx], input, cancel, Modelling::Fast)?),
+                _ => None,
+            };
+            self.input_seam_origin = step.inputs.first().and_then(|&input| outermost_boolean_key(&prefix[..=idx], input));
+            self.serial = 0;
+            self.taken.clear();
+            self.note = None;
+            let mut k = ops::renewed(&self.kernel, seed(&step.key), Modelling::Exact);
+            let res = self.build(&mut k, &prefix[..=idx], step, Modelling::Fast);
+            self.input_names = None;
+            let body = Rc::new(res?);
+            if is_last {
+                return Ok(StepBuild::Body(body, Trust::Unchecked, None));
+            }
+            cancel.check()?;
+            #[cfg(test)]
+            let shed = !self.keep_trim_caches;
+            #[cfg(not(test))]
+            let shed = true;
+            if shed {
+                query::shed_trim_caches(&body);
+            }
+            let weight = query::weight(&body);
+            let fast = (step.key, Modelling::Fast);
+            self.shared.forget_measure(fast);
+            self.meshes.retain(|(body_key, _), _| *body_key != fast);
+            self.clock += 1;
+            self.body_bytes += weight;
+            if let Some(old) = self.bodies.insert(
+                fast,
+                Kept { body, weight, trust: Trust::Unchecked, verdict: None, used: self.clock, bounds: None, measure: None, centroid: None, entities: None, names: None },
+            ) {
+                if Rc::strong_count(&old.body) == 1 {
+                    self.body_bytes -= old.weight;
+                }
+            }
+            self.shared.held().insert(fast, std::mem::take(&mut self.taken));
+        }
+        Ok(StepBuild::Rebuilt)
     }
 
     /// Catch a Fast panic or kernel failure and count one retry. The failed attempt's local
@@ -1740,7 +1854,41 @@ impl Worker {
         Ok((why, panicked))
     }
 
-    fn build(&mut self, k: &mut Kernel, step: &BrepStep, mode: Modelling) -> Result<Body, BrepError> {
+    fn build(&mut self, k: &mut Kernel, prefix: &[BrepStep], step: &BrepStep, mode: Modelling) -> Result<Body, BrepError> {
+        if let Some(plan) = text_bevel_plan(prefix, step) {
+            if let BrepOp::Text { text, size, depth, spacing, line_height, align, valign, font, kerning, uppercase, plane } = plan.text_op {
+                let (u, v, w) = plane_frame(*plane);
+                let frame = Frame { origin: [0.0; 3], u: [u.x, u.y, u.z], v: [v.x, v.y, v.z] };
+                let mut body = crate::text_bevel::beveled_text(
+                    k,
+                    text,
+                    *size,
+                    *depth,
+                    *spacing,
+                    *line_height,
+                    *align,
+                    *valign,
+                    font,
+                    *kerning,
+                    *uppercase,
+                    &frame,
+                    [w.x, w.y, w.z],
+                    plan.top,
+                    plan.top_chamfer,
+                    plan.bottom,
+                    plan.bottom_chamfer,
+                )?;
+                for (at, rotate, scale) in plan.places.into_iter().rev() {
+                    if scale != [1.0; 3] {
+                        ops::scale(k, &mut body, scale)?;
+                    }
+                    if at != [0.0; 3] || rotate != [0.0; 3] {
+                        ops::place(k, &mut body, at, rotate)?;
+                    }
+                }
+                return Ok(body);
+            }
+        }
         let first = |w: &mut Worker, k: &mut Kernel| -> Result<Body, BrepError> {
             let key = step.inputs.first().ok_or_else(|| BrepError::Input("needs a body".into()))?;
             w.input(k, key, mode)
@@ -2364,6 +2512,100 @@ fn matches_filter(e: &EdgeInfo, f: &EdgeFilter, lo_y: f64, hi_y: f64) -> bool {
 /// The edges of `b` that `sel` picks: by its rules among the sharp edges, and by its names (a
 /// Outermost multi-input boolean step key along `target`'s primary input spine, so `{seam: true}`
 /// on nested merges (`merge2` built on `merge1`) always selects the latest boolean's seam.
+struct TextBevelPlan<'a> {
+    text_op: &'a BrepOp,
+    top: f64,
+    top_chamfer: bool,
+    bottom: f64,
+    bottom_chamfer: bool,
+    /// Intermediate `BrepOp::Place` transforms walked from outer step inward (apply in reverse).
+    places: Vec<([f64; 3], [f64; 3], [f64; 3])>,
+}
+
+fn is_all_top_or_bottom_edges(edges: &makepad_csg_graph::edges::EdgeSel) -> Option<bool> {
+    if !edges.named.is_empty() || edges.any.len() != 1 {
+        return None;
+    }
+    let f = &edges.any[0];
+    if f.y.is_some()
+        || f.within.is_some()
+        || f.dir.is_some()
+        || f.kind.is_some()
+        || f.convex
+        || f.concave
+        || f.seam
+        || f.min_length.is_some()
+        || f.near.is_some()
+        || f.chain
+    {
+        return None;
+    }
+    match (f.top, f.bottom) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
+/// Match `BrepOp::Fillet` (`Round`) or `BrepOp::Chamfer` targeting `{edges: {top: true}}` or
+/// `{edges: {bottom: true}}` on top of a `BrepOp::Text` spine (optionally through the opposite
+/// side's top/bottom bevel and/or `BrepOp::Place` transforms).
+fn text_bevel_plan<'a>(steps: &'a [BrepStep], step: &'a BrepStep) -> Option<TextBevelPlan<'a>> {
+    let mut top = 0.0;
+    let mut top_chamfer = false;
+    let mut bottom = 0.0;
+    let mut bottom_chamfer = false;
+    let mut saw_top = false;
+    let mut saw_bottom = false;
+    let mut places = Vec::new();
+    let mut cur = step;
+    for _ in 0..6 {
+        match &cur.op {
+            BrepOp::Fillet { radius, edges, mode: makepad_csg_graph::FilletMode::Round, .. } => {
+                let is_top = is_all_top_or_bottom_edges(edges)?;
+                if is_top {
+                    if saw_top { return None; }
+                    saw_top = true;
+                    top = *radius;
+                    top_chamfer = false;
+                } else {
+                    if saw_bottom { return None; }
+                    saw_bottom = true;
+                    bottom = *radius;
+                    bottom_chamfer = false;
+                }
+            }
+            BrepOp::Chamfer { size, edges } => {
+                let is_top = is_all_top_or_bottom_edges(edges)?;
+                if is_top {
+                    if saw_top { return None; }
+                    saw_top = true;
+                    top = *size;
+                    top_chamfer = true;
+                } else {
+                    if saw_bottom { return None; }
+                    saw_bottom = true;
+                    bottom = *size;
+                    bottom_chamfer = true;
+                }
+            }
+            BrepOp::Place { at, rotate, scale } => {
+                if !saw_top && !saw_bottom {
+                    return None;
+                }
+                places.push((*at, *rotate, *scale));
+            }
+            BrepOp::Text { .. } if saw_top || saw_bottom => {
+                return Some(TextBevelPlan { text_op: &cur.op, top, top_chamfer, bottom, bottom_chamfer, places });
+            }
+            _ => return None,
+        }
+        let next_key = *cur.inputs.first()?;
+        cur = steps.iter().find(|s| s.key == next_key)?;
+    }
+    None
+}
+
 fn outermost_boolean_key(steps: &[BrepStep], target: Key) -> Option<Key> {
     let mut cur = target;
     let mut visited = Vec::new();

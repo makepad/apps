@@ -533,7 +533,7 @@ impl Session {
 
     /// Build a re-editable bidirectional [`EdgeBevelPlan`] for a selected bevel face (`Kind::Face`).
     fn round_existing_bevel(&mut self, pick: &Pick) -> Result<EdgeBevelPlan, String> {
-        let Some(b) = self.exact_body(&pick.on)? else { return Err(NOTHING.into()) };
+        let Some(b) = self.exact_topology(&pick.on)? else { return Err(NOTHING.into()) };
         let Some(crate::picks::Named::Face(face_name)) = &pick.named else { return Err(NOTHING.into()) };
         let face = b
             .faces
@@ -637,7 +637,7 @@ impl Session {
             }
         }
         if let Some(p) = picks.last() {
-            if self.exact_body(&p.on)?.is_none() {
+            if self.exact_topology(&p.on)?.is_none() {
                 if matches!(p.kind, Kind::Edit | Kind::Body) {
                     if let Ok(round) = self.round_box_if_applicable(p) {
                         return Ok(EdgeBevelPlan { round, chamfer: None, existing: None, supports_fillet_modes: false });
@@ -681,7 +681,7 @@ impl Session {
         // Fallback for non-exact (mesh/field) solids: box rounding (for Fillet) or m.fillet / m.chamfer
         // on the edge chain nearest the picked spot.
         if let Some(p) = picks.last() {
-            if self.exact_body(&p.on)?.is_none() {
+            if self.exact_topology(&p.on)?.is_none() {
                 if !chamfer && matches!(p.kind, Kind::Edit | Kind::Body) {
                     if let Ok(plan) = self.round_box_if_applicable(p) {
                         return Ok(plan);
@@ -775,7 +775,7 @@ impl Session {
         if edges.iter().any(|p| p.object != object) {
             return Err("the picked edges are on different parts: round one part's edges at a time".into());
         }
-        let body = self.exact_body(&edges[0].on)?;
+        let body = self.exact_topology(&edges[0].on)?;
         let (inst, k) = self.build_on(edges)?;
         let program = &inst.script.program;
         let solid = &program.solids[k];
@@ -850,7 +850,7 @@ impl Session {
         if vertices.iter().any(|p| p.object != object) {
             return Err("the picked corners are on different parts: bevel one part's corners at a time".into());
         }
-        let body = self.exact_body(&vertices[0].on)?;
+        let body = self.exact_topology(&vertices[0].on)?;
         let (inst, k) = self.build_on(vertices)?;
         let program = &inst.script.program;
         let solid = &program.solids[k];
@@ -1056,14 +1056,19 @@ impl Session {
         self.eval.draft = None;
         let (_, c, ev) = built.map_err(|e| e.to_string())?;
         // Reuse unchanged instances' parameter models and measured handle rates when only one
-        // unshared instance changed and the placed part list stayed intact.
+        // unshared instance changed and the placed part list stayed intact (even when the single
+        // edited instance temporarily appends a new emitted solid name such as `merged_done_fillet`).
         let fast_model = instance.as_deref().zip(parts.as_deref()).and_then(|(inst_name, old)| {
             let inst = c.instance(inst_name)?;
             let unshared = c.instances.iter().filter(|i| i.script.file == inst.script.file).count() == 1;
             let same_parts = c.instances.len() == compiled.instances.len()
                 && prev_part_count == Some(ev.plate.parts.len())
                 && old.len() == ev.plate.parts.len()
-                && old.iter().zip(ev.plate.placed_parts()).all(|(pp, pt)| pp.object == pt.object);
+                && old.iter().zip(ev.plate.placed_parts()).all(|(pp, pt)| {
+                    pp.object == pt.object
+                        || (fab_model::program::split_id(&pp.object).is_some_and(|(i, _)| i == inst_name)
+                            && fab_model::program::split_id(&pt.object).is_some_and(|(i, _)| i == inst_name))
+                });
             (unshared && same_parts).then(|| fab_model::params::model_with(&c, &ev, old, inst_name, &inst.script))
         });
         let model = std::sync::Arc::new(fast_model.unwrap_or_else(|| fab_model::params::model(&c, &ev)));

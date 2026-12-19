@@ -6,10 +6,12 @@ use crate::merge::{
     decompose_model_place, inline_brep_operand, inline_raw_operand, wrap_place, SKETCH_HELPERS,
 };
 use crate::plate_edit;
+use fab::api::SliceCamera;
 use fab_model::eval::{Engine, Evaluated};
 use fab_model::program::Compiled;
 use fab_model::sketch::{
-    closed_slice_sketch, open_slice_half_space, parse_text_shape, text_slice_body_expr,
+    closed_slice_sketch, curve_with_handles, has_curves, has_custom_handles, open_slice_half_space,
+    open_slice_half_space_scaled, parse_text_shape, text_slice_body_expr, vertex_handle,
     SketchPlane, Spline,
 };
 use fab_model::{script_file, Change, PlaceArg};
@@ -57,6 +59,176 @@ fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
         a[2] * b[0] - a[0] * b[2],
         a[0] * b[1] - a[1] * b[0],
     ]
+}
+
+fn unit3(v: [f64; 3]) -> Option<[f64; 3]> {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    (l.is_finite() && l > 1e-9).then(|| [v[0] / l, v[1] / l, v[2] / l])
+}
+
+/// Strictly orthonormal right-handed camera frame `(u = right, v = up, normal = u × v = -forward,
+/// forward)`.
+fn camera_basis(cam: &SliceCamera) -> Option<([f64; 3], [f64; 3], [f64; 3], [f64; 3])> {
+    let fwd = unit3(cam.forward)?;
+    let d_uf = dot3(cam.right, fwd);
+    let u = unit3([
+        cam.right[0] - fwd[0] * d_uf,
+        cam.right[1] - fwd[1] * d_uf,
+        cam.right[2] - fwd[2] * d_uf,
+    ])?;
+    let v = unit3(cross3(u, fwd))?;
+    let n = [-fwd[0], -fwd[1], -fwd[2]];
+    Some((u, v, n, fwd))
+}
+
+enum OpenCurve3d {
+    StraightLine([f64; 3], [f64; 3]),
+    Curve {
+        points_3d: Vec<[f64; 3]>,
+        smooth: bool,
+        handles: Vec<[f64; 2]>,
+    },
+}
+
+/// Extract the 3D geometry of an open cutting spline (line, polyline, smooth spline, custom-handled
+/// spline, open arc, or 3D spiral) in plate millimetres.
+fn extract_open_curve_3d(sp: &Spline) -> Option<OpenCurve3d> {
+    if sp.closed {
+        return None;
+    }
+    // Exact open circular arc (`arc cx cy r sweep 0 0 turn`).
+    if let Some(shape) = sp.shape.as_deref() {
+        let mut it = shape.split_whitespace();
+        if it.next() == Some("arc") {
+            if let Some(w) = it.map(|v| v.parse::<f64>().ok()).collect::<Option<Vec<_>>>() {
+                if let [cx, cy, r, sweep, _, _, turn] = w[..] {
+                    if r > 1e-3 && sweep.abs() >= 1.0 && sweep.abs() <= 350.0 {
+                        let steps = ((sweep.abs() / 10.0).ceil() as usize).clamp(8, 36);
+                        let mut pts3 = Vec::with_capacity(steps + 1);
+                        for k in 0..=steps {
+                            let a = (turn + sweep * (k as f64 / steps as f64)).to_radians();
+                            pts3.push(sp.point_3d([cx + r * a.cos(), cy + r * a.sin()], 0.0));
+                        }
+                        return Some(OpenCurve3d::Curve {
+                            points_3d: pts3,
+                            smooth: true,
+                            handles: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let has_h = sp.handles.len() == sp.points.len();
+    let mut raw: Vec<[f64; 2]> = Vec::with_capacity(sp.points.len());
+    let mut handles: Vec<[f64; 2]> = Vec::with_capacity(sp.handles.len());
+    for (i, &p) in sp.points.iter().enumerate() {
+        if raw.last().is_none_or(|prev| (p[0] - prev[0]).hypot(p[1] - prev[1]) > 1e-4) {
+            raw.push(p);
+            if has_h {
+                handles.push(sp.handles[i]);
+            }
+        }
+    }
+    if raw.len() < 2 {
+        return None;
+    }
+
+    // 3D spiral with signed height along `sp.plane_frame().normal`.
+    let spiral_h = sp.spiral_height();
+    if spiral_h.abs() > 1e-4 {
+        let dense = curve_with_handles(&raw, &handles, sp.smooth, false, 4);
+        let mut lens = Vec::with_capacity(dense.len());
+        let mut total = 0.0;
+        lens.push(0.0);
+        for w in dense.windows(2) {
+            total += (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+            lens.push(total);
+        }
+        let inv = if total > 1e-9 { 1.0 / total } else { 0.0 };
+        let pts3 = dense
+            .iter()
+            .zip(&lens)
+            .map(|(&p, &l)| sp.point_3d(p, spiral_h * l * inv))
+            .collect();
+        return Some(OpenCurve3d::Curve {
+            points_3d: pts3,
+            smooth: sp.smooth,
+            handles: Vec::new(),
+        });
+    }
+
+    // 2-point straight line.
+    if raw.len() == 2 {
+        return Some(OpenCurve3d::StraightLine(
+            sp.point_3d(raw[0], 0.0),
+            sp.point_3d(raw[1], 0.0),
+        ));
+    }
+
+    // Sharp polyline (all straight segments).
+    if !has_curves(raw.len(), &handles, sp.smooth) {
+        let pts3 = raw.iter().map(|&p| sp.point_3d(p, 0.0)).collect();
+        return Some(OpenCurve3d::Curve {
+            points_3d: pts3,
+            smooth: false,
+            handles: Vec::new(),
+        });
+    }
+
+    // Spline with custom per-vertex handles (e.g. mixed sharp corners and curved spans): sample
+    // each curved span while preserving sharp corner vertices as `[0, 0]`.
+    if has_custom_handles(&handles, sp.smooth) && handles.len() == raw.len() {
+        let is_sharp = |idx: usize| {
+            let h = vertex_handle(&handles, idx, sp.smooth);
+            h[0].abs() < 1e-4 && h[1] < 1e-4
+        };
+        let per = 4usize;
+        let mut pts2: Vec<[f64; 2]> = Vec::new();
+        let mut out_h: Vec<[f64; 2]> = Vec::new();
+        let sampled_all = curve_with_handles(&raw, &handles, sp.smooth, false, per);
+        let mut cursor = 0usize;
+        let n = raw.len();
+        for i in 0..n - 1 {
+            let s1 = is_sharp(i);
+            let s2 = is_sharp(i + 1);
+            if i == 0 {
+                pts2.push(raw[0]);
+                out_h.push(if s1 { [0.0, 0.0] } else { [0.0, 1.0] });
+            }
+            if s1 && s2 {
+                cursor += 1;
+                pts2.push(raw[i + 1]);
+                out_h.push([0.0, 0.0]);
+            } else {
+                for k in 1..per {
+                    if let Some(&p) = sampled_all.get(cursor + k) {
+                        pts2.push(p);
+                        out_h.push([0.0, 1.0]);
+                    }
+                }
+                cursor += per;
+                pts2.push(raw[i + 1]);
+                out_h.push(if s2 { [0.0, 0.0] } else { [0.0, 1.0] });
+            }
+        }
+        let pts3 = pts2.iter().map(|&p| sp.point_3d(p, 0.0)).collect();
+        return Some(OpenCurve3d::Curve {
+            points_3d: pts3,
+            smooth: true,
+            handles: out_h,
+        });
+    }
+
+    // Uniform smooth Catmull-Rom spline.
+    let dense = curve_with_handles(&raw, &handles, true, false, 4);
+    let pts3 = dense.iter().map(|&p| sp.point_3d(p, 0.0)).collect();
+    Some(OpenCurve3d::Curve {
+        points_3d: pts3,
+        smooth: true,
+        handles: Vec::new(),
+    })
 }
 
 fn source_uses_non_brep_ops(src: &str) -> bool {
@@ -366,14 +538,17 @@ fn effective_cutter_spline(sp: &Spline, target_obj: &str) -> (Spline, SketchPlan
 /// Prepared cutter prism specification for one drawing object against one 3D target.
 struct PreparedCutter {
     closed: bool,
-    /// True when a positioned closed planar shape slices the solid along its plane (`w = plane_w`)
-    /// into `+normal` and `-normal` halves instead of cookie-cutting along `pl.normal`.
+    /// True when a positioned closed planar shape (or camera-projected straight 2-point line)
+    /// slices the solid along its plane (`w = plane_w`) into `+normal` and `-normal` halves
+    /// instead of cookie-cutting along `pl.normal`.
     planar_cut: bool,
     plane_w: f64,
     is_text: bool,
     sp: Spline,
     plane: SketchPlane,
     sketch_expr: String,
+    /// Perspective camera-projected frustum loft `(sketch_far_at_0, sketch_near_at_h, d_ref, d_far)`.
+    persp_loft: Option<(String, String, f64, f64)>,
     poly_2d: Vec<[f64; 2]>,
     w_lo: f64,
     h_total: f64,
@@ -400,13 +575,21 @@ impl PreparedCutter {
             normal: self.plane.normal,
         };
         let (at, rot) = shifted.to_script_at_rotate();
-        let verb = if use_brep { "m.brep.extrude" } else { "m.extrude" };
-        let local = format!(
-            "{verb}({{sketch: {} plane: @xz height: {} at: [0mm, {}, 0mm]}})",
-            self.sketch_expr,
-            fmt_mm(self.h_total),
-            fmt_mm(self.w_lo),
-        );
+        let local = if let Some((ref sk_far, ref sk_near, _, _)) = self.persp_loft {
+            let verb = if use_brep { "m.brep.loft" } else { "m.loft" };
+            format!(
+                "{verb}({{sections: [Section{{sketch: {sk_far} at: 0mm}} Section{{sketch: {sk_near} at: {}}}] plane: @xz}})",
+                fmt_mm(self.h_total),
+            )
+        } else {
+            let verb = if use_brep { "m.brep.extrude" } else { "m.extrude" };
+            format!(
+                "{verb}({{sketch: {} plane: @xz height: {} at: [0mm, {}, 0mm]}})",
+                self.sketch_expr,
+                fmt_mm(self.h_total),
+                fmt_mm(self.w_lo),
+            )
+        };
         if use_brep {
             wrap_place(&local, at, rot, [1.0, 1.0, 1.0])
         } else {
@@ -418,8 +601,346 @@ impl PreparedCutter {
         let uvw = to_plane_uvw(&self.plane, p);
         if self.planar_cut {
             uvw[2] >= self.plane_w
+        } else if let Some((_, _, d_ref, d_far)) = self.persp_loft {
+            let d = d_far - uvw[2];
+            if d <= 1e-6 {
+                return false;
+            }
+            let k = d_ref / d;
+            point_in_poly_2d([uvw[0] * k, uvw[1] * k], &self.poly_2d)
         } else {
             point_in_poly_2d([uvw[0], uvw[1]], &self.poly_2d)
+        }
+    }
+}
+
+/// Prepare a camera-projected open cutting line/curve (`!sp.closed`) against `part`.
+///
+/// - Straight 2-point lines build an exact single-plane cut containing the line and all camera
+///   rays through it (`(eye, A, B)` in perspective, `(A, B, forward)` in orthographic).
+/// - Multi-point polylines, smooth splines, arcs, and 3D spirals project through the camera:
+///   perspective cameras loft an exact conical frustum from `d_far` to `d_near` so every point on
+///   the cut surface lies on a camera ray through the drawn curve; orthographic cameras (or
+///   perspective fallback when the camera is inside/behind the target) extrude along `forward`.
+fn prepare_camera_open_cutter(
+    sp: &Spline,
+    cam: &SliceCamera,
+    part: &Part,
+    samples: &[[f64; 3]],
+) -> Result<Option<PreparedCutter>, String> {
+    let Some((u, v, n, fwd)) = camera_basis(cam) else {
+        return Ok(None);
+    };
+    let Some(curve3) = extract_open_curve_3d(sp) else {
+        return Err("The selected curve needs at least two distinct points to slice.".into());
+    };
+    let tb = part.bounds();
+
+    match curve3 {
+        OpenCurve3d::StraightLine(a, b) => {
+            let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let ab_len = (ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2]).sqrt();
+            if ab_len < 0.1 {
+                return Err("The selected curve is too short to slice.".into());
+            }
+            let cut_n = if !cam.ortho && (cam.depth_mm(a) > 1.0 || cam.depth_mm(b) > 1.0) {
+                let va = [a[0] - cam.eye_mm[0], a[1] - cam.eye_mm[1], a[2] - cam.eye_mm[2]];
+                let vb = [b[0] - cam.eye_mm[0], b[1] - cam.eye_mm[1], b[2] - cam.eye_mm[2]];
+                let la = (va[0] * va[0] + va[1] * va[1] + va[2] * va[2]).sqrt();
+                let lb = (vb[0] * vb[0] + vb[1] * vb[1] + vb[2] * vb[2]).sqrt();
+                let c = cross3(va, vb);
+                let cl = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+                if la > 1e-6 && lb > 1e-6 && cl > 1e-5 * la * lb {
+                    [c[0] / cl, c[1] / cl, c[2] / cl]
+                } else {
+                    return Err("The cutting line is edge-on to the camera — orbit slightly to define a cutting plane.".into());
+                }
+            } else {
+                let c = cross3(ab, fwd);
+                let cl = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+                if cl > 1e-5 * ab_len {
+                    [c[0] / cl, c[1] / cl, c[2] / cl]
+                } else {
+                    return Err("The cutting line is edge-on to the camera — orbit slightly to define a cutting plane.".into());
+                }
+            };
+            let cut_pl = SketchPlane::from_point_normal(a, cut_n);
+            let (tu0, tu1, w0, w1) = bounds_in_plane(&tb, &cut_pl);
+            let (mesh_w0, mesh_w1) = mesh_w_span(part, &cut_pl, (w0, w1));
+            if !(mesh_w0 < -0.05 && mesh_w1 > 0.05) {
+                return Ok(None);
+            }
+            let span_w = (w1 - w0).abs();
+            let pad_w = (span_w * 0.25).clamp(5.0, 50.0);
+            let span_uv = (tu1[0] - tu0[0]).hypot(tu1[1] - tu0[1]);
+            let pad_uv = (span_uv * 0.5 + 15.0).max(20.0);
+            let slab_sketch = planar_slab_sketch(
+                tu0[0] - pad_uv,
+                tu0[1] - pad_uv,
+                tu1[0] + pad_uv,
+                tu1[1] + pad_uv,
+            );
+            let slab_h = (w1 + pad_w).max(2.0);
+            Ok(Some(PreparedCutter {
+                closed: false,
+                planar_cut: true,
+                plane_w: 0.0,
+                is_text: false,
+                sp: sp.clone(),
+                plane: cut_pl,
+                sketch_expr: slab_sketch,
+                persp_loft: None,
+                poly_2d: Vec::new(),
+                w_lo: 0.0,
+                h_total: slab_h,
+                inner_hit: None,
+            }))
+        }
+        OpenCurve3d::Curve { points_3d, smooth, handles } => {
+            // Compute target depth span along `fwd` from `cam.eye_mm`.
+            let (mut d_min, mut d_max) = (f64::INFINITY, f64::NEG_INFINITY);
+            for i in 0..8 {
+                let c = [
+                    if i & 1 == 0 { tb.min[0] } else { tb.max[0] },
+                    if i & 2 == 0 { tb.min[1] } else { tb.max[1] },
+                    if i & 4 == 0 { tb.min[2] } else { tb.max[2] },
+                ];
+                let d = cam.depth_mm(c);
+                d_min = d_min.min(d);
+                d_max = d_max.max(d);
+            }
+            if !part.mesh.positions.is_empty() {
+                let (mut md0, mut md1) = (f64::INFINITY, f64::NEG_INFINITY);
+                for &p in &part.mesh.positions {
+                    let d = cam.depth_mm(p);
+                    md0 = md0.min(d);
+                    md1 = md1.max(d);
+                }
+                if md0.is_finite() && md1.is_finite() {
+                    d_min = md0;
+                    d_max = md1;
+                }
+            }
+            let use_persp = !cam.ortho
+                && d_min.is_finite()
+                && d_min > 1.0
+                && points_3d.iter().all(|&p| cam.depth_mm(p) > 1.0);
+
+            if use_persp {
+                let d_ref = 0.5 * (d_min + d_max);
+                let pad_d = ((d_max - d_min) * 0.25).clamp(5.0, 50.0);
+                let d_near = (d_min - pad_d).max(d_min * 0.5).max(1.0);
+                let d_far = d_max + pad_d;
+                let h_total = (d_far - d_near).max(2.0);
+                let k_far = d_far / d_ref;
+                let k_near = d_near / d_ref;
+                let pl = SketchPlane {
+                    origin: [
+                        cam.eye_mm[0] + fwd[0] * d_far,
+                        cam.eye_mm[1] + fwd[1] * d_far,
+                        cam.eye_mm[2] + fwd[2] * d_far,
+                    ],
+                    u,
+                    v,
+                    normal: n,
+                };
+                let persp_uv = |p: [f64; 3]| -> [f64; 2] {
+                    let uvw = to_plane_uvw(&pl, p);
+                    let d = (d_far - uvw[2]).max(1e-6);
+                    let k = d_ref / d;
+                    [uvw[0] * k, uvw[1] * k]
+                };
+                let has_h = handles.len() == points_3d.len();
+                let mut proj_pts: Vec<[f64; 2]> = Vec::with_capacity(points_3d.len());
+                let mut proj_h: Vec<[f64; 2]> = Vec::with_capacity(handles.len());
+                for (i, &p3) in points_3d.iter().enumerate() {
+                    let uv = persp_uv(p3);
+                    if proj_pts.last().is_none_or(|prev| (uv[0] - prev[0]).hypot(uv[1] - prev[1]) > 1e-4) {
+                        proj_pts.push(uv);
+                        if has_h {
+                            proj_h.push(handles[i]);
+                        }
+                    }
+                }
+                let proj_len: f64 = proj_pts
+                    .windows(2)
+                    .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+                    .sum();
+                if proj_pts.len() < 2 || proj_len < 0.1 {
+                    return Err("The cutting line is edge-on to the camera — orbit slightly to define a cutting plane.".into());
+                }
+                let (mut tu0, mut tv0) = (f64::INFINITY, f64::INFINITY);
+                let (mut tu1, mut tv1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for i in 0..8 {
+                    let c = [
+                        if i & 1 == 0 { tb.min[0] } else { tb.max[0] },
+                        if i & 2 == 0 { tb.min[1] } else { tb.max[1] },
+                        if i & 4 == 0 { tb.min[2] } else { tb.max[2] },
+                    ];
+                    if cam.depth_mm(c) > 1e-3 {
+                        let uv = persp_uv(c);
+                        tu0 = tu0.min(uv[0]);
+                        tv0 = tv0.min(uv[1]);
+                        tu1 = tu1.max(uv[0]);
+                        tv1 = tv1.max(uv[1]);
+                    }
+                }
+                for &p in samples {
+                    let uv = persp_uv(p);
+                    tu0 = tu0.min(uv[0]);
+                    tv0 = tv0.min(uv[1]);
+                    tu1 = tu1.max(uv[0]);
+                    tv1 = tv1.max(uv[1]);
+                }
+                let proj_sp = Spline {
+                    name: sp.name.clone(),
+                    points: proj_pts,
+                    z: 0.0,
+                    smooth,
+                    closed: false,
+                    handles: proj_h,
+                    shape: None,
+                    plane: Some(pl),
+                    project: None,
+                };
+                let (mut sks, poly_2d) = open_slice_half_space_scaled(&proj_sp, ([tu0, tv0], [tu1, tv1]), &[k_far, k_near])?;
+                let sk_near = sks.pop().unwrap();
+                let sk_far = sks.pop().unwrap();
+
+                let mut n_in = 0usize;
+                let mut n_out = 0usize;
+                for &p in samples {
+                    if point_in_poly_2d(persp_uv(p), &poly_2d) {
+                        n_in += 1;
+                    } else {
+                        n_out += 1;
+                    }
+                }
+                let mut inner_hit = None;
+                if (n_in == 0 || n_out == 0) && !part.mesh.triangles.is_empty() {
+                    let step = (proj_sp.points.len() / 8).max(1);
+                    for i in (0..proj_sp.points.len()).step_by(step) {
+                        let uv = proj_sp.points[i];
+                        let raw_dir = [
+                            u[0] * uv[0] + v[0] * uv[1] + fwd[0] * d_ref,
+                            u[1] * uv[0] + v[1] * uv[1] + fwd[1] * d_ref,
+                            u[2] * uv[0] + v[2] * uv[1] + fwd[2] * d_ref,
+                        ];
+                        if let Some(dir) = unit3(raw_dir) {
+                            if let Some(hit) = line_hits_mesh(&part.mesh, cam.eye_mm, dir) {
+                                inner_hit = Some(hit);
+                                if n_in == 0 { n_in = 1; }
+                                if n_out == 0 { n_out = 1; }
+                                break;
+                            }
+                        }
+                    }
+                }
+                if n_in == 0 || n_out == 0 {
+                    return Ok(None);
+                }
+                Ok(Some(PreparedCutter {
+                    closed: false,
+                    planar_cut: false,
+                    plane_w: 0.0,
+                    is_text: false,
+                    sp: proj_sp,
+                    plane: pl,
+                    sketch_expr: String::new(),
+                    persp_loft: Some((sk_far, sk_near, d_ref, d_far)),
+                    poly_2d,
+                    w_lo: 0.0,
+                    h_total,
+                    inner_hit,
+                }))
+            } else {
+                // Orthographic (or perspective fallback when eye is inside/behind target):
+                // project orthogonally onto the camera plane and extrude along `normal = -fwd`.
+                let origin = [
+                    (tb.min[0] + tb.max[0]) * 0.5,
+                    (tb.min[1] + tb.max[1]) * 0.5,
+                    (tb.min[2] + tb.max[2]) * 0.5,
+                ];
+                let pl = SketchPlane { origin, u, v, normal: n };
+                let has_h = handles.len() == points_3d.len();
+                let mut proj_pts: Vec<[f64; 2]> = Vec::with_capacity(points_3d.len());
+                let mut proj_h: Vec<[f64; 2]> = Vec::with_capacity(handles.len());
+                for (i, &p3) in points_3d.iter().enumerate() {
+                    let uvw = to_plane_uvw(&pl, p3);
+                    let uv = [uvw[0], uvw[1]];
+                    if proj_pts.last().is_none_or(|prev| (uv[0] - prev[0]).hypot(uv[1] - prev[1]) > 1e-4) {
+                        proj_pts.push(uv);
+                        if has_h {
+                            proj_h.push(handles[i]);
+                        }
+                    }
+                }
+                let proj_len: f64 = proj_pts
+                    .windows(2)
+                    .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+                    .sum();
+                if proj_pts.len() < 2 || proj_len < 0.1 {
+                    return Err("The cutting line is edge-on to the camera — orbit slightly to define a cutting plane.".into());
+                }
+                let (tu0, tu1, w0, w1) = bounds_in_plane(&tb, &pl);
+                let span_w = (w1 - w0).abs();
+                let pad_w = (span_w * 0.25).clamp(5.0, 50.0);
+                let w_lo = w0 - pad_w;
+                let h_total = (span_w + 2.0 * pad_w).max(2.0);
+                let proj_sp = Spline {
+                    name: sp.name.clone(),
+                    points: proj_pts,
+                    z: 0.0,
+                    smooth,
+                    closed: false,
+                    handles: proj_h,
+                    shape: None,
+                    plane: Some(pl),
+                    project: None,
+                };
+                let (sketch_expr, poly_2d) = open_slice_half_space(&proj_sp, (tu0, tu1))?;
+                let mut n_in = 0usize;
+                let mut n_out = 0usize;
+                for &p in samples {
+                    let uvw = to_plane_uvw(&pl, p);
+                    if point_in_poly_2d([uvw[0], uvw[1]], &poly_2d) {
+                        n_in += 1;
+                    } else {
+                        n_out += 1;
+                    }
+                }
+                let mut inner_hit = None;
+                if (n_in == 0 || n_out == 0) && !part.mesh.triangles.is_empty() {
+                    let w_mid = 0.5 * (w0 + w1);
+                    let step = (proj_sp.points.len() / 8).max(1);
+                    for i in (0..proj_sp.points.len()).step_by(step) {
+                        let orig = pl.to_plate(proj_sp.points[i], w_mid);
+                        if let Some(hit) = line_hits_mesh(&part.mesh, orig, pl.normal) {
+                            inner_hit = Some(hit);
+                            if n_in == 0 { n_in = 1; }
+                            if n_out == 0 { n_out = 1; }
+                            break;
+                        }
+                    }
+                }
+                if n_in == 0 || n_out == 0 {
+                    return Ok(None);
+                }
+                Ok(Some(PreparedCutter {
+                    closed: false,
+                    planar_cut: false,
+                    plane_w: 0.0,
+                    is_text: false,
+                    sp: proj_sp,
+                    plane: pl,
+                    sketch_expr,
+                    persp_loft: None,
+                    poly_2d,
+                    w_lo,
+                    h_total,
+                    inner_hit,
+                }))
+            }
         }
     }
 }
@@ -431,7 +952,24 @@ fn prepare_cutter(
     target_obj: &str,
     part: &Part,
     samples: &[[f64; 3]],
+    camera: Option<SliceCamera>,
 ) -> Result<Option<PreparedCutter>, String> {
+    // Open cutting lines/curves without an explicit surface projection onto `target_obj` project
+    // through `target_obj` using the active viewport camera (except when an orthographic camera is
+    // already looking straight down the spline's own plane, where the native plane preserves exact
+    // arcs/handles losslessly).
+    if !sp.closed && sp.project.as_ref().is_none_or(|p| p.target != target_obj) {
+        if let Some(cam) = camera {
+            let ortho_aligned = cam.ortho
+                && sp.spiral_height().abs() <= 1e-4
+                && camera_basis(&cam)
+                    .is_some_and(|(_, _, n, _)| dot3(n, sp.plane_frame().normal).abs() > 0.9999);
+            if !ortho_aligned {
+                return prepare_camera_open_cutter(sp, &cam, part, samples);
+            }
+        }
+    }
+
     let (eff_sp, pl) = effective_cutter_spline(sp, target_obj);
     let (tu0, tu1, w0, w1) = bounds_in_plane(&part.bounds(), &pl);
     let (mesh_w0, mesh_w1) = mesh_w_span(part, &pl, (w0, w1));
@@ -480,6 +1018,7 @@ fn prepare_cutter(
                     sp: eff_sp,
                     plane: pl,
                     sketch_expr: slab_sketch,
+                    persp_loft: None,
                     poly_2d,
                     w_lo: plane_w,
                     h_total: slab_h,
@@ -553,6 +1092,7 @@ fn prepare_cutter(
         sp: eff_sp,
         plane: pl,
         sketch_expr,
+        persp_loft: None,
         poly_2d,
         w_lo,
         h_total,
@@ -614,11 +1154,13 @@ fn build_piece_script(
 
 /// Build one atomic undoable [`SlicePlan`] slicing `targets` with `splines`, replacing each
 /// sliced target with its separate independent pieces (`slice1`, `slice2`, ...) positioned in place.
+/// When `camera` is `Some`, open cutting lines/curves project through targets using that camera.
 pub fn slice_plan(
     c: &Compiled,
     ev: &Evaluated,
     splines: &[(String, String)],
     targets: &[String],
+    camera: Option<SliceCamera>,
 ) -> Result<SlicePlan, String> {
     let mut unique_splines: Vec<(String, String)> = Vec::new();
     for pair in splines {
@@ -709,7 +1251,7 @@ pub fn slice_plan(
 
         let mut cutters = Vec::new();
         for (_, sp) in &cutter_splines {
-            if let Some(prepared) = prepare_cutter(sp, target_obj, part, &samples)? {
+            if let Some(prepared) = prepare_cutter(sp, target_obj, part, &samples, camera)? {
                 cutters.push(prepared);
             }
         }
@@ -1043,6 +1585,7 @@ mod tests {
                 &ev,
                 &[("sketch1".into(), "spline2".into())],
                 &[orig_obj.clone()],
+                None,
             )
             .expect("open spline slice_plan succeeds");
             assert_eq!(plan.created.len(), 2, "{mode:?}: creates 2 separate pieces");
@@ -1109,6 +1652,7 @@ mod tests {
                 &ev3,
                 &[("sketch1".into(), "line3".into())],
                 &[first_piece.clone()],
+                None,
             )
             .expect("re-slicing a sliced piece succeeds");
             assert_eq!(plan2.created.len(), 2);
@@ -1220,7 +1764,7 @@ mod tests {
         let expected_box_vol = 40.0 * 40.0 * 20.0;
 
         // A. Miss spline returns clean error.
-        let err = slice_plan(&c, &ev, &[("sketch1".into(), "cut_miss".into())], &["b_multi/blk".into()])
+        let err = slice_plan(&c, &ev, &[("sketch1".into(), "cut_miss".into())], &["b_multi/blk".into()], None)
             .expect_err("miss spline should refuse cleanly");
         assert!(err.contains("does not cross"), "helpful error: {err}");
 
@@ -1230,6 +1774,7 @@ mod tests {
             &ev,
             &[("sketch1".into(), "cut_x".into()), ("sketch1".into(), "cut_y".into())],
             &["b_multi/blk".into()],
+            None,
         )
         .expect("2 crossing lines slice plan");
         assert_eq!(p_multi.created.len(), 4, "2 crossing lines produce 4 quarters");
@@ -1242,7 +1787,7 @@ mod tests {
         assert!(((vol_multi - expected_box_vol) / expected_box_vol).abs() < 0.01, "4 quarters conserve volume: {vol_multi}");
 
         // C. Closed circle cookie-cuts b_circle into cylindrical core + outer body with through-hole.
-        let p_circ = slice_plan(&c, &ev, &[("sketch1".into(), "cut_circle".into())], &["b_circle/blk".into()])
+        let p_circ = slice_plan(&c, &ev, &[("sketch1".into(), "cut_circle".into())], &["b_circle/blk".into()], None)
             .expect("closed circle slice plan");
         assert_eq!(p_circ.created.len(), 2);
         let (c, ev) = apply(&mut model, &mut eval, "slice-circle", &p_circ.changes);
@@ -1256,7 +1801,7 @@ mod tests {
         assert!(((vols_circ[0] + vols_circ[1]) - expected_box_vol).abs() / expected_box_vol < 0.01, "circle cut conserves total volume");
 
         // D. Open circular arc slices b_arc into 2 watertight curved-interface pieces.
-        let p_arc = slice_plan(&c, &ev, &[("sketch1".into(), "cut_arc".into())], &["b_arc/blk".into()])
+        let p_arc = slice_plan(&c, &ev, &[("sketch1".into(), "cut_arc".into())], &["b_arc/blk".into()], None)
             .expect("arc slice plan");
         assert_eq!(p_arc.created.len(), 2);
         let (c, ev) = apply(&mut model, &mut eval, "slice-arc", &p_arc.changes);
@@ -1268,7 +1813,7 @@ mod tests {
         assert!(((vol_arc - expected_box_vol) / expected_box_vol).abs() < 0.01, "arc cut conserves volume: {vol_arc}");
 
         // E. Vertical Front-plane spline slices b_vert horizontally into upper + lower watertight pieces.
-        let p_vert = slice_plan(&c, &ev, &[("sketch1".into(), "cut_front".into())], &["b_vert/blk".into()])
+        let p_vert = slice_plan(&c, &ev, &[("sketch1".into(), "cut_front".into())], &["b_vert/blk".into()], None)
             .expect("front-plane slice plan");
         assert_eq!(p_vert.created.len(), 2);
         let (_, ev) = apply(&mut model, &mut eval, "slice-vert", &p_vert.changes);
@@ -1362,12 +1907,12 @@ mod tests {
         let expected_vol = 40.0 * 40.0 * 30.0;
 
         // A. Hovering plane above the solid refuses cleanly.
-        let err = slice_plan(&c, &ev, &[("sketch1".into(), "cut_above".into())], &["b_horiz/blk".into()])
+        let err = slice_plan(&c, &ev, &[("sketch1".into(), "cut_above".into())], &["b_horiz/blk".into()], None)
             .expect_err("plane above solid should refuse cleanly");
         assert!(err.contains("does not cross"), "helpful error: {err}");
 
         // B. Horizontal cutting plane at Z = 12 mm splits b_horiz into exact 12 mm + 18 mm slabs.
-        let p_h = slice_plan(&c, &ev, &[("sketch1".into(), "cut_horiz".into())], &["b_horiz/blk".into()])
+        let p_h = slice_plan(&c, &ev, &[("sketch1".into(), "cut_horiz".into())], &["b_horiz/blk".into()], None)
             .expect("horizontal cutting plane slice");
         assert_eq!(p_h.created.len(), 2);
         let (c, ev) = apply(&mut model, &mut eval, "slice-horiz", &p_h.changes);
@@ -1385,7 +1930,7 @@ mod tests {
         assert!(((vol_h - expected_vol) / expected_vol).abs() < 0.01, "horizontal plane conserves volume: {vol_h}");
 
         // C. Tilted 45° plane shifted +2 mm along normal splits b_tilt into 2 watertight angled wedges.
-        let p_t = slice_plan(&c, &ev, &[("sketch1".into(), "cut_tilt".into())], &["b_tilt/blk".into()])
+        let p_t = slice_plan(&c, &ev, &[("sketch1".into(), "cut_tilt".into())], &["b_tilt/blk".into()], None)
             .expect("tilted cutting plane slice");
         assert_eq!(p_t.created.len(), 2);
         let (c, ev) = apply(&mut model, &mut eval, "slice-tilt", &p_t.changes);
@@ -1399,7 +1944,7 @@ mod tests {
         assert!(((vols_t[0] + vols_t[1] - expected_vol) / expected_vol).abs() < 0.01, "tilted plane conserves volume: {vols_t:?}");
 
         // D. Corner cutting plane slices off a 45° corner wedge cleanly.
-        let p_c = slice_plan(&c, &ev, &[("sketch1".into(), "cut_corner".into())], &["b_corner/blk".into()])
+        let p_c = slice_plan(&c, &ev, &[("sketch1".into(), "cut_corner".into())], &["b_corner/blk".into()], None)
             .expect("corner cutting plane slice");
         assert_eq!(p_c.created.len(), 2);
         let (c, ev) = apply(&mut model, &mut eval, "slice-corner", &p_c.changes);
@@ -1420,6 +1965,7 @@ mod tests {
             &ev,
             &[("sketch1".into(), "cut_m_horiz".into()), ("sketch1".into(), "cut_m_vert".into())],
             &["b_multi/blk".into()],
+            None,
         )
         .expect("multi-plane slice");
         assert_eq!(p_m.created.len(), 4, "2 orthogonal cutting planes produce 4 quarters");
@@ -1430,5 +1976,274 @@ mod tests {
             mesh_volume_mm3(&p.mesh)
         }).sum();
         assert!(((vol_m - expected_vol) / expected_vol).abs() < 0.01, "multi-plane cut conserves volume: {vol_m}");
+    }
+
+    fn make_cam(eye_mm: [f64; 3], target_mm: [f64; 3], ortho: bool) -> SliceCamera {
+        let fwd = unit3([
+            target_mm[0] - eye_mm[0],
+            target_mm[1] - eye_mm[1],
+            target_mm[2] - eye_mm[2],
+        ])
+        .unwrap();
+        let world_up = if fwd[2].abs() > 0.99 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+        let right = unit3(cross3(fwd, world_up)).unwrap();
+        let up = unit3(cross3(right, fwd)).unwrap();
+        SliceCamera { eye_mm, right, up, forward: fwd, ortho }
+    }
+
+    #[test]
+    fn slice_open_lines_and_curves_use_camera_projection_ortho_and_perspective() {
+        let (mut model, mut eval) = empty_model(Modelling::Exact);
+        // 40 x 40 x 40 mm cubes (X/Y: ±20 mm, Z: 0..40 mm).
+        let box_src = format!(
+            "{}let blk = m.brep.box({{size: [40mm, 40mm, 40mm] at: [0mm, 20mm, 0mm]}})\nobject(blk)\n",
+            fab_model::program::EMPTY
+        );
+        let add_box = |name: &str, at: [f64; 2]| Change::AddInstance {
+            file: format!("{name}.cad.splash"),
+            source: Some(box_src.clone()),
+            name: Some(name.into()),
+            at: Some(at),
+        };
+        let circle_sh = SketchShape {
+            kind: ShapeKind::Circle,
+            center: [260.0, 180.0],
+            size: [10.0, 0.0],
+            corner: 0.0,
+            sides: 0,
+            turn: 0.0,
+            height: 0.0,
+        };
+        let (c_pts, c_smooth) = circle_sh.outline();
+
+        let mut sk = Sketch::default();
+        // 1. Horizontal straight line floating in front of b_persp_line (at Y = 60, Z = 40; box is Y in 80..120).
+        // Under floor-normal projection (vertical Z), this line misses the box completely!
+        // Under perspective camera from eye = [100, -100, 120], ray passes through [100, 60, 40] -> slope dz/dy = -0.5,
+        // slicing the box obliquely from (y=80, z=30) to (y=120, z=10) into exact equal 32,000 mm³ halves!
+        sk.splines.push(Spline {
+            name: "line_front".into(),
+            points: vec![[60.0, 60.0], [140.0, 60.0]],
+            z: 40.0,
+            smooth: false,
+            closed: false,
+            handles: Vec::new(),
+            shape: None,
+            plane: None,
+            project: None,
+        });
+        // 2. Straight line for oblique orthographic cut across b_ortho_line at [180, 100].
+        sk.splines.push(Spline {
+            name: "line_ortho".into(),
+            points: vec![[140.0, 60.0], [220.0, 60.0]],
+            z: 40.0,
+            smooth: false,
+            closed: false,
+            handles: Vec::new(),
+            shape: None,
+            plane: None,
+            project: None,
+        });
+        // 3. Sharp V-shaped polyline on Front plane (Y = 60, in front of b_persp_poly at [100, 180]).
+        // Perspective rays from eye = [100, 0, 20] through Y = 60 (d = 60) fan out 3x at Y = 180 (d = 180)!
+        let front_poly = SketchPlane {
+            origin: [100.0, 120.0, 20.0],
+            u: [1.0, 0.0, 0.0],
+            v: [0.0, 0.0, 1.0],
+            normal: [0.0, -1.0, 0.0],
+        };
+        sk.splines.push(Spline {
+            name: "poly_v".into(),
+            points: vec![[-15.0, -5.0], [0.0, 4.0], [15.0, -5.0]],
+            z: 0.0,
+            smooth: false,
+            closed: false,
+            handles: Vec::new(),
+            shape: None,
+            plane: Some(front_poly),
+            project: None,
+        });
+        // 4. Smooth open S-curve spline in front of b_persp_spline at [180, 180] (on vertical plane Y = 120).
+        let front_sp = SketchPlane {
+            origin: [180.0, 120.0, 20.0],
+            u: [1.0, 0.0, 0.0],
+            v: [0.0, 0.0, 1.0],
+            normal: [0.0, -1.0, 0.0],
+        };
+        sk.splines.push(Spline {
+            name: "spline_s".into(),
+            points: vec![[-16.0, -4.0], [-5.0, 5.0], [5.0, -5.0], [16.0, 4.0]],
+            z: 0.0,
+            smooth: true,
+            closed: false,
+            handles: Vec::new(),
+            shape: None,
+            plane: Some(front_sp),
+            project: None,
+        });
+        // 5. Edge-on straight line running along Y from [260, 60, 20] to [260, 140, 20].
+        sk.splines.push(Spline {
+            name: "line_edge_on".into(),
+            points: vec![[260.0, 60.0], [260.0, 140.0]],
+            z: 20.0,
+            smooth: false,
+            closed: false,
+            handles: Vec::new(),
+            shape: None,
+            plane: None,
+            project: None,
+        });
+        // 6. Closed circle on floor beneath b_closed at [260, 180] — must stay vertical even under oblique camera!
+        sk.splines.push(Spline {
+            name: "closed_circle".into(),
+            points: c_pts,
+            z: 0.0,
+            smooth: c_smooth,
+            closed: true,
+            handles: Vec::new(),
+            shape: Some(circle_sh.to_text()),
+            plane: None,
+            project: None,
+        });
+
+        let mut init_changes = vec![
+            add_box("b_persp_line", [100.0, 100.0]),
+            add_box("b_ortho_line", [180.0, 100.0]),
+            add_box("b_persp_poly", [100.0, 180.0]),
+            add_box("b_persp_spline", [180.0, 180.0]),
+            add_box("b_edge_on", [260.0, 100.0]),
+            add_box("b_closed", [260.0, 180.0]),
+        ];
+        init_changes.extend(sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sk));
+        let (c, ev) = apply(&mut model, &mut eval, "setup-cam", &init_changes);
+
+        let expected_vol = 40.0 * 40.0 * 40.0;
+
+        // A. Perspective straight line: cuts obliquely through [100, 100, 20] along plane z = 40 - 0.5*(y - 60)
+        //    (whereas without camera it completely misses the box!).
+        assert!(
+            slice_plan(&c, &ev, &[("sketch1".into(), "line_front".into())], &["b_persp_line/blk".into()], None).is_err(),
+            "without camera, floor-normal projection of line_front misses b_persp_line"
+        );
+        let cam_persp = make_cam([100.0, -100.0, 120.0], [100.0, 100.0, 20.0], false);
+        let p_pl = slice_plan(
+            &c,
+            &ev,
+            &[("sketch1".into(), "line_front".into())],
+            &["b_persp_line/blk".into()],
+            Some(cam_persp),
+        )
+        .expect("perspective camera projection cuts b_persp_line");
+        assert_eq!(p_pl.created.len(), 2);
+        let (c, ev) = apply(&mut model, &mut eval, "slice-persp-line", &p_pl.changes);
+        let mut vols_pl = Vec::new();
+        for (i, o) in &p_pl.created {
+            let p = ev.plate.placed_parts().find(|p| p.object == format!("{i}/{o}")).unwrap();
+            assert_eq!(p.mesh.open_edges(), 0, "perspective line piece watertight");
+            vols_pl.push(mesh_volume_mm3(&p.mesh));
+            // Verify cut geometry reaches exact diagonal endpoints (y=80, z=30) and (y=120, z=10):
+            let has_front_cut = p.mesh.positions.iter().any(|q| (q[1] - 80.0).abs() < 0.2 && (q[2] - 30.0).abs() < 0.2);
+            let has_back_cut = p.mesh.positions.iter().any(|q| (q[1] - 120.0).abs() < 0.2 && (q[2] - 10.0).abs() < 0.2);
+            assert!(has_front_cut && has_back_cut, "cut plane matches exact perspective plane z=40-0.5*(y-60)");
+        }
+        assert!((vols_pl[0] - 32_000.0).abs() < 150.0 && (vols_pl[1] - 32_000.0).abs() < 150.0, "exact half volumes: {vols_pl:?}");
+
+        // B. Orthographic oblique straight line: camera forward = normalize([0, 200, -100]) -> slope -0.5,
+        //    identical diagonal cut on b_ortho_line.
+        let cam_ortho = make_cam([180.0, -100.0, 120.0], [180.0, 100.0, 20.0], true);
+        let p_ol = slice_plan(
+            &c,
+            &ev,
+            &[("sketch1".into(), "line_ortho".into())],
+            &["b_ortho_line/blk".into()],
+            Some(cam_ortho),
+        )
+        .expect("orthographic camera projection cuts b_ortho_line");
+        assert_eq!(p_ol.created.len(), 2);
+        let (c, ev) = apply(&mut model, &mut eval, "slice-ortho-line", &p_ol.changes);
+        let vol_ol: f64 = p_ol.created.iter().map(|(i, o)| {
+            let p = ev.plate.placed_parts().find(|p| p.object == format!("{i}/{o}")).unwrap();
+            assert_eq!(p.mesh.open_edges(), 0, "ortho line piece watertight");
+            mesh_volume_mm3(&p.mesh)
+        }).sum();
+        assert!(((vol_ol - expected_vol) / expected_vol).abs() < 0.01, "ortho cut conserves volume: {vol_ol}");
+
+        // C. Perspective V-polyline: camera at [100, 0, 20] looking along +Y through front_poly (Y=120, d=120)
+        //    at b_persp_poly (Y=160..200, d=160..200). Peak of V is at Z = 24 at Y = 120 (dz/dy = +4/120 = 1/30),
+        //    so at front face Y=160 it must cut at Z = 20 + 4*(160/120) = 25.33 mm and at back face Y=200
+        //    at Z = 20 + 4*(200/120) = 26.67 mm (true perspective divergence, NOT flat Z=24!).
+        let cam_poly = make_cam([100.0, 0.0, 20.0], [100.0, 180.0, 20.0], false);
+        let p_poly = slice_plan(
+            &c,
+            &ev,
+            &[("sketch1".into(), "poly_v".into())],
+            &["b_persp_poly/blk".into()],
+            Some(cam_poly),
+        )
+        .expect("perspective V-polyline loft cut succeeds");
+        assert_eq!(p_poly.created.len(), 2);
+        let (c, ev) = apply(&mut model, &mut eval, "slice-persp-poly", &p_poly.changes);
+        let mut vol_poly = 0.0;
+        for (i, o) in &p_poly.created {
+            let p = ev.plate.placed_parts().find(|p| p.object == format!("{i}/{o}")).unwrap();
+            assert_eq!(p.mesh.open_edges(), 0, "perspective V-polyline piece watertight");
+            vol_poly += mesh_volume_mm3(&p.mesh);
+            let front_peak = p.mesh.positions.iter().any(|q| (q[0] - 100.0).abs() < 0.3 && (q[1] - 160.0).abs() < 0.3 && (q[2] - 25.333).abs() < 0.3);
+            let back_peak = p.mesh.positions.iter().any(|q| (q[0] - 100.0).abs() < 0.3 && (q[1] - 200.0).abs() < 0.3 && (q[2] - 26.667).abs() < 0.3);
+            assert!(front_peak && back_peak, "V-polyline cut diverges accurately with perspective rays");
+        }
+        assert!(((vol_poly - expected_vol) / expected_vol).abs() < 0.01, "V-polyline conserves volume: {vol_poly}");
+
+        // D. Perspective smooth S-curve spline: lofts smooth conical frustum cleanly watertight.
+        let cam_sp = make_cam([180.0, 0.0, 20.0], [180.0, 180.0, 20.0], false);
+        let p_sp = slice_plan(
+            &c,
+            &ev,
+            &[("sketch1".into(), "spline_s".into())],
+            &["b_persp_spline/blk".into()],
+            Some(cam_sp),
+        )
+        .expect("perspective smooth spline loft cut succeeds");
+        assert_eq!(p_sp.created.len(), 2);
+        let (c, ev) = apply(&mut model, &mut eval, "slice-persp-spline", &p_sp.changes);
+        let vol_sp: f64 = p_sp.created.iter().map(|(i, o)| {
+            let p = ev.plate.placed_parts().find(|p| p.object == format!("{i}/{o}")).unwrap();
+            assert_eq!(p.mesh.open_edges(), 0, "perspective smooth spline piece watertight");
+            mesh_volume_mm3(&p.mesh)
+        }).sum();
+        assert!(((vol_sp - expected_vol) / expected_vol).abs() < 0.01, "smooth spline conserves volume: {vol_sp}");
+
+        // E. Edge-on line (camera looking straight along the line) returns a clear error.
+        let cam_edge_on = make_cam([260.0, -40.0, 20.0], [260.0, 100.0, 20.0], false);
+        let err_edge = slice_plan(
+            &c,
+            &ev,
+            &[("sketch1".into(), "line_edge_on".into())],
+            &["b_edge_on/blk".into()],
+            Some(cam_edge_on),
+        )
+        .expect_err("edge-on cutting line refuses cleanly");
+        assert!(err_edge.contains("edge-on"), "helpful edge-on error: {err_edge}");
+
+        // F. Closed circle on floor still cuts straight vertically even when given an oblique camera!
+        let cam_oblique = make_cam([260.0, 20.0, 140.0], [260.0, 180.0, 20.0], false);
+        let p_cl = slice_plan(
+            &c,
+            &ev,
+            &[("sketch1".into(), "closed_circle".into())],
+            &["b_closed/blk".into()],
+            Some(cam_oblique),
+        )
+        .expect("closed circle cut succeeds under oblique camera");
+        assert_eq!(p_cl.created.len(), 2);
+        let (_, ev) = apply(&mut model, &mut eval, "slice-closed-oblique", &p_cl.changes);
+        let core = ev.plate.placed_parts().find(|p| p.object == format!("{}/{}", p_cl.created[0].0, p_cl.created[0].1)).unwrap();
+        assert_eq!(core.mesh.open_edges(), 0);
+        let expected_cyl = std::f64::consts::PI * 100.0 * 40.0;
+        let core_vol = mesh_volume_mm3(&core.mesh);
+        assert!(
+            (core_vol - expected_cyl).abs() / expected_cyl < 0.02,
+            "closed circle stays vertical cylinder ({expected_cyl:.1}), got {core_vol:.1}"
+        );
     }
 }

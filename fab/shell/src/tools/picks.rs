@@ -378,7 +378,8 @@ pub struct PickState {
 }
 
 /// Where the pointer rests: its ray (plate mm), plate mm per pixel at the eye and per mm of
-/// depth, the window point, and the view it rests on (camera and rect).
+/// depth, the window point, the view it rests on (camera and rect), and whether Alt is held for
+/// live edge-loop preview.
 #[derive(Clone, Copy, Debug)]
 pub struct Hover {
     pub scene: SceneHit,
@@ -387,6 +388,7 @@ pub struct Hover {
     pub pixel: [f64; 2],
     pub at: DVec2,
     pub view: (Camera, Rect),
+    pub edge_loop: bool,
 }
 
 /// What a click at the pointer would pick, in words. It speaks for the view it was asked in:
@@ -423,12 +425,12 @@ pub struct SceneHit {
 #[derive(Clone, Debug)]
 pub enum PickAction {
     /// A click: the pointer's ray (plate mm), plate mm per pixel at the eye and per mm of depth,
-    /// Shift (adds, or takes off what is picked), a double click (the body).
-    At { scene: SceneHit, from: V3, dir: V3, pixel: [f64; 2], add: bool, body: bool },
+    /// Shift (adds, or takes off what is picked), a double click (the body), and Alt (edge loop).
+    At { scene: SceneHit, from: V3, dir: V3, pixel: [f64; 2], add: bool, body: bool, edge_loop: bool },
     /// A sequential second click on an already-selected model in Select mode: enters sub-element
     /// selection (`GizmoMode::Shape`, `PickKind::Any`, `sequential: true`) and picks the sub-element
-    /// (face, edge, or vertex) under the pointer.
-    SequentialEnter { scene: SceneHit, from: V3, dir: V3, pixel: [f64; 2] },
+    /// (face, edge, edge loop when Alt is held, or vertex) under the pointer.
+    SequentialEnter { scene: SceneHit, from: V3, dir: V3, pixel: [f64; 2], edge_loop: bool },
     /// The pointer rests; None: it left.
     Hover(Option<Hover>),
     /// Press and hold: Select Other at `at`.

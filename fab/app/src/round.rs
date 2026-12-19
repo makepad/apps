@@ -47,6 +47,18 @@ fn command_name(op: Op) -> &'static str {
     }
 }
 
+fn op_label(op: Op) -> &'static str {
+    match op {
+        Op::Round => "Fillet",
+        Op::Chamfer => "Chamfer",
+        Op::Pull => "Pull",
+        Op::Hole => "Hole",
+        Op::Shell => "Shell",
+        Op::Offset => "Offset",
+        Op::Mirror => "Mirror",
+    }
+}
+
 /// The worker operation for a pick command, including one saved for Repeat Last.
 pub(super) fn operation(command: &str) -> Option<Op> {
     if command == "fillet" {
@@ -534,8 +546,13 @@ impl App {
             Err(e) => {
                 self.round_again = None;
                 if !ask.passive {
-                    fab::tools::session::with(|s| s.hint = e.clone());
-                    fab::ui::redraw(cx, &[ids!(tool_overlay)]);
+                    let label = op_label(ask.op);
+                    self.state.ui.notices.error(
+                        NoticeView::Plate,
+                        format!("{label} failed: {}", crate::modeling_failure_why(e)),
+                    );
+                    fab::tools::session::with(|s| s.hint.clear());
+                    cx.redraw_all();
                 }
                 return;
             }
@@ -553,8 +570,12 @@ impl App {
         // If chamfer was explicitly requested on a pick that does not support chamfer, surface why.
         if !ask.passive && ask.op == Op::Chamfer && eb.chamfer.is_none() {
             self.round_again = None;
-            fab::tools::session::with(|s| s.hint = "Chamfer is only supported on exact edges".into());
-            fab::ui::redraw(cx, &[ids!(tool_overlay)]);
+            self.state.ui.notices.error(
+                NoticeView::Plate,
+                "Chamfer failed: chamfer is only supported on exact edges".into(),
+            );
+            fab::tools::session::with(|s| s.hint.clear());
+            cx.redraw_all();
             return;
         }
         let instance = eb.round.object.split('/').next().unwrap_or(&eb.round.object).to_string();
@@ -634,8 +655,13 @@ impl App {
             Ok(plan) => plan.clone(),
             Err(e) => {
                 self.round_again = None;
-                fab::tools::session::with(|s| s.hint = e.clone());
-                fab::ui::redraw(cx, &[ids!(tool_overlay)]);
+                let label = op_label(op);
+                self.state.ui.notices.error(
+                    NoticeView::Plate,
+                    format!("{label} failed: {}", crate::modeling_failure_why(e)),
+                );
+                fab::tools::session::with(|s| s.hint.clear());
+                cx.redraw_all();
                 return;
             }
         };
@@ -1209,7 +1235,7 @@ impl App {
                         _ => (v - start_v).abs() < 1e-9 || (v <= 0.0 && r.plan.then.is_some()),
                     }
                 };
-                self.held = None;
+                let held_msg = self.held.take().filter(|h| h.key == *key).map(|h| h.message);
                 self.shown_ok = None;
                 let key = key.clone();
                 self.state.params.dragging = None;
@@ -1217,6 +1243,10 @@ impl App {
                 if unchanged {
                     self.state.params.pending.retain(|(k, _)| *k != key);
                     self.param_action(cx, &P::Cancel { object: object.clone() });
+                    if let Some(msg) = held_msg {
+                        self.state.ui.notices.error(NoticeView::Plate, msg);
+                        cx.redraw_all();
+                    }
                     return true;
                 }
                 let (template, abs_v, is_clear) = resolved.unwrap();
@@ -1414,13 +1444,17 @@ impl App {
             }
         } else {
             let label = if bidirectional {
-                if committed_v < 0.0 { "Chamfer" } else { "Fillet" }
+                if committed_v < 0.0 { "Chamfer".to_string() } else { "Fillet".to_string() }
             } else {
-                r.plan.label.as_str()
+                r.plan.label.clone()
             };
-            self.state.ui.notices.say(NoticeView::Plate, format!("{label} not committed: {}", model_host::reason(&done.text)));
             self.state.params.rebuilding = None;
             self.restore_committed(cx);
+            if model_host::reason(&done.text) != "cancelled" {
+                let msg = format!("{label} failed: {}", crate::modeling_failure_why(&done.text));
+                self.round_fail = Some(msg.clone());
+                self.state.ui.notices.error(NoticeView::Plate, msg);
+            }
         }
         self.round_view(cx);
     }

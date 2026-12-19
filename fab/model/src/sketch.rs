@@ -3148,6 +3148,147 @@ pub fn extrude_brep_expr(sp: &Spline, z_start: f64, height: f64) -> Option<Strin
     })
 }
 
+fn plane_same(a: Option<SketchPlane>, b: Option<SketchPlane>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(pa), Some(pb)) => {
+            let eq3 = |u: [f64; 3], v: [f64; 3], tol: f64| {
+                (u[0] - v[0]).abs() <= tol && (u[1] - v[1]).abs() <= tol && (u[2] - v[2]).abs() <= tol
+            };
+            eq3(pa.origin, pb.origin, 1e-3)
+                && eq3(pa.u, pb.u, 1e-4)
+                && eq3(pa.v, pb.v, 1e-4)
+                && eq3(pa.normal, pb.normal, 1e-4)
+        }
+        _ => false,
+    }
+}
+
+fn point_in_poly_2d(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = (poly[i][0], poly[i][1]);
+        let (xj, yj) = (poly[j][0], poly[j][1]);
+        if ((yi > p[1]) != (yj > p[1]))
+            && (p[0] < (xj - xi) * (p[1] - yi) / (yj - yi) + xi)
+        {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Group closed coplanar splines into `(outer_index, hole_indices)` regions using even-odd
+/// strict containment. Disjoint splines each become `(i, vec![])`; concentric annular inset rings
+/// become `(outer_idx, vec![inner_idx])`.
+pub fn group_coplanar_regions(splines: &[Spline]) -> Vec<(usize, Vec<usize>)> {
+    let n = splines.len();
+    if n <= 1 {
+        return (0..n).map(|i| (i, Vec::new())).collect();
+    }
+    let areas: Vec<f64> = splines
+        .iter()
+        .map(|s| if s.closed && s.points.len() >= 3 { signed_area_2d(&s.points).abs() } else { 0.0 })
+        .collect();
+    let mut parent: Vec<Option<usize>> = vec![None; n];
+    let mut depth: Vec<usize> = vec![0; n];
+    for i in 0..n {
+        if areas[i] <= 1e-6 {
+            continue;
+        }
+        let sample = splines[i].points[0];
+        let mut best_parent: Option<(usize, f64)> = None;
+        let mut count = 0usize;
+        for j in 0..n {
+            if i == j || areas[j] <= areas[i] * 1.001 {
+                continue;
+            }
+            if (splines[i].z - splines[j].z).abs() > 1e-3 || !plane_same(splines[i].plane, splines[j].plane) {
+                continue;
+            }
+            if point_in_poly_2d(sample, &splines[j].points) {
+                count += 1;
+                if best_parent.is_none_or(|(_, ba)| areas[j] < ba) {
+                    best_parent = Some((j, areas[j]));
+                }
+            }
+        }
+        depth[i] = count;
+        parent[i] = best_parent.map(|(j, _)| j);
+    }
+    let mut holes_of: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n {
+        if depth[i] % 2 == 1 {
+            if let Some(p) = parent[i] {
+                holes_of[p].push(i);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for i in 0..n {
+        if depth[i] % 2 == 0 {
+            out.push((i, std::mem::take(&mut holes_of[i])));
+        }
+    }
+    if out.is_empty() {
+        return (0..n).map(|i| (i, Vec::new())).collect();
+    }
+    out
+}
+
+/// Emit an exact B-rep Splash expression extruding closed outer spline `outer` with optional
+/// coplanar interior hole splines `holes` from local height `z_start` by positive `height` mm.
+pub fn extrude_region_brep_expr(
+    outer: &Spline,
+    holes: &[&Spline],
+    z_start: f64,
+    height: f64,
+) -> Option<String> {
+    if holes.is_empty() {
+        return extrude_brep_expr(outer, z_start, height);
+    }
+    if !outer.closed || outer.points.len() < 3 || !height.is_finite() || height <= 1e-4 {
+        return None;
+    }
+    let sketch_of = |sp: &Spline| -> Option<String> {
+        if !sp.closed || sp.points.len() < 3 {
+            return None;
+        }
+        let mut sp2 = sp.clone();
+        sp2.z = z_start;
+        let mut pts_norm = sp2.points.clone();
+        let mut h_norm = sp2.handles.clone();
+        normalize_closed_ccw(&mut pts_norm, &mut h_norm);
+        sp2.points = pts_norm;
+        sp2.handles = h_norm;
+        Some(
+            exact_outline(&sp2, 1.0, 0.0, 0.0)
+                .unwrap_or_else(|| spline_sketch_text(&sp2.points, &sp2.handles, sp2.smooth)),
+        )
+    };
+    let mut shapes = Vec::with_capacity(1 + holes.len());
+    shapes.push(sketch_of(outer)?);
+    for h in holes {
+        shapes.push(sketch_of(h)?);
+    }
+    let body = format!(
+        "m.brep.extrude({{sketch: Sketch{{shapes: [{}]}} plane: @xz height: {} at: [0, {}, 0]}})",
+        shapes.join(" "),
+        mm(height),
+        mm(z_start),
+    );
+    Some(match outer.plane {
+        Some(pl) => place_on_plane(&body, pl),
+        None => body,
+    })
+}
+
 /// Proper 2D segment-segment intersection test (`(a, b)` vs `(c, d)`), returning true when they
 /// cross or touch within `eps`.
 fn segs_touch_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], eps: f64) -> bool {
@@ -3236,14 +3377,17 @@ fn signed_area_2d(poly: &[[f64; 2]]) -> f64 {
 
 /// Build a closed 2D CCW Splash sketch expression (`Polygon{...}` or `Path{...}`) for the
 /// half-space cutter bounded by open drawing object `sp` and closed around outer rectangle
-/// `target_uv = ([tu0, tv0], [tu1, tv1])` in `sp`'s plane.
+/// `target_uv = ([tu0, tv0], [tu1, tv1])` in `sp`'s plane, emitting one Splash sketch expression
+/// per uniform scale factor in `scales` (scaled about `[0, 0]` with guaranteed identical curve
+/// count and topology across every scale — used for perspective-projected cutting lofts).
 ///
-/// Returns `(splash_sketch_expr, closed_polygon_2d)` where `closed_polygon_2d` is a dense CCW
-/// 2D polygon approximation of the exact half-space region.
-pub fn open_slice_half_space(
+/// Returns `(splash_sketch_exprs, closed_polygon_2d)` where `closed_polygon_2d` is a dense CCW
+/// 2D polygon approximation of the exact unscaled (`1.0`) half-space region.
+pub fn open_slice_half_space_scaled(
     sp: &Spline,
     target_uv: ([f64; 2], [f64; 2]),
-) -> Result<(String, Vec<[f64; 2]>), String> {
+    scales: &[f64],
+) -> Result<(Vec<String>, Vec<[f64; 2]>), String> {
     if sp.closed {
         return Err("Expected an open curve for half-space slicing.".into());
     }
@@ -3449,6 +3593,8 @@ pub fn open_slice_half_space(
         return Err("Could not construct a valid half-space from this curve.".into());
     }
 
+    let sc = |p: [f64; 2], k: f64| [p[0] * k, p[1] * k];
+
     // Pure 2-point straight line: collinear exit_start -> raw[0] -> raw[1] -> exit_end collapses
     // into one crisp straight edge on the cutting plane (zero extra seam vertices).
     if arc_exact.is_none() && raw.len() == 2 {
@@ -3461,34 +3607,69 @@ pub fn open_slice_half_space(
             quad.push(exit_start);
             quad.push(exit_end);
             quad.extend_from_slice(&corners_ccw);
-            return Ok((format!("Polygon{{points: [{}]}}", pts(&quad)), poly));
+            let exprs = scales
+                .iter()
+                .map(|&k| {
+                    let qk: Vec<[f64; 2]> = quad.iter().map(|&p| sc(p, k)).collect();
+                    format!("Polygon{{points: [{}]}}", pts(&qk))
+                })
+                .collect();
+            return Ok((exprs, poly));
         }
     }
 
-    let mut segs: Vec<String> = Vec::new();
-    let start_pt = if let Some((p0, pm, p1, _, _, _)) = arc_exact {
-        segs.push(format!(
-            "ArcTo{{through: [{}, {}] to: [{}, {}]}}",
-            mm4(pm[0]), mm4(pm[1]), mm4(p1[0]), mm4(p1[1])
+    let base_start_pt = arc_exact.as_ref().map_or(raw[0], |(p0, _, _, _, _, _)| *p0);
+    let has_end_ext = (exit_end[0] - p_end[0]).hypot(exit_end[1] - p_end[1]) > 1e-3;
+    let has_start_ext = (exit_start[0] - base_start_pt[0]).hypot(exit_start[1] - base_start_pt[1]) > 1e-3;
+    let custom = has_custom_handles(&handles, sp.smooth);
+
+    let mut exprs = Vec::with_capacity(scales.len());
+    for &k in scales {
+        let mut segs: Vec<String> = Vec::new();
+        let start_pt = if let Some((p0, pm, p1, _, _, _)) = &arc_exact {
+            let pmk = sc(*pm, k);
+            let p1k = sc(*p1, k);
+            segs.push(format!(
+                "ArcTo{{through: [{}, {}] to: [{}, {}]}}",
+                mm4(pmk[0]), mm4(pmk[1]), mm4(p1k[0]), mm4(p1k[1])
+            ));
+            sc(*p0, k)
+        } else {
+            let raw_k: Vec<[f64; 2]> = raw.iter().map(|&p| sc(p, k)).collect();
+            push_open_curve_segs(&mut segs, &raw_k, &handles, sp.smooth, custom, false);
+            raw_k[0]
+        };
+        if has_end_ext {
+            let ek = sc(exit_end, k);
+            segs.push(format!("LineTo{{to: [{}, {}]}}", mm4(ek[0]), mm4(ek[1])));
+        }
+        for &c in &corners_ccw {
+            let ck = sc(c, k);
+            segs.push(format!("LineTo{{to: [{}, {}]}}", mm4(ck[0]), mm4(ck[1])));
+        }
+        let sk = sc(exit_start, k);
+        segs.push(format!("LineTo{{to: [{}, {}]}}", mm4(sk[0]), mm4(sk[1])));
+        if has_start_ext {
+            segs.push(format!("LineTo{{to: [{}, {}]}}", mm4(start_pt[0]), mm4(start_pt[1])));
+        }
+        exprs.push(format!(
+            "Path{{from: [{}, {}] segs: [{}]}}",
+            mm4(start_pt[0]), mm4(start_pt[1]), segs.join(" ")
         ));
-        p0
-    } else {
-        let custom = has_custom_handles(&handles, sp.smooth);
-        push_open_curve_segs(&mut segs, &raw, &handles, sp.smooth, custom, false);
-        raw[0]
-    };
-    if (exit_end[0] - p_end[0]).hypot(exit_end[1] - p_end[1]) > 1e-3 {
-        segs.push(format!("LineTo{{to: [{}, {}]}}", mm4(exit_end[0]), mm4(exit_end[1])));
     }
-    for &c in &corners_ccw {
-        segs.push(format!("LineTo{{to: [{}, {}]}}", mm4(c[0]), mm4(c[1])));
-    }
-    segs.push(format!("LineTo{{to: [{}, {}]}}", mm4(exit_start[0]), mm4(exit_start[1])));
-    if (exit_start[0] - start_pt[0]).hypot(exit_start[1] - start_pt[1]) > 1e-3 {
-        segs.push(format!("LineTo{{to: [{}, {}]}}", mm4(start_pt[0]), mm4(start_pt[1])));
-    }
-    let expr = format!("Path{{from: [{}, {}] segs: [{}]}}", mm4(start_pt[0]), mm4(start_pt[1]), segs.join(" "));
-    Ok((expr, poly))
+    Ok((exprs, poly))
+}
+
+/// `target_uv = ([tu0, tv0], [tu1, tv1])` in `sp`'s plane.
+///
+/// Returns `(splash_sketch_expr, closed_polygon_2d)` where `closed_polygon_2d` is a dense CCW
+/// 2D polygon approximation of the exact half-space region.
+pub fn open_slice_half_space(
+    sp: &Spline,
+    target_uv: ([f64; 2], [f64; 2]),
+) -> Result<(String, Vec<[f64; 2]>), String> {
+    let (mut exprs, poly) = open_slice_half_space_scaled(sp, target_uv, &[1.0])?;
+    Ok((exprs.pop().unwrap(), poly))
 }
 
 /// Build a closed 2D CCW Splash sketch expression (or `None` sketch with `Some(text_expr)` for

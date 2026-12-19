@@ -1370,6 +1370,49 @@ script_mod! {
         }
         draw_pill: mod.draw.FabFloatBg{}
         draw_mask +: {
+            color: uniform(fab.color_toolbar)
+            pixel: fn() { return vec4(self.color.xyz * self.color.w, self.color.w) }
+        }
+    }
+
+    // Classic full-width flat tab toolbar for all non-3D editors: solid toolbar ground, subtle
+    // foot line, no outer margin or floating pill chrome.
+    mod.widgets.FabEditorBar = mod.widgets.FabToolScroll{
+        mask: true
+        segmented: false
+        width: Fill height: #(crate::ui::area_notch::TOOLBAR_H)
+        flow: Right align: Align{y: 0.5} spacing: 6
+        show_bg: true
+        draw_bg +: {
+            color: uniform(fab.color_toolbar)
+            line: uniform(0.15)
+            pixel: fn() {
+                let foot = step(self.rect_size.y - 1.0, self.pos.y * self.rect_size.y) * self.line
+                let g = self.color
+                return vec4(g.xyz * g.w * (1.0 - foot), g.w + foot * (1.0 - g.w))
+            }
+        }
+        padding: Inset{left: #(crate::ui::area_notch::TOOLBAR_SLOT) right: #(crate::ui::area_notch::TOOLBAR_END)}
+        rule := mod.widgets.FabVRule{}
+    }
+
+    // Segmented floating tab toolbar for 3D views: wraps each contiguous group of controls in its
+    // own rounded floating pill (`FabFloatBg`) with no connecting empty bar across flexible gaps,
+    // automatically merging into one scrollable bar when narrow.
+    mod.widgets.FabFloatingEditorBar = mod.widgets.FabToolScroll{
+        mask: true
+        segmented: true
+        width: Fill height: #(crate::ui::area_notch::TOOLBAR_FLOAT_BAR_H)
+        margin: Inset{
+            left: #(crate::ui::area_notch::TOOLBAR_FLOAT_MARGIN_X)
+            right: #(crate::ui::area_notch::TOOLBAR_FLOAT_MARGIN_X)
+            top: #(crate::ui::area_notch::TOOLBAR_FLOAT_MARGIN_TOP)
+            bottom: #(crate::ui::area_notch::TOOLBAR_FLOAT_MARGIN_BOTTOM)
+        }
+        flow: Right align: Align{y: 0.5} spacing: 6
+        show_bg: false
+        padding: Inset{left: #(crate::ui::area_notch::TOOLBAR_SLOT) right: #(crate::ui::area_notch::TOOLBAR_END)}
+        draw_mask +: {
             color: uniform(fab.color_float)
             border_color: uniform(fab.color_float_border)
             radius: uniform(fab.radius_lg)
@@ -1386,24 +1429,6 @@ script_mod! {
                 return sdf.result
             }
         }
-    }
-
-    // Segmented floating tab toolbar at the top of every docked editor: wraps each contiguous
-    // group of controls in its own rounded floating pill (`FabFloatBg`) with no connecting empty
-    // bar across flexible gaps, automatically merging into one scrollable bar when narrow.
-    mod.widgets.FabEditorBar = mod.widgets.FabToolScroll{
-        mask: true
-        segmented: true
-        width: Fill height: #(crate::ui::area_notch::TOOLBAR_BAR_H)
-        margin: Inset{
-            left: #(crate::ui::area_notch::TOOLBAR_MARGIN_X)
-            right: #(crate::ui::area_notch::TOOLBAR_MARGIN_X)
-            top: #(crate::ui::area_notch::TOOLBAR_MARGIN_TOP)
-            bottom: #(crate::ui::area_notch::TOOLBAR_MARGIN_BOTTOM)
-        }
-        flow: Right align: Align{y: 0.5} spacing: 6
-        show_bg: false
-        padding: Inset{left: #(crate::ui::area_notch::TOOLBAR_SLOT) right: #(crate::ui::area_notch::TOOLBAR_END)}
         // a rule after the selector: hidden automatically when the selector sits alone in its pill
         rule := mod.widgets.FabVRule{}
     }
@@ -1412,7 +1437,7 @@ script_mod! {
     // keeps horizontal scroll without duplicating outer margins or drop shadow.
     mod.widgets.FabCardBar = mod.widgets.FabToolScroll{
         mask: false
-        width: Fill height: #(crate::ui::area_notch::TOOLBAR_BAR_H)
+        width: Fill height: #(crate::ui::area_notch::TOOLBAR_FLOAT_BAR_H)
         flow: Right align: Align{y: 0.5} spacing: 4
         show_bg: false
         padding: Inset{left: 2 right: 2}
@@ -2862,6 +2887,11 @@ pub struct FabToolScroll {
 }
 
 impl FabToolScroll {
+    /// True when this toolbar renders floating segmented pills.
+    pub fn is_segmented(&self) -> bool {
+        self.segmented
+    }
+
     /// Current screen-space rectangles of the floating toolbar pills.
     pub fn pill_rects(&self, cx: &Cx) -> Vec<Rect> {
         let bar = self.view.area().rect(cx);
@@ -3052,8 +3082,10 @@ impl Widget for FabToolScroll {
                 (rect.pos.x + rect.size.x - pad.right, pad.right, (rect.size.x - pad.right).max(0.0)),
             ] {
                 if w > 0.0 {
-                    self.draw_mask.set_dyn_instance(cx.cx, live_id!(bar_offset_x), &[off_x as f32]);
-                    self.draw_mask.set_dyn_instance(cx.cx, live_id!(bar_width), &[rect.size.x as f32]);
+                    if self.segmented {
+                        self.draw_mask.set_dyn_instance(cx.cx, live_id!(bar_offset_x), &[off_x as f32]);
+                        self.draw_mask.set_dyn_instance(cx.cx, live_id!(bar_width), &[rect.size.x as f32]);
+                    }
                     self.draw_mask.draw_abs(cx, Rect { pos: dvec2(x, rect.pos.y), size: dvec2(w, h) });
                 }
             }

@@ -312,6 +312,51 @@ impl Camera {
     }
 }
 
+/// Active viewport camera snapshot (plate millimetres) used to project open cutting lines through
+/// 3D objects along the user's line of sight.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SliceCamera {
+    /// Camera eye position in plate millimetres.
+    pub eye_mm: [f64; 3],
+    /// Unit camera right vector (`+U` on screen).
+    pub right: [f64; 3],
+    /// Unit camera true-up vector (`+V` on screen).
+    pub up: [f64; 3],
+    /// Unit camera forward vector (from eye into the scene).
+    pub forward: [f64; 3],
+    /// True when the viewport is in orthographic projection; false for perspective.
+    pub ortho: bool,
+}
+
+impl SliceCamera {
+    pub fn from_camera(cam: &Camera) -> Option<Self> {
+        let unit = |v: Vec3f| -> Option<[f64; 3]> {
+            let (x, y, z) = (v.x as f64, v.y as f64, v.z as f64);
+            let l = (x * x + y * y + z * z).sqrt();
+            (l.is_finite() && l > 1e-6).then(|| [x / l, y / l, z / l])
+        };
+        let forward = unit(cam.forward())?;
+        let right = unit(cam.right())?;
+        let up = unit(cam.true_up())?;
+        let eye_mm = [
+            cam.eye.x as f64 * 1000.0,
+            cam.eye.y as f64 * 1000.0,
+            cam.eye.z as f64 * 1000.0,
+        ];
+        if !eye_mm.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        Some(Self { eye_mm, right, up, forward, ortho: cam.ortho })
+    }
+
+    /// Signed distance (mm) of plate-space point `p` in front of the camera eye along `forward`.
+    pub fn depth_mm(&self, p: [f64; 3]) -> f64 {
+        (p[0] - self.eye_mm[0]) * self.forward[0]
+            + (p[1] - self.eye_mm[1]) * self.forward[1]
+            + (p[2] - self.eye_mm[2]) * self.forward[2]
+    }
+}
+
 /// Projection helper for anything drawn in the 2D pass over a viewport
 /// (measurement labels, section handles, gizmos). Built by the viewport once
 /// per frame from its camera and rect.
@@ -1946,6 +1991,15 @@ pub enum NoticeView {
     Scope,
 }
 
+/// Visual severity of a view notice in the status bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NoticeSeverity {
+    #[default]
+    Info,
+    Warning,
+    Error,
+}
+
 /// A refusal, a problem, or a step for the person to take in a view.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Notice {
@@ -1953,6 +2007,8 @@ pub struct Notice {
     pub text: String,
     /// A standing problem stays until its source replaces or clears it.
     pub standing: bool,
+    /// Visual severity (`Info` = dim, `Warning` = amber, `Error` = red).
+    pub severity: NoticeSeverity,
     /// Wall-clock time when the view said this. A press only clears an earlier passing notice.
     pub at: f64,
 }
@@ -1967,21 +2023,38 @@ pub struct Notices {
 
 impl Notices {
     pub fn say(&mut self, view: NoticeView, text: String) {
-        self.set(view, text, false);
+        self.set(view, text, false, NoticeSeverity::Info);
+    }
+
+    pub fn warn(&mut self, view: NoticeView, text: String) {
+        self.set(view, text, false, NoticeSeverity::Warning);
+    }
+
+    pub fn error(&mut self, view: NoticeView, text: String) {
+        self.set(view, text, false, NoticeSeverity::Error);
     }
 
     pub fn stand(&mut self, view: NoticeView, text: String) {
-        self.set(view, text, true);
+        self.set(view, text, true, NoticeSeverity::Warning);
     }
 
-    fn set(&mut self, view: NoticeView, text: String, standing: bool) {
+    pub fn stand_error(&mut self, view: NoticeView, text: String) {
+        self.set(view, text, true, NoticeSeverity::Error);
+    }
+
+    fn set(&mut self, view: NoticeView, text: String, standing: bool, severity: NoticeSeverity) {
         if text.is_empty() {
             self.clear(view);
             return;
         }
-        let notice = Notice { view, text, standing, at: Cx::time_now() };
+        let notice = Notice { view, text, standing, severity, at: Cx::time_now() };
         if let Some(old) = self.list.iter_mut().find(|n| n.view == view) {
-            if *old == notice || (standing && old.standing && old.text == notice.text) {
+            if *old == notice
+                || (standing
+                    && old.standing
+                    && old.severity == notice.severity
+                    && old.text == notice.text)
+            {
                 return;
             }
             *old = notice;
@@ -3291,8 +3364,9 @@ pub enum PartAction {
     SketchSweep { profile: (String, String), path: (String, String) },
     /// Slice one or more 3D target objects (`targets` = `inst/obj`) with one or more 2D drawing
     /// objects (`splines` = `(sketch_instance, spline_name)`), replacing each cut target with its
-    /// separate resulting pieces in one atomic undo step.
-    SketchSlice { splines: Vec<(String, String)>, targets: Vec<String> },
+    /// separate resulting pieces in one atomic undo step. Open cutting lines project through the
+    /// target using `camera` when present.
+    SketchSlice { splines: Vec<(String, String)>, targets: Vec<String>, camera: Option<SliceCamera> },
     /// Extrude a closed spline drawn on a 3D object's surface (`target`) by signed `height` mm:
     /// positive height unions (`Combine`) with `target`, negative height subtracts (`Subtract`)
     /// from `target`, producing one exact B-rep composed solid (`// Fab merge:`) in one undo step.
@@ -7233,7 +7307,7 @@ impl AppState {
                     path: path.clone(),
                     error: error.clone(),
                 };
-                self.ui.notices.stand(NoticeView::Plate, format!("Failed: {error}"));
+                self.ui.notices.stand_error(NoticeView::Plate, format!("Failed: {error}"));
                 true
             }
             SelectOnly(id) => {
@@ -7580,6 +7654,11 @@ impl AppState {
             Notice { view, text } => {
                 let revision = self.ui.notices.revision;
                 self.ui.notices.say(*view, text.clone());
+                self.ui.notices.revision != revision
+            }
+            NoticeError { view, text } => {
+                let revision = self.ui.notices.revision;
+                self.ui.notices.error(*view, text.clone());
                 self.ui.notices.revision != revision
             }
             ClearPassingNotice { view, before } => {
@@ -8210,6 +8289,7 @@ pub enum ShellAction {
     // ---- ui chrome ----
     SetWorkspace(Workspace),
     Notice { view: NoticeView, text: String },
+    NoticeError { view: NoticeView, text: String },
     ClearPassingNotice { view: NoticeView, before: f64 },
     ToggleCommandPalette,
     /// Bring the Plates panel forward (File > Browse Plates…).

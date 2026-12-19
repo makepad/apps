@@ -1872,7 +1872,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
                             pt, pos, d_now.base_points.clone(), d_now.plane, d_now.z, mods.shift,
                         ));
                     }
-                    cx.action(ShellAction::Notice {
+                    cx.action(ShellAction::NoticeError {
                         view: NoticeView::Plate,
                         text: "Pick a non-collinear third point to complete the footprint".into(),
                     });
@@ -1891,7 +1891,7 @@ pub fn handle(cx: &mut Cx, input: &ViewportInput, state: &AppState, pane: PaneId
             }
 
             let Some((at, z, plane, on_surface, snapped, focus_element)) = pick_target(state, input.rect, pos, input.hit, pane, snap) else {
-                cx.action(ShellAction::Notice {
+                cx.action(ShellAction::NoticeError {
                     view: NoticeView::Plate,
                     text: format!("{}: click on the active plane or a part surface", kind.label()),
                 });

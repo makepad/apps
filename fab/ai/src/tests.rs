@@ -1828,7 +1828,7 @@ fn viewport_step_points_rows_and_marker_moves() {
     let source = format!("{PRELUDE}{CUT_SECTION}let eased = m.brep.fillet(body, 3mm, {{edges: m.edge(body.side(section.front), body.side(section.right))}})\nlet shelled = m.brep.shell(eased, 2mm, {{open: body.top}})\nobject(shelled)\n");
     tool_ok(&mut s, "script", &[("request_id", "cut"), ("expected", &h), ("script", "cut.cad.splash"), ("source", &source)]);
     let hit = ViewHit { object: "cut/shelled".into(), on: "cut/eased".into(), at: [20., 30., -10.], normal: [0., 1., 0.], dir: [0., -1., 0.], depth: 100., pixel: 0.1 };
-    let point = |gesture| ViewPick::Point { hit: Some(hit.clone()), gesture, kind: "any".into() };
+    let point = |gesture| ViewPick::Point { hit: Some(hit.clone()), gesture, kind: "any".into(), edge_loop: false };
     let click = s.view_pick(point(Gesture::Click { add: false }));
     assert!(click.ok, "installed step hit should resolve: {}", click.text);
     let pick = &s.picks.list[0];
@@ -4350,6 +4350,7 @@ fn vertex_pick_bevel_and_reedit_flow() {
         hit: Some(hit),
         kind: "vertex".into(),
         gesture: crate::picks::Gesture::Click { add: false },
+        edge_loop: false,
     });
     assert!(r.ok, "re-selecting beveled corner in vertex mode failed: {}", r.text);
     assert_eq!(s.picks.list.len(), 1);
@@ -4654,28 +4655,28 @@ fn any_pick_resolves_vertex_edge_and_face() {
     };
 
     // 1. Hover + click near corner [10, 10, 10] resolves Vertex with snapped vertex_at.
-    let hv = s.view_pick(ViewPick::Point { hit: Some(hit_at([9.6, 10.0, 9.6])), kind: "any".into(), gesture: Gesture::Hover });
+    let hv = s.view_pick(ViewPick::Point { hit: Some(hit_at([9.6, 10.0, 9.6])), kind: "any".into(), gesture: Gesture::Hover, edge_loop: false });
     assert!(hv.ok && hv.text.contains("kind: \"vertex\"") && hv.text.contains("vertex_at"), "expected vertex hover: {}", hv.text);
     assert!(s.picks.last_hover_surface.is_none(), "vertex hover must not carry face surface");
-    let cv = s.view_pick(ViewPick::Point { hit: Some(hit_at([9.6, 10.0, 9.6])), kind: "any".into(), gesture: Gesture::Click { add: false } });
+    let cv = s.view_pick(ViewPick::Point { hit: Some(hit_at([9.6, 10.0, 9.6])), kind: "any".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
     assert!(cv.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Vertex, "expected vertex pick: {}", cv.text);
     assert!(s.picks.list[0].surface.is_none(), "vertex pick must not carry face surface");
 
     // 2. Hover + click along top-front edge midpoint [0, 10, 10] resolves Edge.
-    let he = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "any".into(), gesture: Gesture::Hover });
+    let he = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "any".into(), gesture: Gesture::Hover, edge_loop: false });
     assert!(he.ok && he.text.contains("kind: \"edge\""), "expected edge hover: {}", he.text);
     assert!(s.picks.last_hover_surface.is_none(), "edge hover must not carry face surface");
-    let ce = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "any".into(), gesture: Gesture::Click { add: false } });
+    let ce = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "any".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
     assert!(ce.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Edge, "expected edge pick: {}", ce.text);
     assert!(s.picks.list[0].surface.is_none(), "edge pick must not carry face surface");
 
     // 3. Hover + click on top face interior [0, 10, 0] resolves Face with surface triangles.
-    let hf = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "any".into(), gesture: Gesture::Hover });
+    let hf = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "any".into(), gesture: Gesture::Hover, edge_loop: false });
     assert!(hf.ok && hf.text.contains("kind: \"face\""), "expected face hover: {}", hf.text);
     let hover_surf = s.picks.last_hover_surface.clone().expect("face hover must populate last_hover_surface");
     assert!(hover_surf.indices.len() >= 6 && hover_surf.indices.len() % 3 == 0, "top face hover surface has triangles");
     assert!(hover_surf.positions.iter().all(|p| (p[1] - 10.0).abs() < 1e-4), "top face hover surface vertices lie on y=10: {:?}", hover_surf.positions);
-    let cf = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "any".into(), gesture: Gesture::Click { add: false } });
+    let cf = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "any".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
     assert!(cf.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Face, "expected face pick: {}", cf.text);
     let pick_surf = s.picks.list[0].surface.as_ref().expect("selected face must populate Pick.surface");
     assert_eq!(pick_surf.indices.len(), hover_surf.indices.len());
@@ -4694,7 +4695,7 @@ fn any_pick_resolves_vertex_edge_and_face() {
         depth: 100.0,
         pixel: 0.1,
     };
-    let e1 = s.view_pick(ViewPick::Point { hit: Some(hit_oblique_e1), kind: "any".into(), gesture: Gesture::Click { add: false } });
+    let e1 = s.view_pick(ViewPick::Point { hit: Some(hit_oblique_e1), kind: "any".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
     assert!(e1.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Edge, "oblique grazing click near sharp edge must pick Edge, not Face: {}", e1.text);
 
     let hit_e2 = ViewHit {
@@ -4706,17 +4707,17 @@ fn any_pick_resolves_vertex_edge_and_face() {
         depth: 100.0,
         pixel: 0.1,
     };
-    let e2 = s.view_pick(ViewPick::Point { hit: Some(hit_e2), kind: "any".into(), gesture: Gesture::Click { add: true } });
+    let e2 = s.view_pick(ViewPick::Point { hit: Some(hit_e2), kind: "any".into(), gesture: Gesture::Click { add: true }, edge_loop: false });
     assert!(e2.ok && s.picks.list.len() == 2 && s.picks.list.iter().all(|p| p.kind == Kind::Edge), "Shift-add must accumulate multiple edges: {}", e2.text);
     let eb = s.edge_bevel_plan(&[]).expect("multi-edge bevel plan succeeds");
     assert_eq!(eb.round.picks.len(), 2);
 
     // 5. Feature hover + click on an exact solid populate surface triangles (while retaining outline fallback).
-    let hfeat = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "feature".into(), gesture: Gesture::Hover });
+    let hfeat = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "feature".into(), gesture: Gesture::Hover, edge_loop: false });
     assert!(hfeat.ok && hfeat.text.contains("kind: \"feature\""), "expected feature hover: {}", hfeat.text);
     let feat_hover_surf = s.picks.last_hover_surface.clone().expect("feature hover must populate last_hover_surface");
     assert!(feat_hover_surf.indices.len() >= 6 && feat_hover_surf.indices.len() % 3 == 0);
-    let cfeat = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "feature".into(), gesture: Gesture::Click { add: false } });
+    let cfeat = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "feature".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
     assert!(cfeat.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Feature, "expected feature pick: {}", cfeat.text);
     assert!(s.picks.list[0].surface.is_some(), "selected feature must populate Pick.surface");
     assert!(!s.picks.list[0].outline.is_empty(), "selected feature retains outline fallback");
@@ -4751,32 +4752,245 @@ fn combined_pick_filters_resolve_requested_subsets() {
     };
 
     // 1. vertex+edge picks Vertex at corner, Edge on edge, and ignores face interior.
-    let v = s.view_pick(ViewPick::Point { hit: Some(hit_at([9.6, 10.0, 9.6])), kind: "vertex+edge".into(), gesture: Gesture::Click { add: false } });
+    let v = s.view_pick(ViewPick::Point { hit: Some(hit_at([9.6, 10.0, 9.6])), kind: "vertex+edge".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
     assert!(v.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Vertex, "vertex+edge corner: {}", v.text);
-    let e = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "vertex+edge".into(), gesture: Gesture::Click { add: false } });
+    let e = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "vertex+edge".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
     assert!(e.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Edge, "vertex+edge edge: {}", e.text);
-    let f_miss = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "vertex+edge".into(), gesture: Gesture::Click { add: false } });
+    let f_miss = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "vertex+edge".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
     assert!(!f_miss.ok, "vertex+edge must not pick face interior: {}", f_miss.text);
 
     // 2. edge+face skips Vertex at corner (picks Edge instead), picks Edge on edge, and picks Face in interior.
-    let c_ef = s.view_pick(ViewPick::Point { hit: Some(hit_at([9.6, 10.0, 9.6])), kind: "edge+face".into(), gesture: Gesture::Click { add: false } });
+    let c_ef = s.view_pick(ViewPick::Point { hit: Some(hit_at([9.6, 10.0, 9.6])), kind: "edge+face".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
     assert!(c_ef.ok && s.picks.list.len() == 1 && s.picks.list[0].kind != Kind::Vertex, "edge+face must not pick vertex: {}", c_ef.text);
-    let e_ef = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "edge+face".into(), gesture: Gesture::Click { add: false } });
+    let e_ef = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "edge+face".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
     assert!(e_ef.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Edge, "edge+face edge: {}", e_ef.text);
-    let f_ef = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "edge+face".into(), gesture: Gesture::Click { add: false } });
+    let f_ef = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "edge+face".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
     assert!(f_ef.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Face, "edge+face interior: {}", f_ef.text);
 
     // 3. vertex+face picks Vertex at corner and Face along an edge midpoint (never Edge).
-    let v_vf = s.view_pick(ViewPick::Point { hit: Some(hit_at([9.6, 10.0, 9.6])), kind: "vertex+face".into(), gesture: Gesture::Click { add: false } });
+    let v_vf = s.view_pick(ViewPick::Point { hit: Some(hit_at([9.6, 10.0, 9.6])), kind: "vertex+face".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
     assert!(v_vf.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Vertex, "vertex+face corner: {}", v_vf.text);
-    let m_vf = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "vertex+face".into(), gesture: Gesture::Click { add: false } });
+    let m_vf = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "vertex+face".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
     assert!(m_vf.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Face, "vertex+face ignores edges and picks face: {}", m_vf.text);
 
     // 4. edge+body picks Edge near edge and falls back to Body on face interior.
-    let e_eb = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "edge+body".into(), gesture: Gesture::Click { add: false } });
+    let e_eb = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "edge+body".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
     assert!(e_eb.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Edge, "edge+body edge: {}", e_eb.text);
-    let b_eb = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "edge+body".into(), gesture: Gesture::Click { add: false } });
+    let b_eb = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "edge+body".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
     assert!(b_eb.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Body, "edge+body interior falls back to body: {}", b_eb.text);
+}
+
+#[test]
+fn alt_edge_loop_hover_and_selection_on_box_bevel_and_rounded_perimeters() {
+    use crate::picks::{Gesture, Kind, ViewHit, ViewPick};
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+    s.rebuild().unwrap();
+    let h = head(&s);
+
+    // 1. Plain box: Alt-hover previews the 4-edge face-boundary loop on whichever side of the
+    //    edge the cursor rests (top vs front), Alt-click selects all 4 edges with clicked edge
+    //    last, and Shift+Alt-click adds/toggles loops cleanly.
+    let box_src = format!(
+        "{PRELUDE}\
+let b = m.brep.box({{size: [20mm 20mm 20mm] at: [0, 0, 0]}})\n\
+object(b)\n"
+    );
+    tool_ok(&mut s, "script", &[("request_id", "box"), ("expected", &h), ("script", "loopbox.cad.splash"), ("source", &box_src)]);
+    let obj_id = s
+        .last
+        .as_ref()
+        .unwrap()
+        .plate
+        .parts
+        .iter()
+        .find(|p| p.object.starts_with("loopbox/"))
+        .map(|p| p.object.clone())
+        .unwrap();
+    let hit_on = |at: [f64; 3], normal: [f64; 3], dir: [f64; 3]| ViewHit {
+        object: obj_id.clone(),
+        on: obj_id.clone(),
+        at,
+        normal,
+        dir,
+        depth: 100.0,
+        pixel: 0.2,
+    };
+
+    // Single-edge hover without Alt has 1 polyline in outline.
+    let h_single = s.view_pick(ViewPick::Point {
+        hit: Some(hit_on([0.0, 10.0, 9.7], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0])),
+        kind: "edge".into(),
+        gesture: Gesture::Hover,
+        edge_loop: false,
+    });
+    assert!(h_single.ok, "single edge hover failed: {}", h_single.text);
+    let v_single = makepad_script::syntax::parse_value(&h_single.text).unwrap();
+    assert_eq!(v_single.field("outline").unwrap().value.items().unwrap().len(), 1, "non-Alt hover previews 1 edge");
+    assert!(s.picks.list.is_empty(), "hover must not mutate picks");
+
+    // Alt-hover on top side of top-front edge previews all 4 top edges.
+    let h_top_loop = s.view_pick(ViewPick::Point {
+        hit: Some(hit_on([0.0, 10.0, 9.7], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0])),
+        kind: "any".into(),
+        gesture: Gesture::Hover,
+        edge_loop: true,
+    });
+    assert!(h_top_loop.ok, "Alt top loop hover failed: {}", h_top_loop.text);
+    let v_top = makepad_script::syntax::parse_value(&h_top_loop.text).unwrap();
+    assert_eq!(v_top.field("outline").unwrap().value.items().unwrap().len(), 4, "Alt-hover on top-front edge previews all 4 top loop edges: {}", h_top_loop.text);
+    assert!(h_top_loop.text.contains("loop (4 edges)"), "Alt-hover reports loop count: {}", h_top_loop.text);
+    assert!(s.picks.list.is_empty(), "Alt-hover must not mutate picks");
+
+    // Alt-hover on front side of the SAME top-front edge previews the 4 front-face edges.
+    let h_front_loop = s.view_pick(ViewPick::Point {
+        hit: Some(hit_on([0.0, 9.7, 10.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0])),
+        kind: "any".into(),
+        gesture: Gesture::Hover,
+        edge_loop: true,
+    });
+    assert!(h_front_loop.ok, "Alt front loop hover failed: {}", h_front_loop.text);
+    let v_front = makepad_script::syntax::parse_value(&h_front_loop.text).unwrap();
+    let front_lines = v_front.field("outline").unwrap().value.items().unwrap();
+    assert_eq!(front_lines.len(), 4, "Alt-hover from front face previews all 4 front loop edges");
+    // Verify the front loop includes points at y = -10 (bottom-front edge), distinguishing it from top loop!
+    assert!(h_front_loop.text.contains("-10"), "front loop must reach bottom-front edge (y=-10): {}", h_front_loop.text);
+
+    // Alt-click on top side selects all 4 top edges, with clicked top-front edge last.
+    let c_top = s.view_pick(ViewPick::Point {
+        hit: Some(hit_on([0.0, 10.0, 9.7], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0])),
+        kind: "any".into(),
+        gesture: Gesture::Click { add: false },
+        edge_loop: true,
+    });
+    assert!(c_top.ok && s.picks.list.len() == 4, "Alt-click must select 4 top edges: {}", c_top.text);
+    assert!(s.picks.list.iter().all(|p| p.kind == Kind::Edge && p.selector.as_deref().is_some_and(|sel| sel.contains("b.top"))));
+    assert!(
+        s.picks.list.last().unwrap().selector.as_deref().is_some_and(|sel| sel.contains("b.front") && sel.contains("b.top")),
+        "clicked seed edge must be placed last for bevel handle anchoring: {:?}",
+        s.picks.list.iter().map(|p| &p.selector).collect::<Vec<_>>()
+    );
+    let eb = s.edge_bevel_plan(&[]).expect("edge_bevel_plan succeeds on Alt-selected 4-edge loop");
+    assert_eq!(eb.round.picks.len(), 4);
+
+    // Shift+Alt-click on bottom loop adds all 4 bottom edges (8 total).
+    let c_bot_add = s.view_pick(ViewPick::Point {
+        hit: Some(hit_on([0.0, -10.0, 9.7], [0.0, -1.0, 0.0], [0.0, 1.0, 0.0])),
+        kind: "edge".into(),
+        gesture: Gesture::Click { add: true },
+        edge_loop: true,
+    });
+    assert!(c_bot_add.ok && s.picks.list.len() == 8, "Shift+Alt-click adds 4 bottom edges (8 total): {}", c_bot_add.text);
+
+    // Shift+Alt-click on top loop again toggles all 4 top edges off (4 bottom edges remain).
+    let c_top_off = s.view_pick(ViewPick::Point {
+        hit: Some(hit_on([0.0, 10.0, 9.7], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0])),
+        kind: "edge".into(),
+        gesture: Gesture::Click { add: true },
+        edge_loop: true,
+    });
+    assert!(c_top_off.ok && s.picks.list.len() == 4, "Shift+Alt-click on already-selected loop toggles it off: {}", c_top_off.text);
+    assert!(s.picks.list.iter().all(|p| p.selector.as_deref().is_some_and(|sel| sel.contains("b.bottom"))));
+
+    // Ray JSON `fab.select` path (`loop: true`) matches ViewPick::Point behavior.
+    let ev = s.last.as_ref().unwrap();
+    let idx = ev.plate.parts.iter().position(|p| p.object == obj_id).unwrap();
+    let m2p = ev.model_to_plate[idx];
+    let to_plate = |p: [f64; 3]| -> [f64; 3] {
+        std::array::from_fn(|r| m2p[r][0] * p[0] + m2p[r][1] * p[1] + m2p[r][2] * p[2] + m2p[r][3])
+    };
+    let top_front_plate = to_plate([0.0, 10.0, 9.7]);
+    let above_plate = to_plate([0.0, 60.0, 9.7]);
+    let ray_dir = [
+        top_front_plate[0] - above_plate[0],
+        top_front_plate[1] - above_plate[1],
+        top_front_plate[2] - above_plate[2],
+    ];
+    let ray_hover_json = format!(
+        r#"{{"ray":{{"from":[{},{},{}],"dir":[{},{},{}]}},"pixel":[0.2,0.0],"kind":"any","hover":true,"loop":true}}"#,
+        above_plate[0], above_plate[1], above_plate[2], ray_dir[0], ray_dir[1], ray_dir[2]
+    );
+    let rh = s.view_pick(ViewPick::Select(args(&ray_hover_json)));
+    assert!(rh.ok && rh.text.contains("loop (4 edges)"), "ray select hover with loop:true previews 4 edges: {}", rh.text);
+
+    // 2. Chamfered top box: lower chamfer ring has valence-4 corners -> Alt-click on front face
+    //    side of lower chamfer edge follows valence-4 opposite edges around all 4 lower ring edges!
+    let h = head(&s);
+    let cham_src = format!(
+        "{PRELUDE}\
+let b = m.brep.box({{size: [20mm 20mm 20mm] at: [0, 0, 0]}})\n\
+let c = m.brep.chamfer(b, 2mm, {{edges: [m.edge(b.top, b.front) m.edge(b.top, b.right) m.edge(b.top, b.back) m.edge(b.top, b.left)]}})\n\
+object(c)\n"
+    );
+    tool_ok(&mut s, "script", &[("request_id", "cham"), ("expected", &h), ("script", "loopbox.cad.splash"), ("source", &cham_src)]);
+    let c_obj = s.last.as_ref().unwrap().plate.parts.iter().find(|p| p.object.starts_with("loopbox/")).unwrap().object.clone();
+    // Lower chamfer edge on front face is at y = 8, z = 10; probe slightly below on front face [0, 7.8, 10].
+    let lower_hit = ViewHit {
+        object: c_obj.clone(),
+        on: c_obj.clone(),
+        at: [0.0, 7.8, 10.0],
+        normal: [0.0, 0.0, 1.0],
+        dir: [0.0, 0.0, -1.0],
+        depth: 100.0,
+        pixel: 0.2,
+    };
+    let c_lower = s.view_pick(ViewPick::Point { hit: Some(lower_hit), kind: "edge".into(), gesture: Gesture::Click { add: false }, edge_loop: true });
+    assert!(c_lower.ok && s.picks.list.len() == 4, "valence-4 lower chamfer ring selects all 4 ring edges: {}", c_lower.text);
+    // Every selected edge lies at y ≈ 8 (not down at bottom y = -10).
+    assert!(
+        s.picks.list.iter().all(|p| p.outline.iter().flatten().all(|pt| (pt[1] - 8.0).abs() < 0.2)),
+        "lower chamfer loop must stay on the valence-4 equatorial ring at y=8: {:?}",
+        s.picks.list.iter().map(|p| &p.selector).collect::<Vec<_>>()
+    );
+
+    // 3. Partially filleted box (1 vertical corner filleted -> 5 top edges: 3 tangent + 2 sharp):
+    //    Alt-click selects all 5 edges of the closed top perimeter!
+    let h = head(&s);
+    let partial_src = format!(
+        "{PRELUDE}\
+let b = m.brep.box({{size: [20mm 20mm 20mm] at: [0, 0, 0]}})\n\
+let p = m.brep.fillet(b, 3mm, {{edges: m.edge(b.front, b.right)}})\n\
+object(p)\n"
+    );
+    tool_ok(&mut s, "script", &[("request_id", "part"), ("expected", &h), ("script", "loopbox.cad.splash"), ("source", &partial_src)]);
+    let p_obj = s.last.as_ref().unwrap().plate.parts.iter().find(|p| p.object.starts_with("loopbox/")).unwrap().object.clone();
+    let p_hit = ViewHit {
+        object: p_obj.clone(),
+        on: p_obj.clone(),
+        at: [0.0, 10.0, 9.7],
+        normal: [0.0, 1.0, 0.0],
+        dir: [0.0, -1.0, 0.0],
+        depth: 100.0,
+        pixel: 0.2,
+    };
+    let c_part = s.view_pick(ViewPick::Point { hit: Some(p_hit), kind: "any".into(), gesture: Gesture::Click { add: false }, edge_loop: true });
+    assert!(c_part.ok && s.picks.list.len() == 5, "1-corner-filleted box top loop must select all 5 perimeter edges: {}", c_part.text);
+
+    // 4. Fully rounded vertical-corners box (8 tangent top edges): Alt-hover previews all 8 edges,
+    //    Alt-click selects the single clean Chain pick covering all 8 edges!
+    let h = head(&s);
+    let round_src = format!(
+        "{PRELUDE}\
+let b = m.brep.box({{size: [20mm 20mm 20mm] at: [0, 0, 0]}})\n\
+let r = m.brep.fillet(b, 3mm, {{edges: [m.edge(b.front, b.right) m.edge(b.right, b.back) m.edge(b.back, b.left) m.edge(b.left, b.front)]}})\n\
+object(r)\n"
+    );
+    tool_ok(&mut s, "script", &[("request_id", "rnd"), ("expected", &h), ("script", "loopbox.cad.splash"), ("source", &round_src)]);
+    let r_obj = s.last.as_ref().unwrap().plate.parts.iter().find(|p| p.object.starts_with("loopbox/")).unwrap().object.clone();
+    let r_hit = ViewHit {
+        object: r_obj.clone(),
+        on: r_obj.clone(),
+        at: [0.0, 10.0, 9.7],
+        normal: [0.0, 1.0, 0.0],
+        dir: [0.0, -1.0, 0.0],
+        depth: 100.0,
+        pixel: 0.2,
+    };
+    let h_rnd = s.view_pick(ViewPick::Point { hit: Some(r_hit.clone()), kind: "any".into(), gesture: Gesture::Hover, edge_loop: true });
+    assert!(h_rnd.ok, "rounded box Alt-hover failed: {}", h_rnd.text);
+    let v_rnd = makepad_script::syntax::parse_value(&h_rnd.text).unwrap();
+    assert_eq!(v_rnd.field("outline").unwrap().value.items().unwrap().len(), 8, "rounded box Alt-hover previews all 8 tangent loop edges");
+    let c_rnd = s.view_pick(ViewPick::Point { hit: Some(r_hit), kind: "any".into(), gesture: Gesture::Click { add: false }, edge_loop: true });
+    assert!(c_rnd.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Chain && s.picks.list[0].outline.len() == 8, "rounded box Alt-click picks clean 8-edge tangent chain: {}", c_rnd.text);
 }
 
 #[test]

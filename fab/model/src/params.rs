@@ -852,15 +852,23 @@ pub fn model_with(c: &Compiled, ev: &Evaluated, old: &[PartParams], instance: &s
     let inst = Instance { name: instance.to_string(), script_instance: c.instances[ii].script_instance.clone(), link: c.instances[ii].link, params: c.instances[ii].params.clone(), script: live.clone(), placed: c.instances[ii].placed.clone() };
     let all = instance_params(&inst, ev, base, Some(old));
     let p = &live.program;
+    let placed: Vec<&str> = ev.plate.placed_parts().map(|pt| pt.object.as_str()).collect();
     old.iter()
-        .map(|pp| {
-            let root = split_id(&pp.object).filter(|(i, _)| *i == instance).and_then(|(_, s)| p.solids.iter().position(|x| x.id == s));
+        .enumerate()
+        .map(|(idx, pp)| {
+            let live_obj = placed.get(idx).copied().unwrap_or(pp.object.as_str());
+            let target_obj = if split_id(live_obj).is_some_and(|(i, _)| i == instance) {
+                live_obj
+            } else {
+                pp.object.as_str()
+            };
+            let root = split_id(target_obj).filter(|(i, _)| *i == instance).and_then(|(_, s)| p.solids.iter().position(|x| x.id == s));
             let Some(root) = root else { return pp.clone() };
             let within = part_solids(p, root);
             let mut params: Vec<Param> = all.iter().filter(|(_, s)| s.iter().any(|i| within.contains(i))).map(|(q, _)| q.clone()).collect();
             params.sort_by_key(|q| (!q.declared, q.detail));
             let wires = cage_wires(&inst, ev, base, &within, &params);
-            PartParams { part: pp.part, object: pp.object.clone(), params, objects: within.iter().map(|i| part_id(&inst.name, &p.solids[*i].id)).collect(), wires }
+            PartParams { part: pp.part, object: target_obj.to_string(), params, objects: within.iter().map(|i| part_id(&inst.name, &p.solids[*i].id)).collect(), wires }
         })
         .collect()
 }

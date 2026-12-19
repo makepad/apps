@@ -35,12 +35,12 @@ impl Session {
             if faces.iter().any(|p| p.object != object) {
                 return Err("the picked faces are on different parts: shell one part at a time".into());
             }
-            if let Some(b) = self.exact_body(&last.on)? {
+            if let Some(b) = self.exact_topology(&last.on)? {
                 return self.shell_exact(&faces, last, b);
             }
         }
         if let Some(last) = picks.last() {
-            if self.exact_body(&last.on)?.is_none() {
+            if self.exact_topology(&last.on)?.is_none() {
                 return self.shell_non_exact(last);
             }
         }
@@ -56,7 +56,7 @@ impl Session {
         if !solid.named || solid.call.is_some() {
             return Err(format!("`{}` has no `let` of its own at the top level: name its body to shell it", solid.id));
         }
-        let exact = self.exact_body(obj)?;
+        let exact = self.exact_topology(obj)?;
         let (lo, hi) = exact
             .as_ref()
             .map(|b| (b.measure.min, b.measure.max))

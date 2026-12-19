@@ -39,7 +39,7 @@ script_mod! {
         // The header strip: the plate view's toolbar in Mechanics, as every editor's: one row that
         // clips where the view narrows and scrolls sideways (drag it, or the wheel), its left end
         // the area's editor selector (the notch layer draws it there) and a rule.
-        strip := mod.widgets.FabEditorBar{
+        strip := mod.widgets.FabFloatingEditorBar{
             bar := View{
                 width: Fill height: Fit flow: Right align: Align{y: 0.5}
                 padding: Inset{top: 0 bottom: 0 left: 0 right: 0} spacing: 1
@@ -162,7 +162,7 @@ impl FabMechActions {
     /// changed asks for one more draw. One rect read per draw.
     fn measure(&mut self, cx: &mut Cx2d) {
         let h = self.view.widget(cx, ids!(strip)).area().rect(cx).size.y;
-        let strip_h = if h > 0.0 { h + crate::ui::area_notch::TOOLBAR_MARGIN_TOP } else { 0.0 };
+        let strip_h = if h > 0.0 { h + crate::ui::area_notch::TOOLBAR_FLOAT_MARGIN_TOP } else { 0.0 };
         if (strip_h - self.strip_h).abs() > 0.25 {
             self.strip_h = strip_h;
             self.view.redraw(cx);

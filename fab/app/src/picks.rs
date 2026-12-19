@@ -156,7 +156,7 @@ impl App {
         }
     }
 
-    fn view_request(&self, scene: fab::tools::picks::SceneHit, from: [f64; 3], dir: [f64; 3], pixel: [f64; 2], kind: &str, gesture: fab_ai::picks::Gesture) -> Option<fab_ai::picks::ViewPick> {
+    fn view_request(&self, scene: fab::tools::picks::SceneHit, from: [f64; 3], dir: [f64; 3], pixel: [f64; 2], kind: &str, gesture: fab_ai::picks::Gesture, edge_loop: bool) -> Option<fab_ai::picks::ViewPick> {
         use fab_ai::picks::{Gesture, ViewPick};
         if scene.revision != self.state.scene_revision || self.step_view.leaving == Some(scene.revision) { return None; }
         if let Some(on) = &self.step_view.target {
@@ -164,10 +164,13 @@ impl App {
             if steps.shown != steps.marker || steps.busy.is_some() || steps.installed != Some(scene.revision) || self.previewing { return None; }
             let part = self.state.plate.parts.iter().find(|p| Some(&p.object) == steps.part.as_ref())?;
             let hit = scene.hit.and_then(|hit| step_hit(part, on, hit, dir, pixel));
-            return Some(ViewPick::Point { hit, kind: kind.into(), gesture });
+            return Some(ViewPick::Point { hit, kind: kind.into(), gesture, edge_loop });
         }
         let mut args = ray(from, dir, pixel);
         args.push(("kind", json::s(kind)));
+        if edge_loop {
+            args.push(("loop", Value::Bool(true)));
+        }
         args.push(match gesture {
             Gesture::Click { add } => ("add", Value::Bool(add)),
             Gesture::Along => ("along", Value::Bool(true)),
@@ -179,13 +182,13 @@ impl App {
     pub(super) fn pick_action(&mut self, cx: &mut Cx, action: &PickAction) {
         let filter = self.state.picks.filter.worker_name();
         match action {
-            PickAction::At { scene, from, dir, pixel, add, body } => {
-                let request = self.view_request(*scene, *from, *dir, *pixel, if *body { "body" } else { filter }, fab_ai::picks::Gesture::Click { add: *add });
+            PickAction::At { scene, from, dir, pixel, add, body, edge_loop } => {
+                let request = self.view_request(*scene, *from, *dir, *pixel, if *body { "body" } else { filter }, fab_ai::picks::Gesture::Click { add: *add }, *edge_loop && !*body);
                 if let (Some(host), Some(req)) = (&mut self.host, request) {
                     self.pick_calls.push(host.view_pick(req));
                 }
             }
-            PickAction::SequentialEnter { scene, from, dir, pixel } => {
+            PickAction::SequentialEnter { scene, from, dir, pixel, edge_loop } => {
                 self.state.picks.sequential = true;
                 self.state.picks.filter = fab::tools::picks::PickFilter::ANY;
                 if self.state.params.focus.is_some() {
@@ -194,7 +197,7 @@ impl App {
                 if self.state.ui.gizmo != GizmoMode::Shape {
                     fab::ui::stage::apply(&mut self.state, &StageAction::Gizmo(GizmoMode::Shape));
                 }
-                let request = self.view_request(*scene, *from, *dir, *pixel, "any", fab_ai::picks::Gesture::Click { add: false });
+                let request = self.view_request(*scene, *from, *dir, *pixel, "any", fab_ai::picks::Gesture::Click { add: false }, *edge_loop);
                 if let (Some(host), Some(req)) = (&mut self.host, request) {
                     self.pick_calls.push(host.view_pick(req));
                 }
@@ -213,7 +216,7 @@ impl App {
                 self.send_pick_hover();
             }
             PickAction::Other { scene, from, dir, pixel, at, add } => {
-                let request = self.view_request(*scene, *from, *dir, *pixel, filter, fab_ai::picks::Gesture::Along);
+                let request = self.view_request(*scene, *from, *dir, *pixel, filter, fab_ai::picks::Gesture::Along, false);
                 if let (Some(host), Some(req)) = (&mut self.host, request) {
                     self.pick_other = Some((host.view_pick(req), *at, *add));
                     self.state.picks.under = None;
@@ -335,7 +338,7 @@ impl App {
         } else {
             "any"
         };
-        let req = self.view_request(hover.scene, hover.from, hover.dir, hover.pixel, filter, fab_ai::picks::Gesture::Hover);
+        let req = self.view_request(hover.scene, hover.from, hover.dir, hover.pixel, filter, fab_ai::picks::Gesture::Hover, hover.edge_loop);
         if let (Some(host), Some(req)) = (&mut self.host, req) {
             self.pick_hover_stale = false;
             self.pick_hover = Some((host.view_pick(req), hover));
@@ -413,7 +416,11 @@ impl App {
             fab::ui::redraw(cx, &[ids!(tool_overlay)]);
         }
         let mut clicked = false;
-        if let Some(at) = self.pick_calls.iter().position(|&c| c == done.id) {
+        let mut cap_selected = false;
+        if self.cap_select_pick_id == Some(done.id) {
+            self.cap_select_pick_id = None;
+            cap_selected = done.ok && !done.status.picks.1.is_empty();
+        } else if let Some(at) = self.pick_calls.iter().position(|&c| c == done.id) {
             self.pick_calls.remove(at);
             clicked = done.ok;
             // a pick refused says why where the tools say things
@@ -446,6 +453,17 @@ impl App {
                     self.repick(cx, &pick);
                 }
             }
+        }
+        if cap_selected {
+            self.state.picks.sequential = true;
+            if !self.state.picks.filter.has_face() {
+                self.state.picks.filter = fab::tools::picks::PickFilter::ANY;
+            }
+            self.state.params.focus = None;
+            if self.state.ui.gizmo != GizmoMode::Shape {
+                fab::ui::stage::apply(&mut self.state, &StageAction::Gizmo(GizmoMode::Shape));
+            }
+            fab::ui::redraw(cx, &[ids!(tool_overlay), ids!(part_gizmo), ids!(viewport), ids!(tab_viewport)]);
         }
         // An armed Modify tool (Fillet, Chamfer, Hole, Shell, Pull) launches its live 3D drag
         // handle immediately as soon as the user clicks a compatible edge or face.

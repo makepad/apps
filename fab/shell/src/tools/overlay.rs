@@ -1720,15 +1720,30 @@ impl FabToolOverlay {
                     .or_else(|| crate::tools::transform::spline_shown(state, s))
             })
             .collect();
-        let has_live_pose = posed_list.iter().any(Option::is_some);
+        let pending_extra: Vec<crate::api::SketchSpline> = d
+            .pending_inset_splines
+            .iter()
+            .filter(|ps| {
+                d.selected.contains(&(ps.instance.clone(), ps.name.clone()))
+                    && !state
+                        .plate
+                        .sketches
+                        .iter()
+                        .any(|s| s.instance == ps.instance && s.name == ps.name)
+            })
+            .cloned()
+            .collect();
+        let has_live_pose = posed_list.iter().any(Option::is_some) || !pending_extra.is_empty();
         let live_splines: Option<Vec<crate::api::SketchSpline>> = has_live_pose.then(|| {
-            state
+            let mut list: Vec<crate::api::SketchSpline> = state
                 .plate
                 .sketches
                 .iter()
                 .zip(posed_list.iter())
                 .map(|(s, p)| p.clone().unwrap_or_else(|| s.clone()))
-                .collect()
+                .collect();
+            list.extend(pending_extra);
+            list
         });
         let shown_splines: &[crate::api::SketchSpline] = live_splines.as_deref().unwrap_or(&state.plate.sketches);
         let base_arr = super::sketch::arrangement(state);
@@ -1835,7 +1850,98 @@ impl FabToolOverlay {
             } else if !in_overlap || selected {
                 if let Some(poly) = super::sketch::fill_polygon(state, rect, pane, s) {
                     let col = if selected { vec4(shape_lit.x, shape_lit.y, shape_lit.z, 0.40) } else { vec4(shape_idle.x, shape_idle.y, shape_idle.z, 0.14) };
-                    self.hatch(cx, &poly, if selected { 5.0 } else { 7.0 }, col);
+                    let mut skip_inner_hatch = false;
+                    let mut hole_polys: Vec<Vec<DVec2>> = Vec::new();
+                    if selected && d.selected.len() >= 2 && s.closed && s.points.len() >= 3 {
+                        let area_2d = |pts: &[[f64; 2]]| -> f64 {
+                            let mut a = 0.0;
+                            for i in 0..pts.len() {
+                                let p = pts[i];
+                                let q = pts[(i + 1) % pts.len()];
+                                a += p[0] * q[1] - q[0] * p[1];
+                            }
+                            0.5 * a.abs()
+                        };
+                        let pip_2d = |pt: [f64; 2], ring: &[[f64; 2]]| -> bool {
+                            let mut inside = false;
+                            let mut j = ring.len().saturating_sub(1);
+                            for i in 0..ring.len() {
+                                let (xi, yi) = (ring[i][0], ring[i][1]);
+                                let (xj, yj) = (ring[j][0], ring[j][1]);
+                                if ((yi > pt[1]) != (yj > pt[1]))
+                                    && (pt[0] < (xj - xi) * (pt[1] - yi) / (yj - yi) + xi)
+                                {
+                                    inside = !inside;
+                                }
+                                j = i;
+                            }
+                            inside
+                        };
+                        let same_pl = |a: &crate::api::SketchSpline, b: &crate::api::SketchSpline| -> bool {
+                            let na = a.plane.map_or([0.0, 0.0, 1.0], |pl| pl.normal);
+                            let nb = b.plane.map_or([0.0, 0.0, 1.0], |pl| pl.normal);
+                            let dot_n = na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2];
+                            if dot_n.abs() < 0.995 {
+                                return false;
+                            }
+                            let pa = a.plane.map_or([0.0, 0.0, a.z], |pl| pl.to_plate([0.0, 0.0], a.z));
+                            let pb = b.plane.map_or([0.0, 0.0, b.z], |pl| pl.to_plate([0.0, 0.0], b.z));
+                            ((pb[0] - pa[0]) * na[0] + (pb[1] - pa[1]) * na[1] + (pb[2] - pa[2]) * na[2]).abs() <= 0.25
+                        };
+                        let to_s_2d = |other: &crate::api::SketchSpline| -> Vec<[f64; 2]> {
+                            super::sketch::spline_curve_3d(other, 8)
+                                .into_iter()
+                                .map(|p| match s.plane {
+                                    Some(pl) => pl.project_plate(p).0,
+                                    None => [p[0], p[1]],
+                                })
+                                .collect()
+                        };
+                        let my_pts = to_s_2d(s);
+                        let my_area = area_2d(&my_pts);
+                        let my_c = if !my_pts.is_empty() {
+                            let inv = 1.0 / my_pts.len() as f64;
+                            [
+                                my_pts.iter().map(|p| p[0]).sum::<f64>() * inv,
+                                my_pts.iter().map(|p| p[1]).sum::<f64>() * inv,
+                            ]
+                        } else {
+                            [0.0, 0.0]
+                        };
+                        for other in shown_splines {
+                            let ok = (other.instance.clone(), other.name.clone());
+                            if ok == key || !d.selected.contains(&ok) || !other.closed || other.points.len() < 3 || !same_pl(s, other) {
+                                continue;
+                            }
+                            let o_pts = to_s_2d(other);
+                            let o_area = area_2d(&o_pts);
+                            if o_area > my_area + 1e-3 && pip_2d(my_c, &o_pts) {
+                                skip_inner_hatch = true;
+                                break;
+                            } else if my_area > o_area + 1e-3 && !o_pts.is_empty() {
+                                let inv = 1.0 / o_pts.len() as f64;
+                                let oc = [
+                                    o_pts.iter().map(|p| p[0]).sum::<f64>() * inv,
+                                    o_pts.iter().map(|p| p[1]).sum::<f64>() * inv,
+                                ];
+                                if pip_2d(oc, &my_pts) {
+                                    if let Some(hp) = super::sketch::fill_polygon(state, rect, pane, other) {
+                                        hole_polys.push(hp);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !skip_inner_hatch {
+                        if !hole_polys.is_empty() {
+                            let mut loops = Vec::with_capacity(1 + hole_polys.len());
+                            loops.push(poly);
+                            loops.extend(hole_polys);
+                            self.hatch_loops(cx, &loops, if selected { 5.0 } else { 7.0 }, col);
+                        } else {
+                            self.hatch(cx, &poly, if selected { 5.0 } else { 7.0 }, col);
+                        }
+                    }
                 }
                 let line: Vec<DVec2> = super::sketch::spline_curve_3d(s, 12)
                     .into_iter()
@@ -2567,7 +2673,7 @@ impl FabToolOverlay {
                         .chain(l.extra_makes.iter().map(|(i, m)| (i, m)))
                     {
                         let Some(of) = super::sketch::spline_of(make) else { continue };
-                        let Some(s) = state.plate.sketches.iter().find(|s| s.instance == *inst && s.name == of) else { continue };
+                        let Some(s) = super::sketch::find_live(state, &d, &(inst.clone(), of.to_string())) else { continue };
                         if let Some(txt) = &s.text {
                             for r in txt.glyph_regions() {
                                 for loop_pts in std::iter::once(&r.outer).chain(&r.holes) {

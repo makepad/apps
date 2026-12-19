@@ -24,6 +24,9 @@ pub struct ProjectPlan {
     pub instance: String,
     pub object_name: String,
     pub summary: String,
+    /// Optional `(point_plate_mm, outward_normal_plate)` on the extruded cap face for automatic
+    /// post-extrude cap selection.
+    pub cap_plate: Option<([f64; 3], [f64; 3])>,
 }
 
 fn round_mm(v: f64) -> f64 {
@@ -842,11 +845,23 @@ pub fn project_extrude_plan(
             depth
         )
     };
+    let cap_s = if conformal {
+        0.5 * (span.s_front_min + span.s_front_max) + height
+    } else {
+        span.s_front_max + height
+    };
+    let cap_delta = cap_s - origin_s;
+    let cap_pt = [
+        p_frame.origin[0] + outward[0] * cap_delta,
+        p_frame.origin[1] + outward[1] * cap_delta,
+        p_frame.origin[2] + outward[2] * cap_delta,
+    ];
     Ok(ProjectPlan {
         changes,
         instance: new_inst,
         object_name: obj_name,
         summary,
+        cap_plate: Some((cap_pt, outward)),
     })
 }
 

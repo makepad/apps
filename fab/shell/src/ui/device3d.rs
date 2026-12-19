@@ -33,7 +33,7 @@ script_mod! {
             corners := View{
                 new_batch: true
                 width: Fill height: Fit flow: Right
-                padding: Inset{left: 8 right: 8 top: #(crate::ui::area_notch::TOOLBAR_H + 8.0) bottom: 8}
+                padding: Inset{left: 8 right: 8 top: #(crate::ui::area_notch::TOOLBAR_FLOAT_H + 8.0) bottom: 8}
                 // the instant shows only in the recorder
                 readout := View{width: Fill height: Fit}
                 right := View{
@@ -61,7 +61,7 @@ script_mod! {
             editor_bar_layer := View{
                 new_batch: true
                 width: Fill height: Fit
-                editor_bar := mod.widgets.FabEditorBar{
+                editor_bar := mod.widgets.FabFloatingEditorBar{
                     assembled := Segment{text: "Assembled"}
                     kit := Segment{text: "Kit"}
                     mod.widgets.FabVRule{}
@@ -401,7 +401,7 @@ impl Widget for FabDevice3d {
             let Some(pane) = self.pane(cx, state) else { return DrawStep::done() };
             self.sync_controls(cx, state, pane);
             // the view under the toolbar
-            let size = cx.peek_walk_turtle(walk).size - dvec2(0.0, crate::ui::area_notch::TOOLBAR_H);
+            let size = cx.peek_walk_turtle(walk).size - dvec2(0.0, crate::ui::area_notch::TOOLBAR_FLOAT_H);
             self.framer.sync(state, pane, size, true);
         }
         self.view.draw_walk(cx, scope, walk)

@@ -352,7 +352,7 @@ pub fn cycle_bool_mode(cx: &mut Cx, state: &AppState) -> bool {
             }
         }
         if selected.is_empty() {
-            cx.action(ShellAction::Notice {
+            cx.action(ShellAction::NoticeError {
                 view: NoticeView::Plate,
                 text: "Select a 3D part (for Boolean) or a line/curve (for Cut), then press B.".into(),
             });
@@ -372,7 +372,7 @@ pub fn cycle_bool_mode(cx: &mut Cx, state: &AppState) -> bool {
                 }
             }
             if others.is_empty() {
-                cx.action(ShellAction::Notice {
+                cx.action(ShellAction::NoticeError {
                     view: NoticeView::Plate,
                     text: "Add another 3D part to use Boolean (Add / Subtract / Intersect).".into(),
                 });

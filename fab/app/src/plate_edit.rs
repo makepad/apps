@@ -1830,7 +1830,7 @@ fn to_make(make: &fab::api::SketchMake) -> fab_model::sketch::Make {
 }
 
 /// The shell's view of a solid's making.
-fn from_make(make: &fab_model::sketch::Make) -> fab::api::SketchMake {
+pub(crate) fn from_make(make: &fab_model::sketch::Make) -> fab::api::SketchMake {
     use fab::api::SketchMake as S;
     use fab_model::sketch::Make;
     match make {

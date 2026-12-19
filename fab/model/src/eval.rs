@@ -3224,11 +3224,38 @@ impl Evaluator {
     /// An exact body's properties, edges and faces (`instance/solid`). `Ok(None)`: the solid is
     /// not an exact body, or a mesh operation made it one no longer.
     pub fn object_exact(&self, name: &str) -> Result<Option<ExactBody>, String> {
+        self.object_exact_inner(name, true)
+    }
+
+    /// Lightweight variant of [`Self::object_exact`] for interactive picking and feature planning:
+    /// reads exact bounds, edges, faces, and naming lineage without running 6-digit volumetric
+    /// mass/area integration (`volume` and `area` are 0.0).
+    pub fn object_exact_topology(&self, name: &str) -> Result<Option<ExactBody>, String> {
+        self.object_exact_inner(name, false)
+    }
+
+    fn object_exact_inner(&self, name: &str, with_measure: bool) -> Result<Option<ExactBody>, String> {
         let (last, g, node) = self.solid_node(name)?;
         let graph = &last[g].graph;
-        let Some(measure) = self.graph.brep_measure(graph, node) else { return Ok(None) };
-        let measure = measure.map_err(|f| f.message)?;
-        let (edges, faces) = self.graph.brep_entities(graph, node).ok_or("not an exact body")?.map_err(|f| f.message)?;
+        let (edges, faces, measure) = if with_measure {
+            let Some(measure) = self.graph.brep_measure(graph, node) else { return Ok(None) };
+            let measure = measure.map_err(|f| f.message)?;
+            let (edges, faces) = self.graph.brep_entities(graph, node).ok_or("not an exact body")?.map_err(|f| f.message)?;
+            (edges, faces, measure)
+        } else {
+            let Some(bounds) = self.graph.brep_bounds(graph, node) else { return Ok(None) };
+            let (min, max) = bounds.map_err(|f| f.message)?;
+            let (edges, faces) = self.graph.brep_entities(graph, node).ok_or("not an exact body")?.map_err(|f| f.message)?;
+            let measure = makepad_csg_graph::BrepMeasure {
+                volume: 0.0,
+                area: 0.0,
+                min,
+                max,
+                faces: faces.len(),
+                edges: edges.len(),
+            };
+            (edges, faces, measure)
+        };
         // Each part's own step (under its tags, its placement: every exact part has one), the
         // step its face names resolve to, named from the object down: a step two parts share
         // (two equal unplaced boxes) is named by the part this object reaches it through first.

@@ -117,8 +117,9 @@ pub enum Job {
     /// when the text was written for it (a selector picked again on a parameter's draft).
     Source { id: u64, file: String, text: String, param: Option<(String, PValue)> },
     /// Commit structured changes of the project and its scripts as one undo step (a direct
-    /// plate edit).
-    Edit { id: u64, edits: Vec<fab_model::Change> },
+    /// plate edit). Optional `bevel_cap` auto-clamps failing sketch bevel/chamfer edits to the
+    /// largest size that actually fits instead of silently dropping the edit and resetting to 0.
+    Edit { id: u64, edits: Vec<fab_model::Change>, bevel_cap: Option<Box<SketchBevelCap>> },
     /// Amend the top undo step (`seq`) in place by restoring its pre-edit snapshot, running `inner`
     /// (with optional pre-operation picks restored for FaceTransform), and coalescing back into the
     /// same undo step so post-operation Tab adjustments never stack transforms or extra undo steps.
@@ -2188,6 +2189,19 @@ struct ProcessCtx<'a> {
     seam_bevel_gen: &'a AtomicU64,
 }
 
+/// Metadata for auto-capping overflowing sketch bevel/chamfer commits (`PartAction::SketchRemake`).
+#[derive(Clone, Debug)]
+pub struct SketchBevelCap {
+    pub instance: String,
+    pub name: String,
+    pub param_key: String,
+    pub is_top: bool,
+    pub make: fab::api::SketchMake,
+    pub asked: f64,
+    pub good: f64,
+    pub decimals: u8,
+}
+
 /// Job facts captured before dispatch and additional results for the final reply.
 struct JobCompletion {
     previous_name: String,
@@ -3754,9 +3768,105 @@ fn commit_param_preserving_paint(
                 Cx::post_action(HostAction::EdgeBevelPlan { id, plan: Box::new(plan) });
                 return None;
             }
-            Job::Edit { id, edits } => {
-                let reply = session.commit("edit", edits);
-                log!("fab: edit: {}", if reply.ok { "committed" } else { reply.text.as_str() });
+            Job::Edit { id, edits, bevel_cap } => {
+                let mut reply = session.commit("edit", edits);
+                if !reply.ok && !crate::picks::lost_failure(&reply.text) && reason(&reply.text) != "cancelled" {
+                    if let Some(cap) = bevel_cap {
+                        let mut why = reason(&reply.text);
+                        let (lo0, hi0) = (cap.good, cap.asked);
+                        let scale = 10.0_f64.powi(cap.decimals as i32);
+                        let search_deadline = std::time::Instant::now() + std::time::Duration::from_millis(4500);
+                        let probe_param = |session: &mut fab_ai::Session, v: f64| -> Result<(), String> {
+                            let probe_deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+                            let timed_out = std::cell::Cell::new(false);
+                            let cancel = |_known: &dyn Fn(&str, &PValue) -> bool| -> bool {
+                                if quitting.load(Ordering::Acquire) {
+                                    return true;
+                                }
+                                if std::time::Instant::now() >= probe_deadline {
+                                    timed_out.set(true);
+                                    return true;
+                                }
+                                false
+                            };
+                            match session.preview_param(&cap.param_key, &PValue::Num(v), Some(&cancel)) {
+                                Ok(_) => Ok(()),
+                                Err(_) if timed_out.get() => Err("could not compute this size in time: try a smaller value".into()),
+                                Err(e) => Err(e),
+                            }
+                        };
+                        let (mut lo, mut hi) = (lo0, hi0);
+                        if let Some(hint) = crate::merge::parse_fit_hint_mm(&why) {
+                            let signed_hint = if hi < lo { -hint } else { hint };
+                            let probe = (signed_hint * scale).trunc() / scale;
+                            if (lo < probe && probe < hi) || (hi < probe && probe < lo) {
+                                match probe_param(session, probe) {
+                                    Ok(()) => {
+                                        lo = probe;
+                                        let dir = if hi > lo { 1.0 } else { -1.0 };
+                                        let step_past = ((probe + dir / scale) * scale).round() / scale;
+                                        if std::time::Instant::now() < search_deadline
+                                            && ((lo < step_past && step_past < hi) || (hi < step_past && step_past < lo))
+                                        {
+                                            match probe_param(session, step_past) {
+                                                Ok(()) => lo = step_past,
+                                                Err(e) => { hi = step_past; why = e; }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => { hi = probe; why = e; }
+                                }
+                            }
+                        }
+                        for _ in 0..8 {
+                            if quitting.load(Ordering::Acquire) || std::time::Instant::now() >= search_deadline {
+                                break;
+                            }
+                            let mid = (((lo + hi) * 0.5) * scale).round() / scale;
+                            if !((lo < mid && mid < hi) || (hi < mid && mid < lo)) {
+                                break;
+                            }
+                            match probe_param(session, mid) {
+                                Ok(()) => lo = mid,
+                                Err(e) => { hi = mid; why = e; }
+                            }
+                        }
+                        if (lo - lo0).abs() > 1e-4 && lo.abs() > 1e-4 {
+                            let mut capped_make = cap.make.clone();
+                            match &mut capped_make {
+                                fab::api::SketchMake::Extrude { top, bottom, top_chamfer, bottom_chamfer, .. }
+                                | fab::api::SketchMake::ExtrudeRegion { top, bottom, top_chamfer, bottom_chamfer, .. }
+                                | fab::api::SketchMake::Loft { top, bottom, top_chamfer, bottom_chamfer, .. } => {
+                                    if cap.is_top {
+                                        *top = lo.abs();
+                                        *top_chamfer = lo < 0.0;
+                                    } else {
+                                        *bottom = lo.abs();
+                                        *bottom_chamfer = lo < 0.0;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            let action = fab::api::PartAction::SketchRemake {
+                                instance: cap.instance.clone(),
+                                name: cap.name.clone(),
+                                make: capped_make,
+                            };
+                            if let (Some(c), Some(ev)) = (session.compiled.as_ref(), session.last.as_ref()) {
+                                if let Ok(capped_edits) = crate::plate_edit::edits(c, ev, &action) {
+                                    if !capped_edits.is_empty() {
+                                        let again = session.commit("edit", capped_edits);
+                                        if again.ok {
+                                            completion.capped = Some((PValue::Num(lo), why));
+                                            reply = again;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                log!("fab: edit: {}{}", if reply.ok { "committed" } else { reply.text.as_str() }, completion.capped.as_ref().map(|(v, _)| format!(" (capped at {v:?})")).unwrap_or_default());
                 (id, reply)
             }
             Job::FaceTransform { id, object, picks, label, origin, frame, op } => {
@@ -3995,33 +4105,32 @@ fn commit_param_preserving_paint(
                                         }
                                     }
                                 }
-                                // When no valid bevel size is known yet and the asked size is large,
-                                // probe a small anchor first so complex holes quickly discover their
-                                // working range (or fail fast if even 0.2 mm / 0.1 mm cannot build).
-                                if lo < 0.1 - 1e-6 && hi > 1.0 && !stale() && search_start.elapsed() < search_budget {
-                                    let anchor = (((hi * 0.25).min(1.0)) * 10.0).round() / 10.0;
-                                    if anchor > lo + 1e-6 && anchor < hi - 1e-6 {
-                                        match probe(&session, anchor, probe_limit) {
-                                            Ok(()) => lo = anchor,
-                                            Err(e) => {
-                                                hi = anchor;
-                                                why = e;
-                                                if anchor > 0.25 && !stale() && search_start.elapsed() < search_budget {
-                                                    match probe(&session, 0.2, probe_limit) {
-                                                        Ok(()) => lo = 0.2,
-                                                        Err(e2) => {
-                                                            hi = 0.2;
-                                                            why = e2;
-                                                            if !stale() && search_start.elapsed() < search_budget {
-                                                                match probe(&session, 0.1, probe_limit) {
-                                                                    Ok(()) => lo = 0.1,
-                                                                    Err(e3) => { hi = 0.1; why = e3; }
-                                                                }
-                                                            }
+                                // When no valid bevel size is known yet, probe a small anchor first
+                                // so complex edges quickly discover their working range — and jump
+                                // straight to the 0.1 mm floor if the anchor (or a small <= 1 mm
+                                // request) fails instead of wasting extra probes on 0.2 mm / midpoints.
+                                if lo < 0.1 - 1e-6 && !stale() && search_start.elapsed() < search_budget {
+                                    if hi > 1.0 {
+                                        let anchor = (((hi * 0.25).min(1.0)) * 10.0).round() / 10.0;
+                                        if anchor > lo + 1e-6 && anchor < hi - 1e-6 {
+                                            match probe(&session, anchor, probe_limit) {
+                                                Ok(()) => lo = anchor,
+                                                Err(e) => {
+                                                    hi = anchor;
+                                                    why = e;
+                                                    if !stale() && search_start.elapsed() < search_budget {
+                                                        match probe(&session, 0.1, probe_limit) {
+                                                            Ok(()) => lo = 0.1,
+                                                            Err(e2) => { hi = 0.1; why = e2; }
                                                         }
                                                     }
                                                 }
                                             }
+                                        }
+                                    } else if hi > 0.15 {
+                                        match probe(&session, 0.1, probe_limit) {
+                                            Ok(()) => lo = 0.1,
+                                            Err(e) => { hi = 0.1; why = e; }
                                         }
                                     }
                                 }
@@ -4694,7 +4803,15 @@ impl ModelHost {
     /// Commit structured changes as one undo step; the answer comes back as `HostAction::Done`.
     pub fn edit(&mut self, edits: Vec<fab_model::Change>) -> u64 {
         let id = self.reserve_call_id();
-        self.queue(Job::Edit { id, edits });
+        self.queue(Job::Edit { id, edits, bevel_cap: None });
+        id
+    }
+
+    /// Commit a sketch bevel/chamfer edit, automatically capping to the largest fitting size if
+    /// the B-rep fillet/chamfer fails on tight glyph or curve radii.
+    pub fn edit_sketch_bevel(&mut self, edits: Vec<fab_model::Change>, cap: SketchBevelCap) -> u64 {
+        let id = self.reserve_call_id();
+        self.queue(Job::Edit { id, edits, bevel_cap: Some(Box::new(cap)) });
         id
     }
 
@@ -4702,7 +4819,7 @@ impl ModelHost {
     pub fn amend_edit(&mut self, seq: u64, edits: Vec<fab_model::Change>) -> u64 {
         self.cancel_preview();
         let id = self.reserve_call_id();
-        self.queue(Job::Amend { seq, inner: Box::new(Job::Edit { id, edits }), pre_picks: None });
+        self.queue(Job::Amend { seq, inner: Box::new(Job::Edit { id, edits, bevel_cap: None }), pre_picks: None });
         id
     }
 

@@ -2788,6 +2788,7 @@ impl FabPartGizmo {
                         }
                     }
                     if let PieHit::Slice(slice) = hit {
+                        super::sketch::clear_inset_extrude_focus();
                         if e.modifiers.shift {
                             slice.toggle(state, has_extrude);
                             if let Some(pie) = &mut self.pie {
@@ -2877,7 +2878,11 @@ impl FabPartGizmo {
         let slices = PieSlice::all(pie.has_extrude);
         let mut label_draws: Vec<(DVec2, &'static str, Vec4f)> = Vec::with_capacity(slices.len());
         for &slice in slices {
-            let on = slice.is_on(state.ui.gizmo, state.ui.gizmo_handles, pie.has_extrude);
+            let on = slice.is_on(state.ui.gizmo, state.ui.gizmo_handles, pie.has_extrude)
+                || (pie.owner == PieOwner::Sketch
+                    && slice == PieSlice::Extrude
+                    && pie.has_extrude
+                    && super::sketch::inset_extrude_focus());
             let hot = pie.hot == PieHit::Slice(slice);
             let rect = pie_pill_rect(pie.centre, slice, radius);
             let label = slice.label();

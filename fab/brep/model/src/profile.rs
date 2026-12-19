@@ -723,6 +723,39 @@ pub fn text_sketch_for(
         .map_err(input)
 }
 
+/// Flatten `text` into 2D glyph [`makepad_csg_cad::Region`]s (CCW outer loops + CW holes) using
+/// the same layout as [`text_sketch_for`].
+pub fn text_regions_for(
+    text: &str,
+    size: f64,
+    spacing: f64,
+    line_height: f64,
+    align: makepad_csg_graph::Align,
+    valign: Option<f64>,
+    font: &makepad_csg_graph::Font,
+    kerning: bool,
+    uppercase: bool,
+    tol: &makepad_csg_cad::Tolerance,
+) -> Result<Vec<makepad_csg_cad::Region>, BrepError> {
+    let align_f = match align {
+        makepad_csg_graph::Align::Left => 0.0,
+        makepad_csg_graph::Align::Center => 0.5,
+        makepad_csg_graph::Align::Right => 1.0,
+    };
+    let style = makepad_csg_cad::TextStyle {
+        cap_height: size,
+        spacing,
+        line_height,
+        align: align_f,
+        valign: valign.unwrap_or(if align_f == 0.5 { 0.5 } else { 0.0 }),
+        kerning,
+        uppercase,
+    };
+    let resolved = makepad_csg_graph::font::resolve(font);
+    makepad_csg_cad::text_regions_with(resolved.as_ref(), text, &style, tol)
+        .map_err(input)
+}
+
 /// Each shape of a sketch as a closed chain of exact curves, in `frame`.
 pub fn sketch_curves(k: &Kernel, sketch: &Sketch, frame: &Frame) -> Result<Vec<Vec<Curve>>, BrepError> {
     crate::guard::check_entry(k, "sketch_curves")?;

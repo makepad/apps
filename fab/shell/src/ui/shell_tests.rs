@@ -2604,9 +2604,9 @@
         test.draw_sized(dvec2(1600.0, 900.0));
         let shell = test.root.borrow::<FabShell>().unwrap();
         let dock = shell.view.dock(&test.cx, ids!(main.dock));
-        let mx = crate::ui::area_notch::TOOLBAR_MARGIN_X;
-        let mt = crate::ui::area_notch::TOOLBAR_MARGIN_TOP;
-        let bh = crate::ui::area_notch::TOOLBAR_BAR_H;
+        let mx = crate::ui::area_notch::TOOLBAR_FLOAT_MARGIN_X;
+        let mt = crate::ui::area_notch::TOOLBAR_FLOAT_MARGIN_TOP;
+        let bh = crate::ui::area_notch::TOOLBAR_FLOAT_BAR_H;
 
         let vp = dock.item(Editor::Viewport.tab());
         let vp_rect = vp.area().rect(&test.cx);
@@ -2634,20 +2634,18 @@
             assert!(!ts.contains_pill(&test.cx, mid_pt), "empty gap between pills passes hits straight through to 3D scene");
         }
 
-        // 2. Project browser tab toolbar also segments into left buttons pill + right search pill.
+        // 2. Non-3D editors (e.g. Project browser) use the classic full-width flat tab toolbar (no floating pill inset).
         let plates = dock.item(Editor::Plates.tab());
         let plates_rect = plates.area().rect(&test.cx);
         let tools_w = plates.widget(&test.cx, ids!(tools));
         let tools_rect = tools_w.area().rect(&test.cx);
-        assert!((tools_rect.pos.x - (plates_rect.pos.x + mx)).abs() <= 1.0, "Plates toolbar floats inset from left: tools={tools_rect:?} plates={plates_rect:?}");
-        assert!((tools_rect.pos.y - (plates_rect.pos.y + mt)).abs() <= 1.0, "Plates toolbar floats inset from top: tools={tools_rect:?} plates={plates_rect:?}");
-        assert!(((plates_rect.pos.x + plates_rect.size.x) - (tools_rect.pos.x + tools_rect.size.x) - mx).abs() <= 1.0, "Plates toolbar floats inset from right: tools={tools_rect:?} plates={plates_rect:?}");
-        assert!((tools_rect.size.y - bh).abs() <= 1.0, "Plates toolbar uses floating pill height: {tools_rect:?}");
+        assert!((tools_rect.pos.x - plates_rect.pos.x).abs() <= 1.0, "Plates toolbar sits flush left: tools={tools_rect:?} plates={plates_rect:?}");
+        assert!((tools_rect.pos.y - plates_rect.pos.y).abs() <= 1.0, "Plates toolbar sits flush top: tools={tools_rect:?} plates={plates_rect:?}");
+        assert!((tools_rect.size.x - plates_rect.size.x).abs() <= 1.0, "Plates toolbar spans full width: tools={tools_rect:?} plates={plates_rect:?}");
+        assert!((tools_rect.size.y - crate::ui::area_notch::TOOLBAR_H).abs() <= 1.0, "Plates toolbar uses flat height: {tools_rect:?}");
         {
             let ts = tools_w.borrow::<crate::ui::widgets::FabToolScroll>().expect("plates tools is FabToolScroll");
-            let pills = ts.pill_rects(&test.cx);
-            assert_eq!(pills.len(), 2, "Project browser toolbar segments into New-project pill + Search pill: {pills:?}");
-            assert!(pills[1].pos.x > pills[0].pos.x + pills[0].size.x + 10.0, "open gap between Project browser pills: {pills:?}");
+            assert!(!ts.is_segmented(), "Project browser toolbar must use flat non-segmented bar");
         }
 
         // 3. Embedded Parts/Part sidebar card header stays flush inside its parent floating card (no nested outer margin).

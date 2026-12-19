@@ -363,7 +363,7 @@ pub struct ViewHit {
 
 /// Private host operations for the person's view.
 pub enum ViewPick {
-    Point { hit: Option<ViewHit>, kind: String, gesture: Gesture },
+    Point { hit: Option<ViewHit>, kind: String, gesture: Gesture, edge_loop: bool },
     Select(Value),
     Retain(Option<String>),
 }
@@ -409,6 +409,9 @@ struct Want {
     at: Option<P3>,
     /// On the exact solid `on`, the face or edge by its names.
     named: Option<Named>,
+    /// When Alt edge-loop picking expanded an exact sharp edge into its loop, the ordered edge
+    /// IDs on `on`'s `ExactBody` (clicked seed edge last). Empty for ordinary single picks.
+    loop_edges: Vec<u32>,
 }
 
 /// One Id of a field at a point: its tag, its subtree's distance (the field's frame), the tags
@@ -1009,7 +1012,7 @@ impl Session {
         // as fallback) and edge outlines for Body picks.
         let mut surface = None;
         let outline = if matches!(want.kind, Kind::Feature | Kind::Body) {
-            if let Ok(Some(b)) = self.exact_body(&want.on) {
+            if let Ok(Some(b)) = self.exact_topology(&want.on) {
                 match want.kind {
                     Kind::Feature => {
                         let fids: Vec<u32> = b.faces.iter()
@@ -1078,7 +1081,7 @@ impl Session {
         let ortho = pixel.is_some_and(|(fixed, per_depth)| fixed > 0.0 && per_depth.abs() < 1e-12);
         let mut best: Option<(f64, f64, Want)> = None;
         for (object, to_plate) in candidates {
-            let Some(b) = self.exact_body(&object)? else { continue };
+            let Some(b) = self.exact_topology(&object)? else { continue };
             let scale = frame_scale(&to_plate);
             let to_model = fab_model::weave::invert(&to_plate);
             let Some(d_model) = unit(xf_dir(&to_model, dir)) else { continue };
@@ -1122,6 +1125,7 @@ impl Session {
                         solids: vec![object.clone()],
                         at: Some(v.at),
                         named: Some(Named::Vertex(faces)),
+                        loop_edges: Vec::new(),
                     };
                     best = Some((px_err, depth, w));
                 }
@@ -1140,10 +1144,14 @@ impl Session {
         pixel: Option<(f64, f64)>,
         filter: RayFilter,
         max_depth: Option<f64>,
+        edge_loop: bool,
     ) -> Result<Option<Want>, String> {
-        let Some(e_px) = filter.edge_px() else {
+        let Some(mut e_px) = filter.edge_px() else {
             return Ok(None);
         };
+        if edge_loop {
+            e_px = e_px.max(EDGE_MODE_PX);
+        }
         let ev = self.shown_last().ok_or("nothing is built yet")?;
         let candidates: Vec<(String, [[f64; 4]; 3])> = ev
             .plate
@@ -1157,9 +1165,9 @@ impl Session {
             .map(|(i, p)| (p.object.clone(), ev.model_to_plate[i]))
             .collect();
         let ortho = pixel.is_some_and(|(fixed, per_depth)| fixed > 0.0 && per_depth.abs() < 1e-12);
-        let mut best: Option<(f64, f64, String, u32, P3)> = None;
+        let mut best: Option<(f64, f64, String, u32, P3, P3)> = None;
         for (object, to_plate) in candidates {
-            let Some(b) = self.exact_body(&object)? else { continue };
+            let Some(b) = self.exact_topology(&object)? else { continue };
             let scale = frame_scale(&to_plate);
             let to_model = fab_model::weave::invert(&to_plate);
             let Some(d_model) = unit(xf_dir(&to_model, dir)) else { continue };
@@ -1196,12 +1204,12 @@ impl Session {
                     px_err < *b_px - 1e-6 || ((px_err - *b_px).abs() <= 1e-6 && depth < *b_d)
                 });
                 if better {
-                    best = Some((px_err, depth, object.clone(), e.id, q_model));
+                    best = Some((px_err, depth, object.clone(), e.id, q_model, d_model));
                 }
             }
         }
-        let Some((_, _, object, eid, q_model)) = best else { return Ok(None) };
-        let Some(b) = self.exact_body(&object)? else { return Ok(None) };
+        let Some((_, _, object, eid, q_model, d_model)) = best else { return Ok(None) };
+        let Some(b) = self.exact_topology(&object)? else { return Ok(None) };
         let is_blend_face = |fid: u32| {
             b.faces
                 .iter()
@@ -1221,7 +1229,21 @@ impl Session {
             .filter(|c| c.contains(&eid))
             .unwrap_or_else(|| vec![eid]);
         let chained = chain.len() > 1;
-        let edge_pair = if chained {
+        let loop_edges = if edge_loop {
+            inspect::exact_edge_loop(&b, eid, None, Some(d_model))
+        } else {
+            Vec::new()
+        };
+        let loop_is_chain = !loop_edges.is_empty()
+            && chained
+            && loop_edges.len() == chain.len()
+            && loop_edges.iter().all(|id| chain.contains(id));
+        let use_chain = if edge_loop {
+            loop_is_chain || filter == RayFilter::Single(Some(Kind::Chain))
+        } else {
+            chained || filter == RayFilter::Single(Some(Kind::Chain))
+        };
+        let edge_pair = if use_chain && chained {
             chain
                 .iter()
                 .filter_map(|&id| edge_of(id))
@@ -1237,31 +1259,38 @@ impl Session {
                 Named::EdgeNear(e.at)
             }
         };
-        let out_kind = if filter == RayFilter::Single(Some(Kind::Chain)) || chained { Kind::Chain } else { Kind::Edge };
+        let out_kind = if use_chain { Kind::Chain } else { Kind::Edge };
         Ok(Some(Want {
             kind: out_kind,
             on: object.clone(),
             solids: vec![object],
             at: Some(q_model),
             named: Some(named),
+            loop_edges,
         }))
     }
 
     /// What the view's ray (plate frame) points at, as `filter` asks (`Single(None)`: as it lands).
     /// `pixel`: plate mm per pixel at the eye and per mm of depth.
-    fn want_at_ray(&mut self, from: P3, dir: P3, pixel: Option<(f64, f64)>, filter: RayFilter) -> Result<Option<Want>, String> {
+    fn want_at_ray(&mut self, from: P3, dir: P3, pixel: Option<(f64, f64)>, filter: RayFilter, edge_loop: bool) -> Result<Option<Want>, String> {
         let tracer = self.tracer()?;
         let Some(hit) = tracer.hit(from, dir) else {
+            if edge_loop && filter.allows_edge() {
+                if let Some(w) = self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, filter, None, true)? {
+                    return Ok(Some(w));
+                }
+                return self.off_mesh_vertex_at_ray(&tracer, from, dir, pixel, filter, None);
+            }
             if let Some(w) = self.off_mesh_vertex_at_ray(&tracer, from, dir, pixel, filter, None)? {
                 return Ok(Some(w));
             }
-            return self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, filter, None);
+            return self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, filter, None, false);
         };
         let ev = self.shown_last().ok_or("nothing is built yet")?;
         let to_plate = ev.fields.get(hit.part).and_then(|f| f.as_ref()).map_or(ev.model_to_plate[hit.part], |f| f.to_printer);
         let tol = tol_of(pixel, hit.depth, frame_scale(&to_plate));
         let at = Some(hit.point);
-        let want = |kind, solids| Want { kind, on: hit.object.clone(), solids, at, named: None };
+        let want = |kind, solids| Want { kind, on: hit.object.clone(), solids, at, named: None, loop_edges: Vec::new() };
         let body = want(Kind::Body, vec![hit.object.clone()]);
         if filter == RayFilter::Single(Some(Kind::Body)) {
             return Ok(Some(body));
@@ -1275,17 +1304,22 @@ impl Session {
                     let hit_t = dot(sub(hit.point, o), d);
                     (o, d, hit_t)
                 });
-                match self.exact_want(&hit.object, &hit.object, hit.point, ray_model, filter, tol) {
+                match self.exact_want(&hit.object, &hit.object, hit.point, ray_model, filter, tol, edge_loop) {
                     Ok(Some(w)) => return Ok(Some(w)),
                     Ok(None) => {
-                        if filter.allows_body() && self.exact_body(&hit.object)?.is_some() {
+                        if filter.allows_body() && self.exact_topology(&hit.object)?.is_some() {
+                            if edge_loop && filter.allows_edge() {
+                                if let Some(w) = self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5), true)? {
+                                    return Ok(Some(w));
+                                }
+                            }
                             if filter.allows_vertex() {
                                 if let Some(w) = self.off_mesh_vertex_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5))? {
                                     return Ok(Some(w));
                                 }
                             }
-                            if filter.allows_edge() {
-                                if let Some(w) = self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5))? {
+                            if filter.allows_edge() && !edge_loop {
+                                if let Some(w) = self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5), false)? {
                                     return Ok(Some(w));
                                 }
                             }
@@ -1293,13 +1327,18 @@ impl Session {
                         }
                     }
                     Err(e) => {
+                        if edge_loop && filter.allows_edge() {
+                            if let Some(w) = self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5), true)? {
+                                return Ok(Some(w));
+                            }
+                        }
                         if filter.allows_vertex() {
                             if let Some(w) = self.off_mesh_vertex_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5))? {
                                 return Ok(Some(w));
                             }
                         }
-                        if filter.allows_edge() {
-                            if let Some(w) = self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5))? {
+                        if filter.allows_edge() && !edge_loop {
+                            if let Some(w) = self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5), false)? {
                                 return Ok(Some(w));
                             }
                         }
@@ -1307,13 +1346,18 @@ impl Session {
                     }
                 }
             }
+            if edge_loop && filter.allows_edge() {
+                if let Some(w) = self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5), true)? {
+                    return Ok(Some(w));
+                }
+            }
             if filter.allows_vertex() {
                 if let Some(w) = self.off_mesh_vertex_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5))? {
                     return Ok(Some(w));
                 }
             }
-            if filter.allows_edge() {
-                if let Some(w) = self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5))? {
+            if filter.allows_edge() && !edge_loop {
+                if let Some(w) = self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5), false)? {
                     return Ok(Some(w));
                 }
             }
@@ -1330,13 +1374,18 @@ impl Session {
                 (_, None) => body,
             }));
         };
+        if edge_loop && filter.allows_edge() {
+            if let Some(w) = self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5), true)? {
+                return Ok(Some(w));
+            }
+        }
         if filter.allows_vertex() {
             if let Some(w) = self.off_mesh_vertex_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5))? {
                 return Ok(Some(w));
             }
         }
-        if filter.allows_edge() {
-            if let Some(w) = self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5))? {
+        if filter.allows_edge() && !edge_loop {
+            if let Some(w) = self.off_mesh_edge_at_ray(&tracer, from, dir, pixel, filter, Some(hit.depth + 1.5), false)? {
                 return Ok(Some(w));
             }
         }
@@ -1392,9 +1441,9 @@ impl Session {
         }))
     }
 
-    /// Solid `on`'s exact body on this build, read once per build; None when it is
-    /// not exact.
-    pub(crate) fn exact_body(&mut self, on: &str) -> Result<Option<Arc<fab_model::eval::ExactBody>>, String> {
+    /// Solid `on`'s exact topology (bounds, edges, faces, naming lineage) on this build, read once
+    /// per build without running volumetric mass/area integration; `None` when it is not exact.
+    pub(crate) fn exact_topology(&mut self, on: &str) -> Result<Option<Arc<fab_model::eval::ExactBody>>, String> {
         let current = match (&self.picks.on, &self.shown_last()) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,
@@ -1406,11 +1455,17 @@ impl Session {
         if let Some((_, b)) = self.picks.exact.iter().find(|(o, _)| o == on) {
             return Ok(b.clone());
         }
-        let b = self.eval.object_exact(on)?.map(Arc::new);
+        let b = self.eval.object_exact_topology(on)?.map(Arc::new);
         if current {
             self.picks.exact.push((on.to_string(), b.clone()));
         }
         Ok(b)
+    }
+
+    /// Solid `on`'s exact body with full volumetric measure (`volume` and `area`).
+    #[cfg(test)]
+    pub(crate) fn exact_body(&mut self, on: &str) -> Result<Option<Arc<fab_model::eval::ExactBody>>, String> {
+        Ok(self.eval.object_exact(on)?.map(Arc::new))
     }
 
     fn exact_face_mesh(&mut self, on: &str) -> Option<Arc<(Arc<makepad_csg_graph::TriMesh>, Arc<Vec<u32>>)>> {
@@ -1471,14 +1526,15 @@ impl Session {
     /// from. When `ray` is supplied, edges and vertices are tested by true perpendicular
     /// screen-space ray distance rather than a 3D sphere around `p`, so oblique foreshortened
     /// faces never prevent picking their sharp edges.
-    fn exact_want(&mut self, object: &str, on: &str, p: P3, ray: Option<(P3, P3, f64)>, filter: RayFilter, tol: f64) -> Result<Option<Want>, String> {
-        let Some(b) = self.exact_body(on)? else { return Ok(None) };
+    fn exact_want(&mut self, object: &str, on: &str, p: P3, ray: Option<(P3, P3, f64)>, filter: RayFilter, tol: f64, edge_loop: bool) -> Result<Option<Want>, String> {
+        let Some(b) = self.exact_topology(on)? else { return Ok(None) };
+        let loop_edges_active = edge_loop && filter.allows_edge();
         let edge_primary = matches!(
             filter,
             RayFilter::Single(Some(Kind::Edge | Kind::Chain | Kind::Crease | Kind::Edges))
                 | RayFilter::Combo { edge: true, face: false, body: false, .. }
         );
-        let reach = if edge_primary { 3.0 * tol } else { tol };
+        let reach = if edge_primary || loop_edges_active { 3.0 * tol } else { tol };
         let Some(at) = self.eval.object_exact_at(on, p, reach)? else { return Ok(None) };
         let face = at.face.and_then(|f| inspect::face_pick(&b, f));
         let is_blend_face = |fid: u32| {
@@ -1497,7 +1553,8 @@ impl Session {
         // their own edges behind 3D foreshortening.
         let pixel_mm = (tol / NEAR_PX).max(1e-6);
         let ray_edge = ray.and_then(|(o, d, hit_t)| {
-            let edge_reach = filter.edge_px().unwrap_or(EDGE_ANY_PX) * pixel_mm;
+            let base_px = filter.edge_px().unwrap_or(EDGE_ANY_PX);
+            let edge_reach = (if loop_edges_active { base_px.max(EDGE_MODE_PX) } else { base_px }) * pixel_mm;
             let on_face_slack = (edge_reach * 5.0).max(5.0);
             let other_slack = (edge_reach * 1.25).max(0.5);
             b.edges
@@ -1533,7 +1590,23 @@ impl Session {
             (at.edge, at.chain.clone(), p)
         };
         let chained = edge_chain.len() > 1;
-        let edge_pair = if chained {
+        let resolved_loop_edges = if loop_edges_active {
+            picked_edge_id
+                .map(|eid| inspect::exact_edge_loop(&b, eid, at.face, ray.map(|(_, d, _)| d)))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let loop_is_chain = !resolved_loop_edges.is_empty()
+            && chained
+            && resolved_loop_edges.len() == edge_chain.len()
+            && resolved_loop_edges.iter().all(|id| edge_chain.contains(id));
+        let use_chain = if loop_edges_active {
+            loop_is_chain
+        } else {
+            chained
+        };
+        let edge_pair = if use_chain {
             // Canonical anchor for the chain: prefer non-blend faces (so clicking either the
             // straight edge or its beveled continuation yields the same clean selector,
             // deduplicates Shift-clicks, and supplies planar face normals for drag gizmos).
@@ -1551,17 +1624,20 @@ impl Session {
                 .and_then(|id| b.edges.iter().find(|e| e.id == id && !e.smooth && e.size >= 1e-6 && e.points.len() >= 2))
                 .map(|e| Named::EdgeNear(e.at)),
         };
-        let edge_kind = if chained { Kind::Chain } else { Kind::Edge };
+        let edge_kind = if use_chain { Kind::Chain } else { Kind::Edge };
         let hit_bevel_face = at.face.filter(|&fid| {
             crate::round::bevel_origin_solid(&b, fid)
                 .is_some_and(|(_, sid)| self.existing_bevel_for_solid(on, &sid).is_some())
         });
-        let prefer_bevel_face = hit_bevel_face.is_some_and(|fid| {
-            edge_named.is_none() || picked_edge_id.is_some_and(|eid| is_bevel_face_own_edge(&b, eid, fid))
-        });
+        let prefer_bevel_face = !loop_edges_active
+            && hit_bevel_face.is_some_and(|fid| {
+                edge_named.is_none() || picked_edge_id.is_some_and(|eid| is_bevel_face_own_edge(&b, eid, fid))
+            });
         let want = |kind: Kind, named: Named| {
-            let at_pt = if matches!(kind, Kind::Edge | Kind::Chain) { edge_at } else { p };
-            Some(Want { kind, on: on.to_string(), solids: vec![object.to_string()], at: Some(at_pt), named: Some(named) })
+            let is_edge = matches!(kind, Kind::Edge | Kind::Chain);
+            let at_pt = if is_edge { edge_at } else { p };
+            let loop_edges = if is_edge { resolved_loop_edges.clone() } else { Vec::new() };
+            Some(Want { kind, on: on.to_string(), solids: vec![object.to_string()], at: Some(at_pt), named: Some(named), loop_edges })
         };
         let nearest_vertex = |v_px: f64, v_sphere: f64| {
             let verts = inspect::exact_vertices(&b);
@@ -1595,6 +1671,11 @@ impl Session {
                         return Ok(Some(w));
                     }
                 }
+                if loop_edges_active && edge {
+                    if let Some(named) = edge_named {
+                        return Ok(want(edge_kind, named));
+                    }
+                }
                 if vertex {
                     if !edge && !allow_face {
                         let hit_corner_bevel = hit_bevel_face.is_some_and(|fid| {
@@ -1618,6 +1699,7 @@ impl Session {
                             solids: vec![object.to_string()],
                             at: Some(vat),
                             named: Some(Named::Vertex(fs)),
+                            loop_edges: Vec::new(),
                         }));
                     }
                 }
@@ -1677,7 +1759,7 @@ impl Session {
             }
             RayFilter::Single(kind) => match kind {
             Some(Kind::Body) => None,
-            Some(Kind::Edit | Kind::Feature) => at.face.and_then(|f| exact_feature(&b, f, on)).map(|f| Want { kind: Kind::Feature, on: on.to_string(), solids: vec![f], at: Some(p), named: None }),
+            Some(Kind::Edit | Kind::Feature) => at.face.and_then(|f| exact_feature(&b, f, on)).map(|f| Want { kind: Kind::Feature, on: on.to_string(), solids: vec![f], at: Some(p), named: None, loop_edges: Vec::new() }),
             Some(Kind::Face) => face
                 .and_then(|f| {
                     let is_split = hit_bevel_face.is_none()
@@ -1706,6 +1788,7 @@ impl Session {
                         solids: vec![object.to_string()],
                         at: Some(vat),
                         named: Some(Named::Vertex(fs)),
+                        loop_edges: Vec::new(),
                     }),
                     None => return Err(format!("no corner vertex within {} pixels: point nearer a corner", VERTEX_MODE_PX)),
                 }
@@ -1757,6 +1840,18 @@ impl Session {
             _ => {
                 if prefer_bevel_face {
                     face.and_then(|f| want(Kind::Face, Named::Face(f)))
+                } else if loop_edges_active {
+                    match (edge_named, face, at.face) {
+                        (Some(named), _, _) => want(edge_kind, named),
+                        (None, Some(f), _) => {
+                            let is_split = hit_bevel_face.is_none()
+                                && b.faces.iter().filter(|fe| inspect::face_holds(&b, fe.id, &f)).count() > 1;
+                            let named = if is_split { Named::FaceNear(p) } else { Named::Face(f) };
+                            want(Kind::Face, named)
+                        }
+                        (None, None, Some(_)) => want(Kind::Face, Named::FaceNear(p)),
+                        _ => None,
+                    }
                 } else {
                     // Check sharp corner vertices first (tighter reach than explicit Vertex mode
                     // and edges so corners snap cleanly without stealing nearby edges).
@@ -1767,6 +1862,7 @@ impl Session {
                             solids: vec![object.to_string()],
                             at: Some(vat),
                             named: Some(Named::Vertex(fs)),
+                            loop_edges: Vec::new(),
                         })
                     } else {
                         match (edge_named, face, at.face) {
@@ -1793,7 +1889,7 @@ impl Session {
     /// override (used for corner vertices).
     /// `at`: where it was pointed at (it chooses among an edge's pieces).
     fn describe_exact(&mut self, want: &Want, first: &Facts, at: Option<P3>) -> Result<(String, Vec<String>, String, (String, Option<Written>), Vec<Vec<P3>>, Option<Arc<FaceSurface>>, bool, Option<(P3, P3)>), String> {
-        let b = self.exact_body(&want.on)?.ok_or_else(|| format!("`{}` is no longer an exact solid", short(&want.on)))?;
+        let b = self.exact_topology(&want.on)?.ok_or_else(|| format!("`{}` is no longer an exact solid", short(&want.on)))?;
         let named = want.named.clone().ok_or("an exact pick without its names")?;
         let statement = |f: &Facts| f.statement.as_ref().map_or(String::new(), |(place, text)| format!(" at {place} `{text}`"));
         let of = format!("`{}`{}", first.short, statement(first));
@@ -2054,7 +2150,7 @@ impl Session {
                         continue;
                     }
                     if let Some(t) = trace_field(&e.node, o, d, f.shape.min, f.shape.max) {
-                        rows.push((Want { on: hit.object.clone(), kind: Kind::Edit, solids: vec![solid], at: Some(add_scaled(o, d, t)), named: None }, t / scale));
+                        rows.push((Want { on: hit.object.clone(), kind: Kind::Edit, solids: vec![solid], at: Some(add_scaled(o, d, t)), named: None, loop_edges: Vec::new() }, t / scale));
                     }
                 }
                 rows.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -2062,7 +2158,7 @@ impl Session {
                 if let (Some(w), Some((r, dist))) = (at.winner.and_then(name), at.runner) {
                     if dist.abs() <= 3.0 * tol + at.joint.map_or(0.0, |j| j.1) {
                         if let Some(r) = name(r) {
-                            rows.push((Want { on: hit.object.clone(), kind: Kind::Crease, solids: vec![w, r], at: Some(hit.point), named: None }, hit.depth));
+                            rows.push((Want { on: hit.object.clone(), kind: Kind::Crease, solids: vec![w, r], at: Some(hit.point), named: None, loop_edges: Vec::new() }, hit.depth));
                         }
                     }
                 }
@@ -2076,22 +2172,22 @@ impl Session {
                     for solid in pp.objects.iter().filter(|s| **s != hit.object) {
                         let Some((lo, hi)) = ev.objects.iter().find(|i| &i.name == solid).and_then(|i| i.bounds) else { continue };
                         if let Some((t0, _)) = slab(o, d, lo, hi) {
-                            rows.push((Want { on: hit.object.clone(), kind: Kind::Feature, solids: vec![solid.clone()], at: Some(add_scaled(o, d, t0.max(0.0))), named: None }, t0 / scale));
+                            rows.push((Want { on: hit.object.clone(), kind: Kind::Feature, solids: vec![solid.clone()], at: Some(add_scaled(o, d, t0.max(0.0))), named: None, loop_edges: Vec::new() }, t0 / scale));
                         }
                     }
                 }
                 rows[exact_rows..].sort_by(|a, b| a.1.total_cmp(&b.1));
             }
         }
-        rows.push((Want { on: hit.object.clone(), kind: Kind::Body, solids: vec![hit.object.clone()], at: Some(hit.point), named: None }, hit.depth));
+        rows.push((Want { on: hit.object.clone(), kind: Kind::Body, solids: vec![hit.object.clone()], at: Some(hit.point), named: None, loop_edges: Vec::new() }, hit.depth));
         Ok(rows)
     }
 
     fn exact_rows(&mut self, object: &str, on: &str, at_point: P3, depth: f64, tol: f64) -> Result<Vec<(Want, f64)>, String> {
         let mut rows = Vec::new();
-        if let Some(b) = self.exact_body(on)? {
+        if let Some(b) = self.exact_topology(on)? {
             if let Some(at) = self.eval.object_exact_at(on, at_point, 3.0 * tol)? {
-                let row = |kind: Kind, named: Named| (Want { on: on.to_string(), kind, solids: vec![object.to_string()], at: Some(at_point), named: Some(named) }, depth);
+                let row = |kind: Kind, named: Named| (Want { on: on.to_string(), kind, solids: vec![object.to_string()], at: Some(at_point), named: Some(named), loop_edges: Vec::new() }, depth);
                 if let Some(face) = at.face.and_then(|f| inspect::face_pick(&b, f)) {
                     rows.push(row(Kind::Face, Named::Face(face)));
                 }
@@ -2112,13 +2208,13 @@ impl Session {
                     .map(|(v, _)| (v.at, inspect::vertex_faces(&b, v).unwrap_or_default()))
                 {
                     rows.push((
-                        Want { on: on.to_string(), kind: Kind::Vertex, solids: vec![object.to_string()], at: Some(vat), named: Some(Named::Vertex(fs)) },
+                        Want { on: on.to_string(), kind: Kind::Vertex, solids: vec![object.to_string()], at: Some(vat), named: Some(Named::Vertex(fs)), loop_edges: Vec::new() },
                         depth,
                     ));
                 }
                 if on != object {
                     if let Some(id) = at.face.and_then(|f| exact_feature(&b, f, on)) {
-                        rows.push((Want { kind: Kind::Feature, on: on.into(), solids: vec![id], at: Some(at_point), named: None }, depth));
+                        rows.push((Want { kind: Kind::Feature, on: on.into(), solids: vec![id], at: Some(at_point), named: None, loop_edges: Vec::new() }, depth));
                     }
                 }
             }
@@ -2141,7 +2237,7 @@ impl Session {
                 return Err(reason());
             }
         }
-        if self.exact_body(&on)?.is_none() {
+        if self.exact_topology(&on)?.is_none() {
             return Err(format!("'{on}' of '{object}' is not an exact solid"));
         }
         Ok(on)
@@ -2158,14 +2254,14 @@ impl Session {
         match v {
             Value::Str(name) => {
                 let f = self.facts(name)?;
-                Ok(Want { kind: kind_for(self, &f), on: f.object, solids: vec![f.id], at: None, named: None })
+                Ok(Want { kind: kind_for(self, &f), on: f.object, solids: vec![f.id], at: None, named: None, loop_edges: Vec::new() })
             }
             Value::Arr(pair) => {
                 let names: Vec<String> = pair.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
                 if names.len() != 2 || pair.len() != 2 {
                     return Err("a crease is two solids' names: [\"body\" \"knob\"]".into());
                 }
-                Ok(Want { kind: Kind::Crease, on: self.facts(&names[0])?.object, solids: names, at: None, named: None })
+                Ok(Want { kind: Kind::Crease, on: self.facts(&names[0])?.object, solids: names, at: None, named: None, loop_edges: Vec::new() })
             }
             Value::Obj(_) => {
                 let at = match v.get("at") {
@@ -2205,7 +2301,7 @@ impl Session {
                         (Named::Vertex(_), None | Some(Kind::Vertex)) => Kind::Vertex,
                         (_, Some(k)) => return Err(format!("'select' `{text}` is not a {}", k.name())),
                     };
-                    return Ok(Want { kind, on, solids: vec![first.object], at: near.or(at), named: Some(named) });
+                    return Ok(Want { kind, on, solids: vec![first.object], at: near.or(at), named: Some(named), loop_edges: Vec::new() });
                 }
                 let kind = match kind {
                     Some(k) => k,
@@ -2216,12 +2312,56 @@ impl Session {
                 if (kind == Kind::Crease) != (solids.len() == 2) {
                     return Err("a crease names two solids, every other pick one".into());
                 }
+                let expected_normal = match v.get("normal") {
+                    Some(nv) => Some(unit(point_arg::<3>(nv).map_err(|e| format!("'normal': {e}"))?).ok_or("'normal' has no length")?),
+                    None => None,
+                };
+                let max_off = v.get("max_off").and_then(number);
+                if matches!(kind, Kind::Face) && (expected_normal.is_some() || max_off.is_some()) {
+                    let p = at.ok_or("a face with 'normal' or 'max_off' needs 'at'")?;
+                    let Some(b) = self.exact_topology(&on)? else {
+                        return Err(format!("`{}` is not an exact part with named faces", short(&on)));
+                    };
+                    let max_d = max_off.unwrap_or(1.0);
+                    let at_res = self
+                        .eval
+                        .object_exact_at(&on, p, 1.0 / 3.0)?
+                        .ok_or_else(|| format!("`{}` has no exact face at point", short(&on)))?;
+                    if at_res.off > max_d {
+                        return Err(format!("no face within {max_d:.2} mm of cap point (nearest is {:.2} mm)", at_res.off));
+                    }
+                    let fid = at_res.face.ok_or("no face at cap point")?;
+                    if let Some(exp_n) = expected_normal {
+                        if let Some(fe) = b.faces.iter().find(|f| f.id == fid) {
+                            if let Some(fnorm) = fe.normal {
+                                if dot(fnorm, exp_n) < 0.65 {
+                                    return Err("nearest face normal does not match cap normal".into());
+                                }
+                            }
+                        }
+                    }
+                    let named = match inspect::face_pick(&b, fid) {
+                        Some(f) => {
+                            let is_split = b.faces.iter().filter(|fe| inspect::face_holds(&b, fe.id, &f)).count() > 1;
+                            if is_split { Named::FaceNear(p) } else { Named::Face(f) }
+                        }
+                        None => Named::FaceNear(p),
+                    };
+                    return Ok(Want {
+                        kind: Kind::Face,
+                        on,
+                        solids: vec![first.object],
+                        at: Some(p),
+                        named: Some(named),
+                        loop_edges: Vec::new(),
+                    });
+                }
                 if matches!(kind, Kind::Face | Kind::Edge | Kind::Chain | Kind::Vertex) || (!view_row && at.is_some() && v.get("on").is_some() && matches!(kind, Kind::Feature | Kind::Edit)) {
                     let p = at.ok_or("a face, edge, chain or vertex is named by 'select' (as fab.exact writes it), or pointed at with 'at'")?;
                     // a point the AI names has no pixel: an edge within a millimetre
-                    return self.exact_want(&first.object, &on, p, None, RayFilter::Single(Some(kind)), 1.0 / 3.0)?.ok_or_else(|| format!("`{}` is not an exact part with named faces: pick a feature or a spot", short(&on)));
+                    return self.exact_want(&first.object, &on, p, None, RayFilter::Single(Some(kind)), 1.0 / 3.0, false)?.ok_or_else(|| format!("`{}` is not an exact part with named faces: pick a feature or a spot", short(&on)));
                 }
-                Ok(Want { kind, on, solids, at, named: None })
+                Ok(Want { kind, on, solids, at, named: None, loop_edges: Vec::new() })
             }
             _ => Err("a pick is a solid's name, two names (a crease), or {solid at kind}".into()),
         }
@@ -2274,7 +2414,7 @@ impl Session {
                     self.pick_step(&old.object, &old.on)?;
                 }
                 let named = old.named.as_ref().and_then(|n| self.renamed(&before, &old.on, n)).or_else(|| old.named.clone());
-                self.describe(&Want { kind: old.kind, on: old.on.clone(), solids: old.solids.clone(), at: old.at.map(|a| a.0), named })
+                self.describe(&Want { kind: old.kind, on: old.on.clone(), solids: old.solids.clone(), at: old.at.map(|a| a.0), named, loop_edges: Vec::new() })
             })();
             match described {
                 Ok(mut pick) => {
@@ -2297,7 +2437,7 @@ impl Session {
     /// the solids since renamed (a key whose solid has another id now); None when none was.
     fn renamed(&mut self, before: &[(String, Option<Arc<fab_model::eval::ExactBody>>)], on: &str, named: &Named) -> Option<Named> {
         let old = before.iter().find(|(o, _)| o == on)?.1.clone()?;
-        let new = self.exact_body(on).ok()??;
+        let new = self.exact_topology(on).ok()??;
         let ids: Vec<(&str, &str)> = old.parts.iter().filter_map(|(k, was)| new.parts.get(k).filter(|now| *now != was).map(|now| (was.as_str(), now.as_str()))).collect();
         if ids.is_empty() {
             return None;
@@ -2360,7 +2500,26 @@ impl Session {
             // the view draws what a click would take: its outline (and face surface) too
             return Ok(match want {
                 Some(w) => {
-                    let pick = self.describe_hit(&w, normal)?;
+                    let mut pick = self.describe_hit(&w, normal)?;
+                    if !w.loop_edges.is_empty() {
+                        if let Ok(Some(b)) = self.exact_topology(&w.on) {
+                            let lines: Vec<Vec<P3>> = w
+                                .loop_edges
+                                .iter()
+                                .filter_map(|&eid| b.edges.iter().find(|e| e.id == eid))
+                                .map(|e| e.points.clone())
+                                .collect();
+                            if !lines.is_empty() {
+                                pick.outline = lines;
+                            }
+                        }
+                        pick.kind = Kind::Edge;
+                        pick.label = if w.loop_edges.len() > 1 {
+                            format!("loop ({} edges)", w.loop_edges.len())
+                        } else {
+                            format!("loop ({})", pick.label)
+                        };
+                    }
                     self.picks.last_hover_surface = if matches!(pick.kind, Kind::Face | Kind::Feature) {
                         pick.surface.clone()
                     } else {
@@ -2398,12 +2557,63 @@ impl Session {
             }
             return Ok(self.picks_value(drain));
         };
+        let same_pick = |a: &Pick, b: &Pick| a.on == b.on && a.kind == b.kind && a.solids == b.solids && a.selector == b.selector;
+        if want.loop_edges.len() > 1 && want.kind != Kind::Chain {
+            let mut loop_picks: Vec<Pick> = Vec::new();
+            if let Ok(Some(b)) = self.exact_topology(&want.on) {
+                let last_i = want.loop_edges.len().saturating_sub(1);
+                for (idx, &eid) in want.loop_edges.iter().enumerate() {
+                    let Some(e) = b.edges.iter().find(|e| e.id == eid) else { continue };
+                    let named = match inspect::edge_pair(&b, e) {
+                        Some(pair) => Named::Edge(pair),
+                        None => Named::EdgeNear(e.at),
+                    };
+                    let at_pt = if idx == last_i { want.at.or(Some(e.at)) } else { Some(e.at) };
+                    let edge_want = Want {
+                        kind: Kind::Edge,
+                        on: want.on.clone(),
+                        solids: want.solids.clone(),
+                        at: at_pt,
+                        named: Some(named),
+                        loop_edges: Vec::new(),
+                    };
+                    if let Ok(p) = self.describe_hit(&edge_want, if idx == last_i { normal } else { None }) {
+                        if !loop_picks.iter().any(|q| same_pick(q, &p)) {
+                            loop_picks.push(p);
+                        }
+                    }
+                }
+            }
+            if !loop_picks.is_empty() {
+                if !adding {
+                    self.picks.list.clear();
+                    for p in loop_picks {
+                        self.add_pick(p);
+                    }
+                } else {
+                    let all_present = loop_picks
+                        .iter()
+                        .all(|lp| self.picks.list.iter().any(|p| same_pick(p, lp)));
+                    if all_present {
+                        self.picks.list.retain(|p| !loop_picks.iter().any(|lp| same_pick(p, lp)));
+                        self.picks.rev += 1;
+                    } else {
+                        for p in loop_picks {
+                            if !self.picks.list.iter().any(|q| same_pick(q, &p)) {
+                                self.add_pick(p);
+                            }
+                        }
+                    }
+                }
+                return Ok(self.picks_value(drain));
+            }
+        }
         let pick = self.describe_hit(&want, normal)?;
         if !adding {
             self.picks.list.clear();
         }
         // Picking what is picked again takes it off (Shift), or keeps it alone.
-        let again = self.picks.list.iter().position(|p| p.on == pick.on && p.kind == pick.kind && p.solids == pick.solids && p.selector == pick.selector);
+        let again = self.picks.list.iter().position(|p| same_pick(p, &pick));
         match again {
             Some(i) if adding => {
                 self.picks.list.remove(i);
@@ -2439,7 +2649,7 @@ impl Session {
                 Ok(S::Nil)
             }
             ViewPick::Select(args) => self.select(&args, false),
-            ViewPick::Point { hit, kind, gesture } => self.view_point(hit.as_ref(), &kind, gesture),
+            ViewPick::Point { hit, kind, gesture, edge_loop } => self.view_point(hit.as_ref(), &kind, gesture, edge_loop),
         };
         match result {
             Ok(v) => Reply::ok(v),
@@ -2447,13 +2657,13 @@ impl Session {
         }
     }
 
-    fn view_point(&mut self, hit: Option<&ViewHit>, filter: &str, gesture: Gesture) -> Result<S, String> {
+    fn view_point(&mut self, hit: Option<&ViewHit>, filter: &str, gesture: Gesture, edge_loop: bool) -> Result<S, String> {
         let Some(hit) = hit else {
             return if matches!(gesture, Gesture::Along) { Ok(self.view_rows(Vec::new(), None)) } else { self.point_result(None, gesture, None, false) };
         };
         let on = self.pick_step(&hit.object, &hit.on)?;
         let tol = NEAR_PX * hit.pixel;
-        let want = |kind| Want { on: on.clone(), kind, solids: vec![hit.object.clone()], at: Some(hit.at), named: None };
+        let want = |kind| Want { on: on.clone(), kind, solids: vec![hit.object.clone()], at: Some(hit.at), named: None, loop_edges: Vec::new() };
         if matches!(gesture, Gesture::Along) {
             let mut rows = self.exact_rows(&hit.object, &on, hit.at, hit.depth, tol)?;
             let first_feature = rows.len();
@@ -2488,7 +2698,7 @@ impl Session {
                     let o = add_scaled(hit.at, d, -hit_t);
                     (o, d, hit_t)
                 });
-                match self.exact_want(&hit.object, &on, hit.at, ray_model, rf, tol)? {
+                match self.exact_want(&hit.object, &on, hit.at, ray_model, rf, tol, edge_loop)? {
                     Some(w) => Some(w),
                     None if rf.allows_body() => Some(want(Kind::Body)),
                     None => None,
@@ -2531,6 +2741,7 @@ impl Session {
             Some(k) => RayFilter::parse(k).ok_or_else(|| format!("'kind' is any, edit, crease, edges, spot, feature, body, face, edge, chain, vertex, or a '+' combination; not '{k}'"))?,
         };
         let adding = args.get("add").and_then(Value::as_bool) == Some(true);
+        let edge_loop = args.get("loop").and_then(Value::as_bool) == Some(true);
         // The view's ray, or a pixel of a render's view.
         let ray = match (args.get("ray"), args.get("camera")) {
             (Some(r), _) => {
@@ -2560,7 +2771,7 @@ impl Session {
                 let rows = self.along(from, dir, pixel)?;
                 return Ok(self.view_rows(rows, None));
             }
-            let want = self.want_at_ray(from, dir, pixel, kind)?;
+            let want = self.want_at_ray(from, dir, pixel, kind, edge_loop)?;
             let gesture = if args.get("hover").and_then(Value::as_bool) == Some(true) { Gesture::Hover } else { Gesture::Click { add: adding } };
             return self.point_result(want, gesture, None, drain);
         }
@@ -2594,7 +2805,9 @@ impl Session {
             Value::Arr(items) => items.iter().collect(),
             one => vec![one],
         };
-        // Every pick resolves, or nothing changes.
+        let best_effort = args.get("best_effort").and_then(Value::as_bool) == Some(true);
+        // Every pick resolves, or nothing changes (unless `best_effort` skips unresolved caps,
+        // e.g. when a downward surface extrusion cuts all the way through as a through-hole).
         let mut picks = Vec::new();
         let mut problems = Vec::new();
         for (i, item) in items.iter().enumerate() {
@@ -2603,10 +2816,10 @@ impl Session {
                 Err(e) => problems.push(format!("pick {}: {e}", i + 1)),
             }
         }
-        if !problems.is_empty() {
+        if !best_effort && !problems.is_empty() {
             return Err(format!("{}. Nothing was changed", problems.join("; ")));
         }
-        if replace {
+        if replace && (!best_effort || !picks.is_empty()) {
             self.picks.list.clear();
             self.picks.rev += 1;
         }

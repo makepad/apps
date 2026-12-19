@@ -225,7 +225,7 @@ impl Session {
         let faces: Vec<_> = picks.iter().filter(|p| p.kind == Kind::Face).collect();
         let p = *faces.last().ok_or(NOTHING)?;
         let Some(Named::Face(name)) = &p.named else { return Err(NOTHING.into()) };
-        let b = self.exact_body(&p.on)?.ok_or_else(|| format!("`{}` is not an exact part: pull takes an exact part's face", p.on))?;
+        let b = self.exact_topology(&p.on)?.ok_or_else(|| format!("`{}` is not an exact part: pull takes an exact part's face", p.on))?;
         let params = self.params()?;
         let (inst, k) = self.build_on(&faces)?;
         let program = &inst.script.program;
@@ -469,7 +469,7 @@ impl Session {
         let faces: Vec<_> = picks.iter().filter(|p| p.kind == Kind::Face).collect();
         let p = *faces.last().ok_or(NOTHING)?;
         let Some(Named::Face(name)) = &p.named else { return Err(NOTHING.into()) };
-        let b = self.exact_body(&p.on)?.ok_or_else(|| format!("`{}` is not an exact part: extrude takes an exact part's face", p.on))?;
+        let b = self.exact_topology(&p.on)?.ok_or_else(|| format!("`{}` is not an exact part: extrude takes an exact part's face", p.on))?;
         let params = self.params()?;
         let (inst, k) = self.build_on(&faces)?;
         let program = &inst.script.program;
@@ -503,7 +503,7 @@ impl Session {
         let faces: Vec<_> = picks.iter().filter(|p| p.kind == Kind::Face).collect();
         let p = *faces.last().ok_or(NOTHING)?;
         let Some(Named::Face(name)) = &p.named else { return Ok(None) };
-        let Some(b) = self.exact_body(&p.on)? else { return Ok(None) };
+        let Some(b) = self.exact_topology(&p.on)? else { return Ok(None) };
         let (inst, k) = self.build_on(&faces)?;
         let program = &inst.script.program;
         let step = &program.solids[k];
@@ -560,7 +560,7 @@ impl Session {
         let faces: Vec<_> = picks.iter().filter(|p| p.kind == Kind::Face).collect();
         let p = *faces.last().ok_or(NOTHING)?;
         let Some(Named::Face(name)) = &p.named else { return Err(NOTHING.into()) };
-        let b = self.exact_body(&p.on)?.ok_or_else(|| format!("`{}` is not an exact part", p.on))?;
+        let b = self.exact_topology(&p.on)?.ok_or_else(|| format!("`{}` is not an exact part", p.on))?;
         let (inst, k) = self.build_on(&faces)?;
         let program = &inst.script.program;
         let step = &program.solids[k];
@@ -810,6 +810,7 @@ mod tests {
             hit: Some(hit_at([10.0, 40.0, 0.0])),
             kind: "face".into(),
             gesture: Gesture::Click { add: false },
+            edge_loop: false,
         });
         assert!(r_in.ok && s.picks.list.len() == 1, "inner pick failed: {}", r_in.text);
         let p_in = s.picks.list[0].clone();
@@ -819,6 +820,7 @@ mod tests {
             hit: Some(hit_at([55.0, 40.0, 0.0])),
             kind: "face".into(),
             gesture: Gesture::Click { add: false },
+            edge_loop: false,
         });
         assert!(r_out.ok && s.picks.list.len() == 1, "outer ring pick failed: {}", r_out.text);
         let p_out = s.picks.list[0].clone();

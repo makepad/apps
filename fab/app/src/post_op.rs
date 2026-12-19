@@ -1995,10 +1995,10 @@ impl App {
                 }
             } else {
                 self.post_op.open_when_ready = false;
-                if !done.text.is_empty() {
-                    self.state.ui.notices.say(
+                if !done.text.is_empty() && model_host::reason(&done.text) != "cancelled" {
+                    self.state.ui.notices.error(
                         NoticeView::Plate,
-                        format!("Adjustment failed: {}", model_host::reason(&done.text)),
+                        format!("Adjustment failed: {}", crate::modeling_failure_why(&done.text)),
                     );
                 }
             }
@@ -2152,11 +2152,18 @@ impl App {
 
                 // C. Worker preview on the pre-gesture base snapshot `S0` for all edit-backed ops.
                 if let (Some(seq), Some(base), Some(host)) = (last.undo_seq, &last.base, &mut self.host) {
-                    if let Ok(changes) = compute_changes(&target, base) {
-                        self.post_op.worker_preview_active = true;
-                        let pv = fab_model::params::PValue::Num(values.first().copied().unwrap_or(0.0));
-                        let gen = host.preview_changes_on_base(seq, "post_op".into(), pv, changes);
-                        self.preview_latest = gen;
+                    match compute_changes(&target, base) {
+                        Ok(changes) => {
+                            self.post_op.worker_preview_active = true;
+                            let pv = fab_model::params::PValue::Num(values.first().copied().unwrap_or(0.0));
+                            let gen = host.preview_changes_on_base(seq, "post_op".into(), pv, changes);
+                            self.preview_latest = gen;
+                        }
+                        Err(msg) => {
+                            self.state.ui.notices.error(NoticeView::Plate, msg);
+                            self.notice_is_preview = true;
+                            cx.redraw_all();
+                        }
                     }
                 }
             }
@@ -2249,7 +2256,7 @@ impl App {
                             Ok(PartAmend::Edit(edits)) => (host.amend_edit(seq, edits), None),
                             Err(msg) => {
                                 self.clear_post_op_preview_state(cx);
-                                self.state.ui.notices.say(NoticeView::Plate, msg);
+                                self.state.ui.notices.error(NoticeView::Plate, msg);
                                 cx.redraw_all();
                                 return;
                             }
@@ -2316,10 +2323,35 @@ impl App {
                             return;
                         };
                         match compute_changes(&target, base) {
-                            Ok(edits) => (host.amend_edit(seq, edits), None),
+                            Ok(edits) => {
+                                let id = host.amend_edit(seq, edits);
+                                let amend_caps = match &target {
+                                    LastOpKind::SketchSurfaceExtrude { splines, target: surf_target, height } => {
+                                        let plan_res = if splines.len() == 1 {
+                                            merge::surface_extrude_plan(&base.compiled, &base.evaluated, &splines[0].0, &splines[0].1, surf_target, *height)
+                                        } else {
+                                            merge::surface_extrude_many_plan(&base.compiled, &base.evaluated, splines, surf_target, *height)
+                                        };
+                                        plan_res
+                                            .ok()
+                                            .map(|p| crate::surface_extrude_cap_targets(&base.compiled, splines, *height, (p.instance, p.object_name)))
+                                            .unwrap_or_default()
+                                    }
+                                    LastOpKind::SketchMake { instance, make } => {
+                                        let act = PartAction::SketchMake { instance: instance.clone(), make: make.clone() };
+                                        let created = plate_edit::sketch_make_created(&base.compiled, &act);
+                                        crate::sketch_make_cap_targets(&base.compiled, &act, &created)
+                                    }
+                                    _ => Vec::new(),
+                                };
+                                if !amend_caps.is_empty() {
+                                    self.cap_select_job = Some((id, amend_caps));
+                                }
+                                (id, None)
+                            }
                             Err(msg) => {
                                 self.clear_post_op_preview_state(cx);
-                                self.state.ui.notices.say(NoticeView::Plate, msg);
+                                self.state.ui.notices.error(NoticeView::Plate, msg);
                                 cx.redraw_all();
                                 return;
                             }

@@ -16,6 +16,7 @@ use crate::api::*;
 use crate::print::panel::{export_failure, slice_status};
 use crate::print::SliceStatus;
 use crate::ui::job_strip::JOB_LINE_CHARS;
+use makepad_widgets_core::tip::TipWidgetRefExt;
 use makepad_widgets_core::*;
 
 script_mod! {
@@ -33,25 +34,61 @@ script_mod! {
         new_batch: true
         show_bg: true
         a11y: {role: "status" label: "Status"}
-        // the caption's ground, a hairline along its top
+        // the caption's ground, a hairline along its top (subtly red-tinted on errors)
         draw_bg +: {
+            err: instance(0.0)
             pixel: fn() {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
                 sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
-                sdf.fill(fab.color_topbar)
+                sdf.fill(mix(fab.color_topbar, fab.color_error, 0.10 * self.err))
                 sdf.rect(0.0, 0.0, self.rect_size.x, 1.0)
-                sdf.fill(fab.color_border)
+                sdf.fill(mix(fab.color_border, fab.color_error, 0.65 * self.err))
                 return sdf.result
             }
         }
-        message := mod.widgets.FabLabelSmall{
-            width: Fill
-            text: ""
-            max_lines: 1
-            text_overflow: TextOverflow.Ellipsis
-            draw_text +: {
-                warn: instance(0.0)
-                get_color: fn() { return mix(fab.color_text_dim, fab.color_warning, self.warn) }
+        message_tip := mod.widgets.FabTip{
+            place: TipPlace.TopStart
+            wrap_width: 520
+            message_row := View{
+                width: Fill
+                height: Fill
+                flow: Right
+                align: Align{y: 0.5}
+                spacing: 6
+                badge := View{
+                    visible: false
+                    width: 13
+                    height: 13
+                    show_bg: true
+                    draw_bg +: {
+                        err: instance(0.0)
+                        pixel: fn() {
+                            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                            let c = self.rect_size * 0.5
+                            let r = min(c.x, c.y) - 0.5
+                            sdf.circle(c.x, c.y, r)
+                            sdf.fill(mix(fab.color_warning, fab.color_error, self.err))
+                            sdf.box(c.x - 0.85, c.y - 3.6, 1.7, 4.4, 0.8)
+                            sdf.fill(fab.color_topbar)
+                            sdf.circle(c.x, c.y + 2.6, 0.95)
+                            sdf.fill(fab.color_topbar)
+                            return sdf.result
+                        }
+                    }
+                }
+                message := mod.widgets.FabLabelSmall{
+                    width: Fill
+                    text: ""
+                    max_lines: 1
+                    text_overflow: TextOverflow.Ellipsis
+                    draw_text +: {
+                        warn: instance(0.0)
+                        err: instance(0.0)
+                        get_color: fn() {
+                            return mix(mix(fab.color_text_dim, fab.color_warning, self.warn), fab.color_error, self.err)
+                        }
+                    }
+                }
             }
         }
         slice := View{
@@ -86,7 +123,7 @@ script_mod! {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Said {
     message: String,
-    warn: bool,
+    severity: NoticeSeverity,
     slice: Option<(String, Option<f32>)>,
     info: String,
 }
@@ -104,11 +141,34 @@ impl FabStatusBar {
         if self.said.as_ref() == Some(&said) {
             return;
         }
-        let message = self.view.label(cx, ids!(message));
+        let is_warn = said.severity == NoticeSeverity::Warning && !said.message.is_empty();
+        let is_err = said.severity == NoticeSeverity::Error && !said.message.is_empty();
+        self.view.draw_bg.set_dyn_instance(cx, live_id!(err), &[if is_err { 1.0 } else { 0.0 }]);
+        let badge = self.view.view(cx, ids!(message_tip.message_row.badge));
+        badge.set_visible(cx, is_warn || is_err);
+        if is_warn || is_err {
+            if let Some(mut b) = badge.borrow_mut() {
+                b.draw_bg.set_dyn_instance(cx, live_id!(err), &[if is_err { 1.0 } else { 0.0 }]);
+            }
+        }
+        let message = self.view.label(cx, ids!(message_tip.message_row.message));
         message.set_text(cx, &said.message);
         if let Some(mut label) = message.borrow_mut() {
-            label.draw_text.set_dyn_instance(cx, live_id!(warn), &[if said.warn { 1.0 } else { 0.0 }]);
+            label.draw_text.set_dyn_instance(cx, live_id!(warn), &[if is_warn { 1.0 } else { 0.0 }]);
+            label.draw_text.set_dyn_instance(cx, live_id!(err), &[if is_err { 1.0 } else { 0.0 }]);
         }
+        let tip = self.view.widget(cx, ids!(message_tip));
+        let tip_text = if is_err || is_warn { said.message.as_str() } else { "" };
+        if let Some(mut inner) = tip.as_tip().borrow_mut() {
+            inner.intent = if is_err {
+                makepad_widgets_core::badge::BadgeIntent::Error
+            } else if is_warn {
+                makepad_widgets_core::badge::BadgeIntent::Warning
+            } else {
+                makepad_widgets_core::badge::BadgeIntent::Neutral
+            };
+        }
+        tip.as_tip().set_text(tip_text);
         let slice = self.view.view(cx, ids!(slice));
         slice.set_visible(cx, said.slice.is_some());
         if let Some((text, progress)) = &said.slice {
@@ -159,11 +219,11 @@ pub fn sync(cx: &mut Cx, bar: &WidgetRef, state: &AppState) {
 fn said(state: &AppState) -> Said {
     // the newest notice, of whichever view, else the tool's hint
     let notice = state.ui.notices.iter().max_by(|a, b| a.at.total_cmp(&b.at));
-    let (message, warn) = match notice {
-        Some(n) => (n.text.clone(), n.standing),
-        None => (tool_hint(state), false),
+    let (message, severity) = match notice {
+        Some(n) => (n.text.clone(), n.severity),
+        None => (tool_hint(state), NoticeSeverity::Info),
     };
-    Said { message, warn, slice: slice_line(state), info: status_info(state) }
+    Said { message, severity, slice: slice_line(state), info: status_info(state) }
 }
 
 /// Plate counts, any printability issue count in Print mode, and the active machine profile
@@ -263,5 +323,30 @@ mod tests {
         state.ui.document_info.clear();
         state.plate.parts = vec![PlatePart::default(), PlatePart::default()];
         assert_eq!(status_info(&state), "2 parts · Two materials (virtual)");
+    }
+
+    #[test]
+    fn said_preserves_error_warning_and_info_severities() {
+        let mut state = AppState::default();
+        assert_eq!(said(&state).severity, NoticeSeverity::Info);
+
+        state.ui.notices.say(NoticeView::Plate, "Duplicated 1 copy".into());
+        let s = said(&state);
+        assert_eq!(s.message, "Duplicated 1 copy");
+        assert_eq!(s.severity, NoticeSeverity::Info);
+
+        state.ui.notices.warn(NoticeView::Plate, "Fillet capped at 2 mm: narrow face".into());
+        let s = said(&state);
+        assert_eq!(s.severity, NoticeSeverity::Warning);
+
+        state.ui.notices.error(NoticeView::Plate, "Fillet failed: radius too large".into());
+        let s = said(&state);
+        assert_eq!(s.message, "Fillet failed: radius too large");
+        assert_eq!(s.severity, NoticeSeverity::Error);
+
+        state.ui.notices.stand_error(NoticeView::Plate, "Failed: open shell".into());
+        let s = said(&state);
+        assert_eq!(s.severity, NoticeSeverity::Error);
+        assert!(state.ui.notices.get(NoticeView::Plate).unwrap().standing);
     }
 }

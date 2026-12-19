@@ -563,9 +563,14 @@ impl ToolController for ToolSet {
                         let toggle = state.ui.nav.toggles_selection(&mods);
                         match input.hit {
                             Some(hit) => {
-                                // In the Edit shape mode it adds or takes off a pick, and keeps
-                                // the part it is on picked.
-                                if toggle && crate::tools::picks::active(state) {
+                                // In the Edit shape mode (or Shift+Alt loop-entering sequential
+                                // mode on the already-selected model), keep the owning part selected.
+                                let keep_selected = toggle
+                                    && (crate::tools::picks::active(state)
+                                        || (mods.alt
+                                            && crate::tools::picks::sequential_ready(state)
+                                            && state.scene_state.selection.contains(hit.element)));
+                                if keep_selected {
                                     cx.action(ShellAction::SelectAdd(hit.element));
                                 } else if toggle {
                                     cx.action(ShellAction::SelectToggle(hit.element));
@@ -580,16 +585,42 @@ impl ToolController for ToolSet {
                                 }
                             }
                             // a click on nothing lets go of it all, unless the modifier is held
-                            // or the click landed on the outer silhouette half of a corner vertex dot.
+                            // or the click landed on the outer silhouette half of a corner vertex
+                            // dot or selectable sharp edge.
                             None => {
-                                let vertex_el = if crate::tools::picks::active(state)
-                                    && state.picks.filter.has_vertex()
-                                {
-                                    crate::tools::picks::vertex_dot_at(state, self.pane, &proj, pos, 18.0)
+                                let pick_active = crate::tools::picks::active(state);
+                                let seq_ready = crate::tools::picks::sequential_ready(state);
+                                let eff_filter = if pick_active { state.picks.filter } else { crate::tools::picks::PickFilter::ANY };
+                                let sub_el = if pick_active || seq_ready {
+                                    let edge_loop = mods.alt && eff_filter.has_edge();
+                                    let edge_reach = if edge_loop || (eff_filter.has_edge() && !eff_filter.has_face() && !eff_filter.has_body()) {
+                                        18.0
+                                    } else {
+                                        10.0
+                                    };
+                                    if edge_loop {
+                                        crate::tools::picks::edge_near_at(state, self.pane, &proj, pos, edge_reach).or_else(|| {
+                                            eff_filter
+                                                .has_vertex()
+                                                .then(|| crate::tools::picks::vertex_dot_at(state, self.pane, &proj, pos, 18.0))
+                                                .flatten()
+                                        })
+                                    } else {
+                                        eff_filter
+                                            .has_vertex()
+                                            .then(|| crate::tools::picks::vertex_dot_at(state, self.pane, &proj, pos, 18.0))
+                                            .flatten()
+                                            .or_else(|| {
+                                                eff_filter
+                                                    .has_edge()
+                                                    .then(|| crate::tools::picks::edge_near_at(state, self.pane, &proj, pos, edge_reach))
+                                                    .flatten()
+                                            })
+                                    }
                                 } else {
                                     None
                                 };
-                                if let Some(el) = vertex_el {
+                                if let Some(el) = sub_el {
                                     if toggle {
                                         cx.action(ShellAction::SelectAdd(el));
                                     } else if !state.scene_state.selection.contains(el) {
@@ -784,7 +815,21 @@ pub fn apply(cx: &mut Cx, state: &mut AppState, action: &ShellAction) -> bool {
         ShellAction::Loaded(_) | ShellAction::SceneUpdated { .. } => {
             if matches!(action, ShellAction::Loaded(_)) {
                 // another document: the marks were of the last one
-                session::with(|s| s.marker = Default::default());
+                session::with(|s| {
+                    s.marker = Default::default();
+                    s.sketch.pending_inset_splines.clear();
+                    s.sketch.inset_extrude_focus = false;
+                });
+            } else {
+                session::with(|s| {
+                    s.sketch.pending_inset_splines.retain(|ps| {
+                        !state
+                            .plate
+                            .sketches
+                            .iter()
+                            .any(|existing| existing.instance == ps.instance && existing.name == ps.name)
+                    });
+                });
             }
             session::with(|s| {
                 // A queued paint edit finishing must not swallow the next press.

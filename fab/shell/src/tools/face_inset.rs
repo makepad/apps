@@ -3,7 +3,7 @@
 //! on the surface as the user moves the pointer (or types an exact mm value), and commits the
 //! resulting native editable `SketchSection` curve(s) onto the surface.
 
-use crate::api::{AppState, PaneId, ShapeKind, SketchPlane, SketchSection, SketchShape};
+use crate::api::{AppState, PaneId, ShapeKind, SketchPlane, SketchSection, SketchShape, SketchSpline};
 use crate::tools::picks::on_plate_for;
 use makepad_widgets_core::{DVec2, Rect};
 
@@ -1443,10 +1443,108 @@ pub fn extract_selected_edges(state: &AppState) -> (Vec<InsetFace>, Vec<InsetOpe
     (faces, open_edges)
 }
 
-/// Extract selected native sketch curves/shapes into ready-to-inset [`InsetCurve`]s.
-pub fn extract_selected_curves(state: &AppState) -> Vec<InsetCurve> {
+/// Build a planar [`InsetFace`] directly from 2D boundary loops (outer first, optional holes
+/// following) on `(plane, z)` — used for selected planar sketch regions and concentric coplanar
+/// inset curves (e.g. an annular inset band ready for a follow-up inset).
+fn build_planar_inset_face(
+    object: String,
+    plane: Option<SketchPlane>,
+    z: f64,
+    mut loops_2d: Vec<Vec<[f64; 2]>>,
+) -> Option<InsetFace> {
+    if loops_2d.is_empty() {
+        return None;
+    }
+    // Ensure CCW outer + CW/CCW holes sorted largest-area first.
+    for lp in &mut loops_2d {
+        if lp.len() >= 2 && dist2(lp[0], *lp.last().unwrap()) <= 1e-4 {
+            lp.pop();
+        }
+        if signed_area(lp) < 0.0 {
+            lp.reverse();
+        }
+    }
+    loops_2d.retain(|lp| lp.len() >= 3 && signed_area(lp).abs() > 1e-3);
+    if loops_2d.is_empty() {
+        return None;
+    }
+    loops_2d.sort_by(|a, b| signed_area(b).abs().total_cmp(&signed_area(a).abs()));
+    let outer_raw = loops_2d[0].clone();
+    let mut loops = Vec::with_capacity(loops_2d.len());
+    for (idx, lp) in loops_2d.iter().enumerate() {
+        let is_hole = idx > 0 && point_in_or_on_polygon(polygon_centroid(lp), &outer_raw, 0.05);
+        let circle = detect_circle(lp);
+        let points = if circle.is_some() {
+            lp.clone()
+        } else {
+            simplify_collinear(lp)
+        };
+        if points.len() < 3 {
+            continue;
+        }
+        loops.push(FaceLoop { points, circle, is_hole });
+    }
+    let outer = loops.first()?;
+    let (center_2d, anchor_2d, inward_2d, upper_bound) = if let Some((c, r)) = outer.circle {
+        (c, [c[0] + r, c[1]], [-1.0, 0.0], (r - 0.3).max(0.1))
+    } else {
+        let c = polygon_centroid(&outer.points);
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+        for p in &outer.points {
+            min_x = min_x.min(p[0]);
+            max_x = max_x.max(p[0]);
+            min_y = min_y.min(p[1]);
+            max_y = max_y.max(p[1]);
+        }
+        let n = outer.points.len();
+        let (anchor, inward) = (0..n)
+            .filter_map(|i| {
+                let a = outer.points[i];
+                let b = outer.points[(i + 1) % n];
+                let l = dist2(a, b);
+                let t = norm2([b[0] - a[0], b[1] - a[1]])?;
+                Some((l, [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5], [-t[1], t[0]]))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, m, n)| (m, n))
+            .unwrap_or((outer.points[0], [-1.0, 0.0]));
+        let half_min = 0.5 * (max_x - min_x).min(max_y - min_y);
+        (c, anchor, inward, (half_min - 0.25).max(0.1))
+    };
+    let normal_plate = plane.map_or([0.0, 0.0, 1.0], |pl| pl.normal);
+    let mut face = InsetFace {
+        object,
+        plane,
+        z,
+        planar: true,
+        normal_plate,
+        loops,
+        cylinder: None,
+        center_2d,
+        anchor_2d,
+        inward_2d,
+        max_inset: upper_bound,
+    };
+    let (mut lo, mut hi) = (0.1_f64, upper_bound.max(0.1));
+    if face_inset_sections(&face, lo).is_empty() {
+        return None;
+    }
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        if !face_inset_sections(&face, mid).is_empty() {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    face.max_inset = lo.max(0.1);
+    Some(face)
+}
+
+/// Convert `splines` into ready-to-inset [`InsetCurve`]s.
+fn extract_curves_from_splines(splines: &[SketchSpline]) -> Vec<InsetCurve> {
     let mut out = Vec::new();
-    for s in crate::tools::sketch::selected(state) {
+    for s in splines {
         if s.text.is_some() || s.points.len() < 2 {
             continue;
         }
@@ -1497,6 +1595,175 @@ pub fn extract_selected_curves(state: &AppState) -> Vec<InsetCurve> {
         }
     }
     out
+}
+
+/// Extract selected native sketch curves/shapes into ready-to-inset [`InsetCurve`]s.
+pub fn extract_selected_curves(state: &AppState) -> Vec<InsetCurve> {
+    let splines: Vec<SketchSpline> = crate::tools::sketch::selected(state).into_iter().cloned().collect();
+    extract_curves_from_splines(&splines)
+}
+
+/// Extract selected sketch fill regions and/or sketch curves into ready-to-inset [`InsetFace`]s
+/// and [`InsetCurve`]s:
+/// - Selected overlapping fill regions (`d.selected_regions`) become planar [`InsetFace`]s
+///   preserving outer boundaries and holes.
+/// - Two selected coaxial parallel circular rings (e.g. from a cylinder/cone wall inset) become
+///   a [`CylinderInset`] [`InsetFace`] so a follow-up inset slides both rings axially inward.
+/// - Concentric coplanar closed curves (e.g. an annular inset's outer + inner curves) become a
+///   planar [`InsetFace`] so a follow-up inset shrinks the outer boundary inward and expands the
+///   inner hole outward.
+/// - All remaining individual closed or open curves become [`InsetCurve`]s.
+pub fn extract_selected_regions_and_curves(
+    state: &AppState,
+    splines: &[SketchSpline],
+) -> (Vec<InsetFace>, Vec<InsetCurve>) {
+    let mut faces = Vec::new();
+    let d = crate::tools::sketch::draft();
+    if !d.selected_regions.is_empty() {
+        let arr = crate::tools::sketch::arrangement(state);
+        for &rid in &d.selected_regions {
+            let Some(reg) = arr.region(rid) else { continue };
+            let mut loops = Vec::with_capacity(1 + reg.holes.len());
+            loops.push(reg.outer.clone());
+            for h in &reg.holes {
+                loops.push(h.clone());
+            }
+            let host_obj = reg
+                .source_splines
+                .iter()
+                .find_map(|k| d.surface_hosts.get(k).cloned())
+                .unwrap_or_default();
+            if let Some(f) = build_planar_inset_face(host_obj, None, reg.z, loops) {
+                faces.push(f);
+            }
+        }
+    }
+
+    let valid: Vec<&SketchSpline> = splines
+        .iter()
+        .filter(|s| s.text.is_none() && s.points.len() >= 2)
+        .collect();
+    if valid.is_empty() {
+        return (faces, Vec::new());
+    }
+
+    let mut consumed = vec![false; valid.len()];
+
+    // 1. Coaxial parallel circular rings (e.g. immediately following a cylinder/cone wall inset).
+    if valid.len() == 2 && valid[0].closed && valid[1].closed {
+        let r0 = crate::tools::sketch::spline_curve_3d(valid[0], 12);
+        let r1 = crate::tools::sketch::spline_curve_3d(valid[1], 12);
+        if let Some(cyl) = detect_cylinder_inset(&[r0, r1], None) {
+            let host_obj = d
+                .surface_hosts
+                .get(&(valid[0].instance.clone(), valid[0].name.clone()))
+                .cloned()
+                .unwrap_or_default();
+            let max_inset = (cyl.length * 0.5 - 0.1).max(0.1);
+            faces.push(InsetFace {
+                object: host_obj,
+                plane: None,
+                z: 0.0,
+                planar: true,
+                normal_plate: cyl.axis,
+                loops: Vec::new(),
+                cylinder: Some(cyl),
+                center_2d: [0.0, 0.0],
+                anchor_2d: [0.0, 0.0],
+                inward_2d: [1.0, 0.0],
+                max_inset,
+            });
+            consumed[0] = true;
+            consumed[1] = true;
+        }
+    }
+
+    // 2. Coplanar concentric closed curves (outer boundary + strictly contained inner hole(s)).
+    let closed_idx: Vec<usize> = (0..valid.len())
+        .filter(|&i| !consumed[i] && valid[i].closed && valid[i].points.len() >= 3)
+        .collect();
+    if closed_idx.len() >= 2 {
+        let same_plane = |a: &SketchSpline, b: &SketchSpline| -> bool {
+            let na = a.plane.map_or([0.0, 0.0, 1.0], |pl| pl.normal);
+            let nb = b.plane.map_or([0.0, 0.0, 1.0], |pl| pl.normal);
+            if dot3(na, nb).abs() < 0.995 {
+                return false;
+            }
+            let pa = a.plane.map_or([0.0, 0.0, a.z], |pl| pl.to_plate([0.0, 0.0], a.z));
+            let pb = b.plane.map_or([0.0, 0.0, b.z], |pl| pl.to_plate([0.0, 0.0], b.z));
+            dot3([pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]], na).abs() <= 0.25
+        };
+        let to_ref_2d = |ref_s: &SketchSpline, s: &SketchSpline| -> Vec<[f64; 2]> {
+            let pts_3d = crate::tools::sketch::spline_curve_3d(s, 12);
+            let mut out: Vec<[f64; 2]> = pts_3d
+                .into_iter()
+                .map(|p| match ref_s.plane {
+                    Some(pl) => pl.project_plate(p).0,
+                    None => [p[0], p[1]],
+                })
+                .collect();
+            if out.len() >= 2 && dist2(out[0], *out.last().unwrap()) <= 1e-4 {
+                out.pop();
+            }
+            out
+        };
+        let mut by_area: Vec<(usize, f64)> = closed_idx
+            .iter()
+            .map(|&i| {
+                let pts = to_ref_2d(valid[i], valid[i]);
+                (i, signed_area(&pts).abs())
+            })
+            .collect();
+        by_area.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for &(oi, o_area) in &by_area {
+            if consumed[oi] || o_area <= 1e-3 {
+                continue;
+            }
+            let outer_s = valid[oi];
+            let outer_pts = to_ref_2d(outer_s, outer_s);
+            let mut hole_indices = Vec::new();
+            let mut hole_loops = Vec::new();
+            for &(hi, h_area) in &by_area {
+                if hi == oi || consumed[hi] || h_area >= o_area - 1e-3 {
+                    continue;
+                }
+                if !same_plane(outer_s, valid[hi]) {
+                    continue;
+                }
+                let h_pts = to_ref_2d(outer_s, valid[hi]);
+                if h_pts.len() >= 3 && point_in_or_on_polygon(polygon_centroid(&h_pts), &outer_pts, -0.05) {
+                    hole_indices.push(hi);
+                    hole_loops.push(h_pts);
+                }
+            }
+            if !hole_loops.is_empty() {
+                let mut loops = Vec::with_capacity(1 + hole_loops.len());
+                loops.push(outer_pts);
+                loops.extend(hole_loops);
+                let host_obj = d
+                    .surface_hosts
+                    .get(&(outer_s.instance.clone(), outer_s.name.clone()))
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(f) = build_planar_inset_face(host_obj, outer_s.plane, outer_s.z, loops) {
+                    faces.push(f);
+                    consumed[oi] = true;
+                    for hi in hole_indices {
+                        consumed[hi] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let remaining: Vec<SketchSpline> = valid
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !consumed[*i])
+        .map(|(_, &s)| s.clone())
+        .collect();
+    let curves = extract_curves_from_splines(&remaining);
+    (faces, curves)
 }
 /// Pick a clean initial inset distance (mm) that is clearly visible and never collapses.
 pub fn default_inset_for(max_inset: f64) -> f64 {
@@ -2028,5 +2295,427 @@ mod tests {
         assert!((csecs[0].z - 5.0).abs() < 0.1 && (csecs[1].z - 15.0).abs() < 0.1);
         assert!((csecs[0].shape.unwrap().size[0] - 37.5).abs() < 0.2);
         assert!((csecs[1].shape.unwrap().size[0] - 32.5).abs() < 0.2);
+    }
+
+    #[test]
+    fn inset_commit_focuses_new_area_for_immediate_followup_insets() {
+        use crate::api::{
+            GizmoMode, PartAction, PlateMode, PlatePart, PointerButton, ShellAction, SketchSpline,
+            Tool, ViewportInput, ViewportInputKind, Workspace,
+        };
+        use crate::model::ElementId;
+        use crate::tools::{picks, sketch};
+        use makepad_widgets_core::{dvec2, Cx, Rect};
+        use std::sync::Arc;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut state = AppState::default();
+        state.ui.enter(Workspace::Design);
+        state.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+        state.apply_core(&ShellAction::SetTool(Tool::Select));
+        state.ui.gizmo = GizmoMode::Shape;
+        state.scene_state.select_only(ElementId(1));
+        state.plate.parts.push(PlatePart {
+            name: "box1".into(),
+            script: "box1".into(),
+            object: "box1/box1".into(),
+            element: Some(ElementId(1)),
+            model_from_printer: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            ..Default::default()
+        });
+        state.picks.list = Arc::new(vec![picks::PickView {
+            id: "p1".into(),
+            kind: "face".into(),
+            label: "box1.top".into(),
+            object: "box1/box1".into(),
+            at: Some(([20.0, 10.0, 20.0], [0.0, 0.0, 1.0])),
+            bounds: None,
+            outline: Arc::new(vec![
+                vec![[0.0, 0.0, 20.0], [40.0, 0.0, 20.0]],
+                vec![[40.0, 0.0, 20.0], [40.0, 20.0, 20.0]],
+                vec![[40.0, 20.0, 20.0], [0.0, 20.0, 20.0]],
+                vec![[0.0, 20.0, 20.0], [0.0, 0.0, 20.0]],
+            ]),
+            surface: None,
+            tint: Vec::new(),
+        }]);
+
+        // Helper simulating App::dispatch applying all ShellActions + PickAction::Clear + StageAction::Gizmo.
+        let dispatch_actions = |cx: &mut Cx, state: &mut AppState, actions: &makepad_widgets_core::Actions| {
+            for a in actions {
+                if let Some(sa) = a.downcast_ref::<ShellAction>() {
+                    state.apply_core(sa);
+                    crate::tools::apply(cx, state, sa);
+                } else if let Some(picks::PickAction::Clear) = a.downcast_ref::<picks::PickAction>() {
+                    state.picks.list = Default::default();
+                } else if let Some(crate::ui::stage::StageAction::Gizmo(g)) =
+                    a.downcast_ref::<crate::ui::stage::StageAction>()
+                {
+                    state.ui.gizmo = *g;
+                }
+            }
+        };
+
+        // 1. Planar face inset committed via LMB click: keeps newly created inset area focused
+        //    after dispatching ShellActions, swallows the commit click until PointerUp, and lets
+        //    an immediate follow-up `I` inset the newly created area even before async rebuild!
+        assert!(sketch::start_face_inset_op(&mut cx, &state));
+        assert!(sketch::face_inset_push_char(&mut cx, '3'));
+        let click_input = ViewportInput {
+            rect: Rect { pos: dvec2(0.0, 0.0), size: dvec2(800.0, 600.0) },
+            kind: ViewportInputKind::PointerDown {
+                button: PointerButton::Primary,
+                pos: dvec2(400.0, 300.0),
+                mods: Default::default(),
+                tap_count: 1,
+            },
+            hit: None,
+        };
+        let actions1 = cx.capture_actions(|cx| {
+            let resp = sketch::handle(cx, &click_input, &state, crate::api::PaneId::PLATE_ZERO);
+            assert!(resp.is_some_and(|r| r.consumed));
+        });
+        assert!(sketch::handle_busy(), "commit click must stay busy until PointerUp so handles do not re-pick");
+        let up_input = ViewportInput {
+            kind: ViewportInputKind::PointerUp {
+                button: PointerButton::Primary,
+                pos: dvec2(400.0, 300.0),
+                mods: Default::default(),
+            },
+            ..click_input
+        };
+        let _ = sketch::handle(&mut cx, &up_input, &state, crate::api::PaneId::PLATE_ZERO);
+        assert!(!sketch::handle_busy(), "PointerUp releases modal click swallow");
+
+        assert!(
+            actions1.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::SelectSet(v)) if v.is_empty())),
+            "commit must emit SelectSet([]) instead of ClearSelection so sketch focus survives"
+        );
+        assert!(
+            !actions1.iter().any(|a| matches!(a.downcast_ref::<ShellAction>(), Some(ShellAction::ClearSelection))),
+            "commit must not emit ClearSelection which clears sketch selection"
+        );
+        dispatch_actions(&mut cx, &mut state, &actions1);
+        assert!(state.scene_state.selection.is_empty(), "3D part selection cleared");
+        assert!(state.picks.list.is_empty(), "3D face pick cleared");
+        assert_eq!(sketch::draft().selected, vec![("sketch1".into(), "spline1".into())]);
+        assert_eq!(sketch::draft().fills, vec![("sketch1".into(), "spline1".into())]);
+        assert!(sketch::can_inset_selection(&state), "newly created inset area is immediately insettable before rebuild");
+
+        // Trigger immediate follow-up inset (by 2 mm) BEFORE `state.plate.sketches` even receives spline1.
+        assert!(sketch::start_face_inset_op(&mut cx, &state));
+        assert!(sketch::face_inset_push_char(&mut cx, '2'));
+        let actions2 = cx.capture_actions(|cx| {
+            assert!(sketch::commit_face_inset_op(cx, &state));
+        });
+        dispatch_actions(&mut cx, &mut state, &actions2);
+        let sec2 = actions2
+            .iter()
+            .find_map(|a| match a.downcast_ref::<PartAction>() {
+                Some(PartAction::SketchAdd { section, .. }) => Some(section.clone()),
+                _ => None,
+            })
+            .expect("follow-up inset emits SketchAdd");
+        let min_x2 = sec2.points.iter().map(|p| p[0]).fold(f64::MAX, f64::min);
+        let max_x2 = sec2.points.iter().map(|p| p[0]).fold(f64::MIN, f64::max);
+        assert!(
+            (min_x2 - 5.0).abs() < 1e-3 && (max_x2 - 35.0).abs() < 1e-3,
+            "follow-up inset must step inward from 3 mm to 5 mm (got min_x={min_x2}, max_x={max_x2})"
+        );
+        assert_eq!(sketch::draft().selected, vec![("sketch1".into(), "spline2".into())]);
+
+        // 2. Annular planar face inset (outer r=40, inner r=20 -> inset 3 -> r=37 & r=23):
+        //    immediate follow-up inset by 2 mm must shrink outer to 35 AND expand inner to 25!
+        sketch::clear_selection(&mut cx);
+        state.ui.gizmo = GizmoMode::Shape;
+        let mut ring_edges = Vec::new();
+        for k in 0..32 {
+            let a = std::f64::consts::TAU * k as f64 / 32.0;
+            let b = std::f64::consts::TAU * (k + 1) as f64 / 32.0;
+            ring_edges.push(vec![[40.0 * a.cos(), 40.0 * a.sin(), 20.0], [40.0 * b.cos(), 40.0 * b.sin(), 20.0]]);
+            ring_edges.push(vec![[20.0 * a.cos(), 20.0 * a.sin(), 20.0], [20.0 * b.cos(), 20.0 * b.sin(), 20.0]]);
+        }
+        state.picks.list = Arc::new(vec![picks::PickView {
+            id: "f_ring".into(),
+            kind: "face".into(),
+            label: "ring.top".into(),
+            object: "box1/box1".into(),
+            at: Some(([30.0, 0.0, 20.0], [0.0, 0.0, 1.0])),
+            bounds: None,
+            outline: Arc::new(ring_edges),
+            surface: None,
+            tint: Vec::new(),
+        }]);
+        assert!(sketch::start_face_inset_op(&mut cx, &state));
+        assert!(sketch::face_inset_push_char(&mut cx, '3'));
+        let r_acts1 = cx.capture_actions(|cx| {
+            assert!(sketch::commit_face_inset_op(cx, &state));
+        });
+        dispatch_actions(&mut cx, &mut state, &r_acts1);
+        // Simulate worker rebuild populating the 2 annular curves into `state.plate.sketches`.
+        let many1 = r_acts1
+            .iter()
+            .find_map(|a| match a.downcast_ref::<PartAction>() {
+                Some(PartAction::SketchAddMany { instance, sections }) => Some((instance.clone(), sections.clone())),
+                _ => None,
+            })
+            .expect("first annular inset emits SketchAddMany");
+        state.plate.sketches = many1
+            .1
+            .into_iter()
+            .zip(sketch::draft().selected.iter())
+            .map(|(sec, (inst, name))| SketchSpline {
+                instance: inst.clone(),
+                name: name.clone(),
+                points: sec.points,
+                z: sec.z,
+                smooth: sec.smooth,
+                closed: sec.closed,
+                handles: sec.handles,
+                shape: sec.shape,
+                text: sec.text,
+                plane: sec.plane,
+                project: None,
+            })
+            .collect();
+        assert!(sketch::start_face_inset_op(&mut cx, &state));
+        assert!(sketch::face_inset_push_char(&mut cx, '2'));
+        let r_acts2 = cx.capture_actions(|cx| {
+            assert!(sketch::commit_face_inset_op(cx, &state));
+        });
+        let many2 = r_acts2
+            .iter()
+            .find_map(|a| match a.downcast_ref::<PartAction>() {
+                Some(PartAction::SketchAddMany { sections, .. }) => Some(sections.clone()),
+                _ => None,
+            })
+            .expect("follow-up annular inset emits SketchAddMany");
+        assert_eq!(many2.len(), 2);
+        let r_out = many2[0].shape.expect("outer circle").size[0];
+        let r_in = many2[1].shape.expect("inner circle").size[0];
+        assert!(
+            (r_out - 35.0).abs() < 0.25 && (r_in - 25.0).abs() < 0.25,
+            "annular follow-up inset must narrow the band (outer=35, inner=25), got outer={r_out}, inner={r_in}"
+        );
+
+        // 3. Cylindrical wall inset (x in [0, 60], r=40 -> inset 10 -> x=10 & x=50):
+        //    immediate follow-up inset by 5 mm must slide rings axially inward to x=15 & x=45!
+        sketch::clear_selection(&mut cx);
+        state.plate.sketches.clear();
+        state.ui.gizmo = GizmoMode::Shape;
+        let (mut rim0, mut rim1) = (Vec::new(), Vec::new());
+        for k in 0..=32 {
+            let a = std::f64::consts::TAU * k as f64 / 32.0;
+            rim0.push([0.0, 40.0 * a.cos(), 40.0 * a.sin()]);
+            rim1.push([60.0, 40.0 * a.cos(), 40.0 * a.sin()]);
+        }
+        state.picks.list = Arc::new(vec![picks::PickView {
+            id: "f_cyl".into(),
+            kind: "face".into(),
+            label: "cyl.wall".into(),
+            object: "box1/box1".into(),
+            at: Some(([5.0, 40.0, 0.0], [0.0, 1.0, 0.0])),
+            bounds: None,
+            outline: Arc::new(vec![rim0, rim1]),
+            surface: None,
+            tint: Vec::new(),
+        }]);
+        assert!(sketch::start_face_inset_op(&mut cx, &state));
+        assert!(sketch::face_inset_push_char(&mut cx, '1'));
+        assert!(sketch::face_inset_push_char(&mut cx, '0'));
+        let c_acts1 = cx.capture_actions(|cx| {
+            assert!(sketch::commit_face_inset_op(cx, &state));
+        });
+        dispatch_actions(&mut cx, &mut state, &c_acts1);
+        assert!(sketch::start_face_inset_op(&mut cx, &state));
+        assert!(sketch::face_inset_push_char(&mut cx, '5'));
+        let c_acts2 = cx.capture_actions(|cx| {
+            assert!(sketch::commit_face_inset_op(cx, &state));
+        });
+        let cyl2 = c_acts2
+            .iter()
+            .find_map(|a| match a.downcast_ref::<PartAction>() {
+                Some(PartAction::SketchAddMany { sections, .. }) => Some(sections.clone()),
+                _ => None,
+            })
+            .expect("follow-up cylinder band inset emits two coaxial rings");
+        assert_eq!(cyl2.len(), 2);
+        let x0 = cyl2[0].plane.unwrap().to_plate([0.0, 0.0], cyl2[0].z)[0];
+        let x1 = cyl2[1].plane.unwrap().to_plate([0.0, 0.0], cyl2[1].z)[0];
+        let (x_lo, x_hi) = (x0.min(x1), x0.max(x1));
+        assert!(
+            (x_lo - 15.0).abs() < 0.25 && (x_hi - 45.0).abs() < 0.25,
+            "cylinder wall follow-up inset must step inward to x=15..45, got {x_lo}..{x_hi}"
+        );
+        assert!((cyl2[0].shape.unwrap().size[0] - 40.0).abs() < 0.25, "cylinder ring radius preserved");
+        sketch::clear_selection(&mut cx);
+    }
+
+    #[test]
+    fn inset_commit_shows_extrusion_gizmo_immediately_for_rapid_extrude_loop() {
+        use crate::api::{
+            GizmoHandles, GizmoMode, PartAction, PlateMode, PlatePart, PointerButton, ShellAction,
+            SketchSpline, Tool, ViewportInput, ViewportInputKind, Workspace,
+        };
+        use crate::model::ElementId;
+        use crate::tools::{picks, sketch};
+        use makepad_widgets_core::{dvec2, vec3, Cx, Rect};
+        use std::sync::Arc;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut state = AppState::default();
+        state.ui.enter(Workspace::Design);
+        state.apply_core(&ShellAction::SetPlateMode(PlateMode::Design));
+        state.apply_core(&ShellAction::SetTool(Tool::Select));
+        state.ui.gizmo = GizmoMode::Shape;
+        state.ui.gizmo_handles = GizmoHandles::default(); // default: Move ON, Extrude OFF
+        let pane = crate::api::PaneId::PLATE_ZERO;
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(900.0, 640.0) };
+        let cam = state.view.camera_mut(pane);
+        cam.target = vec3(0.02, 0.01, 0.02);
+        cam.eye = vec3(0.11, -0.09, 0.11);
+        cam.up = vec3(0.0, 0.0, 1.0);
+
+        let box_el = ElementId(7);
+        state.plate.parts.push(PlatePart {
+            object: "box1/box1".into(),
+            script: "box1".into(),
+            name: "box1".into(),
+            element: Some(box_el),
+            min_mm: [0.0, 0.0, 0.0],
+            max_mm: [40.0, 20.0, 20.0],
+            model_from_printer: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            ..Default::default()
+        });
+        state.scene_state.select_only(box_el);
+        state.picks.list = Arc::new(vec![picks::PickView {
+            id: "f_top".into(),
+            kind: "face".into(),
+            label: "box1.top".into(),
+            object: "box1/box1".into(),
+            at: Some(([20.0, 10.0, 20.0], [0.0, 0.0, 1.0])),
+            bounds: None,
+            outline: Arc::new(vec![
+                vec![[0.0, 0.0, 20.0], [40.0, 0.0, 20.0]],
+                vec![[40.0, 0.0, 20.0], [40.0, 20.0, 20.0]],
+                vec![[40.0, 20.0, 20.0], [0.0, 20.0, 20.0]],
+                vec![[0.0, 20.0, 20.0], [0.0, 0.0, 20.0]],
+            ]),
+            surface: None,
+            tint: Vec::new(),
+        }]);
+
+        let dispatch = |cx: &mut Cx, state: &mut AppState, actions: &makepad_widgets_core::Actions| {
+            for a in actions {
+                if let Some(sa) = a.downcast_ref::<ShellAction>() {
+                    state.apply_core(sa);
+                    crate::tools::apply(cx, state, sa);
+                } else if let Some(picks::PickAction::Clear) = a.downcast_ref::<picks::PickAction>() {
+                    state.picks.list = Default::default();
+                } else if let Some(crate::ui::stage::StageAction::Gizmo(g)) =
+                    a.downcast_ref::<crate::ui::stage::StageAction>()
+                {
+                    state.ui.gizmo = *g;
+                }
+            }
+        };
+
+        // 1. Commit a 3 mm inset on the box top face.
+        assert!(sketch::start_face_inset_op(&mut cx, &state));
+        assert!(sketch::face_inset_push_char(&mut cx, '3'));
+        let acts = cx.capture_actions(|cx| {
+            assert!(sketch::commit_face_inset_op(cx, &state));
+        });
+        dispatch(&mut cx, &mut state, &acts);
+
+        // 2. Extrusion gizmo MUST be immediately visible even BEFORE async rebuild populates
+        //    `state.plate.sketches` and while default `gizmo_handles.extrude == false`!
+        let d_pre = sketch::draft();
+        assert!(d_pre.inset_extrude_focus, "inset commit arms automatic extrusion gizmo focus");
+        assert!(!state.ui.gizmo_handles.extrude, "default gizmo handles still keep extrude off");
+        assert!(
+            sketch::lift_arrow_shown(&state, rect, pane, &d_pre).is_some(),
+            "extrusion gizmo arrow must show immediately on newly created inset surface before rebuild"
+        );
+
+        // 3. Simulate async rebuild landing `spline1` into `state.plate.sketches` + SceneUpdated.
+        let added = acts
+            .iter()
+            .find_map(|a| match a.downcast_ref::<PartAction>() {
+                Some(PartAction::SketchAdd { instance, section }) => Some((instance.clone(), section.clone())),
+                _ => None,
+            })
+            .expect("SketchAdd emitted");
+        state.plate.sketches.push(SketchSpline {
+            instance: added.0,
+            name: "spline1".into(),
+            points: added.1.points,
+            z: added.1.z,
+            smooth: added.1.smooth,
+            closed: added.1.closed,
+            handles: added.1.handles,
+            shape: added.1.shape,
+            text: added.1.text,
+            plane: added.1.plane,
+            project: None,
+        });
+        crate::tools::apply(
+            &mut cx,
+            &mut state,
+            &ShellAction::SceneUpdated {
+                scene: Arc::new(crate::model::Scene::empty()),
+                frame: false,
+            },
+        );
+        let d_post = sketch::draft();
+        assert!(d_post.pending_inset_splines.is_empty(), "SceneUpdated prunes landed pending inset spline");
+        let (foot, tip, _) = sketch::lift_arrow_shown(&state, rect, pane, &d_post)
+            .expect("extrusion gizmo stays visible after rebuild");
+        let shaft_mid = foot + (tip - foot) * 0.65;
+        assert!(
+            matches!(sketch::hover_at(&state, rect, pane, shaft_mid, &d_post), Some(sketch::HoverWidget::Height { fresh: true, .. })),
+            "hovering extrusion arrow shaft recognizes fresh extrude handle"
+        );
+
+        // 4. Dragging the extrusion arrow upward emits `PartAction::SketchSurfaceExtrude` on box1/box1.
+        let up_dir = (tip - foot) / (tip - foot).length().max(1e-6);
+        let drag_to = tip + up_dir * 60.0;
+        let down = ViewportInput {
+            rect,
+            kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: tip, mods: Default::default(), tap_count: 1 },
+            hit: None,
+        };
+        let mv = ViewportInput {
+            rect,
+            kind: ViewportInputKind::PointerMove { pos: drag_to, delta: drag_to - tip, buttons: 1, mods: Default::default() },
+            hit: None,
+        };
+        let up = ViewportInput {
+            rect,
+            kind: ViewportInputKind::PointerUp { button: PointerButton::Primary, pos: drag_to, mods: Default::default() },
+            hit: None,
+        };
+        let drag_acts = cx.capture_actions(|cx| {
+            assert!(sketch::handle(cx, &down, &state, pane).is_some());
+            assert!(sketch::handle(cx, &mv, &state, pane).is_some());
+            assert!(sketch::handle(cx, &up, &state, pane).is_some());
+        });
+        assert!(
+            drag_acts.iter().any(|a| matches!(
+                a.downcast_ref::<PartAction>(),
+                Some(PartAction::SketchSurfaceExtrude { target, height, .. }) if target == "box1/box1" && *height > 1.0
+            )),
+            "dragging inset extrusion arrow must emit SketchSurfaceExtrude on host box: {drag_acts:?}"
+        );
+        assert!(!sketch::draft().inset_extrude_focus, "committing extrusion clears inset extrude focus");
+        sketch::clear_selection(&mut cx);
     }
 }

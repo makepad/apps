@@ -498,8 +498,17 @@ pub fn seam_cap_message(hold_signed: f64, why: &str) -> String {
         "Intersection bevel"
     };
     let mag = hold_signed.abs();
-    let short_why = why.lines().next().unwrap_or(why).trim();
-    if short_why.is_empty() {
+    let cleaned = fab::params::failure_reason(why);
+    let raw_line = if cleaned.is_empty() { why } else { cleaned.as_str() };
+    let first = raw_line.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let short_why = fab::params::round_numbers(first, 1);
+    if mag <= 1e-6 {
+        if short_why.is_empty() {
+            format!("{kind} failed")
+        } else {
+            format!("{kind} failed: {short_why}")
+        }
+    } else if short_why.is_empty() {
         format!("{kind} held at {mag:.1} mm")
     } else {
         format!("{kind} held at {mag:.1} mm: {short_why}")
@@ -1250,7 +1259,7 @@ pub fn surface_extrude_many_plan(
     let mut hi = tb.max;
 
     let mut sketch_cache: BTreeMap<String, (String, fab_model::sketch::Sketch, bool)> = BTreeMap::new();
-    let mut ext_exprs: Vec<String> = Vec::with_capacity(unique.len());
+    let mut loaded_splines: Vec<(String, fab_model::sketch::Spline)> = Vec::with_capacity(unique.len());
     for (inst, sp_name) in &unique {
         if !sketch_cache.contains_key(inst) {
             let Some((sk_file, sk, sk_renew)) = plate_edit::sketch_of(c, inst) else {
@@ -1266,12 +1275,20 @@ pub fn surface_extrude_many_plan(
         if !sp.closed || sp.points.len() < 3 {
             return Err("Surface auto-boolean extrusion requires closed shapes or splines.".into());
         }
+        loaded_splines.push((sp_name.clone(), sp));
+    }
+    let raw_splines: Vec<fab_model::sketch::Spline> = loaded_splines.iter().map(|(_, s)| s.clone()).collect();
+    let grouped = fab_model::sketch::group_coplanar_regions(&raw_splines);
+    let mut ext_exprs: Vec<String> = Vec::with_capacity(grouped.len());
+    for (outer_idx, hole_indices) in &grouped {
+        let (sp_name, sp) = &loaded_splines[*outer_idx];
+        let hole_refs: Vec<&fab_model::sketch::Spline> = hole_indices.iter().map(|&hi| &loaded_splines[hi].1).collect();
         let (z_start, h_total) = if is_subtract {
             (sp.z + height, depth + margin)
         } else {
             (sp.z - margin, depth + margin)
         };
-        let ext_expr = fab_model::sketch::extrude_brep_expr(&sp, z_start, h_total)
+        let ext_expr = fab_model::sketch::extrude_region_brep_expr(sp, &hole_refs, z_start, h_total)
             .ok_or_else(|| format!("Could not build B-rep extrusion for spline '{sp_name}'."))?;
         ext_exprs.push(ext_expr);
         if !is_subtract {
@@ -2631,6 +2648,288 @@ let merged_seam = param(0mm, min: -30mm, max: 30mm, label: "Intersection bevel",
             ((vol_un - vol0) - expected_add).abs() < 140.0,
             "volume gain matches 4 bosses: gained={:.1}, expected={expected_add:.1}",
             vol_un - vol0
+        );
+    }
+
+    #[test]
+    fn inset_extrude_selects_cap_face_for_boss_pocket_annular_and_skips_through_hole() {
+        use makepad_model::json::{self, Value};
+
+        let mut session = fab_ai::Session::new(
+            Machine::dual_nozzle_350(),
+            std::env::temp_dir(),
+            fab_model::Modelling::Exact,
+        );
+        session.rebuild().expect("empty plate builds");
+
+        // 40×40×20 mm box placed at (150, 150) sitting on Z = 0..20.
+        let box_src = format!(
+            "{}let box1 = m.brep.box({{size: [40mm 20mm 40mm] at: [0mm 10mm 0mm]}})\nobject(box1)\n",
+            fab_model::program::EMPTY
+        );
+        let reply = session.commit(
+            "add box",
+            vec![Change::AddInstance {
+                file: "box1.cad.splash".into(),
+                source: Some(box_src),
+                name: Some("box1".into()),
+                at: Some([150.0, 150.0]),
+            }],
+        );
+        assert!(reply.ok, "add box failed: {}", reply.text);
+
+        let sk_one = Sketch {
+            splines: vec![circle_spline("spline1", 150.0, 150.0, 8.0, 20.0)],
+            solids: Vec::new(),
+            tail: Vec::new(),
+        };
+        let reply = session.commit(
+            "add top circle",
+            sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sk_one),
+        );
+        assert!(reply.ok, "add circle failed: {}", reply.text);
+
+        let pick_caps = |session: &mut fab_ai::Session, caps: &[crate::CapSelectTarget]| -> (bool, Vec<fab_ai::picks::Pick>) {
+            let c = session.compiled.clone().expect("compiled");
+            let ev = session.last.clone().expect("evaluated");
+            let mut items = Vec::new();
+            for cap in caps {
+                for obj_id in clipboard::resolve_part_ids(&c, std::slice::from_ref(&cap.object)) {
+                    let idx = ev.plate.placed_parts().position(|p| p.object == obj_id).expect("placed part");
+                    let m_from_p = crate::paint_edit::inverse(ev.placed_frame(idx).expect("frame")).expect("invert");
+                    let (at_m, norm_m) = if cap.in_model_space {
+                        (cap.point, cap.normal)
+                    } else {
+                        let p = fab_model::params::xf_point(&m_from_p, cap.point);
+                        let n = fab_model::params::xf_dir(&m_from_p, cap.normal);
+                        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                        (p, [n[0] / l, n[1] / l, n[2] / l])
+                    };
+                    items.push(json::obj(vec![
+                        ("solid", json::s(&obj_id)),
+                        ("kind", json::s("face")),
+                        ("at", Value::Arr(vec![Value::F64(at_m[0]), Value::F64(at_m[1]), Value::F64(at_m[2])])),
+                        ("normal", Value::Arr(vec![Value::F64(norm_m[0]), Value::F64(norm_m[1]), Value::F64(norm_m[2])])),
+                        ("max_off", Value::F64(1.0)),
+                    ]));
+                }
+            }
+            let r = session.view_pick(fab_ai::picks::ViewPick::Select(json::obj(vec![
+                ("set", Value::Arr(items)),
+                ("best_effort", Value::Bool(true)),
+            ])));
+            (r.ok, session.picks.list.clone())
+        };
+
+        // 1. Upward union boss (+10 mm) -> cap face at plate Z = 30 mm selected.
+        let c0 = session.compiled.clone().unwrap();
+        let ev0 = session.last.clone().unwrap();
+        let v_box = placed_volume(&ev0, "box1/box1");
+        let boss_plan = surface_extrude_plan(&c0, &ev0, "sketch1", "spline1", "box1/box1", 10.0).unwrap();
+        let boss_caps = crate::surface_extrude_cap_targets(
+            &c0,
+            &[("sketch1".into(), "spline1".into())],
+            10.0,
+            (boss_plan.instance.clone(), boss_plan.object_name.clone()),
+        );
+        assert!(session.commit("union boss", boss_plan.changes).ok);
+        let (ok, picks) = pick_caps(&mut session, &boss_caps);
+        assert!(ok && picks.len() == 1, "union boss selects 1 cap face: ok={ok} picks={picks:?}");
+        assert_eq!(picks[0].kind, fab_ai::picks::Kind::Face);
+        let ev_b = session.last.clone().unwrap();
+        let b_idx = ev_b.plate.placed_parts().position(|p| p.object == picks[0].object).unwrap();
+        let b_cap_plate = fab_model::params::xf_point(ev_b.placed_frame(b_idx).unwrap(), picks[0].at.unwrap().0);
+        assert!((b_cap_plate[2] - 30.0).abs() < 0.2, "boss cap sits at Z=30mm, got {b_cap_plate:?}");
+
+        // 2. Undo and extrude downward (-8 mm blind pocket) -> pocket floor cap at Z = 12 mm selected.
+        assert!(session.undo_redo(HistoryAction::Undo).ok);
+        let _ = session.view_pick(fab_ai::picks::ViewPick::Select(json::obj(vec![("clear", Value::Bool(true))])));
+        let c1 = session.compiled.clone().unwrap();
+        let ev1 = session.last.clone().unwrap();
+        let pocket_plan = surface_extrude_plan(&c1, &ev1, "sketch1", "spline1", "box1/box1", -8.0).unwrap();
+        let pocket_caps = crate::surface_extrude_cap_targets(
+            &c1,
+            &[("sketch1".into(), "spline1".into())],
+            -8.0,
+            (pocket_plan.instance.clone(), pocket_plan.object_name.clone()),
+        );
+        assert!(session.commit("blind pocket", pocket_plan.changes).ok);
+        let (ok, picks) = pick_caps(&mut session, &pocket_caps);
+        assert!(ok && picks.len() == 1, "blind pocket selects 1 floor cap face: ok={ok} picks={picks:?}");
+        assert_eq!(picks[0].kind, fab_ai::picks::Kind::Face);
+        let ev_p = session.last.clone().unwrap();
+        let p_idx = ev_p.plate.placed_parts().position(|p| p.object == picks[0].object).unwrap();
+        let p_cap_plate = fab_model::params::xf_point(ev_p.placed_frame(p_idx).unwrap(), picks[0].at.unwrap().0);
+        assert!((p_cap_plate[2] - 12.0).abs() < 0.2, "pocket floor sits at Z=12mm, got {p_cap_plate:?}");
+
+        // 3. Undo and extrude downward (-25 mm through-hole) -> NO cap exists, best_effort picks 0 cleanly.
+        assert!(session.undo_redo(HistoryAction::Undo).ok);
+        let _ = session.view_pick(fab_ai::picks::ViewPick::Select(json::obj(vec![("clear", Value::Bool(true))])));
+        let c2 = session.compiled.clone().unwrap();
+        let ev2 = session.last.clone().unwrap();
+        let thru_plan = surface_extrude_plan(&c2, &ev2, "sketch1", "spline1", "box1/box1", -25.0).unwrap();
+        let thru_caps = crate::surface_extrude_cap_targets(
+            &c2,
+            &[("sketch1".into(), "spline1".into())],
+            -25.0,
+            (thru_plan.instance.clone(), thru_plan.object_name.clone()),
+        );
+        assert!(session.commit("through hole", thru_plan.changes).ok);
+        let (ok, picks) = pick_caps(&mut session, &thru_caps);
+        assert!(ok && picks.is_empty(), "through-hole has no cap face so picks stay empty cleanly: ok={ok} picks={picks:?}");
+
+        // 4. Undo to original box + add 2 concentric annular inset rings (r_out=16, r_in=10),
+        //    extrude UP (+10 mm) -> hollow annular boss (preserving central bore) + ring cap face selected!
+        assert!(session.undo_redo(HistoryAction::Undo).ok);
+        let sk_ring = Sketch {
+            splines: vec![
+                circle_spline("spline1", 150.0, 150.0, 16.0, 20.0),
+                circle_spline("spline2", 150.0, 150.0, 10.0, 20.0),
+            ],
+            solids: Vec::new(),
+            tail: Vec::new(),
+        };
+        assert!(session.commit("add annular ring", sketch::changes("sketch1", "sketch1.cad.splash", false, false, &sk_ring)).ok);
+        let c3 = session.compiled.clone().unwrap();
+        let ev3 = session.last.clone().unwrap();
+        let ring_pair = vec![("sketch1".into(), "spline1".into()), ("sketch1".into(), "spline2".into())];
+        let ring_plan = surface_extrude_many_plan(&c3, &ev3, &ring_pair, "box1/box1", 10.0)
+            .expect("annular ring surface_extrude_many_plan succeeds");
+        let ring_caps = crate::surface_extrude_cap_targets(
+            &c3,
+            &ring_pair,
+            10.0,
+            (ring_plan.instance.clone(), ring_plan.object_name.clone()),
+        );
+        assert_eq!(ring_caps.len(), 1, "annular ring produces one combined region cap target");
+        assert!(session.commit("union annular ring", ring_plan.changes).ok);
+        let ev_r = session.last.clone().unwrap();
+        let r_obj = format!("{}/merged_done", ring_plan.instance);
+        let v_ring = placed_volume(&ev_r, &r_obj);
+        let expected_ring = std::f64::consts::PI * (16.0_f64 * 16.0 - 10.0 * 10.0) * 10.0;
+        assert!(
+            ((v_ring - v_box) - expected_ring).abs() < 150.0,
+            "annular ring boss must stay hollow: added={:.1}, expected={expected_ring:.1}",
+            v_ring - v_box
+        );
+        let (ok, picks) = pick_caps(&mut session, &ring_caps);
+        assert!(ok && picks.len() == 1, "annular ring boss selects its top ring cap face: ok={ok} picks={picks:?}");
+        let r_idx = ev_r.plate.placed_parts().position(|p| p.object == picks[0].object).unwrap();
+        let r_cap_plate = fab_model::params::xf_point(ev_r.placed_frame(r_idx).unwrap(), picks[0].at.unwrap().0);
+        assert!((r_cap_plate[2] - 30.0).abs() < 0.2, "annular cap sits at Z=30mm, got {r_cap_plate:?}");
+    }
+
+    #[test]
+    fn bevel_on_filleted_boss_pocket_stays_fast() {
+        let mut session = fab_ai::Session::new(
+            Machine::dual_nozzle_350(),
+            std::env::temp_dir(),
+            fab_model::Modelling::Fast,
+        );
+        session.rebuild().expect("empty plate");
+
+        // 1. Stepped filleted boss (`box1` + rounded `box2` unioned with concave base seam fillet).
+        let box1 = format!(
+            "{}let box1 = m.brep.box({{size: [120mm 40mm 120mm] at: [0mm 20mm 0mm]}})\nobject(box1)\n",
+            fab_model::program::EMPTY
+        );
+        let box2 = format!(
+            "{}let b2 = m.brep.box({{size: [80mm 32mm 80mm] at: [0mm 16mm 0mm]}})\nlet b2v = m.brep.fillet(b2, 6mm, {{edges: [m.edge(b2.front, b2.right) m.edge(b2.right, b2.back) m.edge(b2.back, b2.left) m.edge(b2.left, b2.front)]}})\nlet box2 = m.brep.fillet(b2v, 6mm, {{edges: {{top: true}}}})\nobject(box2)\n",
+            fab_model::program::EMPTY
+        );
+        assert!(session.commit("box1", vec![
+            Change::AddInstance { file: "box1.cad.splash".into(), source: Some(box1), name: Some("box1".into()), at: Some([150.0, 150.0]) },
+            Change::Place { instance: "box1".into(), object: "box1".into(), arg: PlaceArg::Drop(false) },
+            Change::Place { instance: "box1".into(), object: "box1".into(), arg: PlaceArg::At(Some([150.0, 150.0])) },
+            Change::Place { instance: "box1".into(), object: "box1".into(), arg: PlaceArg::Z(0.0) },
+        ]).ok);
+        assert!(session.commit("box2", vec![
+            Change::AddInstance { file: "box2.cad.splash".into(), source: Some(box2), name: Some("box2".into()), at: Some([150.0, 150.0]) },
+            Change::Place { instance: "box2".into(), object: "box2".into(), arg: PlaceArg::Drop(false) },
+            Change::Place { instance: "box2".into(), object: "box2".into(), arg: PlaceArg::At(Some([150.0, 150.0])) },
+            Change::Place { instance: "box2".into(), object: "box2".into(), arg: PlaceArg::Z(38.0) },
+        ]).ok);
+
+        let c = session.compiled.clone().unwrap();
+        let ev = session.last.clone().unwrap();
+        let m1 = compose_plan(&c, &ev, fab::api::ComposeOp::Combine, &["box1/box1".into(), "box2/box2".into()]).unwrap();
+        assert!(session.commit("merge1", m1.changes).ok);
+        let c = session.compiled.clone().unwrap();
+        let f1 = seam_bevel_edits(&c, &m1.instance, 8.0, false).unwrap();
+        let r1 = session.commit("merge1 seam fillet 8mm", f1);
+        assert!(r1.ok, "merge1 seam fillet failed: {}", r1.text);
+
+        // 2. Subtract rectangular pocket into top flat face (Z = 70 mm) and apply 0.6 mm seam chamfer.
+        let rect_pts = vec![[132.0, 136.0], [168.0, 136.0], [168.0, 164.0], [132.0, 164.0]];
+        let sk_rect = Sketch {
+            splines: vec![Spline {
+                name: "spline1".into(),
+                points: rect_pts,
+                z: 70.0,
+                smooth: false,
+                closed: true,
+                handles: Vec::new(),
+                shape: None,
+                plane: None,
+                project: None,
+            }],
+            solids: Vec::new(),
+            tail: Vec::new(),
+        };
+        assert!(session.commit("add rect", sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sk_rect)).ok);
+        let c = session.compiled.clone().unwrap();
+        let ev = session.last.clone().unwrap();
+        let m1_obj = ev.plate.placed_parts().find(|p| p.object.starts_with(&format!("{}/", m1.instance))).unwrap().object.clone();
+        let m2 = surface_extrude_plan(&c, &ev, "sketch1", "spline1", &m1_obj, -18.0).unwrap();
+        assert!(session.commit("merge2 pocket", m2.changes).ok);
+
+        let c = session.compiled.clone().unwrap();
+        let ch06 = seam_bevel_edits(&c, &m2.instance, 0.6, true).unwrap();
+        assert!(session.commit("merge2 seam chamfer 0.6", ch06).ok);
+
+        // 3. Stack 4 individual vertical pocket corner fillets and verify edge picking, planning,
+        //    previewing, committing, and downstream seam-chamfer probes all succeed cleanly.
+        use makepad_model::json::{self, Value};
+        let corners = [
+            [168.0, 164.0, 61.0],
+            [132.0, 164.0, 61.0],
+            [132.0, 136.0, 61.0],
+            [168.0, 136.0, 61.0],
+        ];
+        for (idx, c_pt) in corners.into_iter().enumerate() {
+            let ev_cur = session.last.clone().unwrap();
+            let cur_obj = ev_cur.plate.placed_parts().find(|p| p.object.starts_with(&format!("{}/", m2.instance))).unwrap().object.clone();
+            let cur_idx = ev_cur.plate.placed_parts().position(|p| p.object == cur_obj).unwrap();
+            let cur_inv = crate::paint_edit::inverse(ev_cur.placed_frame(cur_idx).unwrap()).unwrap();
+            let edge_pt_m = fab_model::params::xf_point(&cur_inv, c_pt);
+            let pick_r = session.view_pick(fab_ai::picks::ViewPick::Select(json::obj(vec![(
+                "set",
+                Value::Arr(vec![json::obj(vec![
+                    ("solid", json::s(&cur_obj)),
+                    ("kind", json::s("edge")),
+                    ("at", Value::Arr(vec![Value::F64(edge_pt_m[0]), Value::F64(edge_pt_m[1]), Value::F64(edge_pt_m[2])])),
+                ])]),
+            )])));
+            assert!(pick_r.ok && !session.picks.list.is_empty(), "corner {idx} pick failed: {}", pick_r.text);
+            let pid = session.picks.list[0].id.clone();
+            let plan = session.round_plan(&[pid], false).expect("corner round_plan");
+            let pv = session.preview_changes(&plan.template.changes(3.0), None);
+            assert!(pv.is_ok(), "corner {idx} preview failed: {:?}", pv.err());
+            let cr = session.commit(&format!("corner {idx}"), plan.template.changes(3.0));
+            assert!(cr.ok, "corner {idx} commit failed: {}", cr.text);
+        }
+
+        // 4. Seam chamfer re-probe with all 4 downstream corner fillets stacked must rebuild cleanly.
+        let c = session.compiled.clone().unwrap();
+        let edits_2 = seam_bevel_edits(&c, &m2.instance, 2.0, true).unwrap();
+        assert!(
+            session.model.probe_instance_brep(&edits_2, &m2.instance, fab_model::Modelling::Fast, None).is_ok(),
+            "2mm seam chamfer probe must succeed with 4 stacked corner fillets"
+        );
+        let edits_15 = seam_bevel_edits(&c, &m2.instance, 15.0, true).unwrap();
+        assert!(
+            session.model.probe_instance_brep(&edits_15, &m2.instance, fab_model::Modelling::Fast, None).is_err(),
+            "oversized 15mm seam chamfer probe must refuse cleanly"
         );
     }
 }

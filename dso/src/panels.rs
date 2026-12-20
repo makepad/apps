@@ -1,5 +1,5 @@
 //! The stock layout has slots for overlays whose order matters. Settings pages
-//! share a vertical stack and can be appended in the order they are visited.
+//! share a vertical stack. Their roots are hidden until selected.
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -100,6 +100,11 @@ pub(super) enum PanelPrewarmStep {
     Shader(usize),
     Text(usize),
     Preview(usize),
+    EvaluatePage(usize),
+    MountPage(usize),
+    ThemePage(usize, Option<WidgetRef>),
+    PageShader(usize),
+    PageInputText,
     Glyphs { font: usize, chunk: usize },
     Done,
 }
@@ -138,8 +143,22 @@ impl App {
     }
 
     fn mount(&mut self, cx: &mut Cx, panel: Panel) {
-        let Some(widget) = self.attach_panel(cx, panel) else { return; };
-        Self::apply_theme(cx, &widget);
+        // A request between the mount and theme frames takes over that page.
+        let widget = match &mut self.panel_prewarm {
+            PanelPrewarmStep::ThemePage(i, pending) if PAGES[*i].name == panel.name => pending.take(),
+            _ => self.attach_panel(cx, panel),
+        };
+        let Some(widget) = widget else { return; };
+        self.finish_mount(cx, panel, &widget);
+        if panel.name == PAIR.name {
+            let staged = cx.get_global::<Instrument>().network.staged;
+            widget.set_visible(cx, staged);
+            self.panel.widget(cx, ids!(settings_contents)).set_visible(cx, !staged);
+        }
+    }
+
+    fn finish_mount(&mut self, cx: &mut Cx, panel: Panel, widget: &WidgetRef) {
+        Self::apply_theme(cx, widget);
         if panel.name == LOGIC.name {
             self.has_logic_pane = true;
             self.logic_view_stamp = None;
@@ -147,11 +166,6 @@ impl App {
         if panel.name == SYSTEM.name {
             widget.widget(cx, ids!(data_log_open)).set_visible(cx, cfg!(target_os = "macos"));
             widget.widget(cx, ids!(desktop_navigation_hint)).set_visible(cx, matches!(cx.os_type(), OsType::Macos | OsType::Windows | OsType::LinuxWindow(_)));
-        }
-        if panel.name == PAIR.name {
-            let staged = cx.get_global::<Instrument>().network.staged;
-            widget.set_visible(cx, staged);
-            self.panel.widget(cx, ids!(settings_contents)).set_visible(cx, !staged);
         }
         if self.has_settings_modal {
             // A page first visited after resize needs its responsive layout too.
@@ -228,7 +242,9 @@ impl App {
         let Some(last) = self.last_panel_frame.replace(time) else { return; };
         if frame < 10 || !has_idle_slice(time - last, tick_start.elapsed(), makepad_platform::runtime_early_prelink_ready()) { return; }
         let state = cx.get_global::<Instrument>();
-        if !state.focus || state.raw.source.is_some() || self.settings_motion.amount > 0.0 { return; }
+        if !state.focus || state.raw.source.is_some() || state.screen_slide.is_some()
+            || self.settings_motion.caches_controls() || self.settings_motion.started.is_some()
+            || self.settings_swipe.is_some() || self.panel_touching || cx.fingers.any_areas_captured() { return; }
         self.prewarm_step(cx);
     }
 
@@ -243,13 +259,16 @@ impl App {
                 if i + 1 == SHELL.len() { Bind } else { Evaluate(i + 1) }
             }
             Bind => { self.bind_panels(cx); Shader(0) }
-            Shader(i) => {
-                let path = SHADERS[i];
+            step @ (Shader(i) | PageShader(i)) => {
+                let pages = matches!(step, PageShader(_));
+                let path = if pages { PAGE_SHADERS[i] } else { SHADERS[i] };
                 let widget = self.panel.widget(cx, path);
                 if let Some(mut view) = widget.borrow_mut::<View>() {
                     view.draw_bg.draw_vars.ensure_compiled(cx);
                 } else if let Some(mut button) = widget.borrow_mut::<Button>() {
                     button.draw_bg.draw_vars.ensure_compiled(cx);
+                } else if let Some(mut input) = widget.borrow_mut::<TextInput>() {
+                    input.draw_bg.draw_vars.ensure_compiled(cx);
                 } else {
                     // Toggle and slider keep their draw fields private. Compile
                     // the very same shader object into the VM shader cache.
@@ -265,7 +284,9 @@ impl App {
                         }
                     });
                 }
-                if i+1 == SHADERS.len() { Text(0) } else { Shader(i+1) }
+                if pages {
+                    if i+1 == PAGE_SHADERS.len() { PageInputText } else { PageShader(i+1) }
+                } else if i+1 == SHADERS.len() { Text(0) } else { Shader(i+1) }
             }
             Text(i) => {
                 let widget = self.panel.widget(cx, FONT_FACES[i]);
@@ -279,7 +300,21 @@ impl App {
             Preview(i) => {
                 if self.preview_layer.borrow_mut::<plot::DsoPreviewLayer>().is_some_and(|mut layer| layer.prewarm_shader(cx, i)) {
                     Preview(i+1)
-                } else { Glyphs { font: 0, chunk: 0 } }
+                } else { EvaluatePage(0) }
+            }
+            // Finish the hidden pages before the longer glyph sweep. Registration
+            // and attachment both reuse work done by an earlier manual visit.
+            EvaluatePage(i) => { cx.with_vm(|vm| PAGES[i].register(vm)); MountPage(i) }
+            MountPage(i) => ThemePage(i, self.attach_panel(cx, PAGES[i])),
+            ThemePage(i, widget) => {
+                if let Some(widget) = widget { self.finish_mount(cx, PAGES[i], &widget); }
+                if i+1 == PAGES.len() { PageShader(0) } else { EvaluatePage(i+1) }
+            }
+            PageInputText => {
+                if let Some(mut input) = self.panel.widget(cx, ids!(bus_query)).borrow_mut::<TextInput>() {
+                    input.draw_text.draw_vars.ensure_compiled(cx);
+                }
+                Glyphs { font: 0, chunk: 0 }
             }
             Glyphs { font, chunk } => {
                 self.prewarm_font(cx, font, chunk);
@@ -322,6 +357,12 @@ const SHADERS: &[&[LiveId]] = &[
     ids!(tab_ch1), ids!(enable_ch1), ids!(settings_close), ids!(trigger_tab),
     ids!(mode_trace), ids!(channel_input_open), ids!(zero_delay), ids!(channel_trace_width),
 ];
+// BusTimeline, ReplayPlot and the QR view share the preview's DrawColor
+// and DrawText. These page controls add their own shader prototypes.
+const PAGE_SHADERS: &[&[LiveId]] = &[
+    ids!(theme_graphite), ids!(gen_wave_sine), ids!(pair_request),
+    ids!(pair_countdown), ids!(pair_allow), ids!(bus_query),
+];
 const FONT_FACES: &[&[LiveId]] = &[ids!(channel_input_open), ids!(tab_ch1), ids!(time_div)];
 const FONT_SIZES: &[f32] = &[10., 11., 12., 13., 14., 15., 16., 18., 22.];
 const GLYPH_CHUNKS: &[&str] = &[
@@ -349,8 +390,18 @@ fn glyph_chunks_cover_printable_ascii_and_symbols_once() {
     assert_eq!(chars, expected);
 }
 
-#[test]
-fn deferred_panels_follow_the_current_layout() {
+#[cfg(test)]
+fn install_test_layout(cx: &mut Cx, app: &mut App, source: &str) {
+    cx.with_vm(|vm| {
+        vm.capture_errors();
+        vm.eval_transient(ScriptMod::new("", "dso-test", "layout.splash", 0, 0, source, &[]));
+        assert_eq!(vm.take_errors().len(), 0);
+    });
+    app.swap_layout(cx);
+}
+
+#[cfg(test)]
+pub(super) fn panel_app() -> (Cx, App) {
     let mut cx = Cx::new(Box::new(|_, _| {}));
     cx.init_cx_os();
     cx.set_global(Instrument::default());
@@ -366,22 +417,79 @@ fn deferred_panels_follow_the_current_layout() {
         app.ui = WidgetRef::script_from_value(vm, root);
         app
     });
-    let install = |cx: &mut Cx, app: &mut App, source: &str| {
-        cx.with_vm(|vm| {
-            vm.capture_errors();
-            vm.eval_transient(ScriptMod::new("", "dso-test", "layout.splash", 0, 0, source, &[]));
-            assert_eq!(vm.take_errors().len(), 0);
-        });
-        app.swap_layout(cx);
+    install_test_layout(&mut cx, &mut app, PANEL);
+    (cx, app)
+}
+
+#[cfg(test)]
+fn absent(cx: &Cx, app: &App, panel: Panel) {
+    if let Some(slot) = panel.slot { assert!(!app.panel.widget(cx, &[slot]).is_empty()); }
+    assert!(app.panel.widget(cx, &[panel.name]).is_empty(), "{:?}", panel.name);
+}
+
+#[test]
+fn horizontal_menu_interrupts_idle_pages_and_resumes_after_closing() {
+    use PanelPrewarmStep::*;
+    let (mut cx, mut app) = panel_app();
+    let press = |cx: &mut Cx, app: &mut App| {
+        let result = cx.with_vm(|vm| script_eval!(vm, { mod.dso.panel("horizontal_menu", 1) }));
+        assert_eq!(result.as_bool(), Some(true));
+        app.load_visible_panels(cx);
     };
+    press(&mut cx, &mut app);
+    assert!(!cx.get_global::<Instrument>().focus && app.has_settings_modal && app.has_channel_tabs);
+    assert_eq!(app.panel_prewarm, Shader(0));
+    for panel in WORKSPACES.into_iter().chain(PAGES) { absent(&cx, &app, panel); }
+    app.channel_page = ChannelPage::Measurements;
+    app.load_visible_panels(&mut cx);
+    let timing = app.panel.widget(&cx, ids!(timing_frequency));
+    assert!(!timing.is_empty());
+    for panel in PAGES.into_iter().filter(|p| p.name != TIMING.name) { absent(&cx, &app, panel); }
+    press(&mut cx, &mut app);
+
+    // Interrupt the first page after attachment but before its theme step.
+    app.panel_prewarm = EvaluatePage(0);
+    let idle = |app: &mut App, cx: &mut Cx, frame: u64| app.prewarm_settings(cx, frame, frame as f64 / 60., Instant::now());
+    app.panel_touching = true;
+    for frame in 9..=10 { idle(&mut app, &mut cx, frame); }
+    assert_eq!(app.panel_prewarm, EvaluatePage(0));
+    app.panel_touching = false;
+    cx.get_global::<Instrument>().screen_slide = Some(screen_sync::Slide::new(0, 0.5, 1));
+    idle(&mut app, &mut cx, 11);
+    assert_eq!(app.panel_prewarm, EvaluatePage(0));
+    cx.get_global::<Instrument>().screen_slide = None;
+    idle(&mut app, &mut cx, 12);
+    idle(&mut app, &mut cx, 13);
+    assert!(matches!(app.panel_prewarm, ThemePage(0, Some(_))));
+    let input = app.panel.widget(&cx, &[INPUT.name]);
+    app.channel_page = ChannelPage::Input;
+    press(&mut cx, &mut app);
+    assert_eq!(app.panel_prewarm, ThemePage(0, None));
+    assert_eq!(input.widget_uid(), app.panel.widget(&cx, &[INPUT.name]).widget_uid());
+    idle(&mut app, &mut cx, 14);
+    assert_eq!(app.panel_prewarm, ThemePage(0, None));
+    absent(&cx, &app, STATS);
+    press(&mut cx, &mut app);
+    app.settings_motion.amount = 0.5;
+    idle(&mut app, &mut cx, 15);
+    assert_eq!(app.panel_prewarm, ThemePage(0, None));
+    app.settings_motion.amount = 0.0;
+    for frame in 16..=19 { idle(&mut app, &mut cx, frame); }
+    assert_eq!(app.panel_prewarm, EvaluatePage(2));
+    assert_eq!(timing.widget_uid(), app.panel.widget(&cx, ids!(timing_frequency)).widget_uid());
+    absent(&cx, &app, STATS);
+    cx.get_global::<Instrument>().open_logic_settings();
+    app.load_visible_panels(&mut cx);
+    assert!(app.has_logic_pane);
+    absent(&cx, &app, BUS);
+}
+
+#[test]
+fn deferred_panels_follow_the_current_layout() {
     let _ = makepad_platform::shader_error::take();
-    install(&mut cx, &mut app, PANEL);
+    let (mut cx, mut app) = panel_app();
     let plot = app.panel.widget(&cx, ids!(plot));
     assert!(!plot.is_empty());
-    let absent = |cx: &Cx, app: &App, panel: Panel| {
-        if let Some(slot) = panel.slot { assert!(!app.panel.widget(cx, &[slot]).is_empty()); }
-        assert!(app.panel.widget(cx, &[panel.name]).is_empty(), "{:?}", panel.name);
-    };
     for frame in 1..10 {
         app.load_visible_panels(&mut cx);
         app.prewarm_settings(&mut cx, frame, frame as f64 / 60., Instant::now());
@@ -394,7 +502,8 @@ fn deferred_panels_follow_the_current_layout() {
     assert_eq!(app.panel_prewarm, PanelPrewarmStep::Styles);
     let glyph_steps = FONT_FACES.len() * FONT_SIZES.len() * GLYPH_CHUNKS.len();
     let mut glyphs = 0;
-    for frame in 12..100 + glyph_steps as u64 {
+    let page_steps = 3 * PAGES.len() + PAGE_SHADERS.len() + 1;
+    for frame in 12..100 + (glyph_steps + page_steps) as u64 {
         let before = app.panel_prewarm.clone();
         app.prewarm_settings(&mut cx, frame, 0.316 + (frame - 11) as f64 / 60., Instant::now());
         use PanelPrewarmStep::*;
@@ -406,7 +515,29 @@ fn deferred_panels_follow_the_current_layout() {
             Bind => assert_eq!(app.panel_prewarm, Shader(0)),
             Shader(i) => assert_eq!(app.panel_prewarm, if i+1 == SHADERS.len() { Text(0) } else { Shader(i+1) }),
             Text(i) => assert_eq!(app.panel_prewarm, if i+1 == FONT_FACES.len() { Preview(0) } else { Text(i+1) }),
-            Preview(i) => assert!(app.panel_prewarm == Preview(i+1) || app.panel_prewarm == Glyphs { font: 0, chunk: 0 }),
+            Preview(i) => assert!(app.panel_prewarm == Preview(i+1) || app.panel_prewarm == EvaluatePage(0)),
+            EvaluatePage(i) => {
+                assert_eq!(app.panel_prewarm, MountPage(i));
+                absent(&cx, &app, PAGES[i]);
+            }
+            MountPage(i) => {
+                assert!(matches!(app.panel_prewarm, ThemePage(j, Some(_)) if j == i));
+                let page = app.panel.widget(&cx, &[PAGES[i].name]);
+                assert!(!page.is_empty() && !page.visible(), "{:?}", PAGES[i].name);
+            }
+            ThemePage(i, _) => {
+                assert_eq!(app.panel_prewarm, if i+1 == PAGES.len() { PageShader(0) } else { EvaluatePage(i+1) });
+                assert!(!app.panel.widget(&cx, ids!(settings_modal)).visible());
+                assert!(app.panel.widget(&cx, ids!(settings_contents)).visible());
+            }
+            PageShader(i) => {
+                assert_eq!(app.panel_prewarm, if i+1 == PAGE_SHADERS.len() { PageInputText } else { PageShader(i+1) });
+                let widget = app.panel.widget(&cx, PAGE_SHADERS[i]);
+                assert!(widget.borrow::<Button>().is_some_and(|b| b.draw_bg.draw_vars.draw_shader_id.is_some())
+                    || widget.borrow::<View>().is_some_and(|v| v.draw_bg.draw_vars.draw_shader_id.is_some())
+                    || widget.borrow::<TextInput>().is_some_and(|t| t.draw_bg.draw_vars.draw_shader_id.is_some()));
+            }
+            PageInputText => assert_eq!(app.panel_prewarm, Glyphs { font: 0, chunk: 0 }),
             Glyphs { font, chunk } => {
                 assert_eq!((font, chunk), (glyphs / GLYPH_CHUNKS.len(), glyphs % GLYPH_CHUNKS.len()));
                 glyphs += 1;
@@ -421,17 +552,34 @@ fn deferred_panels_follow_the_current_layout() {
     assert_eq!(app.preview_tiles.len(), PREVIEWS.len());
     let modal = app.panel.widget(&cx, ids!(settings_modal));
     assert!(!modal.visible());
+    for panel in WORKSPACES { absent(&cx, &app, panel); }
+    let state = cx.get_global::<Instrument>();
+    assert!(state.focus && !state.network.open && !state.network.staged && !state.replay.open
+        && !state.generator_open && !state.fra.open && !state.trigger_menu && !state.bus_log_watch
+        && !state.audio.open && !state.usb_gadget.open && !state.fixture.open);
+    let pages = PAGES.map(|panel| {
+        let page = app.panel.widget(&cx, &[panel.name]);
+        assert!(!page.is_empty() && !page.visible());
+        page.widget_uid()
+    });
+    let sources = |vm: &mut ScriptVm| {
+        let root = styles(vm);
+        PAGES.map(|panel| vm.value(root, panel.name).as_object().unwrap())
+    };
+    let registered = cx.with_vm(sources);
     cx.get_global::<Instrument>().set_focus(false);
-    app.load_visible_panels(&mut cx);
-    for panel in WORKSPACES.into_iter().chain(PAGES) { absent(&cx, &app, panel); }
-    app.channel_page = ChannelPage::Measurements;
-    app.load_visible_panels(&mut cx);
-    assert!(!app.panel.widget(&cx, ids!(timing_frequency)).is_empty());
-    absent(&cx, &app, STATS);
+    for _ in 0..2 {
+        for page in [ChannelPage::Input, ChannelPage::Measurements, ChannelPage::Statistics, ChannelPage::Views] {
+            app.channel_page = page;
+            app.load_visible_panels(&mut cx);
+        }
+    }
     cx.get_global::<Instrument>().open_logic_settings();
+    app.settings_bus = true;
     app.load_visible_panels(&mut cx);
     assert!(app.has_logic_pane);
-    absent(&cx, &app, BUS);
+    assert_eq!(pages, PAGES.map(|panel| app.panel.widget(&cx, &[panel.name]).widget_uid()));
+    assert_eq!(registered, cx.with_vm(sources));
     cx.get_global::<Instrument>().audio.open = true;
     app.load_visible_panels(&mut cx);
     assert!(!app.panel.widget(&cx, ids!(audio_workspace)).is_empty());
@@ -447,15 +595,15 @@ fn deferred_panels_follow_the_current_layout() {
     assert_eq!(app.panel.widget(&cx, ids!(settings_modal)).widget_uid(), modal.widget_uid());
     assert_eq!(app.panel.widget(&cx, ids!(plot)).widget_uid(), plot.widget_uid());
 
-    install(&mut cx, &mut app, "use mod.widgets.*\nmod.dso.layout(View{settings_mount := View{} settings_modal := View{custom := Label{}}})");
+    install_test_layout(&mut cx, &mut app, "use mod.widgets.*\nmod.dso.layout(View{settings_mount := View{} settings_modal := View{custom := Label{}}})");
     assert!(app.custom_layout && app.has_settings_modal);
     app.load_visible_panels(&mut cx);
     assert!(!app.panel.widget(&cx, ids!(custom)).is_empty());
     assert!(!app.has_channel_tabs);
-    install(&mut cx, &mut app, include_str!("bin/dsoctl/voltage.splash"));
+    install_test_layout(&mut cx, &mut app, include_str!("bin/dsoctl/voltage.splash"));
     assert!(app.custom_layout && !app.has_settings_modal);
     cx.get_global::<Instrument>().set_focus(true);
-    install(&mut cx, &mut app, PANEL);
+    install_test_layout(&mut cx, &mut app, PANEL);
     for frame in 9..=12 {
         app.prewarm_settings(&mut cx, frame, frame as f64 / 60., Instant::now());
     }

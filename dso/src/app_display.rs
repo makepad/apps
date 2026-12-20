@@ -47,6 +47,7 @@ impl App {
         if instrument.panel_render_held { return; }
         let stamp = (logic.enabled, logic.probe, logic.lines, logic.trace.as_ref().map(|r| r.hardware_frames));
         if force || Some(stamp) != self.logic_view_stamp {
+            let previous = self.logic_view_stamp;
             let on = logic.enabled == Some(true);
             // The input switch also enables logic directly, without opening its tab.
             if on && !self.has_logic_pane && self.logic_view_stamp.is_some_and(|last| last.0 == Some(false)) {
@@ -59,8 +60,11 @@ impl App {
                 self.panel.widget(cx, ids!(logic_plot)).redraw(cx);
             }
             if menu_open {
-                show_input_switch(cx, &self.panel, ids!(enable_logic), logic.enabled);
-                if logic_page {
+                // A new sample block refreshes the plot independently of the controls.
+                if force || previous.is_none_or(|last| last.0 != logic.enabled) {
+                    show_input_switch(cx, &self.panel, ids!(enable_logic), logic.enabled);
+                }
+                if logic_page && (force || previous.is_none_or(|last| last.2 != logic.lines)) {
                     for (line,id) in LOGIC_LINES.into_iter().enumerate() {
                         highlight_button(cx,&self.panel,id,logic.lines & (1<<line) != 0);
                     }
@@ -155,7 +159,7 @@ impl App {
                 _ => {}
             }
         });
-        self.next = cx.new_next_frame();
+        self.next = cx.new_next_frame_app();
     }
 
     pub(super) fn bind_panels(&mut self, cx: &mut Cx) {
@@ -234,9 +238,12 @@ impl App {
         let was_caching = motion.caches_controls();
         let moved = motion.advance(open, Instant::now());
         if !open && !moved { return; }
+        let size = self.ui.window(cx, ids!(main_window)).get_inner_size(cx);
+        let resized = size != motion.window_size;
+        let transparency = cx.get_global::<Instrument>().appearance.transparency;
+        if !moved && !resized && motion.transparency == Some(transparency) { return; }
         let modal = self.panel.view(cx, ids!(settings_modal));
         let flat = self.panel.view(cx, ids!(settings_flat_backdrop));
-        let transparency = cx.get_global::<Instrument>().appearance.transparency;
         let contents = self.panel.view(cx, ids!(settings_contents));
         let caching = motion.caches_controls();
         if caching != was_caching {
@@ -246,7 +253,7 @@ impl App {
                     view.set_optimize(cx, view::ViewOptimize::DrawList);
                     discard_settings_cache(cx, &mut view);
                 }
-                view.redraw(cx);
+                view.redraw_self(cx);
             }
         }
         if !was_open && open {
@@ -260,9 +267,6 @@ impl App {
             if !self.custom_layout { self.panel.widget(cx, ids!(scope_scene)).set_visible(cx, true); }
             return;
         }
-        let size = self.ui.window(cx, ids!(main_window)).get_inner_size(cx);
-        let resized = size != motion.window_size;
-        if !moved && !resized && motion.transparency == Some(transparency) { return; }
         motion.transparency = Some(transparency);
         if !self.custom_layout {
             self.panel.widget(cx, ids!(scope_scene)).set_visible(cx, motion.amount < 1.0 || transparency != 0);
@@ -326,11 +330,10 @@ impl App {
         flat.set_uniform(cx, id!(opaque), &[1.0 - t * t]);
         contents.set_uniform(cx, id!(phase), &phase);
         if flat.is_empty() { self.panel.view(cx, ids!(settings_scrim)).set_uniform(cx, id!(phase), &phase); }
-        if resized {
-            modal.redraw(cx);
-        } else if let Some(view) = modal.borrow() {
+        // The resized sheet already invalidated its children in set_walk.
+        if let Some(view) = modal.borrow() {
             view.redraw_self(cx);
-        }
+        };
     }
 
     pub(super) fn sync_display_lease(&mut self, cx: &mut Cx) {
@@ -361,7 +364,7 @@ impl App {
             self.display_service_timer = cx.start_interval(1. / 60.);
         } else {
             cx.stop_timer(std::mem::take(&mut self.display_service_timer));
-            self.next = cx.new_next_frame();
+            self.next = cx.new_next_frame_app();
             self.last_labels = None;
         }
     }
@@ -534,7 +537,13 @@ impl App {
                     }
                 }
             }
-            self.panel.redraw(cx);
+            // Invalidate recorded lists once, without walking every control
+            // on hidden Settings pages just to request the same draw.
+            if !self.custom_layout && self.has_settings_modal && !self.panel.area().is_empty() {
+                cx.redraw_area_and_children(self.panel.area());
+            } else {
+                self.panel.redraw(cx);
+            }
         }
         if dirty {
             self.sync_raw_controls(cx);
@@ -597,7 +606,7 @@ impl App {
                 }
                 self.panel.widget(cx, ids!(group_controls)).set_visible(cx, show_group);
             }
-            if channel_page {
+            if channel_page && (self.custom_layout || self.channel_page == ChannelPage::Input) {
                 for (id, on) in [(ids!(probe_1), options.probe_ratio == Some(1.0)),
                     (ids!(probe_10), options.probe_ratio == Some(10.0)),
                     (ids!(bw_full), options.bandwidth == Some(input_options::Bandwidth::Full)),
@@ -726,6 +735,22 @@ impl App {
         if !(dirty || self.last_labels.is_none_or(|t| t.elapsed() >= Duration::from_millis(150))) { return; }
         self.last_labels = Some(Instant::now());
         let panel = &self.panel;
+        let f = f.as_deref();
+        let horizontal = cx.get_global::<Instrument>().snapshot.as_ref().and_then(|s| s.setup.horizontal)
+            .or_else(|| f.map(|f| (f.seconds_per_div, f.delay_seconds)));
+        sync_label(cx, panel, ids!(time_div), |_| horizontal.map(|(scale, _)| seconds(scale, 2)).unwrap_or_else(|| "—".into()));
+        sync_label(cx, panel, ids!(delay_value), |_| horizontal.map(|(_, delay)| seconds(delay, 3)).unwrap_or_else(|| "—".into()));
+        sync_label(cx, panel, ids!(ethernet_ip), |cx| {
+            let state = cx.get_global::<Instrument>();
+            state.snapshot.as_ref().and_then(|s| s.ethernet_ip).or_else(|| state.network.verified_ipv4())
+                .map_or_else(|| "Unavailable".to_owned(), |ip| ip.to_string())
+        });
+        sync_label(cx, panel, ids!(link_state), |cx| {
+            self.last_error.as_ref().filter(|(t, _)| t.elapsed().as_secs() < 4)
+                .map_or_else(|| cx.get_global::<Instrument>().status().to_owned(), |(_, err)| err.clone())
+        });
+        // The stock gallery has no periodic readouts beyond the shared footer.
+        if gallery && !meter && !self.custom_layout { return; }
         let shown = |cx: &Cx, path: &[LiveId]| visible_in_panel(cx, panel, &panel.widget(cx, path));
         let reading = |i: usize| frames[i].as_deref().filter(|f| !f.synthetic_warmup);
         let dc_labels = |cx: &mut Cx, digits: &[LiveId], note: &[LiveId], frame: Option<&Frame>| {
@@ -753,16 +778,6 @@ impl App {
         sync_label(cx, panel, ids!(history_label), |cx| {
             cx.get_global::<Instrument>().history_record().map_or_else(|| "Live".to_owned(), |id| format!("Record {id}"))
         });
-        sync_label(cx, panel, ids!(ethernet_ip), |cx| {
-            let state = cx.get_global::<Instrument>();
-            state.snapshot.as_ref().and_then(|s| s.ethernet_ip).or_else(|| state.network.verified_ipv4())
-                .map_or_else(|| "Unavailable".to_owned(), |ip| ip.to_string())
-        });
-        sync_label(cx, panel, ids!(link_state), |cx| {
-            self.last_error.as_ref().filter(|(t, _)| t.elapsed().as_secs() < 4)
-                .map_or_else(|| cx.get_global::<Instrument>().status().to_owned(), |(_, err)| err.clone())
-        });
-        let f = f.as_deref();
         let channel = || active_channel.map(|ch| format!("CH{}", ch.number())).unwrap_or_else(|| "INPUT".into());
         sync_label(cx, panel, ids!(channel_tag), |_| channel());
         sync_label(cx, panel, ids!(meter_channel), |_| format!("{}  /  METER", channel()));
@@ -799,10 +814,6 @@ impl App {
             });
         }
         dc_labels(cx, ids!(meter_digits), ids!(meter_note), f);
-        let horizontal = cx.get_global::<Instrument>().snapshot.as_ref().and_then(|s| s.setup.horizontal)
-            .or_else(|| f.map(|f| (f.seconds_per_div, f.delay_seconds)));
-        sync_label(cx, panel, ids!(time_div), |_| horizontal.map(|(scale, _)| seconds(scale, 2)).unwrap_or_else(|| "—".into()));
-        sync_label(cx, panel, ids!(delay_value), |_| horizontal.map(|(_, delay)| seconds(delay, 3)).unwrap_or_else(|| "—".into()));
         let f = if self.has_channel_tabs && channel_page { reading(edit.index()) } else { f };
         if channel_page && self.channel_page == ChannelPage::Statistics && shown(cx, ids!(statistics_panel)) {
             self.show_statistics(cx, edit, enabled[edit.index()], f.is_some());
@@ -896,4 +907,57 @@ fn sync_labels_skip_hidden_and_unchanged_readouts() {
     assert!(sync_label(&mut cx, &panel, digits, |_| "5 V"));
     assert!(!sync_label(&mut cx, &panel, digits, |_| "5 V"));
     assert_eq!(panel.label(&cx, digits).text(), "5 V");
+}
+
+#[test]
+fn settings_reuses_the_first_control_texture_across_plot_and_preview_redraws() {
+    let (mut cx, mut app) = panels::panel_app();
+    cx.get_global::<Instrument>().set_focus(false);
+    app.load_visible_panels(&mut cx);
+    let controls = app.panel.view(&cx, ids!(settings_contents));
+    assert!(controls.cached_texture_id().is_none());
+    app.tick_settings_modal(&mut cx, true);
+    // The test host has no window. Give its sheet the stock 1x dimensions.
+    app.panel.view(&cx, ids!(settings_sheet)).set_walk(&mut cx, Walk::fixed(892., 556.));
+    let size = dvec2(1024., 600.);
+    let pass = DrawPass::new(&mut cx);
+    let mut list = DrawList2d::new(&mut cx);
+    pass.set_size(&mut cx, size);
+    let mut frame = |cx: &mut Cx, app: &App| {
+        let event = std::mem::take(&mut cx.new_draw_event);
+        let mut draw = CxDraw::new(cx, &event);
+        let mut cx = Cx2d::new(&mut draw);
+        cx.begin_pass(&pass, Some(1.));
+        list.begin_always(&mut cx);
+        cx.begin_root_turtle(size, Layout::flow_overlay());
+        app.panel.draw_walk_all(&mut cx, &mut Scope::empty(), Walk::fill());
+        cx.end_pass_sized_turtle();
+        list.end(&mut cx);
+        cx.end_pass(&pass);
+    };
+    frame(&mut cx, &app);
+    let (cache, recorded) = controls.borrow().unwrap().texture_cache_ids().unwrap();
+    let first = cx.draw_lists[recorded].redraw_id;
+    let rect = Rect { pos: dvec2(66., 22.), size: dvec2(892., 556.) };
+    assert_eq!(cx.get_pass_rect(cache, 1.), Some(rect));
+
+    // Only the waveforms, previews and sheet opacity change.
+    cx.new_draw_event = Default::default();
+    cx.passes[cache].paint_dirty = false;
+    app.settings_motion.started = Some(Instant::now() - Duration::from_secs(1));
+    app.tick_settings_modal(&mut cx, true);
+    app.panel.widget(&cx, ids!(plot)).redraw(&mut cx);
+    app.preview_layer.redraw(&mut cx);
+    frame(&mut cx, &app);
+    assert_eq!(cx.draw_lists[recorded].redraw_id, first);
+    assert!(!cx.passes[cache].paint_dirty);
+    assert_eq!(cx.get_pass_rect(cache, 1.), Some(rect));
+
+    cx.new_draw_event = Default::default();
+    app.tick_settings_modal(&mut cx, true);
+    assert!(!cx.new_draw_event.will_redraw());
+    assert!(sync_label(&mut cx, &app.panel, ids!(time_div), |_| "1 ms"));
+    frame(&mut cx, &app);
+    assert_ne!(cx.draw_lists[recorded].redraw_id, first);
+    assert!(cx.passes[cache].paint_dirty);
 }

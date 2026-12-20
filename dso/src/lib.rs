@@ -335,6 +335,7 @@ pub struct App {
     #[rust] custom_layout: bool,
     #[rust] panel_prewarm: panels::PanelPrewarmStep,
     #[rust] last_panel_frame: Option<f64>,
+    #[rust] panel_touching: bool,
     #[rust] has_controls_drawer: bool,
     #[rust] has_settings_modal: bool,
     #[rust] has_channel_tabs: bool,
@@ -668,6 +669,16 @@ impl AppMain for App {
         #[cfg(target_os = "macos")]
         if self.logger.local_input(cx, &self.ui, event) { return; }
         if cx.has_global::<Instrument>() {
+            // A pinch releases widget captures while the fingers are still down.
+            match event {
+                Event::TouchUpdate(e) => {
+                    self.panel_touching = e.touches.iter().any(|p| !matches!(p.state, TouchState::Stop | TouchState::Cancel));
+                    self.last_panel_frame = None;
+                }
+                Event::WindowLostFocus(_) => self.panel_touching = false,
+                Event::Scroll(_) | Event::MouseDown(_) | Event::MouseUp(_) => self.last_panel_frame = None,
+                _ => {}
+            }
             if matches!(event,Event::Shutdown){let s=cx.get_global::<Instrument>();s.fixture.stop();if let Some(c)=&s.capture{c.fixture_authority.shutdown();}}
             self.sync_display_lease(cx);
             if self.display_service_timer.is_event(event).is_some() {
@@ -761,7 +772,7 @@ impl AppMain for App {
             if self.display_service_timer.is_empty() {
                 if let Some(frame) = self.next.is_event(event) {
                     let tick_start = Instant::now();
-                    self.next = cx.new_next_frame();
+                    self.next = cx.new_next_frame_app();
                     self.tick(cx, false);
                     self.prewarm_settings(cx, frame.frame, frame.time, tick_start);
                 } else if cx.get_global::<Instrument>().dirty {

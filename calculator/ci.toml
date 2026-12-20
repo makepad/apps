@@ -1,0 +1,40 @@
+# CI (devhub ci): [ci] is hand-written settings; the other sections are proofs devhub writes.
+
+[app.linux]
+capture = ""
+date = "2026-12-20"
+digest = "fdf64e12521dc04f9d0366ee0ef84e536b521007eab4b3493129e1e212885a94"
+main = "4f1da0c406cf64472c9259bd030688a9b1cf9f9d"
+work = "2c434caaa5821bc81ec36cb82d918ce22223673b"
+
+[app.macos]
+capture = ""
+date = "2026-12-18"
+digest = "f2fc0c8f1b5bfbc0589c261f1c09aae0d3181e5792b2f1e4eeb7164a3f2fe36f"
+main = "d7274ae751e2df5cb1c559e47f9f5847a5d4a9a3"
+work = "6503ef9aeff63a2ea0e45b8b6ca358246ce6f470"
+
+[app.windows]
+capture = ""
+date = "2026-12-03"
+digest = "97fd239d01d06de21ea57a348ee3d4e18c4669fd6563b15013eaee90f4d7c53c"
+main = "e92b414355728e04060e3814ef7eabae81945bb7"
+work = "e4910fd1c013dcf6ce6e582c7a1104b553ae0c50"
+
+[job.jit_03.linux]
+date = "2026-11-04"
+digest = "266a947f508ebc8aa92661cbe1170ec4cb579fc4e0d394e80faabef5cfde7d81"
+main = "5f4597d2fb65f354696542829214d4c6b99c39ab"
+work = "7d8695372c6cd232c174a43ee12e1ee51ba72023"
+
+[tests.linux]
+date = "2026-11-05"
+digest = "da74d650c90aee9cc3463eb295873ada819c7e672d1249113fb0d22ada6b15f6"
+main = "71832f8fa1c5a3f6f589b89749c6a99c189e3e8e"
+work = "5300f14ac2c7b3d5aa16bd89d98d789111fbbeb8"
+
+[tests.windows]
+date = "2026-11-04"
+digest = "d8d2329e162b90a29eac8e5aa37c47adf9fd2c378e5f4d4ac7af4246936ac045"
+main = "c4cb113cf08313c6be7c7c4f1946dcfd8c7e3e52"
+work = "4737f3d8ec32eaf4b7bd907fc802c6564bdf51eb"

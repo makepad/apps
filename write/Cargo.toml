@@ -1,0 +1,32 @@
+[package]
+name = "makepad-app-write"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+default-run = "makepad-app-write"
+
+[[bin]]
+name = "makepad-app-write"
+path = "src/main.rs"
+required-features = ["standalone"]
+
+[features]
+default = ["standalone"]
+standalone = []
+
+[dependencies]
+makepad-widgets = { path = "../../../widgets", default-features = false, features = ["glass", "rich_text"] }
+makepad-ai-services = { path = "../../../libs/ai/services" }
+makepad-ai-hub = { path = "../../../libs/ai/hub", default-features = false }
+makepad-wm-api = { path = "../../../libs/wm_api" }
+makepad-pdf-write = { path = "../../../libs/pdf_write" }
+makepad-print-ui = { path = "../../../libs/print_ui" }
+makepad-image-decode = { path = "../../../libs/image_decode" }
+makepad-html = { path = "../../../libs/html" }
+makepad-live-id = { path = "../../../libs/live_id" }
+makepad-strict-json = { path = "../../../libs/strict_json" }
+pulldown-cmark = { path = "../../../libs/pulldown-cmark", default-features = false }
+ttf-parser = { path = "../../../libs/ttf-parser" }
+
+[dev-dependencies]
+makepad-pdf-parse = { path = "../../../libs/pdf_parse" }

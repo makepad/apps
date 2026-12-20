@@ -4,7 +4,7 @@
 //! the map is built and never written back into the params: it raises the
 //! haze, closes the cloud deck and softens it ([`weathered_sky`]), and brings
 //! floors for the weather's own effects ([`effects`]). The kinds follow
-//! apps/weather's `SkyKind` classes (clear, overcast, rain, snow, fog, thunder
+//! apps/apps/weather's `SkyKind` classes (clear, overcast, rain, snow, fog, thunder
 //! as "storm") plus "hazy" ([`kind_for_sky_kind`]).
 //!
 //! The effects, in the order they are drawn over the dry sky:
@@ -472,8 +472,8 @@ pub fn drawn_effects(w: &WeatherParams, facts: Option<&CloudFacts>) -> Effects {
     drawn
 }
 
-/// The kind for one of apps/weather's `SkyKind` discriminants
-/// (apps/weather/src/model.rs: Clear = 0, Partly = 1, Overcast = 2, Rain = 3,
+/// The kind for one of apps/apps/weather's `SkyKind` discriminants
+/// (apps/apps/weather/src/model.rs: Clear = 0, Partly = 1, Overcast = 2, Rain = 3,
 /// Snow = 4, Fog = 5, Thunder = 6, Unknown = 7), for a host that feeds live
 /// weather. Partly cloudy is fair weather with the caller's own cloud cover.
 pub fn kind_for_sky_kind(index: u32) -> WeatherKind {
@@ -2436,7 +2436,7 @@ mod tests {
 
     #[test]
     fn kinds_follow_the_weather_apps_sky_kinds() {
-        // apps/weather/src/model.rs: Clear = 0, Partly = 1, Overcast = 2, Rain = 3,
+        // apps/apps/weather/src/model.rs: Clear = 0, Partly = 1, Overcast = 2, Rain = 3,
         // Snow = 4, Fog = 5, Thunder = 6, Unknown = 7.
         let kinds: Vec<WeatherKind> = (0..8).map(kind_for_sky_kind).collect();
         assert_eq!(

@@ -88,7 +88,7 @@ pub struct PreparedMessage {
     body: String,
     presentation: String,
     /// Once the whole message is known: what the reader's HTML view shows.
-    rich: Option<RichBody>,
+    rich: Option<Arc<RichBody>>,
     terms: Vec<String>,
     json: String,
     terms_text: String,
@@ -175,8 +175,18 @@ impl PreparedMessage {
         };
         let json = summary_json(&summary);
         let terms_text = terms.join("\n");
-        let rich = message.body_fetched.then(|| RichBody { html: message.html, inline_parts: message.inline_parts });
+        let rich = message.body_fetched.then(|| Arc::new(RichBody { html: message.html, inline_parts: message.inline_parts }));
         Self { summary, body: message.body, presentation: message.presentation, rich, terms, json, terms_text }
+    }
+    /// What a cache hit would show, available before the write. Share large
+    /// inline images with the reader while the cache encodes them.
+    pub(crate) fn reader_body(&self) -> (String, Option<Arc<RichBody>>) {
+        let text = if self.presentation.is_empty() {
+            crate::presentation::preview(&crate::presentation::plain(&self.body))
+        } else {
+            crate::presentation::preview(&self.presentation)
+        };
+        (text, self.rich.as_ref().filter(|rich| !rich.html.is_empty()).cloned())
     }
     /// Content reads can finish after a label change from history or the UI.
     pub(crate) fn keep_labels(&mut self, row: &MessageSummary) {
@@ -192,7 +202,7 @@ impl PreparedMessage {
         &self.summary.preview
     }
     pub fn staging_bytes(&self) -> usize {
-        self.body.len() + self.presentation.len() + self.rich.as_ref().map_or(0, RichBody::size) + self.json.len() * 2
+        self.body.len() + self.presentation.len() + self.rich.as_deref().map_or(0, RichBody::size) + self.json.len() * 2
             + self.terms_text.len() * 2 + self.terms.len() * std::mem::size_of::<String>()
     }
 }
@@ -501,17 +511,13 @@ impl MailIndex {
     pub fn commit(&mut self) -> Result<(), String> {
         self.db.execute("COMMIT", &[]).map(|_| ()).map_err(err)
     }
-    pub fn upsert(
+    fn write_document(
         &mut self,
+        id: u64,
         key: &str,
         revision: &str,
         prepared: PreparedMessage,
-    ) -> Result<(), String> {
-        let id = self.keys.get(key).map(|v| v.0).unwrap_or_else(|| {
-            let id = self.next_id;
-            self.next_id += 1;
-            id
-        });
+    ) -> Result<(MessageSummary, Vec<String>), String> {
         let PreparedMessage { mut summary, body, presentation, rich, terms, json, terms_text } = prepared;
         summary.id = id;
         self.db.execute("INSERT OR REPLACE INTO mail_documents_v1(id,source,item_key,revision,metadata,body,terms) VALUES(?,?,?,?,?,?,?)", &[
@@ -524,13 +530,44 @@ impl MailIndex {
             )
             .map_err(err)?;
         match rich {
-            Some(rich) => self.db.execute(
-                "INSERT OR REPLACE INTO mail_rich_v1(id,html,inline) VALUES(?,?,?)",
-                &[Sql::Integer(id as i64), Sql::text(rich.html), Sql::blob(encode_parts(&rich.inline_parts))],
-            ),
+            Some(rich) => {
+                let inline = encode_parts(&rich.inline_parts);
+                let html = Arc::try_unwrap(rich).map(|body| body.html).unwrap_or_else(|body| body.html.clone());
+                self.db.execute(
+                    "INSERT OR REPLACE INTO mail_rich_v1(id,html,inline) VALUES(?,?,?)",
+                    &[Sql::Integer(id as i64), Sql::text(html), Sql::blob(inline)],
+                )
+            }
             None => self.db.execute("DELETE FROM mail_rich_v1 WHERE id=?", &[Sql::Integer(id as i64)]),
         }
         .map_err(err)?;
+        Ok((summary, terms))
+    }
+    pub fn upsert(
+        &mut self,
+        key: &str,
+        revision: &str,
+        prepared: PreparedMessage,
+    ) -> Result<(), String> {
+        let id = self.keys.get(key).map(|v| v.0).unwrap_or(self.next_id);
+        // A standalone body fetch owns its transaction. Publish it to the
+        // search index only after all three rows have committed together.
+        let standalone = self.db.autocommit();
+        if standalone { self.begin()?; }
+        let write = self.write_document(id, key, revision, prepared).and_then(|row| {
+            if standalone { self.commit()?; }
+            Ok(row)
+        });
+        let (summary, terms) = match write {
+            Ok(row) => row,
+            Err(error) => {
+                if standalone && !self.db.autocommit() {
+                    self.db.execute("ROLLBACK", &[]).map_err(|why| format!("{error} (rollback failed: {why})"))?;
+                }
+                return Err(error);
+            }
+        };
+        if id == self.next_id { self.next_id += 1; }
         let partition = self.term_partition(id);
         self.terms[partition].insert(id, &terms);
         self.keys.insert(key.into(), (id, revision.into()));

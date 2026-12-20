@@ -331,6 +331,7 @@ type Task<T> = TaskHandle<Result<T, String>>;
 struct BodyRead {
     id: u64,
     interactive: bool,
+    cancel: CancelToken,
     /// A read again of a message cached before rich bodies were kept: the cached text shows
     /// meanwhile, and a failure leaves it so without a word.
     quiet: bool,
@@ -340,12 +341,30 @@ struct BodyRead {
 impl BodyRead {
     fn start(pool: &TaskPool, reader: Arc<dyn MailReader>, id: u64, key: String, class: Class) -> Result<Self, String> {
         let entry = SourceEntry { key, revision: String::new() };
+        let interactive = class == Class::Interactive;
+        let cancel = CancelToken::new();
+        let request = cancel.clone();
         let job = pool.submit_named(class, "mail-read-full", move || {
-            reader.fetch_full(&entry).map(PreparedMessage::new)
+            let message = if interactive {
+                reader.fetch_interactive(&entry, request)
+            } else {
+                reader.fetch_full(&entry)
+            }?;
+            Ok(PreparedMessage::new(message))
         }).map_err(|error| error.to_string())?;
-        Ok(Self { id, interactive: class == Class::Interactive, quiet: false, job })
+        Ok(Self { id, interactive, cancel, quiet: false, job })
+    }
+
+    fn cancel(&mut self) {
+        self.interactive = false;
+        self.cancel.cancel();
+        self.job.cancel();
     }
 }
+
+// Yield to commands between writes even if a click arrives mid-transaction.
+const WRITE_BATCH_MESSAGES: usize = 16;
+const WRITE_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 // Keep at most one background fetch on the wire. Space requests even on
 // fast connections and yield a longer interval after each small batch.
@@ -367,6 +386,7 @@ struct Downloads {
 }
 impl Drop for Downloads {
     fn drop(&mut self) {
+        for read in &mut self.bodies { read.cancel(); }
         for (_, _, task) in self.jobs.drain(..) {
             if !task.is_finished() { let _ = task.join(); }
         }
@@ -531,6 +551,8 @@ fn run(
     let mut pending = VecDeque::<SourceEntry>::new();
     let mut completed = Vec::<(SourceEntry, PreparedMessage)>::new();
     let mut removed_in_scan = HashSet::new();
+    let mut removals = VecDeque::<String>::new();
+    let mut updates = VecDeque::<LabelDelta>::new();
     let mut window = ResyncWindow::default();
     let mut probe_keys = VecDeque::<String>::new();
     let mut probes: Vec<(String, Task<Option<LabelDelta>>)> = Vec::new();
@@ -591,11 +613,13 @@ fn run(
         };
     }
     let submit_error = |error: makepad_widgets::makepad_platform::thread::SubmitError| error.to_string();
+    let mut received = None;
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        while let Ok(request) = requests.try_recv() {
+        let mut selected = None;
+        for request in received.take().into_iter().chain(requests.try_iter()) {
             if let Some(pass) = &mut backfill {
                 pass.next = pass.next.max(Instant::now() + BODY_INTERVAL);
             }
@@ -609,28 +633,7 @@ fn run(
                     query_dirty = true;
                     query_at = Instant::now();
                 }
-                Request::Read(id) => {
-                    // Gone since the list was drawn: the next results drop the row.
-                    let Ok(text) = index.body(id) else { continue };
-                    reply!(Reply::Body { id, text: Arc::new(crate::presentation::preview(&text)) });
-                    let fetched = index.is_body_fetched(id);
-                    let rich = if fetched { index.rich_body(id).ok().flatten() } else { None };
-                    if let Some(rich) = rich.as_ref().filter(|rich| !rich.html.is_empty()) {
-                        reply!(Reply::RichBody { id, rich: Arc::new(rich.clone()) });
-                    }
-                    // Known by its snippet only, or cached before rich bodies were kept:
-                    // the cached text shows at once and the whole message follows.
-                    if !fetched || rich.is_none() {
-                        if let Some(read) = downloads.bodies.iter_mut().find(|read| read.id == id) {
-                            read.interactive = true;
-                            read.job.raise(Class::Interactive);
-                        } else if let Ok(key) = index.item_key(id) {
-                            let mut read = BodyRead::start(&pool, reader.clone(), id, key, Class::Interactive)?;
-                            read.quiet = fetched;
-                            downloads.bodies.push(read);
-                        }
-                    }
-                }
+                Request::Read(id) => selected = Some(id),
                 Request::Attachment { id, index: which } => {
                     let by_ref = index.records.get(&id).and_then(|row| row.attachment_refs.get(which).cloned());
                     match index.item_key(id) {
@@ -687,6 +690,30 @@ fn run(
                 }
             }
         }
+        if let Some(id) = selected {
+            // Only the latest selection needs a reader. Keep cancelled jobs
+            // until they return so retirement still joins every file writer.
+            for read in &mut downloads.bodies {
+                if read.interactive && read.id != id { read.cancel(); }
+            }
+            if let Ok(text) = index.body(id) {
+                reply!(Reply::Body { id, text: Arc::new(crate::presentation::preview(&text)) });
+                let fetched = index.is_body_fetched(id);
+                let rich = if fetched { index.rich_body(id).ok().flatten() } else { None };
+                if let Some(rich) = rich {
+                    if !rich.html.is_empty() {
+                        reply!(Reply::RichBody { id, rich: Arc::new(rich) });
+                    }
+                } else if let Some(read) = downloads.bodies.iter_mut().find(|read| read.id == id && !read.cancel.is_cancelled()) {
+                    read.interactive = true;
+                    read.job.raise(Class::Interactive);
+                } else if let Ok(key) = index.item_key(id) {
+                    let mut read = BodyRead::start(&pool, reader.clone(), id, key, Class::Interactive)?;
+                    read.quiet = fetched;
+                    downloads.bodies.push(read);
+                }
+            }
+        }
         if !auth_reported {
             if let Some(reason) = source.is_auth_required() {
                 auth_reported = true;
@@ -695,25 +722,30 @@ fn run(
                 reply!(Reply::AuthRequired(reason));
             }
         }
+        let reading = downloads.bodies.iter().any(|read| read.interactive);
         for i in (0..downloads.bodies.len()).rev() {
-            let Some(result) = downloads.bodies[i].job.try_take() else { continue };
-            let BodyRead { id, interactive, quiet, .. } = downloads.bodies.swap_remove(i);
+            let read = &mut downloads.bodies[i];
+            if reading && !read.interactive && !read.cancel.is_cancelled() { continue; }
+            let Some(result) = read.job.try_take() else { continue };
+            let BodyRead { id, interactive, quiet, cancel, .. } = downloads.bodies.swap_remove(i);
             // A new inventory may already have retired this UID namespace.
-            if !index.records.contains_key(&id) { continue; }
+            if cancel.is_cancelled() || !index.records.contains_key(&id) { continue; }
             match result.unwrap_or_else(|_| Err("The read stopped".into())) {
                 Ok(message) => {
-                    index.begin()?;
-                    let row = index.store_body(id, message)?;
-                    index.commit()?;
-                    prepared_dirty = true;
                     if interactive {
-                        reply!(Reply::MessageUpdated(row));
-                        if let Ok(text) = index.body(id) {
-                            reply!(Reply::Body { id, text: Arc::new(crate::presentation::preview(&text)) });
+                        let (text, rich) = message.reader_body();
+                        reply!(Reply::Body { id, text: Arc::new(text) });
+                        if let Some(rich) = rich {
+                            reply!(Reply::RichBody { id, rich });
                         }
-                        if let Some(rich) = index.rich_body(id).ok().flatten().filter(|rich| !rich.html.is_empty()) {
-                            reply!(Reply::RichBody { id, rich: Arc::new(rich) });
+                    }
+                    match index.store_body(id, message) {
+                        Ok(row) => {
+                            prepared_dirty = true;
+                            if interactive { reply!(Reply::MessageUpdated(row)); }
                         }
+                        Err(error) if interactive => reply!(Reply::ActionError(format!("Could not cache this message. {error}"))),
+                        Err(error) => return Err(error),
                     }
                 }
                 Err(error) if error == READ_GONE => {
@@ -780,9 +812,11 @@ fn run(
             }
             reply!(Reply::Delivery { draft_id, outcome });
         }
+        let search_due = query_dirty && query_at.elapsed() > Duration::from_millis(90);
+        let background = !reading && !search_due;
         // One chunk of addresses a turn, and only when the UI has room for
         // it: this never holds up a search or an answer.
-        if contact_chunk.is_none() {
+        if background && contact_chunk.is_none() {
             let mut observed = Vec::new();
             while observed.len() < CONTACT_CHUNK {
                 let Some(key) = contact_pending.pop_front() else { break };
@@ -808,7 +842,7 @@ fn run(
                 Err(TrySendError::Disconnected(_)) => return Ok(()),
             }
         }
-        if !scan_active && !auth_reported {
+        if background && !scan_active && !auth_reported {
             if let Some(cancel) = queued_older.take().filter(|cancel| !cancel.is_cancelled()) {
                 if let Some(mutator) = mutator.as_ref().filter(|_| older_reported) {
                     mutator.load_all_older(cancel.clone());
@@ -819,7 +853,7 @@ fn run(
                 }
             }
         }
-        if !scan_active && !auth_reported && (loading_older.is_some() || refresh_now || refresh_at.elapsed() >= poll) {
+        if background && !scan_active && !auth_reported && (loading_older.is_some() || refresh_now || refresh_at.elapsed() >= poll) {
             backfill = None;
             refresh_now = false;
             pending_cursor = None;
@@ -841,6 +875,7 @@ fn run(
         // Probes share the four reader lanes. The baseline's history is applied
         // after their results, so an older snapshot cannot undo a later event.
         for i in (0..probes.len()).rev() {
+            if !background { break; }
             let Some(result) = probes[i].1.try_take() else { continue };
             let (key, _) = probes.swap_remove(i);
             match result {
@@ -850,7 +885,7 @@ fn run(
             }
             prepared_dirty = true;
         }
-        while probes.len() + jobs.len() < read_lanes {
+        while background && probes.len() + jobs.len() < read_lanes {
             let Some(key) = probe_keys.pop_front() else { break };
             let reader = reader.clone();
             let id = key.clone();
@@ -858,7 +893,10 @@ fn run(
                 .map_err(submit_error)?;
             probes.push((key, task));
         }
-        if scan_active && !discovery_done && !commit_page && probes.is_empty() && probe_keys.is_empty()
+        // The configured Gmail and IMAP adapters submit discovery on the
+        // pool. Don't ask for another page while a read needs the wire.
+        if background && scan_active && !discovery_done && !commit_page && probes.is_empty() && probe_keys.is_empty()
+            && removals.is_empty() && updates.is_empty()
             && pending.len() < read_lanes {
             let phase = Instant::now();
             let mut batch = source.next_batch(workers * 16)?;
@@ -885,21 +923,14 @@ fn run(
                 row.label_ids != *ids || row.mailboxes != delta.resolved_mailboxes || row.labels != delta.resolved_labels
                     || delta.unread != Some(row.unread) || delta.starred != Some(row.starred)
             });
-            if !batch.removed.is_empty() || !batch.label_updates.is_empty() {
-                index.begin()?;
-                if !batch.removed.is_empty() {
-                    removed_in_scan.extend(batch.removed.iter().cloned());
-                    pending.retain(|entry| !removed_in_scan.contains(&entry.key));
-                    completed.retain(|(entry, _)| !removed_in_scan.contains(&entry.key));
-                    completed_bytes = completed.iter().map(|(_, msg)| msg.staging_bytes()).sum();
-                    for key in &batch.removed { index.remove(key)?; }
-                }
-                for delta in &batch.label_updates {
-                    index.update_labels(delta)?;
-                }
-                index.commit()?;
-                prepared_dirty = true;
+            if !batch.removed.is_empty() {
+                removed_in_scan.extend(batch.removed.iter().cloned());
+                pending.retain(|entry| !removed_in_scan.contains(&entry.key));
+                completed.retain(|(entry, _)| !removed_in_scan.contains(&entry.key));
+                completed_bytes = completed.iter().map(|(_, msg)| msg.staging_bytes()).sum();
             }
+            removals = batch.removed.into();
+            updates = batch.label_updates.into();
             for entry in batch.entries {
                 if removed_in_scan.contains(&entry.key) { continue; }
                 if loading_older.is_none() { seen.insert(entry.key.clone()); }
@@ -916,8 +947,21 @@ fn run(
             }
         }
 
+        // History can contain many pages of changes. Finish them before
+        // applying reads or advancing the cursor, yielding between writes.
+        let changing = !removals.is_empty() || !updates.is_empty();
+        if background && changing {
+            let removed = removals.len().min(WRITE_BATCH_MESSAGES);
+            let changed = updates.len().min(WRITE_BATCH_MESSAGES - removed);
+            index.begin()?;
+            for key in removals.drain(..removed) { index.remove(&key)?; }
+            for delta in updates.drain(..changed) { index.update_labels(&delta)?; }
+            index.commit()?;
+            prepared_dirty = true;
+        }
+        let background = background && !changing;
         for i in (0..jobs.len()).rev() {
-            if completed.len() >= 128 || completed_bytes >= 32 * 1024 * 1024 { break; }
+            if !background || completed.len() >= WRITE_BATCH_MESSAGES || completed_bytes >= WRITE_BATCH_BYTES { break; }
             if let Some(result) = jobs[i].1.try_take() {
                 let (entry, _) = jobs.swap_remove(i);
                 if removed_in_scan.contains(&entry.key) { continue; }
@@ -958,7 +1002,7 @@ fn run(
         }
         // Refill the decoder lanes before writing, so preparation overlaps
         // the durable writer instead of stopping between every tiny batch.
-        while jobs.len() < read_lanes {
+        while background && jobs.len() < read_lanes {
             let Some(entry) = pending.pop_front() else {
                 break;
             };
@@ -979,11 +1023,11 @@ fn run(
             }
         }
         timing.peak_jobs = timing.peak_jobs.max(jobs.len());
-        let drained = scan_active && (discovery_done || commit_page) && pending.is_empty() && jobs.is_empty();
+        let drained = background && scan_active && (discovery_done || commit_page) && pending.is_empty() && jobs.is_empty();
         // Bound staging by count, approximate bytes, and latency. Never open
         // a transaction while waiting for a decoder or a user command.
-        if !completed.is_empty() && (completed.len() >= 128
-            || completed_bytes >= 32 * 1024 * 1024
+        if background && !completed.is_empty() && (completed.len() >= WRITE_BATCH_MESSAGES
+            || completed_bytes >= WRITE_BATCH_BYTES
             || commit_at.elapsed() >= Duration::from_millis(100) || drained) {
             let phase = Instant::now();
             index.begin()?;
@@ -1008,26 +1052,18 @@ fn run(
             commit_at = Instant::now();
             prepared_dirty = true;
         }
+        // Prune once, after all upserts, through the same bounded writes.
+        // The inventory is complete only after these deletions commit.
+        if drained && discovery_done && full_inventory && unreadable == 0 && failed == 0 {
+            full_inventory = false;
+            removals.extend(index.keys.keys().filter(|key| !seen.contains(*key)).cloned());
+        }
+        let drained = drained && removals.is_empty();
         let page_done = drained && commit_page;
         if drained {
             commit_page = false;
             if window.end.is_some() {
                 probe_keys = std::mem::take(&mut window).probes(&index);
-            }
-            if discovery_done && full_inventory && unreadable == 0 && failed == 0 {
-                let removed: Vec<_> = index
-                    .keys
-                    .keys()
-                    .filter(|key| !seen.contains(*key))
-                    .cloned()
-                    .collect();
-                if !removed.is_empty() {
-                    index.begin()?;
-                    for key in removed {
-                        index.remove(&key)?;
-                    }
-                    index.commit()?;
-                }
             }
             // The last upsert has committed. A failed page ends discovery
             // here so a later success can never skip over a missing read.
@@ -1079,8 +1115,8 @@ fn run(
                 emit(out, Reply::Status(format!("Indexing · {} discovered · {processed} updated · {reused} cached · {} unreadable · {workers} workers", seen.len(), failed + unreadable)));
             }
         }
-        let due = query_dirty && query_at.elapsed() > Duration::from_millis(90)
-            || prepared_dirty && !query_dirty && (page_done || last_results.elapsed() > Duration::from_secs(1));
+        let due = search_due
+            || background && prepared_dirty && !query_dirty && (page_done || last_results.elapsed() > Duration::from_secs(1));
         if due {
             let expected = query.0;
             let phase = Instant::now();
@@ -1121,7 +1157,7 @@ fn run(
             last_results = Instant::now();
         }
         if let Some(pass) = &mut backfill {
-            let idle = !auth_reported && !scan_active && !refresh_now && !query_dirty
+            let idle = background && !auth_reported && !scan_active && !refresh_now && !query_dirty
                 && downloads.bodies.is_empty() && downloads.jobs.is_empty()
                 && send_jobs.is_empty() && modifications.is_empty();
             if idle && source.backfill_bodies() {
@@ -1145,12 +1181,14 @@ fn run(
                 }
             }
         }
-        // Only this coordinator sleeps; neither the UI nor decoder lanes wait.
-        if !scan_active {
-            std::thread::sleep(Duration::from_millis(20));
-        } else {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        // Commands wake the coordinator immediately. Check in-flight body
+        // tasks just as often when discovery has gone idle.
+        let wait = if scan_active || reading { 1 } else { 20 };
+        received = match requests.recv_timeout(Duration::from_millis(wait)) {
+            Ok(request) => Some(request),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
     }
     Ok(())
 }
@@ -1174,6 +1212,161 @@ mod tests {
     fn saved(cache: &std::path::Path) -> SyncCursor {
         let mut index = MailIndex::open(cache, "gmail:user@gmail.com").unwrap();
         SyncCursor::from_json(&index.load_cursor().unwrap().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn newest_body_reaches_reader_and_cache_during_older_listing() {
+        let (entered, waiting) = mpsc::channel();
+        let block = move || {
+            let (release, blocked) = mpsc::channel();
+            entered.send(release).unwrap();
+            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+        };
+        let html = |words| format!("<p>zeppelin {}</p>", "mail ".repeat(words));
+        let reads = AtomicU64::new(0);
+        let (_, server) = mailbox_with(8, 4, move |request| {
+            if request.path().ends_with("/messages") && request.field("pageToken").is_some() {
+                block();
+            }
+            if request.field("format").as_deref() != Some("full") || request.field("fields").is_some() {
+                return None;
+            }
+            let turn = reads.fetch_add(1, Ordering::Relaxed);
+            if turn == 2 { block(); }
+            let id = request.path().rsplit('/').next().unwrap();
+            let body = html(if turn < 2 { 375 } else { 440 });
+            let data = crate::gmail::encoding::base64url_encode_nopad(body.as_bytes());
+            Some(MockResponse::json(200, &format!(
+                r#"{{"id":"{id}","labelIds":["INBOX"],"payload":{{"mimeType":"text/html","body":{{"size":{},"data":"{data}"}}}}}}"#,
+                body.len()
+            )))
+        });
+        let dir = TempDir::new("older-read");
+        let cache = dir.path().join("mail.sqlite3");
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let worker = start(&mut cx, &server, &cache);
+        let mut ids: Vec<_> = results(&worker, 1, "").hits.iter().map(|row| row.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids.len(), 4);
+        // Two 1.9 kB rich rows on one page. Inserting 2.2 kB between
+        // them requires three leaves, regardless of metadata arrival order.
+        for id in [ids[0], ids[2]] {
+            send(&worker, Request::Read(id));
+            wait_for(&worker, "cached neighbor", |reply|
+                matches!(reply, Reply::MessageUpdated(row) if row.id == id && row.body_fetched).then_some(()));
+        }
+        send(&worker, Request::LoadAllOlder(CancelToken::new()));
+        let listing = waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        send(&worker, Request::Read(ids[3]));
+        let stale = waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let selected = ids[1];
+        send(&worker, Request::Read(selected));
+        let mut plain = false;
+        let mut rich = false;
+        wait_for(&worker, "latest body before either blocked request returns", |reply| {
+            match reply {
+                Reply::Body { id, text } if id == selected && text.contains("zeppelin") => plain = true,
+                Reply::RichBody { id, rich: body } if id == selected => {
+                    assert!(plain);
+                    assert_eq!(body.html, html(440));
+                    rich = true;
+                }
+                Reply::MessageUpdated(row) => {
+                    assert_eq!(row.id, selected);
+                    assert!(rich && row.body_fetched);
+                    return Some(());
+                }
+                Reply::ActionError(message) => panic!("{message}"),
+                _ => {}
+            }
+            None
+        });
+        let mut stored = MailIndex::open(&cache, "gmail:user@gmail.com").unwrap();
+        assert_eq!(stored.rich_body(selected).unwrap().unwrap().html, html(440));
+        assert!(stored.body(selected).unwrap().contains("zeppelin"));
+        assert_eq!(saved(&cache).backfill_fetched, 4);
+        stale.send(()).unwrap();
+        listing.send(()).unwrap();
+        wait_for(&worker, "resumed listing", |reply| matches!(reply, Reply::OlderAvailable(false)).then_some(()));
+        assert_eq!(saved(&cache).backfill_fetched, 8);
+        assert!(stored.rich_body(ids[3]).unwrap().is_none());
+    }
+
+    #[test]
+    fn body_survives_failed_cache_write_and_can_be_retried() {
+        let (_, server) = mailbox_with(2, 1, |_| None);
+        let dir = TempDir::new("body-retry");
+        let cache = dir.path().join("mail.sqlite3");
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let worker = start(&mut cx, &server, &cache);
+        let id = results(&worker, 1, "").hits[0].id;
+        // Force the last write of the three to fail after the first two
+        // succeeded. Reopening the cache recreates the missing table.
+        makepad_sqlite::Connection::open(&cache, Duration::from_millis(500)).unwrap()
+            .execute("DROP TABLE mail_rich_v1", &[]).unwrap();
+        send(&worker, Request::Read(id));
+        let mut shown = false;
+        wait_for(&worker, "cache error", |reply| {
+            match reply {
+                Reply::Body { text, .. } if text.contains("zeppelin") => shown = true,
+                Reply::ActionError(message) if message.contains("Could not cache") => return Some(()),
+                Reply::MessageUpdated(_) => panic!("a failed write must not mark the message as cached"),
+                _ => {}
+            }
+            None
+        });
+        assert!(shown);
+        let mut stored = MailIndex::open(&cache, "gmail:user@gmail.com").unwrap();
+        assert!(stored.body(id).unwrap().contains("Snippet"));
+        assert_eq!(results(&worker, 2, "zeppelin").total, 0);
+        send(&worker, Request::Read(id));
+        wait_for(&worker, "committed retry", |reply|
+            matches!(reply, Reply::MessageUpdated(row) if row.id == id && row.body_fetched).then_some(()));
+        assert!(stored.body(id).unwrap().contains("zeppelin"));
+        assert_eq!(results(&worker, 3, "zeppelin").total, 1);
+    }
+
+    #[test]
+    fn scan_finishes_after_all_label_changes_removals_and_pruning() {
+        const COUNT: usize = WRITE_BATCH_MESSAGES + 1;
+        struct Inventory;
+        impl MailReader for Inventory {
+            fn read(&self, _: &SourceEntry) -> Result<MailMessage, String> {
+                panic!("unchanged messages are reused")
+            }
+        }
+        impl MailSource for Inventory {
+            fn id(&self) -> &str { "inventory" }
+            fn reader(&self) -> Arc<dyn MailReader> { Arc::new(Inventory) }
+            fn begin_sync(&mut self, _: Option<&str>) -> Result<(), String> { Ok(()) }
+            fn next_batch(&mut self, _: usize) -> Result<SourceBatch, String> {
+                Ok(SourceBatch {
+                    entries: (0..COUNT).map(|id| SourceEntry { key: id.to_string(), revision: "1".into() }).collect(),
+                    label_updates: (0..COUNT).map(|id| MailMutation::SetStarred(true).delta(&id.to_string())).collect(),
+                    removed: (COUNT..2 * COUNT).map(|id| id.to_string()).collect(),
+                    complete: true, full_inventory: true, cursor: Some("done".into()), ..Default::default()
+                })
+            }
+        }
+        let dir = TempDir::new("batch-changes");
+        let cache = dir.path().join("mail.sqlite3");
+        let mut stored = MailIndex::open(&cache, Inventory.id()).unwrap();
+        stored.begin().unwrap();
+        for id in 0..3 * COUNT {
+            stored.upsert(&id.to_string(), "1", PreparedMessage::new(MailMessage::default())).unwrap();
+        }
+        stored.commit().unwrap();
+        drop(stored);
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let worker = MailWorker::spawn_source(&mut cx, Box::new(Inventory), cache.clone()).unwrap();
+        wait_for(&worker, "completed inventory", |reply| matches!(reply, Reply::ScanDone(_)).then_some(()));
+        let mut stored = MailIndex::open(&cache, Inventory.id()).unwrap();
+        assert_eq!(stored.load_cursor().unwrap().as_deref(), Some("done"));
+        let range = stored.cache_ranges(1)[0];
+        let loaded = CachePartition::load(&cache, Inventory.id(), range, &AtomicU64::new(0), || false).unwrap();
+        stored.install_partition(0, loaded);
+        assert_eq!(stored.records.len(), COUNT);
+        assert!(stored.records.values().all(|row| row.starred));
     }
 
     #[test]

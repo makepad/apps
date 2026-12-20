@@ -251,6 +251,11 @@ pub trait MailReader: Send + Sync {
     fn fetch_full(&self, entry: &SourceEntry) -> Result<MailMessage, String> {
         self.read(entry)
     }
+    /// Fetch the selected message. Switching messages cancels just this read.
+    fn fetch_interactive(&self, entry: &SourceEntry, cancel: makepad_network::blocking_http::CancelToken) -> Result<MailMessage, String> {
+        if cancel.is_cancelled() { return Err("Cancelled".into()); }
+        self.fetch_full(entry)
+    }
     /// The attachment `att` describes; `index` is its place in the message.
     fn attachment_by_ref(&self, entry: &SourceEntry, _att: &AttachmentRef, index: usize) -> Result<MailAttachment, String> {
         self.attachment(entry, index)

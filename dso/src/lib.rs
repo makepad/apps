@@ -124,9 +124,9 @@ script_mod! {
                 touch_first: true
                 pass.clear_color: #x101719
                 body +: {
-                    flow: Down padding: 0 spacing: 0
-                    safe_mode_banner := DsoSafeModeBanner{}
+                    flow: Overlay padding: 0 spacing: 0
                     instrument_host := View{width: Fill height: Fill}
+                    safe_mode_banner := DsoSafeModeBanner{}
                 }
             }
             log_window := DsoLogWindow{}
@@ -691,7 +691,9 @@ impl AppMain for App {
             let audio = cx.get_global::<Instrument>().audio.open;
             let meter_open = cx.get_global::<Instrument>().fixture.open;
             if !usb_open && !audio && !meter_open && self.handle_statistics_copy_event(cx, event) { return; }
-            if cx.get_global::<Instrument>().touch_locked {
+            // While the Safe Mode popup covers the scope, input goes to the popup through the widget tree alone.
+            let safe_mode = self.safe_mode.visible();
+            if cx.get_global::<Instrument>().touch_locked && !safe_mode {
                 if let Event::TouchUpdate(touch) = event {
                     // The lock blocks contacts throughout the UI except for a
                     // deliberate tap that starts and ends on the unlock button.
@@ -730,7 +732,7 @@ impl AppMain for App {
                 if let Event::KeyDown(key) = event {
                     if key.key_code == KeyCode::Escape { cx.get_global::<Instrument>().set_focus(true); }
                 }
-            } else {
+            } else if !safe_mode {
             if self.network_touch(cx,event) { return; }
             if self.settings_pointer_event(cx, event) { return; }
             match event {

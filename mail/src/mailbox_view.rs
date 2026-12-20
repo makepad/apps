@@ -47,7 +47,7 @@ use crate::{
 };
 use makepad_app_sheets::view::{MpSheetsAction, MpSheetsRef, MpSheetsWidgetRefExt};
 use makepad_network::blocking_http::CancelToken;
-use makepad_web_static_html::{InlineResources, StaticHtmlPolicy, StaticHtmlViewWidgetRefExt};
+use makepad_web_static_html::{ColorSchemeMode, InlineResources, StaticHtmlPolicy, StaticHtmlViewWidgetRefExt};
 use makepad_widgets::makepad_draw::text::selection::Cursor;
 use makepad_widgets::makepad_platform::thread::{Class, TaskHandle, ThreadOptions};
 use makepad_widgets::*;
@@ -426,8 +426,11 @@ script_mod! {
                             }
                             subject := Selectable{font_size: 14}
                             Rule{}
-                            blocked_pill := RoundedView{visible: false width: Fit height: Fit flow: Right align: Align{y: 0.5} padding: Inset{left: 9 right: 9 top: 3 bottom: 3} draw_bg +: {color: field_bg border_radius: 9}
-                                blocked_text := Muted{width: Fit draw_text.text_style: theme.font_regular{font_size: 9}}
+                            rich_tools := View{visible: false width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 6 align: Align{y: 0.5}
+                                paper_toggle := Chip{width: 84 text: "Original" align: Align{x: 0.5 y: 0.5} draw_text +: {color: theme.color_text}}
+                                blocked_pill := RoundedView{visible: false width: Fit height: 24 flow: Right align: Align{y: 0.5} padding: Inset{left: 9 right: 9} draw_bg +: {color: field_bg border_radius: 12}
+                                    blocked_text := Muted{width: Fit draw_text.text_style: theme.font_regular{font_size: 9}}
+                                }
                             }
                             // Plain-text mail (and HTML mail cached before it was kept as sent)
                             // in the theme's own colours.
@@ -436,8 +439,8 @@ script_mod! {
                                     a := HtmlLink{color: theme.color_focus hover_color: theme.color_text pressed_color: theme.color_focus}
                                 }
                             }
-                            // HTML mail as it was sent, on white paper whatever the theme.
-                            html_paper := RoundedView{visible: false width: Fill height: Fit padding: 16 draw_bg +: {color: #xffffff border_radius: 8 border_size: 1 border_color: #x00000024}
+                            // Measure the HTML at its final width before showing its paper.
+                            html_paper := RoundedView{visible: false show_bg: false width: Fill height: Fit padding: 16 draw_bg +: {border_radius: 8 border_size: 1}
                                 rich_body := StaticHtmlView{width: Fill height: Fit}
                             }
                             attachments := View{visible: false width: Fill height: Fit flow: Down spacing: 6
@@ -931,6 +934,10 @@ fn open_in_browser(cx: &mut Cx, url: &str) -> (Browser, bool) {
 const PAPER_CSS: &str = "html{background:#ffffff;color:#1a1a1a;font-family:sans-serif;font-size:14px;line-height:1.45}\
     body{margin:0}a{color:#0b57d0}img{max-width:100%;height:auto}";
 
+const AUTO_DARK: ColorSchemeMode = ColorSchemeMode::AutoDark {
+    surface: [0x1b, 0x1f, 0x26], text: [0xe6, 0xed, 0xf3], accent: [0x58, 0xa6, 0xff],
+};
+
 /// Where a link of a message leads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LinkTarget {
@@ -1318,9 +1325,9 @@ pub struct MailboxView {
     /// The text the reader shows for the selected message, for quoting.
     #[rust]
     shown_body: Option<(u64, Arc<String>)>,
-    /// The message whose HTML the reader shows as sent, on paper.
+    /// The requested paper, which may still be laying out. None for plain text.
     #[rust]
-    rich_shown: Option<u64>,
+    rich_scheme: Option<ColorSchemeMode>,
     #[rust]
     worker: Option<MailWorker>,
     /// Finished flag of the last retired worker; a restart waits on it.
@@ -1681,6 +1688,7 @@ impl MailboxView {
         self.checking_sent = None;
         self.retry_submission = None;
         self.shown_body = None;
+        self.clear_rich_body(cx);
         self.draft_rows.clear();
         self.close_writer(cx, false);
         self.close_smart(cx);
@@ -2141,7 +2149,7 @@ impl MailboxView {
                 self.shown_body = Some((id, text));
                 self.view.redraw(cx);
             }
-            Reply::RichBody { id, rich } if self.selected == Some(id) => self.show_rich_body(cx, id, &rich),
+            Reply::RichBody { id, rich } if self.selected == Some(id) => self.show_rich_body(cx, &rich),
             Reply::Attachment { id, index, path } if self.selected == Some(id) => {
                 let saved = format!("Saved as {}", path.display());
                 if self.pdf_wanted.take() == Some((id, index)) {
@@ -2298,30 +2306,28 @@ impl MailboxView {
         self.view.label(cx, ids!(coverage)).set_text(cx, coverage);
         self.update_actions(cx);
     }
-    /// HTML mail as it was sent: the static HTML view on its paper, in place of the theme's
-    /// text view (which keeps the sanitized text for quoting and the plain-text case).
-    fn show_rich_body(&mut self, cx: &mut Cx, id: u64, rich: &RichBody) {
+    /// The text view keeps the sanitized text for quoting. Only the HTML is drawn.
+    fn show_rich_body(&mut self, cx: &mut Cx, rich: &RichBody) {
         let mut inline = InlineResources::new();
         for part in &rich.inline_parts {
             inline.insert_cid(&part.content_id, part.bytes.as_slice());
         }
-        self.view.widget(cx, ids!(rich_body)).as_static_html_view()
-            .set_document(cx, &rich.html, PAPER_CSS, &inline, &StaticHtmlPolicy::strict());
-        self.rich_shown = Some(id);
+        let color_scheme = *self.rich_scheme.get_or_insert(AUTO_DARK);
+        let policy = StaticHtmlPolicy { color_scheme, ..StaticHtmlPolicy::strict() };
+        self.view.widget(cx, ids!(rich_body)).as_static_html_view().set_document(cx, &rich.html, PAPER_CSS, &inline, &policy);
         self.view.widget(cx, ids!(plain_body)).set_visible(cx, false);
         self.view.widget(cx, ids!(html_paper)).set_visible(cx, true);
-        self.show_blocked(cx, 0);
-        self.view.redraw(cx);
+        self.update_paper(cx);
     }
     /// The theme's text view again: no paper, no link bar, no notice of blocked content.
     fn clear_rich_body(&mut self, cx: &mut Cx) {
-        if self.rich_shown.take().is_some() {
+        if self.rich_scheme.take().is_some() {
             self.view.widget(cx, ids!(rich_body)).as_static_html_view().clear(cx);
+            self.update_paper(cx);
         }
         self.view.widget(cx, ids!(plain_body)).set_visible(cx, true);
         self.view.widget(cx, ids!(html_paper)).set_visible(cx, false);
         self.show_link_bar(cx, None);
-        self.show_blocked(cx, 0);
     }
     /// The link bar with the whole address under the pointer, or none.
     fn show_link_bar(&mut self, cx: &mut Cx, url: Option<&str>) {
@@ -2331,15 +2337,36 @@ impl MailboxView {
         self.view.widget(cx, ids!(link_bar)).set_visible(cx, url.is_some());
         self.view.redraw(cx);
     }
-    /// How many pictures, style sheets and fonts from elsewhere the HTML mail asked for and
-    /// did not get; nothing when none.
-    fn show_blocked(&mut self, cx: &mut Cx, blocked: usize) {
-        let text = match blocked {
-            1 => "1 external resource blocked".to_owned(),
-            n => format!("{n} external resources blocked"),
-        };
-        self.view.label(cx, ids!(blocked_text)).set_text(cx, &text);
+    /// The surround and controls follow the installed display list. Before its first
+    /// layout only the reader backdrop shows, and a toggle keeps the old frame intact.
+    fn update_paper(&mut self, cx: &mut Cx) {
+        let rich = self.view.widget(cx, ids!(rich_body)).as_static_html_view();
+        let mode = rich.color_scheme();
+        let blocked = rich.blocked_remote_resources();
+        self.view.widget(cx, ids!(rich_tools)).set_visible(cx, mode.is_some());
         self.view.widget(cx, ids!(blocked_pill)).set_visible(cx, blocked > 0);
+        if blocked > 0 {
+            let text = match blocked {
+                1 => "1 external resource blocked".to_owned(),
+                n => format!("{n} external resources blocked"),
+            };
+            self.view.label(cx, ids!(blocked_text)).set_text(cx, &text);
+        }
+        let toggle = self.view.button(cx, ids!(paper_toggle));
+        if let Some(mut paper) = self.view.view(cx, ids!(html_paper)).borrow_mut() {
+            paper.show_bg = mode.is_some();
+            if let Some(mode) = mode {
+                let (surface, border, action) = match mode {
+                    ColorSchemeMode::AutoDark { surface: [r, g, b], .. } => ([r, g, b, 255], [255, 255, 255, 0x18], "Original"),
+                    ColorSchemeMode::Original => ([255; 4], [0, 0, 0, 0x24], "Auto Dark"),
+                };
+                let channel = |v: u8| f32::from(v) / 255.0;
+                paper.draw_bg.set_dyn_instance(cx, live_id!(color), &surface.map(channel));
+                paper.draw_bg.set_dyn_instance(cx, live_id!(border_color), &border.map(channel));
+                toggle.set_text(cx, action);
+            }
+        }
+        self.view.redraw(cx);
     }
     /// A link clicked in a message: a web address goes to a browser, a `mailto:` to a new
     /// message (to the system's mail application in a mailbox that cannot send).
@@ -3494,8 +3521,13 @@ impl MailboxView {
         if let Some(url) = rich.hover_url(actions) {
             self.show_link_bar(cx, url.as_deref());
         }
-        if let Some((blocked, _)) = rich.loaded(actions) {
-            self.show_blocked(cx, blocked);
+        if rich.loaded(actions).is_some() {
+            self.update_paper(cx);
+        }
+        if self.view.button(cx, ids!(paper_toggle)).clicked(actions) && rich.color_scheme().is_some() {
+            let mode = if self.rich_scheme == Some(ColorSchemeMode::Original) { AUTO_DARK } else { ColorSchemeMode::Original };
+            self.rich_scheme = Some(mode);
+            rich.set_color_scheme(cx, mode);
         }
         if let Some(url) = rich.link_clicked(actions) {
             self.follow_link(cx, &url);
@@ -5810,26 +5842,60 @@ mod tests {
         MailboxView::select(&mut view, &mut cx, Arc::new(MessageSummary { id: 7, subject: "Spring news".into(), from: "news@example.test".into(), ..Default::default() }));
         view.on_reply(&mut cx, Reply::Body { id: 7, text: Arc::new("<p>Spring news</p>".into()) });
         assert!(shown(&mut view, &mut cx, ids!(plain_body)) && !shown(&mut view, &mut cx, ids!(html_paper)));
-        let rich = RichBody {
+        let rich = Arc::new(RichBody {
             html: format!(r##"<table bgcolor="#ffeecc"><tr><td><a href="{url}">Read more</a></td></tr></table><img src="https://track.invalid/p.gif"><img src="cid:logo@test">"##),
             inline_parts: vec![crate::source::InlinePart { content_id: "logo@test".into(), bytes: makepad_base64::base64_decode(LOGO_PNG.as_bytes()).unwrap() }],
-        };
-        view.on_reply(&mut cx, Reply::RichBody { id: 7, rich: Arc::new(rich) });
+        });
+        view.on_reply(&mut cx, Reply::RichBody { id: 7, rich: rich.clone() });
         assert!(shown(&mut view, &mut cx, ids!(html_paper)) && !shown(&mut view, &mut cx, ids!(plain_body)));
         assert!(text(&mut view, &mut cx, ids!(reader.body)).contains("Spring news"), "the sanitized text stays for quoting");
 
         // The view lays the message out off the UI thread once a frame gives it its width.
-        draw(&mut cx, &mut view);
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !shown(&mut view, &mut cx, ids!(blocked_pill)) {
-            assert!(Instant::now() < deadline, "the HTML mail was never laid out");
-            std::thread::sleep(Duration::from_millis(1));
-            let actions = cx.capture_actions(|cx| view.view.handle_event(cx, &Event::Signal, &mut Scope::empty()));
-            view.actions(&mut cx, &actions);
-        }
-        assert_eq!(text(&mut view, &mut cx, ids!(blocked_text)), "1 external resource blocked");
         let rich_view = view.view.widget(&mut cx, ids!(rich_body)).as_static_html_view();
+        let paper = view.view.view(&mut cx, ids!(html_paper));
+        let paper_color = |cx: &mut Cx| {
+            let paper = paper.borrow().unwrap();
+            paper.show_bg.then(|| {
+                let mut color = [0.0; 4];
+                paper.draw_bg.get_instance(cx, live_id!(color), &mut color);
+                color.map(|v| (v * 255.0).round() as u8)
+            })
+        };
+        let wait_for = |cx: &mut Cx, view: &mut MailboxView, mode| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while rich_view.color_scheme() != Some(mode) {
+                assert!(Instant::now() < deadline, "the HTML mail was never laid out in {mode:?}");
+                std::thread::sleep(Duration::from_millis(1));
+                let actions = cx.capture_actions(|cx| view.view.handle_event(cx, &Event::Signal, &mut Scope::empty()));
+                view.actions(cx, &actions);
+            }
+            assert!(shown(view, cx, ids!(rich_tools)));
+        };
+        draw(&mut cx, &mut view);
+        assert_eq!(paper_color(&mut cx), None);
+        assert!(!shown(&mut view, &mut cx, ids!(rich_tools)));
+        wait_for(&mut cx, &mut view, AUTO_DARK);
+        let dark = Some([0x1b, 0x1f, 0x26, 255]);
+        assert_eq!(paper_color(&mut cx), dark);
+        assert_eq!(text(&mut view, &mut cx, ids!(paper_toggle)), "Original");
+        assert!(shown(&mut view, &mut cx, ids!(blocked_pill)));
+        assert_eq!(text(&mut view, &mut cx, ids!(blocked_text)), "1 external resource blocked");
         assert_eq!(rich_view.blocked_remote_resources(), 1);
+
+        let requests = view.pending.len();
+        let prepared = rich_view.borrow().unwrap().document().unwrap().prepared.clone();
+        click(&mut view, &mut cx, ids!(paper_toggle));
+        assert_eq!(paper_color(&mut cx), dark, "no white surround until Original is ready");
+        wait_for(&mut cx, &mut view, ColorSchemeMode::Original);
+        assert_eq!(paper_color(&mut cx), Some([255; 4]));
+        assert_eq!(text(&mut view, &mut cx, ids!(paper_toggle)), "Auto Dark");
+        for _ in 0..3 {
+            click(&mut view, &mut cx, ids!(paper_toggle));
+        }
+        wait_for(&mut cx, &mut view, AUTO_DARK);
+        assert_eq!(paper_color(&mut cx), dark);
+        assert_eq!(view.pending.len(), requests, "switching paper never requests mail");
+        assert!(Arc::ptr_eq(&prepared, &rich_view.borrow().unwrap().document().unwrap().prepared));
 
         let uid = view.view.widget(&mut cx, ids!(rich_body)).widget_uid();
         let act = |view: &mut MailboxView, cx: &mut Cx, action: makepad_web_static_html::StaticHtmlAction| {
@@ -5846,12 +5912,23 @@ mod tests {
 
         // The next message is plain text: no paper, link bar or notice is left of this one.
         act(&mut view, &mut cx, makepad_web_static_html::StaticHtmlAction::HoverUrl(Some(url.into())));
+        click(&mut view, &mut cx, ids!(paper_toggle));
         MailboxView::select(&mut view, &mut cx, Arc::new(MessageSummary { id: 8, subject: "Plain".into(), ..Default::default() }));
         view.on_reply(&mut cx, Reply::Body { id: 8, text: Arc::new("<p>Just text</p>".into()) });
-        let expected: [(&[LiveId], bool); 4] = [(ids!(plain_body), true), (ids!(html_paper), false), (ids!(link_bar), false), (ids!(blocked_pill), false)];
+        view.on_reply(&mut cx, Reply::RichBody { id: 7, rich });
+        act(&mut view, &mut cx, makepad_web_static_html::StaticHtmlAction::Loaded { blocked_remote_resources: 1, truncated: false });
+        let expected: [(&[LiveId], bool); 5] = [(ids!(plain_body), true), (ids!(html_paper), false), (ids!(link_bar), false), (ids!(blocked_pill), false), (ids!(rich_tools), false)];
         for (id, visible) in expected {
             assert_eq!(shown(&mut view, &mut cx, id), visible, "{id:?}");
         }
+
+        MailboxView::select(&mut view, &mut cx, Arc::new(MessageSummary { id: 9, ..Default::default() }));
+        view.on_reply(&mut cx, Reply::RichBody { id: 9, rich: Arc::new(RichBody { html: "<p>Third</p>".into(), inline_parts: vec![] }) });
+        assert_eq!(paper_color(&mut cx), None);
+        draw(&mut cx, &mut view);
+        wait_for(&mut cx, &mut view, AUTO_DARK);
+        assert_eq!(paper_color(&mut cx), dark);
+        assert!(!shown(&mut view, &mut cx, ids!(blocked_pill)));
 
         // A mailto: link writes a new message with what it fills in.
         act(&mut view, &mut cx, makepad_web_static_html::StaticHtmlAction::LinkClicked(

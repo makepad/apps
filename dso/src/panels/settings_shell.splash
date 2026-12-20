@@ -1,0 +1,62 @@
+use mod.prelude.widgets.*
+use mod.widgets.*
+use mod.dso.instrument_styles.*
+use mod.dso.panel_styles.*
+
+let sheet_color = fn(uv: vec2, glass: vec4, accent: vec4) -> vec3 {
+    let unicorn = mix(vec3(0.147, 0.106, 0.225), vec3(0.200, 0.114, 0.206), uv.x)
+    return mix(glass.rgb * 0.66, unicorn, accent.a)
+}
+
+mod.dso.panels.settings_modal = View{visible: false width: Fill height: Fill flow: Overlay align: Center
+    settings_flat_backdrop := SolidView{width: Fill height: Fill
+        draw_bg +: {theme_glass: instance(#x1e3929) theme_accent: instance(#x38e58300)
+            phase: uniform(0.0) opaque: uniform(0.72) sheet_size: uniform(vec2(0.0))
+            pixel: fn(){
+                let p = abs((self.pos - vec2(0.5)) * self.rect_size)
+                if p.x > self.sheet_size.x * 0.5 || p.y > self.sheet_size.y * 0.5 {
+                    let dim = 0.20 * self.phase
+                    return vec4(vec3(0.015, 0.026, 0.029) * dim, dim)
+                }
+                let face = self.opaque * self.phase
+                return vec4(sheet_color(self.pos, self.theme_glass, self.theme_accent) * face, face)
+            }
+        }
+    }
+    settings_scrim := View{width: Fill height: Fill cursor: MouseCursor.Default grab_key_focus: false}
+    settings_sheet := View{width: Fill{max: 892} height: Fill{max: 560} flow: Overlay
+        controls_drawer := View{width: Fill height: Fill flow: Overlay
+            settings_contents := CachedView{texture_caching: false width: Fill height: Fill flow: Down spacing: 6
+                padding: Inset{left: 16 right: 16 top: 10 bottom: 10}
+                draw_bg +: {phase: uniform(1.0) pixel: fn(){return self.image.sample(self.pos * self.scale + self.shift) * self.phase}}
+                tabs_mount := View{visible: false}
+                Rule{}
+                settings_body_row := View{width: Fill height: Fill flow: Right
+                    settings_pages := View{width: Fill height: Fill flow: Down
+                        settings_page_content := View{width: Fill height: Fill flow: Down
+                            drawer_settings := ScrollYView{width: Fill height: Fill flow: Down}
+                        }
+                    }
+                    settings_pager := View{visible: false width: 50 height: Fill flow: Down align: Align{x: 1.0 y: 0.5} spacing: 3
+                        settings_prev := StepKey{height: Fill{max: 44} text: "↑" a11y_name: "Previous screen of settings"}
+                        settings_position := Caption{width: 44 padding: 0 align: Align{x: 0.5} text: ""}
+                        settings_next := StepKey{height: Fill{max: 44} text: "↓" a11y_name: "Next screen of settings"}
+                    }
+                }
+                reset_confirm := Face{visible: false width: Fill height: Fill flow: Down spacing: 12 padding: 14
+                    Ink{width: Fill text: "Restore instrument defaults? This replaces the current acquisition setup."}
+                    Choices{reset_cancel := Choice{text: "Cancel"} reset_apply := Choice{text: "Restore defaults"}}
+                }
+                Rule{}
+                quickbar_mount := View{visible: false}
+                Row{height: 18
+                    link_state := Caption{width: Fill padding: 0 text: "Connecting to instrument"}
+                    Caption{padding: Inset{right: 6} text: "Ethernet"} ethernet_ip := Caption{padding: 0 text: "—"}
+                }
+            }
+            View{width: Fill height: Fill new_batch: true
+                preview_layer := DsoPreviewLayer{width: Fill height: Fill}
+            }
+        }
+    }
+}

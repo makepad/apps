@@ -1,0 +1,71 @@
+use mod.prelude.widgets.*
+use mod.widgets.*
+use mod.dso.instrument_styles.*
+use mod.dso.panel_styles.*
+
+let PairRow = Row{visible: false height: 44 spacing: 8}
+let PairName = Ink{width: Fill padding: 0}
+
+mod.dso.panels.network_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 6
+    ControlGroup{network_back := Key{text: "‹  System"} SectionTitle{width: Fill text: "Network & SSH"} network_refresh := Key{text: "Refresh"}}
+    pair_section := View{visible: false width: Fill height: Fit flow: Down spacing: 6
+        SectionTitle{text: "AI & Laptop Pairing"}
+        network_api_url := Value{width: Fill padding: 0 text: ""}
+        pair_identity := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
+        pair_hint := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
+        pair_actions := Choices{pair_qr_show := Choice{text: "Show QR Code"} network_api_pair := Choice{text: "Manual key"}}
+        network_api_code := Caption{visible: false width: Fill padding: 0 draw_text.wrap: Words text: ""}
+        Caption{padding: 0 text: "Paired devices"}
+        pair_none := Ink{width: Fill padding: 0 text: "None yet"}
+        pair_row_0 := PairRow{pair_name_0 := PairName{} pair_revoke_0 := Key{text: "Revoke"}}
+        pair_row_1 := PairRow{pair_name_1 := PairName{} pair_revoke_1 := Key{text: "Revoke"}}
+        pair_row_2 := PairRow{pair_name_2 := PairName{} pair_revoke_2 := Key{text: "Revoke"}}
+        pair_row_3 := PairRow{pair_name_3 := PairName{} pair_revoke_3 := Key{text: "Revoke"}}
+        pair_more := Choice{visible: false text: ""}
+        network_api_revoke := Choice{visible: false text: "Revoke All"}
+        Rule{}
+    }
+    network_main := View{width: Fill height: Fit flow: Right spacing: 14
+    Section{spacing: 4
+    network_login := Value{width: Fill padding: 0 text: "Waiting for the instrument IPv4 address"}
+    network_link := Ink{width: Fill padding: 0 draw_text.wrap: Words text: ""}
+    network_route := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
+    Rule{}
+    Caption{padding: 0 text: "Trusted networks"}
+    network_lan := Ink{width: Fill padding: 0 draw_text.wrap: Words text: ""}
+    network_pending := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
+    network_edit := Choice{visible: false text: "Edit IPv4 allowlist…"}
+    }
+    Section{spacing: 4
+    Caption{padding: 0 text: "SSH access"}
+    network_ssh_state := Ink{width: Fill padding: 0 draw_text.wrap: Words text: ""}
+    network_fingerprint := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
+    network_keys := Ink{width: Fill padding: 0 text: ""}
+    network_owner := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
+    network_ssh_actions := Choices{visible: false network_ssh := Choice{text: "SSH"} network_password := Choice{text: "Password login"}}
+    network_ssh_review := Choice{visible: false text: "Review SSH changes…"}
+    network_usb := Choice{visible: false text: "Import USB public key…"}
+    }
+    }
+    network_editor := View{visible: false width: Fill height: Fit flow: Down spacing: 4
+        network_list := Caption{width: Fill draw_text.wrap: Words text: ""}
+        Choices{network_pick := Choice{text: "Next subnet"} network_remove := Choice{text: "Remove subnet"}}
+        network_entry := Value{width: Fill text: "Enter IPv4/prefix"}
+        Choices{net_1 := Choice{text: "1"} net_2 := Choice{text: "2"} net_3 := Choice{text: "3"} net_dot := Choice{text: "."}}
+        Choices{net_4 := Choice{text: "4"} net_5 := Choice{text: "5"} net_6 := Choice{text: "6"} net_slash := Choice{text: "/"}}
+        Choices{net_7 := Choice{text: "7"} net_8 := Choice{text: "8"} net_9 := Choice{text: "9"} net_del := Choice{text: "⌫" a11y_name: "Delete digit"}}
+        Choices{net_clear := Choice{text: "Clear"} net_0 := Choice{text: "0"} network_add := Choice{text: "Add subnet"}}
+        Choices{network_cancel_edit := Choice{text: "Discard"} network_lan_review := Choice{text: "Review for next boot…"}}
+    }
+    network_key_picker := View{visible: false width: Fill height: Fit flow: Down spacing: 4
+        network_candidate := Caption{width: Fill draw_text.wrap: Words text: ""}
+        Choices{network_key_back := Choice{text: "Cancel"} network_key_next := Choice{text: "Next key"} network_key_review := Choice{text: "Review import…"}}
+    }
+    network_notice := Caption{width: Fill draw_text.wrap: Words text: ""}
+    network_review := View{visible: false width: Fill height: Fit flow: Down spacing: 6
+        Rule{}
+        Caption{text: "REVIEW ON THE INSTRUMENT"}
+        network_summary := Ink{width: Fill draw_text.wrap: Words text: ""}
+        Choices{network_cancel := Choice{text: "Cancel"} network_confirm := Choice{text: "Confirm change"}}
+    }
+}

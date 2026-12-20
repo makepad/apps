@@ -1,0 +1,18 @@
+use mod.prelude.widgets.*
+use mod.widgets.*
+use mod.dso.instrument_styles.*
+use mod.dso.panel_styles.*
+
+mod.dso.panels.channel_input_page = Section{visible: false
+    Row{height: 44 spacing: 12 channel_input_back := Key{text: "‹  Channel"}
+        input_title := SectionTitle{text: "Analog input"}}
+    ControlGroup{StatName{text: "Volts / div"} volts_div := Value{text: "—"}
+        v_less := StepKey{text: "−"} v_more := StepKey{text: "+"}}
+    ControlGroup{StatName{text: "Offset"} offset := Value{text: "—"}
+        zero_offset := Key{text: "Zero"} o_less := StepKey{text: "−"} o_more := StepKey{text: "+"}}
+    coupling_label := Caption{text: "COUPLING"}
+    Choices{coupling_dc := Choice{text: "DC"} coupling_ac := Choice{text: "AC"} coupling_gnd := Choice{text: "Ground"}}
+    Choices{probe_label := Caption{width: 95 text: "PROBE   —"} probe_1 := Choice{text: "1×"} probe_10 := Choice{text: "10×"}}
+    Choices{bandwidth_label := Caption{width: 95 text: "BANDWIDTH   —"} bw_auto := Choice{text: "Auto"} bw_20 := Choice{text: "20 MHz"} bw_full := Choice{text: "Full"}}
+    Caption{text: "Match probe switch · V/div at probe tip"}
+}

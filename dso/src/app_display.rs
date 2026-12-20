@@ -1,15 +1,5 @@
 use super::*;
 
-const PANEL_MOUNTS: [(&[LiveId], LiveId, LiveId); 7] = [
-    (ids!(scope_scene), id!(logic_mount), id!(logic_pane)),
-    (ids!(instrument_workspace), id!(meter_mount), id!(meter_panel)),
-    (ids!(instrument_workspace), id!(raw_mount), id!(raw_workspace)),
-    (ids!(instrument_workspace), id!(settings_mount), id!(settings_modal)),
-    (&[], id!(fixture_mount), id!(fixture_workspace)),
-    (&[], id!(usb_mount), id!(usb_gadget_workspace)),
-    (&[], id!(audio_mount), id!(audio_workspace)),
-];
-
 impl App {
     pub(super) fn handle_logic_actions(&mut self, cx: &mut Cx, actions: &Actions) {
         let Some(logic) = cx.get_global::<Instrument>().capture.as_ref().map(|c| c.logic()) else { return; };
@@ -57,8 +47,12 @@ impl App {
         if instrument.panel_render_held { return; }
         let stamp = (logic.enabled, logic.probe, logic.lines, logic.trace.as_ref().map(|r| r.hardware_frames));
         if force || Some(stamp) != self.logic_view_stamp {
-            self.logic_view_stamp = Some(stamp);
             let on = logic.enabled == Some(true);
+            // The input switch also enables logic directly, without opening its tab.
+            if on && !self.has_logic_pane && self.logic_view_stamp.is_some_and(|last| last.0 == Some(false)) {
+                self.mount_logic_pane(cx);
+            }
+            self.logic_view_stamp = Some(stamp);
             if self.has_logic_pane {
                 self.panel.widget(cx, ids!(logic_pane)).set_visible(cx, on);
                 self.panel.widget(cx, ids!(scope_panel)).set_visible(cx, any_analog || !on);
@@ -73,19 +67,20 @@ impl App {
                 }
             }
         }
-        if logic_page && menu_open && (force || self.last_labels.is_none_or(|t| t.elapsed() >= Duration::from_millis(150))) {
-            self.panel.label(cx,ids!(logic_status)).set_text(cx,&logic.status);
-            let detail = match (logic.probe, &logic.trace) {
+        if logic_page && menu_open && !self.settings_bus && (force || self.last_labels.is_none_or(|t| t.elapsed() >= Duration::from_millis(150))) {
+            sync_label(cx, &self.panel, ids!(logic_status), |_| &logic.status);
+            sync_label(cx, &self.panel, ids!(logic_record), |_| match (logic.probe, &logic.trace) {
                 (Some(false), _) => "Connect the digital probe to the LA port".into(),
                 (_, Some(r)) => format!("{} samples   ·   {}/sample",r.words.len(),seconds(r.x_increment,3)),
                 (Some(true), None) => "Probe connected".into(),
                 _ => "Probe detection unavailable".into(),
-            };
-            self.panel.label(cx,ids!(logic_record)).set_text(cx,&detail);
+            });
             for (pod,id) in [ids!(logic_threshold1),ids!(logic_threshold2)].into_iter().enumerate() {
-                let level = logic.thresholds.map_or_else(|| "—".into(), |v| volts(v[pod],2));
-                let group = if pod == 0 { "D0–D7" } else { "D8–D15" };
-                self.panel.label(cx,id).set_text(cx,&format!("{group}   {level}"));
+                sync_label(cx, &self.panel, id, |_| {
+                    let level = logic.thresholds.map_or_else(|| "—".into(), |v| volts(v[pod],2));
+                    let group = if pod == 0 { "D0–D7" } else { "D8–D15" };
+                    format!("{group}   {level}")
+                });
             }
         }
     }
@@ -163,57 +158,7 @@ impl App {
         self.next = cx.new_next_frame();
     }
 
-    fn register_panels(vm: &mut ScriptVm) {
-        let dso = vm.module(id!(dso));
-        if vm.value(dso, id!(panels)).is_object() { return; }
-        vm.capture_errors();
-        logic_plot::script_mod(vm);
-        bus_timeline::script_mod(vm);
-        audio_plot::script_mod(vm);
-        usb_gadget_widgets::script_mod(vm);
-        replay_plot::script_mod(vm);
-        qr_widget::script_mod(vm);
-        vm.eval(ScriptMod::new(env!("CARGO_MANIFEST_DIR"), "dso_usb", "src/usb_gadget.splash", 0, 0, include_str!("usb_gadget.splash"), &[]));
-        vm.eval(ScriptMod::new(env!("CARGO_MANIFEST_DIR"), "dso_audio", "src/audio.splash", 0, 0, include_str!("audio.splash"), &[]));
-        vm.eval(ScriptMod::new(env!("CARGO_MANIFEST_DIR"), "dso_panels", "src/instrument_panels.splash", 0, 0, include_str!("instrument_panels.splash"), &[]));
-        for error in vm.take_errors() { error!("DSO panels: {}", error); }
-    }
-
-    pub(super) fn load_visible_panels(&mut self, cx: &mut Cx) {
-        let state = cx.get_global::<Instrument>();
-        if !state.focus || state.raw.source.is_some() || state.fixture.open || makepad_platform::first_present_seen() {
-            self.ensure_panels_loaded(cx);
-        }
-    }
-
-    pub(super) fn ensure_panels_loaded(&mut self, cx: &mut Cx) {
-        if self.panels_loaded || self.panel.is_empty() { return; }
-        // Replace slots in place to preserve overlay order and the logic pane's Fill weight.
-        let mounted = cx.with_vm(|vm| {
-            Self::register_panels(vm);
-            let dso = vm.module(id!(dso));
-            let Some(panels) = vm.value(dso, id!(panels)).as_object() else { return false; };
-            for (parent, slot, name) in PANEL_MOUNTS {
-                let host = if parent.is_empty() { self.panel.clone() } else { self.panel.widget(vm.cx_mut(), parent) };
-                let Some(mut view) = host.borrow_mut::<View>() else { continue; };
-                let Some(child) = view.children.iter_mut().find(|(id, _)| *id == slot) else { continue; };
-                let value = vm.value(panels, name);
-                let widget = WidgetRef::script_from_value(vm, value);
-                if widget.is_empty() { error!("DSO missing panel: {:?}", name); return false; }
-                *child = (name, widget);
-                vm.cx_mut().widget_tree_mark_dirty(view.widget_uid());
-            }
-            true
-        });
-        if !mounted { return; }
-        self.panels_loaded = true;
-        self.bind_panels(cx);
-        cx.get_global::<Instrument>().dirty = true;
-        self.panel.redraw(cx);
-    }
-
-    fn bind_panels(&mut self, cx: &mut Cx) {
-        self.shown_theme=None;
+    pub(super) fn bind_panels(&mut self, cx: &mut Cx) {
         self.has_controls_drawer = !self.panel.widget(cx, ids!(controls_drawer)).is_empty();
         self.has_settings_modal = !self.panel.widget(cx, ids!(settings_modal)).is_empty();
         self.has_logic_pane = !self.panel.widget(cx, ids!(logic_plot)).is_empty();
@@ -237,16 +182,14 @@ impl App {
                 view.children.push((id!(instrument), panel.clone()));
                 cx.widget_tree_mark_dirty(view.widget_uid());
             }
-            let replacing = !self.panel.is_empty();
             self.panel = panel;
             // Custom layouts own their whole tree, including minimal readout-only layouts.
-            self.panels_loaded = !self.panel.widget(cx, ids!(settings_modal)).is_empty()
+            self.custom_layout = !self.panel.widget(cx, ids!(settings_modal)).is_empty()
                 || self.panel.widget(cx, ids!(settings_mount)).is_empty();
-            if self.panels_loaded {
-                self.bind_panels(cx);
-            } else if replacing {
-                self.ensure_panels_loaded(cx);
-            }
+            self.shown_theme = None;
+            self.panel_prewarm = Default::default();
+            self.last_panel_frame = None;
+            self.bind_panels(cx);
             self.settings_motion = SettingsMotion::default();
             self.settings_overflow = None;
             self.trigger_page = TriggerPage::Main;
@@ -288,17 +231,17 @@ impl App {
         if !self.has_settings_modal { return; }
         let motion = &mut self.settings_motion;
         let was_open = motion.open;
+        let was_caching = motion.caches_controls();
         let moved = motion.advance(open, Instant::now());
         if !open && !moved { return; }
         let modal = self.panel.view(cx, ids!(settings_modal));
         let flat = self.panel.view(cx, ids!(settings_flat_backdrop));
         let transparency = cx.get_global::<Instrument>().appearance.transparency;
         let contents = self.panel.view(cx, ids!(settings_contents));
-        let fading = motion.started.is_some();
-        if fading != motion.caching_controls {
-            motion.caching_controls = fading;
+        let caching = motion.caches_controls();
+        if caching != was_caching {
             if let Some(mut view) = contents.borrow_mut() {
-                if fading { view.set_optimize(cx, view::ViewOptimize::Texture); }
+                if caching { view.set_optimize(cx, view::ViewOptimize::Texture); }
                 else {
                     view.set_optimize(cx, view::ViewOptimize::DrawList);
                     discard_settings_cache(cx, &mut view);
@@ -306,7 +249,7 @@ impl App {
                 view.redraw(cx);
             }
         }
-        if was_open != open && open {
+        if !was_open && open {
             modal.set_visible(cx, true);
             if let Some(mut plot) = self.panel.widget(cx, ids!(plot)).borrow_mut::<plot::DsoPlot>() {
                 plot.cancel_swipe(cx);
@@ -314,12 +257,16 @@ impl App {
         }
         if !open && motion.amount == 0.0 {
             modal.set_visible(cx, false);
+            if !self.custom_layout { self.panel.widget(cx, ids!(scope_scene)).set_visible(cx, true); }
             return;
         }
         let size = self.ui.window(cx, ids!(main_window)).get_inner_size(cx);
         let resized = size != motion.window_size;
         if !moved && !resized && motion.transparency == Some(transparency) { return; }
         motion.transparency = Some(transparency);
+        if !self.custom_layout {
+            self.panel.widget(cx, ids!(scope_scene)).set_visible(cx, motion.amount < 1.0 || transparency != 0);
+        }
         let w = (size.x - if size.x < 560.0 { 12.0 } else { 36.0 }).clamp(1.0, 892.0);
         let h = (size.y - if size.y < 440.0 { 12.0 } else { 44.0 }).clamp(1.0, 560.0);
         if resized {
@@ -370,7 +317,7 @@ impl App {
         }
         let phase = [motion.amount as f32];
         if let Some((pass, _)) = contents.borrow().and_then(|v| v.texture_cache_ids()) {
-            if cx.passes[pass].debug_name.is_empty() { cx.passes[pass].debug_name.push_str("DSO settings fade"); }
+            if cx.passes[pass].debug_name.is_empty() { cx.passes[pass].debug_name.push_str("DSO settings"); }
         }
         flat.set_uniform(cx, id!(sheet_size), &[w as f32, h as f32]);
         flat.set_uniform(cx, id!(phase), &phase);
@@ -379,7 +326,11 @@ impl App {
         flat.set_uniform(cx, id!(opaque), &[1.0 - t * t]);
         contents.set_uniform(cx, id!(phase), &phase);
         if flat.is_empty() { self.panel.view(cx, ids!(settings_scrim)).set_uniform(cx, id!(phase), &phase); }
-        modal.redraw(cx);
+        if resized {
+            modal.redraw(cx);
+        } else if let Some(view) = modal.borrow() {
+            view.redraw_self(cx);
+        }
     }
 
     pub(super) fn sync_display_lease(&mut self, cx: &mut Cx) {
@@ -446,16 +397,17 @@ impl App {
     pub(super) fn tick(&mut self, cx: &mut Cx, force: bool) {
         if cx.get_global::<Instrument>().focus { self.theme_palette_open = false; }
         self.sync_screen(cx);
-        if !self.panels_loaded { self.load_visible_panels(cx); }
+        self.tick_network(cx);
+        if force || cx.get_global::<Instrument>().dirty { self.load_visible_panels(cx); }
         self.sync_theme(cx);
-        if self.panels_loaded { self.sync_settings_overflow(cx); }
+        if self.has_settings_modal && !cx.get_global::<Instrument>().focus { self.sync_settings_overflow(cx); }
         cx.get_global::<Instrument>().finish_download();
         cx.get_global::<Instrument>().finish_event_work();
         let state=cx.get_global::<Instrument>(); state.dirty |= state.fra.poll();
         #[cfg(target_os = "macos")]
         self.logger.tick(cx, &self.ui, &self.panel);
         self.tick_screenshot(cx);
-        if self.panels_loaded && (self.tick_usb_gadget(cx) || self.tick_audio(cx)) { return; }
+        if self.tick_usb_gadget(cx) || self.tick_audio(cx) { return; }
         let state = cx.get_global::<Instrument>();
         if std::mem::take(&mut state.needs_display_clear) {
             for widget in std::iter::once(self.panel.widget(cx, ids!(plot))).chain(self.preview_tiles.iter().cloned()) {
@@ -465,7 +417,7 @@ impl App {
                 widget.redraw(cx);
             }
         }
-        let has_meter_workspace = self.panels_loaded && !self.panel.widget(cx, ids!(fixture_workspace)).is_empty();
+        let has_meter_workspace = cx.get_global::<Instrument>().fixture.open && !self.panel.widget(cx, ids!(fixture_workspace)).is_empty();
         let state = cx.get_global::<Instrument>();
         let open = !state.focus && !(has_meter_workspace && state.fixture.open);
         self.tick_settings_modal(cx, open);
@@ -477,26 +429,11 @@ impl App {
         self.tick_fixture(cx);
         self.tick_grid_meters(cx);
         self.tick_replay(cx);
-        if self.panels_loaded { self.tick_network(cx); }
         let plot_widget = self.panel.widget(cx, ids!(plot));
         let (native_plot, moving) = plot_widget.borrow_mut::<plot::DsoPlot>()
             .map_or((false, false), |mut plot| (true, plot.tick_swipe(cx)));
         let state = cx.get_global::<Instrument>();
         let f = state.frame();
-        if let Some(ch) = state.requested_channel_tab.take() {
-            self.channel_page = ChannelPage::Views;
-            self.settings_logic = false;
-            self.settings_channel = Some(ch);
-            self.settings_system = false;
-        }
-        if std::mem::take(&mut state.logic_tab_requested) {
-            self.settings_logic = true;
-            self.settings_system = false;
-        }
-        if state.generator_open || state.fra.open || state.fixture.open || state.replay.open || state.network.open {
-            self.settings_logic = false;
-            self.settings_system = true;
-        }
         let edit = if self.has_channel_tabs { self.settings_channel.unwrap_or(Channel::Ch1) } else { state.selected_channel() };
         if self.channel_page == ChannelPage::Statistics { state.start_statistics(edit); }
         let mode = state.channel_modes[edit.index()];
@@ -506,7 +443,7 @@ impl App {
         let enabled = confirmed_enabled.unwrap_or([false; 4]);
         let channels_changed = self.drawn_channels != Some((confirmed_enabled, active_channel));
         let layout = state.channel_layout;
-        let frames = state.channel_frames();
+        let frames = state.plot_frames();
         let enabled_mask = enabled.iter().enumerate().fold(0u8, |mask, (i, &on)| mask | (u8::from(on) << i));
         let pane_presets = CHANNELS.map(|ch| {
             let primary = state.pane_primary(state.group_mask(ch) & enabled_mask);
@@ -599,7 +536,18 @@ impl App {
             }
             self.panel.redraw(cx);
         }
-        if dirty && self.panels_loaded {
+        if dirty {
+            self.sync_raw_controls(cx);
+            self.panel.widget(cx, ids!(fixture_workspace)).set_visible(cx, full_meter);
+            self.panel.widget(cx, ids!(instrument_workspace)).set_visible(cx, !full_meter);
+            self.panel.widget(cx, ids!(fixture_panel)).set_visible(cx, full_meter || system_page && fixture_open && !confirming);
+            let voltage = full_meter && cx.get_global::<Instrument>().fixture.voltage_input.is_some();
+            self.panel.widget(cx, ids!(fixture_history)).set_visible(cx, voltage);
+            self.panel.widget(cx, ids!(scope_panel)).set_visible(cx, !meter);
+            self.panel.widget(cx, ids!(dc_summary)).set_visible(cx, !meter);
+            self.panel.widget(cx, ids!(meter_panel)).set_visible(cx, meter);
+        }
+        if dirty && (!focus || self.custom_layout) && !full_meter {
             let state = cx.get_global::<Instrument>();
             let depth = state.waterfall_depth;
             let groups = state.view_groups;
@@ -607,7 +555,6 @@ impl App {
             let phase_axes = state.phase_inputs[edit.index()];
             let show_peaks = state.fft_markers[edit.index()];
             let comparison = state.fft_comparison[edit.index()];
-            self.sync_raw_controls(cx);
             self.sync_appearance(cx);
             let sync = cx.get_global::<Instrument>().screen_sync_enabled;
             self.panel.widget(cx, ids!(screen_sync_toggle)).set_text(cx, if sync { "Screen sync   On" } else { "Screen sync   Off" });
@@ -711,18 +658,10 @@ impl App {
             self.panel.widget(cx, ids!(system_panel)).set_visible(cx, system_page && !fra_open && !generator_open && !fixture_open && !replay_open && !network_open && !confirming);
             self.panel.widget(cx,ids!(network_panel)).set_visible(cx,system_page && network_open && !confirming);
             self.panel.widget(cx,ids!(replay_panel)).set_visible(cx,system_page && replay_open && !confirming);
-            self.panel.widget(cx, ids!(fixture_workspace)).set_visible(cx, full_meter);
-            self.panel.widget(cx, ids!(instrument_workspace)).set_visible(cx, !full_meter);
-            self.panel.widget(cx, ids!(fixture_panel)).set_visible(cx, full_meter || system_page && fixture_open && !confirming);
-            let voltage = full_meter && cx.get_global::<Instrument>().fixture.voltage_input.is_some();
-            self.panel.widget(cx, ids!(fixture_history)).set_visible(cx, voltage);
             self.panel.widget(cx, ids!(fixture_meter_open)).set_visible(cx,channel_page && edit_meter);
             self.panel.widget(cx, ids!(fra_panel)).set_visible(cx, system_page && fra_open && !confirming);
             self.panel.widget(cx, ids!(generator_panel)).set_visible(cx, system_page && generator_open && !confirming);
             self.panel.widget(cx, ids!(trigger_panel)).set_visible(cx, menu && !confirming);
-            self.panel.widget(cx, ids!(scope_panel)).set_visible(cx, !meter);
-            self.panel.widget(cx, ids!(dc_summary)).set_visible(cx, !meter);
-            self.panel.widget(cx, ids!(meter_panel)).set_visible(cx, meter);
         }
         if !cfg!(target_os="macos") && !dirty && hide_hint && focus && !meter {
             self.panel.widget(cx, ids!(controls_toggle)).set_visible(cx, false);
@@ -753,8 +692,10 @@ impl App {
             }
         }
         self.drawn_channels = Some((confirmed_enabled, active_channel));
-        if moving || scroll_meter || channels_changed || waveform != self.drawn_waveforms || spectrum_result != self.drawn_spectrum_result || comparison_stamp != self.drawn_comparison || dirty || empty_status_changed {
-            if !meter && !full_meter { self.panel.widget(cx, ids!(plot)).redraw(cx); }
+        let samples_changed = waveform != self.drawn_waveforms || spectrum_result != self.drawn_spectrum_result;
+        let covered = !self.custom_layout && self.has_settings_modal && self.settings_motion.amount == 1.0 && self.settings_motion.transparency == Some(0);
+        if moving || scroll_meter || channels_changed || samples_changed || comparison_stamp != self.drawn_comparison || dirty || empty_status_changed {
+            if !meter && !full_meter && !covered { self.panel.widget(cx, ids!(plot)).redraw(cx); }
             // Refresh the badge only alongside work that already draws the display.
             if fps_visible {
                 let rate = display_fps.round() as u32;
@@ -767,213 +708,192 @@ impl App {
             self.drawn_spectrum_result = spectrum_result;
             self.drawn_comparison = comparison_stamp;
         }
-        if !self.panels_loaded && focus { return; }
-        let gallery = !self.theme_palette_open && channel_page && self.channel_page == ChannelPage::Views && !focus;
-        let live_gallery = gallery && enabled[edit.index()];
-        let detached = live_gallery && self.settings_motion.amount == 1.0 && !self.preview_layer.is_empty();
-        let layer_changed = if let Some(mut layer) = self.preview_layer.borrow_mut::<plot::DsoPreviewLayer>() {
-            let changed = layer.active != detached;
-            layer.active = detached;
-            changed
-        } else { false };
-        if dirty || layer_changed || (live_gallery && !detached) {
+        let gallery = !self.theme_palette_open && channel_page && self.channel_page == ChannelPage::Views
+            && (!focus || self.settings_motion.amount > 0.0) && !full_meter;
+        if let Some(mut layer) = self.preview_layer.borrow_mut::<plot::DsoPreviewLayer>() {
+            if layer.sync(cx, gallery, edit, self.settings_motion.amount as f32, dirty || channels_changed) {
+                layer.redraw(cx);
+            }
+        } else if gallery && (dirty || samples_changed) {
             for tile in &self.preview_tiles {
-                if let Some(mut p) = tile.borrow_mut::<plot::DsoPlot>() {
-                    p.detach_preview(detached);
-                    p.set_preview_channel(edit);
-                }
-                if gallery || layer_changed { tile.redraw(cx); }
+                if let Some(mut p) = tile.borrow_mut::<plot::DsoPlot>() { p.set_preview_channel(edit); }
+                tile.redraw(cx);
             }
         }
-        if detached || layer_changed { self.preview_layer.redraw(cx); }
         self.tick_logic(cx, logic_page, !focus, enabled.iter().any(|&on| on), dirty || channels_changed);
-        if self.has_controls_drawer && focus && !meter { return; }
+        if focus && !meter && (self.has_controls_drawer || !self.custom_layout) { return; }
         // Update text independently from the waveform refresh cadence.
         if !(dirty || self.last_labels.is_none_or(|t| t.elapsed() >= Duration::from_millis(150))) { return; }
         self.last_labels = Some(Instant::now());
-        let label = |cx: &mut Cx, path: &[LiveId], s: &str| self.panel.label(cx, path).set_text(cx, s);
-        // Optional custom-panel readout pinned to CH1 across front-panel selection changes.
-        let ch1_digits = self.panel.label(cx, ids!(ch1_dc_digits));
-        let ch1_note = self.panel.label(cx, ids!(ch1_dc_note));
-        if !ch1_digits.is_empty() || !ch1_note.is_empty() {
-            let (value, note) = dc_readout(frames[0].as_deref());
-            ch1_digits.set_text(cx, &value);
-            ch1_note.set_text(cx, note);
-        }
-        if logic_page && self.settings_bus { self.show_bus(cx); }
-        let state = cx.get_global::<Instrument>();
-        let status = state.status().to_owned();
-        let online = state.snapshot.as_ref().is_some_and(|s| s.channel_enabled.is_some());
-        let status = if let Some((_, err)) = self.last_error.as_ref().filter(|(t, _)| t.elapsed().as_secs() < 4) {
-            err.as_str()
-        } else { &status };
-        let input_setup = if self.has_channel_tabs { state.channel_setup(edit) } else {
-            f.as_ref().map(|f| (f.volts_per_div, f.offset_volts, f.coupling))
+        let panel = &self.panel;
+        let shown = |cx: &Cx, path: &[LiveId]| visible_in_panel(cx, panel, &panel.widget(cx, path));
+        let reading = |i: usize| frames[i].as_deref().filter(|f| !f.synthetic_warmup);
+        let dc_labels = |cx: &mut Cx, digits: &[LiveId], note: &[LiveId], frame: Option<&Frame>| {
+            if shown(cx, digits) || shown(cx, note) {
+                let (value, detail) = dc_readout(frame);
+                sync_label(cx, panel, digits, |_| value);
+                sync_label(cx, panel, note, |_| detail);
+            }
         };
-        let horizontal = state.snapshot.as_ref().and_then(|s| s.setup.horizontal);
-        let ip = state.snapshot.as_ref().and_then(|s| s.ethernet_ip).or_else(||state.network.verified_ipv4()).map(|ip| ip.to_string());
-        let cursor_text = format!("CH{} cursors  ·  {}", state.selected_channel().number(), state.cursors.mode_name());
-        let hist = state.history_record().map_or_else(|| "Live".to_owned(), |id| format!("Record {id}"));
-        label(cx, ids!(cursor_label), &cursor_text);
-        label(cx, ids!(history_label), &hist);
-        if fixture_open {
+        // Optional custom-panel readout pinned to CH1 across front-panel selection changes.
+        dc_labels(cx, ids!(ch1_dc_digits), ids!(ch1_dc_note), reading(0));
+        if logic_page && self.settings_bus && shown(cx, ids!(bus_panel)) { self.show_bus(cx); }
+        if fixture_open && shown(cx, ids!(fixture_panel)) {
             self.show_fixture(cx);
-            if self.panel.widget(cx, ids!(fixture_history)).visible() { self.panel.widget(cx, ids!(fixture_trend)).redraw(cx); }
+            if shown(cx, ids!(fixture_history)) { panel.widget(cx, ids!(fixture_trend)).redraw(cx); }
         }
-        if fra_open { self.show_fra(cx); }
-        if replay_open { self.show_replay(cx); }
-        if network_open { self.show_network(cx); }
-        if generator_open { self.show_generator(cx, generator); }
-        label(cx, ids!(ethernet_ip), ip.as_deref().unwrap_or("Unavailable"));
-        label(cx, ids!(link_state), status);
+        if fra_open && shown(cx, ids!(fra_panel)) { self.show_fra(cx); }
+        if replay_open && shown(cx, ids!(replay_panel)) { self.show_replay(cx); }
+        if network_open && (shown(cx, ids!(network_panel)) || shown(cx, ids!(pair_stage))) { self.show_network(cx); }
+        if generator_open && shown(cx, ids!(generator_panel)) { self.show_generator(cx, generator); }
+        sync_label(cx, panel, ids!(cursor_label), |cx| {
+            let state = cx.get_global::<Instrument>();
+            format!("CH{} cursors  ·  {}", state.selected_channel().number(), state.cursors.mode_name())
+        });
+        sync_label(cx, panel, ids!(history_label), |cx| {
+            cx.get_global::<Instrument>().history_record().map_or_else(|| "Live".to_owned(), |id| format!("Record {id}"))
+        });
+        sync_label(cx, panel, ids!(ethernet_ip), |cx| {
+            let state = cx.get_global::<Instrument>();
+            state.snapshot.as_ref().and_then(|s| s.ethernet_ip).or_else(|| state.network.verified_ipv4())
+                .map_or_else(|| "Unavailable".to_owned(), |ip| ip.to_string())
+        });
+        sync_label(cx, panel, ids!(link_state), |cx| {
+            self.last_error.as_ref().filter(|(t, _)| t.elapsed().as_secs() < 4)
+                .map_or_else(|| cx.get_global::<Instrument>().status().to_owned(), |(_, err)| err.clone())
+        });
         let f = f.as_deref();
-        let channel = active_channel.map(|ch| format!("CH{}", ch.number())).unwrap_or_else(|| "INPUT".into());
-        label(cx, ids!(channel_tag), &channel);
-        label(cx, ids!(meter_channel), &format!("{channel}  /  METER"));
+        let channel = || active_channel.map(|ch| format!("CH{}", ch.number())).unwrap_or_else(|| "INPUT".into());
+        sync_label(cx, panel, ids!(channel_tag), |_| channel());
+        sync_label(cx, panel, ids!(meter_channel), |_| format!("{}  /  METER", channel()));
         let trig_status = trigger.map(|t| t.status).or_else(|| f.map(|f| f.trigger_status));
         let free_running = trigger.is_some_and(|t| t.sweep == TriggerSweep::FreeRun && t.status != TriggerStatus::Stopped);
-        let state_text = match trig_status {
+        sync_label(cx, panel, ids!(run_state), |_| match trig_status {
             Some(TriggerStatus::Stopped) => "STOP",
             Some(_) if free_running => "FREE RUN",
             Some(TriggerStatus::Waiting) => "WAIT",
             Some(_) => "RUN",
-            None if online => "NO DATA",
+            None if confirmed_enabled.is_some() => "NO DATA",
             None => "OFFLINE",
-        };
-        label(cx, ids!(run_state), state_text);
-        if menu {
+        });
+        if menu && shown(cx, ids!(trigger_panel)) {
             let family = cx.get_global_ref::<Instrument>().and_then(|s| s.snapshot.as_ref()).map_or_else(Default::default, |s| s.setup.trigger_family);
             self.show_trigger_family(cx, family);
-            let state = if free_running { "FREE RUN" } else { trig_status.map(trigger_status_text).unwrap_or("NO READBACK") };
-            label(cx, ids!(trig_state), state);
-            let role = match family.family {
-                Some(trigger_family::Family::Delay) => "INPUT A",
-                Some(trigger_family::Family::SetupHold) => "DATA",
-                _ => "SOURCE",
-            };
-            let source = match trigger.map(|t| t.source) {
-                Some(TriggerSource::Digital(n)) => format!("{role}   D{n}"),
-                Some(TriggerSource::Reference(n)) => format!("{role}   REF{n}"),
-                Some(TriggerSource::Channel(_)) => role.to_owned(),
-                None => format!("{role}   —"),
-            };
-            label(cx, ids!(trig_source_label), &source);
-            let level = trigger.map(|t| t.level_volts).or_else(|| f.map(|f| f.trigger_level));
-            label(cx, ids!(trig_level), &volts(level.unwrap_or(f64::NAN), 3));
+            sync_label(cx, panel, ids!(trig_state), |_| if free_running { "FREE RUN" } else { trig_status.map(trigger_status_text).unwrap_or("NO READBACK") });
+            sync_label(cx, panel, ids!(trig_source_label), |_| {
+                let role = match family.family {
+                    Some(trigger_family::Family::Delay) => "INPUT A",
+                    Some(trigger_family::Family::SetupHold) => "DATA",
+                    _ => "SOURCE",
+                };
+                match trigger.map(|t| t.source) {
+                    Some(TriggerSource::Digital(n)) => format!("{role}   D{n}"),
+                    Some(TriggerSource::Reference(n)) => format!("{role}   REF{n}"),
+                    Some(TriggerSource::Channel(_)) => role.to_owned(),
+                    None => format!("{role}   —"),
+                }
+            });
+            sync_label(cx, panel, ids!(trig_level), |_| {
+                let level = trigger.map(|t| t.level_volts).or_else(|| f.map(|f| f.trigger_level));
+                volts(level.unwrap_or(f64::NAN), 3)
+            });
         }
-        let (dc, note) = dc_readout(f);
-        label(cx, ids!(meter_digits), &dc);
-        label(cx, ids!(meter_note), note);
-        let horizontal = horizontal.or_else(|| f.map(|f| (f.seconds_per_div, f.delay_seconds)));
-        label(cx, ids!(time_div), &horizontal.map(|(scale, _)| seconds(scale, 2)).unwrap_or_else(|| "—".into()));
-        label(cx, ids!(delay_value), &horizontal.map(|(_, delay)| seconds(delay, 3)).unwrap_or_else(|| "—".into()));
-        let f = if self.has_channel_tabs && channel_page { frames[edit.index()].as_deref() } else { f };
-        let (dc, note) = dc_readout(f);
-        if channel_page && self.channel_page == ChannelPage::Statistics {
+        dc_labels(cx, ids!(meter_digits), ids!(meter_note), f);
+        let horizontal = cx.get_global::<Instrument>().snapshot.as_ref().and_then(|s| s.setup.horizontal)
+            .or_else(|| f.map(|f| (f.seconds_per_div, f.delay_seconds)));
+        sync_label(cx, panel, ids!(time_div), |_| horizontal.map(|(scale, _)| seconds(scale, 2)).unwrap_or_else(|| "—".into()));
+        sync_label(cx, panel, ids!(delay_value), |_| horizontal.map(|(_, delay)| seconds(delay, 3)).unwrap_or_else(|| "—".into()));
+        let f = if self.has_channel_tabs && channel_page { reading(edit.index()) } else { f };
+        if channel_page && self.channel_page == ChannelPage::Statistics && shown(cx, ids!(statistics_panel)) {
             self.show_statistics(cx, edit, enabled[edit.index()], f.is_some());
         }
-        if channel_page && self.channel_page == ChannelPage::Measurements {
+        if channel_page && self.channel_page == ChannelPage::Measurements && shown(cx, ids!(timing_panel)) {
             let result = f.map(Frame::timing).unwrap_or(Err(if enabled[edit.index()] { "Waiting for waveform" } else { "Input off" }));
             let reading = result.ok();
-            let hz = reading.map_or_else(|| "—".into(), |r| quantity(r.frequency_hz, 4, "Hz",
-                &[(1e9, "G"), (1e6, "M"), (1e3, "k"), (1., ""), (0.001, "m")]));
-            let period = reading.map_or_else(|| "—".into(), |r| seconds(r.period_seconds, 4));
-            let duty = reading.map_or_else(|| "—".into(), |r| format!("{:.1} %", r.positive_duty_percent));
-            let info = result.map_or_else(str::to_owned, |r| format!("{}  ·  {} aperture  ·  {} complete cycles",
-                if r.source == "timed_raw" { "RAW samples" } else { "Display samples" }, seconds(r.aperture_seconds, 4), r.cycles));
-            let vpp = f.filter(|f| !f.clipped).map_or_else(|| "—".into(), |f| volts(f.max_volts - f.min_volts, 4));
-            label(cx, ids!(timing_title), &format!("CH{} measurements", edit.number()));
-            label(cx, ids!(timing_frequency), &hz);
-            label(cx, ids!(timing_period), &period);
-            label(cx, ids!(timing_duty), &duty);
-            label(cx, ids!(timing_note), &info);
-            label(cx, ids!(timing_voltage), &format!("DC  {dc}     ·     Peak to peak  {vpp}"));
+            sync_label(cx, panel, ids!(timing_title), |_| format!("CH{} measurements", edit.number()));
+            sync_label(cx, panel, ids!(timing_frequency), |_| reading.map_or_else(|| "—".into(), |r| quantity(r.frequency_hz, 4, "Hz",
+                &[(1e9, "G"), (1e6, "M"), (1e3, "k"), (1., ""), (0.001, "m")])));
+            sync_label(cx, panel, ids!(timing_period), |_| reading.map_or_else(|| "—".into(), |r| seconds(r.period_seconds, 4)));
+            sync_label(cx, panel, ids!(timing_duty), |_| reading.map_or_else(|| "—".into(), |r| format!("{:.1} %", r.positive_duty_percent)));
+            sync_label(cx, panel, ids!(timing_note), |_| result.map_or_else(str::to_owned, |r| format!("{}  ·  {} aperture  ·  {} complete cycles",
+                if r.source == "timed_raw" { "RAW samples" } else { "Display samples" }, seconds(r.aperture_seconds, 4), r.cycles)));
+            sync_label(cx, panel, ids!(timing_voltage), |_| {
+                let dc = dc_readout(f).0;
+                let vpp = f.filter(|f| !f.clipped).map_or_else(|| "—".into(), |f| volts(f.max_volts - f.min_volts, 4));
+                format!("DC  {dc}     ·     Peak to peak  {vpp}")
+            });
         }
-        label(cx, ids!(dc_digits), &dc);
-        label(cx, ids!(dc_note), note);
-        let stat = |cx: &mut Cx, path: &[LiveId], value: Option<f64>| label(cx, path, &volts(value.unwrap_or(f64::NAN), 3));
+        dc_labels(cx, ids!(dc_digits), ids!(dc_note), f);
+        let stat = |cx: &mut Cx, path: &[LiveId], value: Option<f64>| sync_label(cx, panel, path, |_| volts(value.unwrap_or(f64::NAN), 3));
         stat(cx, ids!(stat_min), f.map(|f| f.min_volts));
         stat(cx, ids!(stat_max), f.map(|f| f.max_volts));
         stat(cx, ids!(stat_p2p), f.map(|f| f.max_volts - f.min_volts));
         stat(cx, ids!(stat_rms), f.map(|f| f.rms_volts));
-        label(cx, ids!(volts_div), &input_setup.map(|v| format!("{}/div", volts(v.0, 2))).unwrap_or_else(|| "— /div".into()));
-        label(cx, ids!(offset), &input_setup.map(|v| volts(v.1, 3)).unwrap_or_else(|| "— V".into()));
+        let input_setup = if self.has_channel_tabs { cx.get_global::<Instrument>().channel_setup(edit) } else {
+            f.map(|f| (f.volts_per_div, f.offset_volts, f.coupling))
+        };
+        sync_label(cx, panel, ids!(volts_div), |_| input_setup.map(|v| format!("{}/div", volts(v.0, 2))).unwrap_or_else(|| "— /div".into()));
+        sync_label(cx, panel, ids!(offset), |_| input_setup.map(|v| volts(v.1, 3)).unwrap_or_else(|| "— V".into()));
         let coupling = input_setup.map(|v| v.2);
-        if self.has_channel_tabs && channel_page && (dirty || self.shown_coupling != Some((edit, coupling))) {
+        if self.has_channel_tabs && channel_page && shown(cx, ids!(channel_input_page)) && (dirty || self.shown_coupling != Some((edit, coupling))) {
             let title = match coupling { Some(Coupling::DC50) => "COUPLING   DC · 50 Ω", None => "COUPLING   —", _ => "COUPLING" };
-            label(cx, ids!(coupling_label), title);
+            sync_label(cx, panel, ids!(coupling_label), |_| title);
             self.shown_coupling = Some((edit, coupling));
             for (id, coupling) in COUPLING_KEYS {
-                highlight_button(cx, &self.panel, id, input_setup.is_some_and(|v| v.2 == coupling));
+                highlight_button(cx, panel, id, input_setup.is_some_and(|v| v.2 == coupling));
             }
         }
-        label(cx, ids!(sampling), &f.map(|f| format!("{} POINTS", f.samples.len())).unwrap_or_else(|| "AWAITING DATA".into()));
-        label(cx, ids!(sample_rate), &f.map(|f| {
+        sync_label(cx, panel, ids!(sampling), |_| f.map(|f| format!("{} POINTS", f.samples.len())).unwrap_or_else(|| "AWAITING DATA".into()));
+        sync_label(cx, panel, ids!(sample_rate), |_| f.map(|f| {
             format!("ADC  {}", quantity(f.adc_sample_rate_hz, 3, "Sa/s", &[(1e9, "G"), (1e6, "M"), (1e3, "k"), (1., "")]))
         }).unwrap_or_default());
-        let capture_rate = match f {
+        sync_label(cx, panel, ids!(capture_rate), |_| match f {
             Some(f) => format!("{display_fps:.1} display fps   ·   {:.1} HW frames/s   ·   {:.1} reads/s",
                 f.hardware_fps, f.transfer_fps),
             None => String::new(),
-        };
-        label(cx, ids!(capture_rate), &capture_rate);
+        });
     }
 }
 
+// Readouts can live outside their usual pages in a custom Splash layout.
+fn visible_in_panel(cx: &Cx, panel: &WidgetRef, widget: &WidgetRef) -> bool {
+    if widget.is_empty() || !widget.visible() || !panel.visible() { return false; }
+    let tree = cx.widget_tree();
+    let mut uid = widget.widget_uid();
+    let root = panel.widget_uid();
+    while let Some(parent) = tree.parent_of(uid) {
+        if parent == root { break; }
+        if !tree.widget(parent).visible() { return false; }
+        uid = parent;
+    }
+    true
+}
+
+fn sync_label<T: AsRef<str>>(cx: &mut Cx, panel: &WidgetRef, path: &[LiveId], text: impl FnOnce(&mut Cx) -> T) -> bool {
+    let label = panel.label(cx, path);
+    if !visible_in_panel(cx, panel, &label) { return false; }
+    let text = text(cx);
+    if label.text() == text.as_ref() { return false; }
+    label.set_text(cx, text.as_ref());
+    true
+}
+
 #[test]
-fn deferred_panels_follow_the_current_layout() {
+fn sync_labels_skip_hidden_and_unchanged_readouts() {
     let mut cx = Cx::new(Box::new(|_, _| {}));
     cx.init_cx_os();
-    cx.set_global(Instrument::default());
-    let mut app = cx.with_vm(|vm| {
+    let panel = cx.with_vm(|vm| {
         makepad_widgets::script_mod(vm);
-        plot::script_mod(vm);
-        splash_api::install(vm);
-        let mut app = App::script_new(vm);
         let root = script_eval!(vm, {
             use mod.widgets.*
-            View{instrument_host := View{}}
+            View{page := View{visible: false digits := Label{text: "—"}}}
         });
-        app.ui = WidgetRef::script_from_value(vm, root);
-        app
+        WidgetRef::script_from_value(vm, root)
     });
-    let install = |cx: &mut Cx, app: &mut App, source: &str| {
-        cx.with_vm(|vm| {
-            vm.capture_errors();
-            vm.eval_transient(ScriptMod::new("", "dso-test", "layout.splash", 0, 0, source, &[]));
-            assert_eq!(vm.take_errors().len(), 0);
-        });
-        app.swap_layout(cx);
-    };
-    install(&mut cx, &mut app, PANEL);
-    assert!(!app.panels_loaded);
-    let plot = app.panel.widget(&cx, ids!(plot));
-    assert!(!plot.is_empty());
-    for (_, slot, name) in PANEL_MOUNTS {
-        assert!(!app.panel.widget(&cx, &[slot]).is_empty());
-        assert!(app.panel.widget(&cx, &[name]).is_empty());
-    }
-    app.load_visible_panels(&mut cx);
-    assert!(!app.panels_loaded);
-    cx.get_global::<Instrument>().set_focus(false);
-    app.load_visible_panels(&mut cx);
-    assert!(app.has_settings_modal && app.has_channel_tabs && app.has_logic_pane);
-    for (_, slot, name) in PANEL_MOUNTS {
-        assert!(app.panel.widget(&cx, &[slot]).is_empty());
-        assert!(!app.panel.widget(&cx, &[name]).is_empty());
-    }
-    let modal = app.panel.widget(&cx, ids!(settings_modal));
-    app.ensure_panels_loaded(&mut cx);
-    assert_eq!(app.panel.widget(&cx, ids!(settings_modal)).widget_uid(), modal.widget_uid());
-    assert_eq!(app.panel.widget(&cx, ids!(plot)).widget_uid(), plot.widget_uid());
-
-    install(&mut cx, &mut app, "use mod.widgets.*\nmod.dso.layout(View{settings_mount := View{} settings_modal := View{custom := Label{}}})");
-    assert!(app.panels_loaded && app.has_settings_modal);
-    app.ensure_panels_loaded(&mut cx);
-    assert!(!app.panel.widget(&cx, ids!(custom)).is_empty());
-    assert!(!app.has_channel_tabs);
-    install(&mut cx, &mut app, include_str!("bin/dsoctl/voltage.splash"));
-    assert!(app.panels_loaded && !app.has_settings_modal);
-    install(&mut cx, &mut app, PANEL);
-    assert!(app.panels_loaded && app.has_settings_modal && app.has_channel_tabs);
+    let digits = ids!(digits);
+    assert!(!sync_label(&mut cx, &panel, digits, |_| -> String { panic!("formatted hidden label") }));
+    panel.widget(&cx, ids!(page)).set_visible(&mut cx, true);
+    assert!(sync_label(&mut cx, &panel, digits, |_| "5 V"));
+    assert!(!sync_label(&mut cx, &panel, digits, |_| "5 V"));
+    assert_eq!(panel.label(&cx, digits).text(), "5 V");
 }

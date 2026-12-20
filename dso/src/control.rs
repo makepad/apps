@@ -117,7 +117,7 @@ fn listen(send: SyncSender<Request>) -> io::Result<()> {
     Ok(())
 }
 
-pub fn handle_event(cx: &mut Cx, app: &mut crate::App) {
+pub fn handle_event(cx: &mut Cx) {
     #[cfg(target_os = "linux")]
     panel::update_lights(cx);
     let inbox = INBOX.get_or_init(start);
@@ -130,11 +130,13 @@ pub fn handle_event(cx: &mut Cx, app: &mut crate::App) {
                 continue;
             }
         }
-        // An eval can construct a custom layout using any of the panel widget types.
-        if !matches!(&req, Request::Network { op: NetworkOp::Call { method, .. }, .. } if method == "status") {
-            app.ensure_panels_loaded(cx);
-        }
         let answer = cx.with_vm(|vm| {
+            // Only layout scripts need the full custom widget vocabulary.
+            if let Request::Eval { source, .. } | Request::Network { op: NetworkOp::Eval(source), .. } = &req {
+                if source.contains("mod.widgets") || source.contains("mod.dso.panels") || source.contains("mod.dso.layout") {
+                    crate::App::register_panels(vm);
+                }
+            }
             vm.capture_errors();
             let value = vm.with_instruction_limit(1_000_000, |vm| {
                 match &req {

@@ -255,25 +255,36 @@ impl App {
         let theme = cx.get_global::<Instrument>().theme;
         if self.shown_theme == Some(theme) { return; }
         self.shown_theme = Some(theme);
+        Self::apply_theme(cx, &self.panel);
+        self.panel.redraw(cx);
+    }
+
+    pub(super) fn apply_theme(cx: &mut Cx, root: &WidgetRef) {
+        let theme = cx.get_global::<Instrument>().theme;
         let p = theme.palette();
         let rgb = |v: Vec4f, w: f32| [v.x, v.y, v.z, w];
         // Glass stays dark enough for white control labels, including on Paper.
         let glass = if theme == Theme::Paper { Vec4f::from_u32(0x473e30ff) } else { p.grid };
-        theme_controls(cx, &self.panel, &rgb(p.surface, 1.), &rgb(p.tail, f32::from(theme == Theme::Unicorn)), &rgb(glass, 1.));
-        let theme_name = self.panel.widget(cx, theme.entry().button).text();
-        if !theme_name.is_empty() {
-            self.panel.widget(cx, ids!(themes_open)).set_text(cx, &format!("Theme   ·   {theme_name}"));
+        theme_controls(cx, root, &rgb(p.surface, 1.), &rgb(p.tail, f32::from(theme == Theme::Unicorn)), &rgb(glass, 1.));
+        let shortcut = root.widget(cx, ids!(themes_open));
+        if !shortcut.is_empty() {
+            let mut name = root.widget(cx, theme.entry().button).text();
+            if name.is_empty() {
+                name = theme.name().to_owned();
+                name[..1].make_ascii_uppercase();
+            }
+            shortcut.set_text(cx, &format!("Theme   ·   {name}"));
         }
+        if root.widget(cx, theme.entry().button).is_empty() { return; }
         for choice in Theme::ALL {
             let swatch = choice.palette();
-            if let Some(mut button) = self.panel.widget(cx, choice.entry().button).borrow_mut::<Button>() {
+            if let Some(mut button) = root.widget(cx, choice.entry().button).borrow_mut::<Button>() {
                 let vars = &mut button.draw_bg.draw_vars;
                 vars.set_dyn_instance(cx, live_id!(swatch_base), &rgb(swatch.surface, 1.));
                 vars.set_dyn_instance(cx, live_id!(swatch_tail), &rgb(swatch.tail, 1.));
                 vars.set_dyn_instance(cx, live_id!(swatch_peak), &rgb(swatch.ch1, 1.));
             }
         }
-        self.panel.redraw(cx);
     }
 }
 

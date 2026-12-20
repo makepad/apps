@@ -97,7 +97,7 @@ mod tests {
     fn polling_a_stopped_record_and_invalid_dc_never_fill_the_gap() {
         let start = Instant::now();
         let mut f = Frame {
-            timing_cache: Default::default(), phase_raw: None, timed_samples: None,
+            timing_cache: Default::default(), synthetic_warmup: false, phase_raw: None, timed_samples: None,
             sequence: 1, channel: crate::Channel::Ch1, channel_enabled: [true; 4],
             samples: vec![], dc_volts: 1., mean_volts: 1., rms_volts: 1., min_volts: 1., max_volts: 1.,
             clipped: false, x_increment: 0.001, adc_sample_rate_hz: 1000., x_origin: 0.,

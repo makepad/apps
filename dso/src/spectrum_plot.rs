@@ -43,16 +43,18 @@ const FLYOUT_ATLAS_WIDTH: usize = 1024;
 
 struct FlyoutAtlas {
     bins: usize,
+    width: usize,
     rows_per_sweep: usize,
 }
 
 impl FlyoutAtlas {
     fn new(bins: usize) -> Self {
-        Self { bins, rows_per_sweep: bins.div_ceil(FLYOUT_ATLAS_WIDTH) }
+        let width = bins.min(FLYOUT_ATLAS_WIDTH);
+        Self { bins, width, rows_per_sweep: bins.div_ceil(width) }
     }
 
     fn store(&self, texels: &mut [f32], slot: usize, bins: &[f32]) {
-        let start = slot * self.rows_per_sweep * FLYOUT_ATLAS_WIDTH;
+        let start = slot * self.rows_per_sweep * self.width;
         texels[start..start + self.bins].copy_from_slice(bins);
     }
 }
@@ -195,7 +197,7 @@ impl FlyoutRows {
         let sampled = panel_columns.is_none().then(|| {
             let height = capacity * atlas.rows_per_sweep;
             let texture = Texture::new_with_format(cx, TextureFormat::VecRf32 {
-                width: FLYOUT_ATLAS_WIDTH, height, data: Some(vec![f32::NEG_INFINITY; FLYOUT_ATLAS_WIDTH * height]),
+                width: atlas.width, height, data: Some(vec![f32::NEG_INFINITY; atlas.width * height]),
                 updated: TextureUpdated::Full,
             });
             let key = LiveId::from_num(id!(dso_fft_native_strip).0, bins as u64);
@@ -230,14 +232,14 @@ impl FlyoutRows {
         let mut texels = texture.take_vec_f32(cx);
         self.atlas.store(&mut texels, slot, bins);
         let rows = self.atlas.rows_per_sweep;
-        let dirty = RectUsize::new(PointUsize::new(0, slot * rows), SizeUsize::new(FLYOUT_ATLAS_WIDTH, rows));
+        let dirty = RectUsize::new(PointUsize::new(0, slot * rows), SizeUsize::new(self.atlas.width, rows));
         texture.put_back_vec_f32(cx, texels, Some(dirty));
     }
 
     fn prepare_strip(&self, draw: &mut DrawSpectrumFlyout, floor: f32, depth: f32) {
         let height = (self.arrivals.len() * self.atlas.rows_per_sweep) as f32;
         draw.axes = vec4f(floor, 1.0 / RANGE_DB, depth, 1.0 / (self.atlas.bins - 1) as f32);
-        draw.atlas_pixel = vec2f(1.0 / FLYOUT_ATLAS_WIDTH as f32, 1.0 / height);
+        draw.atlas_pixel = vec2f(1.0 / self.atlas.width as f32, 1.0 / height);
         if let Some((texture, geometry)) = &self.sampled {
             draw.draw_vars.geometry_id = Some(*geometry);
             draw.draw_vars.set_texture(0, texture);
@@ -587,7 +589,7 @@ impl SpectrumHistory {
         let volts = (4.0 * frame.volts_per_div + frame.offset_volts.abs()).max(1e-12);
         let reference_db = ((20.0 * volts.log10()) / 10.0).ceil() as f32 * 10.0;
         let flyout = match preview {
-            Some(true) => Some(FlyoutRows::new(cx, width, 10, None)),
+            Some(true) => Some(FlyoutRows::new(cx, width, axes.capacity, None)),
             Some(false) => None,
             None if !horizontal && want_flyout => Some(FlyoutRows::new(cx, axes.bins, if desktop { 64 } else { 24 }, (!desktop).then_some(width))),
             None => None,
@@ -790,7 +792,9 @@ impl DsoPlot {
         });
         let (width, mut capacity) = image_dimensions((film.size.x / pixel).ceil() as usize,
             (rect.size.y / pixel).ceil() as usize, horizontal, desktop);
-        if preview { capacity = capacity.min(if horizontal { 32 } else { 14 }); }
+        if preview {
+            capacity = capacity.min(if flyout { super::preview_plot::HISTORY_ROWS } else if horizontal { 32 } else { 14 });
+        }
         let axes = SpectrumAxes {
             width, capacity, channel: frame.channel, coupling: frame.coupling,
             scales: [frame.volts_per_div, frame.offset_volts, frame.seconds_per_div, frame.delay_seconds, spectrum.x_increment],
@@ -1148,8 +1152,9 @@ mod scroll_tests {
 
     #[test]
     fn flyout_connects_every_original_fft_bin_and_uploads_it_at_every_depth() {
-        for count in [8193, 16385] {
+        for count in [112, 8193, 16385] {
             let atlas = FlyoutAtlas::new(count);
+            assert_eq!(atlas.width, count.min(FLYOUT_ATLAS_WIDTH));
             let (vertices, indices) = flyout_strip(count);
             assert_eq!(vertices.len(), 4 * count);
             assert_eq!(indices.len(), 6 * (count - 1));
@@ -1159,8 +1164,8 @@ mod scroll_tests {
                 assert_eq!(&vertices[4 * bin..4 * bin + 8],
                     &[bin as f32, 0.0, bin as f32, 1.0, (bin + 1) as f32, 0.0, (bin + 1) as f32, 1.0]);
             }
-            for capacity in [24, 64] {
-                let stride = FLYOUT_ATLAS_WIDTH * atlas.rows_per_sweep;
+            for capacity in [super::super::preview_plot::HISTORY_ROWS, 24, 64] {
+                let stride = atlas.width * atlas.rows_per_sweep;
                 let mut texels = vec![f32::NAN; capacity * stride];
                 let mut input = vec![0.0; count];
                 for slot in 0..capacity {
@@ -1172,12 +1177,12 @@ mod scroll_tests {
                     for k in 0..count {
                         // Reproduce the shader's float UV addressing, including
                         // both sides of each physical row seam and Nyquist.
-                        let packed = k as f32 / FLYOUT_ATLAS_WIDTH as f32;
-                        let u = packed.fract() + 0.5 / FLYOUT_ATLAS_WIDTH as f32;
+                        let packed = k as f32 / atlas.width as f32;
+                        let u = packed.fract() + 0.5 / atlas.width as f32;
                         let height = (capacity * atlas.rows_per_sweep) as f32;
                         let first = ((slot * atlas.rows_per_sweep) as f32 + 0.5) / height;
                         let v = first + packed.floor() * (1.0 / height);
-                        let texel = (v * height) as usize * FLYOUT_ATLAS_WIDTH + (u * FLYOUT_ATLAS_WIDTH as f32) as usize;
+                        let texel = (v * height) as usize * atlas.width + (u * atlas.width as f32) as usize;
                         assert_eq!(texels[texel], if k == 0 { f32::NEG_INFINITY } else { (k + slot * count) as f32 });
                     }
                     assert!(texels[slot * stride + count..(slot + 1) * stride].iter().all(|v| v.is_nan()));

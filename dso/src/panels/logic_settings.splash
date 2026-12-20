@@ -1,0 +1,27 @@
+use mod.prelude.widgets.*
+use mod.widgets.*
+use mod.dso.instrument_styles.*
+use mod.dso.panel_styles.*
+
+mod.dso.panels.logic_settings = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 6
+    logic_inputs := Section{
+    ControlGroup{logic_status := Ink{width: Fill text: "Logic analyzer"} bus_open := Key{height: 44 text: "Bus decode"}}
+    logic_record := Caption{text: ""}
+    logic_pods := View{width: Fill height: Fit flow: Right spacing: 14
+        Section{
+            SectionTitle{text: "D0–D7"}
+            Choices{logic_d0 := Choice{text: "D0"} logic_d1 := Choice{text: "D1"} logic_d2 := Choice{text: "D2"} logic_d3 := Choice{text: "D3"}}
+            Choices{logic_d4 := Choice{text: "D4"} logic_d5 := Choice{text: "D5"} logic_d6 := Choice{text: "D6"} logic_d7 := Choice{text: "D7"}}
+            ControlGroup{logic_threshold1 := Ink{width: Fill text: "D0–D7"}
+                logic_p1_less := StepKey{text: "−"} logic_p1_more := StepKey{text: "+"}}
+        }
+        Section{
+            SectionTitle{text: "D8–D15"}
+            Choices{logic_d8 := Choice{text: "D8"} logic_d9 := Choice{text: "D9"} logic_d10 := Choice{text: "D10"} logic_d11 := Choice{text: "D11"}}
+            Choices{logic_d12 := Choice{text: "D12"} logic_d13 := Choice{text: "D13"} logic_d14 := Choice{text: "D14"} logic_d15 := Choice{text: "D15"}}
+            ControlGroup{logic_threshold2 := Ink{width: Fill text: "D8–D15"}
+                logic_p2_less := StepKey{text: "−"} logic_p2_more := StepKey{text: "+"}}
+        }
+    }
+    }
+}

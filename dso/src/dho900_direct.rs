@@ -68,7 +68,7 @@ impl FpgaLink {
     fn after_capture(rc: i64) -> (Option<Self>, Duration) {
         match rc {
             0 => (Some(Self::Live), Duration::from_millis(10)),
-            ATTACHING => (Some(Self::Initializing), Duration::from_millis(25)),
+            ATTACHING => (Some(Self::Initializing), super::WARMUP_INTERVAL),
             NO_FPGA => (Some(Self::Unavailable), Duration::from_millis(200)),
             _ => (None, Duration::from_millis(10)),
         }
@@ -77,7 +77,7 @@ impl FpgaLink {
     fn status(self) -> &'static str {
         match self {
             Self::Live => SOURCE,
-            Self::Initializing => "Initializing FPGA...",
+            Self::Initializing => super::WARMUP_STATUS,
             Self::Unavailable => "FPGA unavailable",
         }
     }
@@ -85,7 +85,7 @@ impl FpgaLink {
 
 struct FrameValues {
     channel: Channel,
-    timed_samples: Option<bool>,
+    synthetic_warmup: bool,
     samples: Vec<f32>,
     dc_volts: f64,
     mean_volts: f64,
@@ -353,7 +353,8 @@ impl DirectState {
         Frame {
             timing_cache: OnceLock::new(),
             phase_raw: None,
-            timed_samples: v.timed_samples,
+            synthetic_warmup: v.synthetic_warmup,
+            timed_samples: (!v.synthetic_warmup).then_some(true),
             sequence: self.seq,
             channel: v.channel,
             channel_enabled: self.enabled,
@@ -403,7 +404,7 @@ impl DirectState {
             }
             frames[i] = Some(self.make_frame(FrameValues {
                 channel: ch,
-                timed_samples: None,
+                synthetic_warmup: true,
                 samples: vec![0.0f32; BASELINE_POINTS],
                 dc_volts: f64::NAN,
                 mean_volts: f64::NAN,
@@ -655,7 +656,7 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
             };
             frames[i] = Some(state.make_frame(FrameValues {
                 channel: ch,
-                timed_samples: Some(true),
+                synthetic_warmup: false,
                 samples,
                 dc_volts,
                 mean_volts: mean,
@@ -732,6 +733,18 @@ mod tests {
         assert!(snap.frames[1..].iter().all(Option::is_none));
         let ch1 = snap.frame.as_deref().expect("the first UI frame draws CH1 at 0 V");
         assert!(std::ptr::eq(ch1, snap.frames[0].as_deref().unwrap()));
+        assert!(ch1.synthetic_warmup);
+        assert!(shared.spectra[0].get().is_none());
+        assert!(snap.acquired_frames().iter().all(Option::is_none));
+        assert!(ch1.timing().is_err());
+        let mut instrument = crate::Instrument::default();
+        instrument.start_statistics(Channel::Ch1);
+        instrument.accept_snapshot(snap.clone());
+        assert!(instrument.plot_frames()[0].is_some());
+        assert!(instrument.channel_frames()[0].is_none() && instrument.frame().is_none());
+        assert!(instrument.statistics[0].summary.is_none() && instrument.statistics[0].current.is_err());
+        assert!(instrument.meter_history[0].range(Instant::now()).is_none());
+        assert!(!instrument.record_history.toggle());
         assert_eq!((ch1.samples.len(), ch1.timed_samples, ch1.hardware_frames, ch1.sequence), (BASELINE_POINTS, None, 0, 1));
         assert!(ch1.samples.iter().all(|&v| v == 0.0));
         assert!([ch1.dc_volts, ch1.mean_volts, ch1.rms_volts, ch1.min_volts, ch1.max_volts].iter().all(|v| v.is_nan()));
@@ -767,7 +780,7 @@ mod tests {
         state.apply_control(Control::ForceTrigger);
 
         let wait = state.handle_non_live(&shared, ATTACHING, Instant::now());
-        assert_eq!(wait, Duration::from_millis(25));
+        assert_eq!(wait, Duration::from_millis(16));
         assert_eq!(state.link, FpgaLink::Initializing);
         assert!(state.cfg_dirty);
         assert!(state.single_armed);
@@ -784,6 +797,7 @@ mod tests {
         let ch1 = snap.frames[0].as_ref().expect("CH1 0V baseline frame");
         let ch2 = snap.frames[1].as_ref().expect("CH2 0V baseline frame");
         assert!(snap.frames[2].is_none() && snap.frames[3].is_none());
+        assert!(ch1.synthetic_warmup && ch2.synthetic_warmup);
         assert_eq!(ch1.samples.len(), BASELINE_POINTS);
         assert!(ch1.samples.iter().all(|&v| v == 0.0));
         assert!(ch2.samples.iter().all(|&v| v == 0.0));
@@ -792,11 +806,16 @@ mod tests {
         assert_eq!(ch1.timed_samples, None);
         assert_eq!(ch1.hardware_frames, 0);
         assert_eq!(ch1.trigger.unwrap().status, TriggerStatus::Waiting);
+        state.handle_non_live(&shared, ATTACHING, ch1.received_at + wait);
+        let next = shared.mailbox.lock().unwrap().latest.clone();
+        let next = next.frame.as_deref().unwrap();
+        assert!(next.synthetic_warmup);
+        assert_eq!((next.sequence, next.hardware_frames), (ch1.sequence + 1, 0));
 
         // Stop during Initializing publishes Stopped without emitting fake waveforms.
         state.apply_control(Control::Running(false));
         let wait = state.handle_non_live(&shared, ATTACHING, Instant::now());
-        assert_eq!(wait, Duration::from_millis(25));
+        assert_eq!(wait, Duration::from_millis(16));
         let snap = shared.mailbox.lock().unwrap().latest.clone();
         assert_eq!(snap.trigger.unwrap().status, TriggerStatus::Stopped);
         assert!(snap.frame.is_none());

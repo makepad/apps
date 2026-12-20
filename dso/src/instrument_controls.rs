@@ -153,11 +153,20 @@ impl Instrument {
         }
     }
 
-    pub(super) fn channel_frames(&self) -> [Option<Arc<Frame>>; 4] {
+    pub(super) fn channel_frames(&self) -> record_history::Frames {
+        let Some(s) = &self.snapshot else { return Default::default(); };
+        Self::fresh_frames(s, s.acquired_frames())
+    }
+
+    pub(super) fn plot_frames(&self) -> record_history::Frames {
+        let Some(s) = &self.snapshot else { return Default::default(); };
+        Self::fresh_frames(s, &s.frames)
+    }
+
+    fn fresh_frames(s: &Snapshot, frames: &record_history::Frames) -> record_history::Frames {
         std::array::from_fn(|i| {
-            let s = self.snapshot.as_ref()?;
             if s.channel_enabled.is_some_and(|mask| !mask[i]) { return None; }
-            s.frames[i].as_ref().filter(|f| f.received_at.elapsed() < Duration::from_secs(3)).cloned()
+            frames[i].as_ref().filter(|f| f.received_at.elapsed() < Duration::from_secs(3)).cloned()
         })
     }
 
@@ -283,22 +292,23 @@ impl Instrument {
     pub(super) fn accept_snapshot(&mut self, next: Arc<Snapshot>) {
         if !self.snapshot.as_ref().is_some_and(|previous| Arc::ptr_eq(previous, &next)) {
             let session = self.capture.as_ref().and_then(Capture::session_started);
+            let frames = next.acquired_frames();
             if self.raw.histogram.accumulating {
                 let record = self.raw.source
-                    .and_then(|ch| next.frames[ch.index()].as_deref())
+                    .and_then(|ch| frames[ch.index()].as_deref())
                     .and_then(raw_record::Record::capture);
                 if let Some(record) = record {
                     self.dirty |= self.raw.histogram.observe(&record, session);
                 }
             }
             if let Some(rule) = &self.raw.test.rule {
-                let f = next.frames[rule.base().channel.index()].as_deref();
+                let f = frames[rule.base().channel.index()].as_deref();
                 self.dirty |= self.raw.test.observe(f, session);
             }
             self.record_history.observe(&next, session);
             for ch in CHANNELS {
                 let i = ch.index();
-                let frame = next.frames[i].as_deref().filter(|_| next.channel_enabled.is_none_or(|on| on[i]));
+                let frame = frames[i].as_deref().filter(|_| next.channel_enabled.is_none_or(|on| on[i]));
                 self.meter_history[i].observe(frame);
                 self.statistics[i].observe(frame, next.setup.options[i], session);
             }
@@ -436,7 +446,7 @@ impl Instrument {
     }
 
     pub(super) fn frame(&self) -> Option<Arc<Frame>> {
-        self.snapshot.as_ref()?.frames[self.active_channel()?.index()].as_ref()
+        self.snapshot.as_ref()?.acquired_frames()[self.active_channel()?.index()].as_ref()
             .filter(|f| f.received_at.elapsed() < Duration::from_secs(3)).cloned()
     }
 
@@ -454,6 +464,7 @@ impl Instrument {
     }
 
     pub(super) fn spectrum_for(&self, frame: &Frame) -> Option<Arc<spectrum::Spectrum>> {
+        if frame.synthetic_warmup { return None; }
         self.capture.as_ref()?.spectrum_for(frame.channel).latest_for(frame)
     }
 

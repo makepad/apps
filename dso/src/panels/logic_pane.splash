@@ -1,0 +1,8 @@
+use mod.prelude.widgets.*
+use mod.widgets.*
+use mod.dso.instrument_styles.*
+use mod.dso.panel_styles.*
+
+mod.dso.panels.logic_pane = View{visible: false width: Fill height: Fill{weight: 1}
+    logic_plot := LogicPlot{}
+}

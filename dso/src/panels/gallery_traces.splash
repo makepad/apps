@@ -1,0 +1,9 @@
+use mod.prelude.widgets.*
+use mod.widgets.*
+use mod.dso.tiles.*
+
+mod.dso.panels.gallery_traces = GalleryRow{
+    Tile{PreviewBox{preview_trace := DsoPreview{width: Fill height: Fill preview_kind: 1}} mode_trace := PresetKey{text: "Trace"}}
+    Tile{PreviewBox{preview_phosphor := DsoPreview{width: Fill height: Fill preview_kind: 2}} glow_toggle := PresetKey{text: "Phosphor"}}
+    Tile{PreviewBox{preview_waterfall := DsoPreview{width: Fill height: Fill preview_kind: 3}} mode_waterfall := PresetKey{text: "Waterfall"}}
+}

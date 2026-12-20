@@ -17,8 +17,7 @@ pub(super) struct PhosphorHistory {
     pub(super) observations: u32,
     clock: crate::persistence::Clock,
     pub(super) epoch: u64,
-    // Only an observed, distinct hardware acquisition can deposit a new stamp.
-    hardware_id: Option<u64>,
+    record: Option<WaveformRecord>,
     latest_stamp: f32,
     row_stamps: Vec<f32>,
     latest_rows: std::ops::Range<usize>,
@@ -34,14 +33,14 @@ impl PhosphorHistory {
             width, height, data: Some(vec![0; width * height]), updated: TextureUpdated::Full,
         }));
         Self {
-            calibration, texture, counts, dot_radius, sample_source, observations: 0, clock: crate::persistence::Clock::new(origin), epoch, hardware_id: None, latest_stamp: 0.0,
+            calibration, texture, counts, dot_radius, sample_source, observations: 0, clock: crate::persistence::Clock::new(origin), epoch, record: None, latest_stamp: 0.0,
             row_stamps: vec![0.0; height], latest_rows: 0..0,
         }
     }
 
     fn deposit(&mut self, cx: &mut Cx, plot: Rect, frame: &Frame) {
-        if self.hardware_id == Some(frame.hardware_frames) { return; }
-        self.hardware_id = Some(frame.hardware_frames);
+        if self.record == Some(frame.waveform_record()) { return; }
+        self.record = Some(frame.waveform_record());
         // The frozen clock can give distinct stopped acquisitions the same time.
         // Preserve their order so the shader can distinguish the latest stroke.
         let stamp = self.clock.stamp(frame.received_at).max(self.latest_stamp.next_up());
@@ -158,11 +157,12 @@ impl DsoPlot {
     pub(super) fn phosphor_layer(&mut self, cx: &mut Cx2d, plot: Rect, frame: &Frame, pixel: f64, mode: crate::persistence::Persistence) -> FrontStroke {
         let i = usize::from(frame.channel.number() - 1);
         let (ink, tail) = self.waveform_colors(frame.channel);
-        let graded = self.appearance.color_grade;
+        // Warm-up can illuminate the trace, but never counts as an ADC hit.
+        let graded = self.appearance.color_grade && !frame.synthetic_warmup;
         // At native Rigol size and on Retina, a two-point cell makes individual
         // probabilities readable. Count and display the same calibrated cells.
         let pixel = if graded { pixel.max(2.0) } else { pixel };
-        let sampled = graded || self.appearance.sample_dots;
+        let sampled = graded || self.appearance.sample_dots && !frame.synthetic_warmup;
         let radius = if sampled && !graded { (self.line_weight() * 0.5 / pixel).floor() as usize } else { 0 };
         let minimum = mode == crate::persistence::Persistence::Minimum;
         if minimum && !sampled {
@@ -184,8 +184,8 @@ impl DsoPlot {
         let height = calibration.rows;
         let reset = self.phosphor[i].as_ref().is_none_or(|h| h.calibration != calibration || h.epoch != self.appearance.phosphor_epoch
             || h.sample_source != source || h.dot_radius != radius || h.counts.is_some() != graded
-            || (h.observations == u32::MAX && h.hardware_id != Some(frame.hardware_frames))
-            || h.hardware_id.is_some_and(|id| frame.hardware_frames < id));
+            || (h.observations == u32::MAX && h.record != Some(frame.waveform_record()))
+            || h.record.is_some_and(|id| frame.waveform_record() < id));
         if reset { self.phosphor[i] = Some(PhosphorHistory::new(cx, calibration, frame.received_at, self.appearance.phosphor_epoch, source, graded, radius)); }
         let history = self.phosphor[i].as_mut().unwrap();
         let browsing = self.history_record.is_some();

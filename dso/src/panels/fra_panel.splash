@@ -1,0 +1,13 @@
+use mod.prelude.widgets.*
+use mod.widgets.*
+use mod.dso.instrument_styles.*
+use mod.dso.panel_styles.*
+
+mod.dso.panels.fra_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 5
+    Choices{fra_back := Choice{text: "‹   System"} fra_capture := Choice{text: "Capture tone"}}
+    Choices{fra_input := Choice{text: "Excitation"} fra_output := Choice{text: "Response"}}
+    fra_record := Caption{width: Fill text: "No captured points"}
+    ControlGroup{fra_frequency := Value{width: Fill text: "— Hz"} fra_gain := Value{width: Fill text: "— dB"} fra_phase := Value{text: "—°"}}
+    Choices{fra_prev := StepKey{text: "‹"} fra_next := StepKey{text: "›"} fra_export := Choice{text: "Save curve CSV"} fra_clear := Choice{text: "Clear curve"}}
+    fra_status := Caption{width: Fill text: ""}
+}

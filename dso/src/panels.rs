@@ -89,22 +89,26 @@ impl Panel {
     }
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Debug)]
+#[derive(Default, Clone, PartialEq, Debug)]
 pub(super) enum PanelPrewarmStep {
     #[default]
     Styles,
     Evaluate(usize),
     Mount(usize),
+    Theme(usize, Option<WidgetRef>),
     Bind,
     Shader(usize),
     Text(usize),
     Preview(usize),
-    Glyphs(usize),
+    Glyphs { font: usize, chunk: usize },
     Done,
 }
 
-const IDLE_SLICE: Duration = Duration::from_micros(2500);
-const SHADER_SLICE: Duration = Duration::from_millis(2);
+const IDLE_SLICE: Duration = Duration::from_millis(4);
+
+fn has_idle_slice(interval: f64, elapsed: Duration, prelink_ready: bool) -> bool {
+    prelink_ready && interval > 0.0 && interval <= 0.018 && elapsed + IDLE_SLICE <= Duration::from_micros(16_600)
+}
 
 impl App {
     // User Splash can refer to any instrument widget, including those absent
@@ -113,25 +117,28 @@ impl App {
         for panel in SHELL.iter().chain(&WORKSPACES).chain(&PAGES) { panel.register(vm); }
     }
 
-    fn mount(&mut self, cx: &mut Cx, panel: Panel) {
+    fn attach_panel(&self, cx: &mut Cx, panel: Panel) -> Option<WidgetRef> {
         let host = if panel.parent.is_empty() { self.panel.clone() } else { self.panel.widget(cx, panel.parent) };
-        let Some(mut view) = host.borrow_mut::<View>() else { return; };
+        let mut view = host.borrow_mut::<View>()?;
         let slot = if let Some(slot) = panel.slot {
-            let Some(index) = view.children.iter().position(|(id, _)| *id == slot) else { return; };
-            Some(index)
+            Some(view.children.iter().position(|(id, _)| *id == slot)?)
         } else {
-            if view.children.iter().any(|(id, _)| *id == panel.name) { return; }
+            if view.children.iter().any(|(id, _)| *id == panel.name) { return None; }
             None
         };
         let widget = cx.with_vm(|vm| {
             let value = panel.register(vm);
             WidgetRef::script_from_value(vm, value)
         });
-        if widget.is_empty() { error!("DSO missing panel: {:?}", panel.name); return; }
+        if widget.is_empty() { error!("DSO missing panel: {:?}", panel.name); return None; }
         let child = (panel.name, widget.clone());
         if let Some(index) = slot { view.children[index] = child; } else { view.children.push(child); }
         cx.widget_tree_mark_dirty(view.widget_uid());
-        drop(view);
+        Some(widget)
+    }
+
+    fn mount(&mut self, cx: &mut Cx, panel: Panel) {
+        let Some(widget) = self.attach_panel(cx, panel) else { return; };
         Self::apply_theme(cx, &widget);
         if panel.name == LOGIC.name {
             self.has_logic_pane = true;
@@ -184,7 +191,7 @@ impl App {
         let s = cx.get_global::<Instrument>();
         if s.focus { return; }
         use PanelPrewarmStep::*;
-        while matches!(self.panel_prewarm, Styles | Evaluate(_) | Mount(_) | Bind) {
+        while matches!(self.panel_prewarm, Styles | Evaluate(_) | Mount(_) | Theme(..) | Bind) {
             self.prewarm_step(cx);
         }
         let s = cx.get_global::<Instrument>();
@@ -218,31 +225,21 @@ impl App {
     pub(super) fn prewarm_settings(&mut self, cx: &mut Cx, frame: u64, time: f64, tick_start: Instant) {
         use PanelPrewarmStep::*;
         if self.panel_prewarm == Done || self.custom_layout { return; }
-        let previous = self.last_panel_frame.replace(time);
+        let Some(last) = self.last_panel_frame.replace(time) else { return; };
+        if frame < 10 || !has_idle_slice(time - last, tick_start.elapsed(), makepad_platform::runtime_early_prelink_ready()) { return; }
         let state = cx.get_global::<Instrument>();
-        if frame < 10 || !previous.is_some_and(|last| (0.0..=0.018).contains(&(time - last)))
-            || !state.focus || state.raw.source.is_some() || self.settings_motion.amount > 0.0 { return; }
-        let start = Instant::now();
-        let frame_budget = Duration::from_micros(16_600);
-        if tick_start.elapsed() + IDLE_SLICE > frame_budget { return; }
-        // VM evaluation, widget construction and shader compilation cannot
-        // yield mid-call. Only batch a second shader after a cheap cache hit.
-        let is_shader = |step| matches!(step, Shader(_) | Text(_) | Preview(_));
-        let step = self.panel_prewarm;
+        if !state.focus || state.raw.source.is_some() || self.settings_motion.amount > 0.0 { return; }
         self.prewarm_step(cx);
-        if is_shader(step) && is_shader(self.panel_prewarm)
-            && start.elapsed() + SHADER_SLICE <= IDLE_SLICE && tick_start.elapsed() + SHADER_SLICE <= frame_budget {
-            self.prewarm_step(cx);
-        }
     }
 
     fn prewarm_step(&mut self, cx: &mut Cx) {
         use PanelPrewarmStep::*;
-        self.panel_prewarm = match self.panel_prewarm {
+        self.panel_prewarm = match std::mem::take(&mut self.panel_prewarm) {
             Styles => { cx.with_vm(styles); Evaluate(0) }
             Evaluate(i) => { cx.with_vm(|vm| SHELL[i].register(vm)); Mount(i) }
-            Mount(i) => {
-                self.mount(cx, SHELL[i]);
+            Mount(i) => Theme(i, self.attach_panel(cx, SHELL[i])),
+            Theme(i, widget) => {
+                if let Some(widget) = widget { Self::apply_theme(cx, &widget); }
                 if i + 1 == SHELL.len() { Bind } else { Evaluate(i + 1) }
             }
             Bind => { self.bind_panels(cx); Shader(0) }
@@ -282,17 +279,19 @@ impl App {
             Preview(i) => {
                 if self.preview_layer.borrow_mut::<plot::DsoPreviewLayer>().is_some_and(|mut layer| layer.prewarm_shader(cx, i)) {
                     Preview(i+1)
-                } else { Glyphs(0) }
+                } else { Glyphs { font: 0, chunk: 0 } }
             }
-            Glyphs(i) => {
-                self.prewarm_font(cx, i);
-                if i + 1 < FONT_SIZES.len() * FONT_FACES.len() { Glyphs(i+1) } else { Done }
+            Glyphs { font, chunk } => {
+                self.prewarm_font(cx, font, chunk);
+                if chunk + 1 < GLYPH_CHUNKS.len() { Glyphs { font, chunk: chunk + 1 } }
+                else if font + 1 < FONT_SIZES.len() * FONT_FACES.len() { Glyphs { font: font + 1, chunk: 0 } }
+                else { Done }
             }
             Done => Done,
         };
     }
 
-    fn prewarm_font(&self, cx: &mut Cx, index: usize) {
+    fn prewarm_font(&self, cx: &mut Cx, index: usize, chunk: usize) {
         use makepad_widgets::makepad_draw::text::{fonts::Fonts, layouter::{BorrowedLayoutParams, Style}};
         use std::{cell::RefCell, rc::Rc};
         let widget = self.panel.widget(cx, FONT_FACES[index / FONT_SIZES.len()]);
@@ -301,11 +300,11 @@ impl App {
         let draw = if let Some(label) = label.as_ref() { &label.draw_text }
             else if let Some(button) = button.as_ref() { &button.draw_text } else { return; };
         let dpi = cx.get_dpi_factor_of(&self.panel.area()) as f32;
-        draw.text_style.ensure_fonts_loaded(cx);
+        if chunk == 0 { draw.text_style.ensure_fonts_loaded(cx); }
         let Some(fonts) = cx.get_global_ref::<Rc<RefCell<Fonts>>>() else { return; };
         let mut fonts = fonts.borrow_mut();
         let run = fonts.get_or_layout(BorrowedLayoutParams {
-            text: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~−↑↓›‹·",
+            text: GLYPH_CHUNKS[chunk],
             style: Style { font_family_id: draw.text_style.font_family_id(),
                 font_size_in_pts: FONT_SIZES[index % FONT_SIZES.len()], color: None },
             options: Default::default(),
@@ -325,6 +324,30 @@ const SHADERS: &[&[LiveId]] = &[
 ];
 const FONT_FACES: &[&[LiveId]] = &[ids!(channel_input_open), ids!(tab_ch1), ids!(time_div)];
 const FONT_SIZES: &[f32] = &[10., 11., 12., 13., 14., 15., 16., 18., 22.];
+const GLYPH_CHUNKS: &[&str] = &[
+    "ABCDEFGHIJKLM", "NOPQRSTUVWXYZ", "abcdefghijklm", "nopqrstuvwxyz",
+    "0123456789 !\"", "#$%&'()*+,-.", "/:;<=>?@[\\]^", "_`{|}~−↑↓›‹·",
+];
+
+#[test]
+fn idle_prewarm_needs_prelink_and_four_free_milliseconds() {
+    let tick = Duration::from_micros(12_600);
+    assert!(!has_idle_slice(0.016, tick, false));
+    assert!(has_idle_slice(0.016, tick, true));
+    assert!(!has_idle_slice(0.016, tick + Duration::from_micros(1), true));
+    assert!(!has_idle_slice(0.0, tick, true));
+    assert!(!has_idle_slice(0.020, tick, true));
+}
+
+#[test]
+fn glyph_chunks_cover_printable_ascii_and_symbols_once() {
+    for text in GLYPH_CHUNKS { assert!((12..=16).contains(&text.chars().count())); }
+    let mut chars: Vec<_> = GLYPH_CHUNKS.concat().chars().collect();
+    chars.sort_unstable();
+    let mut expected: Vec<_> = (' '..='~').chain("−↑↓›‹·".chars()).collect();
+    expected.sort_unstable();
+    assert_eq!(chars, expected);
+}
 
 #[test]
 fn deferred_panels_follow_the_current_layout() {
@@ -369,18 +392,29 @@ fn deferred_panels_follow_the_current_layout() {
     assert_eq!(app.panel_prewarm, PanelPrewarmStep::Styles);
     app.prewarm_settings(&mut cx, 11, 0.316, Instant::now() - Duration::from_millis(16));
     assert_eq!(app.panel_prewarm, PanelPrewarmStep::Styles);
-    for frame in 12..100 {
-        let before = app.panel_prewarm;
+    let glyph_steps = FONT_FACES.len() * FONT_SIZES.len() * GLYPH_CHUNKS.len();
+    let mut glyphs = 0;
+    for frame in 12..100 + glyph_steps as u64 {
+        let before = app.panel_prewarm.clone();
         app.prewarm_settings(&mut cx, frame, 0.316 + (frame - 11) as f64 / 60., Instant::now());
+        use PanelPrewarmStep::*;
         match before {
-            PanelPrewarmStep::Evaluate(i) => assert_eq!(app.panel_prewarm, PanelPrewarmStep::Mount(i)),
-            PanelPrewarmStep::Shader(i) => if let PanelPrewarmStep::Shader(j) = app.panel_prewarm {
-                assert!((1..=2).contains(&(j-i)));
+            Styles => assert_eq!(app.panel_prewarm, Evaluate(0)),
+            Evaluate(i) => assert_eq!(app.panel_prewarm, Mount(i)),
+            Mount(i) => assert!(matches!(app.panel_prewarm, Theme(j, Some(_)) if j == i)),
+            Theme(i, _) => assert_eq!(app.panel_prewarm, if i+1 == SHELL.len() { Bind } else { Evaluate(i+1) }),
+            Bind => assert_eq!(app.panel_prewarm, Shader(0)),
+            Shader(i) => assert_eq!(app.panel_prewarm, if i+1 == SHADERS.len() { Text(0) } else { Shader(i+1) }),
+            Text(i) => assert_eq!(app.panel_prewarm, if i+1 == FONT_FACES.len() { Preview(0) } else { Text(i+1) }),
+            Preview(i) => assert!(app.panel_prewarm == Preview(i+1) || app.panel_prewarm == Glyphs { font: 0, chunk: 0 }),
+            Glyphs { font, chunk } => {
+                assert_eq!((font, chunk), (glyphs / GLYPH_CHUNKS.len(), glyphs % GLYPH_CHUNKS.len()));
+                glyphs += 1;
             }
-            PanelPrewarmStep::Done => break,
-            _ => {}
+            Done => break,
         }
     }
+    assert_eq!(glyphs, glyph_steps);
     assert_eq!(app.panel_prewarm, PanelPrewarmStep::Done);
     assert_eq!(makepad_platform::shader_error::take(), None, "settings prewarm failed");
     assert!(app.has_settings_modal && app.has_channel_tabs && !app.has_logic_pane);
@@ -425,6 +459,7 @@ fn deferred_panels_follow_the_current_layout() {
     for frame in 9..=12 {
         app.prewarm_settings(&mut cx, frame, frame as f64 / 60., Instant::now());
     }
+    assert!(matches!(app.panel_prewarm, PanelPrewarmStep::Theme(0, Some(_))));
     let partial = app.panel.widget(&cx, ids!(settings_modal));
     assert!(!partial.is_empty());
     absent(&cx, &app, SHELL[1]);

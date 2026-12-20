@@ -1,5 +1,6 @@
 //! Standalone Mail. Gmail by default; `--apple-mail` (or `--mail-root <DIR>`)
 //! opens a folder of Apple Mail read-only, and `--demo` the demo mailbox.
+//! `--inbox-demo` uses two disposable, offline accounts. Add `--dark` for dark appearance.
 //! `--ai-demo` shows the AI virtual mailboxes with a sample one, offline: no
 //! account, no Google, its files in a scratch folder of the run.
 //!
@@ -12,6 +13,7 @@ use makepad_app_mail::{
     ai,
     bookkeeping::BookkeepingAction,
     bookkeeping_window::BookkeepingView,
+    caption_bar::MailCaptionAction,
     mailbox_view::{MailboxView, MailboxViewAction},
     source::LocalConfig,
     view::MailView,
@@ -20,7 +22,7 @@ use makepad_strict_json::Value;
 use makepad_widgets::*;
 
 // The spreadsheet of an AI virtual mailbox draws its cells in the code font.
-app_main!(App, font_assets: ["makepad_widgets/resources/jetbrains_mono_variable.ttf"]);
+app_main!(App, font_assets: ["makepad_widgets/resources/jetbrains_mono_variable.ttf", MATH_VIEW_FONT_ASSET]);
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -31,11 +33,22 @@ script_mod! {
             main_window := Window{
                 window.title: "Mail"
                 window.inner_size: vec2(1360, 860)
+                window.caption_bar_height_override: 44.0
+                caption_bar +: {
+                    caption_label +: {
+                        flow: Right align: Align{x: 0.5 y: 0.5} spacing: 0 padding: 0
+                        label +: {visible: false}
+                        caption_icon +: {visible: false width: 0 height: 0 margin: 0}
+                        caption_window_gap := View{width: 80 height: 28 visible: false}
+                        mail_caption := MailCaptionBar{visible: false}
+                    }
+                }
                 pass +: { clear_color: theme.color_bg_app }
                 body +: {
                     padding: 0 margin: 0 spacing: 0 flow: Overlay
                     mail := MailView{}
                     mailbox_view := MailboxView{visible: false}
+                    tips := TipLayer{}
                 }
             }
             // The books of the mailbox. Not made until asked for.
@@ -195,9 +208,19 @@ impl MatchEvent for App {
             // Resolve the initial, hidden child before the indexed tree has been drawn.
             let mailbox = self.ui.child_by_path(ids!(mailbox_view));
             if let Some(mut view) = mailbox.borrow_mut::<MailboxView>() {
+                view.attach_caption(cx, self.ui.child_by_path(ids!(main_window.caption_bar.caption_label.mail_caption)));
                 // Apple Mail is an explicit choice: its folder needs Full
                 // Disk Access, which a default start never asks for.
-                if has("--ai-demo") {
+                if has("--inbox-demo") {
+                    let dir = std::env::temp_dir().join(format!("makepad-mail-inbox-demo-{}", std::process::id()));
+                    if let Err(error) = std::fs::create_dir(&dir) {
+                        error!("mail: could not create a fresh sample directory ({error})");
+                        cx.quit();
+                        return;
+                    }
+                    view.configure_inbox_demo(dir);
+                    log!("mail: sample inbox, offline");
+                } else if has("--ai-demo") {
                     let dir = std::env::temp_dir().join(format!("makepad-mail-ai-demo-{}", std::process::id()));
                     view.configure_ai_demo(dir);
                     log!("mail: AI virtual mailboxes, sample data, offline");
@@ -229,6 +252,13 @@ impl MatchEvent for App {
             // Private mailbox contents are not registered with the demo AI bus.
             return;
         }
+        // The standalone demo keeps the stock title centred. Only the
+        // mailbox's left-aligned buttons need room beside the traffic lights.
+        let caption = self.ui.child_by_path(ids!(main_window.caption_bar.caption_label));
+        if let Some(mut gap) = caption.child_by_path(ids!(caption_window_gap)).borrow_mut::<View>() {
+            gap.walk.width = Size::Fixed(0.0);
+        }
+        caption.child_by_path(ids!(label)).set_visible(cx, true);
         self.ai_port = AiServicePort::open(cx, ai::manifest());
         if let Some(mut view) = self.ui.widget(cx, ids!(mail)).borrow_mut::<MailView>() {
             view.set_storage(cx.storage("mail"));
@@ -240,6 +270,12 @@ impl MatchEvent for App {
             return;
         }
         let mailbox = self.ui.child_by_path(ids!(mailbox_view));
+        let caption = self.ui.child_by_path(ids!(main_window.caption_bar.caption_label.mail_caption));
+        for action in actions.filter_widget_actions_cast::<MailCaptionAction>(caption.widget_uid()) {
+            if let Some(mut view) = mailbox.borrow_mut::<MailboxView>() {
+                view.caption_action(cx, action);
+            }
+        }
         let bookkeeping = self.ui.child_by_path(ids!(bookkeeping));
         for action in actions.filter_widget_actions_cast::<MailboxViewAction>(mailbox.widget_uid()) {
             match action {
@@ -286,7 +322,11 @@ impl AppMain for App {
     fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
         #[cfg(target_os = "macos")]
         {
-            let dark = native_mail_dark_appearance();
+            let dark = if std::env::args().any(|arg| arg == "--inbox-demo") && std::env::args().any(|arg| arg == "--dark") {
+                true
+            } else {
+                native_mail_dark_appearance()
+            };
             if desktop_style::install_default(vm, |_| {
                 desktop_style::StyleSheet::load(desktop_style::DesktopStyle::Macos.sheet(dark))
             }) {

@@ -702,9 +702,12 @@ impl AccountsConfig {
     }
     /// Add or replace `account` and make it the active one.
     pub fn upsert_active(&mut self, account: SavedAccount) {
-        self.accounts.retain(|saved| !saved.email.eq_ignore_ascii_case(&account.email));
         self.active_account = Some(account.email.clone());
-        self.accounts.push(account);
+        if let Some(saved) = self.accounts.iter_mut().find(|saved| saved.email.eq_ignore_ascii_case(&account.email)) {
+            *saved = account;
+        } else {
+            self.accounts.push(account);
+        }
     }
     pub fn remove(&mut self, email: &str) {
         self.accounts.retain(|saved| !saved.email.eq_ignore_ascii_case(email));
@@ -770,6 +773,16 @@ impl AccountConfigStore {
         let _guard = self.writes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.publish(config, None)
     }
+    pub(crate) fn set_primary(&self, account: &SavedAccount) -> Result<AccountsConfig, String> {
+        let _guard = self.writes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut current = self.load()?;
+        if !current.accounts.contains(account) {
+            return Err("The account changed. Select it again in Mail Settings.".into());
+        }
+        current.active_account = Some(account.email.clone());
+        self.publish(&current, None)?;
+        Ok(current)
+    }
     fn publish(&self, config: &AccountsConfig, cancel: Option<&CancelToken>) -> Result<(), String> {
         let json = obj(vec![
             ("version", Value::Int(1)),
@@ -779,6 +792,9 @@ impl AccountConfigStore {
         .to_json();
         private_dir(self.path.parent().ok_or("Invalid account list path")?)?;
         write_unless_cancelled(&self.path, json.as_bytes(), cancel)
+    }
+    pub(crate) fn mail_dir(&self) -> &std::path::Path {
+        self.path.parent().unwrap_or(std::path::Path::new("."))
     }
     /// The search cache of one account, beside the account list.
     pub fn cache_path_for(&self, email: &str) -> PathBuf {
@@ -1148,6 +1164,26 @@ mod tests {
         fn delete(&self, key: &str) -> Result<(), CredentialError> {
             self.inner.delete(key)
         }
+    }
+
+    #[test]
+    fn changing_primary_keeps_order_and_checks_the_account_generation() {
+        let dir = TempDir::new("primary");
+        let store = AccountConfigStore::new(dir.path().join("accounts.json"));
+        let mut config = AccountsConfig::default();
+        let first = account("one@example.test");
+        let second = account("two@example.test");
+        config.upsert_active(first.clone());
+        config.upsert_active(second.clone());
+        store.save(&config).unwrap();
+        let mut latest = store.set_primary(&first).unwrap();
+        assert_eq!(latest.active(), Some(&first));
+        assert_eq!(store.load().unwrap(), latest);
+        let updated = SavedAccount { transport: Transport::GmailSmtpImap, ..first.clone() };
+        latest.upsert_active(updated.clone());
+        store.save(&latest).unwrap();
+        assert!(store.set_primary(&first).is_err());
+        assert_eq!(store.load().unwrap().accounts, vec![updated, second]);
     }
 
     #[test]

@@ -116,6 +116,7 @@ pub struct LabelDelta {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MailMutation {
     Archive,
+    Junk,
     Trash,
     SetUnread(bool),
     SetStarred(bool),
@@ -126,6 +127,7 @@ impl MailMutation {
     pub fn label_ids(self) -> (&'static [&'static str], &'static [&'static str]) {
         match self {
             MailMutation::Archive => (&[], &["INBOX"]),
+            MailMutation::Junk => (&["SPAM"], &["INBOX"]),
             MailMutation::Trash => (&["TRASH"], &["INBOX"]),
             MailMutation::SetUnread(true) => (&["UNREAD"], &[]),
             MailMutation::SetUnread(false) => (&[], &["UNREAD"]),

@@ -187,6 +187,18 @@ pub fn save_code(shown: bool, width: Option<f64>) {
     }
 }
 
+/// The AI dock panel's remembered width when split on the right.
+pub fn load_ai_width() -> Option<f64> {
+    load("ai_width").and_then(|w| w.trim().parse::<f64>().ok()).filter(|w| w.is_finite() && *w >= 220.0)
+}
+
+/// Remember the AI dock panel's width when closed from a right horizontal split.
+pub fn save_ai_width(width: f64) {
+    if width.is_finite() && width >= 220.0 {
+        save("ai_width", &format!("{width:.0}"));
+    }
+}
+
 /// Normal shows the printed surface (the layer lines).
 pub fn load_surface() -> bool {
     load("surface").as_deref() == Some("1")
@@ -494,7 +506,8 @@ mod tests {
         assert_eq!(state.ui.nav, NavScheme::Fab);
         assert!(!state.ui.invert_wheel);
         assert_eq!(state.ui.part_side_w, PART_SIDE_W);
-        assert!(state.ui.code_shown(), "workspace construction ignores the saved code split");
+        assert!(!state.ui.code_shown(), "default Design opens without Code split");
+        assert!(state.ui.workspaces.current().tree.showing(crate::ui::editors::Editor::Plates).is_some(), "default Design opens with Project browser");
         assert_eq!(state.view.look, default_look());
         assert!(!state.view.camera(pane).ortho);
         assert_eq!(state.model_sources, Default::default());
@@ -511,7 +524,8 @@ mod tests {
         assert_eq!(state.ui.modelling, Modelling::Exact, "startup restores the saved Exact preference");
         assert!(state.ui.invert_wheel);
         assert_eq!(state.ui.part_side_w, 420.0);
-        assert!(!state.ui.code_shown(), "Design restores the saved code split");
+        assert!(!state.ui.code_shown(), "Design restores without Code split");
+        assert_eq!(load_code(), (false, Some(520.0)), "saved code toggle width still loads");
         assert_eq!(state.view.look, PartLook::Mesh);
         assert_eq!(state.ui.workspaces.rev, 1);
         assert_eq!(state.ui.workspaces.instance_rev, 1);

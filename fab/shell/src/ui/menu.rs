@@ -38,6 +38,16 @@ use std::ops::Range;
 const ROW_H: f64 = 24.0;
 const SEP_H: f64 = 9.0;
 const HEADING_H: f64 = 22.0;
+/// Foldable `PropSection`-style accordion header height and spacing.
+const SECTION_H: f64 = 26.0;
+const SECTION_GAP: f64 = 4.0;
+const SECTION_BODY_TOP: f64 = 3.0;
+const SECTION_BODY_BOTTOM: f64 = 4.0;
+const SECTION_LEFT_PAD: f64 = 22.0;
+const SECTION_ROW_INDENT: f64 = 18.0;
+const SECTION_MIN_W: f64 = 196.0;
+/// How long an accordion section takes to fold or unfold (s).
+const FOLD_ANIM: f64 = 0.16;
 const COLUMN_GAP: f64 = 12.0;
 /// Between a wrapped band of columns and the band above it.
 const BAND_GAP: f64 = 8.0;
@@ -109,7 +119,27 @@ pub(crate) fn label_offsets(items: &[MenuItem], tag_w: f64) -> Vec<f64> {
             }
         }).collect();
     }
+    let has_sections = items.iter().any(|it| it.section.is_some());
     let mut offsets = vec![LEFT_PAD; items.len()];
+    if has_sections {
+        for (i, it) in items.iter().enumerate() {
+            if it.section.is_some() {
+                offsets[i] = SECTION_LEFT_PAD;
+            } else if !it.separator && !it.heading {
+                offsets[i] = SECTION_ROW_INDENT;
+            }
+        }
+        let mut start = 0;
+        for group in items.split(|it| it.separator || it.section.is_some()) {
+            if group.iter().any(|it| it.icon != MenuIcon::None) {
+                for j in start..start + group.len() {
+                    offsets[j] = MARK_COL;
+                }
+            }
+            start += group.len() + 1;
+        }
+        return offsets;
+    }
     let mut start = 0;
     for group in items.split(|it| it.separator) {
         if group.iter().any(|it| it.icon != MenuIcon::None) {
@@ -128,6 +158,7 @@ pub(crate) struct RowInk<'a> {
     pub side: &'a mut DrawText,
     pub label_on: Vec4f,
     pub label_hot: Vec4f,
+    pub label_active: Vec4f,
     pub side_on: Vec4f,
     pub disabled: Vec4f,
 }
@@ -158,6 +189,10 @@ impl RowInk<'_> {
     pub fn need(&self, cx: &mut Cx2d, items: &[MenuItem], lefts: &[f64]) -> f64 {
         let mut need: f64 = 0.0;
         for (i, item) in items.iter().enumerate().filter(|(_, it)| !it.separator) {
+            if item.section.is_some() {
+                need = need.max(SECTION_LEFT_PAD + self.width(cx, false, &item.label) + 18.0 + RIGHT_PAD);
+                continue;
+            }
             if item.heading {
                 need = need.max(LEFT_PAD + self.width(cx, true, &item.label) + RIGHT_PAD);
                 continue;
@@ -173,6 +208,8 @@ impl RowInk<'_> {
     /// Paint one visible row per draw, including its current, hover and press fills.
     pub fn paint(&mut self, cx: &mut Cx2d, r: Rect, items: &[MenuItem], i: usize, tag_w: f64, left: f64, hover: f32, down: bool) {
         let item = &items[i];
+        self.row.section = 0.0;
+        self.row.opened = 0.0;
         self.row.current = if item.current { 1.0 } else { 0.0 };
         self.row.hover = hover;
         self.row.down = if down && item.enabled { 1.0 } else { 0.0 };
@@ -194,6 +231,8 @@ impl RowInk<'_> {
         self.row.draw_abs(cx, r);
         self.label.color = if !item.enabled {
             self.disabled
+        } else if item.current {
+            self.label_active
         } else if hover > 0.5 {
             self.label_hot
         } else {
@@ -212,7 +251,13 @@ impl RowInk<'_> {
         self.label.draw_walk(cx, Walk::abs_rect(Rect { pos: dvec2(r.pos.x + left, label_y), size: dvec2(text_w, r.size.y - (label_y - r.pos.y) * 2.0) }), Align { x: 0.0, y: 0.5 }, &item.label);
         if !side.is_empty() {
             // Dimmer than the label, and dimmer still on a disabled row.
-            self.side.color = if item.enabled { self.side_on } else { self.disabled };
+            self.side.color = if !item.enabled {
+                self.disabled
+            } else if item.current {
+                self.label_active
+            } else {
+                self.side_on
+            };
             let short_y = self.top(cx, true, &side, r);
             self.side.draw_walk(
                 cx,
@@ -258,6 +303,8 @@ const SHORT_GAP: f64 = 18.0;
 fn item_height(item: &MenuItem) -> f64 {
     if item.separator {
         SEP_H
+    } else if item.section.is_some() {
+        SECTION_H
     } else if item.heading {
         HEADING_H
     } else {
@@ -277,9 +324,13 @@ fn separator_line(r: Rect) -> Rect {
 fn estimate_region(items: &[MenuItem]) -> (f64, Vec<f64>, f64) {
     let tag_w = items.iter().map(|it| it.tag.chars().count() as f64 * CHAR_W).fold(0.0, f64::max);
     let lefts = label_offsets(items, tag_w);
-    let mut w: f64 = MENU_MIN_W;
+    let mut w: f64 = if items.iter().any(|it| it.section.is_some()) { SECTION_MIN_W } else { MENU_MIN_W };
     for (i, it) in items.iter().enumerate() {
         if it.separator {
+            continue;
+        }
+        if it.section.is_some() {
+            w = w.max(SECTION_LEFT_PAD + it.label.chars().count() as f64 * (CHAR_W + 0.5) + 18.0 + RIGHT_PAD);
             continue;
         }
         if it.heading {
@@ -360,12 +411,64 @@ struct RegionRows {
 /// Estimate the bubble size before wrapping to a window. Linear in the rows and their text
 /// for a list in column reading order.
 pub fn measure(items: &[MenuItem]) -> Vec2d {
-    if is_grid(items) || items.iter().any(|it| it.region != MenuRegion::Main) {
+    if is_grid(items) || items.iter().any(|it| it.region != MenuRegion::Main || it.section.is_some()) {
         let placement = Placement::Root { anchor: Rect::default(), place: MenuPlace::At };
         return Level::new(LiveId(0), items.to_vec(), placement).rect.size;
     }
     let (_, _, width) = estimate_region(items);
     dvec2(width, MENU_PAD * 2.0 + items.iter().map(item_height).sum::<f64>())
+}
+
+/// One foldable accordion section inside a menu [`Level`].
+struct FoldSection {
+    header: usize,
+    body: Range<usize>,
+    accordion_group: u8,
+    open: bool,
+    /// Animated openness (`0.0` folded .. `1.0` expanded).
+    anim: f64,
+    from: f64,
+    t: f64,
+    start: Option<f64>,
+    /// Unscrolled clip rectangle for this section's visible body.
+    body_clip: Rect,
+}
+
+fn build_sections(items: &[MenuItem]) -> (Vec<FoldSection>, Vec<Option<usize>>, Vec<Option<usize>>) {
+    let mut sections = Vec::new();
+    let mut header_to_section = vec![None; items.len()];
+    let mut section_of_row = vec![None; items.len()];
+    let headers: Vec<usize> = items.iter().enumerate().filter_map(|(i, it)| it.section.map(|_| i)).collect();
+    for (idx, &h) in headers.iter().enumerate() {
+        let sec = items[h].section.unwrap();
+        let next_h = headers.get(idx + 1).copied().unwrap_or(items.len());
+        // A separator immediately before the next section header divides sections rather than
+        // living inside the preceding section's body.
+        let body_end = if next_h < items.len() && next_h > h + 1 && items[next_h - 1].separator {
+            next_h - 1
+        } else {
+            next_h
+        };
+        let body = (h + 1)..body_end;
+        let open = sec.open;
+        let anim = if open { 1.0 } else { 0.0 };
+        header_to_section[h] = Some(idx);
+        for r in body.clone() {
+            section_of_row[r] = Some(idx);
+        }
+        sections.push(FoldSection {
+            header: h,
+            body,
+            accordion_group: sec.accordion_group,
+            open,
+            anim,
+            from: anim,
+            t: 1.0,
+            start: None,
+            body_clip: Rect::default(),
+        });
+    }
+    (sections, header_to_section, section_of_row)
 }
 
 /// One open menu. Level 0 is the root; every further level is a flyout.
@@ -376,6 +479,10 @@ struct Level {
     rect: Rect,
     placement: Placement,
     regions: Vec<RegionRows>,
+    /// Foldable accordion sections (empty for ordinary menus).
+    sections: Vec<FoldSection>,
+    header_to_section: Vec<Option<usize>>,
+    section_of_row: Vec<Option<usize>>,
     /// Rows and the rule above the footer in unscrolled bubble coordinates.
     row_boxes: Vec<Rect>,
     footer_rule: Option<Rect>,
@@ -435,9 +542,11 @@ impl Level {
             RegionRows { region: group[0].region, rows, tag_w: 0.0 }
         }).collect();
         let grid = is_grid(&items);
+        let (sections, header_to_section, section_of_row) = build_sections(&items);
         let mut level = Self {
             keys: MenuKeys::new(path, &items),
             grid, trail: Vec::new(), morph: None,
+            sections, header_to_section, section_of_row,
             row_boxes: vec![Rect::default(); items.len()],
             label_offsets: Vec::with_capacity(items.len()),
             owner, items, rect: Rect::default(), placement, regions,
@@ -475,7 +584,8 @@ impl Level {
 
     /// Place each row once per open or draw. A band ends at its tallest column's bottom.
     fn lay_out(&mut self, col_widths: &[f64], main_w: f64, room_w: f64) {
-        let mut width = main_w;
+        let has_sections = !self.sections.is_empty();
+        let mut width = if has_sections { main_w.max(SECTION_MIN_W) } else { main_w };
         let mut next_x = MENU_PAD;
         let mut band_top = MENU_PAD;
         let mut bottom = MENU_PAD;
@@ -505,10 +615,46 @@ impl Level {
                     (MENU_PAD, bottom, width - MENU_PAD * 2.0)
                 }
             };
-            for i in group.rows.clone() {
-                let h = item_height(&self.items[i]);
-                self.row_boxes[i] = Rect { pos: dvec2(x, y), size: dvec2(row_w, h) };
-                y += h;
+            let mut i = group.rows.start;
+            let mut prev_was_section = false;
+            while i < group.rows.end {
+                if let Some(sec_idx) = self.header_to_section[i] {
+                    if prev_was_section {
+                        y += SECTION_GAP;
+                    }
+                    self.row_boxes[i] = Rect { pos: dvec2(x, y), size: dvec2(row_w, SECTION_H) };
+                    y += SECTION_H;
+                    let body = self.sections[sec_idx].body.clone();
+                    let anim = self.sections[sec_idx].anim;
+                    let full_h = SECTION_BODY_TOP
+                        + body.clone().map(|j| item_height(&self.items[j])).sum::<f64>()
+                        + SECTION_BODY_BOTTOM;
+                    if anim <= 1e-4 {
+                        self.sections[sec_idx].body_clip = Rect::default();
+                        for j in body.clone() {
+                            self.row_boxes[j] = Rect::default();
+                        }
+                    } else {
+                        let vis_h = full_h * anim;
+                        let body_top = y;
+                        self.sections[sec_idx].body_clip = Rect { pos: dvec2(x, body_top), size: dvec2(row_w, vis_h) };
+                        let mut by = body_top + SECTION_BODY_TOP;
+                        for j in body.clone() {
+                            let h = item_height(&self.items[j]);
+                            self.row_boxes[j] = Rect { pos: dvec2(x, by), size: dvec2(row_w, h) };
+                            by += h;
+                        }
+                        y += vis_h;
+                    }
+                    prev_was_section = true;
+                    i = body.end.max(i + 1);
+                } else {
+                    let h = item_height(&self.items[i]);
+                    self.row_boxes[i] = Rect { pos: dvec2(x, y), size: dvec2(row_w, h) };
+                    y += h;
+                    prev_was_section = false;
+                    i += 1;
+                }
             }
             bottom = bottom.max(y);
         }
@@ -581,12 +727,85 @@ impl Level {
         }
     }
 
-    /// The height before clipping. The last row of each region supplies its bottom.
+    /// The height before clipping. The last row of each region supplies its bottom (for foldable
+    /// accordion menus, the maximum bottom across visible headers, body clips, and dividers).
     fn content_h(&self) -> f64 {
+        if !self.sections.is_empty() {
+            let mut max_y = MENU_PAD;
+            for (i, r) in self.row_boxes.iter().enumerate() {
+                if self.section_of_row[i].is_none() && r.size.y > 0.0 {
+                    max_y = max_y.max(r.pos.y + r.size.y);
+                }
+            }
+            for sec in &self.sections {
+                if sec.body_clip.size.y > 0.0 {
+                    max_y = max_y.max(sec.body_clip.pos.y + sec.body_clip.size.y);
+                }
+            }
+            return max_y + MENU_PAD;
+        }
         self.regions.iter().map(|group| {
             let r = self.row_boxes[group.rows.end - 1];
             r.pos.y + r.size.y
         }).fold(MENU_PAD, f64::max) + MENU_PAD
+    }
+
+    /// Toggle foldable section `sec_idx`. Opening a section folds any other open section in the
+    /// same `accordion_group`. Returns true when an animation started.
+    fn toggle_section(&mut self, sec_idx: usize) -> bool {
+        let Some(sec) = self.sections.get(sec_idx) else { return false };
+        let will_open = !sec.open;
+        let group = sec.accordion_group;
+        let header = sec.header;
+        for (idx, s) in self.sections.iter_mut().enumerate() {
+            let target = if idx == sec_idx {
+                will_open
+            } else if will_open && s.accordion_group == group {
+                false
+            } else {
+                s.open
+            };
+            if s.open != target || (s.t < 1.0 && idx == sec_idx) {
+                s.open = target;
+                s.from = s.anim;
+                s.t = 0.0;
+                s.start = None;
+            }
+        }
+        if let Some(hi) = self.hi {
+            if let Some(sec_hi) = self.section_of_row[hi] {
+                if !self.sections[sec_hi].open {
+                    self.hi = Some(header);
+                }
+            }
+        }
+        true
+    }
+
+    /// Advance running fold animations; returns true while any section is still moving.
+    fn tick_folds(&mut self, time: f64) -> bool {
+        let mut running = false;
+        for sec in &mut self.sections {
+            if sec.t >= 1.0 {
+                continue;
+            }
+            let start = *sec.start.get_or_insert(time);
+            sec.t = ((time - start) / FOLD_ANIM).clamp(0.0, 1.0);
+            let e = 1.0 - (1.0 - sec.t).powi(3);
+            let target = if sec.open { 1.0 } else { 0.0 };
+            sec.anim = sec.from + (target - sec.from) * e;
+            if sec.t >= 1.0 {
+                sec.anim = target;
+                sec.start = None;
+            } else {
+                running = true;
+            }
+        }
+        running
+    }
+
+    fn section_has_current(&self, sec_idx: usize) -> bool {
+        self.sections[sec_idx].body.clone().any(|i| self.items[i].current)
     }
 
     /// How far the rows can scroll: 0 unless the bubble was cut to fit the window.
@@ -636,13 +855,31 @@ impl Level {
             return None;
         }
         let local = p - self.rect.pos + dvec2(0.0, self.scroll);
-        self.row_boxes.iter().position(|r| r.contains(local) && local.y < r.pos.y + r.size.y)
+        self.row_boxes.iter().enumerate().position(|(i, r)| {
+            if r.size.y <= 0.0 || !r.contains(local) || local.y >= r.pos.y + r.size.y {
+                return false;
+            }
+            if let Some(sec_idx) = self.section_of_row[i] {
+                let sec = &self.sections[sec_idx];
+                if !sec.open || !sec.body_clip.contains(local) {
+                    return false;
+                }
+            }
+            true
+        })
     }
 
     fn selectable(&self, i: usize) -> bool {
-        self.items
-            .get(i)
-            .is_some_and(|it| !it.separator && !it.heading && it.enabled)
+        let Some(it) = self.items.get(i) else { return false };
+        if it.section.is_some() {
+            return true;
+        }
+        if let Some(sec_idx) = self.section_of_row[i] {
+            if !self.sections[sec_idx].open {
+                return false;
+            }
+        }
+        !it.separator && !it.heading && it.enabled
     }
 
     /// Step within the highlighted region, or start in reading order. O(rows) per key.
@@ -732,6 +969,8 @@ script_mod! {
         swatch: vec4(0.0, 0.0, 0.0, 0.0)
         edge: 0.0
         current: 0.0
+        section: 0.0
+        opened: 0.0
         fade: 1.0
 
         pixel: fn() {
@@ -752,15 +991,37 @@ script_mod! {
                 sdf.stroke(fab.color_text_dim, 1.3)
                 return sdf.result * self.fade
             }
-            sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, fab.radius)
-            if self.current > 0.0 {
-                // the current choice: subtle neutral wash under hover
-                sdf.fill_keep(vec4(fab.color_menu_row_hover.xyz, fab.color_menu_row_hover.w * 0.75 * self.current))
+            if self.section > 0.5 {
+                // Foldable `PropSection`-style accordion header bar + filled disclosure triangle.
+                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, fab.radius)
+                let fill = fab.color_section.mix(fab.color_menu_row_hover, self.hover * 0.55 + self.down * 0.35)
+                sdf.fill(fill)
+                if self.current > 0.5 {
+                    sdf.circle(self.rect_size.x - 11.0, cy, 2.4)
+                    sdf.fill(fab.color_button_active)
+                }
+                let cx = 11.0
+                let b = 3.1
+                let h = b * 1.6
+                sdf.rotate(self.opened * PI * 0.5, cx, cy)
+                sdf.move_to(cx - h * 0.4, cy - b)
+                sdf.line_to(cx + h * 0.6, cy)
+                sdf.line_to(cx - h * 0.4, cy + b)
+                sdf.close_path()
+                sdf.fill(fab.color_text_dim.mix(fab.color_text_hover, self.hover))
+                return sdf.result * self.fade
             }
+            sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, fab.radius)
             let hot = self.hover * (1.0 - self.disabled)
-            let hover_fill = vec4(fab.color_menu_row_hover.xyz, fab.color_menu_row_hover.w * hot)
-            let down_fill = vec4(fab.color_menu_row_hover.xyz, min(fab.color_menu_row_hover.w * 1.6, 1.0) * hot)
-            sdf.fill(hover_fill.mix(down_fill, self.down))
+            if self.current > 0.5 {
+                // Active option: accent blue matching active toolbar toggles (e.g. Auto-arrange)
+                let active_fill = fab.color_button_active.mix(fab.color_accent_hover, hot * 0.35 + self.down * 0.25)
+                sdf.fill(active_fill)
+            } else {
+                let hover_fill = vec4(fab.color_menu_row_hover.xyz, fab.color_menu_row_hover.w * hot)
+                let down_fill = vec4(fab.color_menu_row_hover.xyz, min(fab.color_menu_row_hover.w * 1.6, 1.0) * hot)
+                sdf.fill(hover_fill.mix(down_fill, self.down))
+            }
             if self.swatch.w > 0.75 {
                 // A colour chip in the swatch column (`MARK_COL`, `SWATCH` wide).
                 sdf.box(24.5, cy - 6.5, 13.0, 13.0, 3.0)
@@ -771,15 +1032,17 @@ script_mod! {
                 sdf.box(25.0, cy - 6.0, 12.0, 12.0, 3.0)
                 sdf.stroke(vec4(fab.color_text_muted.xyz, 0.7), 1.0)
             }
+            let mark_ink = fab.color_text.mix(fab.color_toggle_ink_active, self.current)
+            let arrow_ink = fab.color_text_dim.mix(fab.color_toggle_ink_active, self.current)
             if self.mark > 1.5 {
                 sdf.circle(12.0, cy, 2.6)
-                sdf.fill(fab.color_text)
+                sdf.fill(mark_ink)
             } else {
                 if self.mark > 0.5 {
                     sdf.move_to(7.5, cy + 0.5)
                     sdf.line_to(10.5, cy + 3.5)
                     sdf.line_to(16.0, cy - 3.5)
-                    sdf.stroke(fab.color_text, 1.5)
+                    sdf.stroke(mark_ink, 1.5)
                 }
             }
             if self.arrow < -0.5 {
@@ -788,14 +1051,14 @@ script_mod! {
                 sdf.move_to(bx + 1.75, cy - 3.5)
                 sdf.line_to(bx - 1.75, cy)
                 sdf.line_to(bx + 1.75, cy + 3.5)
-                sdf.stroke(fab.color_text_dim, 1.2)
+                sdf.stroke(arrow_ink, 1.2)
             }
             if self.arrow > 0.5 {
                 let ax = self.rect_size.x - 12.0
                 sdf.move_to(ax, cy - 3.5)
                 sdf.line_to(ax + 3.5, cy)
                 sdf.line_to(ax, cy + 3.5)
-                sdf.stroke(fab.color_text_dim, 1.2)
+                sdf.stroke(arrow_ink, 1.2)
             }
             return sdf.result * self.fade
         }
@@ -809,6 +1072,7 @@ script_mod! {
         draw_bg: mod.draw.FabFloatBg{ color: uniform(fab.color_popover) border_color: uniform(fab.color_popover_border) }
         label_color: fab.color_text
         label_hover_color: fab.color_text_hover
+        label_active_color: fab.color_toggle_ink_active
         shortcut_color: fab.color_text_dim
         disabled_color: fab.color_text_muted
         draw_row +: { }
@@ -824,6 +1088,13 @@ script_mod! {
             color: fab.color_text
             ink_centered: true
             text_style: theme.font_regular{
+                font_size: fab.font_size_ui
+            }
+        }
+        draw_section_label +: {
+            color: fab.color_text
+            ink_centered: true
+            text_style: theme.font_bold{
                 font_size: fab.font_size_ui
             }
         }
@@ -861,6 +1132,12 @@ pub struct DrawMenuRow {
     edge: f32,
     #[live]
     current: f32,
+    /// 1 when drawing a foldable `PropSection`-style accordion header.
+    #[live]
+    section: f32,
+    /// Foldable header openness (`0.0` folded .. `1.0` expanded), rotating the disclosure triangle.
+    #[live]
+    opened: f32,
     /// A closing menu's fade: 1 drawn as it is, 0 gone.
     #[live]
     fade: f32,
@@ -897,6 +1174,8 @@ pub struct FabMenuLayer {
     #[live]
     draw_label: DrawText,
     #[live]
+    draw_section_label: DrawText,
+    #[live]
     draw_shortcut: DrawText,
     #[walk]
     walk: Walk,
@@ -922,6 +1201,8 @@ pub struct FabMenuLayer {
     label_color: Vec4f,
     #[live]
     label_hover_color: Vec4f,
+    #[live]
+    label_active_color: Vec4f,
     #[live]
     shortcut_color: Vec4f,
     #[live]
@@ -966,6 +1247,9 @@ pub struct FabMenuLayer {
     /// The frames of a grid menu's slide (`Morph`).
     #[rust]
     morph_frame: NextFrame,
+    /// The frames of foldable accordion section transitions.
+    #[rust]
+    fold_frame: NextFrame,
     #[rust]
     tile_template: Option<ScriptObjectRef>,
     #[rust]
@@ -990,6 +1274,8 @@ impl FabMenuLayer {
             // the tile's ground is the row shader's, without the row's text
             let row = &mut self.draw_row;
             let is_hot = hi == Some(i) && item.enabled;
+            row.section = 0.0;
+            row.opened = 0.0;
             row.hover = if is_hot { 1.0 } else { 0.0 };
             row.down = if press == Some(i) && item.enabled { 1.0 } else { 0.0 };
             row.current = if item.current { 1.0 } else { 0.0 };
@@ -1079,6 +1365,11 @@ impl FabMenuLayer {
             cx.sweep_unlock(self.area);
             self.locked = false;
         }
+    }
+
+    /// Whether any menu level is currently open (ignoring fade-out ghosts).
+    pub fn is_open(&self) -> bool {
+        !self.levels.is_empty()
     }
 
     /// Drop every level. Each close path funnels through here, so the
@@ -1268,9 +1559,12 @@ impl FabMenuLayer {
         }
     }
 
-    /// Headings carry no highlight. O(1) per pointer update.
+    /// Plain headings carry no highlight; foldable section headers do. O(1) per pointer update.
     fn highlight(&mut self, cx: &mut Cx, level: usize, row: Option<usize>) {
-        let row = row.filter(|&i| !self.levels[level].items[i].heading);
+        let row = row.filter(|&i| {
+            let it = &self.levels[level].items[i];
+            !it.heading || it.section.is_some()
+        });
         if self.levels[level].hi != row {
             self.levels[level].hi = row;
             self.redraw_menus(cx);
@@ -1307,9 +1601,13 @@ impl FabMenuLayer {
         }
     }
 
-    /// Pick a selectable row or enter its flyout, sizing the child rows on open.
+    /// Pick a selectable row, toggle a foldable section, or enter a flyout.
     fn activate(&mut self, cx: &mut Cx, level: usize, row: usize) -> bool {
         if !self.levels[level].selectable(row) {
+            return false;
+        }
+        if let Some(sec_idx) = self.levels[level].header_to_section[row] {
+            self.toggle_section(cx, level, sec_idx);
             return false;
         }
         let id = self.levels[level].items[row].id;
@@ -1336,6 +1634,16 @@ impl FabMenuLayer {
         self.close(cx);
         cx.action(FabUiAction::MenuPicked { owner, id });
         true
+    }
+
+    /// Toggle a foldable accordion section in `level` and start its smooth transition.
+    fn toggle_section(&mut self, cx: &mut Cx, level: usize, sec_idx: usize) {
+        self.cancel_pending();
+        self.levels.truncate(level + 1);
+        if self.levels[level].toggle_section(sec_idx) {
+            self.fold_frame = cx.new_next_frame();
+            self.redraw_menus(cx);
+        }
     }
 
     /// True when a grid tile's group opens in place of the tiles instead of in a flyout: its
@@ -1376,6 +1684,10 @@ impl FabMenuLayer {
         lv.keys = MenuKeys::new(path, &lv.items);
         let n = lv.items.len();
         lv.regions = vec![RegionRows { region: MenuRegion::Main, rows: 0..n, tag_w: 0.0 }];
+        let (sections, header_to_section, section_of_row) = build_sections(&lv.items);
+        lv.sections = sections;
+        lv.header_to_section = header_to_section;
+        lv.section_of_row = section_of_row;
         lv.row_boxes = vec![Rect::default(); n];
         lv.grid = is_grid(&lv.items);
         lv.hi = None;
@@ -1434,6 +1746,18 @@ impl FabMenuLayer {
             }
             KeyCode::ArrowRight => {
                 let hi = self.levels[last].hi;
+                if let Some(i) = hi {
+                    if let Some(sec_idx) = self.levels[last].header_to_section[i] {
+                        if !self.levels[last].sections[sec_idx].open {
+                            self.toggle_section(cx, last, sec_idx);
+                        } else if let Some(first) = self.levels[last].sections[sec_idx].body.clone().find(|&r| self.levels[last].selectable(r)) {
+                            self.levels[last].hi = Some(first);
+                            self.levels[last].reveal(first);
+                            self.redraw_menus(cx);
+                        }
+                        return;
+                    }
+                }
                 let has_sub = hi
                     .and_then(|i| self.levels[last].items.get(i))
                     .map_or(false, |it| !it.submenu.is_empty() && it.enabled);
@@ -1450,6 +1774,22 @@ impl FabMenuLayer {
             }
             KeyCode::ArrowLeft => {
                 let hi = self.levels[last].hi;
+                if last == 0 {
+                    if let Some(i) = hi {
+                        if let Some(sec_idx) = self.levels[last].header_to_section[i] {
+                            if self.levels[last].sections[sec_idx].open {
+                                self.toggle_section(cx, last, sec_idx);
+                                return;
+                            }
+                        } else if let Some(sec_idx) = self.levels[last].section_of_row[i] {
+                            let header = self.levels[last].sections[sec_idx].header;
+                            self.levels[last].hi = Some(header);
+                            self.levels[last].reveal(header);
+                            self.redraw_menus(cx);
+                            return;
+                        }
+                    }
+                }
                 let first_col = hi.is_none_or(|i| self.levels[last].row_boxes[i].pos.x <= MENU_PAD + 0.5);
                 if self.levels[last].grid && first_col && !self.levels[last].trail.is_empty() {
                     self.back(cx, last);
@@ -1466,6 +1806,13 @@ impl FabMenuLayer {
             }
             KeyCode::Backspace if !self.levels[last].trail.is_empty() => {
                 self.back(cx, last);
+            }
+            KeyCode::Space => {
+                if let Some(i) = self.levels[last].hi {
+                    if self.levels[last].header_to_section[i].is_some() {
+                        self.activate(cx, last, i);
+                    }
+                }
             }
             KeyCode::ReturnKey | KeyCode::NumpadEnter => {
                 if let Some(i) = self.levels[last].hi {
@@ -1490,7 +1837,27 @@ impl Widget for FabMenuLayer {
             }));
             let mut pos = 0;
             for (ri, item) in level.items.iter().enumerate() {
+                if let Some(sec_idx) = level.section_of_row[ri] {
+                    if !level.sections[sec_idx].open {
+                        continue;
+                    }
+                }
                 let Some(key) = level.keys.rows[ri] else { continue };
+                if let Some(sec_idx) = level.header_to_section[ri] {
+                    let open = level.sections[sec_idx].open;
+                    let mut node = a11y_tree::Node {
+                        role: a11y_tree::Role::Button,
+                        bounds: makepad_platform::a11y::semantic_rect(level.row_rect(ri)),
+                        actions: a11y_tree::Actions::PRESS | a11y_tree::Actions::FOCUS,
+                        ..Default::default()
+                    };
+                    makepad_platform::a11y::set_string(&mut node.name, &item.label);
+                    node.states.set(a11y_tree::States::EXPANDED, open);
+                    node.states.set(a11y_tree::States::COLLAPSED, !open);
+                    node.states.set(a11y_tree::States::SELECTED, level.hi == Some(ri));
+                    out.push((key, Some(menu_key), node));
+                    continue;
+                }
                 if item.heading {
                     let mut node = a11y_tree::Node {
                         role: a11y_tree::Role::Heading,
@@ -1530,7 +1897,7 @@ impl Widget for FabMenuLayer {
             level.keys.rows.iter().position(|&k| k == Some(key)).map(|row| (i, row))
         }) else { return ActionResult::Unsupported };
         let item = &self.levels[level].items[row];
-        if !item.enabled || item.heading {
+        if !item.enabled || (item.heading && item.section.is_none()) {
             return ActionResult::Disabled;
         }
         match request.action {
@@ -1562,11 +1929,12 @@ impl Widget for FabMenuLayer {
 
         let label_on = self.label_color;
         let label_hot = self.label_hover_color;
+        let label_active = self.label_active_color;
         let side_on = self.shortcut_color;
         let disabled = self.disabled_color;
         let room_w = window.size.x - WINDOW_MARGIN * 2.0;
         for li in 0..self.levels.len() {
-            let ink = RowInk { row: &mut self.draw_row, label: &mut self.draw_label, side: &mut self.draw_shortcut, label_on, label_hot, side_on, disabled };
+            let ink = RowInk { row: &mut self.draw_row, label: &mut self.draw_label, side: &mut self.draw_shortcut, label_on, label_hot, label_active, side_on, disabled };
             self.levels[li].size_regions(room_w, |items| {
                 let tag_w = ink.tag_w(cx, items);
                 let lefts = label_offsets(items, tag_w);
@@ -1586,7 +1954,7 @@ impl Widget for FabMenuLayer {
         let base_sep = self.draw_sep.color;
         for (levels, a) in [(&fading, self.fade_alpha), (&live, 1.0)] {
         let faded = |c: Vec4f| vec4(c.x, c.y, c.z, c.w * a);
-        let (label_on, label_hot, side_on, disabled) = (faded(label_on), faded(label_hot), faded(side_on), faded(disabled));
+        let (label_on, label_hot, label_active, side_on, disabled) = (faded(label_on), faded(label_hot), faded(label_active), faded(side_on), faded(disabled));
         self.draw_row.fade = a;
         self.draw_bg.set_dyn_instance(cx, live_id!(fade), &[a]);
         self.draw_sep.color = faded(base_sep);
@@ -1617,23 +1985,89 @@ impl Widget for FabMenuLayer {
                 }
                 self.draw_shortcut.color = side_on;
             } else {
-            let mut ink = RowInk { row: &mut self.draw_row, label: &mut self.draw_label, side: &mut self.draw_shortcut, label_on, label_hot, side_on, disabled };
             for group in &level.regions {
-                for i in group.rows.clone() {
-                    let item = &level.items[i];
-                    let r = level.row_rect(i);
-                    if r.pos.y + r.size.y < rect.pos.y || r.pos.y > rect.pos.y + rect.size.y {
+                let mut i = group.rows.start;
+                while i < group.rows.end {
+                    if let Some(sec_idx) = level.header_to_section[i] {
+                        let item = &level.items[i];
+                        let sec = &level.sections[sec_idx];
+                        let r = level.row_rect(i);
+                        if r.pos.y + r.size.y >= rect.pos.y && r.pos.y <= rect.pos.y + rect.size.y {
+                            let is_hot = level.hi == Some(i);
+                            self.draw_row.section = 1.0;
+                            self.draw_row.opened = sec.anim as f32;
+                            self.draw_row.hover = if is_hot { 1.0 } else { 0.0 };
+                            self.draw_row.down = if level.press == Some(i) { 1.0 } else { 0.0 };
+                            self.draw_row.disabled = 0.0;
+                            self.draw_row.mark = 0.0;
+                            self.draw_row.arrow = 0.0;
+                            self.draw_row.swatch = vec4(0.0, 0.0, 0.0, 0.0);
+                            self.draw_row.current = if !sec.open && level.section_has_current(sec_idx) { 1.0 } else { 0.0 };
+                            self.draw_row.draw_abs(cx, r);
+                            self.draw_row.section = 0.0;
+                            self.draw_row.opened = 0.0;
+                            self.draw_section_label.color = if is_hot { label_hot } else { label_on };
+                            let h = self.draw_section_label.layout(cx, 0.0, 0.0, None, false, Align::default(), &item.label).size_in_lpxs.height as f64 * self.draw_section_label.font_scale as f64;
+                            let ty = r.pos.y + ((r.size.y - h) * 0.5).max(0.0);
+                            let tw = (r.size.x - SECTION_LEFT_PAD - RIGHT_PAD - 14.0).max(8.0);
+                            self.draw_section_label.draw_walk(
+                                cx,
+                                Walk::abs_rect(Rect { pos: dvec2(r.pos.x + SECTION_LEFT_PAD, ty), size: dvec2(tw, r.size.y - (ty - r.pos.y) * 2.0) }),
+                                Align { x: 0.0, y: 0.5 },
+                                &item.label,
+                            );
+                        }
+                        let body = sec.body.clone();
+                        if sec.anim > 1e-4 {
+                            let clip = sec.anim < 0.999;
+                            let clip_r = sec.body_clip.translate(rect.pos - dvec2(0.0, level.scroll));
+                            if clip {
+                                let lo_y = clip_r.pos.y.max(rect.pos.y + 1.0);
+                                let hi_y = (clip_r.pos.y + clip_r.size.y).min(rect.pos.y + rect.size.y - 1.0);
+                                cx.push_clip_rect(Rect {
+                                    pos: dvec2(clip_r.pos.x, lo_y),
+                                    size: dvec2(clip_r.size.x, (hi_y - lo_y).max(0.0)),
+                                });
+                            }
+                            let mut ink = RowInk { row: &mut self.draw_row, label: &mut self.draw_label, side: &mut self.draw_shortcut, label_on, label_hot, label_active, side_on, disabled };
+                            for j in body.clone() {
+                                let bi = &level.items[j];
+                                let br = level.row_rect(j);
+                                if br.size.y <= 0.0 || br.pos.y + br.size.y < rect.pos.y || br.pos.y > rect.pos.y + rect.size.y {
+                                    continue;
+                                }
+                                if bi.separator {
+                                    self.draw_sep.draw_abs(cx, separator_line(br));
+                                } else if bi.heading {
+                                    ink.paint_heading(cx, br, &bi.label, &mut self.draw_sep);
+                                } else {
+                                    let hover = if level.hi == Some(j) && level.selectable(j) { 1.0 } else { 0.0 };
+                                    let down = level.press == Some(j);
+                                    ink.paint(cx, br, &level.items, j, group.tag_w, level.label_offsets[j], hover, down);
+                                }
+                            }
+                            if clip {
+                                cx.pop_clip_rect();
+                            }
+                        }
+                        i = body.end.max(i + 1);
                         continue;
                     }
-                    if item.separator {
-                        self.draw_sep.draw_abs(cx, separator_line(r));
-                    } else if item.heading {
-                        ink.paint_heading(cx, r, &item.label, &mut self.draw_sep);
-                    } else {
-                        let hover = if level.hi == Some(i) && level.selectable(i) { 1.0 } else { 0.0 };
-                        let down = level.press == Some(i);
-                        ink.paint(cx, r, &level.items, i, group.tag_w, level.label_offsets[i], hover, down);
+                    let item = &level.items[i];
+                    let r = level.row_rect(i);
+                    if r.size.y > 0.0 && r.pos.y + r.size.y >= rect.pos.y && r.pos.y <= rect.pos.y + rect.size.y {
+                        let mut ink = RowInk { row: &mut self.draw_row, label: &mut self.draw_label, side: &mut self.draw_shortcut, label_on, label_hot, label_active, side_on, disabled };
+                        if item.separator {
+                            self.draw_sep.draw_abs(cx, separator_line(r));
+                        } else if item.heading {
+                            ink.paint_heading(cx, r, &item.label, &mut self.draw_sep);
+                        } else {
+                            let hover = if level.hi == Some(i) && level.selectable(i) { 1.0 } else { 0.0 };
+                            let down = level.press == Some(i);
+                            ink.paint(cx, r, &level.items, i, group.tag_w, level.label_offsets[i], hover, down);
+                        }
                     }
+                    i += 1;
                 }
             }
             }
@@ -1645,6 +2079,8 @@ impl Widget for FabMenuLayer {
                     if on {
                         let y = if edge < 1.5 { rect.pos.y + 1.0 } else { rect.pos.y + rect.size.y - 1.0 - EDGE_H };
                         self.draw_row.edge = edge;
+                        self.draw_row.section = 0.0;
+                        self.draw_row.opened = 0.0;
                         self.draw_row.hover = 0.0;
                         self.draw_row.down = 0.0;
                         self.draw_row.current = 0.0;
@@ -1670,6 +2106,16 @@ impl Widget for FabMenuLayer {
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
         if let Event::NextFrame(ne) = event {
+            if ne.set.contains(&self.fold_frame) {
+                let mut running = false;
+                for lv in &mut self.levels {
+                    running |= lv.tick_folds(ne.time);
+                }
+                if running {
+                    self.fold_frame = cx.new_next_frame();
+                }
+                self.redraw_menus(cx);
+            }
             if ne.set.contains(&self.morph_frame) {
                 let mut running = false;
                 for lv in &mut self.levels {
@@ -1860,5 +2306,73 @@ mod tests {
         tall.reveal(0);
         assert_eq!(tall.scroll, 0.0, "revealing the first row scrolls back to the top");
         assert!(!tall.scroll_by(-10.0), "the top is a stop");
+    }
+
+    #[test]
+    fn accordion_sections_fold_exclusively_per_group_and_keep_constant_width() {
+        let groups = vec![
+            ("3D views".to_owned(), vec![
+                MenuItem::new(LiveId(1), "3D").current(true),
+                MenuItem::new(LiveId(2), "Product"),
+            ]),
+            ("Plate data".to_owned(), vec![
+                MenuItem::new(LiveId(3), "Project browser"),
+                MenuItem::new(LiveId(4), "Program"),
+            ]),
+            ("Electronics".to_owned(), vec![
+                MenuItem::new(LiveId(5), "Schematic"),
+                MenuItem::new(LiveId(6), "Board controls"),
+                MenuItem::new(LiveId(7), "Requirements"),
+            ]),
+        ];
+        let footer = Some(("Area".to_owned(), vec![
+            MenuItem::new(LiveId(10), "Tools").current(true),
+            MenuItem::new(LiveId(11), "Split right"),
+            MenuItem::sep(),
+            MenuItem::new(LiveId(12), "Close area"),
+        ]));
+        let items = crate::ui::popover::build_accordion_items(groups, footer);
+        let mut lv = Level::new(LiveId(99), items, Placement::Root { anchor: Rect::default(), place: MenuPlace::Below });
+
+        assert_eq!(lv.sections.len(), 4);
+        assert!(lv.sections[0].open, "active editor section starts expanded");
+        assert!(!lv.sections[1].open, "inactive editor sections start folded");
+        assert!(!lv.sections[2].open);
+        assert!(lv.sections[3].open, "Area footer section starts expanded");
+
+        let w0 = lv.rect.size.x;
+        let h_initial = lv.content_h();
+        let plate_data_header = lv.sections[1].header;
+        let plate_data_first = lv.sections[1].body.start;
+        let elec_header = lv.sections[2].header;
+        let area_header = lv.sections[3].header;
+        assert!(!lv.selectable(plate_data_first), "folded section items are not selectable");
+
+        // Opening Electronics collapses 3D views (same group 0), keeps Area (group 1) open,
+        // and preserves the exact bubble width.
+        lv.toggle_section(2);
+        assert!(lv.tick_folds(0.0));
+        assert!(!lv.tick_folds(1.0));
+        lv.size_regions(f64::INFINITY, estimate_region);
+        assert!(!lv.sections[0].open, "previous section in group 0 folded");
+        assert!(lv.sections[2].open, "clicked section in group 0 opened");
+        assert!(lv.sections[3].open, "independent Area group stayed open");
+        assert_eq!(lv.rect.size.x, w0, "accordion width never jitters across folds");
+        assert!(lv.content_h() > h_initial, "taller Electronics section grew the menu height");
+        assert!(lv.selectable(lv.sections[2].body.start), "expanded section items become selectable");
+        assert!(!lv.selectable(lv.sections[0].body.start), "folded section items become unselectable");
+        assert!(lv.row_at(lv.row_boxes[plate_data_header].center()) == Some(plate_data_header));
+
+        // Folding Area keeps Electronics open and shrinks height accurately (last section folded).
+        let h_with_area = lv.content_h();
+        lv.toggle_section(3);
+        lv.tick_folds(0.0);
+        lv.tick_folds(1.0);
+        lv.size_regions(f64::INFINITY, estimate_region);
+        assert!(!lv.sections[3].open);
+        assert!(lv.sections[2].open);
+        assert!(lv.content_h() < h_with_area);
+        assert_eq!(lv.row_at(lv.row_boxes[area_header].center()), Some(area_header));
+        assert_eq!(lv.row_at(lv.row_boxes[elec_header].center()), Some(elec_header));
     }
 }

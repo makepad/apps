@@ -293,6 +293,22 @@ impl AreaTree {
         lead.map(|(_, area)| area)
     }
 
+    /// The Plate with the lowest instance number, whether currently in front or behind another tab.
+    pub fn plate_area(&self, maximized: Option<AreaId>) -> Option<AreaId> {
+        let tree = match maximized { Some(id) => self.node(id)?, None => self };
+        let mut lead: Option<(u32, AreaId)> = None;
+        tree.visit(&mut |node| {
+            if let AreaTree::Area { id, tabs, .. } = node {
+                for i in tabs {
+                    if i.editor == Editor::Viewport && lead.is_none_or(|(n, _)| i.n < n) {
+                        lead = Some((i.n, *id));
+                    }
+                }
+            }
+        });
+        lead.map(|(_, area)| area)
+    }
+
     /// The width Dock gives a visible area. Narrowing resolves the stored align against
     /// the nominal width. The actual width also accounts for the sash and the pane floors.
     pub fn area_width(&self, target: AreaId, room: f64, narrow: bool, maximized: Option<AreaId>,
@@ -1028,12 +1044,21 @@ mod tests {
 
     #[test]
     fn area_width_matches_default_design_and_narrow_splits() {
-        let (mut tree, _) = Origin::Design.tree();
-        let plate = tree.lead_plate_area(None).unwrap();
-        let code = tree.showing(Editor::Code).unwrap();
         let width = |tree: &AreaTree, area, room, narrow, alone| {
             tree.area_width(area, room, narrow, alone, 3.0, (216.0, 50.0))
         };
+
+        // Default startup Design: 3D view on the left, Project browser docked on the right (380pt).
+        let (startup, _) = Origin::Design.tree();
+        let startup_plate = startup.lead_plate_area(None).unwrap();
+        let startup_plates = startup.showing(Editor::Plates).unwrap();
+        assert_eq!(width(&startup, startup_plate, 1600.0, false, None), Some(1220.0));
+        assert_eq!(width(&startup, startup_plates, 1600.0, false, None), Some(377.0));
+
+        // Nested 4-pane Design layout (with Parts/Plates left, Code centre-right, Slicer/Overrides right).
+        let mut tree = crate::workspaces::design_with_parts((true, None));
+        let plate = tree.lead_plate_area(None).unwrap();
+        let code = tree.showing(Editor::Code).unwrap();
         for (room, expected) in [(1594.0, 581.0), (1600.0, 587.0), (1500.0, 487.0), (1700.0, 687.0)] {
             assert_eq!(width(&tree, plate, room, false, None), Some(expected));
         }
@@ -1076,13 +1101,13 @@ mod tests {
             0.3,
         ).numbered();
         let parts_area = split.showing(Editor::Parts).unwrap();
-        let extra = [(Editor::Parts, Editor::Slice, false)];
+        let extra = [(Editor::Parts, Editor::Analysis, false)];
         let map = Present { extra: &extra, ..Present::default() }
             .with_area_extra(&split, Some((parts_area, Editor::Part, false)));
         for editor in [Editor::Plates, Editor::Parts, Editor::Viewport] {
             assert_eq!(template_of(&map, editor.tab()), live_id!(CloseableTab), "{editor:?} should be closable");
         }
-        assert_eq!(template_of(&map, Editor::Slice.tab()), live_id!(PermanentTab), "transient Slice stays permanent");
+        assert_eq!(template_of(&map, Editor::Analysis.tab()), live_id!(PermanentTab), "transient Analysis stays permanent");
         assert_eq!(template_of(&map, Editor::Part.tab()), live_id!(PermanentTab), "transient Part stays permanent");
 
         // Maximized single-tab area in a multi-area workspace stays closable (closing it restores the other area).

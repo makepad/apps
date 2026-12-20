@@ -1,16 +1,22 @@
-//! Fab's About screen, a modal panel with two tabs: About (Fab's name, version and credits), and
-//! External Resources and Licences (every external resource Fab uses: what it takes, from where,
-//! under which licence, whether it is on and when it was last used, with the firmware network's
-//! projects and tokens before the built-in data: [`crate::model_sources::resources`],
-//! [`crate::firmware_net::resource`]). Help › External Resources and Licences… opens it on the
-//! second tab.
+//! Fab's About dialog, a modal panel with three tabs:
+//! - About (Fab's name, version and credits);
+//! - External Resources and Licences (every external resource Fab uses: what it takes, from where,
+//!   under which licence, whether it is on and when it was last used, with the firmware network's
+//!   projects and tokens before the built-in data: [`crate::model_sources::resources`],
+//!   [`crate::firmware_net::resource`]);
+//! - 3D Model Sources (where Fab may get electronics part 3D models, with a switch per source and
+//!   EasyEDA's confirmation warning before turning it on).
 //!
-//! Cost: per draw, the shown tab and the choices compared with the state's (no copy); the texts
-//! are set, and the choices copied, only when they differ.
+//! Help › External Resources and Licences… opens the second tab; Edit › 3D Model Sources… opens
+//! the third tab.
+//!
+//! Cost: per draw, the shown tab, sub-page and choices are compared with the state's (no copy);
+//! texts are set and choices copied only when they differ.
 
 use crate::api::*;
 use crate::firmware_net::{FirmwareNet, TokenEntry};
-use crate::model_sources::{resources, ModelSources};
+use crate::model_sources::{resources, ModelSource, ModelSources, EASYEDA_WARNING, EASYEDA_WARNING_TITLE};
+use crate::ui::model_sources::note as model_source_note;
 use makepad_widgets_core::*;
 
 /// Target height (points) of the scrollable External Resources and Licences tab body.
@@ -29,7 +35,9 @@ script_mod! {
     use mod.widgets.*
 
     let Wrapped = mod.widgets.FabLabel{ width: Fill height: Fit flow: Right{wrap: true} }
+    let Note = mod.widgets.FabLabelMuted{ width: Fill height: Fit flow: Right{wrap: true} margin: Inset{left: 26} }
     let Heading = mod.widgets.FabHeaderLabel{ width: Fill height: Fit margin: Inset{top: 6} }
+    let Buttons = View{ width: Fill height: Fit flow: Right spacing: 8 align: Align{x: 0.0 y: 0.5} margin: Inset{top: 6} }
 
     mod.widgets.FabAboutBase = #(FabAbout::register_widget(vm))
     mod.widgets.FabAbout = set_type_default() do mod.widgets.FabAboutBase{
@@ -64,6 +72,7 @@ script_mod! {
                             a11y: {role: "tab_list" label: "About"}
                             tab_about := mod.widgets.FabUnderlineTab{ text: "About" a11y: {label: "About"} }
                             tab_licences := mod.widgets.FabUnderlineTab{ text: "External Resources and Licences" a11y: {label: "External Resources and Licences"} }
+                            tab_sources := mod.widgets.FabUnderlineTab{ text: "3D Model Sources" a11y: {label: "3D Model Sources"} }
                         }
                         Filler{}
                         close := mod.widgets.FabIconButton{
@@ -110,6 +119,33 @@ script_mod! {
                                 r5_text := Wrapped{ text: "" }
                             }
                         }
+                        // 3D model sources settings and EasyEDA confirmation warning
+                        sources_page := View{
+                            visible: false
+                            width: Fill height: Fit flow: Down
+                            settings := View{
+                                width: Fill height: Fit flow: Down spacing: 6
+                                Wrapped{ text: "Where Fab may get the 3D models of electronics parts. Fab keeps what it gets in your own part library; none of these models is shipped with Fab." }
+                                mod.widgets.FabHr{}
+                                kicad_local := mod.widgets.FabCheckBox{ text: "KiCad library, from a KiCad installed on this computer" a11y: {label: "KiCad library from this computer"} }
+                                kicad_local_note := Note{}
+                                kicad_download := mod.widgets.FabCheckBox{ text: "KiCad library, downloaded one model at a time from KiCad's repository" a11y: {label: "KiCad library downloads"} }
+                                kicad_download_note := Note{}
+                                easyeda := mod.widgets.FabCheckBox{ text: "EasyEDA part service (easyeda.com)" a11y: {label: "EasyEDA part service"} }
+                                easyeda_note := Note{}
+                            }
+                            warning := View{
+                                visible: false
+                                width: Fill height: Fit flow: Down spacing: 6
+                                warning_title := mod.widgets.FabTitleLabel{ text: "" }
+                                warning_text := Wrapped{ text: "" }
+                                Buttons{
+                                    Filler{}
+                                    cancel := mod.widgets.FabButton{ text: "Cancel" }
+                                    accept := mod.widgets.FabButtonAccent{ text: "Turn on" }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -117,15 +153,54 @@ script_mod! {
     }
 }
 
+/// Which distinct body height slot the About dialog is displaying.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AboutView {
+    #[default]
+    About,
+    Licences,
+    SourcesSettings,
+    SourcesWarning,
+}
+
+impl AboutView {
+    fn of(tab: AboutTab, sources_page: SourcesPage) -> Self {
+        match tab {
+            AboutTab::About => Self::About,
+            AboutTab::Licences => Self::Licences,
+            AboutTab::ModelSources => match sources_page {
+                SourcesPage::EasyEdaWarning => Self::SourcesWarning,
+                _ => Self::SourcesSettings,
+            },
+        }
+    }
+
+    fn fixed_height(self) -> Option<f64> {
+        match self {
+            Self::Licences => Some(LICENCES_PAGE_H),
+            _ => None,
+        }
+    }
+
+    fn slot(self) -> usize {
+        match self {
+            Self::About => 0,
+            Self::Licences => 1,
+            Self::SourcesSettings => 2,
+            Self::SourcesWarning => 3,
+        }
+    }
+}
+
 #[derive(Default)]
 struct AboutHeightAnim {
-    /// Cached natural height of `about_page` once measured on draw.
-    about_h: Option<f64>,
-    /// Which tab this transition is settling onto (`false` = About, `true` = Licences).
-    target_licences: bool,
+    /// Cached natural height of each `Fit` view once measured on draw.
+    cached_h: [Option<f64>; 4],
+    /// Which view this transition is settling onto.
+    target: AboutView,
     active: bool,
-    /// Waiting one draw pass to measure `about_page` before starting the shrink transition.
-    await_about_h: bool,
+    /// Waiting one draw pass to measure an uncached `Fit` page before starting the transition.
+    await_measure: bool,
     from_h: f64,
     to_h: f64,
     current_h: f64,
@@ -136,18 +211,18 @@ struct AboutHeightAnim {
 }
 
 impl AboutHeightAnim {
-    fn snap(&mut self, cx: &mut Cx, view: &View, licences: bool) {
-        self.target_licences = licences;
+    fn target_h(&self, view: AboutView) -> Option<f64> {
+        view.fixed_height().or(self.cached_h[view.slot()])
+    }
+
+    fn snap(&mut self, cx: &mut Cx, view: &View, target: AboutView) {
+        self.target = target;
         self.active = false;
-        self.await_about_h = false;
+        self.await_measure = false;
         self.progress = 1.0;
         self.last = None;
         self.frame = NextFrame::default();
-        if licences {
-            self.from_h = LICENCES_PAGE_H;
-            self.to_h = LICENCES_PAGE_H;
-            self.current_h = LICENCES_PAGE_H;
-        } else if let Some(h) = self.about_h {
+        if let Some(h) = self.target_h(target) {
             self.from_h = h;
             self.to_h = h;
             self.current_h = h;
@@ -155,40 +230,37 @@ impl AboutHeightAnim {
         self.apply(cx, view);
     }
 
-    fn transition(&mut self, cx: &mut Cx, view: &View, licences: bool) {
+    fn transition(&mut self, cx: &mut Cx, view: &View, target: AboutView) {
         let measured_pages = view.view(cx, ids!(modal.content.card.pages)).area().rect(cx).size.y;
         let from = if self.current_h > 1.0 {
             self.current_h
         } else if measured_pages > 1.0 {
             measured_pages
-        } else if licences {
-            self.about_h.unwrap_or(180.0)
         } else {
-            LICENCES_PAGE_H
+            self.target_h(self.target).unwrap_or(180.0)
         };
-        self.target_licences = licences;
+        self.target = target;
         self.last = None;
 
-        if !licences && self.about_h.is_none() {
-            // Opened directly on External Resources and Licences: hold current height for one
-            // draw pass so `about_page` lays out at its true natural height before easing down.
+        let Some(to) = self.target_h(target) else {
+            // Target `Fit` page has not been measured yet: hold current height for one draw pass
+            // so the target lays out at its natural height before easing smoothly.
             self.from_h = from;
             self.to_h = from;
             self.current_h = from;
             self.active = false;
-            self.await_about_h = true;
+            self.await_measure = true;
             self.progress = 0.0;
             self.frame = NextFrame::default();
             self.apply(cx, view);
             return;
-        }
+        };
 
-        let to = if licences { LICENCES_PAGE_H } else { self.about_h.unwrap() };
         self.start(cx, view, from, to);
     }
 
     fn start(&mut self, cx: &mut Cx, view: &View, from: f64, to: f64) {
-        self.await_about_h = false;
+        self.await_measure = false;
         self.from_h = from;
         self.to_h = to;
         self.current_h = from;
@@ -202,7 +274,8 @@ impl AboutHeightAnim {
             self.apply(cx, view);
             return;
         }
-        let full_span = (LICENCES_PAGE_H - self.about_h.unwrap_or(180.0)).abs().max(40.0);
+        let about_ref = self.cached_h[AboutView::About.slot()].unwrap_or(180.0);
+        let full_span = (LICENCES_PAGE_H - about_ref).abs().max(40.0);
         let span_frac = (delta / full_span).clamp(0.45, 1.0);
         self.duration = ABOUT_TAB_ANIM_S * span_frac;
         self.progress = 0.0;
@@ -237,10 +310,10 @@ impl AboutHeightAnim {
 
     fn apply(&self, cx: &mut Cx, view: &View) {
         let pages = view.view(cx, ids!(modal.content.card.pages));
-        let next_h = if self.active || self.await_about_h {
+        let next_h = if self.active || self.await_measure {
             Size::Fixed(self.current_h.max(1.0))
-        } else if self.target_licences {
-            Size::Fixed(LICENCES_PAGE_H)
+        } else if let Some(h) = self.target.fixed_height() {
+            Size::Fixed(h)
         } else {
             Size::fit()
         };
@@ -258,19 +331,22 @@ pub struct FabAbout {
     view: View,
     #[rust]
     shown: bool,
-    /// The tab shown and the choices the licences' texts were made from.
+    /// The tab, model-sources sub-page and choices the dialog texts were made from.
     #[rust]
-    tab: Option<(bool, ModelSources, FirmwareNet, Result<Vec<TokenEntry>, String>)>,
+    tab: Option<(AboutTab, SourcesPage, ModelSources, FirmwareNet, Result<Vec<TokenEntry>, String>)>,
     #[rust]
     height_anim: AboutHeightAnim,
 }
 
 impl FabAbout {
-    fn show(&mut self, cx: &mut Cx, licences: bool, sources: &ModelSources, net: &FirmwareNet, tokens: &Result<Vec<TokenEntry>, String>) {
-        self.view.widget(cx, ids!(about_page)).set_visible(cx, !licences);
-        self.view.widget(cx, ids!(licences_page)).set_visible(cx, licences);
-        self.view.radio_button(cx, ids!(tab_about)).set_active(cx, !licences, Animate::No);
-        self.view.radio_button(cx, ids!(tab_licences)).set_active(cx, licences, Animate::No);
+    fn show(&mut self, cx: &mut Cx, tab: AboutTab, sources_page: SourcesPage, sources: &ModelSources, net: &FirmwareNet, tokens: &Result<Vec<TokenEntry>, String>) {
+        self.view.widget(cx, ids!(about_page)).set_visible(cx, tab == AboutTab::About);
+        self.view.widget(cx, ids!(licences_page)).set_visible(cx, tab == AboutTab::Licences);
+        self.view.widget(cx, ids!(sources_page)).set_visible(cx, tab == AboutTab::ModelSources);
+        self.view.radio_button(cx, ids!(tab_about)).set_active(cx, tab == AboutTab::About, Animate::No);
+        self.view.radio_button(cx, ids!(tab_licences)).set_active(cx, tab == AboutTab::Licences, Animate::No);
+        self.view.radio_button(cx, ids!(tab_sources)).set_active(cx, tab == AboutTab::ModelSources, Animate::No);
+
         let mut rows = resources(sources);
         rows.insert(rows.len() - 1, crate::firmware_net::resource(net, tokens));
         for (i, (title, text)) in [(ids!(r0), ids!(r0_text)), (ids!(r1), ids!(r1_text)),
@@ -282,6 +358,23 @@ impl FabAbout {
             self.view.label(cx, title).set_text(cx, row.map_or("", |r| r.title.as_str()));
             self.view.label(cx, text).set_text(cx, &row.map_or(String::new(), |r| r.lines.join("\n")));
         }
+
+        let sp = self.view.view(cx, ids!(modal.content.card.pages.sources_page));
+        let show_warning = sources_page == SourcesPage::EasyEdaWarning;
+        sp.view(cx, ids!(settings)).set_visible(cx, !show_warning);
+        sp.view(cx, ids!(warning)).set_visible(cx, show_warning);
+        for (id, source) in [
+            (ids!(settings.kicad_local), ModelSource::KicadLocal),
+            (ids!(settings.kicad_download), ModelSource::KicadDownload),
+            (ids!(settings.easyeda), ModelSource::EasyEda),
+        ] {
+            sp.check_box(cx, id).set_active(cx, sources.on(source), Animate::No);
+        }
+        sp.label(cx, ids!(settings.kicad_local_note)).set_text(cx, &model_source_note(sources, ModelSource::KicadLocal));
+        sp.label(cx, ids!(settings.kicad_download_note)).set_text(cx, &model_source_note(sources, ModelSource::KicadDownload));
+        sp.label(cx, ids!(settings.easyeda_note)).set_text(cx, &model_source_note(sources, ModelSource::EasyEda));
+        sp.label(cx, ids!(warning.warning_title)).set_text(cx, EASYEDA_WARNING_TITLE);
+        sp.label(cx, ids!(warning.warning_text)).set_text(cx, EASYEDA_WARNING);
     }
 }
 
@@ -297,56 +390,96 @@ impl Widget for FabAbout {
                 cx.action(ShellAction::ShowAbout(false));
             }
             if self.view.radio_button(cx, ids!(tab_about)).clicked(actions) {
-                cx.action(ShellAction::AboutTab(false));
+                cx.action(ShellAction::AboutTab(AboutTab::About));
             }
             if self.view.radio_button(cx, ids!(tab_licences)).clicked(actions) {
-                cx.action(ShellAction::AboutTab(true));
+                cx.action(ShellAction::AboutTab(AboutTab::Licences));
+            }
+            if self.view.radio_button(cx, ids!(tab_sources)).clicked(actions) {
+                cx.action(ShellAction::AboutTab(AboutTab::ModelSources));
+            }
+            let sp = self.view.view(cx, ids!(modal.content.card.pages.sources_page));
+            for (id, source) in [
+                (ids!(settings.kicad_local), ModelSource::KicadLocal),
+                (ids!(settings.kicad_download), ModelSource::KicadDownload),
+                (ids!(settings.easyeda), ModelSource::EasyEda),
+            ] {
+                if let Some(on) = sp.check_box(cx, id).changed(actions) {
+                    cx.action(ShellAction::SetModelSource(source, on));
+                }
+            }
+            if sp.button(cx, ids!(warning.cancel)).clicked(actions) {
+                cx.action(ShellAction::ModelSourcesPage(SourcesPage::Settings));
+            }
+            if sp.button(cx, ids!(warning.accept)).clicked(actions) {
+                cx.action(ShellAction::AcceptEasyEda);
             }
         }
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        let mut active_licences = false;
+        let mut active_view = AboutView::About;
         let mut is_open = self.shown;
         if let Some(state) = scope.data.get::<AppState>() {
             let was_open = self.shown;
             is_open = state.ui.about_open;
-            active_licences = state.ui.about_licences;
+            let active_tab = state.ui.about_tab;
+            let sources_page = state.ui.sources_page;
+            active_view = AboutView::of(active_tab, sources_page);
             if is_open != self.shown {
                 self.shown = is_open;
                 let modal = self.view.modal(cx, ids!(modal));
                 if self.shown {
-                    self.height_anim.snap(cx, &self.view, active_licences);
+                    self.height_anim.snap(cx, &self.view, active_view);
                     modal.open(cx);
                 } else {
                     self.height_anim.active = false;
-                    self.height_anim.await_about_h = false;
+                    self.height_anim.await_measure = false;
                     self.height_anim.frame = NextFrame::default();
                     modal.close(cx);
                 }
             }
-            let prev_tab = self.tab.as_ref().map(|(tab, ..)| *tab);
-            let same = self.tab.as_ref().is_some_and(|(tab, sources, net, tokens)| {
-                *tab == active_licences && *sources == state.model_sources && *net == state.firmware_net && *tokens == state.firmware_tokens
+            let prev_view = self.tab.as_ref().map(|(tab, sp, ..)| AboutView::of(*tab, *sp));
+            let sources_changed = self.tab.as_ref().is_some_and(|(_, _, sources, ..)| *sources != state.model_sources);
+            let same = self.tab.as_ref().is_some_and(|(tab, sp, sources, net, tokens)| {
+                *tab == active_tab
+                    && *sp == sources_page
+                    && *sources == state.model_sources
+                    && *net == state.firmware_net
+                    && *tokens == state.firmware_tokens
             });
             if !same {
-                self.show(cx, active_licences, &state.model_sources, &state.firmware_net, &state.firmware_tokens);
-                self.tab = Some((active_licences, state.model_sources.clone(), state.firmware_net.clone(), state.firmware_tokens.clone()));
+                if sources_changed {
+                    self.height_anim.cached_h[AboutView::SourcesSettings.slot()] = None;
+                }
+                self.show(cx, active_tab, sources_page, &state.model_sources, &state.firmware_net, &state.firmware_tokens);
+                self.tab = Some((
+                    active_tab,
+                    sources_page,
+                    state.model_sources.clone(),
+                    state.firmware_net.clone(),
+                    state.firmware_tokens.clone(),
+                ));
                 if is_open {
-                    if was_open && prev_tab.is_some_and(|p| p != active_licences) {
-                        self.height_anim.transition(cx, &self.view, active_licences);
+                    if was_open && prev_view.is_some_and(|p| p != active_view) {
+                        self.height_anim.transition(cx, &self.view, active_view);
                     } else {
-                        self.height_anim.snap(cx, &self.view, active_licences);
+                        self.height_anim.snap(cx, &self.view, active_view);
                     }
                 }
             }
         }
         let step = self.view.draw_walk(cx, scope, walk);
-        if is_open && !active_licences {
-            let measured = self.view.view(cx, ids!(modal.content.card.pages.about_page)).area().rect(cx).size.y;
+        if is_open && active_view.fixed_height().is_none() {
+            let page_id = match active_view {
+                AboutView::About => ids!(modal.content.card.pages.about_page),
+                AboutView::SourcesSettings | AboutView::SourcesWarning => ids!(modal.content.card.pages.sources_page),
+                AboutView::Licences => unreachable!(),
+            };
+            let measured = self.view.view(cx, page_id).area().rect(cx).size.y;
             if measured > 1.0 {
-                self.height_anim.about_h = Some(measured);
-                if self.height_anim.await_about_h {
+                self.height_anim.cached_h[active_view.slot()] = Some(measured);
+                if self.height_anim.await_measure {
                     let from = self.height_anim.from_h;
                     self.height_anim.start(cx, &self.view, from, measured);
                 } else if !self.height_anim.active {
@@ -413,7 +546,7 @@ mod tests {
         }
         target.draw(&mut test);
 
-        // 1. Top-right X button lives on the header row aligned with the tabs (no bottom Close text button).
+        // 1. Top-right X button lives on the header row aligned with all three tabs (no bottom Close text button).
         let card = test.root.view(&test.cx, ids!(modal.content.card));
         let header = test.root.view(&test.cx, ids!(modal.content.card.header));
         let tabs = header.view(&test.cx, ids!(tabs));
@@ -453,7 +586,7 @@ mod tests {
         };
 
         // 2. Switching to External Resources and Licences smoothly eases height upward from about_h -> 420.
-        test.state.borrow_mut().apply_core(&ShellAction::AboutTab(true));
+        test.state.borrow_mut().apply_core(&ShellAction::AboutTab(AboutTab::Licences));
         target.draw(&mut test);
         let start_h = test.root.view(&test.cx, ids!(modal.content.card.pages)).area().rect(&test.cx).size.y;
         assert!((start_h - about_h).abs() < 1.0, "no single-frame jump on tab switch: start={start_h} about={about_h}");
@@ -464,17 +597,24 @@ mod tests {
         assert!(mid_frac > 0.75, "quartic ease-out covers >75% of travel by midpoint (non-linear): frac={mid_frac:.2}, grow={grow:?}");
         assert!((*grow.last().unwrap() - LICENCES_PAGE_H).abs() < 0.5, "settles cleanly at licences height: {:?}", grow.last());
 
-        // 3. Switching back to About smoothly eases height downward from 420 -> about_h.
-        test.state.borrow_mut().apply_core(&ShellAction::AboutTab(false));
+        // 3. Switching to 3D Model Sources eases from 420 to the sources page natural height.
+        test.state.borrow_mut().apply_core(&ShellAction::AboutTab(AboutTab::ModelSources));
         target.draw(&mut test);
-        let (shrink, _t2) = run_anim(&mut test, &mut target, t1 + 0.05);
+        let (to_sources, t2) = run_anim(&mut test, &mut target, t1 + 0.05);
+        assert!(to_sources.len() >= 5, "height eases smoothly to 3D Model Sources: {to_sources:?}");
+        let sources_h = test.root.view(&test.cx, ids!(modal.content.card.pages.sources_page)).area().rect(&test.cx).size.y;
+        assert!(sources_h > 100.0 && sources_h < LICENCES_PAGE_H, "sources page lays out naturally: {sources_h}");
+        assert!((*to_sources.last().unwrap() - sources_h).abs() < 1.0, "settles cleanly at sources height: {:?}", to_sources.last());
+
+        // 4. Switching back to About smoothly eases height to about_h.
+        test.state.borrow_mut().apply_core(&ShellAction::AboutTab(AboutTab::About));
+        target.draw(&mut test);
+        let (shrink, _t3) = run_anim(&mut test, &mut target, t2 + 0.05);
         assert!(shrink.len() >= 5, "height shrinks smoothly across multiple frames: {shrink:?}");
         assert!(shrink.windows(2).all(|w| w[1] <= w[0] + 1e-6), "shrinking height is monotonic: {shrink:?}");
-        let shrink_mid_frac = (LICENCES_PAGE_H - shrink[shrink.len() / 2]) / (LICENCES_PAGE_H - about_h);
-        assert!(shrink_mid_frac > 0.75, "shrink uses quartic ease-out: frac={shrink_mid_frac:.2}, shrink={shrink:?}");
         assert!((*shrink.last().unwrap() - about_h).abs() < 1.0, "settles cleanly back to natural about height: {:?}", shrink.last());
 
-        // 4. Clicking the top-right X button emits ShellAction::ShowAbout(false).
+        // 5. Clicking the top-right X button emits ShellAction::ShowAbout(false).
         let pos = close.area().rect(&test.cx).pos + close.area().rect(&test.cx).size * 0.5;
         let mut closed = false;
         for ev in [
@@ -496,7 +636,7 @@ mod tests {
         }
         assert!(closed, "clicking top-right X button closes the About dialog");
 
-        // 5. Opening directly on External Resources and Licences (about_h uncached) and switching
+        // 6. Opening directly on External Resources and Licences (about_h uncached) and switching
         //    to About measures about_page without jumping and smoothly eases down from 420 -> about_h.
         let mut direct = PartTest::new(|vm| {
             crate::script_mod(vm);
@@ -508,7 +648,7 @@ mod tests {
         direct_target.draw(&mut direct);
         let initial_h = direct.root.view(&direct.cx, ids!(modal.content.card.pages)).area().rect(&direct.cx).size.y;
         assert!((initial_h - LICENCES_PAGE_H).abs() < 1.0, "opens directly at licences height: {initial_h}");
-        direct.state.borrow_mut().apply_core(&ShellAction::AboutTab(false));
+        direct.state.borrow_mut().apply_core(&ShellAction::AboutTab(AboutTab::About));
         direct_target.draw(&mut direct);
         let held_h = direct.root.view(&direct.cx, ids!(modal.content.card.pages)).area().rect(&direct.cx).size.y;
         assert!((held_h - LICENCES_PAGE_H).abs() < 1.0, "holds licences height during measure frame (zero jump): {held_h}");
@@ -516,5 +656,40 @@ mod tests {
         assert!(direct_shrink.len() >= 5, "animates smoothly down after measuring about_page: {direct_shrink:?}");
         assert!(direct_shrink.windows(2).all(|w| w[1] <= w[0] + 1e-6));
         assert!((*direct_shrink.last().unwrap() - about_h).abs() < 1.0, "settles at measured about height: {:?}", direct_shrink.last());
+
+        // 7. Edit > 3D Model Sources opens the About dialog directly on the 3D Model Sources tab
+        //    (not a dock overlay page), and EasyEDA confirmation runs inline inside that tab.
+        let mut src = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabAbout{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let mut src_target = ModalTarget::new(&mut src.cx);
+        {
+            let mut s = src.state.borrow_mut();
+            s.apply_core(&ShellAction::ShowModelSources(Some(SourcesPage::Settings)));
+            assert!(s.ui.about_open && s.ui.about_tab == AboutTab::ModelSources && s.ui.page.is_none());
+        }
+        src_target.draw(&mut src);
+        let sp = src.root.view(&src.cx, ids!(modal.content.card.pages.sources_page));
+        assert!(sp.visible(), "sources page visible when opened via ShowModelSources(Settings)");
+        assert!(sp.view(&src.cx, ids!(settings)).visible() && !sp.view(&src.cx, ids!(warning)).visible());
+        {
+            let mut s = src.state.borrow_mut();
+            s.apply_core(&ShellAction::SetModelSource(ModelSource::EasyEda, true));
+            assert_eq!(s.ui.sources_page, SourcesPage::EasyEdaWarning);
+            assert!(s.ui.about_open && s.ui.about_tab == AboutTab::ModelSources);
+            assert!(!s.model_sources.easyeda, "EasyEDA stays off until accepted");
+        }
+        src_target.draw(&mut src);
+        assert!(!sp.view(&src.cx, ids!(settings)).visible() && sp.view(&src.cx, ids!(warning)).visible());
+        {
+            let mut s = src.state.borrow_mut();
+            s.apply_core(&ShellAction::AcceptEasyEda);
+            assert!(s.model_sources.easyeda && s.ui.sources_page == SourcesPage::Settings);
+        }
+        src_target.draw(&mut src);
+        assert!(sp.view(&src.cx, ids!(settings)).visible() && !sp.view(&src.cx, ids!(warning)).visible());
+        assert!(sp.check_box(&src.cx, ids!(settings.easyeda)).active(&src.cx));
     }
 }

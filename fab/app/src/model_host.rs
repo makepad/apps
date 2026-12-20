@@ -68,6 +68,8 @@ pub enum Job {
     /// Mesh the field parts too (Mesh shading) or not: the plate built again.
     MeshFields(bool),
     Modelling(fab_model::Modelling),
+    /// Enable (Print mode) or freeze (Design mode) dynamic auto-arrangement of unplaced objects.
+    AutoArrange(bool),
     ExactDetail(f64),
     /// A `fab.*` tool call (`tool` is the short name).
     Call { id: u64, tool: String, args: Value },
@@ -115,8 +117,24 @@ pub enum Job {
     /// when the text was written for it (a selector picked again on a parameter's draft).
     Source { id: u64, file: String, text: String, param: Option<(String, PValue)> },
     /// Commit structured changes of the project and its scripts as one undo step (a direct
-    /// plate edit).
-    Edit { id: u64, edits: Vec<fab_model::Change> },
+    /// plate edit). Optional `bevel_cap` auto-clamps failing sketch bevel/chamfer edits to the
+    /// largest size that actually fits instead of silently dropping the edit and resetting to 0.
+    Edit { id: u64, edits: Vec<fab_model::Change>, bevel_cap: Option<Box<SketchBevelCap>> },
+    /// Amend the top undo step (`seq`) in place by restoring its pre-edit snapshot, running `inner`
+    /// (with optional pre-operation picks restored for FaceTransform), and coalescing back into the
+    /// same undo step so post-operation Tab adjustments never stack transforms or extra undo steps.
+    Amend { seq: u64, inner: Box<Job>, pre_picks: Option<Vec<fab_ai::picks::Pick>> },
+    /// Direct-manipulation Loc / Rot / Scale / Extrude committed from the Face Gizmo on picked
+    /// face(s) of `object`, as one undo step.
+    FaceTransform {
+        id: u64,
+        object: String,
+        picks: Vec<String>,
+        label: String,
+        origin: [f64; 3],
+        frame: [[f64; 3]; 3],
+        op: fab::api::FaceTransformOp,
+    },
     /// A command's value committed as the changes its template writes. Refused, the nearest value
     /// toward `good` (one the drag saw build, or `from`, where the model is) that builds is searched
     /// and committed, as a part's value is: the kernel's own stop. Nothing commits at `from`.
@@ -130,6 +148,9 @@ pub enum Job {
     /// What a command at the picks (`picks`, none: all) would write, and its handle
     /// ([`fab_ai::round::Plan`]); answered as [`HostAction::RoundPlan`].
     RoundPlan { id: u64, picks: Vec<String>, op: fab_ai::round::Op },
+    /// Bidirectional edge bevel plan (`round` + optional `chamfer`) for selected edges;
+    /// answered as [`HostAction::EdgeBevelPlan`].
+    EdgeBevelPlan { id: u64, picks: Vec<String> },
     /// Measure the two clicked seating planes against the current evaluated parts.
     Fit { id: u64, a: FitPick, b: FitPick, turn: f64 },
     /// Resolve a complete deletion selection against the worker's current head.
@@ -264,6 +285,20 @@ pub enum PreviewReq {
     /// A command's batch at a dragged value (a round on a pick), as its commit would make it:
     /// `key` names the command for the answer.
     Changes { key: String, value: PValue, changes: Vec<fab_model::Change>, at_step: bool },
+    /// Post-operation Tab preview evaluated against the pre-edit snapshot of undo step `seq`.
+    ChangesOnBase { seq: u64, key: String, value: PValue, changes: Vec<fab_model::Change> },
+    /// Post-operation Tab preview of a Face Gizmo transform against the pre-edit snapshot `seq`.
+    FaceTransformOnBase {
+        seq: u64,
+        key: String,
+        object: String,
+        picks: Vec<String>,
+        pre_picks: Vec<fab_ai::picks::Pick>,
+        label: String,
+        origin: [f64; 3],
+        frame: [[f64; 3]; 3],
+        op: fab::api::FaceTransformOp,
+    },
     Source { file: String, text: String },
     Drop { paths: Vec<PathBuf> },
 }
@@ -341,6 +376,8 @@ pub struct Done {
     pub review: Mutex<Option<Result<Review, String>>>,
     /// The rebuilt plate and its scene, when the head moved.
     pub update: Option<PlateUpdate>,
+    /// Lightweight measurement-only update when no geometry or scene rebuild was needed.
+    pub measures: Option<(Vec<fab::api::Measurement>, u64)>,
     pub status: Status,
     pub model_changed: bool,
     pub check_slice: Option<Arc<Evaluated>>,
@@ -351,6 +388,8 @@ pub struct Done {
     /// A parameter commit that did not build as asked: the value committed instead and
     /// why the asked value was refused (the raw failure text).
     pub capped: Option<(PValue, String)>,
+    /// Face triangle mesh for a `ViewPick` hover on an exact face (zero-copy, not JSON-encoded).
+    pub hover_surface: Option<Arc<fab_ai::picks::FaceSurface>>,
 }
 
 /// A render request, prepared for the review renderer: what it draws and what reads the frames.
@@ -463,6 +502,8 @@ pub enum HostAction {
     SubobjectSplit(Box<SubobjectSplitDone>),
     /// The plan of a round asked with [`ModelHost::round_plan`] (`id`), or why there is none.
     RoundPlan { id: u64, plan: Box<Result<fab_ai::round::Plan, String>> },
+    /// The bidirectional edge bevel plan asked with [`ModelHost::edge_bevel_plan`] (`id`).
+    EdgeBevelPlan { id: u64, plan: Box<Result<fab_ai::round::EdgeBevelPlan, String>> },
     Fit { id: u64, result: Result<Arc<PlateFit>, String> },
     /// A field a part asked for was solved: queue it for the model ([`ModelHost::solved`]).
     Solved(Mutex<Option<Box<Solved>>>),
@@ -734,7 +775,7 @@ fn show_grown(session: &mut Session, scenes: &mut Scenes, overlay: SurfaceOverla
         if faded {
             log!("fab: {part} faded in");
         }
-        Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status: status(session), model_changed: settled, check_slice: None, source_files: None, source_problem: None, capped: None })));
+        Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: settled, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
         Cx::post_action(HostAction::GrownBuilt);
     }
     log!("fab: {part} shape built in {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
@@ -761,13 +802,14 @@ fn scene_inputs(ev: &Evaluated) -> Vec<SceneInput<'_>> {
         mesh_inputs(&mut inputs, mesh);
         let report = &ev.printability;
         if ev.is_viewed(i) {
-            // The display mesh above and these limits determine both overlays.
+            // The display mesh above and these limits determine all overlays.
             inputs.extend([Bytes(Cow::Borrowed(&[2])), Bytes(Cow::Owned(report.overhang_limit.to_bits().to_le_bytes().to_vec()))]);
             let cfg = report.thickness_config;
-            let limits = [cfg.critical_mm, cfg.warn_mm, cfg.search_max_mm, cfg.opposing_cos];
+            let limits = [cfg.critical_mm, cfg.warn_mm, cfg.search_max_mm, cfg.opposing_cos, report.line_width, report.first_layer_height];
             inputs.extend([Bytes(Cow::Borrowed(&[2])), Bytes(Cow::Owned(limits.into_iter().flat_map(|x| x.to_bits().to_le_bytes()).collect()))]);
+            inputs.push(Bytes(Cow::Borrowed(report.filament_kind.as_bytes())));
         } else {
-            for degrees in [report.overhang.get(i), report.thickness.get(i)] {
+            for degrees in [report.overhang.get(i), report.thickness.get(i), report.flimsy.get(i), report.clearance.get(i), report.all_risk.get(i)] {
                 match degrees {
                     Some(d) => inputs.extend([Bytes(Cow::Borrowed(&[1])), count(d.len()), Bytes(Cow::Borrowed(d))]),
                     None => inputs.push(Bytes(Cow::Borrowed(&[0]))),
@@ -1117,6 +1159,7 @@ fn job_words(job: &Job) -> String {
     match job {
         Job::MakeCalibration { .. } => "the test part".to_string(),
         Job::Modelling(mode) => format!("rebuilding in {mode:?} mode"),
+        Job::AutoArrange(on) => if *on { "updating plate arrangement" } else { "freezing design positions" }.to_string(),
         Job::MeshFields(false) => "meshing the field parts".to_string(),
         Job::Thumbnail(_) => "a thumbnail".to_string(),
         Job::Painted(_) => "the plates' pictures".to_string(),
@@ -1183,7 +1226,8 @@ fn job_title(job: &Job) -> Option<String> {
         Job::Call { tool, .. } => tool_title(tool),
         Job::ImportMesh { made, .. } => format!("Placing {}", made.name),
         Job::MakePrintable { .. } => "Making it printable".to_string(),
-        Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::SeamBevel { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::ClayPitchReady { .. } | Job::Place { .. } => "Rebuilding the plate".to_string(),
+        Job::Amend { inner, .. } => return job_title(inner),
+        Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::FaceTransform { .. } | Job::Command { .. } | Job::SeamBevel { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::ClayPitchReady { .. } | Job::Place { .. } => "Rebuilding the plate".to_string(),
         Job::TestPrints { .. } | Job::LayTest { .. } => "Updating the test prints".to_string(),
         Job::History { undo, .. } => if *undo { "Undoing" } else { "Redoing" }.to_string(),
         Job::Quit { .. } => "Saving the plate before quitting".to_string(),
@@ -1191,7 +1235,7 @@ fn job_title(job: &Job) -> Option<String> {
         Job::Modelling(mode) => format!("Rebuilding in {mode:?} mode"),
         Job::MeshFields(true) => "Meshing the field parts".to_string(),
         Job::ExactDetail(_) => "Refining the exact parts".to_string(),
-        Job::MakeCalibration { .. } | Job::MeshFields(false) | Job::Thumbnail(_) | Job::Painted(_) | Job::PrintSetup { .. } | Job::ColourMode(..) | Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::Overlay(_) | Job::TestMode(_) | Job::OverhangList { .. } | Job::EncodeSheets { .. } | Job::ServeXr | Job::Preview { .. } | Job::SubobjectSplit { .. } | Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::ClayTier3Ready { .. } | Job::ClayPitchPlan { .. } | Job::RoundPlan { .. } => return None,
+        Job::MakeCalibration { .. } | Job::MeshFields(false) | Job::AutoArrange(_) | Job::Thumbnail(_) | Job::Painted(_) | Job::PrintSetup { .. } | Job::ColourMode(..) | Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::Overlay(_) | Job::TestMode(_) | Job::OverhangList { .. } | Job::EncodeSheets { .. } | Job::ServeXr | Job::Preview { .. } | Job::SubobjectSplit { .. } | Job::Solved(_) | Job::SetEnv { .. } | Job::Docs { .. } | Job::Memory { .. } | Job::Grown(_) | Job::GrownSettled(_) | Job::ClayTier3Ready { .. } | Job::ClayPitchPlan { .. } | Job::RoundPlan { .. } | Job::EdgeBevelPlan { .. } => return None,
     })
 }
 
@@ -1387,7 +1431,8 @@ mod load_hold {
 fn builds_model(job: &Job) -> bool {
     match job {
         Job::Modelling(_) | Job::SetEnv { .. } | Job::SnapshotOpen { .. } => true,
-        Job::ImportFile { .. } | Job::Calibration { .. } | Job::Open { .. } | Job::Demo { .. } | Job::Reload { .. } | Job::DeletePlate { .. } | Job::AddScripts { .. } | Job::ImportMesh { .. } | Job::MakePrintable { .. } | Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::Command { .. } | Job::SeamBevel { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::ClayPitchReady { .. } | Job::Place { .. } | Job::History { .. } => true,
+        Job::Amend { inner, .. } => builds_model(inner),
+        Job::ImportFile { .. } | Job::Calibration { .. } | Job::Open { .. } | Job::Demo { .. } | Job::Reload { .. } | Job::DeletePlate { .. } | Job::AddScripts { .. } | Job::ImportMesh { .. } | Job::MakePrintable { .. } | Job::Param { .. } | Job::Link { .. } | Job::Source { .. } | Job::Edit { .. } | Job::FaceTransform { .. } | Job::Command { .. } | Job::SeamBevel { .. } | Job::DeleteParts { .. } | Job::PaintEdit { .. } | Job::ClayPitchReady { .. } | Job::Place { .. } | Job::History { .. } => true,
         Job::Call { tool, .. } => matches!(tool.as_str(), "apply" | "script" | "exact" | "edges" | "weave" | "place" | "lay_flat" | "new" | "plates"),
         _ => false,
     }
@@ -1761,8 +1806,9 @@ pub fn tool_title(tool: &str) -> String {
 /// The call id a job answers, when it answers one.
 fn job_call_id(job: &Job) -> Option<u64> {
     match job {
+        Job::Amend { inner, .. } => job_call_id(inner),
         Job::SnapshotOpen { id, .. } => Some(*id),
-        Job::ImportFile { id, .. } | Job::Calibration { id, .. } | Job::Call { id, .. } | Job::Open { id, .. } | Job::Demo { id, .. } | Job::Reload { id } | Job::DeletePlate { id, .. } | Job::AddScripts { id, .. } | Job::Place { id, .. } | Job::Param { id, .. } | Job::Link { id, .. } | Job::Source { id, .. } | Job::Edit { id, .. } | Job::Command { id, .. } | Job::SeamBevel { id, .. } | Job::DeleteParts { id, .. } | Job::TestPrints { id, .. } | Job::LayTest { id, .. } | Job::PaintEdit { id, .. } | Job::ClayPitchReady { id, .. } | Job::History { id, .. } | Job::ImportMesh { id, .. } | Job::MakePrintable { id, .. } | Job::ViewPick { id, .. } => Some(*id),
+        Job::ImportFile { id, .. } | Job::Calibration { id, .. } | Job::Call { id, .. } | Job::Open { id, .. } | Job::Demo { id, .. } | Job::Reload { id } | Job::DeletePlate { id, .. } | Job::AddScripts { id, .. } | Job::Place { id, .. } | Job::Param { id, .. } | Job::Link { id, .. } | Job::Source { id, .. } | Job::Edit { id, .. } | Job::FaceTransform { id, .. } | Job::Command { id, .. } | Job::SeamBevel { id, .. } | Job::DeleteParts { id, .. } | Job::TestPrints { id, .. } | Job::LayTest { id, .. } | Job::PaintEdit { id, .. } | Job::ClayPitchReady { id, .. } | Job::History { id, .. } | Job::ImportMesh { id, .. } | Job::MakePrintable { id, .. } | Job::ViewPick { id, .. } => Some(*id),
         _ => None,
     }
 }
@@ -1777,6 +1823,7 @@ enum Owed {
     Fit(u64),
     Sheets(u64),
     Round(u64),
+    EdgeBevel(u64),
 }
 
 impl Owed {
@@ -1785,6 +1832,7 @@ impl Owed {
             Job::Fit { id, .. } => Owed::Fit(*id),
             Job::EncodeSheets { id, .. } => Owed::Sheets(*id),
             Job::RoundPlan { id, .. } => Owed::Round(*id),
+            Job::EdgeBevelPlan { id, .. } => Owed::EdgeBevel(*id),
             _ => job_call_id(job).map_or(Owed::Nothing, Owed::Call),
         }
     }
@@ -2113,6 +2161,8 @@ struct HostState {
     /// count stops), and the (part, field key) pairs the running ones were started for.
     clay_tier3_gen: Arc<AtomicU64>,
     clay_tier3_asked: Vec<(String, [u8; 32])>,
+    /// Initial `Evaluator::auto_arrange` flag (false in Design mode, true in Print mode & tests).
+    initial_auto_arrange: bool,
     /// The job [`HostState::init`] builds what an earlier run left on the bed under (no strip or
     /// card of its own): a plate opened from the list meanwhile cancels it ([`ModelHost::recovery`]).
     recovery: Option<JobHandle>,
@@ -2139,6 +2189,19 @@ struct ProcessCtx<'a> {
     seam_bevel_gen: &'a AtomicU64,
 }
 
+/// Metadata for auto-capping overflowing sketch bevel/chamfer commits (`PartAction::SketchRemake`).
+#[derive(Clone, Debug)]
+pub struct SketchBevelCap {
+    pub instance: String,
+    pub name: String,
+    pub param_key: String,
+    pub is_top: bool,
+    pub make: fab::api::SketchMake,
+    pub asked: f64,
+    pub good: f64,
+    pub decimals: u8,
+}
+
 /// Job facts captured before dispatch and additional results for the final reply.
 struct JobCompletion {
     previous_name: String,
@@ -2156,6 +2219,7 @@ impl HostState {
     fn init(&mut self) {
         let machine = crate::print::CheckSetup::fab_defaults().machine().expect("Fab defaults have a valid machine");
         let mut session = Session::new(machine, self.documents.clone(), crate::modelling_of(fab::view_prefs::load_modelling()));
+        session.eval.set_auto_arrange(self.initial_auto_arrange);
         session.holds_bodies = true;
         session.model.set_steps(self.steps.clone(), self.logged.clone());
         // The scripts' standard env: a case script reads its board whether or not the
@@ -2222,7 +2286,7 @@ impl HostState {
         // The empty model: the bed alone, so the view has something from the start.
         if let Ok(ev) = recovered {
             let scene = self.scenes.of(&session, &ev, self.overlay);
-            let done = Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), status: status_after_job(previous_switch, &mut session), model_changed: true, check_slice: None, source_files: Some(Arc::new(session.source_files())), source_problem: None, capped: None };
+            let done = Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(&mut session, ev, scene)), measures: None, status: status_after_job(previous_switch, &mut session), model_changed: true, check_slice: None, source_files: Some(Arc::new(session.source_files())), source_problem: None, capped: None, hover_surface: None };
             Cx::post_action(HostAction::Done(Box::new(done)));
         }
         self.session = Some(session);
@@ -2325,13 +2389,14 @@ impl HostState {
                 // answers the call, without one.
                 let shown = self.session.as_mut().and_then(|s| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| status(s))).ok());
                 match shown {
-                    Some(status) => HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person, images: Vec::new(), id, ok: false, text, review: Mutex::new(None), update: None, status, model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })),
+                    Some(status) => HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person, images: Vec::new(), id, ok: false, text, review: Mutex::new(None), update: None, measures: None, status, model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })),
                     None => HostAction::Answered { id, ok: false, text, person },
                 }
             }
             Owed::Fit(id) => HostAction::Fit { id, result: Err(what) },
             Owed::Sheets(id) => HostAction::Sheets { id, result: Err(what), made: None },
             Owed::Round(id) => HostAction::RoundPlan { id, plan: Box::new(Err(what)) },
+            Owed::EdgeBevel(id) => HostAction::EdgeBevelPlan { id, plan: Box::new(Err(what)) },
         });
     }
 
@@ -2863,7 +2928,7 @@ fn commit_param_preserving_paint(
             }
             if let Some(id) = job_call_id(&job) {
                 let text = "{error: \"cancelled\"}".to_string();
-                Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: journal.person(), images: Vec::new(), id, ok: false, text, review: Mutex::new(None), update: None, status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: journal.person(), images: Vec::new(), id, ok: false, text, review: Mutex::new(None), update: None, measures: None, status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
             }
             return;
         }
@@ -2882,9 +2947,13 @@ fn commit_param_preserving_paint(
         let _current = jobs::enter(reporter);
         let can_retry = retry_copy(&job).is_some();
         // A refused parameter commit is reported by its cap line, not by the job strip.
-        let is_param = matches!(job, Job::Param { .. } | Job::Link { .. });
+        let eff_job = match &job {
+            Job::Amend { inner, .. } => inner.as_ref(),
+            other => other,
+        };
+        let is_param = matches!(eff_job, Job::Param { .. } | Job::Link { .. });
         // Rulers and test prints alter the document, but never invalidate its printable geometry.
-        let measurement_only = match &job {
+        let measurement_only = match eff_job {
             Job::Edit { edits, .. } => !edits.is_empty() && edits.iter().all(|e| matches!(e,
                 fab_model::Change::MeasureAdd { .. } | fab_model::Change::MeasureSet { .. } | fab_model::Change::MeasureRemove { .. } | fab_model::Change::TestPrint { .. })),
             Job::Call { tool, .. } => tool == "measure" || tool == "test_print",
@@ -2911,11 +2980,53 @@ fn commit_param_preserving_paint(
                 return;
             }
             Job::Mapped(_) | Job::PatternsGrown | Job::BendsMeasured(_) | Job::OverhangList { .. }
-            | Job::TestMode(_) | Job::Overlay(_) | Job::Modelling(_) | Job::MeshFields(_)
+            | Job::TestMode(_) | Job::Overlay(_) | Job::Modelling(_) | Job::AutoArrange(_) | Job::MeshFields(_)
             | Job::ExactDetail(_) | Job::Call { .. } | Job::ViewPick { .. } | Job::ServeXr
             | Job::Preview { .. } => Self::handle_preview_and_call(&mut ctx, job, &ticket),
+            Job::Amend { seq, inner, pre_picks } => {
+                let inner = *inner;
+                let id = job_call_id(&inner).unwrap_or(0);
+                if let Some(guard) = ctx.session.model.begin_amend(seq) {
+                    let saved_compiled = ctx.session.compiled.clone();
+                    let saved_last = ctx.session.last.clone();
+                    let saved_picks_list = ctx.session.picks.list.clone();
+                    if matches!(
+                        inner,
+                        Job::Place { .. }
+                            | Job::TestPrints { .. }
+                            | Job::FaceTransform { .. }
+                            | Job::PaintEdit { .. }
+                            | Job::Param { .. }
+                            | Job::SeamBevel { .. }
+                    ) {
+                        let _ = ctx.session.rebuild();
+                    }
+                    if let Some(picks) = pre_picks {
+                        ctx.session.picks.list = picks;
+                    }
+                    let mut res = Self::handle_edits_and_params(&mut ctx, inner, &mut completion);
+                    let ok = res.as_ref().is_some_and(|(_, r)| r.ok);
+                    ctx.session.model.finish_amend(guard, ok);
+                    if !ok {
+                        ctx.session.compiled = saved_compiled;
+                        ctx.session.last = saved_last;
+                        ctx.session.picks.list = saved_picks_list;
+                    } else if let Some((_, ref mut reply)) = res {
+                        if reply.update.is_none() {
+                            if let Ok(ev) = ctx.session.rebuild() {
+                                if let Some(c) = ctx.session.compiled.clone() {
+                                    reply.update = Some((c, ev));
+                                }
+                            }
+                        }
+                    }
+                    res
+                } else {
+                    Some((id, fab_ai::Reply::err("last operation can no longer be adjusted")))
+                }
+            }
             Job::History { .. } | Job::Source { .. } | Job::Param { .. } | Job::Link { .. }
-            | Job::RoundPlan { .. } | Job::Edit { .. } | Job::Command { .. } | Job::SeamBevel { .. }
+            | Job::RoundPlan { .. } | Job::EdgeBevelPlan { .. } | Job::Edit { .. } | Job::FaceTransform { .. } | Job::Command { .. } | Job::SeamBevel { .. }
             | Job::DeleteParts { .. } | Job::TestPrints { .. } | Job::LayTest { .. } | Job::PaintEdit { .. }
             | Job::ClayPitchReady { .. } | Job::ImportMesh { .. } | Job::MakePrintable { .. }
             | Job::Place { .. } => Self::handle_edits_and_params(&mut ctx, job, &mut completion),
@@ -2945,7 +3056,7 @@ fn commit_param_preserving_paint(
                     Ok(machine) => machine,
                     Err(e) => {
                         let text = format!("{{error: {}}}", fab_ai::out::quote(&e.redacted_message()));
-                        Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: Some(seq), print_setup_failure: Some(PrintSetupFailure::Machine(e)), person: None, images: Vec::new(), id: 0, ok: false, text, review: Mutex::new(None), update: None, status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                        Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: Some(seq), print_setup_failure: Some(PrintSetupFailure::Machine(e)), person: None, images: Vec::new(), id: 0, ok: false, text, review: Mutex::new(None), update: None, measures: None, status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
                         return;
                     }
                 };
@@ -2990,7 +3101,7 @@ fn commit_param_preserving_paint(
                     if let Err(e) = built {
                         *ctx.setup_failed = true;
                         let text = format!("{{error: {}}}", fab_ai::out::quote(&crate::print::redacted_eval_failure(&e)));
-                        Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: Some(seq), print_setup_failure: Some(PrintSetupFailure::Eval(e)), person: None, images: Vec::new(), id: 0, ok: false, text, review: Mutex::new(None), update: None, status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                        Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: Some(seq), print_setup_failure: Some(PrintSetupFailure::Eval(e)), person: None, images: Vec::new(), id: 0, ok: false, text, review: Mutex::new(None), update: None, measures: None, status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
                         return;
                     }
                 }
@@ -3014,7 +3125,7 @@ fn commit_param_preserving_paint(
                     if *ctx.xr && rebuild {
                         post_xr_plate(&ev, 0);
                     }
-                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: Some(seq), print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: error.is_none(), text: error.map(|e| format!("{{error: {}}}", fab_ai::out::quote(&e))).unwrap_or_default(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status: status(session), model_changed: rebuild, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: Some(seq), print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: error.is_none(), text: error.map(|e| format!("{{error: {}}}", fab_ai::out::quote(&e))).unwrap_or_default(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: rebuild, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
                 }
             }
             Job::Solved(solved) => {
@@ -3031,7 +3142,7 @@ fn commit_param_preserving_paint(
                 }
                 if let Some(ev) = session.last.clone() {
                     let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
-                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
                 }
             }
             Job::Memory { bed, memory } => {
@@ -3098,7 +3209,7 @@ fn commit_param_preserving_paint(
                     Ok(ev) => {
                         let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
                         let status = Status { case_generation: Some(generation), ..status(session) };
-                        Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status, model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                        Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status, model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
                     }
                     Err(reason) => {
                         log!("fab: updating the electronics boards: {reason}");
@@ -3132,7 +3243,7 @@ fn commit_param_preserving_paint(
                     }
                     log!("fab: {part_object} takes its replayed clay");
                     // The part's shape is the replay's now: the slice of the transfer is out of date.
-                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
                 }
             }
             Job::GrownSettled(settled) => {
@@ -3161,7 +3272,7 @@ fn commit_param_preserving_paint(
                         post_xr_plate(&ev, 0);
                     }
                     // The parts print with other tools: the slice is out of date.
-                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
                 }
                 return None;
             }
@@ -3177,14 +3288,14 @@ fn commit_param_preserving_paint(
                         post_xr_plate(&ev, 0);
                     }
                     // the paint now prints as it shows: the slice that waited for it goes
-                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
                 }
                 return None;
             }
             Job::BendsMeasured(content) => {
                 if let Some(ev) = session.bends_measured(content) {
                     let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
-                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
                 }
                 return None;
             }
@@ -3212,7 +3323,7 @@ fn commit_param_preserving_paint(
                 *ctx.overlay = shown;
                 if let Some(ev) = session.last.clone() {
                     let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
-                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None })));
+                    Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: false, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
                 }
                 return None;
             }
@@ -3230,11 +3341,33 @@ fn commit_param_preserving_paint(
                             post_xr_plate(&ev, 0);
                         }
                         let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
-                        let done = Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None };
+                        let done = Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None };
                         log!("fab: rebuilt the plate in {mode:?} modelling mode");
                         Cx::post_action(HostAction::Shown(Shown::Rebuilt(Box::new(done))));
                     }
                     Some(Err(e)) => log!("fab: rebuilding in {mode:?} modelling mode: {e}"),
+                    None => {}
+                }
+                return None;
+            }
+            Job::AutoArrange(on) => {
+                let built = session.set_auto_arrange(on);
+                if let Some(j) = ctx.running.take() {
+                    match &built {
+                        Some(result) => j.finish(result, false),
+                        None => j.done(),
+                    }
+                }
+                match built {
+                    Some(Ok(ev)) => {
+                        if *ctx.xr {
+                            post_xr_plate(&ev, 0);
+                        }
+                        let scene = ctx.scenes.of(session, &ev, *ctx.overlay);
+                        let done = Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: true, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None };
+                        Cx::post_action(HostAction::Shown(Shown::Rebuilt(Box::new(done))));
+                    }
+                    Some(Err(e)) => log!("fab: toggling auto-arrange ({on}): {e}"),
                     None => {}
                 }
                 return None;
@@ -3358,7 +3491,10 @@ fn commit_param_preserving_paint(
             Job::Preview { gen, req, asked, stops, since } => {
                 let started = std::time::Instant::now();
                 let (key, mut line) = match &req {
-                    PreviewReq::Param { key, .. } | PreviewReq::Changes { key, .. } => (key.clone(), None),
+                    PreviewReq::Param { key, .. }
+                    | PreviewReq::Changes { key, .. }
+                    | PreviewReq::ChangesOnBase { key, .. }
+                    | PreviewReq::FaceTransformOnBase { key, .. } => (key.clone(), None),
                     PreviewReq::Source { .. } => ("source".to_string(), None),
                     PreviewReq::Drop { .. } => (DROP_PREVIEW.to_string(), None),
                 };
@@ -3367,10 +3503,14 @@ fn commit_param_preserving_paint(
                 // exact body: each newer value is compiled once to know, on this thread as it waits.
                 let building = match &req {
                     PreviewReq::Param { key, value } => Some((key.as_str(), value)),
-                    PreviewReq::Source { .. } | PreviewReq::Drop { .. } | PreviewReq::Changes { .. } => None,
+                    PreviewReq::Source { .. }
+                    | PreviewReq::Drop { .. }
+                    | PreviewReq::Changes { .. }
+                    | PreviewReq::ChangesOnBase { .. }
+                    | PreviewReq::FaceTransformOnBase { .. } => None,
                 };
                 let built_value = match &req {
-                    PreviewReq::Changes { value, .. } => Some(value.clone()),
+                    PreviewReq::Changes { value, .. } | PreviewReq::ChangesOnBase { value, .. } => Some(value.clone()),
                     _ => building.map(|(_, v)| v.clone()),
                 };
                 let logged = std::env::var_os("FAB_PARAM_LOG").is_some();
@@ -3378,12 +3518,29 @@ fn commit_param_preserving_paint(
                     log!("fab param building {key} = {value:?} gen {gen}");
                 }
                 let stopped = std::cell::Cell::new(false);
+                let timed_out = std::cell::Cell::new(false);
                 let checked = std::cell::Cell::new(gen);
+                let interactive_deadline = matches!(
+                    req,
+                    PreviewReq::Param { .. }
+                        | PreviewReq::Changes { .. }
+                        | PreviewReq::ChangesOnBase { .. }
+                        | PreviewReq::FaceTransformOnBase { .. }
+                        | PreviewReq::Source { .. }
+                )
+                    .then(|| started + std::time::Duration::from_millis(4000));
                 let stop = || {
                     if !stopped.get() && stops.stopped(since, building) {
                         stopped.set(true);
                     }
-                    stopped.get()
+                    if stopped.get() {
+                        return true;
+                    }
+                    if interactive_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                        timed_out.set(true);
+                        return true;
+                    }
+                    false
                 };
                 let stop_param = |known: &dyn Fn(&str, &PValue) -> bool| {
                     if !stop() {
@@ -3392,13 +3549,13 @@ fn commit_param_preserving_paint(
                             stopped.set(known(&key, &value));
                         }
                     }
-                    stopped.get()
+                    stopped.get() || timed_out.get()
                 };
                 // The step worker receives the draft program. The Session keeps resolving
                 // names on the committed build, including after a cancelled drag.
                 let inspection = matches!(req, PreviewReq::Changes { at_step: true, .. }).then(|| (session.eval.inspected(), session.draft.clone()));
                 session.eval.draft_printability = *ctx.overlay != SurfaceOverlay::None;
-                let built = match &req {
+                let mut built = match &req {
                     PreviewReq::Param { key, value } => session.preview_param(key, value, Some(&stop_param)),
                     PreviewReq::Source { file, text } => match session.preview_source(file, text, Some(&stop)) {
                         Ok(Some(b)) => Ok(b),
@@ -3411,6 +3568,37 @@ fn commit_param_preserving_paint(
                     },
                     PreviewReq::Drop { paths } => session.preview_script_files(paths, Some(&stop)),
                     PreviewReq::Changes { changes, .. } => session.preview_changes(changes, Some(&stop)),
+                    PreviewReq::ChangesOnBase { seq, changes, .. } => session.preview_changes_on_base(*seq, changes, Some(&stop)),
+                    PreviewReq::FaceTransformOnBase { seq, object, picks, pre_picks, label, origin, frame, op, .. } => {
+                        if let Some(guard) = session.model.begin_amend(*seq) {
+                            let saved_compiled = session.compiled.clone();
+                            let saved_last = session.last.clone();
+                            let saved_picks = session.picks.list.clone();
+                            let _ = session.rebuild();
+                            session.picks.list = pre_picks.clone();
+                            let reply = execute_face_transform(session, object, picks, label, *origin, *frame, op.clone());
+                            let out = if reply.ok {
+                                if let Some((c, ev)) = reply.update {
+                                    let model = Arc::new(fab_model::params::model(&c, &ev));
+                                    Ok((c, ev, model))
+                                } else if let (Some(c), Some(ev)) = (session.compiled.clone(), session.last.clone()) {
+                                    let model = Arc::new(fab_model::params::model(&c, &ev));
+                                    Ok((c, ev, model))
+                                } else {
+                                    Err("preview unavailable".into())
+                                }
+                            } else {
+                                Err(reason(&reply.text))
+                            };
+                            session.model.finish_amend(guard, false);
+                            session.compiled = saved_compiled;
+                            session.last = saved_last;
+                            session.picks.list = saved_picks;
+                            out
+                        } else {
+                            Err("last operation can no longer be previewed".into())
+                        }
+                    }
                 };
                 session.eval.draft_printability = false;
                 if let Some((inspected, draft)) = inspection {
@@ -3418,12 +3606,16 @@ fn commit_param_preserving_paint(
                     session.draft = draft;
                 }
                 // One that failed once stopped says nothing of its value: the stop may be why, and
-                // what stopped it answers for itself.
+                // what stopped it answers for itself. A preview that timed out on its own reports
+                // a clear cap/refusal so the drag stops pushing past a stalling complex size.
                 if built.is_err() && stopped.get() {
                     if logged {
                         log!("fab param stopped {key} gen {gen}");
                     }
                     return None;
+                }
+                if built.is_err() && timed_out.get() {
+                    built = Err("could not compute this size in time: try a smaller value".into());
                 }
                 let mut stages = [0.0f64; 4];
                 let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
@@ -3460,6 +3652,7 @@ fn commit_param_preserving_paint(
 
     fn handle_edits_and_params(ctx: &mut ProcessCtx<'_>, job: Job, completion: &mut JobCompletion) -> Option<(u64, fab_ai::Reply)> {
         let session = &mut *ctx.session;
+        let quitting = ctx.quitting;
         Some(match job {
             Job::History { id, undo } => {
                 let action = if undo { fab_model::HistoryAction::Undo } else { fab_model::HistoryAction::Redo };
@@ -3488,18 +3681,38 @@ fn commit_param_preserving_paint(
                         let best = if let (PValue::Num(lo), PValue::Num(hi)) = (&good, &value) {
                             let (mut lo, mut hi) = (*lo, *hi);
                             let scale = 10.0_f64.powi(decimals as i32);
+                            let search_deadline = std::time::Instant::now() + std::time::Duration::from_millis(5500);
+                            let probe_param = |session: &mut fab_ai::Session, v: f64| -> Result<(), String> {
+                                let probe_deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+                                let timed_out = std::cell::Cell::new(false);
+                                let cancel = |_known: &dyn Fn(&str, &PValue) -> bool| -> bool {
+                                    if quitting.load(Ordering::Acquire) {
+                                        return true;
+                                    }
+                                    if std::time::Instant::now() >= probe_deadline {
+                                        timed_out.set(true);
+                                        return true;
+                                    }
+                                    false
+                                };
+                                match session.preview_param(&key, &PValue::Num(v), Some(&cancel)) {
+                                    Ok(_) => Ok(()),
+                                    Err(_) if timed_out.get() => Err("could not compute this size in time: try a smaller value".into()),
+                                    Err(e) => Err(e),
+                                }
+                            };
                             // Jump straight to the kernel's `fit_size()` hint when available.
                             if let Some(hint) = crate::merge::parse_fit_hint_mm(&why) {
                                 let signed_hint = if hi < lo { -hint } else { hint };
                                 let probe = ((signed_hint * scale).trunc()) / scale;
                                 if (lo < probe && probe < hi) || (hi < probe && probe < lo) {
-                                    match session.preview_param(&key, &PValue::Num(probe), None) {
-                                        Ok(_) => {
+                                    match probe_param(session, probe) {
+                                        Ok(()) => {
                                             lo = probe;
                                             let step_past = (((probe + if hi > lo { 1.0 } else { -1.0 } / scale) * scale).round()) / scale;
-                                            if (lo < step_past && step_past < hi) || (hi < step_past && step_past < lo) {
-                                                match session.preview_param(&key, &PValue::Num(step_past), None) {
-                                                    Ok(_) => lo = step_past,
+                                            if std::time::Instant::now() < search_deadline && ((lo < step_past && step_past < hi) || (hi < step_past && step_past < lo)) {
+                                                match probe_param(session, step_past) {
+                                                    Ok(()) => lo = step_past,
                                                     Err(e) => { hi = step_past; why = e; }
                                                 }
                                             }
@@ -3509,10 +3722,13 @@ fn commit_param_preserving_paint(
                                 }
                             }
                             for _ in 0..24 {
+                                if quitting.load(Ordering::Acquire) || std::time::Instant::now() >= search_deadline {
+                                    break;
+                                }
                                 let mid = (((lo + hi) / 2.0) * scale).round() / scale;
                                 if !((lo < mid && mid < hi) || (hi < mid && mid < lo)) { break; }
-                                match session.preview_param(&key, &PValue::Num(mid), None) {
-                                    Ok(_) => lo = mid,
+                                match probe_param(session, mid) {
+                                    Ok(()) => lo = mid,
                                     Err(e) => { hi = mid; why = e; }
                                 }
                             }
@@ -3547,26 +3763,240 @@ fn commit_param_preserving_paint(
                 Cx::post_action(HostAction::RoundPlan { id, plan: Box::new(plan) });
                 return None;
             }
-            Job::Edit { id, edits } => {
-                let reply = session.commit("edit", edits);
-                log!("fab: edit: {}", if reply.ok { "committed" } else { reply.text.as_str() });
+            Job::EdgeBevelPlan { id, picks } => {
+                let plan = session.edge_bevel_plan(&picks);
+                Cx::post_action(HostAction::EdgeBevelPlan { id, plan: Box::new(plan) });
+                return None;
+            }
+            Job::Edit { id, edits, bevel_cap } => {
+                let mut reply = session.commit("edit", edits);
+                if !reply.ok && !crate::picks::lost_failure(&reply.text) && reason(&reply.text) != "cancelled" {
+                    if let Some(cap) = bevel_cap {
+                        let mut why = reason(&reply.text);
+                        let (lo0, hi0) = (cap.good, cap.asked);
+                        let scale = 10.0_f64.powi(cap.decimals as i32);
+                        let search_deadline = std::time::Instant::now() + std::time::Duration::from_millis(4500);
+                        let probe_param = |session: &mut fab_ai::Session, v: f64| -> Result<(), String> {
+                            let probe_deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+                            let timed_out = std::cell::Cell::new(false);
+                            let cancel = |_known: &dyn Fn(&str, &PValue) -> bool| -> bool {
+                                if quitting.load(Ordering::Acquire) {
+                                    return true;
+                                }
+                                if std::time::Instant::now() >= probe_deadline {
+                                    timed_out.set(true);
+                                    return true;
+                                }
+                                false
+                            };
+                            match session.preview_param(&cap.param_key, &PValue::Num(v), Some(&cancel)) {
+                                Ok(_) => Ok(()),
+                                Err(_) if timed_out.get() => Err("could not compute this size in time: try a smaller value".into()),
+                                Err(e) => Err(e),
+                            }
+                        };
+                        let (mut lo, mut hi) = (lo0, hi0);
+                        if let Some(hint) = crate::merge::parse_fit_hint_mm(&why) {
+                            let signed_hint = if hi < lo { -hint } else { hint };
+                            let probe = (signed_hint * scale).trunc() / scale;
+                            if (lo < probe && probe < hi) || (hi < probe && probe < lo) {
+                                match probe_param(session, probe) {
+                                    Ok(()) => {
+                                        lo = probe;
+                                        let dir = if hi > lo { 1.0 } else { -1.0 };
+                                        let step_past = ((probe + dir / scale) * scale).round() / scale;
+                                        if std::time::Instant::now() < search_deadline
+                                            && ((lo < step_past && step_past < hi) || (hi < step_past && step_past < lo))
+                                        {
+                                            match probe_param(session, step_past) {
+                                                Ok(()) => lo = step_past,
+                                                Err(e) => { hi = step_past; why = e; }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => { hi = probe; why = e; }
+                                }
+                            }
+                        }
+                        for _ in 0..8 {
+                            if quitting.load(Ordering::Acquire) || std::time::Instant::now() >= search_deadline {
+                                break;
+                            }
+                            let mid = (((lo + hi) * 0.5) * scale).round() / scale;
+                            if !((lo < mid && mid < hi) || (hi < mid && mid < lo)) {
+                                break;
+                            }
+                            match probe_param(session, mid) {
+                                Ok(()) => lo = mid,
+                                Err(e) => { hi = mid; why = e; }
+                            }
+                        }
+                        if (lo - lo0).abs() > 1e-4 && lo.abs() > 1e-4 {
+                            let mut capped_make = cap.make.clone();
+                            match &mut capped_make {
+                                fab::api::SketchMake::Extrude { top, bottom, top_chamfer, bottom_chamfer, .. }
+                                | fab::api::SketchMake::ExtrudeRegion { top, bottom, top_chamfer, bottom_chamfer, .. }
+                                | fab::api::SketchMake::Loft { top, bottom, top_chamfer, bottom_chamfer, .. } => {
+                                    if cap.is_top {
+                                        *top = lo.abs();
+                                        *top_chamfer = lo < 0.0;
+                                    } else {
+                                        *bottom = lo.abs();
+                                        *bottom_chamfer = lo < 0.0;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            let action = fab::api::PartAction::SketchRemake {
+                                instance: cap.instance.clone(),
+                                name: cap.name.clone(),
+                                make: capped_make,
+                            };
+                            if let (Some(c), Some(ev)) = (session.compiled.as_ref(), session.last.as_ref()) {
+                                if let Ok(capped_edits) = crate::plate_edit::edits(c, ev, &action) {
+                                    if !capped_edits.is_empty() {
+                                        let again = session.commit("edit", capped_edits);
+                                        if again.ok {
+                                            completion.capped = Some((PValue::Num(lo), why));
+                                            reply = again;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                log!("fab: edit: {}{}", if reply.ok { "committed" } else { reply.text.as_str() }, completion.capped.as_ref().map(|(v, _)| format!(" (capped at {v:?})")).unwrap_or_default());
+                (id, reply)
+            }
+            Job::FaceTransform { id, object, picks, label, origin, frame, op } => {
+                let reply = execute_face_transform(session, &object, &picks, &label, origin, frame, op);
+                log!("fab: face transform: {}", if reply.ok { "committed" } else { reply.text.as_str() });
                 (id, reply)
             }
             Job::Command { id, template, value, from, good, decimals } => {
-                let mut reply = session.commit("edit", template.changes(value));
-                if !reply.ok && !crate::picks::lost_failure(&reply.text) {
-                    let mut why = reason(&reply.text);
+                // When the command edits one unshared exact B-rep instance, probe with lightweight
+                // `probe_instance_brep` (Want::Body on that single instance, warming the cache for
+                // commit) instead of running full-plate `preview_changes` during binary search.
+                let mode = session.eval.modelling();
+                let probe_inst = session.compiled.as_ref().zip(session.last.as_ref()).and_then(|(c, ev)| {
+                    let mut matches = c.instances.iter().filter(|i| i.script.file == template.file);
+                    let inst = matches.next()?;
+                    if matches.next().is_some() {
+                        return None;
+                    }
+                    let has_brep = ev.objects.iter().any(|o| {
+                        o.exact.is_some()
+                            && fab_model::program::split_id(&o.name).is_some_and(|(i, _)| i == inst.name)
+                    });
+                    has_brep.then(|| inst.name.clone())
+                });
+                let probe_cmd = |session: &mut fab_ai::Session, v: f64| -> Result<(), String> {
+                    let probe_deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+                    let timed_out = std::cell::Cell::new(false);
+                    let cancel = || {
+                        if quitting.load(Ordering::Acquire) {
+                            return true;
+                        }
+                        if std::time::Instant::now() >= probe_deadline {
+                            timed_out.set(true);
+                            return true;
+                        }
+                        false
+                    };
+                    let res = if let Some(inst) = probe_inst.as_deref() {
+                        session.model.probe_instance_brep(&template.changes(v), inst, mode, Some(&cancel))
+                    } else {
+                        session.preview_changes(&template.changes(v), Some(&cancel)).map(|_| ())
+                    };
+                    match res {
+                        Ok(()) => Ok(()),
+                        Err(_) if timed_out.get() => Err("could not compute this size in time: try a smaller value".into()),
+                        Err(e) => Err(e),
+                    }
+                };
+                // On an unshared B-rep instance, probe the asked value first: a valid value warms
+                // the B-rep step cache for commit, while an overflowing value fails in < 1 ms
+                // without running full-plate commit/tessellation/printability.
+                let pre_err = if probe_inst.is_some() {
+                    match probe_cmd(session, value) {
+                        Ok(()) => None,
+                        Err(e) if crate::picks::lost_failure(&e) => None,
+                        Err(e) => Some(e),
+                    }
+                } else {
+                    None
+                };
+                let (mut reply, initial_why) = match pre_err {
+                    None => {
+                        let r = session.commit("edit", template.changes(value));
+                        let why = (!r.ok && !crate::picks::lost_failure(&r.text)).then(|| reason(&r.text));
+                        (r, why)
+                    }
+                    Some(why) => (failed(why.clone()), Some(why)),
+                };
+                if let Some(mut why) = initial_why {
                     let inspected = session.eval.inspected();
                     let draft = session.draft.clone();
                     let (mut lo, mut hi) = (good, value);
                     let scale = 10.0_f64.powi(decimals as i32);
-                    for _ in 0..24 {
+                    let step = 1.0 / scale;
+                    let search_deadline = std::time::Instant::now() + std::time::Duration::from_millis(5500);
+                    if let Some(hint) = crate::merge::parse_fit_hint_mm(&why) {
+                        let signed_hint = if hi < lo { -hint } else { hint };
+                        let p = ((signed_hint * scale).trunc()) / scale;
+                        if (lo < p && p < hi) || (hi < p && p < lo) {
+                            match probe_cmd(session, p) {
+                                Ok(()) => {
+                                    lo = p;
+                                    let dir = if hi > lo { 1.0 } else { -1.0 };
+                                    let step_past = (((p + dir * step) * scale).round()) / scale;
+                                    if std::time::Instant::now() < search_deadline
+                                        && ((lo < step_past && step_past < hi) || (hi < step_past && step_past < lo))
+                                    {
+                                        match probe_cmd(session, step_past) {
+                                            Ok(()) => lo = step_past,
+                                            Err(e) => { hi = step_past; why = e; }
+                                        }
+                                    }
+                                }
+                                Err(e) => { hi = p; why = e; }
+                            }
+                        }
+                    }
+                    // When starting from `from` (no known-good bevel yet) and asking for a large value,
+                    // test a small anchor first so complex edges quickly establish a valid lower bound
+                    // or bail early instead of bisecting empty space from large radii.
+                    if (lo - from).abs() < 1e-9 && (hi - from).abs() > 1.0 && std::time::Instant::now() < search_deadline {
+                        let dir = if hi > from { 1.0 } else { -1.0 };
+                        let anchor = from + dir * (((hi - from).abs() * 0.25).min(1.0) * scale).round() / scale;
+                        if (lo < anchor && anchor < hi) || (hi < anchor && anchor < lo) {
+                            match probe_cmd(session, anchor) {
+                                Ok(()) => lo = anchor,
+                                Err(e) => {
+                                    hi = anchor;
+                                    why = e;
+                                    let tiny = from + dir * (0.2_f64 * scale).round().max(1.0) / scale;
+                                    if std::time::Instant::now() < search_deadline && ((lo < tiny && tiny < hi) || (hi < tiny && tiny < lo)) {
+                                        match probe_cmd(session, tiny) {
+                                            Ok(()) => lo = tiny,
+                                            Err(e2) => { hi = tiny; why = e2; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for _ in 0..16 {
+                        if quitting.load(Ordering::Acquire) || std::time::Instant::now() >= search_deadline {
+                            break;
+                        }
                         let mid = (((lo + hi) / 2.0) * scale).round() / scale;
                         if !((lo < mid && mid < hi) || (hi < mid && mid < lo)) {
                             break;
                         }
-                        match session.preview_changes(&template.changes(mid), None) {
-                            Ok(_) => lo = mid,
+                        match probe_cmd(session, mid) {
+                            Ok(()) => lo = mid,
                             Err(e) => {
                                 hi = mid;
                                 why = e;
@@ -3607,42 +4037,64 @@ fn commit_param_preserving_paint(
                             })
                             .map(|s| s.max)
                     });
-                    let probe = |session: &fab_ai::Session, v: f64| -> Result<(), String> {
+                    let probe = |session: &fab_ai::Session, v: f64, limit: std::time::Duration| -> Result<(), String> {
                         if stale() {
                             return Err("cancelled".into());
                         }
                         let c = session.compiled.as_ref().ok_or_else(|| "No plate is ready to edit".to_string())?;
                         let edits = crate::merge::seam_bevel_edits_with_max(c, &instance, v, chamfer, seam_max)?;
-                        session.model.probe_instance_brep(&edits, &instance, mode, Some(&stale))
+                        let deadline = std::time::Instant::now() + limit;
+                        let timed_out = std::cell::Cell::new(false);
+                        let cancel = || {
+                            if stale() {
+                                return true;
+                            }
+                            if std::time::Instant::now() >= deadline {
+                                timed_out.set(true);
+                                return true;
+                            }
+                            false
+                        };
+                        match session.model.probe_instance_brep(&edits, &instance, mode, Some(&cancel)) {
+                            Ok(()) => Ok(()),
+                            Err(_) if stale() => Err("cancelled".into()),
+                            Err(_) if timed_out.get() => Err(format!(
+                                "the {v:.1} mm {} took too long on this complex edge: try a smaller size",
+                                if chamfer { "chamfer" } else { "fillet" }
+                            )),
+                            Err(e) => Err(e),
+                        }
                     };
                     let mut target = value;
                     let mut cap_why: Option<String> = None;
                     let mut early_err: Option<String> = None;
+                    let probe_limit = std::time::Duration::from_millis(2500);
+                    let search_budget = std::time::Duration::from_millis(5500);
                     if value > 0.0 {
-                        match probe(&session, value) {
+                        match probe(&session, value, probe_limit) {
                             Ok(()) => {}
-                            Err(why) if stale() || why.contains("cancelled") => {
+                            Err(_) if stale() => {
                                 early_err = Some("cancelled".into());
                             }
                             Err(mut why) => {
-                                let budget = std::time::Duration::from_millis(2500);
-                                let mut lo = if good > 0.0 && good < value && probe(&session, good).is_ok() {
+                                let search_start = std::time::Instant::now();
+                                let mut lo = if good > 0.0 && good < value && probe(&session, good, probe_limit).is_ok() {
                                     good
                                 } else {
                                     0.0
                                 };
                                 let mut hi = value;
                                 // Jump straight to the kernel's `fit_size()` hint when present.
-                                if !stale() {
+                                if !stale() && search_start.elapsed() < search_budget {
                                     if let Some(hint) = crate::merge::parse_fit_hint_mm(&why) {
                                         let p = ((hint * 10.0).floor() / 10.0).clamp(0.0, hi - 0.1);
                                         if p > lo + 1e-6 && p < hi - 1e-6 {
-                                            match probe(&session, p) {
+                                            match probe(&session, p, probe_limit) {
                                                 Ok(()) => {
                                                     lo = p;
                                                     let step_past = (((p + 0.1) * 10.0).round()) / 10.0;
-                                                    if !stale() && started.elapsed() < budget && step_past < hi - 1e-6 {
-                                                        match probe(&session, step_past) {
+                                                    if !stale() && search_start.elapsed() < search_budget && step_past < hi - 1e-6 {
+                                                        match probe(&session, step_past, probe_limit) {
                                                             Ok(()) => lo = step_past,
                                                             Err(e) => { hi = step_past; why = e; }
                                                         }
@@ -3653,15 +4105,44 @@ fn commit_param_preserving_paint(
                                         }
                                     }
                                 }
+                                // When no valid bevel size is known yet, probe a small anchor first
+                                // so complex edges quickly discover their working range — and jump
+                                // straight to the 0.1 mm floor if the anchor (or a small <= 1 mm
+                                // request) fails instead of wasting extra probes on 0.2 mm / midpoints.
+                                if lo < 0.1 - 1e-6 && !stale() && search_start.elapsed() < search_budget {
+                                    if hi > 1.0 {
+                                        let anchor = (((hi * 0.25).min(1.0)) * 10.0).round() / 10.0;
+                                        if anchor > lo + 1e-6 && anchor < hi - 1e-6 {
+                                            match probe(&session, anchor, probe_limit) {
+                                                Ok(()) => lo = anchor,
+                                                Err(e) => {
+                                                    hi = anchor;
+                                                    why = e;
+                                                    if !stale() && search_start.elapsed() < search_budget {
+                                                        match probe(&session, 0.1, probe_limit) {
+                                                            Ok(()) => lo = 0.1,
+                                                            Err(e2) => { hi = 0.1; why = e2; }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else if hi > 0.15 {
+                                        match probe(&session, 0.1, probe_limit) {
+                                            Ok(()) => lo = 0.1,
+                                            Err(e) => { hi = 0.1; why = e; }
+                                        }
+                                    }
+                                }
                                 for _ in 0..12 {
-                                    if stale() || started.elapsed() >= budget {
+                                    if stale() || search_start.elapsed() >= search_budget {
                                         break;
                                     }
                                     let mid = (((lo + hi) * 0.5) * 10.0).round() / 10.0;
                                     if !(mid > lo + 1e-6 && mid < hi - 1e-6) {
                                         break;
                                     }
-                                    match probe(&session, mid) {
+                                    match probe(&session, mid, probe_limit) {
                                         Ok(()) => lo = mid,
                                         Err(e) => {
                                             hi = mid;
@@ -3984,7 +4465,10 @@ fn commit_param_preserving_paint(
         }) {
             *ctx.setup_failed = false;
         }
-        let done = Done { print_setup_seq: None, print_setup_failure: None, person: ctx.journal.person(), images: reply.images, id, ok: reply.ok, text: reply.text, review: Mutex::new(review), update, status: status_after_job(previous_switch, session), model_changed: !measurement_only, check_slice, source_files, source_problem, capped };
+        let measures = (measurement_only && update.is_none() && reply.ok)
+            .then(|| (project_measurements(session), session.model.measures_structure()));
+        let hover_surface = session.picks.last_hover_surface.take();
+        let done = Done { print_setup_seq: None, print_setup_failure: None, person: ctx.journal.person(), images: reply.images, id, ok: reply.ok, text: reply.text, review: Mutex::new(review), update, measures, status: status_after_job(previous_switch, session), model_changed: !measurement_only, check_slice, source_files, source_problem, capped, hover_surface };
         // The list before the answer: what is on the bed now (a switch's plate) is the app's
         // before whoever asked acts on the answer. A click on the plate the switch left found
         // the list still naming it on the bed, and was dropped as a click on that plate.
@@ -4028,6 +4512,12 @@ impl Drop for ModelHost {
 impl ModelHost {
     /// Remote/test sessions leave the user's crash copy alone.
     pub fn start_in(cx: &Cx, persist: bool, dirs: &crate::dirs::FabDirs) -> ModelHost {
+        Self::start_in_mode(cx, persist, dirs, true)
+    }
+
+    /// Start the model host with an explicit initial `auto_arrange` setting (`false` for Design
+    /// mode, `true` for Print mode).
+    pub fn start_in_mode(cx: &Cx, persist: bool, dirs: &crate::dirs::FabDirs, initial_auto_arrange: bool) -> ModelHost {
         load_hold::register();
         let steps = Arc::new(AtomicU64::new(0));
         let logged = Arc::new(AtomicU64::new(0));
@@ -4045,7 +4535,7 @@ impl ModelHost {
         let state = HostState { app_data: dirs.app_data.clone(), documents: dirs.documents.clone(),
             setup_failed: false, journal: Default::default(), spawner: cx.thread_spawner(), steps: steps.clone(), logged: logged.clone(), words: words.clone(), docs_newest: docs_newest.clone(), replacing: replacing.clone(), switched_now: switched_now.clone(), session: None, xr: false, overlay: SurfaceOverlay::None, scenes: Scenes::on(cx.task_pool()), plates_seen: None, list_reads: ListReads::default(),
             painting: Default::default(), paint_dirty: Default::default(), painting_run: None, paint_seen: Default::default(), paint_again: Default::default(), painting_alone: false, quitting: quitting.clone(), seam_bevel_gen: seam_bevel_gen.clone(), saved: saved.clone(), persist, retry_after: std::time::Instant::now(),
-            pool: cx.task_pool(), stress_seen: 0, volumes_seen: std::sync::Weak::new(), volume_version: Version::new(), veins_seen: 0, veins_asked: Default::default(), grows: grow_runs.clone(), grow_seen: 0, grow_next: 0, hub: Default::default(), clay_tier3_gen: Default::default(), clay_tier3_asked: Vec::new(), recovery };
+            pool: cx.task_pool(), stress_seen: 0, volumes_seen: std::sync::Weak::new(), volume_version: Version::new(), veins_seen: 0, veins_asked: Default::default(), grows: grow_runs.clone(), grow_seen: 0, grow_next: 0, hub: Default::default(), clay_tier3_gen: Default::default(), clay_tier3_asked: Vec::new(), initial_auto_arrange, recovery };
         let strand = Strand::with_state(&cx.task_pool(), "fab model", state);
         strand.submit(Class::Visible, Ticket::none(), |state| {
             state.init();
@@ -4100,6 +4590,46 @@ impl ModelHost {
         self.preview_gen
     }
 
+    /// Preview `changes` against the pre-edit snapshot of undo step `seq` (for live post-op Tab previews).
+    pub fn preview_changes_on_base(&mut self, seq: u64, key: String, value: PValue, changes: Vec<fab_model::Change>) -> u64 {
+        self.preview_gen += 1;
+        *self.preview_stops.newest.lock().unwrap() = None;
+        self.queue(Job::Preview {
+            gen: self.preview_gen,
+            req: PreviewReq::ChangesOnBase { seq, key, value, changes },
+            asked: std::time::Instant::now(),
+            stops: self.preview_stops.clone(),
+            since: self.preview_stops.count.load(Ordering::Acquire),
+        });
+        self.preview_gen
+    }
+
+    /// Preview a Face Gizmo transform against the pre-edit snapshot of undo step `seq`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn preview_face_transform_on_base(
+        &mut self,
+        seq: u64,
+        key: String,
+        object: String,
+        picks: Vec<String>,
+        pre_picks: Vec<fab_ai::picks::Pick>,
+        label: String,
+        origin: [f64; 3],
+        frame: [[f64; 3]; 3],
+        op: fab::api::FaceTransformOp,
+    ) -> u64 {
+        self.preview_gen += 1;
+        *self.preview_stops.newest.lock().unwrap() = None;
+        self.queue(Job::Preview {
+            gen: self.preview_gen,
+            req: PreviewReq::FaceTransformOnBase { seq, key, object, picks, pre_picks, label, origin, frame, op },
+            asked: std::time::Instant::now(),
+            stops: self.preview_stops.clone(),
+            since: self.preview_stops.count.load(Ordering::Acquire),
+        });
+        self.preview_gen
+    }
+
     pub fn view_pick(&mut self, request: fab_ai::picks::ViewPick) -> u64 {
         let id = self.reserve_call_id();
         self.queue(Job::ViewPick { id, request });
@@ -4111,6 +4641,14 @@ impl ModelHost {
     pub fn round_plan(&mut self, picks: Vec<String>, op: fab_ai::round::Op) -> u64 {
         let id = self.reserve_call_id();
         self.queue(Job::RoundPlan { id, picks, op });
+        id
+    }
+
+    /// Bidirectional edge bevel plan (`round` + optional `chamfer`) for the selected edges;
+    /// the answer comes back as [`HostAction::EdgeBevelPlan`].
+    pub fn edge_bevel_plan(&mut self, picks: Vec<String>) -> u64 {
+        let id = self.reserve_call_id();
+        self.queue(Job::EdgeBevelPlan { id, picks });
         id
     }
 
@@ -4265,7 +4803,131 @@ impl ModelHost {
     /// Commit structured changes as one undo step; the answer comes back as `HostAction::Done`.
     pub fn edit(&mut self, edits: Vec<fab_model::Change>) -> u64 {
         let id = self.reserve_call_id();
-        self.queue(Job::Edit { id, edits });
+        self.queue(Job::Edit { id, edits, bevel_cap: None });
+        id
+    }
+
+    /// Commit a sketch bevel/chamfer edit, automatically capping to the largest fitting size if
+    /// the B-rep fillet/chamfer fails on tight glyph or curve radii.
+    pub fn edit_sketch_bevel(&mut self, edits: Vec<fab_model::Change>, cap: SketchBevelCap) -> u64 {
+        let id = self.reserve_call_id();
+        self.queue(Job::Edit { id, edits, bevel_cap: Some(Box::new(cap)) });
+        id
+    }
+
+    /// Amend the top undo step (`seq`) in place with `edits`.
+    pub fn amend_edit(&mut self, seq: u64, edits: Vec<fab_model::Change>) -> u64 {
+        self.cancel_preview();
+        let id = self.reserve_call_id();
+        self.queue(Job::Amend { seq, inner: Box::new(Job::Edit { id, edits, bevel_cap: None }), pre_picks: None });
+        id
+    }
+
+    /// Amend the top undo step (`seq`) in place with whole-part placement moves.
+    pub fn amend_place(&mut self, seq: u64, moves: Vec<fab_ai::PartMove>) -> u64 {
+        self.cancel_preview();
+        let id = self.reserve_call_id();
+        self.queue(Job::Amend { seq, inner: Box::new(Job::Place { id, moves }), pre_picks: None });
+        id
+    }
+
+    /// Amend the top undo step (`seq`) in place with a parameter commit (preserving fallback cap).
+    pub fn amend_param(&mut self, seq: u64, key: &str, value: PValue, fallback: Option<(PValue, usize)>, step: Option<String>) -> u64 {
+        self.cancel_preview();
+        let id = self.reserve_call_id();
+        self.queue(Job::Amend {
+            seq,
+            inner: Box::new(Job::Param { id, key: key.to_string(), value, fallback, step, asked: std::time::Instant::now() }),
+            pre_picks: None,
+        });
+        id
+    }
+
+    /// Amend the top undo step (`seq`) in place with a pick command commit (preserving capping).
+    pub fn amend_command(&mut self, seq: u64, template: fab_model::params::Template, value: f64, from: f64, good: f64, decimals: usize) -> u64 {
+        self.cancel_preview();
+        let id = self.reserve_call_id();
+        self.queue(Job::Amend {
+            seq,
+            inner: Box::new(Job::Command { id, template, value, from, good, decimals }),
+            pre_picks: None,
+        });
+        id
+    }
+
+    /// Amend the top undo step (`seq`) in place with a merged intersection seam bevel commit.
+    pub fn amend_seam_bevel(&mut self, seq: u64, instance: String, value: f64, chamfer: bool, good: f64) -> u64 {
+        self.cancel_preview();
+        let gen = self.seam_bevel_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let id = self.reserve_call_id();
+        self.queue(Job::Amend {
+            seq,
+            inner: Box::new(Job::SeamBevel { id, instance, value, chamfer, good, gen }),
+            pre_picks: None,
+        });
+        id
+    }
+
+    /// Amend the top undo step (`seq`) in place with a Face Gizmo transform.
+    #[allow(clippy::too_many_arguments)]
+    pub fn amend_face_transform(
+        &mut self,
+        seq: u64,
+        object: String,
+        picks: Vec<String>,
+        pre_picks: Vec<fab_ai::picks::Pick>,
+        label: String,
+        origin: [f64; 3],
+        frame: [[f64; 3]; 3],
+        op: fab::api::FaceTransformOp,
+    ) -> u64 {
+        self.cancel_preview();
+        let id = self.reserve_call_id();
+        self.queue(Job::Amend {
+            seq,
+            inner: Box::new(Job::FaceTransform { id, object, picks, label, origin, frame, op }),
+            pre_picks: Some(pre_picks),
+        });
+        id
+    }
+
+    /// Amend the top undo step (`seq`) in place with test print edits.
+    pub fn amend_test_prints(&mut self, seq: u64, edits: Vec<fab_model::project::TestEdit>) -> u64 {
+        self.cancel_preview();
+        let id = self.reserve_call_id();
+        self.queue(Job::Amend {
+            seq,
+            inner: Box::new(Job::TestPrints { id, edits }),
+            pre_picks: None,
+        });
+        id
+    }
+
+    /// Amend the top undo step (`seq`) in place with a paint/study edit (e.g. Force load adjustment).
+    pub fn amend_paint_edit(&mut self, seq: u64, bed: u64, action: fab::api::PartAction, frame: Option<[[f64; 4]; 3]>) -> u64 {
+        self.cancel_preview();
+        let id = self.reserve_call_id();
+        self.queue(Job::Amend {
+            seq,
+            inner: Box::new(Job::PaintEdit { id, bed, action, frame }),
+            pre_picks: None,
+        });
+        id
+    }
+
+    /// Commit a direct-manipulation Face Gizmo transform (`Move`, `Rotate`, `Scale`, or `Extrude`)
+    /// on picked face(s) of `object` as one undo step.
+    pub fn face_transform(
+        &mut self,
+        object: String,
+        picks: Vec<String>,
+        label: String,
+        origin: [f64; 3],
+        frame: [[f64; 3]; 3],
+        op: fab::api::FaceTransformOp,
+    ) -> u64 {
+        let id = self.reserve_call_id();
+        self.queue(Job::FaceTransform { id, object, picks, label, origin, frame, op });
         id
     }
 
@@ -4650,6 +5312,11 @@ impl ModelHost {
         self.queue(Job::Modelling(mode));
     }
 
+    /// Enable (Print mode) or freeze (Design mode) dynamic auto-arrangement of unplaced parts.
+    pub fn auto_arrange(&mut self, on: bool) {
+        self.queue(Job::AutoArrange(on));
+    }
+
     pub fn mesh_fields(&mut self, on: bool) {
         self.queue(Job::MeshFields(on));
     }
@@ -4765,6 +5432,194 @@ impl ModelHost {
         self.queue(Job::AddScripts { id, paths });
         id
     }
+}
+
+/// Execute a direct-manipulation Face Gizmo edit (`Extrude`, `Move`, `Rotate`, or `Scale`) on
+/// picked face(s) of `object` as one undoable `Session::commit`.
+fn execute_face_transform(
+    session: &mut Session,
+    object: &str,
+    picks: &[String],
+    label: &str,
+    origin_plate: [f64; 3],
+    frame_plate: [[f64; 3]; 3],
+    op: fab::api::FaceTransformOp,
+) -> fab_ai::Reply {
+    use fab::api::FaceTransformOp;
+    use fab_model::params::{xf_dir, xf_point};
+    use fab_model::sketch::SketchFaceOp;
+
+    if let FaceTransformOp::Extrude { by } = op {
+        if by.abs() <= 1e-4 {
+            return failed("extrude distance is zero".into());
+        }
+        // On a face created by a boolean subtract (`op2.right`), grow/shrink the subtracted
+        // operand directly before subtraction so no coplanar seam edge or floating outline remains.
+        if let Ok(Some(changes)) = session.extrude_subtracted_face_changes(picks, by) {
+            let reply = session.commit("extrude face", changes);
+            if reply.ok {
+                return reply;
+            }
+        }
+        let plan = match session.extrude_face_plan(picks) {
+            Ok(p) => p,
+            Err(e) => return failed(e),
+        };
+        let clamped = by.clamp(plan.min, plan.max);
+        return session.commit("extrude face", plan.template.changes(clamped));
+    }
+
+    // Look up the part's exact plate-to-model matrix (`model_from_printer`) and link state.
+    let (mfp, part_is_linked) = {
+        let Some(ev) = session.last.as_ref() else {
+            return failed("plate is not built yet".into());
+        };
+        let Some(idx) = ev.plate.placed_parts().position(|p| p.object == object) else {
+            return failed(format!("part `{object}` is no longer on the plate"));
+        };
+        let linked = ev.plate.placed_part(idx).is_some_and(|p| p.link.is_some());
+        let mfp = ev
+            .placed_frame(idx)
+            .and_then(crate::paint_edit::inverse)
+            .unwrap_or([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]);
+        (mfp, linked)
+    };
+
+    let det3 = |m: &[[f64; 4]; 3]| -> f64 {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    };
+    let unit3 = |v: [f64; 3]| -> [f64; 3] {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if l > 1e-12 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0, 1.0, 0.0] }
+    };
+    let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let det_sign = if det3(&mfp) < 0.0 { -1.0 } else { 1.0 };
+
+    // Convert plate coordinates -> sketch-local plate coordinates via model_from_printer
+    // followed by canonical model (x, y, z) -> plate (x, -z, y).
+    let to_sketch_pt = |p: [f64; 3]| -> [f64; 3] {
+        let m = xf_point(&mfp, p);
+        [m[0], -m[2], m[1]]
+    };
+    let to_sketch_dir = |d: [f64; 3]| -> [f64; 3] {
+        let m = xf_dir(&mfp, d);
+        [m[0], -m[2], m[1]]
+    };
+
+    let try_brep = |session: &mut Session| -> fab_ai::Reply {
+        let origin_m = xf_point(&mfp, origin_plate);
+        let u_m = unit3(xf_dir(&mfp, frame_plate[0]));
+        let v_m = unit3(xf_dir(&mfp, frame_plate[1]));
+        let (translate, axis, angle_deg, scale) = match op {
+            FaceTransformOp::Move { delta } => (xf_dir(&mfp, delta), [0.0, 1.0, 0.0], 0.0, [1.0, 1.0]),
+            FaceTransformOp::Rotate { axis, deg } => ([0.0; 3], unit3(xf_dir(&mfp, axis)), deg * det_sign, [1.0, 1.0]),
+            FaceTransformOp::Scale { factors } => ([0.0; 3], [0.0, 1.0, 0.0], 0.0, factors),
+            FaceTransformOp::Extrude { .. } => unreachable!(),
+        };
+        match session.transform_face_changes(picks, translate, origin_m, axis, angle_deg, scale, u_m, v_m) {
+            Ok(changes) => session.commit("transform face", changes),
+            Err(e) => failed(e),
+        }
+    };
+
+    let sketch_info = if !part_is_linked {
+        let cap_label = label.ends_with(".top")
+            || label.ends_with(".bottom")
+            || label.ends_with(".start")
+            || label.ends_with(".end");
+        if cap_label {
+            fab_model::program::split_id(object)
+                .and_then(|(inst, solid)| {
+                    let c = session.compiled.as_ref()?;
+                    let (solid_name, has_post) = crate::plate_edit::sketch_solid_info(c, inst, solid)?;
+                    Some((inst.to_string(), solid_name, has_post))
+                })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let try_sketch_cap = |session: &mut Session, inst: &str, solid_name: &str| -> fab_ai::Reply {
+        let Some(c) = session.compiled.as_ref() else {
+            return failed("program is not compiled".into());
+        };
+        let origin_s = to_sketch_pt(origin_plate);
+        let frame_s = [
+            unit3(to_sketch_dir(frame_plate[0])),
+            unit3(to_sketch_dir(frame_plate[1])),
+            unit3(to_sketch_dir(frame_plate[2])),
+        ];
+        let sk_op = match op {
+            FaceTransformOp::Move { delta } => SketchFaceOp::Move { delta: to_sketch_dir(delta) },
+            FaceTransformOp::Rotate { axis, deg } => SketchFaceOp::Rotate {
+                axis: unit3(to_sketch_dir(axis)),
+                deg: deg * det_sign,
+            },
+            FaceTransformOp::Scale { factors } => SketchFaceOp::Scale { factors },
+            FaceTransformOp::Extrude { .. } => unreachable!(),
+        };
+        match crate::plate_edit::face_cap_edits(c, inst, solid_name, origin_s, frame_s, sk_op) {
+            Ok(changes) => session.commit("transform face", changes),
+            Err(e) => failed(e),
+        }
+    };
+
+    // Route between parametric sketch cap transform and direct B-rep face transform:
+    // - Plain sketch cap (no post-ops): sketch cap transform keeps splines & loft fully editable.
+    // - Sketch cap with post-ops (e.g. per-edge fillets): normal move & 3D tilt prefer direct
+    //   B-rep `transform_face` first so tangent blends follow automatically; twist / scale /
+    //   sideways shear try sketch loft conversion (rewriting cap names) first, then B-rep.
+    // - General exact B-rep faces (boxes, cylinders, booleans, pulled bosses, side walls):
+    //   direct B-rep `transform_face`, falling back to `pull_plan` for normal moves on curved faces.
+    if let Some((inst, solid_name, has_post)) = sketch_info {
+        let prefer_brep = has_post
+            && match op {
+                FaceTransformOp::Move { delta } => {
+                    let n = frame_plate[2];
+                    let dn = dot3(delta, n);
+                    let side = [delta[0] - n[0] * dn, delta[1] - n[1] * dn, delta[2] - n[2] * dn];
+                    dn.abs() > 1e-4 && dot3(side, side).sqrt() < 1e-3
+                }
+                FaceTransformOp::Rotate { axis, .. } => dot3(axis, frame_plate[2]).abs() < 0.99,
+                FaceTransformOp::Scale { .. } | FaceTransformOp::Extrude { .. } => false,
+            };
+        if prefer_brep {
+            let r = try_brep(session);
+            if r.ok {
+                return r;
+            }
+            let fallback = try_sketch_cap(session, &inst, &solid_name);
+            return if fallback.ok { fallback } else { r };
+        }
+        let r = try_sketch_cap(session, &inst, &solid_name);
+        if r.ok {
+            return r;
+        }
+        let fallback = try_brep(session);
+        return if fallback.ok { fallback } else { r };
+    }
+
+    let r = try_brep(session);
+    if r.ok {
+        return r;
+    }
+    if let FaceTransformOp::Move { delta } = op {
+        let by = dot3(delta, frame_plate[2]);
+        if by.abs() > 1e-4 {
+            if let Ok(plan) = session.pull_plan(picks) {
+                let clamped = by.clamp(plan.min, plan.max);
+                let pr = session.commit("move face", plan.template.changes(clamped));
+                if pr.ok {
+                    return pr;
+                }
+            }
+        }
+    }
+    r
 }
 
 

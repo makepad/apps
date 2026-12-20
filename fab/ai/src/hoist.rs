@@ -82,6 +82,35 @@ impl<'p> Own<'p> {
         Ok(Some(inspect::edge_selector(&self.body, &pair, &e, chain)))
     }
 
+    /// The selector a tool writes the corner vertex where `faces` meet by: None when `faces` are
+    /// each face's own name, else `m.vertex(..)` by its faces' copies' own names ([`Own::name`]).
+    pub fn vertex(&mut self, faces: &[String], at: Option<[f64; 3]>) -> Result<Option<String>, String> {
+        let b = &self.body;
+        let d = |v: &inspect::ExactVertex| at.map_or(0.0, |p| (0..3).map(|k| (v.at[k] - p[k]).powi(2)).sum::<f64>());
+        let v = inspect::vertices_at_faces(b, faces)
+            .into_iter()
+            .min_by(|x, y| d(x).total_cmp(&d(y)))
+            .ok_or_else(|| format!("faces ({}) no longer meet at a corner", faces.join(", ")))?;
+        let mut own_faces = Vec::with_capacity(faces.len());
+        let mut changed = false;
+        for nm in faces {
+            let Some(&fid) = v.faces.iter().find(|&&fid| inspect::face_holds(&self.body, fid, nm)) else {
+                return Ok(None);
+            };
+            let resolved = self.name(fid, nm)?;
+            if resolved != *nm {
+                changed = true;
+            }
+            own_faces.push(resolved);
+        }
+        if !changed {
+            return Ok(None);
+        }
+        own_faces.sort();
+        own_faces.dedup();
+        Ok(Some(inspect::vertex_selector(&self.body, &own_faces, &v)))
+    }
+
     /// `writes` once the copies named on the way are hoisted.
     pub fn writes(&self, writes: Writes) -> Writes {
         if self.hoists.is_empty() {

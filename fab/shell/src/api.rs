@@ -165,11 +165,11 @@ impl Camera {
     /// each ray starts behind what it can meet and near and far hold all of it, however close
     /// the view is zoomed in.
     pub fn fit_clip_planes(&mut self, bounds: &Aabb, aspect: f32) {
-        if aabb_is_empty(bounds) {
-            return;
-        }
         if self.ortho {
             self.fit_ortho(bounds, aspect);
+            return;
+        }
+        if aabb_is_empty(bounds) {
             return;
         }
         let r = aabb_radius(bounds).max(1.0);
@@ -209,19 +209,21 @@ impl Camera {
             return None;
         }
         let (mut lo, mut hi) = (f32::MAX, f32::MIN);
-        for bits in 0..8 {
-            let c = vec3(
-                if bits & 1 == 0 { bounds.min.x } else { bounds.max.x },
-                if bits & 2 == 0 { bounds.min.y } else { bounds.max.y },
-                if bits & 4 == 0 { bounds.min.z } else { bounds.max.z },
-            );
-            let d = (c - self.target).dot(f);
-            (lo, hi) = (lo.min(d), hi.max(d));
+        if !aabb_is_empty(bounds) {
+            for bits in 0..8 {
+                let c = vec3(
+                    if bits & 1 == 0 { bounds.min.x } else { bounds.max.x },
+                    if bits & 2 == 0 { bounds.min.y } else { bounds.max.y },
+                    if bits & 4 == 0 { bounds.min.z } else { bounds.max.z },
+                );
+                let d = (c - self.target).dot(f);
+                (lo, hi) = (lo.min(d), hi.max(d));
+            }
         }
-        // Seen from above, the floor runs past the bounds to the view's edges: toward the eye at
-        // the bottom, away at the top, the farther the flatter the view (along the bed, as far
-        // as perspective's far plane holds it).
-        if f.z < -1e-3 {
+        // Seen from above or below, the floor runs past the bounds to the view's edges: toward
+        // the eye on one side, away on the other, the farther the flatter the view (along the
+        // bed, as far as perspective's far plane holds it).
+        if f.z.abs() > 1e-3 {
             let h = self.ortho_height.max(1e-3) * 0.5;
             let w = h * aspect.max(1e-4);
             for (x, y) in [(-w, -h), (w, -h), (w, h), (-w, h)] {
@@ -229,6 +231,10 @@ impl Camera {
                 let t = (-o.z / f.z).clamp(-ORTHO_FLOOR_REACH, ORTHO_FLOOR_REACH);
                 (lo, hi) = (lo.min(t), hi.max(t));
             }
+        }
+        if lo > hi {
+            let span = self.ortho_height.max(1.0);
+            (lo, hi) = (-span, span);
         }
         Some((lo, hi, ((hi - lo) * 0.05).max(self.ortho_height * 0.1).max(1e-3)))
     }
@@ -303,6 +309,51 @@ impl Camera {
             return None;
         }
         Some(ndc)
+    }
+}
+
+/// Active viewport camera snapshot (plate millimetres) used to project open cutting lines through
+/// 3D objects along the user's line of sight.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SliceCamera {
+    /// Camera eye position in plate millimetres.
+    pub eye_mm: [f64; 3],
+    /// Unit camera right vector (`+U` on screen).
+    pub right: [f64; 3],
+    /// Unit camera true-up vector (`+V` on screen).
+    pub up: [f64; 3],
+    /// Unit camera forward vector (from eye into the scene).
+    pub forward: [f64; 3],
+    /// True when the viewport is in orthographic projection; false for perspective.
+    pub ortho: bool,
+}
+
+impl SliceCamera {
+    pub fn from_camera(cam: &Camera) -> Option<Self> {
+        let unit = |v: Vec3f| -> Option<[f64; 3]> {
+            let (x, y, z) = (v.x as f64, v.y as f64, v.z as f64);
+            let l = (x * x + y * y + z * z).sqrt();
+            (l.is_finite() && l > 1e-6).then(|| [x / l, y / l, z / l])
+        };
+        let forward = unit(cam.forward())?;
+        let right = unit(cam.right())?;
+        let up = unit(cam.true_up())?;
+        let eye_mm = [
+            cam.eye.x as f64 * 1000.0,
+            cam.eye.y as f64 * 1000.0,
+            cam.eye.z as f64 * 1000.0,
+        ];
+        if !eye_mm.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        Some(Self { eye_mm, right, up, forward, ortho: cam.ortho })
+    }
+
+    /// Signed distance (mm) of plate-space point `p` in front of the camera eye along `forward`.
+    pub fn depth_mm(&self, p: [f64; 3]) -> f64 {
+        (p[0] - self.eye_mm[0]) * self.forward[0]
+            + (p[1] - self.eye_mm[1]) * self.forward[1]
+            + (p[2] - self.eye_mm[2]) * self.forward[2]
     }
 }
 
@@ -568,6 +619,279 @@ impl Lighting {
     }
 }
 
+/// Light rig presets for Product mode and path-traced Product shots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum LightRig {
+    /// Classic three-point studio rig: warm-neutral softbox key, cool fill scrim, crisp back-right rim kicker.
+    #[default]
+    ThreePoint,
+    /// Softbox cyclorama light tent: broad overhead canopy and wrap-around diffusion scrims for even diffuse illumination.
+    Diffuse,
+    /// Dark editorial product table: softbox key, overhead scrim, and specular edge strips for glossy/metallic hero shots.
+    Studio,
+    /// High-contrast chiaroscuro lighting: focused warm key disc, cool razor rim strip, deep charcoal backdrop.
+    Dramatic,
+    /// Physical Preetham Sun & Sky dome (`AppState::sun`).
+    Daylight,
+}
+
+impl LightRig {
+    pub const ALL: [Self; 5] = [
+        Self::ThreePoint,
+        Self::Diffuse,
+        Self::Studio,
+        Self::Dramatic,
+        Self::Daylight,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ThreePoint => "3-Point",
+            Self::Diffuse => "Diffuse",
+            Self::Studio => "Studio",
+            Self::Dramatic => "Dramatic",
+            Self::Daylight => "Daylight",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::ThreePoint => "three_point",
+            Self::Diffuse => "diffuse",
+            Self::Studio => "studio",
+            Self::Dramatic => "dramatic",
+            Self::Daylight => "daylight",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.key() == key.trim())
+    }
+
+    pub fn is_studio(self) -> bool {
+        !matches!(self, Self::Daylight)
+    }
+}
+
+/// Studio floor surface under parts in Product mode when the build plate is hidden.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum StudioFloor {
+    /// Matte cyclorama floor catching soft contact shadows.
+    #[default]
+    Matte,
+    /// Satin-gloss reflective acrylic tabletop.
+    Reflective,
+    /// Invisible shadow catcher blending contact shadows directly onto the studio backdrop.
+    ShadowCatcher,
+    /// No studio floor (floating product).
+    None,
+}
+
+impl StudioFloor {
+    pub const ALL: [Self; 4] = [Self::Matte, Self::Reflective, Self::ShadowCatcher, Self::None];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Matte => "Matte",
+            Self::Reflective => "Reflective",
+            Self::ShadowCatcher => "Shadow",
+            Self::None => "None",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Matte => "matte",
+            Self::Reflective => "reflective",
+            Self::ShadowCatcher => "shadow_catcher",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Output display pass for the path-traced Product shot (switches live without restarting samples).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum RenderPass {
+    /// Final tonemapped image (denoised when denoising is enabled).
+    #[default]
+    Beauty,
+    /// Raw undenoised path-traced beauty pass.
+    Raw,
+    /// Auxiliary surface albedo AOV.
+    Albedo,
+    /// Auxiliary world-space shading normal AOV.
+    Normal,
+    /// Relative per-pixel Monte Carlo variance / noise heatmap.
+    Noise,
+}
+
+impl RenderPass {
+    pub const ALL: [Self; 5] = [Self::Beauty, Self::Raw, Self::Albedo, Self::Normal, Self::Noise];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Beauty => "Beauty",
+            Self::Raw => "Raw",
+            Self::Albedo => "Albedo",
+            Self::Normal => "Normal",
+            Self::Noise => "Noise",
+        }
+    }
+
+    pub fn view_mode(self) -> u32 {
+        match self {
+            Self::Beauty => 0,
+            Self::Raw => 5,
+            Self::Albedo => 3,
+            Self::Normal => 4,
+            Self::Noise => 2,
+        }
+    }
+}
+
+/// Physical thin-lens Depth of Field parameters for the path-traced Product shot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DofSettings {
+    /// Enable physical thin-lens depth of field (`false` = sharp pinhole).
+    pub enabled: bool,
+    /// Lens aperture f-number (smaller = shallower depth of field).
+    pub f_stop: f32,
+    /// Equivalent 35 mm focal length in mm (controls physical lens aperture diameter `f / N`).
+    pub focal_mm: f32,
+    /// Relative shift around the camera's target distance (`-0.5..=0.5`), used when `focus_override` is `None`.
+    pub focus_offset: f32,
+    /// Explicit focus distance in metres (e.g. set by clicking on the product with Pick focus).
+    pub focus_override: Option<f32>,
+    /// Artistic bokeh multiplier (`1.0` = physically exact 35 mm aperture).
+    pub bokeh_scale: f32,
+    /// Aperture iris blade count (`0` = round bokeh; `5`, `6`, `8` = polygonal iris).
+    pub blades: u32,
+    /// One-shot focus picking mode: next primary click on the product locks `focus_override`.
+    pub picking_focus: bool,
+}
+
+impl Default for DofSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            f_stop: 2.8,
+            focal_mm: 50.0,
+            focus_offset: 0.0,
+            focus_override: None,
+            bokeh_scale: 1.0,
+            blades: 0,
+            picking_focus: false,
+        }
+    }
+}
+
+impl DofSettings {
+    pub fn clamped(self) -> Self {
+        let hold = |v: f32, lo: f32, hi: f32, fallback: f32| {
+            if v.is_finite() { v.clamp(lo, hi) } else { fallback }
+        };
+        let d = Self::default();
+        Self {
+            enabled: self.enabled,
+            f_stop: hold(self.f_stop, 1.2, 22.0, d.f_stop),
+            focal_mm: hold(self.focal_mm, 18.0, 200.0, d.focal_mm),
+            focus_offset: hold(self.focus_offset, -0.5, 0.5, d.focus_offset),
+            focus_override: self.focus_override.filter(|v| v.is_finite() && *v > 0.0).map(|v| v.clamp(0.01, 100.0)),
+            bokeh_scale: hold(self.bokeh_scale, 0.25, 4.0, d.bokeh_scale),
+            blades: if self.blades == 0 { 0 } else { self.blades.clamp(5, 9) },
+            picking_focus: self.picking_focus,
+        }
+    }
+
+    /// Effective focus distance in metres for a camera at `camera_distance`.
+    pub fn focus_distance(self, camera_distance: f32) -> f32 {
+        self.focus_override
+            .unwrap_or_else(|| (camera_distance * (1.0 + self.focus_offset)).max(0.01))
+            .max(0.01)
+    }
+
+    /// Effective f-stop sent to the path tracer (`0.0` disables thin-lens blur).
+    pub fn trace_f_stop(self) -> f32 {
+        if self.enabled { self.f_stop.clamp(1.2, 22.0) } else { 0.0 }
+    }
+}
+
+/// Studio lighting, floor, depth of field and path-tracer settings for Product mode and Product shot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProductShotSettings {
+    pub rig: LightRig,
+    /// Additional horizontal rotation of the light rig around the product, in degrees (`-180..=180`).
+    pub rig_rotation_deg: f32,
+    /// Display exposure trim in stops (`-2.0..=2.0` EV); adjusts live without restarting path-tracing samples.
+    pub exposure_ev: f32,
+    /// Studio floor under parts in Product mode when the build plate is hidden.
+    pub floor: StudioFloor,
+    /// Thin-lens Depth of Field settings.
+    pub dof: DofSettings,
+    /// Path-tracing target sample budget (`64`, `128`, `256`, `512`).
+    pub samples: u32,
+    /// Maximum ray bounce depth (`4`, `8`, `12`, `16`).
+    pub max_bounces: u32,
+    /// Indirect sample firefly clamp (`0.0` = unbiased / off; `10.0` = clean default).
+    pub clamp_indirect: f32,
+    /// Physical analytical studio softboxes paired with the active studio HDRI rig.
+    pub studio_lights: bool,
+    /// Active display pass / AOV inspection channel (live toggle without restarting samples).
+    pub pass: RenderPass,
+    /// Post-trace denoiser toggle.
+    pub denoise: bool,
+}
+
+impl Default for ProductShotSettings {
+    fn default() -> Self {
+        Self {
+            rig: LightRig::ThreePoint,
+            rig_rotation_deg: 0.0,
+            exposure_ev: 0.0,
+            floor: StudioFloor::Matte,
+            dof: DofSettings::default(),
+            samples: 256,
+            max_bounces: 8,
+            clamp_indirect: 10.0,
+            studio_lights: true,
+            pass: RenderPass::Beauty,
+            denoise: true,
+        }
+    }
+}
+
+impl ProductShotSettings {
+    pub fn clamped(self) -> Self {
+        let hold = |v: f32, lo: f32, hi: f32, fallback: f32| {
+            if v.is_finite() { v.clamp(lo, hi) } else { fallback }
+        };
+        let d = Self::default();
+        Self {
+            rig: self.rig,
+            rig_rotation_deg: hold(self.rig_rotation_deg, -180.0, 180.0, d.rig_rotation_deg),
+            exposure_ev: hold(self.exposure_ev, -2.0, 2.0, d.exposure_ev),
+            floor: self.floor,
+            dof: self.dof.clamped(),
+            samples: self.samples.clamp(16, 2048),
+            max_bounces: self.max_bounces.clamp(2, 24),
+            clamp_indirect: hold(self.clamp_indirect, 0.0, 50.0, d.clamp_indirect),
+            studio_lights: self.studio_lights,
+            pass: self.pass,
+            denoise: self.denoise,
+        }
+    }
+}
+
+/// Load and build an importance-sampled equirectangular OpenEXR HDRI environment for Product shots.
+pub fn load_environment_exr(
+    path: &std::path::Path,
+) -> Result<std::sync::Arc<makepad_raytrace::EnvironmentLight>, String> {
+    let map = makepad_raytrace::exr::load_env_exr(path)?;
+    let light = makepad_raytrace::EnvironmentLight::new(map)
+        .ok_or_else(|| "OpenEXR HDRI is empty or malformed".to_string())?;
+    Ok(std::sync::Arc::new(light))
+}
+
 /// Viewport overlay toggles (View › Overlays in the ⋯ menu).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Overlays {
@@ -666,6 +990,16 @@ impl PrimitiveKind {
         Self::Revolve,
     ];
 
+    /// True 3D primitive shapes offered in the 3D Primitives left-rail sub-toolbar.
+    /// Loft, Sweep, and Revolve operate on selected sketch curves in the contextual toolbar.
+    pub const TOOLBAR: [Self; 5] = [
+        Self::Box,
+        Self::Cylinder,
+        Self::Sphere,
+        Self::Cone,
+        Self::Torus,
+    ];
+
     pub fn shape_id(self) -> &'static str {
         match self {
             Self::Box => "box",
@@ -725,9 +1059,33 @@ impl PrimitiveKind {
 pub enum PrimitiveSize {
     /// Box width (plate X), depth (plate Y), and height (plate Z) in mm.
     Box { width: f64, depth: f64, height: f64 },
-    /// Radial primitive (Cylinder, Sphere, Cone, Torus, Loft, Sweep, Revolve):
-    /// primary radius (mm) and optional height (mm).
-    Radial { radius: f64, height: Option<f64> },
+    /// Radial primitive (Cylinder, Sphere, Cone, Loft, Sweep, Revolve):
+    /// X semi-axis (`radius`), optional independent Y semi-axis (`radius_y`; `None` means circular
+    /// with `ry == radius`), and optional height (mm; for Sphere, `height = 2 * rz`).
+    Radial { radius: f64, radius_y: Option<f64>, height: Option<f64> },
+    /// Torus with major ring X semi-axis (`radius`), optional independent Y semi-axis (`radius_y`;
+    /// `None` means circular ring with `ry == radius`), and explicit tube cross-section radius (`tube`, mm).
+    Torus { radius: f64, radius_y: Option<f64>, tube: f64 },
+}
+
+impl PrimitiveSize {
+    /// `(rx, ry)` semi-axes for `PrimitiveSize::Radial` or `PrimitiveSize::Torus`, resolving
+    /// `radius_y: None` to `radius`.
+    pub fn radial_axes(self) -> Option<(f64, f64)> {
+        match self {
+            Self::Radial { radius, radius_y, .. } | Self::Torus { radius, radius_y, .. } => {
+                let rx = radius.abs();
+                let ry = radius_y.map_or(rx, f64::abs);
+                Some((rx, ry))
+            }
+            Self::Box { .. } => None,
+        }
+    }
+
+    /// True when a radial/torus primitive has equal X and Y semi-axes (`rx == ry`).
+    pub fn is_circular(self) -> bool {
+        self.radial_axes().is_some_and(|(rx, ry)| (rx - ry).abs() <= 1e-3 * rx.max(ry).max(1.0))
+    }
 }
 
 /// The view tools: select (with the part gizmo), measure and section.
@@ -752,6 +1110,9 @@ pub enum Tool {
     /// Design's interactive 3D primitive placement tool (`tools::primitive`): click in the
     /// viewport to place a default-sized primitive or drag to size its footprint and height.
     Primitive(PrimitiveKind),
+    /// Mechanical Forward & Inverse Kinematics (FK/IK) posing tool (`tools::pose`): articulate
+    /// jointed assemblies directly in the viewport without mesh deformation.
+    Pose,
 }
 
 impl Tool {
@@ -777,6 +1138,7 @@ impl Tool {
             Tool::Primitive(PrimitiveKind::Loft) => "Add Loft",
             Tool::Primitive(PrimitiveKind::Sweep) => "Add Sweep",
             Tool::Primitive(PrimitiveKind::Revolve) => "Add Revolve",
+            Tool::Pose => "Pose (FK/IK)",
         }
     }
 }
@@ -819,6 +1181,13 @@ pub struct ViewportState {
     pub lighting: Lighting,
     /// Electronics' own lighting choice, saved independently of the other workspaces.
     pub board_lighting: Lighting,
+    /// Product mode & path-traced Product shot studio lighting, floor, DOF and render settings.
+    pub product_shot: ProductShotSettings,
+    /// Optional user-loaded OpenEXR equirectangular HDRI environment for Product shots.
+    pub custom_hdri_path: Option<String>,
+    pub custom_hdri: Option<std::sync::Arc<makepad_raytrace::EnvironmentLight>>,
+    /// Queued Product shot export (`(path, is_exr)`), consumed by the active traced viewport.
+    pub pending_render_export: Option<(PathBuf, bool)>,
     /// View > Overlays: the person's choice, saved on this machine.
     pub overlays: Overlays,
     pub xray: bool,
@@ -868,6 +1237,10 @@ impl Default for ViewportState {
             soldered: true,
             lighting: Lighting::default(),
             board_lighting: Lighting::BrightStudio,
+            product_shot: ProductShotSettings::default(),
+            custom_hdri_path: None,
+            custom_hdri: None,
+            pending_render_export: None,
             overlays: Overlays::default(),
             xray: false,
             see: SeeThrough::default(),
@@ -911,6 +1284,11 @@ impl ViewportState {
     /// view while it shows without a Plate ([`UiState::board_lit`]). O(1).
     pub fn lighting_for(&self, ui: &UiState) -> Lighting {
         if ui.board_lit() { self.board_lighting } else { self.lighting }
+    }
+
+    /// Whether `pane` uses the Product shot light rig (in Product mode or when path-tracing).
+    pub fn uses_product_rig(&self, ui: &UiState, pane: PaneId) -> bool {
+        ui.in_mode(PlateMode::Product) || self.pane(pane).mode == PaneMode::Traced
     }
 
     /// A camera moved away from its preset view.
@@ -1394,7 +1772,7 @@ pub enum LoadStatus {
     },
 }
 
-/// A page of the Model sources editor.
+/// A page of the Model sources view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SourcesPage {
     /// The sources and their switches.
@@ -1404,6 +1782,18 @@ pub enum SourcesPage {
     EasyEdaWarning,
     /// Every external resource Fab uses: what, from where, under which licence.
     Licences,
+}
+
+/// The active tab in the About dialog (`FabAbout`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AboutTab {
+    /// Fab's name, version and credits.
+    #[default]
+    About,
+    /// Every external resource Fab uses and its licence.
+    Licences,
+    /// Where Fab may get the 3D models of electronics parts.
+    ModelSources,
 }
 
 /// What the plate is being worked in (Blender's object modes): which sim runs, whose camera the
@@ -1418,6 +1808,63 @@ pub enum PlateMode {
     Mechanics,
     /// The printer's own camera and job: the plate shows what the printer prints.
     Monitor,
+    /// Printability inspection mode: highlights overhangs, thin walls, flimsy details, bed
+    /// stability, narrow gaps, and mesh defects directly on the 3D model.
+    Analysis,
+    /// The assembled/kit product view: the device in its case with boards, build steps, and product shot.
+    Product,
+}
+
+/// Which printability focus lens is active in [`PlateMode::Analysis`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash, SerRon, DeRon)]
+pub enum AnalysisLens {
+    #[default]
+    All,
+    Overhangs,
+    ThinWalls,
+    Flimsy,
+    Gaps,
+}
+
+impl AnalysisLens {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Overhangs,
+        Self::ThinWalls,
+        Self::Flimsy,
+        Self::Gaps,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Overhangs => "Overhangs",
+            Self::ThinWalls => "Thin walls",
+            Self::Flimsy => "Flimsy",
+            Self::Gaps => "Gaps",
+        }
+    }
+
+    pub fn overlay(self) -> fab_printability::SurfaceOverlay {
+        match self {
+            Self::All => fab_printability::SurfaceOverlay::All,
+            Self::Overhangs => fab_printability::SurfaceOverlay::Overhangs,
+            Self::ThinWalls => fab_printability::SurfaceOverlay::ThinWalls,
+            Self::Flimsy => fab_printability::SurfaceOverlay::Flimsy,
+            Self::Gaps => fab_printability::SurfaceOverlay::Clearance,
+        }
+    }
+
+    pub fn matches_kind(self, kind: &str) -> bool {
+        use fab_printability::IssueCategory;
+        match self {
+            Self::All => true,
+            Self::Overhangs => IssueCategory::of_kind(kind) == IssueCategory::Overhangs,
+            Self::ThinWalls => IssueCategory::of_kind(kind) == IssueCategory::ThinWalls,
+            Self::Flimsy => IssueCategory::of_kind(kind) == IssueCategory::Flimsy,
+            Self::Gaps => matches!(IssueCategory::of_kind(kind), IssueCategory::Clearance | IssueCategory::Setup),
+        }
+    }
 }
 
 /// A workspace is one saved arrangement of the editors a stage of the job needs. Switching it
@@ -1544,6 +1991,15 @@ pub enum NoticeView {
     Scope,
 }
 
+/// Visual severity of a view notice in the status bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NoticeSeverity {
+    #[default]
+    Info,
+    Warning,
+    Error,
+}
+
 /// A refusal, a problem, or a step for the person to take in a view.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Notice {
@@ -1551,6 +2007,8 @@ pub struct Notice {
     pub text: String,
     /// A standing problem stays until its source replaces or clears it.
     pub standing: bool,
+    /// Visual severity (`Info` = dim, `Warning` = amber, `Error` = red).
+    pub severity: NoticeSeverity,
     /// Wall-clock time when the view said this. A press only clears an earlier passing notice.
     pub at: f64,
 }
@@ -1565,21 +2023,38 @@ pub struct Notices {
 
 impl Notices {
     pub fn say(&mut self, view: NoticeView, text: String) {
-        self.set(view, text, false);
+        self.set(view, text, false, NoticeSeverity::Info);
+    }
+
+    pub fn warn(&mut self, view: NoticeView, text: String) {
+        self.set(view, text, false, NoticeSeverity::Warning);
+    }
+
+    pub fn error(&mut self, view: NoticeView, text: String) {
+        self.set(view, text, false, NoticeSeverity::Error);
     }
 
     pub fn stand(&mut self, view: NoticeView, text: String) {
-        self.set(view, text, true);
+        self.set(view, text, true, NoticeSeverity::Warning);
     }
 
-    fn set(&mut self, view: NoticeView, text: String, standing: bool) {
+    pub fn stand_error(&mut self, view: NoticeView, text: String) {
+        self.set(view, text, true, NoticeSeverity::Error);
+    }
+
+    fn set(&mut self, view: NoticeView, text: String, standing: bool, severity: NoticeSeverity) {
         if text.is_empty() {
             self.clear(view);
             return;
         }
-        let notice = Notice { view, text, standing, at: Cx::time_now() };
+        let notice = Notice { view, text, standing, severity, at: Cx::time_now() };
         if let Some(old) = self.list.iter_mut().find(|n| n.view == view) {
-            if *old == notice || (standing && old.standing && old.text == notice.text) {
+            if *old == notice
+                || (standing
+                    && old.standing
+                    && old.severity == notice.severity
+                    && old.text == notice.text)
+            {
                 return;
             }
             *old = notice;
@@ -1764,8 +2239,8 @@ pub struct UiState {
     pub command_palette_open: bool,
     pub keymap_help_open: bool,
     pub about_open: bool,
-    /// The About screen's tab: Fab and its credits, or the external resources and their licences.
-    pub about_licences: bool,
+    /// The About dialog's active tab: About, External Resources and Licences, or 3D Model Sources.
+    pub about_tab: AboutTab,
     /// The plates the Trash question is open for (`FabTrashAsk`); none: it is closed.
     pub trash_ask: Vec<String>,
     /// The page the Model sources editor shows.
@@ -1785,8 +2260,19 @@ pub struct UiState {
     pub camera_pip: bool,
     /// The Test prints mode's sidebar of tests shows (the plate toolbar's Tests).
     pub tests_sidebar: bool,
+    /// Active printability analysis lens in [`PlateMode::Analysis`].
+    pub analysis_lens: AnalysisLens,
+    /// Floating Printability sidebar in [`PlateMode::Analysis`]: open by default until minimized.
+    pub analysis_sidebar: bool,
     /// Design's Parts outliner sidebar in the Plate view: open by default until minimized.
     pub parts_sidebar: bool,
+    /// Monotonic counter bumped when Frame Selected (`.`) asks the Parts outliner to reveal and
+    /// scroll to the currently selected object, feature, or measurement.
+    pub parts_reveal_rev: u64,
+    /// True while an AI update submitted from the floating object-prompt toolbar is in flight.
+    pub ai_object_busy: bool,
+    /// Object IDs being updated by the in-flight floating AI prompt (keeps the spinner anchored).
+    pub ai_object_targets: Vec<String>,
     /// Whether the lead Plate view hosts the Parts sidebar. Each frame `FabShell::draw_walk`
     /// decides from that view's width before `FabStage::draw_walk` reads the result.
     pub parts_side_offered: bool,
@@ -1811,6 +2297,9 @@ pub struct UiState {
     /// controls act. Set as the lead Plate view draws.
     pub part_side_shown: bool,
     pub gizmo: GizmoMode,
+    /// Which handle groups the 3D transform gizmo displays (`FabPartGizmo`). Defaults to Move only;
+    /// clicking the gizmo center reveals a pie menu to toggle Move, Rotate, Scale (and Extrude on faces).
+    pub gizmo_handles: GizmoHandles,
     pub paint_radius: f64,
     pub paint_color: [f32; 3],
     /// The print colour the brush paints in (`None`: a new colour of `paint_color`).
@@ -1865,6 +2354,20 @@ impl UiState {
         self.workspaces.current().tree.any_instance(&|i| i.editor == Editor::Code)
     }
 
+    /// The shown workspace holds the AI assistant editor (`Editor::Ai`). O(tabs).
+    pub fn ai_shown(&self) -> bool {
+        self.workspaces.current().tree.any_instance(&|i| i.editor == Editor::Ai)
+    }
+
+    /// The AI assistant editor is currently the front, visible tab of an unhidden area in the shown
+    /// workspace. O(areas).
+    pub fn ai_visible(&self) -> bool {
+        let ws = self.workspaces.current();
+        ws.tree.areas().into_iter().any(|(area, inst)| {
+            inst.editor == Editor::Ai && ws.maximized.is_none_or(|m| m == area)
+        })
+    }
+
     /// The workspace is offered: one holding an experimental family only while View ›
     /// Experimental has that family on. O(areas).
     pub fn offered(&self, def: &crate::workspaces::WorkspaceDef) -> bool {
@@ -1906,10 +2409,10 @@ impl UiState {
         self.workspaces.current().shows(family)
     }
 
-    /// The 3D views on screen draw in the electronics' lighting: theirs show and no Plate does
-    /// ([`ViewportState::lighting_for`]). O(1).
+    /// The 3D views on screen draw in the electronics' lighting: theirs show without a Plate, or
+    /// alongside a 3D editor in Product mode ([`ViewportState::lighting_for`]). O(1).
     pub fn board_lit(&self) -> bool {
-        self.shows(Family::Electronics) && !self.shows(Family::Plate)
+        self.shows(Family::Electronics) && (!self.shows(Family::Plate) || self.in_mode(PlateMode::Product))
     }
 
     /// Show the first workspace that answers `kind` and put the plate in the mode it pins, nothing
@@ -1996,7 +2499,7 @@ impl Default for UiState {
             command_palette_open: false,
             keymap_help_open: false,
             about_open: false,
-            about_licences: false,
+            about_tab: AboutTab::About,
             trash_ask: Vec::new(),
             sources_page: SourcesPage::Settings,
             page: None,
@@ -2006,7 +2509,12 @@ impl Default for UiState {
             show_zones: false,
             camera_pip: false,
             tests_sidebar: false,
+            analysis_lens: AnalysisLens::All,
+            analysis_sidebar: true,
             parts_sidebar: true,
+            parts_reveal_rev: 0,
+            ai_object_busy: false,
+            ai_object_targets: Vec::new(),
             parts_side_offered: false,
             parts_side_shown: false,
             part_sidebar: true,
@@ -2017,6 +2525,7 @@ impl Default for UiState {
             marquee: None,
             part_side_w: crate::ui::stage::PART_SIDE_W,
             gizmo: GizmoMode::Off,
+            gizmo_handles: GizmoHandles::default(),
             paint_radius: 3.0,
             paint_color: [0.8, 0.05, 0.05],
             paint_name: None,
@@ -2197,6 +2706,28 @@ impl PartialEq for PaintFeature {
     }
 }
 
+/// Which handle groups the 3D transform gizmo (`FabPartGizmo`) displays in Select (`GizmoMode::Off`)
+/// and face-edit (`GizmoMode::Shape`) modes. Defaults to Move only so the 3D gizmo stays uncluttered;
+/// clicking the gizmo center reveals a pie menu to toggle Move, Rotate, Scale (and Extrude on faces).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GizmoHandles {
+    pub move_axes: bool,
+    pub rotate: bool,
+    pub scale: bool,
+    pub extrude: bool,
+}
+
+impl Default for GizmoHandles {
+    fn default() -> Self {
+        Self {
+            move_axes: true,
+            rotate: false,
+            scale: false,
+            extrude: false,
+        }
+    }
+}
+
 /// What the part gizmo on the selected part does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum GizmoMode {
@@ -2309,6 +2840,16 @@ impl PartEngine {
     }
 }
 
+/// Lightweight sharp-edge & corner-vertex topology (in the part's model frame, mm)
+/// used to visualize selectable sub-elements in Any / Face / Edge / Vertex pick modes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PartSubTopology {
+    /// Sharp edges (dihedral > ~28° or boundary) as polylines in model frame (mm).
+    pub edges: Vec<Vec<[f64; 3]>>,
+    /// Sharp corner vertices (where >= 3 sharp edges meet, or 2 bend > ~23°) in model frame (mm).
+    pub vertices: Vec<[f64; 3]>,
+}
+
 /// One placed part of the plate, as the parts list and the part panel
 /// show it. Positions are printer millimetres (Z up, bed origin).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -2392,6 +2933,8 @@ pub struct PlatePart {
     /// (`fab_model::eval::Evaluated::clay_anchors`): `NeedsReanchor` when that face was split
     /// or is gone, and the clay holds the pose it last had. None for a part without such clay.
     pub clay_anchor: Option<makepad_csg_sdf::clay::AnchorStatus>,
+    /// Sharp edges & corner vertices (model frame, mm) for sub-element selection overlays.
+    pub sub_topology: Option<Arc<PartSubTopology>>,
 }
 
 impl PlatePart {
@@ -2508,6 +3051,9 @@ pub struct PlateInfo {
     pub merged_seams: Vec<MergedSeam>,
     /// The project's requested shelf-pack gap in mm, before any sequential-print clearance.
     pub arrange_gap: Option<f64>,
+    /// Number of placed object groups currently unplaced (`at: None`), i.e. auto-arranged by the
+    /// plate layout when in Print mode.
+    pub auto_arranged: usize,
     pub nozzles: Vec<String>,
     /// The print colours (the project's, then implicit ones); where each prints is the
     /// printer mapping's (`PrintState::colors`).
@@ -2578,6 +3124,25 @@ impl PlateInfo {
     pub fn is_insert(&self, id: ElementId) -> bool {
         self.part_of(id).is_some_and(|i| self.parts[i].insert)
     }
+    /// Whether `part` is a flat sketch sheet (`SketchMake::Wall { sheet: true, .. }`), which is
+    /// drawn in the translucent ghost pass until thickened into a printable solid yet remains
+    /// directly selectable in the 3D viewport.
+    pub fn is_sheet_part(&self, part: &PlatePart) -> bool {
+        if part.arriving {
+            return false;
+        }
+        let emitted = part.object.split_once('/').map_or(part.name.as_str(), |(_, n)| n);
+        let stem = emitted.strip_suffix("_done").unwrap_or(emitted);
+        self.sketch_solids.iter().any(|(i, n, m)| {
+            *i == part.script
+                && (*n == stem || *n == emitted || *n == part.name)
+                && matches!(
+                    m,
+                    SketchMake::Wall { sheet: true, .. }
+                        | SketchMake::Loft { wall: Some(LoftWall { sheet: true, .. }), .. }
+                )
+        })
+    }
     pub fn is_context(&self, element: ElementId) -> bool {
         self.context_elements.contains(&element)
     }
@@ -2618,6 +3183,19 @@ impl ComposeOp {
 }
 
 /// A direct edit of the plate's parts. The app turns each into one undoable
+/// Direct-manipulation operation committed by the Face Gizmo on picked face(s).
+#[derive(Clone, Debug, PartialEq)]
+pub enum FaceTransformOp {
+    /// Extrude (`by > 0`) or cut a recessed pocket (`by < 0`) along the face normal by `by` mm.
+    Extrude { by: f64 },
+    /// Translate the face by `delta` mm in plate coordinates.
+    Move { delta: [f64; 3] },
+    /// Rotate the face about unit `axis` (plate coordinates) through `origin` by `deg` degrees.
+    Rotate { axis: [f64; 3], deg: f64 },
+    /// Scale the face about `origin` along local tangent axes `(frame[0], frame[1])` by `[su, sv]`.
+    Scale { factors: [f64; 2] },
+}
+
 /// model transaction (the same `fab.apply` the AI uses).
 #[derive(Clone, Debug, PartialEq)]
 pub enum PartAction {
@@ -2692,12 +3270,18 @@ pub enum PartAction {
     Scale { object: String, scale: [f64; 3] },
     /// Sit it on the plate.
     Drop { object: String },
-    /// Spread every part over the plate.
+    /// Spread every part over the plate (enables live auto-arrange in Print mode).
     Arrange,
+    /// Pin all currently auto-arranged (`at: None`) parts at their current bed coordinates,
+    /// turning live auto-arrange off while keeping their positions intact.
+    PinArranged,
     /// Change the spacing of the free parts, keeping explicit placements.
     SetArrangeGap(f64),
     DuplicateLinked { object: String },
     DuplicateCopy { object: String },
+    /// Duplicate all selected objects in one atomic undo step: linked instances (`copy: false`)
+    /// or independent full script copies (`copy: true`).
+    DuplicateParts { objects: Vec<String>, copy: bool },
     Delete { object: String },
     /// All selected objects removed in one transaction (including assembly bodies).
     DeleteParts { objects: Vec<String> },
@@ -2713,17 +3297,21 @@ pub enum PartAction {
     /// A new primitive part ("box", "cylinder", "sphere", "cone", "torus"), or a preset built
     /// from sketches ("loft", "sweep", "revolve").
     Add { shape: String },
-    /// A new 3D primitive created interactively in the viewport at plate XY `at` (mm), resting
-    /// at elevation `z` (mm), with optional drag-defined `size` (`None` = default dimensions).
+    /// A new 3D primitive created interactively in the viewport at plane-local `at` (mm), resting
+    /// at normal offset `z` (mm) on `plane` (`None` = horizontal Floor XY), with optional
+    /// drag-defined `size` (`None` = default dimensions).
     AddPrimitive {
         kind: PrimitiveKind,
         at: [f64; 2],
         z: f64,
         size: Option<PrimitiveSize>,
+        plane: Option<SketchPlane>,
     },
     /// A spline drawn with the sketch tool, added to sketch `instance` (made when there is none
     /// of that name), one undo step.
     SketchAdd { instance: String, section: SketchSection },
+    /// Multiple splines added to sketch `instance` in one atomic undo step (e.g. multi-select offset).
+    SketchAddMany { instance: String, sections: Vec<SketchSection> },
     /// Splines of sketch `instance` set (points dragged, splines moved, turned or scaled), one
     /// undo step.
     SketchSet { instance: String, splines: Vec<SketchSpline> },
@@ -2735,6 +3323,8 @@ pub enum PartAction {
     SketchMake { instance: String, make: SketchMake },
     /// Multiple solids made in sketch `instance` (e.g. composed overlapping regions), one undo step.
     SketchMakeMany { instance: String, makes: Vec<SketchMake> },
+    /// Multiple solids made across one or more sketch instances in a single atomic undo step.
+    SketchMakeBatch { batches: Vec<(String, Vec<SketchMake>)> },
     /// Solid `name` of sketch `instance` made anew (an extrusion's height, taper, twist, or bevels),
     /// one undo step.
     SketchRemake { instance: String, name: String, make: SketchMake },
@@ -2742,11 +3332,18 @@ pub enum PartAction {
     /// end shape (with current taper & twist) as an editable spline while preserving top/bottom
     /// bevel and chamfer properties, one undo step.
     SketchExtrudeToLoft { instance: String, name: String },
+    /// Box-modeling edge loop cut (`Ctrl+R`) on an extruded/lofted/wall solid `name` of sketch
+    /// `instance`, inserting `cuts` evenly spaced horizontal cross-section loops or vertical
+    /// longitudinal edge splits across all sections in one atomic undo step.
+    SketchEdgeLoopCut { instance: String, name: String, axis: EdgeLoopAxis, cuts: usize },
     /// Splines of sketch `instance` as a drag leaves them, shown live with the solids made of
     /// them (evaluated, not committed: only the newest); none, the preview ends.
     SketchPreview(Option<SketchLive>),
     /// Splines of sketch `instance` taken out, with the solids made of them, one undo step.
     SketchDelete { instance: String, splines: Vec<String> },
+    /// Commit a bridged spline atomically: writes `primary` and optionally deletes `remove`
+    /// (`(instance, spline_name)`) in one undo step without overwriting `primary` from stale state.
+    SketchBridge { primary: SketchSpline, remove: Option<(String, String)> },
     /// Project splines of sketch `instance` onto a 3D target object (`target` = `inst/obj`) along
     /// plate-space ray direction `dir`, one undo step.
     SketchProject { instance: String, splines: Vec<String>, target: String, dir: [f64; 3] },
@@ -2761,10 +3358,24 @@ pub enum PartAction {
     /// Loft two or more splines (which may live in the same sketch or across different sketch
     /// instances; secondary splines are imported into the primary sketch atomically), one undo step.
     SketchLoft { splines: Vec<(String, String)> },
+    /// Sweep a closed profile spline along an open path spline (which may live in the same sketch
+    /// or across different sketch instances; the path is imported into the profile's sketch
+    /// atomically when they differ), one undo step.
+    SketchSweep { profile: (String, String), path: (String, String) },
+    /// Slice one or more 3D target objects (`targets` = `inst/obj`) with one or more 2D drawing
+    /// objects (`splines` = `(sketch_instance, spline_name)`), replacing each cut target with its
+    /// separate resulting pieces in one atomic undo step. Open cutting lines project through the
+    /// target using `camera` when present.
+    SketchSlice { splines: Vec<(String, String)>, targets: Vec<String>, camera: Option<SliceCamera> },
     /// Extrude a closed spline drawn on a 3D object's surface (`target`) by signed `height` mm:
     /// positive height unions (`Combine`) with `target`, negative height subtracts (`Subtract`)
     /// from `target`, producing one exact B-rep composed solid (`// Fab merge:`) in one undo step.
     SketchSurfaceExtrude { instance: String, spline: String, target: String, height: f64 },
+    /// Batch-extrude multiple closed splines drawn on the same 3D object's surface (`target`) by
+    /// signed `height` mm in ONE atomic boolean merge (`Combine` when `height > 0`, `Subtract`
+    /// when `height < 0`), producing a single exact B-rep composed solid (`// Fab merge:`) in one
+    /// undo step.
+    SketchSurfaceExtrudeMany { splines: Vec<(String, String)>, target: String, height: f64 },
     /// Array selected 2D splines in sketch `instance`: for each `(delta_uv, delta_z, rot_deg)` in
     /// `copies`, duplicates each spline in `splines`, rotating around `pivot` (sketch 2D mm) by
     /// `rot_deg` and translating by `(delta_uv, delta_z)`, one undo step.
@@ -2801,9 +3412,10 @@ pub enum PartAction {
     /// Turn the object so the surface whose outward `normal` (printer frame) was clicked faces
     /// the bed, and sit it there.
     LayFlat { object: String, normal: [f64; 3] },
-    /// Tilt the object `deg` degrees about the printer's X (`axis` 0) or Y (1) through its
-    /// middle, and sit it on the bed again (the part gizmo's upright rings).
-    Tilt { object: String, axis: u8, deg: f64 },
+    /// Tilt the object `deg` degrees about the printer's X (`axis` 0) or Y (1) through `pivot`
+    /// (defaults to its bounding-box center). In Design view it stays at the rotated 3D pose; in
+    /// Print view a dropped part sits back on the bed.
+    Tilt { object: String, axis: u8, deg: f64, pivot: Option<[f64; 3]> },
     /// A tree of the object's supports deleted in the Sliced view, by its tips (mm, the part's
     /// slice frame): a mark on its placement, one undo step; its trees plan without it.
     DeleteTree { object: String, tips: Vec<[f64; 3]> },
@@ -2827,6 +3439,16 @@ pub enum PartAction {
     /// Take a print settings box's setting (its row's `key`, `inst/solid#settings.wall_loops`)
     /// out of its statement: the box prints with its object's again; one undo step.
     ResetAreaSetting { key: String },
+    /// Direct-manipulation Loc / Rot / Scale / Extrude transform committed from the Face Gizmo
+    /// on picked face(s) `picks` of `object`, in one atomic undo step.
+    FaceTransform {
+        object: String,
+        picks: Vec<String>,
+        label: String,
+        origin: [f64; 3],
+        frame: [[f64; 3]; 3],
+        op: FaceTransformOp,
+    },
 }
 
 /// A test print as the views show it: where its box stands on the plate (mm; degrees about the
@@ -3079,6 +3701,31 @@ impl SketchSpline {
         }
     }
 
+    /// Signed 3D rise (mm along the plane normal) if this spline is a 3D helical spiral.
+    pub fn spiral_height(&self) -> f64 {
+        self.shape.map_or(0.0, |sh| sh.spiral_height())
+    }
+
+    /// True when this spline is a non-flat 3D helical spiral (`|height| > 1e-6`).
+    pub fn is_3d_spiral(&self) -> bool {
+        self.shape.is_some_and(|sh| sh.is_3d_spiral())
+    }
+
+    /// 3D plate-space position (mm) of control vertex `index` on this spline (accounts for
+    /// linear vertical progression along a 3D spiral's axis from `height` at the inner/center start
+    /// down to `0` at the outer base).
+    pub fn point_3d_at(&self, index: usize) -> [f64; 3] {
+        let p = self.points.get(index).copied().unwrap_or([0.0, 0.0]);
+        let h = self.spiral_height();
+        let extra_h = if h.abs() > 1e-6 && self.points.len() >= 2 {
+            let u = (index as f64 / (self.points.len() - 1) as f64).clamp(0.0, 1.0);
+            h * (1.0 - u)
+        } else {
+            0.0
+        };
+        self.point_3d(p, extra_h)
+    }
+
     /// Default `[turn_deg, scale]` for a vertex on this spline.
     pub fn default_handle(&self) -> [f64; 2] {
         [0.0, if self.smooth { 1.0 } else { 0.0 }]
@@ -3119,12 +3766,15 @@ pub enum ShapeKind {
     Polygon,
     Star,
     Arc,
+    Spiral,
 }
 
 /// A parametric shape on its plane (plate mm): its middle, its size (a rectangle's width and
 /// height; a circle/polygon's radius; a star's outer and inner radii; an arc's radius and signed
-/// sweep angle in degrees), a rectangle's corner rounding, a polygon's or a star's corners
-/// (points), and its turn about the upright (degrees; for an arc, its start angle CCW from +U).
+/// sweep angle in degrees; a spiral's outer and inner radii), a rectangle's corner rounding (or
+/// spiral's turn count), a polygon's or a star's corners (or spiral's CW flag), its turn about
+/// the upright (degrees; for an arc or spiral, its start angle CCW from +U), and for spirals its
+/// optional signed 3D height along the sketch plane normal (mm; `0.0` = flat 2D spiral).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SketchShape {
     pub kind: ShapeKind,
@@ -3133,16 +3783,85 @@ pub struct SketchShape {
     pub corner: f64,
     pub sides: u32,
     pub turn: f64,
+    /// Signed 3D rise along the sketch plane normal (mm) for `ShapeKind::Spiral` (`0.0` = flat).
+    pub height: f64,
 }
 
 impl SketchShape {
-    /// Whether this parametric shape is a closed loop (`false` for open circular arcs).
+    /// Whether this parametric shape is a closed loop (`false` for open circular arcs and spirals).
     pub fn is_closed(&self) -> bool {
-        self.kind != ShapeKind::Arc
+        !matches!(self.kind, ShapeKind::Arc | ShapeKind::Spiral)
     }
 
-    /// Its outline as a spline's points, and whether a smooth curve runs through them (a circle or
-    /// circular arc) or straight lines (the corners of the rest; a rounded corner in short steps).
+    /// Signed 3D height (mm) if this is a Spiral, else `0.0`.
+    pub fn spiral_height(&self) -> f64 {
+        if self.kind == ShapeKind::Spiral && self.height.is_finite() {
+            self.height
+        } else {
+            0.0
+        }
+    }
+
+    /// True when this is a 3D helical spiral (`|height| > 1e-6`).
+    pub fn is_3d_spiral(&self) -> bool {
+        self.kind == ShapeKind::Spiral && self.height.is_finite() && self.height.abs() > 1e-6
+    }
+
+    /// Effective `(outer_r, inner_r)` for a Spiral. Flat 2D spirals keep `inner <= outer * 0.95`
+    /// so coils do not collapse onto one circle; 3D helical spirals (`|height| > 1e-3`) allow
+    /// `inner == outer` (cylindrical coil spring / helix) and arbitrary tapered cones.
+    pub fn spiral_radii(&self) -> (f64, f64) {
+        let outer = self.size[0].abs().max(0.5);
+        let inner = if self.height.is_finite() && self.height.abs() > 1e-3 {
+            self.size[1].abs().clamp(0.0, 250.0)
+        } else {
+            self.size[1].abs().min(outer * 0.95)
+        };
+        (outer, inner)
+    }
+
+    /// Sample a 3D helical spiral directly in plate 3D millimetres (smooth exact parametric curve):
+    /// the inner/center start (`u = 0`) rises to `base_z + height` while the outer rim (`u = 1`)
+    /// stays anchored on `base_z`.
+    pub fn spiral_curve_3d(&self, plane: Option<SketchPlane>, base_z: f64, pts_per_turn: usize) -> Vec<[f64; 3]> {
+        let (outer, inner) = self.spiral_radii();
+        let turns = self.corner.clamp(0.25, 20.0);
+        let dir = if self.sides == 1 { -1.0 } else { 1.0 };
+        let height = self.spiral_height();
+        let steps = ((turns * pts_per_turn.max(12) as f64).round() as usize).clamp(16, 960);
+        let a0 = self.turn.to_radians();
+        let tau = std::f64::consts::TAU;
+        (0..=steps)
+            .map(|i| {
+                let u = i as f64 / steps as f64;
+                let r = inner + (outer - inner) * u;
+                let a = a0 + dir * turns * tau * u;
+                let p = [self.center[0] + r * a.cos(), self.center[1] + r * a.sin()];
+                let z = base_z + height * (1.0 - u);
+                match plane {
+                    Some(pl) => pl.to_plate(p, z),
+                    None => [p[0], p[1], z],
+                }
+            })
+            .collect()
+    }
+
+    /// Semi-axes `(rx, ry)` for Circle/Ellipse and Polygon shapes. Legacy `size[1] <= 0.0` means
+    /// circular/regular (`ry == rx`).
+    pub fn radii(&self) -> (f64, f64) {
+        let rx = self.size[0].abs();
+        let ry = if self.size[1] > 1e-6 { self.size[1].abs() } else { rx };
+        (rx, ry)
+    }
+
+    /// True when a Circle/Polygon has equal X and Y semi-axes (`rx == ry` within tolerance).
+    pub fn is_circular(&self) -> bool {
+        let (rx, ry) = self.radii();
+        (rx - ry).abs() <= 1e-4 * rx.max(ry).max(1.0)
+    }
+
+    /// Its outline as a spline's points, and whether a smooth curve runs through them (a circle,
+    /// ellipse, or circular arc) or straight lines (the corners of the rest; a rounded corner in short steps).
     pub fn outline(&self) -> (Vec<[f64; 2]>, bool) {
         let (s, c) = self.turn.to_radians().sin_cos();
         let place = |p: [f64; 2]| [self.center[0] + p[0] * c - p[1] * s, self.center[1] + p[0] * s + p[1] * c];
@@ -3163,10 +3882,13 @@ impl SketchShape {
                 }
                 (out, false)
             }
-            ShapeKind::Circle => ((0..12).map(|i| {
-                let a = i as f64 / 12.0 * tau;
-                place([self.size[0] * a.cos(), self.size[0] * a.sin()])
-            }).collect(), true),
+            ShapeKind::Circle => {
+                let (rx, ry) = self.radii();
+                ((0..12).map(|i| {
+                    let a = i as f64 / 12.0 * tau;
+                    place([rx * a.cos(), ry * a.sin()])
+                }).collect(), true)
+            }
             ShapeKind::Arc => {
                 let r = self.size[0].abs().max(0.1);
                 let sweep = self.size[1].clamp(-359.0, 359.0);
@@ -3180,9 +3902,10 @@ impl SketchShape {
             }
             ShapeKind::Polygon => {
                 let n = self.sides.max(3);
+                let (rx, ry) = self.radii();
                 ((0..n).map(|i| {
                     let a = i as f64 / n as f64 * tau + tau / 4.0;
-                    place([self.size[0] * a.cos(), self.size[0] * a.sin()])
+                    place([rx * a.cos(), ry * a.sin()])
                 }).collect(), false)
             }
             ShapeKind::Star => {
@@ -3193,11 +3916,26 @@ impl SketchShape {
                     place([r * a.cos(), r * a.sin()])
                 }).collect(), false)
             }
+            ShapeKind::Spiral => {
+                // Archimedean / 3D helical spiral: size = [outer_r, inner_r], corner = turns (0.25..=20),
+                // sides = 0 (CCW) or 1 (CW), turn = start angle (degrees), height = signed 3D rise (mm).
+                let (outer, inner) = self.spiral_radii();
+                let turns = self.corner.clamp(0.25, 20.0);
+                let dir = if self.sides == 1 { -1.0 } else { 1.0 };
+                let steps = ((turns * 16.0).round() as usize).clamp(12, 320);
+                let a0 = self.turn.to_radians();
+                ((0..=steps).map(|i| {
+                    let u = i as f64 / steps as f64;
+                    let r = inner + (outer - inner) * u;
+                    let a = a0 + dir * turns * tau * u;
+                    [self.center[0] + r * a.cos(), self.center[1] + r * a.sin()]
+                }).collect(), true)
+            }
         }
     }
 
     /// Its parameters as the sketch script keeps them (`rect 120 80 40 20 3 4 0`: kind, middle,
-    /// size, corner, sides, turn), and back.
+    /// size, corner, sides, turn; plus optional 8th `height` token for 3D helical spirals), and back.
     pub fn to_text(&self) -> String {
         let kind = match self.kind {
             ShapeKind::Rect => "rect",
@@ -3205,9 +3943,15 @@ impl SketchShape {
             ShapeKind::Polygon => "polygon",
             ShapeKind::Star => "star",
             ShapeKind::Arc => "arc",
+            ShapeKind::Spiral => "spiral",
         };
         let r = |v: f64| (v * 1000.0).round() / 1000.0;
-        format!("{kind} {} {} {} {} {} {} {}", r(self.center[0]), r(self.center[1]), r(self.size[0]), r(self.size[1]), r(self.corner), self.sides, r(self.turn))
+        let h = self.spiral_height();
+        if self.kind == ShapeKind::Spiral && h.abs() > 1e-6 {
+            format!("{kind} {} {} {} {} {} {} {} {}", r(self.center[0]), r(self.center[1]), r(self.size[0]), r(self.size[1]), r(self.corner), self.sides, r(self.turn), r(h))
+        } else {
+            format!("{kind} {} {} {} {} {} {} {}", r(self.center[0]), r(self.center[1]), r(self.size[0]), r(self.size[1]), r(self.corner), self.sides, r(self.turn))
+        }
     }
 
     pub fn from_text(text: &str) -> Option<SketchShape> {
@@ -3218,57 +3962,259 @@ impl SketchShape {
             "polygon" => ShapeKind::Polygon,
             "star" => ShapeKind::Star,
             "arc" => ShapeKind::Arc,
+            "spiral" => ShapeKind::Spiral,
             _ => return None,
         };
         let mut n = || -> Option<f64> { w.next()?.parse().ok() };
         let (cx, cy, sx, sy, corner, sides, turn) = (n()?, n()?, n()?, n()?, n()?, n()?, n()?);
-        Some(SketchShape { kind, center: [cx, cy], size: [sx, sy], corner, sides: sides as u32, turn })
+        let height = if kind == ShapeKind::Spiral {
+            n().filter(|v| v.is_finite()).unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        Some(SketchShape { kind, center: [cx, cy], size: [sx, sy], corner, sides: sides as u32, turn, height })
     }
 }
 
-const SKETCH_FONT_SANS: &[u8] = include_bytes!("../../../../../widgets/resources/IBMPlexSans-SemiBold.ttf");
-const SKETCH_FONT_MONO: &[u8] = include_bytes!("../../../../../widgets/resources/LiberationMono-Regular.ttf");
+fn pct_encode_token(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return "-".to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for b in trimmed.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
 
-/// Vector text drawn in the Sketch tool on the bed or any 3D face, stored in `// shape <name>: text ...`.
+fn pct_decode_token(tok: &str) -> String {
+    if tok == "-" {
+        return String::new();
+    }
+    let bytes = tok.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| tok.to_string())
+}
+
+fn unescape_sketch_text(raw: &str) -> String {
+    let mut unescaped = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => unescaped.push('\n'),
+                Some('\\') => unescaped.push('\\'),
+                Some(other) => {
+                    unescaped.push('\\');
+                    unescaped.push(other);
+                }
+                None => unescaped.push('\\'),
+            }
+        } else {
+            unescaped.push(c);
+        }
+    }
+    unescaped
+}
+
+/// Vector text drawn in the Sketch tool on the bed or any 3D face, stored in `// shape <name>: text2 ...`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SketchText {
     pub text: String,
     /// Capital height in millimetres.
     pub size: f64,
-    /// `false` = Sans (`IBMPlexSans-SemiBold`), `true` = Mono (`LiberationMono-Regular`).
+    /// Legacy monospace flag (synced with `font`).
     pub mono: bool,
-    /// Centre in sketch plane coordinates (mm).
+    /// Font family name (`"IBM Plex Sans"`, `"Liberation Mono"`, or any installed system font).
+    pub font: String,
+    /// Font cut / style name (e.g. `"Regular"`, `"SemiBold"`, `"Bold"`, `"Italic"`, `"Condensed Bold"`).
+    pub style: String,
+    /// CSS weight (`100..=900`).
+    pub weight: u16,
+    /// Italic cut flag.
+    pub italic: bool,
+    /// Extra letter tracking in millimetres (may be negative).
+    pub spacing: f64,
+    /// Line height as a factor of cap height.
+    pub line_height: f64,
+    /// Horizontal alignment: `0` = Left, `1` = Center, `2` = Right.
+    pub align: u8,
+    /// Optical pair kerning (`kern` / GPOS).
+    pub kerning: bool,
+    /// Render text in uppercase without mutating `text`.
+    pub uppercase: bool,
+    /// Anchor / centre in sketch plane coordinates (mm).
     pub center: [f64; 2],
     /// Rotation counter-clockwise on the sketch plane (degrees).
     pub turn: f64,
 }
 
+impl Default for SketchText {
+    fn default() -> Self {
+        Self {
+            text: "Fab".to_string(),
+            size: 16.0,
+            mono: false,
+            font: makepad_csg_graph::font::BUILTIN_SANS.to_string(),
+            style: "SemiBold".to_string(),
+            weight: 600,
+            italic: false,
+            spacing: 0.0,
+            line_height: 1.4,
+            align: 1,
+            kerning: true,
+            uppercase: false,
+            center: [0.0, 0.0],
+            turn: 0.0,
+        }
+    }
+}
+
 impl SketchText {
-    fn font_bytes(&self) -> &'static [u8] {
-        if self.mono { SKETCH_FONT_MONO } else { SKETCH_FONT_SANS }
+    pub fn graph_font(&self) -> makepad_csg_graph::Font {
+        let fam = self.font.trim();
+        if self.mono && (fam.is_empty() || fam.eq_ignore_ascii_case("mono") || fam.eq_ignore_ascii_case(makepad_csg_graph::font::BUILTIN_MONO)) {
+            return makepad_csg_graph::Font::Mono;
+        }
+        if fam.is_empty() || fam.eq_ignore_ascii_case("sans") || fam.eq_ignore_ascii_case(makepad_csg_graph::font::BUILTIN_SANS) {
+            if self.style.eq_ignore_ascii_case("SemiBold") && self.weight == 600 && !self.italic {
+                return makepad_csg_graph::Font::Sans;
+            }
+            return makepad_csg_graph::Font::System {
+                family: makepad_csg_graph::font::BUILTIN_SANS.to_string(),
+                style: self.style.clone(),
+                weight: self.weight,
+                italic: self.italic,
+            };
+        }
+        makepad_csg_graph::Font::System {
+            family: fam.to_string(),
+            style: self.style.clone(),
+            weight: self.weight,
+            italic: self.italic,
+        }
     }
 
-    fn place_pt(&self, p: [f64; 2]) -> [f64; 2] {
+    pub fn display_family(&self) -> &str {
+        let fam = self.font.trim();
+        if self.mono && (fam.is_empty() || fam.eq_ignore_ascii_case("mono")) {
+            makepad_csg_graph::font::BUILTIN_MONO
+        } else if fam.is_empty() || fam.eq_ignore_ascii_case("sans") {
+            makepad_csg_graph::font::BUILTIN_SANS
+        } else {
+            fam
+        }
+    }
+
+    pub fn display_cut(&self) -> &str {
+        if self.style.trim().is_empty() { "Regular" } else { self.style.as_str() }
+    }
+
+    pub fn text_style(&self) -> makepad_csg_cad::TextStyle {
+        makepad_csg_cad::TextStyle {
+            cap_height: self.size.clamp(1.0, 500.0),
+            spacing: self.spacing.clamp(-20.0, 100.0),
+            line_height: self.line_height.clamp(0.4, 6.0),
+            align: match self.align {
+                0 => 0.0,
+                2 => 1.0,
+                _ => 0.5,
+            },
+            valign: 0.5,
+            kerning: self.kerning,
+            uppercase: self.uppercase,
+        }
+    }
+
+    /// Map a local glyph-space point `[gx, gy]` (mm) into sketch plane coordinates (mm).
+    pub fn place_pt(&self, p: [f64; 2]) -> [f64; 2] {
         let (s, c) = self.turn.to_radians().sin_cos();
         [self.center[0] + p[0] * c - p[1] * s, self.center[1] + p[0] * s + p[1] * c]
     }
 
+    /// Inverse of [`Self::place_pt`]: sketch plane point (mm) → local glyph-space `[gx, gy]` (mm).
+    pub fn unplace_pt(&self, p: [f64; 2]) -> [f64; 2] {
+        let dx = p[0] - self.center[0];
+        let dy = p[1] - self.center[1];
+        let (s, c) = self.turn.to_radians().sin_cos();
+        [dx * c + dy * s, -dx * s + dy * c]
+    }
+
+    /// Switch font family while keeping the closest matching cut (`weight`, `italic`) in the new family.
+    pub fn set_font_family(&mut self, family: &str) {
+        let fam = family.trim();
+        if fam.is_empty() {
+            return;
+        }
+        let cut = makepad_csg_graph::font::best_cut_for(fam, &self.style, self.weight, self.italic);
+        self.font = fam.to_string();
+        self.mono = fam.eq_ignore_ascii_case("mono") || fam.eq_ignore_ascii_case(makepad_csg_graph::font::BUILTIN_MONO);
+        self.style = cut.style;
+        self.weight = cut.weight;
+        self.italic = cut.italic;
+    }
+
+    /// Switch font cut within the current family.
+    pub fn set_cut(&mut self, cut: &makepad_csg_graph::font::SystemCut) {
+        self.style = cut.style.clone();
+        self.weight = cut.weight;
+        self.italic = cut.italic;
+    }
+
+    /// Switch horizontal alignment (`0` Left, `1` Center, `2` Right) while keeping the visual text
+    /// box anchored in place on the plane.
+    pub fn set_align(&mut self, next_align: u8) {
+        let next = next_align.min(2);
+        if next == self.align {
+            return;
+        }
+        let old_f = match self.align { 0 => 0.0, 2 => 1.0, _ => 0.5 };
+        let new_f = match next { 0 => 0.0, 2 => 1.0, _ => 0.5 };
+        if let Some(layout) = self.layout() {
+            let dx_local = (new_f - old_f) * layout.widest;
+            let (s, c) = self.turn.to_radians().sin_cos();
+            self.center[0] += dx_local * c;
+            self.center[1] += dx_local * s;
+        }
+        self.align = next;
+    }
+
+    /// Full shaped layout in local glyph millimetres (succeeds even when `text` is empty so
+    /// inline 3D caret and selection highlight always render cleanly).
+    pub fn layout(&self) -> Option<makepad_csg_cad::TextLayout> {
+        let resolved = makepad_csg_graph::font::resolve(&self.graph_font());
+        makepad_csg_cad::layout_text(resolved.as_ref(), &self.text, &self.text_style()).ok()
+    }
+
     /// Flattened glyph regions (outer loop + hole loops) in sketch plane millimetres, matching
-    /// `m.text({align: @center, plane: @xz})` 1:1.
+    /// `m.brep.text(...)` 1:1.
     pub fn glyph_regions(&self) -> Vec<makepad_csg_cad::Region> {
-        let size = self.size.clamp(1.0, 400.0);
         if self.text.trim().is_empty() {
             return Vec::new();
         }
-        let style = makepad_csg_cad::TextStyle {
-            cap_height: size,
-            spacing: 0.0,
-            line_height: 1.6,
-            align: 0.5,
-            valign: 0.5,
-        };
+        let resolved = makepad_csg_graph::font::resolve(&self.graph_font());
+        let style = self.text_style();
         let tol = makepad_csg_cad::Tolerance::default();
-        let Ok(mut regions) = makepad_csg_cad::text_regions(self.font_bytes(), &self.text, &style, &tol) else {
+        let Ok(mut regions) = makepad_csg_cad::text_regions_with(resolved.as_ref(), &self.text, &style, &tol) else {
             return Vec::new();
         };
         for r in &mut regions {
@@ -3287,20 +4233,15 @@ impl SketchText {
     /// Tight 4-corner bounding box in sketch plane millimetres (used as the spline's `points` for
     /// picking, snapping, and transform gizmos).
     pub fn bounding_box_points(&self) -> Vec<[f64; 2]> {
-        let size = self.size.clamp(1.0, 400.0);
-        let style = makepad_csg_cad::TextStyle {
-            cap_height: size,
-            spacing: 0.0,
-            line_height: 1.6,
-            align: 0.5,
-            valign: 0.5,
-        };
+        let size = self.size.clamp(1.0, 500.0);
+        let style = self.text_style();
+        let resolved = makepad_csg_graph::font::resolve(&self.graph_font());
         let tol = makepad_csg_cad::Tolerance::default();
         let mut lo = [f64::MAX; 2];
         let mut hi = [f64::MIN; 2];
         let mut any = false;
         if !self.text.trim().is_empty() {
-            if let Ok(regions) = makepad_csg_cad::text_regions(self.font_bytes(), &self.text, &style, &tol) {
+            if let Ok(regions) = makepad_csg_cad::text_regions_with(resolved.as_ref(), &self.text, &style, &tol) {
                 for r in &regions {
                     for &p in &r.outer {
                         lo[0] = lo[0].min(p[0]);
@@ -3315,6 +4256,10 @@ impl SketchText {
         let (x0, y0, x1, y1) = if any && hi[0] > lo[0] && hi[1] > lo[1] {
             let pad = (size * 0.08).clamp(0.4, 2.0);
             (lo[0] - pad, lo[1] - pad, hi[0] + pad, hi[1] + pad)
+        } else if let Some(layout) = makepad_csg_cad::layout_text(resolved.as_ref(), &self.text, &style).ok() {
+            let (b0, b1) = layout.bounds();
+            let pad = (size * 0.08).clamp(0.4, 2.0);
+            (b0[0] - pad, b0[1] - pad, b1[0] + pad, b1[1] + pad)
         } else {
             let hw = (size * 0.35 * self.text.chars().count().max(1) as f64).max(size * 0.5);
             let hh = size * 0.5;
@@ -3323,7 +4268,7 @@ impl SketchText {
         [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].into_iter().map(|p| self.place_pt(p)).collect()
     }
 
-    /// Serialize into `// shape <name>: text <cx> <cy> <size> <mono> <turn> <escaped_text>`.
+    /// Serialize into `// shape <name>: text2 <cx> <cy> <size> <turn> <spacing> <line_height> <align> <weight> <italic> <kerning> <uppercase> <font> <style> <escaped_text>`.
     pub fn to_text(&self) -> String {
         let r = |v: f64| {
             let x = (v * 1000.0).round() / 1000.0;
@@ -3339,17 +4284,64 @@ impl SketchText {
             }
         }
         format!(
-            "text {} {} {} {} {} {}",
+            "text2 {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
             r(self.center[0]),
             r(self.center[1]),
             r(self.size),
-            if self.mono { 1 } else { 0 },
             r(self.turn),
+            r(self.spacing),
+            r(self.line_height),
+            self.align.min(2),
+            self.weight.clamp(100, 900),
+            u8::from(self.italic),
+            u8::from(self.kerning),
+            u8::from(self.uppercase),
+            pct_encode_token(self.display_family()),
+            pct_encode_token(self.display_cut()),
             escaped,
         )
     }
 
     pub fn from_text(text: &str) -> Option<SketchText> {
+        if let Some(rest) = text.strip_prefix("text2 ") {
+            let mut iter = rest.splitn(14, ' ');
+            let cx: f64 = iter.next()?.parse().ok()?;
+            let cy: f64 = iter.next()?.parse().ok()?;
+            let size: f64 = iter.next()?.parse().ok()?;
+            let turn: f64 = iter.next()?.parse().ok()?;
+            let spacing: f64 = iter.next()?.parse().ok()?;
+            let line_height: f64 = iter.next()?.parse().ok()?;
+            let align: u8 = iter.next()?.parse().ok()?;
+            let weight: u16 = iter.next()?.parse().ok()?;
+            let italic = iter.next()? == "1";
+            let kerning = iter.next()? != "0";
+            let uppercase = iter.next()? == "1";
+            let font = pct_decode_token(iter.next()?);
+            let style = pct_decode_token(iter.next()?);
+            let raw = iter.next().unwrap_or("");
+            if ![cx, cy, size, turn, spacing, line_height].iter().all(|v| v.is_finite()) || size <= 0.0 {
+                return None;
+            }
+            let font = if font.is_empty() { makepad_csg_graph::font::BUILTIN_SANS.to_string() } else { font };
+            let mono = font.eq_ignore_ascii_case("mono") || font.eq_ignore_ascii_case(makepad_csg_graph::font::BUILTIN_MONO);
+            let style = if style.is_empty() { "Regular".to_string() } else { style };
+            return Some(SketchText {
+                text: unescape_sketch_text(raw),
+                size,
+                mono,
+                font,
+                style,
+                weight: weight.clamp(100, 900),
+                italic,
+                spacing,
+                line_height: line_height.clamp(0.4, 6.0),
+                align: align.min(2),
+                kerning,
+                uppercase,
+                center: [cx, cy],
+                turn,
+            });
+        }
         let rest = text.strip_prefix("text ")?;
         let mut iter = rest.splitn(6, ' ');
         let cx: f64 = iter.next()?.parse().ok()?;
@@ -3366,24 +4358,26 @@ impl SketchText {
         if ![cx, cy, size, turn].iter().all(|v| v.is_finite()) || size <= 0.0 {
             return None;
         }
-        let mut unescaped = String::with_capacity(raw.len());
-        let mut chars = raw.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('n') => unescaped.push('\n'),
-                    Some('\\') => unescaped.push('\\'),
-                    Some(other) => {
-                        unescaped.push('\\');
-                        unescaped.push(other);
-                    }
-                    None => unescaped.push('\\'),
-                }
+        Some(SketchText {
+            text: unescape_sketch_text(raw),
+            size,
+            mono,
+            font: if mono {
+                makepad_csg_graph::font::BUILTIN_MONO.to_string()
             } else {
-                unescaped.push(c);
-            }
-        }
-        Some(SketchText { text: unescaped, size, mono, center: [cx, cy], turn })
+                makepad_csg_graph::font::BUILTIN_SANS.to_string()
+            },
+            style: if mono { "Regular".to_string() } else { "SemiBold".to_string() },
+            weight: if mono { 400 } else { 600 },
+            italic: false,
+            spacing: 0.0,
+            line_height: 1.6,
+            align: 1,
+            kerning: true,
+            uppercase: false,
+            center: [cx, cy],
+            turn,
+        })
     }
 }
 
@@ -3396,26 +4390,46 @@ pub struct SketchLive {
     pub remake: Option<(String, SketchMake)>,
 }
 
+/// Wall/sheet thickness settings carried by a `SketchMake::Loft` converted from (or acting as) an
+/// open or hollow sheet/wall loft (`fab_model::sketch::LoftWall`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoftWall {
+    pub thickness: f64,
+    pub outward: bool,
+    pub sheet: bool,
+}
+
 /// A solid the spline toolbar makes of selected splines (`fab_model::sketch::Make`).
+/// Direction of a box-modeling edge loop cut (`Ctrl+R`) on an extruded or lofted sketch solid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeLoopAxis {
+    /// Horizontal cross-section ring cut(s) between loft/extrusion section `span` and `span + 1`.
+    Horizontal { span: usize },
+    /// Vertical longitudinal loop cut(s) splitting perimeter segment `edge` (and optional opposite
+    /// quad segment `opp_edge`) across every cross-section spline of the solid.
+    Vertical { edge: usize, opp_edge: Option<usize> },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum SketchMake {
-    /// Through closed splines, bottom to top, with independent top and bottom round/chamfer bevels.
-    Loft { of: Vec<String>, top: f64, bottom: f64, top_chamfer: bool, bottom_chamfer: bool },
+    /// Through closed or open splines, bottom to top, with independent top and bottom round/chamfer
+    /// bevels. When `wall` is `Some`, lofts an open or hollow sheet/wall of the given thickness.
+    Loft { of: Vec<String>, top: f64, bottom: f64, top_chamfer: bool, bottom_chamfer: bool, wall: Option<LoftWall> },
     /// A closed spline raised `height` mm, its top and bottom edges bevelled (mm), each
-    /// independently round (`false`) or chamfered (`true`), with top `taper` scale and `twist`
-    /// rotation (degrees CCW).
-    Extrude { of: String, height: f64, top: f64, bottom: f64, top_chamfer: bool, bottom_chamfer: bool, taper: f64, twist: f64 },
+    /// independently round (`false`) or chamfered (`true`), with top `[scale_x, scale_y]` `taper`
+    /// and `twist` rotation (degrees CCW).
+    Extrude { of: String, height: f64, top: f64, bottom: f64, top_chamfer: bool, bottom_chamfer: bool, taper: [f64; 2], twist: f64 },
     /// A closed planar region (outer boundary + optional holes, in plate mm on plane `z`) raised
-    /// `height` mm, with independent top/bottom round or chamfer bevels, `taper` scale, and `twist`
-    /// rotation (degrees CCW).
-    ExtrudeRegion { z: f64, outer: Vec<[f64; 2]>, holes: Vec<Vec<[f64; 2]>>, height: f64, top: f64, bottom: f64, top_chamfer: bool, bottom_chamfer: bool, taper: f64, twist: f64 },
+    /// `height` mm, with independent top/bottom round or chamfer bevels, `[scale_x, scale_y]`
+    /// `taper`, and `twist` rotation (degrees CCW).
+    ExtrudeRegion { z: f64, outer: Vec<[f64; 2]>, holes: Vec<Vec<[f64; 2]>>, height: f64, top: f64, bottom: f64, top_chamfer: bool, bottom_chamfer: bool, taper: [f64; 2], twist: f64 },
     /// A spline revolved around the vertical `+Z` axis; on open splines `wall` sets the hollow
     /// shell thickness in mm (`> 0` outward, `< 0` inward, `0` closed solid).
     Lathe { of: String, wall: f64 },
     Sweep { profile: String, path: String },
     /// A wall on a closed spline's outline, its top rim spline `rim` (empty: a new one); a
     /// `sheet` is a hair's wall that never prints, to be thickened.
-    Wall { of: String, rim: String, height: f64, thickness: f64, outward: bool, sheet: bool, taper: f64 },
+    Wall { of: String, rim: String, height: f64, thickness: f64, outward: bool, sheet: bool, taper: [f64; 2] },
 }
 
 /// A closed section the sketch tool drew: its points on its sketch plane (plate mm), its plane
@@ -3672,6 +4686,9 @@ pub struct AppState {
     pub ghost_copies: Vec<(ElementId, [f32; 4])>,
     /// The Mechanics workspace: the live sim's state as the panel shows it.
     pub mech: MechView,
+    /// Mechanical FK/IK kinematic posing state (available in Design and Product modes whenever
+    /// the evaluated model declares mechanical joints).
+    pub pose: PoseView,
     /// The Arm workspace (experimental): the arm cell's run as the panel and the cell view show it.
     pub arm: ArmView,
     /// The Scan workspace: a headset scan as the panel and the scan view show it.
@@ -4006,6 +5023,164 @@ pub enum MechAction {
     Dangle { element: ElementId, point: [f64; 3] },
     /// An impulse (printer frame, kg*m/s per kg of the part: a velocity change, m/s) at a point.
     Poke { element: ElementId, point: [f64; 3], dv: [f64; 3] },
+}
+
+// ===========================================================================
+// Kinematic Posing (Forward & Inverse Kinematics)
+// ===========================================================================
+
+/// Interaction mode of Fab's mechanical Pose tool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PoseMode {
+    /// Inverse Kinematics: drag any rigid link in 3D and solve the kinematic chain automatically.
+    #[default]
+    Ik,
+    /// Forward Kinematics: rotate/slide individual mechanical joints via 3D gizmos or sliders.
+    Fk,
+}
+
+/// Mechanical joint category shown in the Pose tool and FK sliders.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PoseJointKind {
+    #[default]
+    Hinge,
+    Bearing,
+    Slider,
+    Ball,
+    Flex,
+}
+
+impl PoseJointKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hinge => "Hinge",
+            Self::Bearing => "Bearing",
+            Self::Slider => "Slider",
+            Self::Ball => "Ball",
+            Self::Flex => "Flex",
+        }
+    }
+
+    pub fn is_linear(self) -> bool {
+        matches!(self, Self::Slider)
+    }
+
+    pub fn is_ball(self) -> bool {
+        matches!(self, Self::Ball)
+    }
+}
+
+/// One movable mechanical joint in Fab's live world frame (printer metres, Z-up) for viewport
+/// FK/IK gizmos and joint scrubbers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PoseJointView {
+    /// Joint index inside the active `KinematicRig`.
+    pub index: usize,
+    pub name: String,
+    pub kind: PoseJointKind,
+    pub parent_element: Option<ElementId>,
+    pub child_element: Option<ElementId>,
+    /// Live joint pivot in printer-frame metres (Z-up).
+    pub pivot: [f32; 3],
+    /// Live unit joint axis in printer-frame Z-up.
+    pub axis: [f32; 3],
+    /// Live unit orthonormal tangent axes completing `(u_axis, v_axis, axis)`.
+    pub u_axis: [f32; 3],
+    pub v_axis: [f32; 3],
+    /// Current scalar value: degrees for Hinge/Bearing/Flex, millimetres for Slider, tilt degrees for Ball.
+    pub value: f32,
+    /// Current 3-DOF ball angles `[swing_x, swing_y, twist]` in degrees.
+    pub ball_angles: [f32; 3],
+    /// Travel bounds in display units (`degrees` for rotational, `mm` for linear).
+    pub lower: f32,
+    pub upper: f32,
+    /// Cone half-angle in degrees for Ball joints.
+    pub cone_deg: f32,
+    /// True for 360° bearings / unbounded hinges.
+    pub turns_freely: bool,
+    /// Locked joints stay stationary during IK solves.
+    pub locked: bool,
+    /// Suggested 3D gizmo ring/track radius in metres.
+    pub gizmo_radius: f32,
+    /// `+1.0` or `-1.0` matching `RigJoint::sign` so clockwise/counterclockwise gizmo drag matches FK.
+    pub sign: f32,
+}
+
+/// One user-pinned rigid link held stationary during Inverse Kinematics dragging.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PosePinView {
+    pub element: ElementId,
+    /// Live pinned world point in printer-frame metres (Z-up).
+    pub point: [f32; 3],
+}
+
+/// Live UI/viewport snapshot of the mechanical Pose controller.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PoseView {
+    /// True when the current model has at least one movable mechanical joint.
+    pub ready: bool,
+    pub mode: PoseMode,
+    /// Currently selected joint index (into `joints` slice, matching `PoseJointView::index`).
+    pub selected_joint: Option<usize>,
+    /// Currently dragged IK target element and live world target (metres, Z-up).
+    pub ik_element: Option<ElementId>,
+    pub ik_target: Option<[f32; 3]>,
+    pub ik_reached: Option<[f32; 3]>,
+    /// All movable joints of the current jointed model(s).
+    pub joints: Vec<PoseJointView>,
+    /// User-pinned links for multi-constraint IK.
+    pub pins: Vec<PosePinView>,
+    /// True when any joint or root is away from rest (`0`).
+    pub posed: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    /// Revision bumped on every pose update so viewport overlays repaint cleanly.
+    pub revision: u64,
+}
+
+impl PoseView {
+    pub fn has_joints(&self) -> bool {
+        self.ready && !self.joints.is_empty()
+    }
+
+    pub fn joint(&self, index: usize) -> Option<&PoseJointView> {
+        self.joints.iter().find(|j| j.index == index)
+    }
+
+    /// True when `element` belongs to any articulated body of the active rig.
+    pub fn contains_element(&self, element: ElementId) -> bool {
+        self.joints
+            .iter()
+            .any(|j| j.parent_element == Some(element) || j.child_element == Some(element))
+    }
+}
+
+/// Commands emitted by the viewport Pose tool, Pose toolbar/sliders, and shortcuts to the app's
+/// kinematic Pose controller.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PoseAction {
+    SetMode(PoseMode),
+    SelectJoint(Option<usize>),
+    /// Forward Kinematics: set scalar joint value (`degrees` for Hinge/Bearing/Flex, `mm` for Slider).
+    /// `preview: true` during continuous drags; `preview: false` commits one undo step.
+    SetJoint { joint: usize, value: f32, preview: bool },
+    /// Forward Kinematics: set 3-DOF Ball joint `[swing_x, swing_y, twist]` in degrees.
+    SetBall { joint: usize, angles: [f32; 3], preview: bool },
+    /// Inverse Kinematics: begin dragging `element` from world hit `point` (printer metres, Z-up).
+    IkBegin { element: ElementId, point: [f32; 3] },
+    /// Inverse Kinematics: solve live chain to move the grabbed point to `target` (printer metres, Z-up).
+    IkDrag { target: [f32; 3] },
+    /// Inverse Kinematics: finish drag and commit one undo step.
+    IkEnd,
+    /// Lock/unlock a joint so IK leaves it stationary.
+    ToggleLock(usize),
+    /// Toggle a pin on `element` at world `point` (printer metres, Z-up).
+    TogglePin { element: ElementId, point: [f32; 3] },
+    ClearPins,
+    ResetJoint(usize),
+    ResetAll,
+    Undo,
+    Redo,
 }
 
 // ===========================================================================
@@ -4854,6 +6029,7 @@ impl Default for AppState {
             steps: Default::default(),
             ghost_copies: Vec::new(),
             mech: Default::default(),
+            pose: Default::default(),
             arm: ArmView::default(),
             scan: ScanView::default(),
             force: ForceView::default(),
@@ -5055,9 +6231,14 @@ impl AppState {
 
     /// Where `element` shows under `poses`, when not at rest. O(1).
     pub fn pose_under(&self, poses: PanePoses, element: ElementId) -> Option<crate::model::state::Pose> {
+        let allow_kinematic = !self.print_mode();
         match poses {
-            PanePoses::Stage => self.scene_state.pose(element),
-            PanePoses::Set(id) => self.pose_set(id).get(element),
+            PanePoses::Stage => self.scene_state.pose(element).or_else(|| {
+                allow_kinematic.then(|| self.scene_state.kinematic_pose(element)).flatten()
+            }),
+            PanePoses::Set(id) => self.pose_set(id).get(element).or_else(|| {
+                allow_kinematic.then(|| self.scene_state.kinematic_pose(element)).flatten()
+            }),
         }
     }
 
@@ -5068,9 +6249,34 @@ impl AppState {
 
     /// Every element `pane` shows away from rest, each once. O(posed).
     pub fn posed_in(&self, pane: PaneId) -> Vec<(ElementId, crate::model::state::Pose)> {
+        let allow_kinematic = !self.print_mode();
         match self.pane_poses(pane) {
-            PanePoses::Stage => self.scene_state.posed(),
-            PanePoses::Set(id) => self.pose_set(id).iter().collect(),
+            PanePoses::Stage => {
+                let mut out = self.scene_state.posed();
+                if allow_kinematic {
+                    if let Some(kin) = &self.scene_state.kinematic {
+                        for (&e, &p) in kin.iter() {
+                            if !out.iter().any(|(id, _)| *id == e) {
+                                out.push((e, p));
+                            }
+                        }
+                    }
+                }
+                out
+            }
+            PanePoses::Set(id) => {
+                let mut out: Vec<_> = self.pose_set(id).iter().collect();
+                if allow_kinematic {
+                    if let Some(kin) = &self.scene_state.kinematic {
+                        for (&e, &p) in kin.iter() {
+                            if !out.iter().any(|(id, _)| *id == e) {
+                                out.push((e, p));
+                            }
+                        }
+                    }
+                }
+                out
+            }
         }
     }
 
@@ -5099,9 +6305,12 @@ impl AppState {
         self.pose_under(self.shared_poses(), element)
     }
 
-    /// One of the device's case parts that `pane`'s Case toggle leaves out. O(1).
+    /// One of the device's case parts that `pane`'s Case toggle leaves out (only while that pane
+    /// shows device poses). O(1).
     pub fn case_hidden_in(&self, pane: PaneId, id: ElementId) -> bool {
-        self.view.panes.get(pane.0 as usize).and_then(Option::as_ref).is_some_and(|p| p.case_hidden && self.device.case.contains(&id))
+        self.view.panes.get(pane.0 as usize).and_then(Option::as_ref).is_some_and(|p| {
+            p.case_hidden && p.poses == PanePoses::Set(PoseSetId::DEVICE) && self.device.case.contains(&id)
+        })
     }
 
     /// Apply startup preferences loaded on the app's real startup path before the first draw.
@@ -5328,6 +6537,137 @@ impl AppState {
         done
     }
 
+    /// Prepares the opening view: Design workspace in Design mode with the 3D view on the left
+    /// and the Project browser docked on the right.
+    pub fn open_startup_view(&mut self) {
+        self.ui.workspaces.open_startup_view();
+        self.ui.plate_mode = PlateMode::Design;
+        self.ui.modeling = true;
+        self.ui.lay_flat = false;
+        self.ui.page = None;
+    }
+
+    /// Close the Project browser (`Editor::Plates`) tab/dock in the current workspace. When
+    /// Project browser occupies its own right-hand dock split, `FabShell` smoothly collapses it.
+    pub fn close_plates(&mut self) -> bool {
+        let tree = &self.ui.workspaces.current().tree;
+        let Some(area) = tree.showing(Editor::Plates) else { return false };
+        let Some(instance) = tree
+            .stack_of(area)
+            .and_then(|(tabs, _)| tabs.into_iter().find(|i| i.editor == Editor::Plates))
+        else {
+            return false;
+        };
+        let done = self.ui.workspaces.edit(WorkspaceOp::CloseTab { area, instance }).is_ok();
+        if done && !self.ui.workspaces.temp_shown() {
+            self.ui.workspaces.save();
+        }
+        done
+    }
+
+    /// Replace the Project browser (`Editor::Plates`) in-place with the AI assistant
+    /// (`Editor::Ai`), keeping the exact right-hand dock slot and width. Falls back to opening
+    /// the AI assistant dock if Project browser is not currently shown.
+    pub fn replace_plates_with_ai(&mut self) -> bool {
+        let ws = self.ui.workspaces.current();
+        let Some(plates_area) = ws.tree.showing(Editor::Plates) else {
+            return self.show_ai(true);
+        };
+        let plates_inst = ws
+            .tree
+            .stack_of(plates_area)
+            .and_then(|(tabs, _)| tabs.into_iter().find(|i| i.editor == Editor::Plates));
+        let existing_ai = ws.tree.showing(Editor::Ai);
+        let mut changed = false;
+        if existing_ai.is_some() {
+            if let Some(inst) = plates_inst {
+                changed |= self
+                    .ui
+                    .workspaces
+                    .edit(WorkspaceOp::CloseTab { area: plates_area, instance: inst })
+                    .is_ok();
+            }
+            changed |= self.show_ai(true);
+        } else {
+            if ws.maximized.is_some_and(|m| m != plates_area) {
+                changed |= self.ui.workspaces.edit(WorkspaceOp::Maximize { area: None }).is_ok();
+            }
+            // Select Plates first so SetEditor replaces Plates rather than an unrelated front tab.
+            if let Some(inst) = plates_inst {
+                let _ = self.ui.workspaces.edit(WorkspaceOp::Select { area: plates_area, instance: inst });
+            }
+            changed |= self
+                .ui
+                .workspaces
+                .edit(WorkspaceOp::SetEditor { area: plates_area, editor: Editor::Ai })
+                .is_ok();
+            if changed && !self.ui.workspaces.temp_shown() {
+                self.ui.workspaces.save();
+            }
+        }
+        changed
+    }
+
+    /// Show or hide Fab's docked AI assistant (`Editor::Ai`) in the current workspace. Opening
+    /// brings an existing AI tab to the front (clearing maximize if another area hid it) or splits
+    /// a full-height right-hand dock pane at the remembered width. Closing saves the split width
+    /// and closes the AI tab (leaving the conversation resident in the dock).
+    pub fn show_ai(&mut self, on: bool) -> bool {
+        if on {
+            let ws = self.ui.workspaces.current();
+            if let Some(area) = ws.tree.showing(Editor::Ai) {
+                let mut changed = false;
+                if ws.maximized.is_some_and(|m| m != area) {
+                    changed |= self.ui.workspaces.edit(WorkspaceOp::Maximize { area: None }).is_ok();
+                }
+                let instance = self.ui.workspaces.current().tree
+                    .stack_of(area)
+                    .and_then(|(tabs, _)| tabs.into_iter().find(|i| i.editor == Editor::Ai))
+                    .unwrap_or_else(|| crate::ui::areas::Instance::first(Editor::Ai));
+                changed |= self.ui.workspaces.edit(WorkspaceOp::Select { area, instance }).is_ok();
+                if changed {
+                    self.ui.workspaces.save();
+                }
+                return changed;
+            }
+            let root = ws.tree.id();
+            if ws.maximized.is_some() {
+                let _ = self.ui.workspaces.edit(WorkspaceOp::Maximize { area: None });
+            }
+            let width = crate::view_prefs::load_ai_width().unwrap_or(crate::workspaces::AI_START_W);
+            let op = WorkspaceOp::Split {
+                area: root,
+                side: crate::ui::areas::Side::Right,
+                editor: Editor::Ai,
+                align: SplitterAlign::FromB(width),
+            };
+            let done = self.ui.workspaces.edit(op).is_ok();
+            if done {
+                self.ui.workspaces.save();
+            }
+            done
+        } else {
+            let tree = &self.ui.workspaces.current().tree;
+            let Some(area) = tree.showing(Editor::Ai) else { return false };
+            let Some(instance) = tree.stack_of(area).and_then(|(tabs, _)| tabs.into_iter().find(|i| i.editor == Editor::Ai)) else {
+                return false;
+            };
+            if let Some((_, SplitterAxis::Horizontal, SplitterAlign::FromB(w), true)) = tree.parent_split(area) {
+                crate::view_prefs::save_ai_width(w);
+            }
+            let done = self.ui.workspaces.edit(WorkspaceOp::CloseTab { area, instance }).is_ok();
+            if done {
+                self.ui.workspaces.save();
+            }
+            done
+        }
+    }
+
+    fn toggle_ai(&mut self) -> bool {
+        let visible = self.ui.ai_visible();
+        self.show_ai(!visible)
+    }
+
     /// What follows the plate mode in force, once it moved from `before` to [`UiState::mode`]
     /// (a workspace chosen; the same mode again still settles the gizmo and Monitor's copy).
     /// A workspace change `f` makes, and what follows the mode it moves; a tool's stroke in
@@ -5355,14 +6695,63 @@ impl AppState {
         } else if before == Some(Mechanics) && after != Some(Mechanics) {
             self.print.play.active = self.ui.slice_after_mechanics;
         }
+        // Entering Analysis mode enables the live printability surface heatmap + 3D pins,
+        // leaving slice/test/force overlays and modeling gizmos; leaving clears the heatmap.
+        if after == Some(Analysis) && before != Some(Analysis) {
+            self.print.play.active = false;
+            self.print.play.playing = false;
+            self.print.test_mode = false;
+            self.force.active = false;
+            self.tool = Tool::Select;
+            self.print.hide_markers = false;
+            self.print.overlay = self.ui.analysis_lens.overlay();
+        } else if before == Some(Analysis) && after != Some(Analysis) {
+            self.print.overlay = fab_printability::SurfaceOverlay::None;
+        }
+        // Entering Product mode switches the lead Plate view (and same-camera panes) onto device
+        // poses and leaves slice/test/force overlays; leaving restores stage poses and raster mode.
+        if after == Some(Product) && before != Some(Product) {
+            self.print.play.active = false;
+            self.print.play.playing = false;
+            self.print.test_mode = false;
+            self.force.active = false;
+            self.tool = Tool::Select;
+            let lead = self.view.lead_plate();
+            let device = PanePoses::Set(PoseSetId::DEVICE);
+            self.set_pane_poses(lead, device);
+            for i in 0..self.view.panes.len() {
+                let pane = PaneId(i as u16);
+                if self.view.same_camera(lead, pane) {
+                    self.set_pane_poses(pane, device);
+                }
+            }
+        } else if before == Some(Product) && after != Some(Product) {
+            let lead = self.view.lead_plate();
+            self.set_pane_poses(lead, PanePoses::Stage);
+            for i in 0..self.view.panes.len() {
+                let pane = PaneId(i as u16);
+                if self.view.same_camera(lead, pane) {
+                    self.set_pane_poses(pane, PanePoses::Stage);
+                }
+            }
+            if let Some(p) = self.view.panes.get_mut(lead.0 as usize).and_then(Option::as_mut) {
+                if p.mode == PaneMode::Traced {
+                    p.mode = PaneMode::Raster;
+                    p.trace = TraceProgress::default();
+                }
+            }
+            if !self.view.panes.iter().flatten().any(|p| !p.parked && p.mode == PaneMode::Traced) {
+                self.scene_gpu.borrow_mut().product_scene = None;
+            }
+        }
         if after == Some(Monitor) {
             self.swap_monitor_view();
         }
         // Move, turn and scale stay chosen across modes; Shape, Paint, Sculpt and Force are Design's.
         self.ui.gizmo = match (after, self.ui.gizmo) {
             (Some(Monitor), GizmoMode::Paint | GizmoMode::Sculpt | GizmoMode::Force) => GizmoMode::Off,
-            // Mechanics grabs parts with the pointer: no gizmo.
-            (Some(Mechanics), _) => GizmoMode::Off,
+            // Mechanics grabs parts with the pointer; Analysis inspects printability; Product previews the assembled device: no gizmo.
+            (Some(Mechanics | Analysis | Product), _) => GizmoMode::Off,
             (_, g) => g,
         };
         self.print.follow.monitor = after == Some(Monitor);
@@ -5452,6 +6841,21 @@ impl AppState {
         self.ui.modeling && self.ui.in_mode(PlateMode::Design) && !self.print.test_mode
     }
 
+    /// Whether the 3D editor is in Printability Analysis mode.
+    pub fn analysis_mode(&self) -> bool {
+        self.ui.in_mode(PlateMode::Analysis)
+    }
+
+    /// Whether the 3D editor is in Product mode (assembled/kit device view and product shot).
+    pub fn product_mode(&self) -> bool {
+        self.ui.in_mode(PlateMode::Product)
+    }
+
+    /// Whether the 3D editor is in its Print workflow (Plate, Test prints, Monitor or Mechanics).
+    pub fn print_mode(&self) -> bool {
+        self.ui.shows(Family::Plate) && !self.modeling() && !self.analysis_mode() && !self.product_mode()
+    }
+
     pub fn is_drawn(&self, id: ElementId) -> bool {
         self.is_drawn_under(id, self.view.lead_plate(), self.shared_poses())
     }
@@ -5475,7 +6879,26 @@ impl AppState {
     fn is_drawn_under(&self, id: ElementId, pane: PaneId, poses: PanePoses) -> bool {
         !self.case_hidden_in(pane, id)
             && self.is_visible(id) && !self.embed_waits(id) && (self.plate.is_context(id) || !self.parts_under_slice() || self.plate.is_insert(id))
-            && !(self.plate.is_context(id) && self.modeling()) && !self.is_ghost_under(poses, id) && !self.is_glass_under(poses, id) && !self.under_deformed(id) && (self.floor_shown_in(pane) || !self.plate.is_floor(id)) && !self.view.see.drawn.contains(&id) && !self.drawn_by_link.contains(&id) && (self.mech.posed_only.is_empty() || self.plate.part_of(id).is_none_or(|i| !self.part_unposed(i)))
+            && !(self.plate.is_context(id) && self.modeling()) && !self.is_ghost_under(poses, id) && !self.is_glass_under(poses, id) && !self.is_xray_under(poses, id) && !self.under_deformed(id) && (self.floor_shown_in(pane) || !self.plate.is_floor(id)) && !self.view.see.drawn.contains(&id) && !self.drawn_by_link.contains(&id) && (self.mech.posed_only.is_empty() || self.plate.part_of(id).is_none_or(|i| !self.part_unposed(i)))
+    }
+
+    /// Whether this element draws in the translucent X-Ray pass under `poses`.
+    pub fn is_xray_under(&self, poses: PanePoses, id: ElementId) -> bool {
+        self.xray_candidate(id) && !self.is_ghost_under(poses, id)
+    }
+
+    /// A visible plate part eligible for translucent X-Ray rendering before choosing a pose source.
+    pub fn xray_candidate(&self, id: ElementId) -> bool {
+        if !self.view.xray || !self.is_visible(id) || self.parts_under_slice() || self.drawn_by_link.contains(&id) || self.embed_waits(id) {
+            return false;
+        }
+        if self.plate.is_context(id) || self.plate.is_floor(id) || self.under_deformed(id) || self.view.see.drawn.contains(&id) {
+            return false;
+        }
+        let Some(part) = self.plate.part_of(id) else { return false };
+        !self.plate.parts[part].arriving
+            && !self.extra_ghosts().any(|(e, _)| *e == id)
+            && !self.part_unposed(part)
     }
 
     /// Whether this element draws as glass under `poses`.
@@ -5486,7 +6909,7 @@ impl AppState {
 
     /// A mesh-backed insert host or transparent part eligible for glass before choosing a pose source.
     pub fn glass_candidate(&self, id: ElementId) -> bool {
-        if !self.view.glass || !self.is_visible(id) || self.parts_under_slice() || self.drawn_by_link.contains(&id) {
+        if !self.view.glass || self.view.xray || !self.is_visible(id) || self.parts_under_slice() || self.drawn_by_link.contains(&id) {
             return false;
         }
         let Some(&(part, batch)) = self.glass_parts.elements.get(&id) else { return false };
@@ -5520,6 +6943,14 @@ impl AppState {
         let part = self.glass_parts.elements.get(&id).map(|&(part, _)| part).or_else(|| self.plate.part_of(id));
         part.is_some_and(|i| self.plate.parts[i].arriving || (!self.plate.parts[i].printed && !self.plate.parts[i].insert && !self.assembled_under(poses, id)))
             || self.extra_ghosts().any(|(e, _)| *e == id)
+    }
+
+    /// Whether `id` is a flat sketch sheet drawn in the ghost pass that stays directly pickable
+    /// and selectable in the 3D viewport (outside slice views, where ghosts are hidden).
+    pub fn is_pickable_sheet(&self, id: ElementId) -> bool {
+        !self.parts_under_slice()
+            && !self.drawn_by_link.contains(&id)
+            && self.plate.part_of(id).is_some_and(|i| self.plate.is_sheet_part(&self.plate.parts[i]))
     }
 
     /// Whether `poses` includes this part in an assembly, even if it prints on another plate.
@@ -5795,9 +7226,9 @@ impl AppState {
     }
 
     /// What Frame All looks at: the plate and anything off it, or the scene where no printer's
-    /// plate shows (Mechanics).
+    /// plate shows (Mechanics or Product).
     pub fn frame_all_bounds(&self) -> Aabb {
-        if !self.ui.in_mode(PlateMode::Mechanics) {
+        if !self.ui.in_mode(PlateMode::Mechanics) && !self.ui.in_mode(PlateMode::Product) {
             let plate = self.plate.view_box();
             if !aabb_is_empty(&plate) {
                 return plate;
@@ -5810,7 +7241,7 @@ impl AppState {
     /// What Frame all frames in `pane`: the Product view's device (its case and boards, as
     /// posed there) when it has one, else the plate ([`Self::frame_all_bounds`]).
     pub fn frame_all_bounds_in(&self, pane: PaneId) -> Aabb {
-        if self.view.panes.get(pane.0 as usize).and_then(Option::as_ref).is_some_and(|p| p.role == PaneRole::Device) {
+        if self.view.panes.get(pane.0 as usize).and_then(Option::as_ref).is_some_and(|p| p.role == PaneRole::Device || p.poses == PanePoses::Set(PoseSetId::DEVICE)) {
             let device = crate::ui::device3d::device_bounds(self, pane);
             if !aabb_is_empty(&device) {
                 return device;
@@ -5820,8 +7251,18 @@ impl AppState {
     }
 
     pub fn selection_bounds(&self) -> Option<Aabb> {
-        self.scene
-            .bounds_of(self.scene_state.selection.set.iter().copied())
+        crate::nav::selected_bounds(self)
+    }
+
+    /// Ask the Parts outliner to unfold and scroll to the current selection (part, feature, or measurement).
+    pub fn request_parts_reveal(&mut self) {
+        self.ui.parts_reveal_rev = self.ui.parts_reveal_rev.wrapping_add(1).max(1);
+        if let Some(feat_id) = self.source.selected.clone() {
+            let inst = self.source.instance.clone();
+            if !inst.is_empty() {
+                self.source.unfold_to(&inst, &feat_id);
+            }
+        }
     }
 
     /// Visibility predicate for picking/culling (closure-friendly).
@@ -5866,7 +7307,7 @@ impl AppState {
                     path: path.clone(),
                     error: error.clone(),
                 };
-                self.ui.notices.stand(NoticeView::Plate, format!("Failed: {error}"));
+                self.ui.notices.stand_error(NoticeView::Plate, format!("Failed: {error}"));
                 true
             }
             SelectOnly(id) => {
@@ -6027,7 +7468,35 @@ impl AppState {
                 }
                 true
             }
+            SetProductShot(settings) => {
+                let next = settings.clamped();
+                if self.view.product_shot == next {
+                    return false;
+                }
+                self.view.product_shot = next;
+                true
+            }
+            ExportRenderToPath { path, exr } => {
+                self.view.pending_render_export = Some((path.clone(), *exr));
+                true
+            }
+            SetCustomEnvironmentExr { path, light } => {
+                self.view.custom_hdri_path = Some(path.clone());
+                self.view.custom_hdri = Some(light.clone());
+                true
+            }
+            ClearCustomEnvironmentExr => {
+                if self.view.custom_hdri.is_none() && self.view.custom_hdri_path.is_none() {
+                    return false;
+                }
+                self.view.custom_hdri_path = None;
+                self.view.custom_hdri = None;
+                true
+            }
+            ExportRenderExrDialog | ExportRenderPngDialog | LoadEnvironmentExrDialog => false,
             ShowCode(on) => self.show_code(*on),
+            ShowAi(on) => self.show_ai(*on),
+            ToggleAi => self.toggle_ai(),
             // Turning an experimental workspace on also opens it: whoever switches it on wants
             // to see it. Turning it off while it shows goes back to Design.
             ShowArm(on) | ShowScan(on) => {
@@ -6061,9 +7530,12 @@ impl AppState {
                     crate::view_prefs::save_look(look);
                 }
                 let slice = *mode == RenderMode::Slice;
-                // slicing is Print's: the 3D editor leaves Design (modelling) for it
+                // slicing is Print's: the 3D editor leaves Design (modelling), Analysis, or Product for it
                 if slice {
                     self.ui.modeling = false;
+                    if self.ui.in_mode(PlateMode::Product) || self.ui.in_mode(PlateMode::Analysis) {
+                        self.switch_workspace(|ui| ui.plate_mode = PlateMode::Design);
+                    }
                 }
                 self.force.active = *mode == RenderMode::Force;
                 // the Force tool works on the Force mode's study: another mode ends it
@@ -6164,6 +7636,15 @@ impl AppState {
                 changed
             }
             EditAreas(op) => {
+                if let WorkspaceOp::CloseTab { area, instance } = *op {
+                    if instance.editor == Editor::Ai {
+                        if let Some((_, SplitterAxis::Horizontal, SplitterAlign::FromB(w), true)) =
+                            self.ui.workspaces.current().tree.parent_split(area)
+                        {
+                            crate::view_prefs::save_ai_width(w);
+                        }
+                    }
+                }
                 let done = self.ui.workspaces.edit(*op).is_ok();
                 if done && !matches!(op, WorkspaceOp::Resize { .. }) && !self.ui.workspaces.temp_shown() {
                     self.ui.workspaces.save();
@@ -6173,6 +7654,11 @@ impl AppState {
             Notice { view, text } => {
                 let revision = self.ui.notices.revision;
                 self.ui.notices.say(*view, text.clone());
+                self.ui.notices.revision != revision
+            }
+            NoticeError { view, text } => {
+                let revision = self.ui.notices.revision;
+                self.ui.notices.error(*view, text.clone());
                 self.ui.notices.revision != revision
             }
             ClearPassingNotice { view, before } => {
@@ -6186,47 +7672,87 @@ impl AppState {
             }
             // the shell brings the Plates panel forward
             ShowPlates => false,
+            ClosePlates => self.close_plates(),
+            NewProject(_) => false,
+            StartAiProject(prompt) => {
+                if prompt.trim().is_empty() {
+                    false
+                } else {
+                    self.replace_plates_with_ai()
+                }
+            }
             ShowKeymapHelp(open) => {
                 self.ui.keymap_help_open = *open;
                 true
             }
             ShowAbout(open) => {
                 self.ui.about_open = *open;
-                // (it opens on Fab's own tab; the licences are their own action's)
+                // It opens on Fab's own tab; Licences and 3D Model Sources have their own actions.
                 if *open {
-                    self.ui.about_licences = false;
+                    self.ui.about_tab = self::AboutTab::About;
+                } else {
+                    self.ui.sources_page = SourcesPage::Settings;
                 }
                 true
             }
-            AboutTab(licences) => {
-                self.ui.about_licences = *licences;
+            AboutTab(tab) => {
+                self.ui.about_tab = *tab;
                 true
             }
             AskTrashPlates(plates) => {
                 self.ui.trash_ask = plates.clone();
                 true
             }
-            // the external resources and their licences are the About screen's second tab
+            // External Resources and Licences and 3D Model Sources live as tabs of the About dialog.
             ShowModelSources(Some(SourcesPage::Licences)) | ModelSourcesPage(SourcesPage::Licences) => {
                 self.ui.about_open = true;
-                self.ui.about_licences = true;
+                self.ui.about_tab = self::AboutTab::Licences;
+                if self.ui.page == Some(Editor::ModelSources) {
+                    self.ui.page = None;
+                }
                 true
             }
             ShowModelSources(page) => {
                 match page {
                     Some(page) => {
                         self.ui.sources_page = *page;
-                        self.ui.page = Some(Editor::ModelSources);
+                        self.ui.about_open = true;
+                        self.ui.about_tab = self::AboutTab::ModelSources;
+                        self.ui.page = None;
                     }
-                    None => self.ui.page = None,
+                    None => {
+                        self.ui.about_open = false;
+                        self.ui.sources_page = SourcesPage::Settings;
+                        self.ui.page = None;
+                    }
                 }
                 true
             }
             ModelSourcesPage(page) => {
                 self.ui.sources_page = *page;
+                self.ui.about_open = true;
+                self.ui.about_tab = self::AboutTab::ModelSources;
                 true
             }
-            SetModeling(on) => std::mem::replace(&mut self.ui.modeling, *on) != *on,
+            SetModeling(on) => {
+                let changed = std::mem::replace(&mut self.ui.modeling, *on) != *on;
+                if *on {
+                    self.ui.lay_flat = false;
+                }
+                changed
+            }
+            SetAnalysisLens(lens) => {
+                let changed = std::mem::replace(&mut self.ui.analysis_lens, *lens) != *lens;
+                if self.analysis_mode() {
+                    let target = lens.overlay();
+                    if self.print.overlay != target {
+                        self.print.overlay = target;
+                        return true;
+                    }
+                }
+                changed
+            }
+            AnalysisSidebar(on) => std::mem::replace(&mut self.ui.analysis_sidebar, *on) != *on,
             SetPlateMode(mode) => {
                 if !self.ui.shows(Family::Plate) || self.ui.plate_mode == *mode {
                     return false;
@@ -6237,13 +7763,11 @@ impl AppState {
             SetModelSource(source, on) => {
                 match self.model_sources.set(*source, *on) {
                     Ok(()) => crate::model_sources::save(&self.model_sources),
-                    // EasyEDA turns on through its warning: show it (over the workspace unless an
-                    // area shows the editor), change nothing yet.
+                    // EasyEDA turns on through its warning inside the About dialog's 3D Model Sources tab.
                     Err(crate::model_sources::Refused::NeedsAcceptance) => {
                         self.ui.sources_page = SourcesPage::EasyEdaWarning;
-                        if !self.ui.on_screen(Editor::ModelSources) {
-                            self.ui.page = Some(Editor::ModelSources);
-                        }
+                        self.ui.about_open = true;
+                        self.ui.about_tab = self::AboutTab::ModelSources;
                     }
                 }
                 true
@@ -6256,6 +7780,10 @@ impl AppState {
             }
             SetPartGlows(glows) => {
                 self.part_glows = glows.clone();
+                true
+            }
+            FrameSelected => {
+                self.request_parts_reveal();
                 true
             }
             _ => false,
@@ -6686,11 +8214,29 @@ pub enum ShellAction {
     ShowBoard(bool),
     /// Either studio or the sun and sky, kept for this workspace's next start.
     SetLighting(Lighting),
+    /// Product mode / Product shot lighting rig, rotation, exposure, studio floor, DOF and render settings.
+    SetProductShot(ProductShotSettings),
+    /// Open native save dialog to export the path-traced Product shot as linear HDR OpenEXR (+ AOVs).
+    ExportRenderExrDialog,
+    /// Open native save dialog to export the path-traced Product shot as a tonemapped PNG.
+    ExportRenderPngDialog,
+    /// Queue a path-traced render capture export to `path` (`exr = true` for multi-channel EXR, `false` for PNG).
+    ExportRenderToPath { path: PathBuf, exr: bool },
+    /// Open native file picker to load a custom OpenEXR HDRI environment map for Product shots.
+    LoadEnvironmentExrDialog,
+    /// Install a decoded custom OpenEXR HDRI environment map for Product shots.
+    SetCustomEnvironmentExr { path: String, light: std::sync::Arc<makepad_raytrace::EnvironmentLight> },
+    /// Revert from a custom OpenEXR HDRI back to the built-in studio light rigs.
+    ClearCustomEnvironmentExr,
     SetRenderMode(RenderMode),
     /// An override's row clicked (its id), lit where the overrides are listed.
     PickOverride(Option<String>),
     /// Design's code split beside the view: shown or hidden.
     ShowCode(bool),
+    /// Fab's docked AI assistant editor (`Editor::Ai`): shown or hidden in the active workspace.
+    ShowAi(bool),
+    /// Toggle Fab's docked AI assistant editor (`Editor::Ai`).
+    ToggleAi,
     /// View › Experimental › Arm: the Arm workspace offered or hidden.
     ShowArm(bool),
     /// View › Experimental › Scan: the Scan workspaces offered or hidden.
@@ -6743,10 +8289,18 @@ pub enum ShellAction {
     // ---- ui chrome ----
     SetWorkspace(Workspace),
     Notice { view: NoticeView, text: String },
+    NoticeError { view: NoticeView, text: String },
     ClearPassingNotice { view: NoticeView, before: f64 },
     ToggleCommandPalette,
     /// Bring the Plates panel forward (File > Browse Plates…).
     ShowPlates,
+    /// Close the Project browser (`Editor::Plates`) dock smoothly (e.g. after selecting a project).
+    ClosePlates,
+    /// Start a new empty project in the chosen workflow (`Design`, `Print`, or `Electronics`).
+    NewProject(NewProjectKind),
+    /// Submit a project description from the Project browser's top AI input: replaces the
+    /// Project browser in-place with the AI chat and sends the prompt.
+    StartAiProject(String),
     /// The system's open dialog (File > Open…), with Fab's file filters; its answer is `OpenFile`.
     OpenDialog,
     /// The system's save dialog (File > Save Plate As…); the plate is saved where it says and
@@ -6761,8 +8315,8 @@ pub enum ShellAction {
     ViewportFrame(ViewportFrame),
     ShowKeymapHelp(bool),
     ShowAbout(bool),
-    /// The About screen's tab: the licences (true) or Fab's own.
-    AboutTab(bool),
+    /// The About dialog's active tab.
+    AboutTab(AboutTab),
     /// Show the Model sources editor at a page alone over the workspace, or go back to the
     /// workspace (None).
     ShowModelSources(Option<SourcesPage>),
@@ -6773,15 +8327,29 @@ pub enum ShellAction {
     SetModelSource(crate::model_sources::ModelSource, bool),
     /// The plate's mode, set in the workspace shown (the workspace tool's `mode`): the workspace stays.
     SetPlateMode(PlateMode),
+    /// Active printability analysis lens in [`PlateMode::Analysis`].
+    SetAnalysisLens(AnalysisLens),
+    /// Toggle the floating Printability sidebar in [`PlateMode::Analysis`].
+    AnalysisSidebar(bool),
     /// The 3D editor's Design (true) or Print: [`UiState::modeling`].
     SetModeling(bool),
     /// The person accepted EasyEDA's warning: EasyEDA's models are on, and the time is kept.
     AcceptEasyEda,
     /// Run a named command from the F3 palette (`"view.frame_all"` etc.).
     Command(String),
+    /// Ask the AI assistant to update the selected 3D object(s) from the floating viewport prompt.
+    AiEditSelected { objects: Vec<String>, prompt: String },
     /// The plate parts that glow with a live part's light: replaces the whole list (empty: none).
     SetPartGlows(Arc<[PartGlow]>),
     Quit,
+}
+
+/// Workflow kind chosen when starting a new project from the Project browser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewProjectKind {
+    Design,
+    Print,
+    Electronics,
 }
 
 /// Convenience for widgets: find every `ShellAction` in an actions list.

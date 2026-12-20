@@ -9,7 +9,7 @@
 //! headset the button is not offered.
 
 use makepad_ai_hub::speech::{SpeechReach, SttConfig, SttEngine, SttEvent, SttSession};
-use makepad_app_shell::chat::VoiceSays;
+use crate::chat_dock::VoiceSays;
 use makepad_widgets::*;
 use makepad_xr_stream::{mic_state, MicEvent, XrServer};
 use std::collections::VecDeque;

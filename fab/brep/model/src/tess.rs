@@ -637,10 +637,11 @@ fn try_extrusion_strip(
     Ok(true)
 }
 
-/// Fast path for a `ProceduralBlend` ribbon whose single loop lies strictly on the four sides of
-/// its UV rectangle `[lo[0], hi[0]] x [lo[1], hi[1]]`. Emits a watertight structured quad grid
-/// framed by four boundary-conforming zipper strips without quadtree subdivision, CDT, or
-/// iterative refinement rounds.
+/// Fast path for a smooth parametric ribbon (`ProceduralBlend`, `Torus`, `Cone`,
+/// `SurfOfRevolution`, or `BSpline`) whose single loop lies strictly on the four sides of its UV
+/// rectangle `[lo[0], hi[0]] x [lo[1], hi[1]]`. Emits a watertight structured quad grid framed by
+/// four boundary-conforming zipper strips without quadtree subdivision, CDT, or iterative
+/// refinement rounds.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn try_blend_strip(
     k: &Kernel,
@@ -654,7 +655,15 @@ fn try_blend_strip(
     tri_face: &mut Vec<u32>,
     index: u32,
 ) -> Result<bool, BrepError> {
-    if !matches!(s.kind(), SurfaceKind::ProceduralBlend(_)) || loops.len() != 1 {
+    if !matches!(
+        s.kind(),
+        SurfaceKind::ProceduralBlend(_)
+            | SurfaceKind::Torus(_)
+            | SurfaceKind::Cone(_)
+            | SurfaceKind::SurfOfRevolution(_)
+            | SurfaceKind::BSpline(_)
+    ) || loops.len() != 1
+    {
         return Ok(false);
     }
     let l = &loops[0];
@@ -835,7 +844,7 @@ fn try_blend_strip(
         Ok(())
     };
     let u_probes = [lo[0], lo[0] + 0.25 * du, lo[0] + 0.5 * du, lo[0] + 0.75 * du, hi[0]];
-    let v_probes = [lo[1], lo[1] + 0.5 * dv, hi[1]];
+    let v_probes = [lo[1], lo[1] + 0.25 * dv, lo[1] + 0.5 * dv, lo[1] + 0.75 * dv, hi[1]];
     refine_axis(&mut vs, &u_probes, false)?;
     refine_axis(&mut us, &v_probes, true)?;
     if us.len() * vs.len() > 65_536 {
@@ -1326,7 +1335,7 @@ pub fn tessellate(k: &Kernel, b: &mut Body, options: &TessOptions) -> Result<Tes
 }
 
 /// The outward normal of a face at parameters.
-fn oriented_normal(k: &Kernel, b: &Body, f: FaceId, uv: Point2) -> Result<Vec3, BrepError> {
+pub(crate) fn oriented_normal(k: &Kernel, b: &Body, f: FaceId, uv: Point2) -> Result<Vec3, BrepError> {
     let surface = b.face(f)?.surface.as_ref().ok_or_else(|| BrepError::Kernel("a face without a surface".into()))?;
     let (_, du, dv) = surface.evaluate_1st_derivatives(k, uv, false, false)?;
     let n = du.cross(dv);
@@ -1372,6 +1381,18 @@ pub fn convex_radius(k: &Kernel, b: &Body, f: FaceId) -> Result<Option<(f64, [f6
 
 /// Whether the solid's angle across an edge is under 180 degrees, and whether it is smooth.
 pub fn edge_is_convex(k: &Kernel, b: &mut Body, e: EdgeId) -> Result<(bool, bool), BrepError> {
+    let (convex, smooth, _) = edge_convexity_and_cos(k, b, e)?;
+    Ok((convex, smooth))
+}
+
+/// Whether `f`'s surface normal `du × dv` points outward from the solid (`true`) or inward (`false`).
+pub(crate) fn face_outward(b: &Body, f: FaceId) -> Result<bool, BrepError> {
+    Ok(material_use(b, f)?.1)
+}
+
+/// Whether an edge is convex, smooth, and the cosine of the angle between its two outward face
+/// normals at the edge midpoint (`cos_n >= 0` for 90°/obtuse edges, `cos_n < 0` for acute edges).
+pub(crate) fn edge_convexity_and_cos(k: &Kernel, b: &mut Body, e: EdgeId) -> Result<(bool, bool, f64), BrepError> {
     crate::guard::check_entry(k, "edge_is_convex")?;
     let uses = edge::edgeuses(b, e, None, None)?;
     // Each face holds an edge through two uses (its two sides): only the outward side's.
@@ -1402,16 +1423,16 @@ pub fn edge_is_convex(k: &Kernel, b: &mut Body, e: EdgeId) -> Result<(bool, bool
         let n = oriented_normal(k, b, f, Point2::new(q.x, q.y))?;
         seen.push((n, !matches!(eu::orientation(b, u)?, OrientType::Opposite)));
     }
-    let [(n1, same1), (n2, _)] = seen[..] else { return Ok((true, false)) };
+    let [(n1, same1), (n2, _)] = seen[..] else { return Ok((true, false, 0.0)) };
     let (l1, l2) = (n1.length().max(1e-30), n2.length().max(1e-30));
-    let cos = n1.dot(n2) / (l1 * l2);
+    let cos = (n1.dot(n2) / (l1 * l2)).clamp(-1.0, 1.0);
     // Match the blend kernel's tangency threshold (`CREASE_ANGLE = 89.5°`: faces within 0.5° are
     // smooth/tangent and refused by `blend_edgeuse_or_why`).
     let smooth = cos > 0.5_f64.to_radians().cos();
     let dir = if same1 { tangent } else { -tangent };
     // The material-side use keeps its face on the right of n x t, so into the face is
     // t x n. On a convex edge going that way dips under the other face.
-    Ok((dir.cross(n1).dot(n2) < 0.0, smooth))
+    Ok((dir.cross(n1).dot(n2) < 0.0, smooth, cos))
 }
 
 /// A face's surface kind, and its outward normal when it is flat.

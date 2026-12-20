@@ -228,11 +228,16 @@ pub struct FaceInfo {
 
 /// Every face of the body.
 pub fn faces(k: &Kernel, b: &mut Body) -> Result<Vec<FaceInfo>, BrepError> {
+    faces_with_accuracy(k, b, ACCURACY)
+}
+
+/// Every face of the body, integrating face area and centroid to relative `accuracy`.
+pub(crate) fn faces_with_accuracy(k: &Kernel, b: &mut Body, accuracy: f64) -> Result<Vec<FaceInfo>, BrepError> {
     crate::guard::check_entry(k, "faces")?;
     let ids = makepad_csg_brep::topology::brep::p1::faces(b, None)?;
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
-        let (area, centroid) = makepad_csg_brep::mass::integrator::properties::face_centroid(k, b, id, ACCURACY)?;
+        let (area, centroid) = makepad_csg_brep::mass::integrator::properties::face_centroid(k, b, id, accuracy)?;
         let (kind, normal) = crate::tess::face_kind(k, b, id)?;
         out.push(FaceInfo { id, kind, area, centroid: arr(centroid), normal });
     }

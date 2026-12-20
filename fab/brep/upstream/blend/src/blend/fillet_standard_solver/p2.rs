@@ -3699,7 +3699,7 @@ impl super::p1::LinearCrossSectionFsg {
         k: &Kernel,
         approx_tol_3d: f64,
         solver_type: FilletSolverType,
-        center_line: &BSplineCurve,
+        center_line: &mut BSplineCurve,
         rails: [&mut BSplineCurve; 2],
         surfaces: [&Surface; 2],
         uv: [&mut BSplineCurve; 2],
@@ -3827,6 +3827,28 @@ impl super::p1::LinearCrossSectionFsg {
                 chamfer,
             );
         }
+        // a straight chord between a plane and a wall pushed straight out of it: the chamfer on
+        // the profile's own parameter, its rows in closed form and its edges one compact spline
+        // each (`fillet_section::wall_plane`); anything else falls through to `build_chord`
+        let [uv_a, uv_b] = uv;
+        {
+            use crate::blend::fillet_section::wall_plane::wall_and_plane_chamfer;
+            match wall_and_plane_chamfer(
+                k,
+                approx_tol_3d,
+                center_line,
+                [&mut *rail1, &mut *rail2],
+                bases,
+                [&mut *uv_a, &mut *uv_b],
+                offsets,
+                chamfer,
+            ) {
+                Ok(Some(s)) => return Ok(Some(s)),
+                Err(e) if e.is_cancelled() => return Err(e),
+                Ok(None) | Err(_) => {}
+            }
+        }
+        let uv = [uv_a, uv_b];
         let mut gn = GnSectionFsg::chord();
         gn.build_chord(
             k,

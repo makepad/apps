@@ -16,6 +16,7 @@ pub mod query;
 mod stack;
 pub mod step;
 pub mod tess;
+pub mod text_bevel;
 
 pub use engine::{draft_mesh_recipe, engine_for, evaluated_body, probe_recipe, resolve_durable_face, EvaluatedBody, FeatureMap};
 pub use makepad_csg_graph::edges::{DurableFaceRef, FaceResolve, FeatureRef, RigidFaceFrame};

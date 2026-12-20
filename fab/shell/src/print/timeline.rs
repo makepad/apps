@@ -957,6 +957,30 @@ fn all_legend_rows(s: &AppState) -> Vec<Row> {
             }
             return out;
         }
+        fab_printability::SurfaceOverlay::All => {
+            out.push(Row::Head("PRINTABILITY RISK".into(), String::new()));
+            let labels = ["Safe", "Advisory", "Marginal", "Warning", "High risk", "Critical"];
+            for (d, c) in fab_printability::ANALYSIS_ALL_COLORS.iter().enumerate() {
+                out.push(Row::Swatch { color: Some(*c), name: labels[d].into(), cols: Default::default() });
+            }
+            return out;
+        }
+        fab_printability::SurfaceOverlay::Flimsy => {
+            out.push(Row::Head("FLIMSY & STABILITY".into(), String::new()));
+            let labels = ["Sturdy", "Advisory", "Warp / marginal", "Slender / tall", "Flimsy / Z-shear", "Snap / tipping"];
+            for (d, c) in fab_printability::FLIMSY_COLORS.iter().enumerate() {
+                out.push(Row::Swatch { color: Some(*c), name: labels[d].into(), cols: Default::default() });
+            }
+            return out;
+        }
+        fab_printability::SurfaceOverlay::Clearance => {
+            out.push(Row::Head("GAPS & MESH".into(), String::new()));
+            let labels = ["Clear & manifold", "Small hole", "Horizontal hole", "Tight clearance", "Near-fusing", "Fuses / mesh error"];
+            for (d, c) in fab_printability::CLEARANCE_COLORS.iter().enumerate() {
+                out.push(Row::Swatch { color: Some(*c), name: labels[d].into(), cols: Default::default() });
+            }
+            return out;
+        }
     }
     let Some(pv) = p.showing() else { return out };
     // The held job has its own tool order and can predate the model palette.

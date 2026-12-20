@@ -29,9 +29,8 @@ fn card_id(menu: u64, key: &str) -> LiveId {
 
 pub(crate) fn file_menu(state: &AppState) -> Vec<MenuItem> {
     let mut items = vec![
-        MenuItem::new(live_id!(file_new_plate), "New Plate").key(&keymap::shortcut(Key::New)),
+        MenuItem::new(live_id!(file_new_plate), "New…").key(&keymap::shortcut(Key::New)),
         MenuItem::new(live_id!(file_open), "Open…").key(&keymap::shortcut(Key::Open)),
-        MenuItem::new(live_id!(file_import), "Import…").key(&keymap::shortcut(Key::Import)),
     ];
     // The plates edited last; the plate list has them all with their pictures.
     let rows: Vec<MenuItem> = state.plates.plates.iter().take(10)
@@ -42,6 +41,8 @@ pub(crate) fn file_menu(state: &AppState) -> Vec<MenuItem> {
         MenuItem::new(live_id!(file_plates), "Project Browser…").key(&keymap::shortcut(Key::Plates)),
         MenuItem::new(live_id!(file_save_plate), "Save Plate").key(&keymap::shortcut(Key::Save)),
         MenuItem::new(live_id!(file_save_as), "Save Plate As…").key(&keymap::shortcut(Key::SaveAs)),
+        MenuItem::sep(),
+        MenuItem::new(live_id!(file_import), "Import Meshes…").key(&keymap::shortcut(Key::Import)),
         MenuItem::new(live_id!(file_import_profiles), "Import Profiles…"),
         MenuItem::sep(),
         MenuItem::new(live_id!(file_export_3mf), "Export 3MF").key(&keymap::shortcut(Key::Export3mf)),
@@ -72,8 +73,9 @@ pub(crate) fn file_menu(state: &AppState) -> Vec<MenuItem> {
 
 pub(crate) fn edit_menu(state: &AppState) -> Vec<MenuItem> {
     let has_parts = !state.scene_state.selection.set.is_empty();
-    let has_sel = has_parts || !crate::tools::sketch::selected(state).is_empty();
-    let has_scene = !state.scene.elements.is_empty();
+    let has_sel = has_parts || (state.modeling() && !crate::tools::sketch::selected(state).is_empty());
+    let has_scene = state.scene.elements.iter().any(|e| state.is_visible(e.id) && !state.plate.is_context(e.id))
+        || (state.modeling() && !state.plate.sketches.is_empty());
     let in_mechanics = state.ui.in_mode(PlateMode::Mechanics);
     let can_edit = !state.slice_blocks_edits() && !in_mechanics;
     vec![
@@ -86,7 +88,7 @@ pub(crate) fn edit_menu(state: &AppState) -> Vec<MenuItem> {
         MenuItem::new(live_id!(edit_copy), "Copy").key(&keymap::shortcut(Key::Copy)).enabled_if(has_sel && !in_mechanics),
         MenuItem::new(live_id!(edit_paste), "Paste").key(&keymap::shortcut(Key::Paste)).enabled_if(state.ui.has_clipboard && can_edit),
         MenuItem::sep(),
-        MenuItem::new(live_id!(edit_select_all), "Select All").enabled_if(has_scene),
+        MenuItem::new(live_id!(edit_select_all), "Select All").key(&keymap::shortcut(Key::SelectAll)).enabled_if(has_scene),
         MenuItem::new(live_id!(edit_deselect), "Deselect All").enabled_if(has_parts || crate::tools::sketch::has_any_selection(state)),
         MenuItem::sep(),
         MenuItem::new(live_id!(edit_hide), "Hide Selected")
@@ -113,7 +115,7 @@ pub(crate) fn view_menu(state: &AppState) -> Vec<MenuItem> {
     let active = v.plate_number(v.camera_root(v.active_plate()));
     let paired = |pair| active.and_then(|n| state.ui.workspaces.paired(n, pair));
     let underside = paired(PlatePair::Underside).and_then(|(_, i)| v.plate_pane(i.n));
-    let has_sel = !state.scene_state.selection.set.is_empty();
+    let has_sel = state.selection_bounds().is_some();
     // What the Sliced view draws: its toolpaths (a resin printer's layers are none); the printed
     // surface draws neither travel nor the parts under it.
     let play = &state.print.play;
@@ -270,7 +272,7 @@ pub(crate) fn view_menu(state: &AppState) -> Vec<MenuItem> {
         MenuItem::new(live_id!(view_undo_layout), "Undo layout change").enabled_if(state.ui.workspaces.can_undo(state.ui.workspaces.current)),
         MenuItem::new(live_id!(view_workspace), "Workspace").flyout(workspaces),
         MenuItem::new(live_id!(view_follow_ai), "Follow AI").checked(state.ui.follow_ai),
-        MenuItem::new(live_id!(view_code), "Code").key(&keymap::shortcut(Key::Code)).checked(state.ui.code_shown()).enabled_if(state.ui.kind() == Workspace::Design),
+        MenuItem::new(live_id!(view_code), "Code").checked(state.ui.code_shown()).enabled_if(state.ui.kind() == Workspace::Design),
         // work that is done enough to keep but not to offer: shown on this machine on request
         MenuItem::new(live_id!(view_experimental), "Experimental").flyout(vec![
             MenuItem::new(live_id!(exp_arm), "Arm").checked(state.ui.arm_shown),
@@ -341,6 +343,20 @@ mod tests {
     }
 
     #[test]
+    fn file_menu_lists_import_meshes_and_emits_import_dialog() {
+        let state = AppState::default();
+        let menu = file_menu(&state);
+        let import_idx = menu.iter().position(|item| item.id == live_id!(file_import)).expect("Import Meshes exists in File menu");
+        let profiles_idx = menu.iter().position(|item| item.id == live_id!(file_import_profiles)).expect("Import Profiles exists in File menu");
+        let item = &menu[import_idx];
+        assert_eq!(item.label, "Import Meshes…");
+        assert_eq!(item.shortcut, keymap::shortcut(Key::Import));
+        assert!(item.enabled);
+        assert_eq!(import_idx + 1, profiles_idx, "Import Meshes sits right above Import Profiles in File menu");
+        assert!(matches!(action_for(&state, live_id!(file_import)), Some(ShellAction::ImportDialog)));
+    }
+
+    #[test]
     fn edit_menu_cut_copy_paste_enablement_and_commands() {
         let mut state = AppState::default();
         let row = |st: &AppState, id: LiveId| edit_menu(st).into_iter().find(|i| i.id == id).expect("menu item exists");
@@ -358,6 +374,64 @@ mod tests {
         assert!(matches!(action_for(&state, live_id!(edit_cut)), Some(ShellAction::Command(c)) if c == "cut"));
         assert!(matches!(action_for(&state, live_id!(edit_copy)), Some(ShellAction::Command(c)) if c == "copy"));
         assert!(matches!(action_for(&state, live_id!(edit_paste)), Some(ShellAction::Command(c)) if c == "paste"));
+    }
+
+    #[test]
+    fn edit_menu_select_all_shortcut_enablement_and_command() {
+        let mut state = AppState::default();
+        let row = |st: &AppState| {
+            edit_menu(st).into_iter().find(|i| i.id == live_id!(edit_select_all)).expect("Select All exists")
+        };
+        let empty_row = row(&state);
+        assert!(!empty_row.enabled, "disabled on an empty plate");
+        assert_eq!(empty_row.shortcut, keymap::shortcut(Key::SelectAll));
+        assert!(matches!(action_for(&state, live_id!(edit_select_all)), Some(ShellAction::Command(c)) if c == "select all"));
+
+        // Context-only elements (e.g. bed/plate) do not enable Select All.
+        let mut scene = Scene::empty();
+        scene.elements.push(crate::model::Element {
+            id: ElementId(0),
+            name: "fab:bed".into(),
+            bounds: crate::model::aabb_empty(),
+            ranges: Vec::new(),
+            triangle_count: 0,
+        });
+        state.scene = std::sync::Arc::new(scene);
+        state.plate.context_elements.push(ElementId(0));
+        assert!(!row(&state).enabled, "context elements alone do not enable Select All");
+
+        // Adding a visible 2D sketch enables Select All even with no 3D parts.
+        state.plate.sketches.push(SketchSpline {
+            instance: "sketch1".into(),
+            name: "spline1".into(),
+            points: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]],
+            z: 0.0,
+            smooth: true,
+            closed: true,
+            handles: Vec::new(),
+            shape: None,
+            text: None,
+            plane: None,
+            project: None,
+        });
+        assert!(row(&state).enabled, "sketch enables Select All");
+
+        // Removing sketches and adding a visible non-context 3D element enables Select All.
+        state.plate.sketches.clear();
+        let mut scene2 = (*state.scene).clone();
+        scene2.elements.push(crate::model::Element {
+            id: ElementId(1),
+            name: "box1/box".into(),
+            bounds: crate::model::aabb_empty(),
+            ranges: Vec::new(),
+            triangle_count: 0,
+        });
+        state.scene = std::sync::Arc::new(scene2);
+        assert!(row(&state).enabled, "visible 3D part enables Select All");
+
+        // Hiding that 3D element disables Select All again.
+        state.scene_state.set_hidden(ElementId(1), true);
+        assert!(!row(&state).enabled, "hidden 3D part does not enable Select All");
     }
 }
 
@@ -409,7 +483,7 @@ pub(crate) fn action_for(state: &AppState, id: LiveId) -> Option<ShellAction> {
             _ if id == live_id!(edit_undo) => Some(ShellAction::Command("undo".into())),
             _ if id == live_id!(edit_redo) => Some(ShellAction::Command("redo".into())),
             _ if id == live_id!(edit_undo_turn) => Some(ShellAction::Command("undo ai turn".into())),
-            _ if id == live_id!(edit_chat) => Some(ShellAction::Command("toggle chat".into())),
+            _ if id == live_id!(edit_chat) => Some(ShellAction::ToggleAi),
             _ if id == live_id!(edit_cut) => Some(ShellAction::Command("cut".into())),
             _ if id == live_id!(edit_copy) => Some(ShellAction::Command("copy".into())),
             _ if id == live_id!(edit_paste) => Some(ShellAction::Command("paste".into())),
@@ -419,15 +493,7 @@ pub(crate) fn action_for(state: &AppState, id: LiveId) -> Option<ShellAction> {
             },
             _ if id == live_id!(file_quit) => Some(ShellAction::Quit),
             // ---- Edit ----
-            _ if id == live_id!(edit_select_all) => Some(ShellAction::SelectSet(
-                state
-                    .scene
-                    .elements
-                    .iter()
-                    .map(|e| e.id)
-                    .filter(|id| state.is_visible(*id) && !state.plate.is_context(*id))
-                    .collect(),
-            )),
+            _ if id == live_id!(edit_select_all) => Some(ShellAction::Command("select all".into())),
             _ if id == live_id!(edit_deselect) => Some(ShellAction::ClearSelection),
             _ if id == live_id!(edit_hide) => Some(ShellAction::HideSelected),
             _ if id == live_id!(edit_isolate) => Some(ShellAction::IsolateSelected),

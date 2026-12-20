@@ -44,6 +44,11 @@ pub enum Origin {
 const TRANSPORT_START_H: f64 = 77.0;
 /// The Program's width beside the plate in a new Design, before the person sizes it.
 pub const CODE_START_W: f64 = 440.0;
+/// The AI assistant's starting dock width when opened on the right edge of a workspace.
+pub const AI_START_W: f64 = 380.0;
+/// The Project browser's starting dock width on the right edge of the startup view (matches
+/// `AI_START_W` so replacing the Project browser with AI chat preserves exact dock geometry).
+pub const PLATES_START_W: f64 = AI_START_W;
 
 impl Origin {
     /// The caption's starting order.
@@ -106,31 +111,31 @@ impl Origin {
     }
 
     pub(crate) fn tree_with_code(self, code: (bool, Option<f64>)) -> (AreaTree, Option<PlateMode>) {
-        (self.arrangement(code), self.kind().pinned_mode())
+        let tree = self.arrangement(code);
+        let mode = if self.electronics() && tree.any_instance(&|i| i.editor == Editor::Viewport) {
+            Some(PlateMode::Product)
+        } else {
+            self.kind().pinned_mode()
+        };
+        (tree, mode)
     }
 
     /// Its areas, Design's with the Program beside the plate when `code` says so (on, and its
     /// width once the person sized it).
     fn arrangement(self, code: (bool, Option<f64>)) -> AreaTree {
         use AreaTree as T;
-        use SplitterAlign::{FromA, FromB, Weighted};
+        use SplitterAlign::FromB;
         use SplitterAxis::{Horizontal, Vertical};
         let plate = || T::area(Editor::Viewport);
         let tree = match self {
             Origin::Design => {
-                // left: the plates (the parts list and the program are a person's to add); the
-                // picked part in the plate view's sidebar; right: the slicer and the printers over
-                // the overrides and strength; the program beside the plate while its toggle is on
-                let (code, width) = code;
-                let plate = plate();
-                let centre = if code { T::split(Horizontal, FromB(width.unwrap_or(CODE_START_W)), plate, T::area(Editor::Code)) } else { plate };
-                let left = T::area(Editor::Plates);
-                let top = T::stack(&[Editor::Slicer, Editor::Printer], 0);
-                let below = T::stack(&[Editor::Overrides, Editor::Strength], 0);
-                let right = T::split(Vertical, Weighted(0.5), top, below);
-                T::split(Horizontal, FromA(250.0), left, T::split(Horizontal, FromB(320.0), centre, right))
+                // Main area on the left with the 3D view; Project browser docked on the right.
+                // (Program/Code can still be toggled on via View > Code; Slicer/Printers/Overrides
+                // open on demand rather than cluttering startup.)
+                let _ = code;
+                T::split(Horizontal, FromB(PLATES_START_W), plate(), T::area(Editor::Plates))
             }
-            Origin::Mechanics => T::split(Horizontal, FromB(320.0), plate(), T::area(Editor::Mechanics)),
+            Origin::Mechanics => plate(),
             Origin::Monitor => {
                 // (the printer's camera, its calibration: its section in Printers)
                 T::split(Horizontal, FromB(460.0), plate(), T::area(Editor::Printer))
@@ -167,7 +172,7 @@ pub(crate) fn design_with_parts(code: (bool, Option<f64>)) -> AreaTree {
     let plate = if code { T::split(Horizontal, FromB(width.unwrap_or(CODE_START_W)), plate, T::area(Editor::Code)) } else { plate };
     let left = T::stack(&[Editor::Plates, Editor::Parts], 1);
     let top = T::stack(&[Editor::Slicer, Editor::Printer], 0);
-    let below = T::stack(&[Editor::Overrides, Editor::Strength], 0);
+    let below = T::area(Editor::Overrides);
     let right = T::split(Vertical, Weighted(0.5), top, below);
     T::split(Horizontal, FromA(250.0), left, T::split(Horizontal, FromB(320.0), plate, right)).numbered()
 }
@@ -210,9 +215,13 @@ impl WorkspaceDef {
         WorkspaceDef { id, name: origin.name().to_string(), tree, mode, origin: Some(origin), shape: 0, maximized: None }
     }
 
-    /// The kind it is ([`Workspaces::seek`], the menus, the keys): with the plate, its pinned
-    /// mode's (Design without one); else the family it holds, electronics first. O(tabs).
+    /// The kind it is ([`Workspaces::seek`], the menus, the keys): electronics workspaces keep
+    /// `Workspace::Electronics` even when they include the 3D editor in Product mode; otherwise a
+    /// plate workspace reports its pinned mode's kind (Design without one). O(tabs).
     pub fn kind(&self) -> Workspace {
+        if self.shows(Family::Electronics) && (self.mode == Some(PlateMode::Product) || !self.shows(Family::Plate)) {
+            return Workspace::Electronics;
+        }
         if self.shows(Family::Plate) {
             return match self.mode {
                 Some(PlateMode::Mechanics) => Workspace::Mechanics,
@@ -600,6 +609,33 @@ impl Workspaces {
         true
     }
 
+    /// Prepares the app's opening view: switches to the Design workspace with the 3D view on the
+    /// left and the Project browser docked on the right, without mutating other workspaces or
+    /// writing to disk.
+    pub fn open_startup_view(&mut self) {
+        if let Some(t) = self.temp.take() {
+            self.clear_history(t.def.id);
+            self.forget_plates_of(&t.def.tree);
+        }
+        let id = if let Some(id) = self.of_origin(Origin::Design) {
+            id
+        } else {
+            let id = self.fresh_id();
+            let def = WorkspaceDef::of(Origin::Design, id);
+            self.list.insert(0, def);
+            id
+        };
+        self.current = id;
+        let startup_tree = Origin::Design.tree().0;
+        if let Some(def) = self.get_mut(id) {
+            def.tree = startup_tree;
+            def.mode = Some(PlateMode::Design);
+            def.maximized = None;
+            def.shape = def.shape.wrapping_add(1);
+        }
+        self.rev = self.rev.wrapping_add(1);
+    }
+
     /// Applies a list op; the workspace to show after it when that changes (`Some`), and whether
     /// anything changed. Of the row's ops the temporary layout takes Rename (which keeps it under
     /// that name), Delete (Back), Reset and UndoLayout; it has no place to move to or duplicate at.
@@ -909,7 +945,17 @@ impl Workspaces {
             let tree = without_retired(tree);
             // a default still under its old name takes the new one ("Design" is "3D modeling")
             let name = if d.origin == Some(Origin::Design) && d.name == "Design" { Origin::Design.name().to_string() } else { d.name };
-            tree.whole().then_some(WorkspaceDef { id: d.id, name, mode: d.mode, origin: d.origin, shape: 0, tree, maximized: None })
+            // Electronics layouts migrated from the retired Product editor (`Editor::Device`) to
+            // the unified 3D editor open in Product mode.
+            let mode = if d.mode.is_none()
+                && d.origin.is_some_and(Origin::electronics)
+                && tree.any_instance(&|i| i.editor == Editor::Viewport)
+            {
+                Some(PlateMode::Product)
+            } else {
+                d.mode
+            };
+            tree.whole().then_some(WorkspaceDef { id: d.id, name, mode, origin: d.origin, shape: 0, tree, maximized: None })
         }).collect::<Option<_>>()?;
         if list.is_empty() {
             return None;
@@ -954,13 +1000,108 @@ impl Workspaces {
     }
 }
 
-/// A saved layout without the retired editors' tabs ([`Editor::retired`]: the Parameters editor
-/// is a section of the Part now): each tab goes as Close tab takes it, an area it empties with it.
+/// A saved layout without the retired editors' tabs ([`Editor::retired`]: e.g. Parameters is a
+/// section of Part, Product and Analysis moved into 3D viewport modes). A Device tab migrates in
+/// place to [`Editor::Viewport`] when the layout doesn't already hold one; any remaining retired
+/// tabs leave as Close tab takes them, an area they empty with them.
 fn without_retired(mut tree: AreaTree) -> AreaTree {
+    fn promote_device(node: &mut AreaTree, done: &mut bool) {
+        if *done {
+            return;
+        }
+        match node {
+            AreaTree::Area { tabs, .. } => {
+                for inst in tabs.iter_mut() {
+                    if inst.editor == Editor::Device {
+                        *inst = Instance::first(Editor::Viewport);
+                        *done = true;
+                        return;
+                    }
+                }
+            }
+            AreaTree::Split { a, b, .. } => {
+                promote_device(a, done);
+                promote_device(b, done);
+            }
+        }
+    }
+    if tree.showing(Editor::Viewport).is_none() {
+        let mut done = false;
+        promote_device(&mut tree, &mut done);
+    }
     while let Some((area, instance)) = tree.instances().into_iter().find(|(_, i)| i.editor.retired()) {
         if tree.apply(WorkspaceOp::CloseTab { area, instance }).is_err() {
             break;
         }
     }
     tree
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_retired_removes_legacy_analysis_dock_tabs() {
+        // Legacy Design right-bottom stack: Overrides + Strength/Analysis -> Overrides alone.
+        let legacy_design = AreaTree::split(
+            SplitterAxis::Horizontal,
+            SplitterAlign::FromB(320.0),
+            AreaTree::area(Editor::Viewport),
+            AreaTree::stack(&[Editor::Overrides, Editor::Strength, Editor::Analysis], 0),
+        )
+        .numbered();
+        let migrated = without_retired(legacy_design);
+        assert!(migrated.showing(Editor::Strength).is_none());
+        assert!(migrated.showing(Editor::Analysis).is_none(), "retired Analysis dock tab dropped");
+        let area = migrated.showing(Editor::Overrides).expect("Overrides stays");
+        assert_eq!(migrated.instance(area).map(|i| i.editor), Some(Editor::Overrides), "front tab preserved");
+
+        // Legacy Mechanics layout: Viewport + Mechanics -> Viewport alone.
+        let legacy_mech = AreaTree::split(
+            SplitterAxis::Horizontal,
+            SplitterAlign::FromB(320.0),
+            AreaTree::area(Editor::Viewport),
+            AreaTree::area(Editor::Mechanics),
+        )
+        .numbered();
+        let migrated_mech = without_retired(legacy_mech);
+        assert!(migrated_mech.showing(Editor::Mechanics).is_none());
+        assert!(migrated_mech.showing(Editor::Analysis).is_none());
+        assert!(migrated_mech.showing(Editor::Viewport).is_some(), "3D Viewport kept");
+
+        // Custom layout with multiple legacy analysis editors strips all retired tabs cleanly.
+        let legacy_multi = AreaTree::split(
+            SplitterAxis::Horizontal,
+            SplitterAlign::FromB(320.0),
+            AreaTree::stack(&[Editor::Viewport, Editor::Slice], 0),
+            AreaTree::stack(&[Editor::Force, Editor::Strength, Editor::Analysis], 0),
+        )
+        .numbered();
+        let migrated_multi = without_retired(legacy_multi);
+        assert!(migrated_multi.showing(Editor::Analysis).is_none());
+        assert!(migrated_multi.showing(Editor::Viewport).is_some());
+        assert!(migrated_multi.instances().iter().all(|(_, i)| !i.editor.retired()));
+    }
+
+    #[test]
+    fn electronics_3d_layouts_use_viewport_in_product_mode_and_migrate_legacy_device() {
+        for origin in [Origin::Board3d, Origin::DeviceScope, Origin::Firmware, Origin::AllFour] {
+            let def = WorkspaceDef::of_with_code(origin, WorkspaceId(1), (false, None));
+            assert_eq!(def.mode, Some(PlateMode::Product), "{origin:?} pins Product mode");
+            assert!(def.tree.showing(Editor::Viewport).is_some(), "{origin:?} shows unified 3D editor");
+            assert!(def.tree.showing(Editor::Device).is_none(), "{origin:?} omits retired Device editor");
+            assert_eq!(def.kind(), Workspace::Electronics, "{origin:?} stays in Electronics workspace family");
+        }
+        let legacy_board3d = AreaTree::split(
+            SplitterAxis::Horizontal,
+            SplitterAlign::Weighted(0.58),
+            AreaTree::area(Editor::Board),
+            AreaTree::area(Editor::Device),
+        )
+        .numbered();
+        let migrated = without_retired(legacy_board3d);
+        assert!(migrated.showing(Editor::Device).is_none());
+        assert!(migrated.showing(Editor::Viewport).is_some(), "legacy Device tab migrates to unified 3D Viewport");
+    }
 }

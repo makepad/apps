@@ -7,7 +7,7 @@
     fn asked() -> Vec<Job> {
         vec![
             Job::Place { id: 0, moves: Vec::new() },
-            Job::Edit { id: 0, edits: Vec::new() },
+            Job::Edit { id: 0, edits: Vec::new(), bevel_cap: None },
             Job::Param { id: 0, key: "height".into(), value: PValue::Num(1.0), fallback: None, step: None, asked: Instant::now() },
             Job::Link { id: 0, key: "post.radius".into(), code: "wall * 2".into() },
             Job::Source { id: 0, file: "part.cad.splash".into(), text: String::new(), param: None },

@@ -591,6 +591,615 @@ pub(crate) fn edge_text(a: &str, c: &str, near: Option<[f64; 3]>, chain: bool) -
     if options.is_empty() { format!("m.edge({a}, {c})") } else { format!("m.edge({a}, {c}, {{{}}})", options.join(" ")) }
 }
 
+/// Fallback selector `{near: [x y z]}` (with optional `chain: true`) for a sharp edge whose
+/// adjacent faces have no top-level writable names (e.g. deeply nested boolean merges).
+pub(crate) fn edge_near_text(near: [f64; 3], chain: bool) -> String {
+    let near = format!("near: {}", makepad_script::syntax::write::list(near.map(|v| format!("{v:.2}mm"))));
+    if chain { format!("{{{near} chain: true}}") } else { format!("{{{near}}}") }
+}
+
+/// Fallback selector `{near: [x y z]}` for a single exact face that has no top-level writable name
+/// (e.g. deeply nested boolean merges or revolves).
+pub(crate) fn face_near_text(near: [f64; 3]) -> String {
+    let near = format!("near: {}", makepad_script::syntax::write::list(near.map(|v| format!("{v:.2}mm"))));
+    format!("{{{near}}}")
+}
+
+/// Closest sharp edge on `b` to model-frame point `at` within 1 mm (used for positional
+/// `{near: [..]}` edge picks when an adjacent face has no top-level writable name).
+pub(crate) fn edge_near_point<'a>(b: &'a fab_model::eval::ExactBody, at: [f64; 3]) -> Option<&'a makepad_csg_graph::BrepEntity> {
+    b.edges
+        .iter()
+        .filter(|e| !e.smooth && e.size >= 1e-6 && e.points.len() >= 2)
+        .filter_map(|e| {
+            let d = crate::picks::polyline_distance(&e.points, at);
+            (d <= 1.0).then_some((e, d))
+        })
+        .min_by(|a, c| a.1.total_cmp(&c.1))
+        .map(|(e, _)| e)
+}
+
+/// A corner vertex of an exact body derived from clustering sharp edge endpoints.
+#[derive(Clone, Debug)]
+pub(crate) struct ExactVertex {
+    pub at: [f64; 3],
+    pub edges: Vec<u32>,
+    pub faces: Vec<u32>,
+    pub all_convex: bool,
+    pub dir: [f64; 3],
+    pub min_edge_len: f64,
+}
+
+fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn unit3(v: [f64; 3]) -> Option<[f64; 3]> {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    (l > 1e-12 && l.is_finite()).then(|| [v[0] / l, v[1] / l, v[2] / l])
+}
+
+/// Outgoing unit tangent of an edge's sampled polyline leaving from either its start (`!at_end`)
+/// or end (`at_end`), using a quadratic 3-point fit for curved edges so arcs preserve true end
+/// tangency.
+fn edge_out_tangent(e: &makepad_csg_graph::BrepEntity, at_end: bool) -> Option<[f64; 3]> {
+    let n = e.points.len();
+    if n < 2 {
+        return None;
+    }
+    if !at_end {
+        if e.kind == "line" || n < 3 {
+            unit3([0, 1, 2].map(|k| e.points[1][k] - e.points[0][k]))
+        } else {
+            unit3([0, 1, 2].map(|k| -3.0 * e.points[0][k] + 4.0 * e.points[1][k] - e.points[2][k]))
+                .or_else(|| unit3([0, 1, 2].map(|k| e.points[1][k] - e.points[0][k])))
+        }
+    } else if e.kind == "line" || n < 3 {
+        unit3([0, 1, 2].map(|k| e.points[n - 2][k] - e.points[n - 1][k]))
+    } else {
+        unit3([0, 1, 2].map(|k| -3.0 * e.points[n - 1][k] + 4.0 * e.points[n - 2][k] - e.points[n - 3][k]))
+            .or_else(|| unit3([0, 1, 2].map(|k| e.points[n - 2][k] - e.points[n - 1][k])))
+    }
+}
+
+/// True when `miter`'s two faces are both `Role::Blend` faces from the same bevel step whose
+/// rail faces share a common face while their other two faces match `base`'s two faces.
+fn is_bevel_miter_pair(
+    b: &fab_model::eval::ExactBody,
+    base: &makepad_csg_graph::BrepEntity,
+    miter: &makepad_csg_graph::BrepEntity,
+) -> bool {
+    use makepad_csg_graph::edges::Role;
+    if base.faces.len() != 2 || miter.faces.len() != 2 {
+        return false;
+    }
+    let face_names_of = |fid: u32| b.faces.iter().find(|f| f.id == fid).map(|f| f.names.as_slice()).unwrap_or(&[]);
+    let (b0, b1) = (face_names_of(base.faces[0]), face_names_of(base.faces[1]));
+    let (m0, m1) = (face_names_of(miter.faces[0]), face_names_of(miter.faces[1]));
+    for n0 in m0 {
+        let Role::Blend(a0, c0) = &n0.role else { continue };
+        for n1 in m1 {
+            if n1.origin != n0.origin {
+                continue;
+            }
+            let Role::Blend(a1, c1) = &n1.role else { continue };
+            let pairs = [
+                (a0.as_ref(), c0.as_ref(), a1.as_ref(), c1.as_ref()),
+                (a0.as_ref(), c0.as_ref(), c1.as_ref(), a1.as_ref()),
+                (c0.as_ref(), a0.as_ref(), a1.as_ref(), c1.as_ref()),
+                (c0.as_ref(), a0.as_ref(), c1.as_ref(), a1.as_ref()),
+            ];
+            for (shared0, u, shared1, v) in pairs {
+                if shared0 != shared1 || u == v {
+                    continue;
+                }
+                let direct = b0.contains(u) && b1.contains(v);
+                let swapped = b0.contains(v) && b1.contains(u);
+                if direct || swapped {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Resolve the sharp edge loop containing `seed_edge_id` on exact body `b` for Alt-hover /
+/// Alt-click loop selection.
+///
+/// Strategy:
+/// 1. A closed single edge (e.g. a full cylinder rim) is already a complete loop.
+/// 2. Walk topologically from both ends of `seed_edge_id`:
+///    - Tangent continuation at any vertex (`<= 5°` turn), e.g. rounded perimeters & split arcs.
+///    - Unique continuation at valence-2 sharp vertices.
+///    - Unique face-disjoint opposite edge at valence-4 sharp vertices (classic quad / loop-cut
+///      belts and lower bevel rings).
+///    - Same-bevel miter continuation.
+///    If this closes into a cycle or crosses a valence-4 quad-flow vertex, use it.
+/// 3. Otherwise (e.g. sharp valence-3 corners on a box, extruded polygon, boss base, pocket rim,
+///    or partially filleted face), trace the closed connected sharp wire bordering
+///    `preferred_face` (the face under the pointer) first, then the edge's other incident face
+///    (ordered by camera-facing orientation when `view_dir` is given).
+/// 4. Falls back to the open topological chain if no closed sharp face wire exists.
+///
+/// Returned edge IDs have `seed_edge_id` placed LAST so downstream drag handles (e.g. Edge Bevel)
+/// anchor right where the user clicked.
+pub(crate) fn exact_edge_loop(
+    b: &fab_model::eval::ExactBody,
+    seed_edge_id: u32,
+    preferred_face: Option<u32>,
+    view_dir: Option<[f64; 3]>,
+) -> Vec<u32> {
+    const CLUSTER_TOL: f64 = 1e-3;
+    let sharp: Vec<&makepad_csg_graph::BrepEntity> = b
+        .edges
+        .iter()
+        .filter(|e| !e.smooth && e.size >= 1e-6 && e.points.len() >= 2)
+        .collect();
+    let Some(seed_idx) = sharp.iter().position(|e| e.id == seed_edge_id) else {
+        return vec![seed_edge_id];
+    };
+    let seed = sharp[seed_idx];
+    if dist3(seed.points[0], seed.points[seed.points.len() - 1]) <= CLUSTER_TOL {
+        return vec![seed_edge_id];
+    }
+
+    #[derive(Clone, Copy)]
+    struct Inc {
+        edge: usize,
+        out_tan: [f64; 3],
+    }
+    let mut vert_pos: Vec<[f64; 3]> = Vec::new();
+    let mut vert_inc: Vec<Vec<Inc>> = Vec::new();
+    let mut edge_verts: Vec<Option<(usize, usize)>> = vec![None; sharp.len()];
+
+    for (ei, e) in sharp.iter().enumerate() {
+        let start = e.points[0];
+        let end = e.points[e.points.len() - 1];
+        if dist3(start, end) <= CLUSTER_TOL {
+            continue;
+        }
+        let vs = if let Some(vi) = vert_pos.iter().position(|p| dist3(*p, start) <= CLUSTER_TOL) {
+            vi
+        } else {
+            let vi = vert_pos.len();
+            vert_pos.push(start);
+            vert_inc.push(Vec::new());
+            vi
+        };
+        let ve = if let Some(vi) = vert_pos.iter().position(|p| dist3(*p, end) <= CLUSTER_TOL) {
+            vi
+        } else {
+            let vi = vert_pos.len();
+            vert_pos.push(end);
+            vert_inc.push(Vec::new());
+            vi
+        };
+        edge_verts[ei] = Some((vs, ve));
+        let ts = edge_out_tangent(e, false).unwrap_or([1.0, 0.0, 0.0]);
+        let te = edge_out_tangent(e, true).unwrap_or([-1.0, 0.0, 0.0]);
+        vert_inc[vs].push(Inc { edge: ei, out_tan: ts });
+        vert_inc[ve].push(Inc { edge: ei, out_tan: te });
+    }
+
+    let Some((seed_vs, seed_ve)) = edge_verts[seed_idx] else {
+        return vec![seed_edge_id];
+    };
+    let other_vert = |ei: usize, v: usize| -> Option<usize> {
+        let (a, c) = edge_verts[ei]?;
+        if a == v {
+            Some(c)
+        } else if c == v {
+            Some(a)
+        } else {
+            None
+        }
+    };
+    let tan_at = |ei: usize, v: usize| -> [f64; 3] {
+        vert_inc[v]
+            .iter()
+            .find(|inc| inc.edge == ei)
+            .map_or([1.0, 0.0, 0.0], |inc| inc.out_tan)
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum StepKind {
+        Tangent,
+        Valence2,
+        Valence4,
+        Miter,
+    }
+
+    let straight_cos = (5.0_f64).to_radians().cos();
+    let topo_step = |cur: usize, v: usize| -> Option<(usize, StepKind)> {
+        let inc = &vert_inc[v];
+        if inc.len() < 2 {
+            return None;
+        }
+        let t_cur = tan_at(cur, v);
+        // 1. Tangent continuation at any valence.
+        let best_tan = inc
+            .iter()
+            .filter(|c| c.edge != cur)
+            .map(|c| (c.edge, dot3(t_cur, c.out_tan)))
+            .min_by(|a, c| a.1.total_cmp(&c.1));
+        if let Some((cand, d)) = best_tan {
+            if d <= -straight_cos {
+                return Some((cand, StepKind::Tangent));
+            }
+        }
+        // 2. Valence-2 unique sharp continuation.
+        if inc.len() == 2 {
+            if let Some(other) = inc.iter().find(|c| c.edge != cur) {
+                return Some((other.edge, StepKind::Valence2));
+            }
+        }
+        // 3. Valence-4 topologically opposite edge (shares neither adjacent face).
+        let cur_faces = &sharp[cur].faces;
+        if inc.len() == 4 && cur_faces.len() == 2 {
+            let opp: Vec<usize> = inc
+                .iter()
+                .filter(|c| c.edge != cur)
+                .filter(|c| {
+                    let cf = &sharp[c.edge].faces;
+                    !cf.is_empty() && !cf.iter().any(|f| cur_faces.contains(f))
+                })
+                .map(|c| c.edge)
+                .collect();
+            if opp.len() == 1 {
+                return Some((opp[0], StepKind::Valence4));
+            }
+        }
+        // 4. Same-bevel miter continuation.
+        let miters: Vec<usize> = inc
+            .iter()
+            .filter(|c| c.edge != cur)
+            .filter(|c| {
+                is_bevel_miter_pair(b, sharp[cur], sharp[c.edge])
+                    || is_bevel_miter_pair(b, sharp[c.edge], sharp[cur])
+            })
+            .map(|c| c.edge)
+            .collect();
+        if miters.len() == 1 {
+            return Some((miters[0], StepKind::Miter));
+        }
+        None
+    };
+
+    // Bidirectional topological walk from `seed_idx`.
+    let mut topo_edges = vec![seed_idx];
+    let mut topo_closed = false;
+    let mut used_valence4 = false;
+    {
+        let mut cur = seed_idx;
+        let mut v = seed_ve;
+        for _ in 0..sharp.len() {
+            let Some((next, kind)) = topo_step(cur, v) else { break };
+            if kind == StepKind::Valence4 {
+                used_valence4 = true;
+            }
+            if next == seed_idx {
+                if v == seed_vs {
+                    topo_closed = true;
+                }
+                break;
+            }
+            if topo_edges.contains(&next) {
+                break;
+            }
+            topo_edges.push(next);
+            let Some(nv) = other_vert(next, v) else { break };
+            cur = next;
+            v = nv;
+        }
+        if !topo_closed {
+            let mut back = Vec::new();
+            let mut cur = seed_idx;
+            let mut v = seed_vs;
+            for _ in 0..sharp.len() {
+                let Some((next, kind)) = topo_step(cur, v) else { break };
+                if kind == StepKind::Valence4 {
+                    used_valence4 = true;
+                }
+                if next == seed_idx || topo_edges.contains(&next) || back.contains(&next) {
+                    break;
+                }
+                back.push(next);
+                let Some(nv) = other_vert(next, v) else { break };
+                cur = next;
+                v = nv;
+            }
+            if !back.is_empty() {
+                back.reverse();
+                back.extend(topo_edges);
+                topo_edges = back;
+            }
+        }
+    }
+
+    // Closed sharp wire loop bordering a specific incident face `fid`.
+    let face_wire_loop = |fid: u32| -> Option<Vec<usize>> {
+        if !seed.faces.contains(&fid) {
+            return None;
+        }
+        let mut out = vec![seed_idx];
+        let mut cur = seed_idx;
+        let mut v = seed_ve;
+        for _ in 0..sharp.len() {
+            let t_cur = tan_at(cur, v);
+            let cands: Vec<&Inc> = vert_inc[v]
+                .iter()
+                .filter(|c| c.edge != cur && sharp[c.edge].faces.contains(&fid))
+                .collect();
+            if cands.is_empty() {
+                return None;
+            }
+            let next = if cands.len() == 1 {
+                cands[0].edge
+            } else {
+                // Rare pinch vertex on the same face: prefer closing to seed if valid, else
+                // smoothest unvisited continuation.
+                cands
+                    .iter()
+                    .filter(|c| c.edge == seed_idx && v == seed_vs || !out.contains(&c.edge))
+                    .min_by(|a, c| dot3(t_cur, a.out_tan).total_cmp(&dot3(t_cur, c.out_tan)))?
+                    .edge
+            };
+            if next == seed_idx {
+                return (v == seed_vs && out.len() >= 2).then_some(out);
+            }
+            if out.contains(&next) {
+                return None;
+            }
+            out.push(next);
+            v = other_vert(next, v)?;
+            cur = next;
+        }
+        None
+    };
+
+    let chosen_indices = if topo_closed || used_valence4 {
+        topo_edges
+    } else {
+        // Order candidate incident faces: cursor's hit face first, then non-blend / most
+        // camera-facing face so hovering an edge on a box or polygon cap naturally picks the
+        // face loop on the side of the edge the user points from.
+        let mut faces: Vec<u32> = Vec::new();
+        if let Some(pf) = preferred_face {
+            if seed.faces.contains(&pf) {
+                faces.push(pf);
+            }
+        }
+        let mut rest: Vec<u32> = seed
+            .faces
+            .iter()
+            .copied()
+            .filter(|fid| !faces.contains(fid))
+            .collect();
+        let face_rank = |fid: u32| -> (bool, i64, u32) {
+            let f = b.faces.iter().find(|f| f.id == fid);
+            let is_blend = f.is_some_and(|f| {
+                f.names
+                    .iter()
+                    .any(|n| matches!(n.role, makepad_csg_graph::edges::Role::Blend(..)))
+            });
+            let facing_score = match (f.and_then(|f| f.normal), view_dir) {
+                (Some(n), Some(vd)) => {
+                    // Larger dot(n, -vd) means more facing camera -> smaller rank key.
+                    let facing = -dot3(n, vd);
+                    (-facing * 10_000.0) as i64
+                }
+                _ => 0,
+            };
+            (is_blend, facing_score, fid)
+        };
+        rest.sort_by_key(|&fid| face_rank(fid));
+        faces.extend(rest);
+
+        faces
+            .into_iter()
+            .find_map(face_wire_loop)
+            .unwrap_or(topo_edges)
+    };
+
+    // Place `seed_edge_id` LAST so drag handles anchor on the clicked edge.
+    let mut ids: Vec<u32> = chosen_indices
+        .into_iter()
+        .map(|ei| sharp[ei].id)
+        .filter(|&id| id != seed_edge_id)
+        .collect();
+    ids.push(seed_edge_id);
+    ids
+}
+
+/// All corner vertices on `b` where 3 or more sharp edges meet.
+pub(crate) fn exact_vertices(b: &fab_model::eval::ExactBody) -> Vec<ExactVertex> {
+    const CLUSTER_TOL: f64 = 1e-3;
+    let mut clusters: Vec<([f64; 3], Vec<(usize, bool)>)> = Vec::new();
+    for (ei, e) in b.edges.iter().enumerate() {
+        if e.smooth || e.size < 1e-6 || e.points.len() < 2 {
+            continue;
+        }
+        let start = e.points[0];
+        let end = e.points[e.points.len() - 1];
+        if dist3(start, end) < CLUSTER_TOL {
+            continue;
+        }
+        for (at_end, pt) in [(false, start), (true, end)] {
+            if let Some(c) = clusters.iter_mut().find(|(pos, _)| dist3(*pos, pt) <= CLUSTER_TOL) {
+                c.1.push((ei, at_end));
+            } else {
+                clusters.push((pt, vec![(ei, at_end)]));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (pos, refs) in clusters {
+        if refs.len() < 3 {
+            continue;
+        }
+        let mut edges = Vec::with_capacity(refs.len());
+        let mut faces: Vec<u32> = Vec::new();
+        let mut all_convex = true;
+        let mut min_edge_len = f64::MAX;
+        let mut sum_out = [0.0; 3];
+        for (ei, at_end) in refs {
+            let e = &b.edges[ei];
+            edges.push(e.id);
+            all_convex &= e.convex;
+            min_edge_len = min_edge_len.min(e.size);
+            for &fid in &e.faces {
+                if !faces.contains(&fid) {
+                    faces.push(fid);
+                }
+            }
+            let n = e.points.len();
+            let dir = if !at_end {
+                if e.kind == "line" || n < 3 {
+                    unit3([e.points[1][0] - e.points[0][0], e.points[1][1] - e.points[0][1], e.points[1][2] - e.points[0][2]])
+                } else {
+                    unit3([0, 1, 2].map(|k| -3.0 * e.points[0][k] + 4.0 * e.points[1][k] - e.points[2][k]))
+                        .or_else(|| unit3([0, 1, 2].map(|k| e.points[1][k] - e.points[0][k])))
+                }
+            } else if e.kind == "line" || n < 3 {
+                unit3([e.points[n - 2][0] - e.points[n - 1][0], e.points[n - 2][1] - e.points[n - 1][1], e.points[n - 2][2] - e.points[n - 1][2]])
+            } else {
+                unit3([0, 1, 2].map(|k| -3.0 * e.points[n - 1][k] + 4.0 * e.points[n - 2][k] - e.points[n - 3][k]))
+                    .or_else(|| unit3([0, 1, 2].map(|k| e.points[n - 2][k] - e.points[n - 1][k])))
+            };
+            if let Some(u) = dir {
+                for k in 0..3 {
+                    sum_out[k] -= u[k];
+                }
+            }
+        }
+        let normal_sum = faces.iter().fold([0.0; 3], |mut acc, &fid| {
+            if let Some(nm) = b.faces.iter().find(|f| f.id == fid).and_then(|f| f.normal) {
+                for k in 0..3 {
+                    acc[k] += nm[k];
+                }
+            }
+            acc
+        });
+        let dir = unit3(sum_out).or_else(|| unit3(normal_sum)).unwrap_or([0.0, 1.0, 0.0]);
+        out.push(ExactVertex {
+            at: pos,
+            edges,
+            faces,
+            all_convex,
+            dir,
+            min_edge_len: if min_edge_len.is_finite() { min_edge_len } else { 10.0 },
+        });
+    }
+    out
+}
+
+/// The sorted writable face names meeting at corner vertex `v` (`>= 3` names).
+pub(crate) fn vertex_faces(b: &fab_model::eval::ExactBody, v: &ExactVertex) -> Option<Vec<String>> {
+    let mut names: Vec<String> = v.faces.iter().filter_map(|&fid| face_pick(b, fid)).collect();
+    names.sort();
+    names.dedup();
+    (names.len() >= 3).then_some(names)
+}
+
+/// Every corner vertex of `b` where faces carrying all of `names` meet.
+pub(crate) fn vertices_at_faces(b: &fab_model::eval::ExactBody, names: &[String]) -> Vec<ExactVertex> {
+    if names.len() < 3 {
+        return Vec::new();
+    }
+    exact_vertices(b)
+        .into_iter()
+        .filter(|v| names.iter().all(|nm| v.faces.iter().any(|&fid| face_holds(b, fid, nm))))
+        .collect()
+}
+
+/// Disambiguating point when the same face set meets at more than one corner vertex.
+pub(crate) fn vertex_near(b: &fab_model::eval::ExactBody, faces: &[String], v: &ExactVertex) -> Option<[f64; 3]> {
+    (faces.is_empty() || vertices_at_faces(b, faces).len() > 1).then_some(v.at)
+}
+
+/// Closest corner vertex on `b` to `at` within 1 mm (used for positional `{near: [..]}` vertex
+/// picks when one or more meeting faces belong to a nested boolean operand without a top-level name).
+pub(crate) fn vertex_near_point(b: &fab_model::eval::ExactBody, at: [f64; 3]) -> Option<ExactVertex> {
+    exact_vertices(b)
+        .into_iter()
+        .filter_map(|v| {
+            let d = dist3(v.at, at);
+            (d <= 1.0).then_some((v, d))
+        })
+        .min_by(|a, c| a.1.total_cmp(&c.1))
+        .map(|(v, _)| v)
+}
+
+/// `m.vertex(f1, f2, f3)` (or `m.vertex([f1 f2 f3 f4 ...])`) with optional `{near: [..]}`,
+/// or `{near: [..]}` directly when meeting faces have no top-level writable names.
+pub(crate) fn vertex_text(faces: &[String], near: Option<[f64; 3]>) -> String {
+    let near_obj = |at: [f64; 3]| format!("{{near: {}}}", makepad_script::syntax::write::list(at.map(|v| format!("{v:.2}mm"))));
+    if faces.is_empty() {
+        return near.map(near_obj).unwrap_or_else(|| "{near: [0.00mm 0.00mm 0.00mm]}".into());
+    }
+    let near = near.map(near_obj);
+    if faces.len() <= 4 {
+        match near {
+            Some(opt) => format!("m.vertex({}, {opt})", faces.join(", ")),
+            None => format!("m.vertex({})", faces.join(", ")),
+        }
+    } else {
+        match near {
+            Some(opt) => format!("m.vertex([{}], {opt})", faces.join(" ")),
+            None => format!("m.vertex([{}])", faces.join(" ")),
+        }
+    }
+}
+
+/// Selector for corner vertex `v` named by `faces`.
+pub(crate) fn vertex_selector(b: &fab_model::eval::ExactBody, faces: &[String], v: &ExactVertex) -> String {
+    vertex_text(faces, vertex_near(b, faces, v))
+}
+
+/// Short corner highlight ticks along each incident edge leaving `v.at`.
+pub(crate) fn vertex_outline(b: &fab_model::eval::ExactBody, v: &ExactVertex) -> Vec<Vec<[f64; 3]>> {
+    let mut lines = Vec::new();
+    for &eid in &v.edges {
+        let Some(e) = b.edges.iter().find(|x| x.id == eid) else { continue };
+        if e.points.len() < 2 {
+            continue;
+        }
+        let mut pts = e.points.clone();
+        if dist3(pts[pts.len() - 1], v.at) < dist3(pts[0], v.at) {
+            pts.reverse();
+        }
+        let tick_len = (0.22 * e.size).clamp(0.5, 4.0).min(0.45 * e.size);
+        let mut tick = vec![pts[0]];
+        let mut acc = 0.0;
+        for w in pts.windows(2) {
+            let seg = dist3(w[0], w[1]);
+            if seg < 1e-12 {
+                continue;
+            }
+            if acc + seg >= tick_len {
+                let t = ((tick_len - acc) / seg).clamp(0.0, 1.0);
+                tick.push([
+                    w[0][0] + (w[1][0] - w[0][0]) * t,
+                    w[0][1] + (w[1][1] - w[0][1]) * t,
+                    w[0][2] + (w[1][2] - w[0][2]) * t,
+                ]);
+                break;
+            }
+            tick.push(w[1]);
+            acc += seg;
+        }
+        if tick.len() >= 2 {
+            lines.push(tick);
+        }
+    }
+    lines
+}
+
 /// Why an edit by the name `name` face `face` holds must not be made: the name comes from a part
 /// the body holds more than once (a part and its anonymous mirror, two equal unplaced boxes), so
 /// it names every copy's face and an edit by it could land on another copy. None: the name is
@@ -606,9 +1215,25 @@ pub(crate) fn shared_name(b: &fab_model::eval::ExactBody, face: u32, name: &str)
 
 /// The name face `face` holds that the script writes as `text`.
 pub(crate) fn face_named<'b>(b: &'b fab_model::eval::ExactBody, face: u32, text: &str) -> Option<&'b makepad_csg_graph::edges::FaceName> {
+    use makepad_csg_graph::edges::Role;
+    let (want_of, want_rest) = text.split_once('.')?;
+    let f = b.faces.iter().find(|f| f.id == face)?;
     let numeric = std::collections::HashMap::new();
-    b.faces.iter().find(|f| f.id == face)?.names.iter().find(|n| {
+    let matches_written = |n: &makepad_csg_graph::edges::FaceName| {
         written(n, &b.parts, &b.sides) == text || (!b.sides.is_empty() && written(n, &b.parts, &numeric) == text)
+    };
+    f.names.iter().find(|n| {
+        if b.parts.get(&n.origin).map_or("?", String::as_str) != want_of {
+            return false;
+        }
+        match &n.role {
+            Role::Named(r) => want_rest == r.name(),
+            Role::Operand(_) => want_rest.starts_with("operand(") && matches_written(n),
+            Role::Side(_) => want_rest.starts_with("side(") && matches_written(n),
+            Role::Inner(_) => want_rest.starts_with("inner(") && matches_written(n),
+            Role::Blend(_, _) => want_rest.starts_with("face(") && matches_written(n),
+            Role::Corner(_) => want_rest.starts_with("corner(") && matches_written(n),
+        }
     })
 }
 

@@ -516,7 +516,7 @@ script_mod! {
         draw_bg +: {
             color_hover: fab.color_field_hover
             color_down: fab.color_action_down
-            border_radius: theme.prop_radius
+            border_radius: fab.radius
         }
         draw_icon +: {
             color: fab.color_action_ink
@@ -531,15 +531,66 @@ script_mod! {
 
     // Container for a horizontal group of mutually exclusive segment buttons: no dark input fill,
     // just a subtle rounded outline framing the group while the active segment wears its highlight
-    // fill (`fab.color_choice_on`).
+    // fill (`fab.color_choice_on`). Can contain plain segments (`FabSegmentTab`) as well as
+    // expandable branches (`FabButtonGroupBranch`) that host a nested `FabSubButtonGroup`.
     mod.widgets.FabButtonGroup = View{
         width: Fit
         height: Fit
         flow: Right
         align: Align{y: 0.5}
-        padding: Inset{left: 1 right: 1 top: 1 bottom: 1}
+        spacing: 1
+        padding: Inset{left: 2 right: 2 top: 2 bottom: 2}
         show_bg: true
         draw_bg +: {
+            outline_color: uniform(fab.color_group_border)
+            radius: uniform(fab.radius_lg)
+            pixel: fn() {
+                let dpi = self.draw_pass.dpi_factor
+                let lo = floor(self.rect_pos * dpi + 0.5) / dpi - self.rect_pos + vec2(0.5)
+                let hi = floor((self.rect_pos + self.rect_size) * dpi + 0.5) / dpi - self.rect_pos - vec2(0.5)
+                let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, dpi)
+                sdf.box(lo.x, lo.y, hi.x - lo.x, hi.y - lo.y, self.radius)
+                sdf.stroke(self.outline_color, 0.5)
+                return sdf.result
+            }
+        }
+    }
+
+    // A choice inside a `FabButtonGroup` that owns a collapsible `sub := FabSubButtonGroup`.
+    // Collapsed, `sub` is hidden so its trigger button matches sibling segments; expanded, the
+    // parent trigger carries the active blue pill while `sub` sits beside it.
+    mod.widgets.FabButtonGroupBranchBase = #(FabButtonGroupBranch::register_widget(vm))
+    mod.widgets.FabButtonGroupBranch = set_type_default() do mod.widgets.FabButtonGroupBranchBase{
+        width: Fit
+        height: Fit
+        flow: Right
+        align: Align{y: 0.5}
+        spacing: 0
+        padding: Inset{}
+        show_bg: true
+        draw_bg +: {
+            expanded: instance(0.0)
+            pixel: fn() {
+                return vec4(0.0, 0.0, 0.0, 0.0)
+            }
+        }
+    }
+
+    // Nested sub-button-group inside an active `FabButtonGroupBranch`: sits flush at the outer
+    // group's 20pt inner height with a recessed ground and hairline border so parent and child
+    // levels read clearly without increasing toolbar height.
+    mod.widgets.FabSubButtonGroup = View{
+        visible: false
+        width: Fit
+        height: Fit
+        flow: Right
+        align: Align{y: 0.5}
+        spacing: 1
+        margin: Inset{left: 2 right: 1 top: 0 bottom: 0}
+        padding: Inset{left: 2 right: 2 top: 1 bottom: 1}
+        show_bg: true
+        draw_bg +: {
+            bg_color: uniform(fab.color_toolbar)
             outline_color: uniform(fab.color_group_border)
             radius: uniform(fab.radius)
             pixel: fn() {
@@ -548,6 +599,7 @@ script_mod! {
                 let hi = floor((self.rect_pos + self.rect_size) * dpi + 0.5) / dpi - self.rect_pos - vec2(0.5)
                 let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, dpi)
                 sdf.box(lo.x, lo.y, hi.x - lo.x, hi.y - lo.y, self.radius)
+                sdf.fill_keep(self.bg_color)
                 sdf.stroke(self.outline_color, 0.5)
                 return sdf.result
             }
@@ -882,6 +934,120 @@ script_mod! {
         independent: true
     }
 
+    // Accent-highlighted main segment inside a toolbar mode `FabButtonGroup` (20pt tall inside
+    // the 24pt group): wears the blue active pill.
+    mod.widgets.FabModeTab = mod.widgets.FabSegmentTab{
+        height: 20
+        padding: Inset{left: 9 right: 9 top: 0 bottom: 0}
+        draw_bg +: {
+            color_active: fab.color_button_active
+        }
+        draw_text +: {
+            color_active: fab.color_text_on_accent
+            get_color: fn() {
+                return self.color
+                    .mix(self.color_hover, self.hover * (1.0 - self.active))
+                    .mix(self.color_down, self.down * (1.0 - self.active))
+                    .mix(self.color_active, self.active)
+                    .mix(self.color_disabled, self.disabled)
+            }
+        }
+    }
+
+    // Parent trigger segment inside a `FabButtonGroupBranch` (Print, Product): wears the same
+    // blue active pill as sibling main options like Design.
+    mod.widgets.FabBranchTab = mod.widgets.FabModeTab{}
+
+    // Text segment inside a sub-mode `FabButtonGroup` (20pt tall inside the 24pt group):
+    // no active pill fill — the selected sub-option is marked solely by its blue label.
+    mod.widgets.FabSubSegmentTab = mod.widgets.FabSegmentTab{
+        height: 20
+        padding: Inset{left: 8 right: 8 top: 0 bottom: 0}
+        draw_bg +: {
+            color_active: vec4(0.0, 0.0, 0.0, 0.0)
+            border_radius: 2.0
+        }
+        draw_text +: {
+            color_active: fab.color_button_active
+            get_color: fn() {
+                return self.color
+                    .mix(self.color_hover, self.hover * (1.0 - self.active))
+                    .mix(self.color_down, self.down * (1.0 - self.active))
+                    .mix(self.color_active, self.active)
+                    .mix(self.color_disabled, self.disabled)
+            }
+        }
+    }
+
+    // Icon + text segment inside a sub-mode `FabButtonGroup` (20pt tall inside the 24pt group):
+    // shares `FabSubSegmentTab`'s pill-less active look with blue label + icon when active.
+    mod.widgets.FabSubIconTab = mod.widgets.FabSubSegmentTab{
+        padding: Inset{left: 6 right: 8 top: 0 bottom: 0}
+        icon_walk: Walk{width: 13 height: 13}
+        label_walk: Walk{width: Fit height: Fit margin: Inset{left: 4}}
+        label_align: Align{x: 0.0 y: 0.5}
+        draw_icon +: {
+            color_active: fab.color_button_active
+        }
+    }
+
+    // The 3D editor's mode button groups: main modes (Design, Print, Analysis, Product) stay
+    // fixed in the leftmost `FabButtonGroup`, while the active mode's sub-modes sit in a
+    // separate sibling `FabButtonGroup` immediately to its right. Shared between the stage
+    // toolbar and Mechanics' header strip so the leftmost mode switch never jumps across modes.
+    mod.widgets.FabViewportModeGroup = View{
+        width: Fit
+        height: Fit
+        flow: Right
+        align: Align{y: 0.5}
+        spacing: 6
+        main := mod.widgets.FabButtonGroup{
+            a11y: {role: "radio_group" label: "3D mode"}
+            FabTip{ text: "Design: model parts and sketches free of the printer plate"
+                m_design := mod.widgets.FabModeTab{ text: "Design" a11y: {label: "Design"} }
+            }
+            FabTip{ text: "Print: arrange on the plate, slice, test prints, monitor and mechanics"
+                m_print := mod.widgets.FabModeTab{ text: "Print" a11y: {label: "Print"} }
+            }
+            FabTip{ text: "Analysis: inspect printability — overhangs, thin walls, flimsy details, bed stability, narrow gaps and mesh health"
+                m_analysis := mod.widgets.FabModeTab{ text: "Analysis" a11y: {label: "Analysis"} }
+            }
+            FabTip{ text: "Product: assembled device, kit layout, build steps and product shot"
+                m_product := mod.widgets.FabModeTab{ text: "Product" a11y: {label: "Product"} }
+            }
+        }
+        sub_print := mod.widgets.FabButtonGroup{
+            visible: false
+            a11y: {role: "radio_group" label: "Print mode"}
+            FabTip{ text: "Plate: arrange the parts on the plate and slice them"
+                pm_plate := mod.widgets.FabSubSegmentTab{ text: "Plate" a11y: {label: "Plate"} }
+            }
+            FabTip{ text: "Test prints: small prints that try a setting before the whole plate"
+                pm_tests := mod.widgets.FabSubSegmentTab{ text: "Test prints" a11y: {label: "Test prints"} }
+            }
+            FabTip{ text: "Monitor: the printer's own camera and job"
+                pm_monitor := mod.widgets.FabSubSegmentTab{ text: "Monitor" a11y: {label: "Monitor"} }
+            }
+            FabTip{ text: "Mechanics: the plate in a physics sim, to put parts on it the way they stand"
+                pm_mechanics := mod.widgets.FabSubIconTab{
+                    text: "Mechanics"
+                    a11y: {label: "Mechanics"}
+                    draw_icon +: { svg: crate_resource("self://resources/icons/shake.svg") }
+                }
+            }
+        }
+        sub_product := mod.widgets.FabButtonGroup{
+            visible: false
+            a11y: {role: "radio_group" label: "Product view"}
+            FabTip{ text: "Assembled: the finished product with its boards and case together"
+                pr_assembled := mod.widgets.FabSubSegmentTab{ text: "Assembled" a11y: {label: "Assembled"} }
+            }
+            FabTip{ text: "Kit: the parts and bought boards laid out before assembly"
+                pr_kit := mod.widgets.FabSubSegmentTab{ text: "Kit" a11y: {label: "Kit"} }
+            }
+        }
+    }
+
     // =====================================================================
     // Tool strips — the card that floats over a view, its tool buttons and
     // its divider. The Design plate's strip and the electronics canvases'
@@ -918,16 +1084,17 @@ script_mod! {
             return self.draw_pass.camera_projection * (self.draw_pass.camera_view * self.world)
         }
         pixel: fn() {
+            let dpi = max(self.draw_pass.dpi_factor, 1.0)
             let lo = min(self.shadow_offset, vec2(0.0, 0.0)) - vec2(self.shadow_radius, self.shadow_radius)
             let hi = max(self.shadow_offset, vec2(0.0, 0.0)) + vec2(self.shadow_radius, self.shadow_radius)
             // this pixel in the card's own points (0,0 its top left)
             let p = self.pos * (self.rect_size + hi - lo) + lo
             let shade = GaussShadow.rounded_box_shadow(self.shadow_offset, self.rect_size + self.shadow_offset, p, self.shadow_radius * 0.5, self.radius)
-            let sdf = Sdf2d.viewport(p)
+            let sdf = Sdf2d.viewport_px(p, dpi)
             sdf.clear(self.shadow_color * shade)
             sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, self.radius)
             sdf.fill_keep(self.color)
-            sdf.stroke(self.border_color, 1.0)
+            sdf.stroke(self.border_color, 0.5)
             return sdf.result * self.fade
         }
     }
@@ -964,7 +1131,7 @@ script_mod! {
         label_walk: Walk{ width: Fit height: Fit margin: Inset{left: 19 right: 0 top: 0 bottom: 0} }
         draw_bg +: {
             size: uniform(13.0)
-            border_radius: uniform(1.5)
+            border_radius: uniform(fab.radius)
             mark_at_end: uniform(0.0)
             color: uniform(fab.color_field)
             border_color: uniform(#x00000000)
@@ -1052,7 +1219,7 @@ script_mod! {
         }
         draw_bg +: {
             size: uniform(13.0)
-            border_radius: uniform(1.5)
+            border_radius: uniform(fab.radius)
             mark_at_end: uniform(0.0)
             color: uniform(fab.color_field)
             border_color: uniform(#x00000000)
@@ -1122,7 +1289,7 @@ script_mod! {
             color_empty: uniform(fab.color_input_field)
             color_2: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
             border_size: 1.0
-            border_radius: theme.prop_radius
+            border_radius: fab.radius
             border_color: uniform(#x00000000)
             border_color_hover: uniform(#xffffff20)
             border_color_focus: uniform(#xffffff20)
@@ -1201,18 +1368,20 @@ script_mod! {
             scroll_bar_x.use_vertical_finger_scroll: true
             scroll_bar_x.show_handle: false
         }
+        draw_pill: mod.draw.FabFloatBg{}
         draw_mask +: {
             color: uniform(fab.color_toolbar)
             pixel: fn() { return vec4(self.color.xyz * self.color.w, self.color.w) }
         }
     }
 
+    // Classic full-width flat tab toolbar for all non-3D editors: solid toolbar ground, subtle
+    // foot line, no outer margin or floating pill chrome.
     mod.widgets.FabEditorBar = mod.widgets.FabToolScroll{
         mask: true
+        segmented: false
         width: Fill height: #(crate::ui::area_notch::TOOLBAR_H)
         flow: Right align: Align{y: 0.5} spacing: 6
-        // its ground (a shade above the panel's) and a subtle line along its foot, a whole point
-        // on device pixels
         show_bg: true
         draw_bg +: {
             color: uniform(fab.color_toolbar)
@@ -1224,8 +1393,54 @@ script_mod! {
             }
         }
         padding: Inset{left: #(crate::ui::area_notch::TOOLBAR_SLOT) right: #(crate::ui::area_notch::TOOLBAR_END)}
-        // a rule after the selector: what follows is this editor's own
         rule := mod.widgets.FabVRule{}
+    }
+
+    // Segmented floating tab toolbar for 3D views: wraps each contiguous group of controls in its
+    // own rounded floating pill (`FabFloatBg`) with no connecting empty bar across flexible gaps,
+    // automatically merging into one scrollable bar when narrow.
+    mod.widgets.FabFloatingEditorBar = mod.widgets.FabToolScroll{
+        mask: true
+        segmented: true
+        width: Fill height: #(crate::ui::area_notch::TOOLBAR_FLOAT_BAR_H)
+        margin: Inset{
+            left: #(crate::ui::area_notch::TOOLBAR_FLOAT_MARGIN_X)
+            right: #(crate::ui::area_notch::TOOLBAR_FLOAT_MARGIN_X)
+            top: #(crate::ui::area_notch::TOOLBAR_FLOAT_MARGIN_TOP)
+            bottom: #(crate::ui::area_notch::TOOLBAR_FLOAT_MARGIN_BOTTOM)
+        }
+        flow: Right align: Align{y: 0.5} spacing: 6
+        show_bg: false
+        padding: Inset{left: #(crate::ui::area_notch::TOOLBAR_SLOT) right: #(crate::ui::area_notch::TOOLBAR_END)}
+        draw_mask +: {
+            color: uniform(fab.color_float)
+            border_color: uniform(fab.color_float_border)
+            radius: uniform(fab.radius_lg)
+            bar_offset_x: instance(0.0)
+            bar_width: instance(0.0)
+            pixel: fn() {
+                let dpi = max(self.draw_pass.dpi_factor, 1.0)
+                let bw = max(self.bar_width, self.rect_size.x)
+                let p = self.pos * self.rect_size + vec2(self.bar_offset_x, 0.0)
+                let sdf = Sdf2d.viewport_px(p, dpi)
+                sdf.box(0.5, 0.5, bw - 1.0, self.rect_size.y - 1.0, self.radius)
+                sdf.fill_keep(self.color)
+                sdf.stroke(self.border_color, 0.5)
+                return sdf.result
+            }
+        }
+        // a rule after the selector: hidden automatically when the selector sits alone in its pill
+        rule := mod.widgets.FabVRule{}
+    }
+
+    // Embedded flat header bar inside an already-floating sidebar card (Parts/Part, Printability):
+    // keeps horizontal scroll without duplicating outer margins or drop shadow.
+    mod.widgets.FabCardBar = mod.widgets.FabToolScroll{
+        mask: false
+        width: Fill height: #(crate::ui::area_notch::TOOLBAR_FLOAT_BAR_H)
+        flow: Right align: Align{y: 0.5} spacing: 4
+        show_bg: false
+        padding: Inset{left: 2 right: 2}
     }
 
     // A search field (a toolbar's): at rest only its magnifier, a button at the toolbar's right
@@ -1252,7 +1467,7 @@ script_mod! {
                 padding: Inset{left: 10 + 16 right: 6 top: 0 bottom: 0}
                 empty_text: "Search"
                 draw_bg +: {
-                    border_radius: theme.prop_radius
+                    border_radius: fab.radius
                     border_size: 1.0
                     color: fab.color_input_field
                     color_hover: uniform(fab.color_input_field_hover)
@@ -1445,6 +1660,7 @@ script_mod! {
     mod.widgets.PropDropDown = mod.widgets.PropDropDown{
         draw_bg +: {
             color: uniform(fab.color_field)
+            border_radius: uniform(fab.radius)
             arrow_color: uniform(fab.color_text_muted)
             arrow_color_hot: uniform(fab.color_text_hover)
             arrow_color_disabled: uniform(fab.color_text_dim)
@@ -1494,6 +1710,7 @@ script_mod! {
     mod.widgets.PropSegmented = mod.widgets.PropSegmented{
         draw_bg +: {
             color: #x00000000
+            radius: fab.radius
             outline_color: uniform(fab.color_group_border)
             pixel: fn() {
                 let dpi = self.draw_pass.dpi_factor
@@ -1511,6 +1728,7 @@ script_mod! {
         draw_pill +: {
             color: fab.color_choice_on
             color_hover: uniform(fab.color_menu_row_hover)
+            radius: fab.radius * 0.8
         }
         draw_text +: { color: fab.color_text }
         draw_text_selected +: { color: fab.color_text_active }
@@ -1519,6 +1737,7 @@ script_mod! {
         seg +: {
             draw_bg +: {
                 color: #x00000000
+                radius: fab.radius
                 outline_color: uniform(fab.color_group_border)
                 pixel: fn() {
                     let dpi = self.draw_pass.dpi_factor
@@ -1536,6 +1755,7 @@ script_mod! {
             draw_pill +: {
                 color: fab.color_choice_on
                 color_hover: uniform(fab.color_menu_row_hover)
+                radius: fab.radius * 0.8
             }
             draw_text +: { color: fab.color_text }
             draw_text_selected +: { color: fab.color_text_active }
@@ -1543,6 +1763,7 @@ script_mod! {
         pick +: {
             draw_bg +: {
                 color: uniform(fab.color_field)
+                border_radius: uniform(fab.radius)
                 arrow_color: uniform(fab.color_text_muted)
                 arrow_color_hot: uniform(fab.color_text_hover)
                 arrow_color_disabled: uniform(fab.color_text_dim)
@@ -1595,6 +1816,7 @@ script_mod! {
         value +: { pick +: {
             draw_bg +: {
                 color: uniform(fab.color_field)
+                border_radius: uniform(fab.radius)
                 arrow_color: uniform(fab.color_text_muted)
                 arrow_color_hot: uniform(fab.color_text_hover)
                 arrow_color_disabled: uniform(fab.color_text_dim)
@@ -1648,6 +1870,7 @@ script_mod! {
             seg +: {
                 draw_bg +: {
                     color: #x00000000
+                    radius: fab.radius
                     outline_color: uniform(fab.color_group_border)
                     pixel: fn() {
                         let dpi = self.draw_pass.dpi_factor
@@ -1665,6 +1888,7 @@ script_mod! {
                 draw_pill +: {
                     color: fab.color_choice_on
                     color_hover: uniform(fab.color_menu_row_hover)
+                    radius: fab.radius * 0.8
                 }
                 draw_text +: { color: fab.color_text }
                 draw_text_selected +: { color: fab.color_text_active }
@@ -1672,6 +1896,7 @@ script_mod! {
             pick +: {
                 draw_bg +: {
                     color: uniform(fab.color_field)
+                    border_radius: uniform(fab.radius)
                     arrow_color: uniform(fab.color_text_muted)
                     arrow_color_hot: uniform(fab.color_text_hover)
                     arrow_color_disabled: uniform(fab.color_text_dim)
@@ -1753,6 +1978,7 @@ script_mod! {
         muted_color: fab.color_value_unfocused
         draw_bg +: {
             color: uniform(fab.color_field)
+            radius: uniform(fab.radius)
             fill_color: uniform(#xffffff10)
             fill_color_hover: uniform(#xffffff28)
             fill_color_drag: uniform(#xffffff40)
@@ -1788,6 +2014,14 @@ script_mod! {
                 return sdf.result
             }
         }
+        draw_chip +: {
+            pixel: fn() {
+                let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, self.draw_pass.dpi_factor)
+                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, fab.radius)
+                sdf.fill(theme.prop_field_active)
+                return sdf.result
+            }
+        }
     }
     mod.widgets.PropNumberRow = mod.widgets.PropNumberRow{
         label +: { draw_text +: { color: fab.color_text } }
@@ -1796,6 +2030,9 @@ script_mod! {
         }
     }
     mod.widgets.PropTextInput = mod.widgets.PropTextInput{
+        draw_bg +: {
+            border_radius: fab.radius
+        }
         draw_text +: {
             color: fab.color_value_unfocused
             color_hover: fab.color_value_unfocused
@@ -2337,13 +2574,20 @@ pub(crate) fn section_headers<'a>(cx: &mut Cx, event: &Event, sections: impl Int
     heads.sort_by(|a, b| a.1.pos.y.total_cmp(&b.1.pos.y));
     let under = at.and_then(|p| heads.iter().position(|(_, r)| r.contains(p)));
     match (event, under) {
-        // a press starts a drag from this header: the section toggles itself on the press, after
-        // this, so the drag's state is the one it is leaving, turned
+        // a press starts a drag from this header (unless over a header trail button): the section
+        // toggles itself on the press, after this, so the drag's state is the one it is leaving, turned
         (Event::MouseDown(e), Some(h)) if e.handled.get().is_empty() => {
             let (section, _) = &heads[h];
-            let open = !section.as_prop_section().is_open(cx);
-            let uid = section.widget_uid();
-            cx.global::<Headers>().drag = Some(FoldDrag { open, done: vec![uid], last: uid });
+            let hdr = section.as_prop_section().header();
+            let over_action = [ids!(hdr.trail.use_row), ids!(hdr.trail.pop_tip)].into_iter().any(|p| {
+                let w = hdr.widget(cx, p);
+                w.visible() && w.area().is_valid(cx) && w.area().rect(cx).contains(e.abs)
+            });
+            if !over_action {
+                let open = !section.as_prop_section().is_open(cx);
+                let uid = section.widget_uid();
+                cx.global::<Headers>().drag = Some(FoldDrag { open, done: vec![uid], last: uid });
+            }
         }
         // dragged onto a header: it and every header between it and the last one set take the
         // drag's state (the last one may be another panel's: then this one alone)
@@ -2488,39 +2732,360 @@ const SEARCH_OPEN_S: f64 = 0.16;
 /// the app turns a mouse drag's scrolling off everywhere (a drag selects, folds or moves), and
 /// this row turns it back on for the presses that start in it, so a drag that starts on a
 /// button scrolls the row (a click still clicks). The wheel scrolls it as well.
+/// A branch inside a `FabButtonGroup` pairing a parent choice button with a collapsible nested
+/// `sub := FabSubButtonGroup`. Calling [`FabButtonGroupBranch::set_expanded`] toggles `sub`'s
+/// visibility and lights the unified active highlight behind the branch.
+#[derive(Script, ScriptHook, Widget)]
+pub struct FabButtonGroupBranch {
+    #[deref]
+    view: View,
+    #[rust]
+    expanded: bool,
+}
+
+impl FabButtonGroupBranch {
+    pub fn expanded(&self) -> bool {
+        self.expanded
+    }
+
+    pub fn set_expanded(&mut self, cx: &mut Cx, expanded: bool) {
+        let changed = self.expanded != expanded;
+        self.expanded = expanded;
+        self.view.draw_bg.set_dyn_instance(cx, live_id!(expanded), &[if expanded { 1.0 } else { 0.0 }]);
+        self.view.widget(cx, ids!(sub)).set_visible(cx, expanded);
+        if changed {
+            self.view.redraw(cx);
+        }
+    }
+}
+
+impl Widget for FabButtonGroupBranch {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.view.handle_event(cx, event, scope);
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        self.view.draw_bg.set_dyn_instance(cx.cx, live_id!(expanded), &[if self.expanded { 1.0 } else { 0.0 }]);
+        self.view.draw_walk(cx, scope, walk)
+    }
+}
+
+/// Expand or collapse a `FabButtonGroupBranch` widget by reference.
+pub fn set_branch_expanded(cx: &mut Cx, branch: &WidgetRef, expanded: bool) {
+    if let Some(mut b) = branch.borrow_mut::<FabButtonGroupBranch>() {
+        b.set_expanded(cx, expanded);
+    }
+}
+
+/// Horizontal anchor for one floating toolbar segment so left and right pills track dock
+/// resize/maximize animations smoothly without trailing frames.
+#[derive(Clone, Copy, Debug)]
+enum PillAnchor {
+    Left(f64, f64),
+    Right(f64, f64),
+    Full,
+}
+
+impl PillAnchor {
+    fn approx_eq(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Full, Self::Full) => true,
+            (Self::Left(a, b), Self::Left(c, d)) | (Self::Right(a, b), Self::Right(c, d)) => {
+                (a - c).abs() <= 0.5 && (b - d).abs() <= 0.5
+            }
+            _ => false,
+        }
+    }
+
+    fn rect(self, bar: Rect) -> Rect {
+        let right = bar.pos.x + bar.size.x;
+        let (x0, x1) = match self {
+            Self::Left(a, b) => (bar.pos.x + a, bar.pos.x + b),
+            Self::Right(far, near) => (right - far, right - near),
+            Self::Full => (bar.pos.x, right),
+        };
+        let x0 = x0.clamp(bar.pos.x, right);
+        let x1 = x1.clamp(x0, right);
+        Rect { pos: dvec2(x0, bar.pos.y), size: dvec2(x1 - x0, bar.size.y) }
+    }
+}
+
+fn is_empty_toolbar_spacer(id: LiveId, view: &View) -> bool {
+    !view.show_bg
+        && view.children.is_empty()
+        && matches!(view.walk.width, Size::Fill { .. })
+        && id != live_id!(tab_strip)
+}
+
+fn is_transparent_toolbar_wrapper(view: &View) -> bool {
+    !view.show_bg
+        && !view.children.is_empty()
+        && matches!(view.walk.width, Size::Fill { .. })
+        && matches!(view.layout.flow, Flow::Right { .. })
+}
+
+fn collect_toolbar_spans(
+    cx: &Cx,
+    children: &[(LiveId, WidgetRef)],
+    skip_rule: bool,
+    out: &mut Vec<(f64, f64)>,
+) {
+    for (id, child) in children {
+        if skip_rule && *id == live_id!(rule) {
+            continue;
+        }
+        if !child.visible() {
+            continue;
+        }
+        if let Some(tip) = child.borrow::<makepad_widgets_core::tip::Tip>() {
+            let mut inner: Vec<(LiveId, WidgetRef)> = Vec::new();
+            tip.children(&mut |cid, w| inner.push((cid, w)));
+            if !inner.is_empty() {
+                collect_toolbar_spans(cx, &inner, false, out);
+                continue;
+            }
+        }
+        if let Some(view) = child.borrow::<View>() {
+            if is_empty_toolbar_spacer(*id, &view) {
+                continue;
+            }
+            if is_transparent_toolbar_wrapper(&view) {
+                collect_toolbar_spans(cx, &view.children, false, out);
+                continue;
+            }
+        }
+        let area = child.area();
+        if area.is_valid(cx) {
+            let r = area.rect(cx);
+            if r.size.x > 0.5 && r.size.y > 0.5 {
+                out.push((r.pos.x, r.pos.x + r.size.x));
+            }
+        }
+    }
+}
+
 #[derive(Script, ScriptHook, Widget)]
 pub struct FabToolScroll {
     #[deref]
     view: View,
-    /// Its side padding covered with the editor ground, drawn over what scrolled under it.
+    /// Its side padding covered with the pill ground while horizontally scrolling.
     #[live]
     mask: bool,
+    /// Draw individual floating pills around contiguous control groups, leaving empty gaps open.
+    #[live]
+    segmented: bool,
+    #[live]
+    draw_pill: DrawQuad,
     #[live]
     draw_mask: DrawQuad,
+    #[rust]
+    pills: Vec<PillAnchor>,
+    #[rust]
+    pill_areas: Vec<Area>,
+    #[rust]
+    overflowing: bool,
+}
+
+impl FabToolScroll {
+    /// True when this toolbar renders floating segmented pills.
+    pub fn is_segmented(&self) -> bool {
+        self.segmented
+    }
+
+    /// Current screen-space rectangles of the floating toolbar pills.
+    pub fn pill_rects(&self, cx: &Cx) -> Vec<Rect> {
+        let bar = self.view.area().rect(cx);
+        if bar.size.x <= 0.0 || bar.size.y <= 0.0 {
+            return Vec::new();
+        }
+        if !self.segmented {
+            return vec![bar];
+        }
+        self.pills
+            .iter()
+            .map(|p| p.rect(bar))
+            .filter(|r| r.size.x > 1.0)
+            .collect()
+    }
+
+    /// True when `at` falls inside any visible floating pill of this toolbar.
+    pub fn contains_pill(&self, cx: &Cx, at: DVec2) -> bool {
+        if !self.view.visible {
+            return false;
+        }
+        if !self.segmented || self.overflowing {
+            return self.view.area().clipped_rect(cx).contains(at);
+        }
+        if !self.pill_areas.is_empty() {
+            return self.pill_areas.iter().any(|a| a.clipped_rect(cx).contains(at));
+        }
+        self.pill_rects(cx).into_iter().any(|r| r.contains(at))
+    }
+
+    fn compute_pills(&mut self, cx: &mut Cx, rect: Rect, overflowing: bool) -> (Vec<PillAnchor>, bool) {
+        let pad = self.view.layout.padding;
+        let pill_pad = pad.right.max(crate::ui::area_notch::TOOLBAR_END);
+        let right = rect.pos.x + rect.size.x;
+        let mut spans = Vec::new();
+        collect_toolbar_spans(cx, &self.view.children, true, &mut spans);
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        // Merge pills when their padded edges come within `MERGE_GAP` of each other so adjacent
+        // controls in a group stay together and separate pills merge smoothly on narrow panes.
+        const MERGE_GAP: f64 = 12.0;
+        let slot_end = rect.pos.x + pad.left;
+        let has_left_control = spans
+            .first()
+            .is_some_and(|&(x0, _)| x0 - pill_pad <= slot_end + MERGE_GAP + 14.0);
+        let show_rule = has_left_control || overflowing;
+        let mut rule_changed = false;
+        if let Some((_, rule)) = self.view.children.iter().find(|(id, _)| *id == live_id!(rule)) {
+            if rule.visible() != show_rule {
+                rule.set_visible(cx, show_rule);
+                rule_changed = true;
+            }
+        }
+
+        if overflowing {
+            return (vec![PillAnchor::Full], rule_changed);
+        }
+
+        let mut merged: Vec<(f64, f64)> = Vec::new();
+        if pad.left > 0.5 {
+            merged.push((rect.pos.x, slot_end.min(right)));
+        }
+        for (cx0, cx1) in spans {
+            let p0 = (cx0 - pill_pad).max(rect.pos.x);
+            let p1 = (cx1 + pill_pad).min(right);
+            if p1 <= p0 + 0.5 {
+                continue;
+            }
+            // Account for the `rule` width (1px + 2 * 6px spacing) between the chip slot and first item.
+            let join_gap = if merged.len() == 1 && merged[0].1 <= slot_end + 0.5 && show_rule {
+                MERGE_GAP + 14.0
+            } else {
+                MERGE_GAP
+            };
+            if let Some(last) = merged.last_mut() {
+                if p0 <= last.1 + join_gap {
+                    last.1 = last.1.max(p1);
+                    continue;
+                }
+            }
+            merged.push((p0, p1));
+        }
+
+        let anchors = merged
+            .into_iter()
+            .map(|(mut x0, mut x1)| {
+                if x0 <= rect.pos.x + 2.0 {
+                    x0 = rect.pos.x;
+                }
+                if x1 >= right - 2.0 {
+                    x1 = right;
+                }
+                if x0 <= rect.pos.x + 0.5 && x1 >= right - 0.5 {
+                    PillAnchor::Full
+                } else if (right - x1) <= 2.0 && (x0 - rect.pos.x) > 4.0 {
+                    PillAnchor::Right(right - x0, right - x1)
+                } else {
+                    PillAnchor::Left(x0 - rect.pos.x, x1 - rect.pos.x)
+                }
+            })
+            .collect();
+        (anchors, rule_changed)
+    }
 }
 
 impl Widget for FabToolScroll {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        let ours = matches!(event, Event::MouseDown(e) if self.view.area().clipped_rect(cx).contains(e.abs));
-        if ours {
+        if !self.view.visible {
+            self.view.handle_event(cx, event, scope);
+            return;
+        }
+        let drag_scroll = matches!(
+            event,
+            Event::MouseDown(e) if (!self.segmented || self.overflowing) && self.contains_pill(cx, e.abs)
+        );
+        if drag_scroll {
             cx.set_mouse_drag_scrolling(true);
         }
-        self.view.handle_event(cx, event, scope);
-        if ours {
+        let skip_gap_scroll = self.segmented
+            && !self.overflowing
+            && matches!(event, Event::Scroll(e) if !self.contains_pill(cx, e.abs));
+        if !skip_gap_scroll {
+            self.view.handle_event(cx, event, scope);
+        }
+        if drag_scroll {
             cx.set_mouse_drag_scrolling(false);
+        }
+        // Absorb hover/clicks strictly over each floating pill's background so padding inside a
+        // pill never leaks clicks through to the 3D scene while the empty gap stays pass-through.
+        if self.segmented {
+            for &area in &self.pill_areas {
+                match event.hits(cx, area) {
+                    Hit::FingerHoverIn(_) | Hit::FingerHoverOver(_) | Hit::FingerDown(_) => {
+                        cx.set_cursor(MouseCursor::Default);
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        if !self.view.visible {
+            self.pill_areas.clear();
+            return DrawStep::done();
+        }
+        self.pill_areas.clear();
+        if self.segmented && !self.pills.is_empty() {
+            let peek = cx.peek_walk_turtle(walk);
+            if peek.size.x > 1.0 && peek.size.y > 1.0 {
+                for &anchor in &self.pills {
+                    let r = anchor.rect(peek);
+                    if r.size.x > 1.0 {
+                        self.draw_pill.draw_vars.area = Area::Empty;
+                        self.draw_pill.draw_abs(cx, r);
+                        self.pill_areas.push(self.draw_pill.area());
+                    }
+                }
+            }
+        }
         while self.view.draw_walk(cx, scope, walk).is_step() {}
-        if self.mask {
-            let rect = self.view.area().rect(cx);
+        let rect = self.view.area().rect(cx);
+        let overflowing = self
+            .view
+            .scroll_extent()
+            .is_some_and(|e| e.max().x > 1.0 || e.pos.x > 0.5);
+        if self.segmented && rect.size.x > 1.0 && rect.size.y > 1.0 {
+            let (new_pills, rule_changed) = self.compute_pills(cx.cx, rect, overflowing);
+            let pills_changed = new_pills.len() != self.pills.len()
+                || new_pills
+                    .iter()
+                    .zip(self.pills.iter())
+                    .any(|(a, b)| !a.approx_eq(*b));
+            if pills_changed || rule_changed || self.overflowing != overflowing {
+                self.pills = new_pills;
+                self.overflowing = overflowing;
+                self.view.redraw(cx);
+            }
+        } else {
+            self.overflowing = overflowing;
+        }
+        if self.mask && (!self.segmented || self.overflowing) {
             let pad = self.view.layout.padding;
-            // (above the foot line, which stays)
-            let h = (rect.size.y - 1.0).max(0.0);
+            let h = rect.size.y.max(0.0);
             self.draw_mask.new_draw_call(cx);
-            for (x, w) in [(rect.pos.x, pad.left), (rect.pos.x + rect.size.x - pad.right, pad.right)] {
+            for (x, w, off_x) in [
+                (rect.pos.x, pad.left, 0.0),
+                (rect.pos.x + rect.size.x - pad.right, pad.right, (rect.size.x - pad.right).max(0.0)),
+            ] {
                 if w > 0.0 {
+                    if self.segmented {
+                        self.draw_mask.set_dyn_instance(cx.cx, live_id!(bar_offset_x), &[off_x as f32]);
+                        self.draw_mask.set_dyn_instance(cx.cx, live_id!(bar_width), &[rect.size.x as f32]);
+                    }
                     self.draw_mask.draw_abs(cx, Rect { pos: dvec2(x, rect.pos.y), size: dvec2(w, h) });
                 }
             }
@@ -2578,6 +3143,47 @@ impl FabSearch {
             input.set_key_focus(cx);
         }
         self.view.redraw(cx);
+    }
+
+    /// Opens the search field, gives it keyboard focus, and selects any existing query so the user
+    /// can immediately type or replace the filter (triggered by Cmd/Ctrl+F on a focused tab).
+    pub fn focus_search(&mut self, cx: &mut Cx) {
+        self.open_search(cx);
+        let input = self.input(cx);
+        if input.area().is_valid(cx) && !input.text().is_empty() {
+            if let Some(mut field) = input.borrow_mut() {
+                field.select_all(cx);
+            }
+        }
+    }
+
+    /// Whether a typed filter is currently waiting for its field to finish taking focus.
+    pub(crate) fn is_taking_focus(&self, cx: &Cx) -> bool {
+        let input = self.input(cx);
+        self.focus_on_draw || (input.area().is_valid(cx) && cx.keyboard.next_key_focus() == input.area())
+    }
+
+    /// Opens the search field, puts `text` into it (appending if focus is still settling from a
+    /// preceding character, otherwise starting a fresh query), places the caret at the end, and
+    /// notifies listeners.
+    pub fn type_into(&mut self, cx: &mut Cx, text: &str) {
+        let input = self.input(cx);
+        let next = if self.is_taking_focus(cx) {
+            format!("{}{text}", input.text())
+        } else {
+            text.to_owned()
+        };
+        self.open_search(cx);
+        input.set_text(cx, &next);
+        input.set_cursor(
+            cx,
+            makepad_widgets_core::makepad_draw::text::selection::Cursor {
+                index: next.len(),
+                prefer_next_row: false,
+            },
+            false,
+        );
+        cx.widget_action(input.widget_uid(), TextInputAction::Changed(next));
     }
 
     fn go(&mut self, cx: &mut Cx, to: f64) {
@@ -2657,6 +3263,9 @@ impl Widget for FabSearch {
             if input.escaped(actions) {
                 input.set_text(cx, "");
                 cx.widget_action(input.widget_uid(), TextInputAction::Changed(String::new()));
+                if cx.has_key_focus(input.area()) {
+                    cx.set_key_focus(Area::Empty);
+                }
                 self.go(cx, 0.0);
             } else if input.key_focus_lost(actions) && input.text().trim().is_empty() {
                 self.go(cx, 0.0);
@@ -2707,6 +3316,15 @@ impl Widget for FabSearch {
         if self.focus_on_draw && !step.is_step() {
             self.focus_on_draw = false;
             if self.to > 0.5 {
+                let len = input.text().len();
+                input.set_cursor(
+                    cx,
+                    makepad_widgets_core::makepad_draw::text::selection::Cursor {
+                        index: len,
+                        prefer_next_row: false,
+                    },
+                    false,
+                );
                 input.set_key_focus(cx);
             }
         }
@@ -2770,4 +3388,120 @@ fn fab_search_closed_is_named_button_and_press_opens_text_field() {
         field.icon(&cx, ids!(row.glyph_slot.glyph)).borrow().unwrap().semantics(&cx, &mut node);
         assert_eq!(node.role, Role::Image);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fab_inputs_use_fab_control_corner_radius() {
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    let (fab_r, radii) = cx.with_vm(|vm| {
+        makepad_widgets_core::script_mod_with(vm, WindowFamilies::default(), &[makepad_widgets_fab::fab_mod]);
+        crate::theme::script_mod(vm);
+        crate::ui::script_mod_kit(vm);
+        let fab_r = vm.eval(script! { mod.fab.radius }).as_f64().unwrap();
+        let names_and_vals = [
+            ("ValueInput", vm.eval(script! { mod.widgets.ValueInput.draw_bg.radius })),
+            ("FabInput", vm.eval(script! { mod.widgets.FabInput.draw_bg.border_radius })),
+            ("FabSearch", vm.eval(script! { mod.widgets.FabSearch.row.input.draw_bg.border_radius })),
+            ("PropTextInput", vm.eval(script! { mod.widgets.PropTextInput.draw_bg.border_radius })),
+            ("PropDropDown", vm.eval(script! { mod.widgets.PropDropDown.draw_bg.border_radius })),
+            ("PropChoice.pick", vm.eval(script! { mod.widgets.PropChoice.pick.draw_bg.border_radius })),
+            ("PropChoice.seg", vm.eval(script! { mod.widgets.PropChoice.seg.draw_bg.radius })),
+            ("PropDropDownRow", vm.eval(script! { mod.widgets.PropDropDownRow.value.pick.draw_bg.border_radius })),
+            ("PropSegmented", vm.eval(script! { mod.widgets.PropSegmented.draw_bg.radius })),
+            ("PropSegmentedRow.pick", vm.eval(script! { mod.widgets.PropSegmentedRow.value.choice.pick.draw_bg.border_radius })),
+            ("PropSegmentedRow.seg", vm.eval(script! { mod.widgets.PropSegmentedRow.value.choice.seg.draw_bg.radius })),
+            ("FabCheckBox", vm.eval(script! { mod.widgets.FabCheckBox.draw_bg.border_radius })),
+            ("PropCheckBox", vm.eval(script! { mod.widgets.PropCheckBox.draw_bg.border_radius })),
+            ("FabActionButton", vm.eval(script! { mod.widgets.FabActionButton.draw_bg.border_radius })),
+        ];
+        let mut out = Vec::new();
+        for (name, v) in names_and_vals {
+            let r = v.as_f64().or_else(|| {
+                let obj = v.as_object()?;
+                vm.bx.heap.proto(obj).as_f64()
+            });
+            out.push((name, r, format!("{v:?}")));
+        }
+        // Instantiate ValueInput to confirm its shader + script properties apply cleanly.
+        let vi = vm.eval(script! { mod.widgets.ValueInput{label: "Height"} });
+        let vi_ref = WidgetRef::script_from_value(vm, vi);
+        assert!(!vi_ref.is_empty());
+        (fab_r, out)
+    });
+    assert!(fab_r > 2.0, "expected fab.radius (~2.5), got {fab_r}");
+    for (name, val, raw) in radii {
+        let r = val.unwrap_or_else(|| panic!("{name} corner radius did not resolve to f64 (raw: {raw})"));
+        assert!((r - fab_r).abs() < 1e-6, "{name} corner radius {r} != fab.radius {fab_r}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mode_tabs_use_blue_pill_and_sub_options_use_blue_label_without_pill() {
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.with_vm(|vm| {
+        makepad_widgets_core::script_mod_with(vm, WindowFamilies::default(), &[makepad_widgets_fab::fab_mod]);
+        crate::theme::script_mod(vm);
+        crate::ui::script_mod_kit(vm);
+        let unwrap_vec4 = |vm: &mut ScriptVm, v: ScriptValue| -> Vec4f {
+            let v = if let Some(obj) = v.as_object() {
+                let p = vm.bx.heap.proto(obj);
+                if p.is_nil() { v } else { p }
+            } else {
+                v
+            };
+            Vec4f::script_from_value(vm, v)
+        };
+        let close = |a: Vec4f, b: Vec4f| {
+            (a.x - b.x).abs() < 1e-4
+                && (a.y - b.y).abs() < 1e-4
+                && (a.z - b.z).abs() < 1e-4
+                && (a.w - b.w).abs() < 1e-4
+        };
+        let blue_v = vm.eval(script! { mod.fab.color_button_active });
+        let on_accent_v = vm.eval(script! { mod.fab.color_text_on_accent });
+        let blue = unwrap_vec4(vm, blue_v);
+        let on_accent = unwrap_vec4(vm, on_accent_v);
+        assert!(blue.w > 0.9 && blue.z > blue.x, "accent color should be opaque blue: {blue:?}");
+
+        for (name, bg_v, txt_v) in [
+            (
+                "FabModeTab",
+                vm.eval(script! { mod.widgets.FabModeTab.draw_bg.color_active }),
+                vm.eval(script! { mod.widgets.FabModeTab.draw_text.color_active }),
+            ),
+            (
+                "FabBranchTab",
+                vm.eval(script! { mod.widgets.FabBranchTab.draw_bg.color_active }),
+                vm.eval(script! { mod.widgets.FabBranchTab.draw_text.color_active }),
+            ),
+        ] {
+            let bg = unwrap_vec4(vm, bg_v);
+            let txt = unwrap_vec4(vm, txt_v);
+            assert!(close(bg, blue), "{name} active bg should be blue pill: {bg:?} vs {blue:?}");
+            assert!(close(txt, on_accent), "{name} active text should use on_accent ink: {txt:?}");
+        }
+
+        for (name, bg_v, txt_v) in [
+            (
+                "FabSubSegmentTab",
+                vm.eval(script! { mod.widgets.FabSubSegmentTab.draw_bg.color_active }),
+                vm.eval(script! { mod.widgets.FabSubSegmentTab.draw_text.color_active }),
+            ),
+            (
+                "FabSubIconTab",
+                vm.eval(script! { mod.widgets.FabSubIconTab.draw_bg.color_active }),
+                vm.eval(script! { mod.widgets.FabSubIconTab.draw_text.color_active }),
+            ),
+        ] {
+            let bg = unwrap_vec4(vm, bg_v);
+            let txt = unwrap_vec4(vm, txt_v);
+            assert!(bg.w.abs() < 1e-5, "{name} active bg must be transparent (no pill): {bg:?}");
+            assert!(close(txt, blue), "{name} active text should be blue: {txt:?} vs {blue:?}");
+        }
+        let icon_v = vm.eval(script! { mod.widgets.FabSubIconTab.draw_icon.color_active });
+        let icon = unwrap_vec4(vm, icon_v);
+        assert!(close(icon, blue), "FabSubIconTab active icon should be blue: {icon:?} vs {blue:?}");
+    });
 }

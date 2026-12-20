@@ -25,7 +25,7 @@ mod workspace_row;
 mod parts_tab;
 use makepad_script::syntax::{self, Node};
 use makepad_strict_json::Value;
-use makepad_test::{makepad_test, KeyCode, Role, Selector, TestApp};
+use makepad_test::{makepad_test, KeyCode, KeyModifiers, Role, Selector, TestApp};
 use makepad_zune_png::makepad_zune_core::bytestream::ZCursor;
 use makepad_zune_png::PngDecoder;
 use std::time::{Duration, Instant};

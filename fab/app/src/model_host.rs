@@ -4510,7 +4510,8 @@ impl Drop for ModelHost {
 }
 
 impl ModelHost {
-    /// Remote/test sessions leave the user's crash copy alone.
+    /// Start a test host with the print-mode default.
+    #[cfg(test)]
     pub fn start_in(cx: &Cx, persist: bool, dirs: &crate::dirs::FabDirs) -> ModelHost {
         Self::start_in_mode(cx, persist, dirs, true)
     }

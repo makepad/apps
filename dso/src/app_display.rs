@@ -919,23 +919,8 @@ fn settings_reuses_the_first_control_texture_across_plot_and_preview_redraws() {
     app.tick_settings_modal(&mut cx, true);
     // The test host has no window. Give its sheet the stock 1x dimensions.
     app.panel.view(&cx, ids!(settings_sheet)).set_walk(&mut cx, Walk::fixed(892., 556.));
-    let size = dvec2(1024., 600.);
-    let pass = DrawPass::new(&mut cx);
-    let mut list = DrawList2d::new(&mut cx);
-    pass.set_size(&mut cx, size);
-    let mut frame = |cx: &mut Cx, app: &App| {
-        let event = std::mem::take(&mut cx.new_draw_event);
-        let mut draw = CxDraw::new(cx, &event);
-        let mut cx = Cx2d::new(&mut draw);
-        cx.begin_pass(&pass, Some(1.));
-        list.begin_always(&mut cx);
-        cx.begin_root_turtle(size, Layout::flow_overlay());
-        app.panel.draw_walk_all(&mut cx, &mut Scope::empty(), Walk::fill());
-        cx.end_pass_sized_turtle();
-        list.end(&mut cx);
-        cx.end_pass(&pass);
-    };
-    frame(&mut cx, &app);
+    let mut frame = panels::test_frame(&mut cx);
+    frame(&mut cx, &app.panel);
     let (cache, recorded) = controls.borrow().unwrap().texture_cache_ids().unwrap();
     let first = cx.draw_lists[recorded].redraw_id;
     let rect = Rect { pos: dvec2(66., 22.), size: dvec2(892., 556.) };
@@ -948,7 +933,7 @@ fn settings_reuses_the_first_control_texture_across_plot_and_preview_redraws() {
     app.tick_settings_modal(&mut cx, true);
     app.panel.widget(&cx, ids!(plot)).redraw(&mut cx);
     app.preview_layer.redraw(&mut cx);
-    frame(&mut cx, &app);
+    frame(&mut cx, &app.panel);
     assert_eq!(cx.draw_lists[recorded].redraw_id, first);
     assert!(!cx.passes[cache].paint_dirty);
     assert_eq!(cx.get_pass_rect(cache, 1.), Some(rect));
@@ -957,7 +942,7 @@ fn settings_reuses_the_first_control_texture_across_plot_and_preview_redraws() {
     app.tick_settings_modal(&mut cx, true);
     assert!(!cx.new_draw_event.will_redraw());
     assert!(sync_label(&mut cx, &app.panel, ids!(time_div), |_| "1 ms"));
-    frame(&mut cx, &app);
+    frame(&mut cx, &app.panel);
     assert_ne!(cx.draw_lists[recorded].redraw_id, first);
     assert!(cx.passes[cache].paint_dirty);
 }

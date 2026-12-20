@@ -782,6 +782,9 @@ impl AppMain for App {
                 return;
             }
         }
+        if matches!(event, Event::Startup) && (cfg!(makepad_os) || std::env::var("MAKEPAD_DSO_BOOT_PREWARM").as_deref() == Ok("1")) {
+            self.prewarm_boot_settings(cx);
+        }
         #[cfg(all(target_os="linux", target_arch="aarch64", not(makepad_os)))]
         if matches!(event, Event::Draw(_)) {
             let safe = cx.get_global_ref::<Instrument>().is_some_and(|s| s.focus && s.screen_sync_enabled
@@ -795,6 +798,7 @@ impl AppMain for App {
             self.load_visible_panels(cx);
         }
         self.ui.handle_event(cx, event, &mut Scope::empty());
+        if let Event::Draw(draw) = event { self.finish_boot_prewarm(cx, draw); }
         control::handle_event(cx);
     }
 }

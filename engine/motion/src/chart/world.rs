@@ -1,6 +1,6 @@
 //! Continent outlines for `@map`: equirectangular, longitude -180..180
 //! across 0..1000 and latitude 90..-90 down 0..500 (from Makepad's
-//! storybook world map, `apps/storybook/resources/world_map.svg`).
+//! storybook world map, `apps/apps/storybook/resources/world_map.svg`).
 
 pub(crate) const WIDTH: f64 = 1000.0;
 pub(crate) const HEIGHT: f64 = 500.0;

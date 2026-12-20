@@ -9,7 +9,7 @@
 # arrives with the crates under `stage/libs/` and `story/` ahead of Makepad Story itself.
 #
 # This repository has no workspace of its own. It is cloned into a Makepad checkout at
-# `apps/<dir>`, and its crates join Makepad's workspace, so Makepad's crates compile once for them
+# `apps/apps`, and its crates join Makepad's workspace, so Makepad's crates compile once for them
 # and for every other app, into Makepad's `target/`, with its profiles and patches. Makepad's root
 # lists `apps/*/src/..`, every app directory with a `src/`, so this package is a member when the
 # repository is there; its dependencies below make the crates it names members too, because a
@@ -24,6 +24,8 @@ edition = "2021"
 license = "MIT"
 publish = false
 
+# A binary-only package has no library to link. Mark its path optional so
+# Cargo includes the member without resolving it as a library in metadata.
 [target.'cfg(any())'.dependencies]
 # The oscilloscope app for MakepadOS on the Rigol DHO800/DHO900 (its boot image is `dso_os/`, a
 # workspace of its own).
@@ -36,7 +38,7 @@ makepad-ink-shapes    = { path = "libs/ink_shapes" }
 makepad-splash-syntax = { path = "libs/splash_syntax" }
 makepad-model-script  = { path = "engine/model_script" }
 fab-ai                = { path = "fab/ai" }
-makepad-fab           = { path = "fab/app" }
+makepad-fab           = { path = "fab/app", optional = true }
 fab-arm-lab           = { path = "fab/arm_lab" }
 fab-arms              = { path = "fab/arms" }
 fab-calibrate         = { path = "fab/calibrate" }
@@ -80,14 +82,14 @@ fab-elec-route        = { path = "fab/elec/route" }
 fab-elec-sim          = { path = "fab/elec/sim" }
 fab-elec-simhost      = { path = "fab/elec/simhost" }
 fab-elec-simjit       = { path = "fab/elec/simjit" }
-fab-elec-benchview    = { path = "fab/elec/tools/benchview" }
-fab-elec-boardbench   = { path = "fab/elec/tools/boardbench" }
-fab-elec-canvasbar    = { path = "fab/elec/tools/canvasbar" }
-fab-elec-kicadread    = { path = "fab/elec/tools/kicadread" }
-fab-elec-partimport   = { path = "fab/elec/tools/partimport" }
-fab-elec-proofbar     = { path = "fab/elec/tools/proofbar" }
-fab-elec-sheetview    = { path = "fab/elec/tools/sheetview" }
-fab-elec-tour         = { path = "fab/elec/tools/tour" }
+fab-elec-benchview    = { path = "fab/elec/tools/benchview", optional = true }
+fab-elec-boardbench   = { path = "fab/elec/tools/boardbench", optional = true }
+fab-elec-canvasbar    = { path = "fab/elec/tools/canvasbar", optional = true }
+fab-elec-kicadread    = { path = "fab/elec/tools/kicadread", optional = true }
+fab-elec-partimport   = { path = "fab/elec/tools/partimport", optional = true }
+fab-elec-proofbar     = { path = "fab/elec/tools/proofbar", optional = true }
+fab-elec-sheetview    = { path = "fab/elec/tools/sheetview", optional = true }
+fab-elec-tour         = { path = "fab/elec/tools/tour", optional = true }
 fab-elec-view         = { path = "fab/elec/view" }
 fab-force             = { path = "fab/force" }
 makepad-fab-gcode     = { path = "fab/gcode" }
@@ -104,7 +106,7 @@ makepad-csg-brep-ops  = { path = "fab/brep/upstream/ops" }
 makepad-csg-brep-step = { path = "fab/brep/upstream/step" }
 makepad-csg-brep-import = { path = "fab/brep/upstream/import" }
 makepad-csg-brep-model = { path = "fab/brep/model" }
-makepad-uv-unwrap-corpus = { path = "fab/tools/uv_unwrap_corpus" }
+makepad-uv-unwrap-corpus = { path = "fab/tools/uv_unwrap_corpus", optional = true }
 # Stand-ins for thiserror, serde and spade, under those names, so the synced kernel compiles unchanged.
 makepad-solidsync-thiserror = { path = "fab/brep/sync/shims/thiserror" }
 makepad-solidsync-serde = { path = "fab/brep/sync/shims/serde" }
@@ -130,7 +132,7 @@ makepad-fab-slice     = { path = "fab/slice" }
 makepad-fab-slicer    = { path = "fab/slicer" }
 makepad-fab-toolpath  = { path = "fab/toolpath" }
 makepad-app-shell     = { path = "libs/app_shell" }
-makepad-app-synth     = { path = "synth" }
+makepad-app-synth     = { path = "synth", optional = true }
 makepad-explore-kit   = { path = "libs/explore_kit" }
 makepad-studio-api    = { path = "libs/studio_api" }
 
@@ -191,10 +193,10 @@ makepad-web-trace     = { path = "tools/wasm-export/trace" }
 # Makepad Story: CUT and DECK.
 makepad-story         = { path = "story/app" }
 # The player: a finished film played natively and in the browser.
-makepad-story-player  = { path = "story/apps/player" }
+makepad-story-player  = { path = "story/apps/player", optional = true }
 # One Stage document (a cut, a deck, a Motion document) played full-window by
 # Stage's engines, with a deterministic mode a tracer drives.
-makepad-story-doc-player = { path = "story/apps/doc-player" }
+makepad-story-doc-player = { path = "story/apps/doc-player", optional = true }
 # The AI control API tools every product window has.
 makepad-product-tools = { path = "libs/product_tools" }
 makepad-story-cut     = { path = "story/libs/cut" }
@@ -222,3 +224,44 @@ makepad-story-player-bundle = { path = "story/tools/player_bundle" }
 # Web export, `makepad-film-build`), and the pack its wasm carries.
 makepad-story-film-pack = { path = "story/libs/film_pack" }
 makepad-story-web-export = { path = "story/libs/web_export" }
+
+# Standalone apps and the Code agent and CLI.
+makepad-app-agent-vm        = { path = "agent_vm" }
+makepad-app-aires           = { path = "aires", optional = true }
+makepad-app-amp             = { path = "amp", optional = true }
+makepad-app-calculator      = { path = "calculator" }
+makepad-app-calendar        = { path = "calendar" }
+makepad-app-camera          = { path = "camera" }
+makepad-app-clock           = { path = "clock" }
+makepad-app-code            = { path = "code", optional = true }
+makepad-code-agent          = { path = "code/agent" }
+makepad-code                = { path = "code/cli", optional = true }
+makepad-app-deskhost        = { path = "deskhost", optional = true }
+makepad-app-desklink        = { path = "desklink", optional = true }
+makepad-app-fabric          = { path = "fabric", optional = true }
+makepad-app-files           = { path = "files" }
+makepad-app-finance         = { path = "finance" }
+makepad-app-flow            = { path = "flow" }
+makepad-app-image           = { path = "image" }
+makepad-app-looper          = { path = "looper" }
+makepad-app-mail            = { path = "mail" }
+makepad-app-mixer           = { path = "mixer" }
+makepad-app-msh             = { path = "msh" }
+makepad-app-notes           = { path = "notes" }
+makepad-app-party           = { path = "party" }
+makepad-app-pdf             = { path = "pdf" }
+makepad-app-photos          = { path = "photos" }
+makepad-app-reminders       = { path = "reminders" }
+makepad-app-robot           = { path = "robot", optional = true }
+makepad-app-route           = { path = "route" }
+makepad-app-score           = { path = "score", optional = true }
+makepad-app-sheets          = { path = "sheets" }
+makepad-app-storybook       = { path = "storybook" }
+makepad-app-task            = { path = "task", optional = true }
+makepad-app-terminal        = { path = "terminal" }
+makepad-app-translator      = { path = "translator", optional = true }
+makepad-app-video           = { path = "video" }
+makepad-app-weather         = { path = "weather" }
+makepad-app-wm-all          = { path = "wm-all", optional = true }
+makepad-app-write           = { path = "write" }
+makepad-app-xr-bridge       = { path = "xr_bridge", optional = true }

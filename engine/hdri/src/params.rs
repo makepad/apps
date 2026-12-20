@@ -85,7 +85,7 @@ pub const MODIFIER_KIND_NAMES: &[&str] = &[
     "none", "softbox", "strip", "octabox", "umbrella", "silver_umbrella", "beauty_dish", "ring_light", "fresnel", "bulb", "led_panel", "gradient", "street_lamp", "window", "reflector", "fluorescent", "candle",
 ];
 /// Accepted values of `WeatherParams::kind`; the first is the fallback. The
-/// kinds follow apps/weather's SkyKind classes (clear, overcast, rain, snow,
+/// kinds follow apps/apps/weather's SkyKind classes (clear, overcast, rain, snow,
 /// fog, thunder as "storm"), plus "hazy".
 pub const WEATHER_KIND_NAMES: &[&str] = &["clear", "hazy", "overcast", "fog", "rain", "storm", "snow"];
 /// Accepted values of `GoboParams::kind`; the first is the fallback.

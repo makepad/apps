@@ -1,4 +1,4 @@
-//! The text and pointer calls against `apps/notes` (registry id `notes`):
+//! The text and pointer calls against `apps/apps/notes` (registry id `notes`):
 //! type (with a Return), key, scroll, drag, two separate clicks on one
 //! spot. Its state lives in the run's own scratch `MAKEPAD_HOME`, so the
 //! user's notes are never touched. One test function (one app at a time).

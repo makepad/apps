@@ -1,0 +1,48 @@
+# msh — the Splash shell of the Makepad desktop: standalone window, and a
+# module (src/module.rs) the window manager seats in-process.
+
+[package]
+name = "makepad-app-msh"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+default-run = "makepad-app-msh"
+
+[[bin]]
+name = "makepad-app-msh"
+path = "src/main.rs"
+required-features = ["standalone"]
+
+[lib]
+name = "makepad_app_msh"
+path = "src/lib.rs"
+
+[features]
+default = ["tweaker", "standalone"]
+# The design overlay (Shift+F10 with the dev overlays on). On for development
+# builds; the Runner's releases build without it (--no-default-features).
+tweaker = ["dep:makepad-widgets-tweaker", "makepad-widgets/data", "makepad-widgets/dock", "makepad-widgets/fab"]
+# The standalone window. A host that links the MODULE leaves this off.
+standalone = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }
+
+[dependencies]
+makepad-widgets = { path = "../../../widgets", default-features = false, features = ["data"] }
+makepad-widgets-tweaker = { path = "../../../widgets/families/tweaker", optional = true }
+makepad-file-preview = { path = "../../../libs/file_preview" }
+makepad-wm-api = { path = "../../../libs/wm_api" }
+makepad-app-module = { path = "../../../libs/app_module" }
+makepad-ai-services = { path = "../../../libs/ai/services" }
+makepad-msh-core = { path = "../../../libs/msh_core" }
+makepad-msh-splash = { path = "../../../libs/msh_splash" }
+makepad-image-decode = { path = "../../../libs/image_decode" }
+# The Linux VM splice: its host session, its terminal and, for the shell's
+# filesystem wrapper, the Trash types its provider trait names.
+makepad-agent-vm = { path = "../../../libs/agent_vm" }
+makepad-terminal-core = { path = "../../../libs/terminal_core" }
+makepad-file-trash = { path = "../../../libs/file_trash" }
+makepad-micro-serde = { path = "../../../libs/micro_serde" }
+# `mpfs` and `snap`: MakepadOS volumes opened from any host, with its std accessor.
+makepad-os-fs-mpfs = { path = "../../../os/drivers/fs/fs_mpfs", features = ["cli"] }

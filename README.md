@@ -1,6 +1,7 @@
 # Makepad apps
 
-Open-source apps built on [Makepad](https://github.com/makepad/makepad), under the MIT License.
+Open-source apps built on [Makepad](https://github.com/makepad/makepad), including Code, Terminal,
+Mail, Score and the all-in-one window manager. Each app has its own Cargo manifest.
 
 ## Fab
 
@@ -87,10 +88,11 @@ git pull
 ```
 
 The crates' path dependencies point into the surrounding checkout (`../../` from this
-repository's root), so the clone must sit at `apps/<dir>` of a Makepad checkout.
+repository's root). Use `apps/apps` so the app registry, tools and sibling repositories can find them.
 
 ## License
 
-MIT, see [`LICENSE`](LICENSE). A few files ported from Apache-2.0 sources keep their original
+The default license is MIT, see [`LICENSE`](LICENSE). Individual packages specify their licenses
+in `Cargo.toml`. A few files ported from Apache-2.0 sources keep their original
 copyright and `SPDX-License-Identifier` lines; the Apache License text is in
 [`fab/LICENSES/Apache-2.0.txt`](fab/LICENSES/Apache-2.0.txt).

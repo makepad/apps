@@ -800,7 +800,7 @@ mod tests {
     }
 
     /// `fan_out` refuses the thread that owns the pool, so the bake runs on a scoped thread, the
-    /// way the app runs it inside a Heavy job (the helper apps/files' treemap.rs uses).
+    /// way the app runs it inside a Heavy job (the helper apps/apps/files' treemap.rs uses).
     fn with_pool<R: Send>(f: impl FnOnce(&TaskPool) -> R + Send) -> R {
         let cx = Cx::new(Box::new(|_, _| {}));
         let pool = cx.task_pool();

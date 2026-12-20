@@ -8,7 +8,7 @@
 //!
 //! The frame is `ibl::softbox`'s (libs/render_material/src/ibl.rs:414-432):
 //! `right = cross(+Y, center)`, `up = cross(center, right)`. The shapes generalise
-//! that softbox and the knob's `rect_d` (apps/storybook/src/knob/bake.rs:697):
+//! that softbox and the knob's `rect_d` (apps/commercial/storybook/src/knob/bake.rs):
 //! - a rounded rect;
 //! - a disc (an ellipse when width != height);
 //! - a ring, `abs(r - R) - w`;

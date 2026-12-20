@@ -276,6 +276,7 @@ const PLANE: Field = o("plane", "Plane", Kind::Choice(PLANES), false, "the sketc
 const SKETCH: Field = o("sketch", "Sketch", Kind::Sketch, true, "a Sketch, one shape or a list of shapes");
 const SOURCE: Field = o("source", "Solid", Kind::Solid, true, "the solid it changes");
 const EDGES: Field = o("edges", "Edges", Kind::Edges, false, "@all (default), {top: true}, {dir: @y convex: true}, ..., on an exact body m.edge(b.top, b.front) (the edge those two faces share; {near: [x y z]} one piece of it, {chain: true} with the edges running on from it), or a list of those");
+const VERTICES: Field = o("vertices", "Vertices", Kind::Edges, false, "on an exact body: m.vertex(b.top, b.front, b.right) (the corner those faces share; optional {near: [x y z]}), {near: [x y z]}, or a list of those");
 const SEGMENTS: Field = f("segments", "Segments", Kind::Count, false, 3.0, 256.0, 1.0, "facets round the circumference");
 const CELL: Field = f("cell", "Cell", Kind::Length, false, 0.05 * MM, 10.0 * MM, 0.05 * MM, "meshing resolution (default: 80 cells over the bounds)");
 const AT2: Field = o("at", "Centre", Kind::Point2, false, "[u v] in the sketch");
@@ -297,7 +298,7 @@ const WEAVE_SIDES: Field = f("sides", "Sides", Kind::Count, false, 6.0, 32.0, 1.
 
 /// The module's calls that build no part: they answer values (`m.metric`, `m.heat_set`, `m.screw`, `m.constrained_sketch`) or the
 /// part they were given, tagged (`m.link`, `m.optics`, `m.keepouts`).
-pub const VALUE_CALLS: &[&str] = &["metric", "heat_set", "screw", "link", "optics", "keepouts", "host_call", "edge", "constrained_sketch"];
+pub const VALUE_CALLS: &[&str] = &["metric", "heat_set", "screw", "link", "optics", "keepouts", "host_call", "edge", "vertex", "constrained_sketch"];
 
 // The two drill operations take the same dimensions. An exact hole also accepts a face.
 macro_rules! hole_fields {
@@ -363,6 +364,22 @@ pub const PROTOS: &[Proto] = &[
         o("sections", "Sections", Kind::Sections, true, "[Section{sketch at} ...]"),
         PLANE,
     ], example: "m.brep.loft({sections: [Section{sketch: Circle{radius: 15mm} at: 0} Section{sketch: Circle{radius: 8mm} at: 30mm}]})" },
+    Proto { name: "BrepText", call: "text", args: &[], group: Group::Brep, help: "Letters extruded into an exact B-rep solid along the plane's normal (supports exact fillets, chamfers, pulls and booleans). Its faces: t.top, t.bottom, and t.side(i).", fields: &[
+        o("text", "Text", Kind::Text, true, "the letters; \\n starts a line"),
+        f("size", "Size", Kind::Length, true, 0.5 * MM, 500.0 * MM, 0.5 * MM, "capital height"),
+        f("depth", "Depth", Kind::Length, true, 0.05 * MM, 100.0 * MM, 0.1 * MM, "extrusion"),
+        f("spacing", "Spacing", Kind::Length, false, -10.0 * MM, 50.0 * MM, 0.1 * MM, "extra tracking between letters"),
+        f("line_height", "Line height", Kind::Number, false, 0.5, 4.0, 0.05, "line spacing as a factor of cap height"),
+        o("align", "Align", Kind::Choice(&["left", "center", "right"]), false, "horizontal alignment at u = 0"),
+        f("valign", "Vertical align", Kind::Number, false, 0.0, 1.0, 0.1, "0 baseline, 0.5 caps centered"),
+        o("font", "Font", Kind::Text, false, "the typeface (@sans, @mono, or any installed system font family)"),
+        o("style", "Cut", Kind::Text, false, "font cut / style name (e.g. \"Regular\", \"Bold\", \"Italic\", \"Condensed Bold\")"),
+        f("weight", "Weight", Kind::Number, false, 100.0, 900.0, 100.0, "CSS font weight (100..900)"),
+        o("italic", "Italic", Kind::Bool, false, "italic cut (default false)"),
+        o("kerning", "Kerning", Kind::Bool, false, "optical pair kerning (default true)"),
+        o("uppercase", "Uppercase", Kind::Bool, false, "render in all caps (default false)"),
+        PLANE,
+    ], example: "m.brep.text({text: \"FAB\" size: 14mm depth: 4mm align: @center})" },
     Proto { name: "BrepUnion", call: "union", args: &["a", "b"], group: Group::Brep, help: "Exact union of bodies. Both must be m.brep parts; m.union takes any parts through the mesh.", fields: &[
         o("a", "Solid", Kind::Solid, true, ""),
         o("b", "With", Kind::Solids, true, "one body or a list"),
@@ -375,15 +392,19 @@ pub const PROTOS: &[Proto] = &[
         o("a", "Solid", Kind::Solid, true, ""),
         o("b", "With", Kind::Solids, true, "one body or a list"),
     ], example: "m.brep.intersect(a, b)" },
-    Proto { name: "BrepFillet", call: "fillet", args: &["source", "radius"], group: Group::Brep, help: "Rounds exact edges of a body with a true circular surface. Its faces: r.face(m.edge(a, b)) along the edge of a and b, r.corner(a, b, c) where blends meet; the rest keep their names.", fields: &[
+    Proto { name: "BrepFillet", call: "fillet", args: &["source", "radius"], group: Group::Brep, help: "Rounds exact edges or corner vertices of a body. Its faces: r.face(m.edge(a, b)) along the edge of a and b, r.corner(a, b, c) where blends meet or at a rounded vertex; the rest keep their names.", fields: &[
         SOURCE,
         f("radius", "Radius", Kind::Radius, true, 0.05 * MM, 100.0 * MM, 0.1 * MM, ""),
         EDGES,
+        VERTICES,
+        o("mode", "Mode", Kind::Choice(&["round", "chordal", "g2", "g3"]), false, "@round (circular, default), @chordal (constant width), @g2 (curvature continuous), or @g3 (torsion continuous)"),
+        f("tension", "Tension", Kind::Number, false, 0.05, 0.95, 0.05, "profile fullness for @g2/@g3 (0.05 flat to 0.95 tight; 0.50 balanced)"),
     ], example: "m.brep.fillet(body, 2mm, {edges: m.edge(body.top, body.front)})" },
-    Proto { name: "BrepChamfer", call: "chamfer", args: &["source", "size"], group: Group::Brep, help: "Bevels exact edges of a body by size back along each face. Its faces: c.face(m.edge(a, b)), c.corner(a, b, c); the rest keep their names.", fields: &[
+    Proto { name: "BrepChamfer", call: "chamfer", args: &["source", "size"], group: Group::Brep, help: "Bevels exact edges or corner vertices of a body by size back along each face or incident edge. Its faces: c.face(m.edge(a, b)), c.corner(a, b, c); the rest keep their names.", fields: &[
         SOURCE,
         f("size", "Size", Kind::Length, true, 0.05 * MM, 100.0 * MM, 0.1 * MM, ""),
         EDGES,
+        VERTICES,
     ], example: "m.brep.chamfer(body, 1mm, {edges: {bottom: true}})" },
     Proto { name: "BrepShell", call: "shell", args: &["source", "thickness"], group: Group::Brep, help: "Hollows a body with walls inward, leaving its flat top or bottom open, or the faces named. Its faces: s.inner() every inner one, s.inner(b.front) the one inside b.front; the rest keep their names.", fields: &[
         SOURCE,
@@ -395,6 +416,17 @@ pub const PROTOS: &[Proto] = &[
         o("face", "Face", Kind::Faces, true, "the flat face, by name: body.top"),
         f("by", "By", Kind::Length, true, -500.0 * MM, 500.0 * MM, 0.1 * MM, "out of the material; into it below 0"),
     ], example: "m.brep.pull(body, {face: body.top by: 5mm})" },
+    Proto { name: "BrepTransformFace", call: "transform_face", args: &["source"], group: Group::Brep, help: "Directly translates, rotates/tilts, or scales a face on an exact body while adjacent walls and tangent blends extend or trim to meet it.", fields: &[
+        SOURCE,
+        o("face", "Face", Kind::Faces, true, "the face, by name: body.top"),
+        o("translate", "Translate", Kind::Point, false, "[dx dy dz] offset in model frame"),
+        o("origin", "Origin", Kind::Point, false, "[x y z] pivot point on the face"),
+        o("axis", "Axis", Kind::Point, false, "[ax ay az] unit rotation axis"),
+        f("angle", "Angle", Kind::Angle, false, -85.0, 85.0, 1.0, "rotation angle in degrees"),
+        o("scale", "Scale", Kind::Point, false, "[su sv] face scale factors along u and v"),
+        o("u", "U axis", Kind::Point, false, "[ux uy uz] face tangent U axis"),
+        o("v", "V axis", Kind::Point, false, "[vx vy vz] face tangent V axis"),
+    ], example: "m.brep.transform_face(body, {face: body.top translate: [0 5mm 0]})" },
     Proto { name: "BrepHole", call: "hole", args: &["source"], group: Group::Brep, help: "Drills an exact body at each point, to depth or through. Use @simple, @counterbore or @countersink. With on, each point follows the named face along the drill direction. The narrow wall is h.wall and the bottom of a blind hole is h.floor.", fields: hole_fields!(
         "into the material, default inward from on or [0, -1, 0] without a face",
         o("on", "On", Kind::Faces, false, "the flat face it starts on, by name: body.top (it follows the face)")
@@ -618,9 +650,16 @@ pub const PROTOS: &[Proto] = &[
         o("text", "Text", Kind::Text, true, "the letters; \\n starts a line"),
         f("size", "Size", Kind::Length, true, 0.5 * MM, 500.0 * MM, 0.5 * MM, "capital height"),
         f("depth", "Depth", Kind::Length, true, 0.05 * MM, 100.0 * MM, 0.1 * MM, "extrusion"),
-        f("spacing", "Spacing", Kind::Length, false, -5.0 * MM, 50.0 * MM, 0.1 * MM, "extra space between letters"),
+        f("spacing", "Spacing", Kind::Length, false, -10.0 * MM, 50.0 * MM, 0.1 * MM, "extra tracking between letters"),
+        f("line_height", "Line height", Kind::Number, false, 0.5, 4.0, 0.05, "line spacing as a factor of cap height"),
         o("align", "Align", Kind::Choice(&["left", "center", "right"]), false, "horizontal alignment at u = 0"),
-        o("font", "Font", Kind::Choice(&["sans", "mono"]), false, "the typeface"),
+        f("valign", "Vertical align", Kind::Number, false, 0.0, 1.0, 0.1, "0 baseline, 0.5 caps centered"),
+        o("font", "Font", Kind::Text, false, "the typeface (@sans, @mono, or any installed system font family)"),
+        o("style", "Cut", Kind::Text, false, "font cut / style name (e.g. \"Regular\", \"Bold\", \"Italic\", \"Condensed Bold\")"),
+        f("weight", "Weight", Kind::Number, false, 100.0, 900.0, 100.0, "CSS font weight (100..900)"),
+        o("italic", "Italic", Kind::Bool, false, "italic cut (default false)"),
+        o("kerning", "Kerning", Kind::Bool, false, "optical pair kerning (default true)"),
+        o("uppercase", "Uppercase", Kind::Bool, false, "render in all caps (default false)"),
         PLANE,
     ], example: "m.text({text: \"FAB-01\" size: 6mm depth: 0.6mm align: @center})" },
     Proto { name: "Gear", call: "gear", args: &[], group: Group::Mechanical, help: "An involute spur gear; mesh_with sets it beside another gear of the same module, mesh_angle round it, with its teeth in the gaps.", fields: &[
@@ -1015,8 +1054,12 @@ pub const PROTOS: &[Proto] = &[
         o("at", "Position", Kind::Point, false, "[x y z]"),
         f("rotate", "Rotation", Kind::Rotation, false, -2.0 * std::f64::consts::PI, 2.0 * std::f64::consts::PI, DEG, "[x y z]"),
     ], example: "Frame{name: \"datum\" at: [0 10mm 0] rotate: [-90° 0 0]}" },
-    Proto { name: "Section", call: "", args: &[], group: Group::Sketch, help: "One section of a Loft: one outline at a distance along the plane's normal.", fields: &[
-        SKETCH, f("at", "At", Kind::Length, true, -2000.0 * MM, 2000.0 * MM, 0.5 * MM, ""),
+    Proto { name: "Section", call: "", args: &[], group: Group::Sketch, help: "One section of a Loft: one outline at a distance along the plane's normal, or on its own 3D (origin, u, v) frame.", fields: &[
+        SKETCH,
+        f("at", "At", Kind::Length, false, -2000.0 * MM, 2000.0 * MM, 0.5 * MM, ""),
+        o("origin", "Origin", Kind::Point, false, "optional 3D section origin [x y z]"),
+        o("u", "U axis", Kind::Point, false, "optional unit 3D section U axis [x y z]"),
+        o("v", "V axis", Kind::Point, false, "optional unit 3D section V axis [x y z]"),
     ], example: "Section{sketch: Circle{radius: 10mm} at: 40mm}" },
     Proto { name: "LoftRing", call: "", args: &[], group: Group::Sketch, help: "One planar outline of a RingLoft in its own (u, v) frame. Its axes are unit and perpendicular; its points are star-shaped about at and counter-clockwise seen from u x v.", fields: &[
         o("at", "Origin", Kind::Point, true, "[x y z]"),

@@ -39,12 +39,14 @@ script_mod! {
         // The header strip: the plate view's toolbar in Mechanics, as every editor's: one row that
         // clips where the view narrows and scrolls sideways (drag it, or the wheel), its left end
         // the area's editor selector (the notch layer draws it there) and a rule.
-        strip := mod.widgets.FabEditorBar{
-            cursor: MouseCursor.Default
+        strip := mod.widgets.FabFloatingEditorBar{
             bar := View{
                 width: Fill height: Fit flow: Right align: Align{y: 0.5}
-                padding: Inset{top: 8 bottom: 8 left: 0 right: 0} spacing: 1
+                padding: Inset{top: 0 bottom: 0 left: 0 right: 0} spacing: 1
                 a11y: {role: "toolbar" label: "Mechanics actions"}
+                // Leftmost mode switch (shared with FabStage's toolbar), followed by a vertical rule.
+                mode_group := mod.widgets.FabViewportModeGroup{}
+                mode_rule := Rule{}
                 run_parts := Run{
                     FabTip{ text: "Drop: let the selected parts fall onto the plate (all parts when none is selected)"
                         drop := Button{ a11y: {label: "Drop"} draw_icon +: { svg: crate_resource("self://resources/icons/drop.svg") } }
@@ -101,26 +103,11 @@ script_mod! {
                         contact := mod.widgets.FabDropdownButton{ height: 24 tag: @fab_mech_contact owner: @fab_mech_contact label +: { text: "Fast" } }
                     }
                 }
-                // what the view shows, at the bar's right end as on the plate's bar in the other
-                // modes: the plate's mode and the view's options (the stage answers both: their
-                // tags are the plate bar's)
+                // View options at the bar's right end (the mode button group lives at the left).
                 Filler{}
                 run_view := Run{
                     spacing: 6
-                    FabTip{ text: "Design models (no plate shown); Print is the plate: arranging, slicing, test prints, Monitor and Mechanics"
-                        plate_mode := mod.widgets.FabDropdownButton{
-                            height: 24
-                            a11y: {label: "Plate mode"}
-                            tag: @fab_plate_mode
-                            owner: @fab_plate_mode
-                            label +: { text: "Print" }
-                        }
-                    }
-                    // Mechanics is one of Print's: on here; off, back to the plate
-                    FabTip{ text: "Mechanics on: turn it off to go back to the plate"
-                        mech_off := Toggle{ a11y: {label: "Mechanics"} draw_icon +: { svg: crate_resource("self://resources/icons/shake.svg") } }
-                    }
-                    FabTip{ text: "View options: the tool rails, the projection, framing and the filament colours"
+                    FabTip{ text: "View options: X-Ray, filament colours, projection, framing and matcaps"
                         view_options := mod.widgets.FabDropdownButton{
                             a11y: {label: "View options"}
                             tag: @fab_view_options
@@ -141,10 +128,11 @@ script_mod! {
             show_bg: true
             draw_bg +: {
                 pixel: fn() {
-                    let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                    let dpi = max(self.draw_pass.dpi_factor, 1.0)
+                    let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, dpi)
                     sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, fab.radius_lg)
                     sdf.fill_keep(fab.color_float)
-                    sdf.stroke(fab.color_float_border, 1.0)
+                    sdf.stroke(fab.color_float_border, 0.5)
                     return sdf.result
                 }
             }
@@ -173,7 +161,8 @@ impl FabMechActions {
     /// The strip's height as just drawn (its area holds only after the draw); a height that
     /// changed asks for one more draw. One rect read per draw.
     fn measure(&mut self, cx: &mut Cx2d) {
-        let strip_h = self.view.widget(cx, ids!(strip)).area().rect(cx).size.y;
+        let h = self.view.widget(cx, ids!(strip)).area().rect(cx).size.y;
+        let strip_h = if h > 0.0 { h + crate::ui::area_notch::TOOLBAR_FLOAT_MARGIN_TOP } else { 0.0 };
         if (strip_h - self.strip_h).abs() > 0.25 {
             self.strip_h = strip_h;
             self.view.redraw(cx);
@@ -182,7 +171,12 @@ impl FabMechActions {
 
     /// Select the part under a right-click (unless it already is) and open the menu on it.
     pub(super) fn open_context(&self, cx: &mut Cx, state: &AppState, pane: PaneId, at: DVec2) {
-        if !state.mech.ready || self.view.widget(cx, ids!(strip)).area().rect(cx).contains(at) {
+        let over_strip = self
+            .view
+            .widget(cx, ids!(strip))
+            .borrow::<crate::ui::widgets::FabToolScroll>()
+            .is_some_and(|s| s.contains_pill(cx, at));
+        if !state.mech.ready || over_strip {
             return;
         }
         let rect = self.view.area().rect(cx);
@@ -340,6 +334,8 @@ impl Widget for FabMechActions {
             if let Some(f) = m.listen_progress {
                 crate::ui::widgets::set_progress(cx, &progress, f);
             }
+            let mode_group = bar.view(cx, ids!(mode_group));
+            crate::ui::stage::sync_viewport_mode_group(cx, &mode_group, s);
             bar.button(cx, ids!(play)).set_visible(cx, !m.running);
             bar.button(cx, ids!(pause)).set_visible(cx, m.running);
             bar.view(cx, ids!(speed)).label(cx, ids!(label)).set_text(cx, &speed_text(m));

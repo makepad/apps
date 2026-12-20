@@ -1,6 +1,6 @@
 //! The plate scene's GPU uploads and shared field data.
 
-use super::{board, casters, clay, force, glass, paint, sdf, see_through, stage, tile_light};
+use super::{board, casters, clay, force, glass, paint, sdf, see_through, stage, tile_light, xray};
 use crate::api::*;
 use fab_sdf_tiles::draw::TileLight;
 use makepad_render::material_surface::{device_texture_from_source, PixelSemantic, PreparedTexture};
@@ -64,6 +64,8 @@ pub struct SceneGpu {
     pub(super) part_glow: super::part_glow::PartGlowLayer,
     /// Mesh glass over each pane's finished opaque composite, ordered for that pane's camera.
     pub(super) glass_layer: glass::GlassLayer,
+    /// True translucent X-Ray surfaces over each pane's composite, ordered far-to-near.
+    pub(super) xray_layer: xray::XrayLayer,
     /// Created only while at least one pane is Traced. CPU snapshots are shared;
     /// each pane owns its camera's GPU accumulation.
     pub(crate) product_scene: Option<super::product_scene::ProductSceneCache>,
@@ -71,8 +73,8 @@ pub struct SceneGpu {
     pub(super) plate_index: Option<(u64, f32)>,
     pub(super) star_map_asked: bool,
     pub(super) star_map_task: Option<TaskHandle<Result<Option<Arc<PreparedTexture>>, String>>>,
-    /// One lazy bake per studio, retained across workspace and lighting changes.
-    studios: [StudioSlot; 2],
+    /// One lazy bake per studio preset, retained across workspace and lighting changes.
+    studios: [StudioSlot; 5],
     /// The log has said the studio's lighting reached the view.
     pub(super) studio_lit: bool,
     /// A completed host lighting input invalidates every pane's retained picture.
@@ -91,7 +93,7 @@ impl Default for SceneGpu {
             synced_frame: None, fields_frame: None, batch_geometries: Vec::new(), uploaded_generation: 0,
             model_id: String::new(), model_revision: 0, sdf, casters, sdf_revision: 0, sdf_busy: false,
             sdf_look: false, sdf_drawn: Vec::new(), see: Default::default(), force_layer: Default::default(), clay_layer: Default::default(), clay_gpu: None, clay_pitch: Default::default(), clay_pitch_seq: 0, clay_pump_event: None,
-            board_layer, part_glow: Default::default(), glass_layer: Default::default(), product_scene: None, plate_index: None,
+            board_layer, part_glow: Default::default(), glass_layer: Default::default(), xray_layer: Default::default(), product_scene: None, plate_index: None,
             star_map_asked: false, star_map_task: None, studios: Default::default(),
             studio_lit: false, lighting_revision: 0, mixed_poses: false,
         }
@@ -181,8 +183,8 @@ impl SceneGpu {
 
     /// Only a sky asks for the cached star panorama, once. Studio never reads it; analytic
     /// point stars remain until the background read, decode and mip preparation finish.
-    pub(super) fn start_star_map(&mut self, cx: &mut Cx, lighting: Lighting) {
-        if self.star_map_asked || lighting.is_studio() {
+    pub(super) fn start_star_map(&mut self, cx: &mut Cx, is_studio: bool) {
+        if self.star_map_asked || is_studio {
             return;
         }
         self.star_map_asked = true;
@@ -241,8 +243,8 @@ impl SceneGpu {
     }
 
     /// Bake the selected studio on first use. A retained or in-flight request is a no-op.
-    pub(super) fn start_studio(&mut self, cx: &mut Cx, lighting: Lighting) {
-        let Some(set) = stage::StudioSet::from_lighting(lighting) else { return };
+    pub(super) fn start_studio(&mut self, cx: &mut Cx, set: Option<stage::StudioSet>) {
+        let Some(set) = set else { return };
         let slot = &mut self.studios[set as usize];
         if slot.requested { return }
         // Asked once: the pool refuses only when it is closed, which no later frame changes.
@@ -265,7 +267,7 @@ impl SceneGpu {
     }
 
     pub(super) fn poll_studio(&mut self, cx: &mut Cx, force_record: &mut bool, area: Area) {
-        for set in [stage::StudioSet::Dark, stage::StudioSet::Bright] {
+        for set in stage::StudioSet::ALL {
             let slot = &mut self.studios[set as usize];
             let Some(result) = slot.task.as_mut().and_then(|(task, _)| task.try_take()) else {
                 continue;
@@ -293,14 +295,14 @@ impl SceneGpu {
     }
 
     /// Only the selected studio's keys, once its own bake has landed.
-    pub(super) fn studio_keys(&self, lighting: Lighting) -> Option<stage::StudioKeys> {
-        let set = stage::StudioSet::from_lighting(lighting)?;
+    pub(super) fn studio_keys(&self, set: Option<stage::StudioSet>) -> Option<stage::StudioKeys> {
+        let set = set?;
         self.studios[set as usize].keys
     }
 
     /// The selected studio's retained traced light; cloning its Arc allocates nothing.
-    pub(super) fn studio_light(&self, lighting: Lighting) -> Option<Arc<makepad_raytrace::EnvironmentLight>> {
-        let set = stage::StudioSet::from_lighting(lighting)?;
+    pub(super) fn studio_light(&self, set: Option<stage::StudioSet>) -> Option<Arc<makepad_raytrace::EnvironmentLight>> {
+        let set = set?;
         self.studios[set as usize].light.clone()
     }
 
@@ -489,6 +491,7 @@ impl SceneGpu {
         sdf_drawn.clear();
         sdf_drawn.extend(self.sdf.borrow().drawn_elements());
         self.glass_layer.sync(state, &self.batch_geometries);
+        self.xray_layer.sync(state, &self.batch_geometries);
         let board_changed = self.board_layer.sync(cx, state);
         // the case parts whose boards the board layer draws leave the plate passes
         if state.drawn_by_link != self.board_layer.drawn_parts() {

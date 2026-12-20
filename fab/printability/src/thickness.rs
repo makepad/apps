@@ -50,7 +50,7 @@ impl ThicknessConfig {
     /// The limits of a nozzle laying lines `line_width` mm wide.
     pub fn for_line_width(line_width: f64) -> Self {
         let warn_mm = line_width * 2.0;
-        Self { critical_mm: line_width * 1.05, warn_mm, search_max_mm: warn_mm * 3.0, opposing_cos: -0.4226 }
+        Self { critical_mm: line_width * 1.05, warn_mm, search_max_mm: warn_mm * 4.5, opposing_cos: -0.4226 }
     }
 
     /// A wall `t` mm thick as its degree, 0 (safe) to 5 (under a line).
@@ -239,6 +239,12 @@ fn patches(part: usize, mesh: &TriMesh, faces: &[(Vec3d, Vec3d, f64)], mm: &[f64
 /// One thickness degree per triangle of a display mesh (printer frame, mm) at `cfg`: its
 /// vertices welded where they coincide, then measured as a part's mesh is.
 pub fn render_thickness(rm: &fab_plate::RenderMesh, cfg: ThicknessConfig) -> Vec<u8> {
+    render_thickness_map(rm, cfg).degrees
+}
+
+/// Full [`ThicknessMap`] for a display mesh (printer frame, mm) at `cfg`, reused by both the Thin
+/// Walls overlay and the Flimsy & Stability display-mesh overlay.
+pub(crate) fn render_thickness_map(rm: &fab_plate::RenderMesh, cfg: ThicknessConfig) -> ThicknessMap {
     let mut vertices = HashMap::with_capacity(rm.positions.len());
     let ids: Vec<usize> = rm.positions.iter().map(|p| {
         let next = vertices.len();
@@ -246,9 +252,9 @@ pub fn render_thickness(rm: &fab_plate::RenderMesh, cfg: ThicknessConfig) -> Vec
     }).collect();
     let mesh = welded_mesh(rm.positions.iter().map(|p| p.map(f64::from)), &ids, rm.indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]));
     if mesh.triangles.is_empty() {
-        return Vec::new();
+        return ThicknessMap { degrees: Vec::new(), mm: Vec::new(), min_mm: None, min_at: None, patches: Vec::new() };
     }
-    analyze_stoppable(0, &mesh, &Bvh::build(&mesh), cfg, false, &|| false).expect("nothing stops it").degrees
+    analyze_stoppable(0, &mesh, &Bvh::build(&mesh), cfg, false, &|| false).expect("nothing stops it")
 }
 
 #[cfg(test)]

@@ -25,43 +25,20 @@ script_mod! {
 
     mod.widgets.FabDevice3dBase = #(FabDevice3d::register_widget(vm))
     mod.widgets.FabDevice3d = set_type_default() do mod.widgets.FabDevice3dBase{
-        width: Fill height: Fill flow: Down
+        width: Fill height: Fill flow: Overlay
         event_order: EventOrder.Up
-        // the editor's toolbar, as every editor's (its area's selector at the left end): how the
-        // product shows (assembled or as a kit), the case and the shot. Its camera is the Plate
-        // view's: the axis gizmo, the view pie (Q), the numpad, Home and the View menu.
-        editor_bar := mod.widgets.FabEditorBar{
-            assembled := Segment{text: "Assembled"}
-            kit := Segment{text: "Kit"}
-            mod.widgets.FabVRule{}
-            case := Segment{
-                text: "Case" independent: true
-                padding: Inset{left: 10 right: 10 top: 0 bottom: 0}
-                draw_bg +: {color_active: fab.color_button_active}
-                draw_text +: {color_active: fab.color_text_on_accent}
-            }
-            // the rare product shot: this view traced, the everyday view raster
-            shot := Segment{
-                text: "Product shot" independent: true
-                padding: Inset{left: 10 right: 10 top: 0 bottom: 0}
-                draw_bg +: {color_active: fab.color_button_active}
-                draw_text +: {color_active: fab.color_text_on_accent}
-            }
-        }
         body := View{
             width: Fill height: Fill flow: Overlay
             device_viewport := FabViewport{selects_parts: true}
             corners := View{
                 new_batch: true
                 width: Fill height: Fit flow: Right
-                padding: 8
+                padding: Inset{left: 8 right: 8 top: #(crate::ui::area_notch::TOOLBAR_FLOAT_H + 8.0) bottom: 8}
                 // the instant shows only in the recorder
                 readout := View{width: Fill height: Fit}
                 right := View{
                     width: Fit height: Fit flow: Down spacing: 4
                     align: Align{x: 1.0}
-                    // the Plate view's axis gizmo, for this view's camera
-                    gizmo := mod.widgets.FabNavGizmo{ width: 96 }
                     // the shot's progress while it traces
                     shot_row := mod.widgets.FabFloat{
                         visible: false
@@ -78,6 +55,39 @@ script_mod! {
                         next := ViewButton{text: "Next"}
                     }
                 }
+            }
+            // Floating tab toolbar overlaid above the 3D viewport: how the product shows
+            // (assembled or as a kit), the case, and the shot.
+            editor_bar_layer := View{
+                new_batch: true
+                width: Fill height: Fit
+                editor_bar := mod.widgets.FabFloatingEditorBar{
+                    assembled := Segment{text: "Assembled"}
+                    kit := Segment{text: "Kit"}
+                    mod.widgets.FabVRule{}
+                    case := Segment{
+                        text: "Case" independent: true
+                        padding: Inset{left: 10 right: 10 top: 0 bottom: 0}
+                        draw_bg +: {color_active: fab.color_button_active}
+                        draw_text +: {color_active: fab.color_text_on_accent}
+                    }
+                    // the rare product shot: this view traced, the everyday view raster
+                    shot := Segment{
+                        text: "Product shot" independent: true
+                        padding: Inset{left: 10 right: 10 top: 0 bottom: 0}
+                        draw_bg +: {color_active: fab.color_button_active}
+                        draw_text +: {color_active: fab.color_text_on_accent}
+                    }
+                }
+            }
+            // the Plate view's axis gizmo at the bottom left, for this view's camera
+            nav := View{
+                new_batch: true
+                width: Fill height: Fill flow: Down
+                align: Align{x: 0.0 y: 1.0}
+                padding: Inset{left: 8 bottom: 8}
+                Filler{}
+                gizmo := mod.widgets.FabNavGizmo{ width: 96 }
             }
             // the view pie (Q held over this view), as the Plate view's
             pie_layer := mod.widgets.FabViewPie{}
@@ -96,6 +106,85 @@ enum Framing {
     Manual,
 }
 
+/// Reusable camera auto-framer for Product mode (`FabStage` in `PlateMode::Product` and `FabDevice3d`).
+#[derive(Default)]
+pub(crate) struct ProductFramer {
+    framing: Framing,
+}
+
+impl ProductFramer {
+    fn set_framing(&mut self, state: &mut AppState, framing: Framing) {
+        let placed = matches!(framing, Framing::Manual);
+        if state.device.placed != placed {
+            state.device.placed = placed;
+        }
+        // A switch or quit before usable bounds arrive still saves the requested camera.
+        state.device.restore = match framing {
+            Framing::Restoring(camera) => Some(DeviceRestore::Camera(camera)),
+            _ => None,
+        };
+        self.framing = framing;
+    }
+
+    pub(crate) fn sync(&mut self, state: &mut AppState, pane: PaneId, size: DVec2, allow_empty_fallback: bool) {
+        if let Some(restore) = state.device.restore.take() {
+            let framing = match restore {
+                DeviceRestore::Frame => Framing::Pending,
+                DeviceRestore::Camera(camera) => Framing::Restoring(camera),
+            };
+            self.set_framing(state, framing);
+        }
+        if matches!(self.framing, Framing::Manual) || size.x <= 1.0 || size.y <= 1.0 {
+            return;
+        }
+        match self.framing {
+            Framing::Manual => return,
+            Framing::WaitingForCase(ref camera, framed_size, at) | Framing::Framed(ref camera, framed_size, at) => {
+                if !same_placement(state.view.camera(pane), camera) {
+                    self.set_framing(state, Framing::Manual);
+                    return;
+                }
+                let resized = (size.x - framed_size.x).abs() > 1.0 || (size.y - framed_size.y).abs() > 1.0;
+                let case_arrived = matches!(self.framing, Framing::WaitingForCase(..)) && !state.device.case.is_empty();
+                // a framing nobody moved follows the device between Kit and Assembled, so each
+                // ends framed whole (the kit's laid-out board too)
+                let moved = state.device.position != at;
+                if !resized && !case_arrived && !moved { return; }
+            }
+            Framing::Pending | Framing::Restoring(_) => {}
+        }
+        let has_case = !state.device.case.is_empty();
+        let dev_bounds = device_bounds(state, pane);
+        let bounds = if !aabb_is_empty(&dev_bounds) {
+            dev_bounds
+        } else if allow_empty_fallback {
+            state.frame_all_bounds()
+        } else {
+            return;
+        };
+        if aabb_is_empty(&bounds) { return; }
+        let aspect = (size.x / size.y) as f32;
+        if let Framing::Restoring(camera) = self.framing {
+            if camera.sees(bounds, aspect) {
+                *state.view.camera_mut(pane) = camera;
+                self.set_framing(state, Framing::Manual);
+                return;
+            }
+        }
+        let (sin_el, cos_el) = 35.0_f32.to_radians().sin_cos();
+        let (sin_az, cos_az) = 30.0_f32.to_radians().sin_cos();
+        let camera = state.view.camera_mut(pane);
+        *camera = Camera::default();
+        // the editor's own three-quarter view (the gizmo and the pie take it to the presets)
+        camera.eye = camera.target + vec3(-sin_az * cos_el, -cos_az * cos_el, sin_el);
+        camera.frame_bounds(&bounds, aspect);
+        fit_projected_box(camera, &bounds, aspect);
+        let at = state.device.position;
+        let framing = if has_case { Framing::Framed(*camera, size, at) } else { Framing::WaitingForCase(*camera, size, at) };
+        self.set_framing(state, framing);
+    }
+}
+
 #[derive(Script, Widget)]
 pub struct FabDevice3d {
     #[deref]
@@ -103,7 +192,7 @@ pub struct FabDevice3d {
     #[rust]
     lease: Option<PaneLease>,
     #[rust]
-    framing: Framing,
+    framer: ProductFramer,
     #[rust]
     /// Kit, Case, the build step, the step names (address, count), and the pane's mode and trace
     /// progress last shown.
@@ -132,7 +221,7 @@ impl FabDevice3d {
         state.set_pane_poses(pane, PanePoses::Set(PoseSetId::DEVICE));
         state.device.pane = Some(pane);
         self.lease = Some(lease);
-        if let Some(mut w) = self.view.widget(cx, ids!(corners.right.gizmo)).borrow_mut::<crate::nav::gizmo::FabNavGizmo>() { w.pane = pane; }
+        if let Some(mut w) = self.view.widget(cx, ids!(nav.gizmo)).borrow_mut::<crate::nav::gizmo::FabNavGizmo>() { w.pane = pane; }
         if let Some(mut w) = self.view.widget(cx, ids!(pie_layer)).borrow_mut::<crate::ui::view_pie::FabViewPie>() { w.pane = Some(pane); }
         Some(pane)
     }
@@ -146,61 +235,6 @@ impl FabDevice3d {
             }
             lease.park();
         }
-    }
-
-    fn set_framing(&mut self, state: &mut AppState, framing: Framing) {
-        let placed = matches!(framing, Framing::Manual);
-        if state.device.placed != placed {
-            state.device.placed = placed;
-        }
-        // A switch or quit before usable bounds arrive still saves the requested camera.
-        state.device.restore = match framing {
-            Framing::Restoring(camera) => Some(DeviceRestore::Camera(camera)),
-            _ => None,
-        };
-        self.framing = framing;
-    }
-
-    fn frame(&mut self, state: &mut AppState, pane: PaneId, size: DVec2) {
-        if size.x <= 1.0 || size.y <= 1.0 { return; }
-        match self.framing {
-            Framing::Manual => return,
-            Framing::WaitingForCase(ref camera, framed_size, at) | Framing::Framed(ref camera, framed_size, at) => {
-                if !same_placement(state.view.camera(pane), camera) {
-                    self.set_framing(state, Framing::Manual);
-                    return;
-                }
-                let resized = (size.x - framed_size.x).abs() > 1.0 || (size.y - framed_size.y).abs() > 1.0;
-                let case_arrived = matches!(self.framing, Framing::WaitingForCase(..)) && !state.device.case.is_empty();
-                // a framing nobody moved follows the device between Kit and Assembled, so each
-                // ends framed whole (the kit's laid-out board too)
-                let moved = state.device.position != at;
-                if !resized && !case_arrived && !moved { return; }
-            }
-            Framing::Pending | Framing::Restoring(_) => {}
-        }
-        let has_case = !state.device.case.is_empty();
-        let bounds = if has_case { device_bounds(state, pane) } else { state.frame_all_bounds() };
-        if aabb_is_empty(&bounds) { return; }
-        let aspect = (size.x / size.y) as f32;
-        if let Framing::Restoring(camera) = self.framing {
-            if camera.sees(bounds, aspect) {
-                *state.view.camera_mut(pane) = camera;
-                self.set_framing(state, Framing::Manual);
-                return;
-            }
-        }
-        let (sin_el, cos_el) = 35.0_f32.to_radians().sin_cos();
-        let (sin_az, cos_az) = 30.0_f32.to_radians().sin_cos();
-        let camera = state.view.camera_mut(pane);
-        *camera = Camera::default();
-        // the editor's own three-quarter view (the gizmo and the pie take it to the presets)
-        camera.eye = camera.target + vec3(-sin_az * cos_el, -cos_az * cos_el, sin_el);
-        camera.frame_bounds(&bounds, aspect);
-        fit_projected_box(camera, &bounds, aspect);
-        let at = state.device.position;
-        let framing = if has_case { Framing::Framed(*camera, size, at) } else { Framing::WaitingForCase(*camera, size, at) };
-        self.set_framing(state, framing);
     }
 
     fn sync_controls(&mut self, cx: &mut Cx, state: &AppState, pane: PaneId) {
@@ -366,18 +400,9 @@ impl Widget for FabDevice3d {
         if let Some(state) = scope.data.get_mut::<AppState>() {
             let Some(pane) = self.pane(cx, state) else { return DrawStep::done() };
             self.sync_controls(cx, state, pane);
-            if let Some(restore) = state.device.restore.take() {
-                let framing = match restore {
-                    DeviceRestore::Frame => Framing::Pending,
-                    DeviceRestore::Camera(camera) => Framing::Restoring(camera),
-                };
-                self.set_framing(state, framing);
-            }
-            if !matches!(self.framing, Framing::Manual) {
-                // the view under the toolbar
-                let size = cx.peek_walk_turtle(walk).size - dvec2(0.0, crate::ui::area_notch::TOOLBAR_H);
-                self.frame(state, pane, size);
-            }
+            // the view under the toolbar
+            let size = cx.peek_walk_turtle(walk).size - dvec2(0.0, crate::ui::area_notch::TOOLBAR_FLOAT_H);
+            self.framer.sync(state, pane, size, true);
         }
         self.view.draw_walk(cx, scope, walk)
     }

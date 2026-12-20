@@ -181,21 +181,70 @@ pub fn circle_from_3_points(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<([f
     Some((center, r))
 }
 
-/// Construct a `SketchShape` for Circle under `mode` given `pts` (`[p0, p1]` or `[p0, p1, p2]`).
-pub fn circle_shape_from_points(mode: CircleMode, pts: &[[f64; 2]]) -> Option<SketchShape> {
-    let (center, r) = match (mode, pts) {
+/// Construct a `SketchShape` for Circle/Ellipse under `mode` given `pts` (`[p0, p1]` or `[p0, p1, p2]`).
+/// When `lock_aspect` is `false` (default), `Center` and `TwoPoint` draw free ellipses (`rx, ry`);
+/// when `lock_aspect` is `true` (Shift held), they lock to exact circles (`rx == ry`).
+/// `ThreePoint` always constructs the exact circumcircle through the 3 points.
+pub fn circle_shape_from_points_ex(mode: CircleMode, pts: &[[f64; 2]], lock_aspect: bool) -> Option<SketchShape> {
+    match (mode, pts) {
         (CircleMode::Center, [a, b]) => {
-            let r = dist(*a, *b);
-            if !(MIN_RADIUS..=MAX_RADIUS).contains(&r) {
-                return None;
+            let dx = (b[0] - a[0]).abs();
+            let dy = (b[1] - a[1]).abs();
+            if lock_aspect {
+                let r = dx.max(dy);
+                if !(MIN_RADIUS..=MAX_RADIUS).contains(&r) {
+                    return None;
+                }
+                Some(SketchShape { kind: ShapeKind::Circle, center: *a, size: [r, 0.0], corner: 0.0, sides: 0, turn: 0.0, height: 0.0 })
+            } else {
+                if !(MIN_RADIUS..=MAX_RADIUS).contains(&dx) || !(MIN_RADIUS..=MAX_RADIUS).contains(&dy) {
+                    return None;
+                }
+                let size = if (dx - dy).abs() <= 1e-4 * dx.max(dy) { [dx, 0.0] } else { [dx, dy] };
+                Some(SketchShape { kind: ShapeKind::Circle, center: *a, size, corner: 0.0, sides: 0, turn: 0.0, height: 0.0 })
             }
-            (*a, r)
         }
-        (CircleMode::TwoPoint, [a, b]) => circle_from_2_points(*a, *b)?,
-        (CircleMode::ThreePoint, [a, b, c]) => circle_from_3_points(*a, *b, *c)?,
-        _ => return None,
-    };
-    Some(SketchShape { kind: ShapeKind::Circle, center, size: [r, 0.0], corner: 0.0, sides: 0, turn: 0.0 })
+        (CircleMode::TwoPoint, [a, b]) => {
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            if lock_aspect {
+                let side = dx.abs().max(dy.abs());
+                let r = side * 0.5;
+                if !(MIN_RADIUS..=MAX_RADIUS).contains(&r) {
+                    return None;
+                }
+                let center = if dy.abs() < 1e-6 {
+                    [(a[0] + b[0]) * 0.5, a[1]]
+                } else if dx.abs() < 1e-6 {
+                    [a[0], (a[1] + b[1]) * 0.5]
+                } else {
+                    let sx = if dx < 0.0 { -1.0 } else { 1.0 };
+                    let sy = if dy < 0.0 { -1.0 } else { 1.0 };
+                    [a[0] + sx * r, a[1] + sy * r]
+                };
+                Some(SketchShape { kind: ShapeKind::Circle, center, size: [r, 0.0], corner: 0.0, sides: 0, turn: 0.0, height: 0.0 })
+            } else {
+                let rx = dx.abs() * 0.5;
+                let ry = dy.abs() * 0.5;
+                if !(MIN_RADIUS..=MAX_RADIUS).contains(&rx) || !(MIN_RADIUS..=MAX_RADIUS).contains(&ry) {
+                    return None;
+                }
+                let center = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+                let size = if (rx - ry).abs() <= 1e-4 * rx.max(ry) { [rx, 0.0] } else { [rx, ry] };
+                Some(SketchShape { kind: ShapeKind::Circle, center, size, corner: 0.0, sides: 0, turn: 0.0, height: 0.0 })
+            }
+        }
+        (CircleMode::ThreePoint, [a, b, c]) => {
+            let (center, r) = circle_from_3_points(*a, *b, *c)?;
+            Some(SketchShape { kind: ShapeKind::Circle, center, size: [r, 0.0], corner: 0.0, sides: 0, turn: 0.0, height: 0.0 })
+        }
+        _ => None,
+    }
+}
+
+/// Construct a `SketchShape` for Circle/Ellipse under `mode` given `pts` (`[p0, p1]` or `[p0, p1, p2]`).
+pub fn circle_shape_from_points(mode: CircleMode, pts: &[[f64; 2]]) -> Option<SketchShape> {
+    circle_shape_from_points_ex(mode, pts, false)
 }
 
 // ---- Apollonius Tangent Circle Solver --------------------------------------
@@ -558,6 +607,7 @@ pub fn arc_from_3_points(start: [f64; 2], end: [f64; 2], through: [f64; 2]) -> O
         corner: 0.0,
         sides: 0,
         turn: a0,
+        height: 0.0,
     })
 }
 
@@ -596,6 +646,7 @@ pub fn arc_from_center(
         corner: 0.0,
         sides: 0,
         turn: a0,
+        height: 0.0,
     })
 }
 
@@ -643,35 +694,69 @@ pub fn arc_from_tangent(tref: &TangentRef, end: [f64; 2]) -> Option<SketchShape>
         corner: 0.0,
         sides: 0,
         turn: a0,
+        height: 0.0,
     })
 }
 
 // ---- Rectangles & Polygons -------------------------------------------------
 
-/// Construct a `SketchShape` for Rectangle under `mode`.
-pub fn rect_shape_from_points(mode: RectMode, pts: &[[f64; 2]]) -> Option<SketchShape> {
+/// Construct a `SketchShape` for Rectangle/Square under `mode`.
+/// When `lock_aspect` is `true` (Shift held), locks width == height (square).
+pub fn rect_shape_from_points_ex(mode: RectMode, pts: &[[f64; 2]], lock_aspect: bool) -> Option<SketchShape> {
     match (mode, pts) {
         (RectMode::Corner, [a, b]) => {
-            let (w, h) = ((b[0] - a[0]).abs(), (b[1] - a[1]).abs());
-            (w >= 1.0 && h >= 1.0).then_some(SketchShape {
-                kind: ShapeKind::Rect,
-                center: [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5],
-                size: [w, h],
-                corner: 0.0,
-                sides: 4,
-                turn: 0.0,
-            })
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            if lock_aspect {
+                let side = dx.abs().max(dy.abs());
+                let sx = if dx < 0.0 { -1.0 } else { 1.0 };
+                let sy = if dy < 0.0 { -1.0 } else { 1.0 };
+                (side >= 1.0).then_some(SketchShape {
+                    kind: ShapeKind::Rect,
+                    center: [a[0] + sx * side * 0.5, a[1] + sy * side * 0.5],
+                    size: [side, side],
+                    corner: 0.0,
+                    sides: 4,
+                    turn: 0.0,
+                    height: 0.0,
+                })
+            } else {
+                let (w, h) = (dx.abs(), dy.abs());
+                (w >= 1.0 && h >= 1.0).then_some(SketchShape {
+                    kind: ShapeKind::Rect,
+                    center: [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5],
+                    size: [w, h],
+                    corner: 0.0,
+                    sides: 4,
+                    turn: 0.0,
+                    height: 0.0,
+                })
+            }
         }
         (RectMode::Center, [c, corner]) => {
-            let (w, h) = ((corner[0] - c[0]).abs() * 2.0, (corner[1] - c[1]).abs() * 2.0);
-            (w >= 1.0 && h >= 1.0).then_some(SketchShape {
-                kind: ShapeKind::Rect,
-                center: *c,
-                size: [w, h],
-                corner: 0.0,
-                sides: 4,
-                turn: 0.0,
-            })
+            let (dx, dy) = ((corner[0] - c[0]).abs(), (corner[1] - c[1]).abs());
+            if lock_aspect {
+                let side = dx.max(dy) * 2.0;
+                (side >= 1.0).then_some(SketchShape {
+                    kind: ShapeKind::Rect,
+                    center: *c,
+                    size: [side, side],
+                    corner: 0.0,
+                    sides: 4,
+                    turn: 0.0,
+                    height: 0.0,
+                })
+            } else {
+                let (w, h) = (dx * 2.0, dy * 2.0);
+                (w >= 1.0 && h >= 1.0).then_some(SketchShape {
+                    kind: ShapeKind::Rect,
+                    center: *c,
+                    size: [w, h],
+                    corner: 0.0,
+                    sides: 4,
+                    turn: 0.0,
+                    height: 0.0,
+                })
+            }
         }
         (RectMode::ThreePoint, [p0, p1, p2]) => {
             let edge = sub(*p1, *p0);
@@ -681,11 +766,16 @@ pub fn rect_shape_from_points(mode: RectMode, pts: &[[f64; 2]]) -> Option<Sketch
             }
             let u = [edge[0] / w, edge[1] / w];
             let v = [-u[1], u[0]];
-            let signed_h = dot(sub(*p2, *p0), v);
-            let h = signed_h.abs();
-            if h < 1.0 {
-                return None;
-            }
+            let raw_signed_h = dot(sub(*p2, *p0), v);
+            let (h, signed_h) = if lock_aspect {
+                (w, if raw_signed_h < 0.0 { -w } else { w })
+            } else {
+                let h = raw_signed_h.abs();
+                if h < 1.0 {
+                    return None;
+                }
+                (h, raw_signed_h)
+            };
             let mid_edge = [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5];
             let center = add(mid_edge, mul(v, signed_h * 0.5));
             let turn = u[1].atan2(u[0]).to_degrees();
@@ -696,27 +786,51 @@ pub fn rect_shape_from_points(mode: RectMode, pts: &[[f64; 2]]) -> Option<Sketch
                 corner: 0.0,
                 sides: 4,
                 turn,
+                height: 0.0,
             })
         }
         _ => None,
     }
 }
 
+/// Construct a `SketchShape` for Rectangle under `mode`.
+pub fn rect_shape_from_points(mode: RectMode, pts: &[[f64; 2]]) -> Option<SketchShape> {
+    rect_shape_from_points_ex(mode, pts, false)
+}
+
 /// Construct a `SketchShape` for Polygon / Triangle under `mode`.
-pub fn poly_shape_from_points(mode: PolyMode, sides: u32, pts: &[[f64; 2]]) -> Option<SketchShape> {
+/// In `Inscribed` mode: draws a free-aspect polygon (`rx, ry`) by default, and locks to a regular
+/// polygon (`rx == ry`) when `lock_aspect` is `true` (Shift held).
+pub fn poly_shape_from_points_ex(mode: PolyMode, sides: u32, pts: &[[f64; 2]], lock_aspect: bool) -> Option<SketchShape> {
     let n = sides.max(3);
     let [a, b] = pts else { return None };
     match mode {
         PolyMode::Inscribed => {
-            let r = dist(*a, *b);
-            (r >= 1.0).then_some(SketchShape {
-                kind: ShapeKind::Polygon,
-                center: *a,
-                size: [r, 0.0],
-                corner: 0.0,
-                sides: n,
-                turn: 0.0,
-            })
+            let dx = (b[0] - a[0]).abs();
+            let dy = (b[1] - a[1]).abs();
+            if lock_aspect {
+                let r = dx.max(dy);
+                (r >= 1.0).then_some(SketchShape {
+                    kind: ShapeKind::Polygon,
+                    center: *a,
+                    size: [r, 0.0],
+                    corner: 0.0,
+                    sides: n,
+                    turn: 0.0,
+                    height: 0.0,
+                })
+            } else {
+                let size = if (dx - dy).abs() <= 1e-4 * dx.max(dy) { [dx, 0.0] } else { [dx, dy] };
+                (dx >= 1.0 && dy >= 1.0).then_some(SketchShape {
+                    kind: ShapeKind::Polygon,
+                    center: *a,
+                    size,
+                    corner: 0.0,
+                    sides: n,
+                    turn: 0.0,
+                    height: 0.0,
+                })
+            }
         }
         PolyMode::Circumscribed => {
             let r_in = dist(*a, *b);
@@ -735,6 +849,7 @@ pub fn poly_shape_from_points(mode: PolyMode, sides: u32, pts: &[[f64; 2]]) -> O
                 corner: 0.0,
                 sides: n,
                 turn,
+                height: 0.0,
             })
         }
         PolyMode::Edge => {
@@ -760,9 +875,15 @@ pub fn poly_shape_from_points(mode: PolyMode, sides: u32, pts: &[[f64; 2]]) -> O
                 corner: 0.0,
                 sides: n,
                 turn,
+                height: 0.0,
             })
         }
     }
+}
+
+/// Construct a `SketchShape` for Polygon / Triangle under `mode`.
+pub fn poly_shape_from_points(mode: PolyMode, sides: u32, pts: &[[f64; 2]]) -> Option<SketchShape> {
+    poly_shape_from_points_ex(mode, sides, pts, false)
 }
 
 #[cfg(test)]
@@ -866,5 +987,40 @@ mod tests {
         assert_eq!(pts.len(), 6);
         assert!(pts.iter().any(|p| dist(*p, [0.0, 0.0]) < 1e-4));
         assert!(pts.iter().any(|p| dist(*p, [10.0, 0.0]) < 1e-4));
+    }
+
+    #[test]
+    fn free_aspect_default_and_shift_lock_aspect_for_circle_rect_polygon() {
+        // Circle/Ellipse Center: default is ellipse (rx, ry); lock_aspect=true is exact circle.
+        let ell = circle_shape_from_points_ex(CircleMode::Center, &[[10.0, 20.0], [40.0, 35.0]], false).unwrap();
+        assert!(!ell.is_circular() && ell.radii() == (30.0, 15.0) && ell.center == [10.0, 20.0]);
+        let circ = circle_shape_from_points_ex(CircleMode::Center, &[[10.0, 20.0], [40.0, 35.0]], true).unwrap();
+        assert!(circ.is_circular() && circ.radii() == (30.0, 30.0) && circ.center == [10.0, 20.0]);
+
+        // Circle/Ellipse TwoPoint: default is bounding ellipse; lock_aspect=true is exact circle pinned at a.
+        let ell2 = circle_shape_from_points_ex(CircleMode::TwoPoint, &[[0.0, 0.0], [40.0, 20.0]], false).unwrap();
+        assert!(!ell2.is_circular() && ell2.center == [20.0, 10.0] && ell2.radii() == (20.0, 10.0));
+        let circ2 = circle_shape_from_points_ex(CircleMode::TwoPoint, &[[0.0, 0.0], [40.0, 20.0]], true).unwrap();
+        assert!(circ2.is_circular() && circ2.center == [20.0, 20.0] && circ2.radii() == (20.0, 20.0));
+
+        // Rect Corner / Center / ThreePoint: default free rect; lock_aspect=true is exact square.
+        let r_free = rect_shape_from_points_ex(RectMode::Corner, &[[10.0, 10.0], [50.0, 30.0]], false).unwrap();
+        assert_eq!(r_free.size, [40.0, 20.0]);
+        let r_sq = rect_shape_from_points_ex(RectMode::Corner, &[[10.0, 10.0], [50.0, 30.0]], true).unwrap();
+        assert_eq!(r_sq.size, [40.0, 40.0]);
+        assert_eq!(r_sq.center, [30.0, 30.0]);
+
+        let rc_sq = rect_shape_from_points_ex(RectMode::Center, &[[10.0, 20.0], [25.0, 28.0]], true).unwrap();
+        assert_eq!(rc_sq.size, [30.0, 30.0]);
+        assert_eq!(rc_sq.center, [10.0, 20.0]);
+
+        let r3_sq = rect_shape_from_points_ex(RectMode::ThreePoint, &[[0.0, 0.0], [20.0, 0.0], [20.0, 8.0]], true).unwrap();
+        assert!(approx(r3_sq.size[0], 20.0, 1e-5) && approx(r3_sq.size[1], 20.0, 1e-5));
+
+        // Polygon Inscribed: default elliptical polygon; lock_aspect=true is regular polygon.
+        let p_free = poly_shape_from_points_ex(PolyMode::Inscribed, 6, &[[0.0, 0.0], [24.0, 12.0]], false).unwrap();
+        assert!(!p_free.is_circular() && p_free.radii() == (24.0, 12.0));
+        let p_reg = poly_shape_from_points_ex(PolyMode::Inscribed, 6, &[[0.0, 0.0], [24.0, 12.0]], true).unwrap();
+        assert!(p_reg.is_circular() && p_reg.radii() == (24.0, 24.0));
     }
 }

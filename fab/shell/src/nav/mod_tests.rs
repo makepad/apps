@@ -439,12 +439,27 @@
 
     #[test]
     fn numpad_emulation_maps_the_top_row() {
-        let nav = Navigator::default();
         let plain = KeyModifiers::default();
         let ctrl = KeyModifiers {
             control: true,
             ..Default::default()
         };
+        // By default, only the dedicated numpad drives camera views/orbit so top-row 1-6 stay
+        // free for selection context shortcuts (Any / Face / Edge / Vertex / Feature / Body).
+        let mut nav = Navigator::default();
+        assert_eq!(nav.preset_for_key(KeyCode::Numpad1, plain), Some(PresetView::Front));
+        assert_eq!(nav.preset_for_key(KeyCode::Numpad1, ctrl), Some(PresetView::Back));
+        assert_eq!(nav.preset_for_key(KeyCode::Numpad3, ctrl), Some(PresetView::Left));
+        assert_eq!(nav.preset_for_key(KeyCode::Numpad7, plain), Some(PresetView::Top));
+        assert!(nav.orbit_step_for_key(KeyCode::Numpad2).is_some());
+        assert_eq!(nav.preset_for_key(KeyCode::Key1, plain), None);
+        assert_eq!(nav.preset_for_key(KeyCode::Key3, plain), None);
+        assert!(nav.orbit_step_for_key(KeyCode::Key2).is_none());
+        assert!(nav.orbit_step_for_key(KeyCode::Key4).is_none());
+        assert!(nav.orbit_step_for_key(KeyCode::Key6).is_none());
+
+        // When numpad emulation is enabled, top-row digits map identically to their numpad twins.
+        nav.emulate_numpad = true;
         assert_eq!(
             nav.preset_for_key(KeyCode::Key1, plain),
             Some(PresetView::Front)
@@ -560,6 +575,86 @@
         let down_part = ViewportInput { rect, kind: ViewportInputKind::PointerDown { button: PointerButton::Primary, pos: from, mods: none, tap_count: 1 }, hit: part_hit };
         nav.handle(&mut cx, &down_part, &mut state);
         assert!(nav.marquee.is_none() && nav.pending.is_some(), "dragging from a 3D part still orbits in Fab");
+    }
+
+    #[test]
+    fn marquee_selects_only_completely_encompassed_3d_and_2d_objects_in_both_drag_directions() {
+        let pane = PaneId::PLATE_ZERO;
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(1000.0, 700.0) };
+
+        let mut state = AppState::default();
+        state.ui.enter(Workspace::Design);
+        state.tool = Tool::Select;
+        state.ui.nav = NavScheme::Fab;
+
+        // Add two 3D parts: part_in (80..100, 80..100, 0..10 mm) wholly inside the marquee, and
+        // part_cross (85..170, 80..100, 0..10 mm) overlapping it but extending well outside.
+        let box_mesh = |min: [f32; 3], max: [f32; 3]| -> crate::model::MeshData {
+            let mut m = crate::model::MeshData::default();
+            for i in 0..8 {
+                let x = if i & 1 == 0 { min[0] } else { max[0] };
+                let y = if i & 2 == 0 { min[1] } else { max[1] };
+                let z = if i & 4 == 0 { min[2] } else { max[2] };
+                m.positions.push([x, y, z]);
+                m.normals.push([0.0, 0.0, 1.0]);
+            }
+            m.indices.extend_from_slice(&[0, 1, 3, 0, 3, 2, 4, 5, 7, 4, 7, 6]);
+            m
+        };
+        let el_in = ElementId(0);
+        let el_cross = ElementId(1);
+        let model = crate::model::ModelData {
+            meshes: vec![
+                box_mesh([0.080, 0.080, 0.0], [0.100, 0.100, 0.010]),
+                box_mesh([0.085, 0.080, 0.0], [0.170, 0.100, 0.010]),
+            ],
+            elements: vec![
+                crate::model::ElementData { id: el_in, name: "a/in".into(), meshes: vec![crate::model::MeshRef::identity(crate::model::MeshId::from_index(0))], ..Default::default() },
+                crate::model::ElementData { id: el_cross, name: "b/cross".into(), meshes: vec![crate::model::MeshRef::identity(crate::model::MeshId::from_index(1))], ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        state.scene = std::sync::Arc::new(crate::model::Scene::from_model(model, &mut |_| {}));
+        state.plate.parts = vec![
+            PlatePart { object: "a/in".into(), script: "a".into(), name: "in".into(), element: Some(el_in), min_mm: [80.0, 80.0, 0.0], max_mm: [100.0, 100.0, 10.0], ..Default::default() },
+            PlatePart { object: "b/cross".into(), script: "b".into(), name: "cross".into(), element: Some(el_cross), min_mm: [85.0, 80.0, 0.0], max_mm: [170.0, 100.0, 10.0], ..Default::default() },
+        ];
+
+        // Add two 2D sketch objects: spline_in fully inside, spline_cross extending past both sides.
+        state.plate.sketches = vec![
+            SketchSpline { instance: "sketch1".into(), name: "spline_in".into(), z: 0.0, points: vec![[82.0, 82.0], [98.0, 82.0], [98.0, 98.0], [82.0, 98.0]], smooth: false, closed: true, handles: Vec::new(), shape: None, text: None, plane: None, project: None },
+            SketchSpline { instance: "sketch1".into(), name: "spline_cross".into(), z: 0.0, points: vec![[50.0, 90.0], [90.0, 90.0], [150.0, 90.0]], smooth: true, closed: false, handles: Vec::new(), shape: None, text: None, plane: None, project: None },
+        ];
+
+        // Compute tight screen box around part_in (80..100, 80..100, 0..10 mm).
+        let proj = ViewProjector::new(*state.view.camera(pane), rect);
+        let (mut lo, mut hi) = (dvec2(f64::MAX, f64::MAX), dvec2(f64::MIN, f64::MIN));
+        for i in 0..8 {
+            let c = vec3(
+                if i & 1 == 0 { 0.080 } else { 0.100 },
+                if i & 2 == 0 { 0.080 } else { 0.100 },
+                if i & 4 == 0 { 0.0 } else { 0.010 },
+            );
+            let s = proj.project(c).unwrap();
+            lo = dvec2(lo.x.min(s.x), lo.y.min(s.y));
+            hi = dvec2(hi.x.max(s.x), hi.y.max(s.y));
+        }
+        let from = lo - dvec2(4.0, 4.0);
+        let to = hi + dvec2(4.0, 4.0);
+
+        // Test BOTH left-to-right (from -> to) AND right-to-left (to -> from) drags: neither may
+        // select overlapping-only part_cross or spline_cross.
+        for (label, a, b) in [("left-to-right", from, to), ("right-to-left", to, from)] {
+            let m = Marquee { from: a, to: b, additive: false, active: true };
+            let picked_3d = marquee_pick(&state, pane, rect, &m);
+            assert_eq!(picked_3d, vec![el_in], "{label}: 3D marquee must select only completely encompassed part");
+            let picked_2d = crate::tools::sketch::marquee_pick(&state, pane, rect, a, b, &picked_3d);
+            assert_eq!(
+                picked_2d,
+                vec![("sketch1".to_string(), "spline_in".to_string())],
+                "{label}: 2D marquee must select only completely encompassed spline"
+            );
+        }
     }
 
     /// In Sculpt and Paint, bare primary drags belong to the brush and secondary drags still pan,
@@ -694,6 +789,59 @@
         assert!((state.view.camera(pane).eye - released.eye).length() < 1e-6, "released, it stops");
         assert!(!nav.needs_frames(), "released, it asks for no frames");
         assert!((start.eye - released.eye).length() > 1e-3);
+    }
+
+    #[test]
+    fn held_numpad_orbit_keys_stay_strictly_axis_aligned() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let pane = PaneId::PRIMARY;
+        for (key, is_horizontal) in [
+            (KeyCode::Numpad4, true),
+            (KeyCode::Numpad6, true),
+            (KeyCode::Numpad8, false),
+            (KeyCode::Numpad2, false),
+        ] {
+            let mut state = AppState::default();
+            let cam = state.view.camera_mut(pane);
+            cam.target = vec3(0.0, 0.0, 0.0);
+            cam.eye = vec3(0.0, -1.0, 0.0);
+            cam.up = orbit::WORLD_UP;
+            let axis0 = if is_horizontal { cam.true_up() } else { cam.right() };
+            let mut nav = Navigator::default();
+            nav.pane = pane;
+
+            send(&mut nav, &mut cx, &mut state, ViewportInputKind::KeyDown { key, mods: KeyModifiers::default(), repeat: false });
+            let mut time = 0.0;
+            for i in 0..90 {
+                if i % 6 == 3 {
+                    let resp = nav.handle(
+                        &mut cx,
+                        &ViewportInput {
+                            rect: TEST_RECT,
+                            kind: ViewportInputKind::KeyDown { key, mods: KeyModifiers::default(), repeat: true },
+                            hit: None,
+                        },
+                        &mut state,
+                    );
+                    assert!(resp.consumed, "{key:?} repeat should be consumed");
+                }
+                time += 1.0 / 60.0;
+                send(&mut nav, &mut cx, &mut state, ViewportInputKind::Frame { dt: 1.0 / 60.0, time });
+                let cur = *state.view.camera(pane);
+                let axis_now = if is_horizontal { cur.true_up() } else { cur.right() };
+                assert!(
+                    (axis_now - axis0).length() < 1e-3,
+                    "{key:?} frame {i}: rotation drifted off axis (expected {axis0:?}, got {axis_now:?})"
+                );
+                let boom = (cur.eye - cur.target).normalize();
+                assert!(
+                    boom.dot(axis0).abs() < 1e-3,
+                    "{key:?} frame {i}: boom drifted out of axis-aligned plane (dot={})",
+                    boom.dot(axis0)
+                );
+            }
+            send(&mut nav, &mut cx, &mut state, ViewportInputKind::KeyUp { key, mods: KeyModifiers::default() });
+        }
     }
 
     #[test]
@@ -864,4 +1012,255 @@
                 assert!(nav.anim.is_none(), "{scheme:?}/ortho={ortho}: fresh active scroll cancels glide");
             }
         }
+    }
+
+    #[test]
+    fn shift_o_orbits_around_selection_while_bare_o_is_unconsumed() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut state = AppState::default();
+        let mut nav = Navigator::default();
+        let bare = nav.handle(
+            &mut cx,
+            &ViewportInput {
+                rect: TEST_RECT,
+                kind: ViewportInputKind::KeyDown { key: KeyCode::KeyO, mods: KeyModifiers::default(), repeat: false },
+                hit: None,
+            },
+            &mut state,
+        );
+        assert!(!bare.consumed, "bare O must not be consumed by Navigator (reserved for draw circle)");
+        let shifted = nav.handle(
+            &mut cx,
+            &ViewportInput {
+                rect: TEST_RECT,
+                kind: ViewportInputKind::KeyDown {
+                    key: KeyCode::KeyO,
+                    mods: KeyModifiers { shift: true, ..Default::default() },
+                    repeat: false,
+                },
+                hit: None,
+            },
+            &mut state,
+        );
+        assert!(shifted.consumed, "Shift+O must trigger orbit around selection");
+    }
+
+    #[test]
+    fn orbit_turns_around_selected_object_feature_and_subelement_pick() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let pane = PaneId::PRIMARY;
+        let mut state = AppState::default();
+        state.plate.bed_max = [350.0, 320.0];
+        let mut scene = Scene::empty();
+        let a_id = ElementId::from_index(0);
+        let b_id = ElementId::from_index(1);
+        let a_bounds = Aabb { min: vec3(0.05, 0.05, 0.0), max: vec3(0.09, 0.09, 0.04) };
+        let b_bounds = Aabb { min: vec3(0.22, 0.20, 0.0), max: vec3(0.28, 0.26, 0.06) };
+        for (id, name, bounds) in [(a_id, "part/a", a_bounds), (b_id, "part/b", b_bounds)] {
+            scene.elements.push(Element { id, name: name.into(), bounds: aabb_empty(), ranges: Vec::new(), triangle_count: 0 });
+            scene.set_field_bounds(id, bounds);
+            state.plate.parts.push(PlatePart {
+                object: name.into(),
+                element: Some(id),
+                printed: true,
+                model_from_printer: [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                ],
+                ..Default::default()
+            });
+        }
+        state.scene = std::sync::Arc::new(scene);
+        let cam = state.view.camera_mut(pane);
+        (cam.target, cam.eye) = (vec3(0.175, 0.16, 0.02), vec3(0.55, -0.25, 0.35));
+
+        let orbit_at = |state: &mut AppState, cx: &mut Cx, hit: Option<RayHit>| {
+            let mut nav = Navigator::default();
+            let pos = dvec2(400.0, 300.0);
+            let mods = KeyModifiers::default();
+            nav.handle(cx, &ViewportInput { rect: TEST_RECT, kind: ViewportInputKind::PointerDown { button: PointerButton::Middle, pos, mods, tap_count: 1 }, hit }, state);
+            for _ in 0..4 {
+                nav.handle(cx, &ViewportInput { rect: TEST_RECT, kind: ViewportInputKind::PointerMove { pos, delta: dvec2(8.0, -4.0), mods, buttons: 4 }, hit }, state);
+            }
+            nav.handle(cx, &ViewportInput { rect: TEST_RECT, kind: ViewportInputKind::Frame { dt: 1.0 / 60.0, time: 1.0 }, hit: None }, state);
+            nav.pivot.expect("orbit pivot")
+        };
+
+        // 1. With part A selected, dragging on part B (or the plate) still orbits around part A's centre.
+        state.scene_state.select_only(a_id);
+        let hit_b = RayHit { element: b_id, batch: u32::MAX, triangle: u32::MAX, t: 0.2, point: vec3(0.25, 0.23, 0.06), normal: vec3(0.0, 0.0, 1.0), bary: [0.0, 0.0] };
+        let pivot = orbit_at(&mut state, &mut cx, Some(hit_b));
+        assert!((pivot - aabb_center(&a_bounds)).length() < 1e-5, "expected selected part A centre, got {pivot:?}");
+
+        // 2. With a feature focused on part A, orbiting turns around that focused feature's centre.
+        state.params.focus = Some("part/boss".into());
+        state.params.parts.push(std::sync::Arc::new(crate::params::PartParamsView {
+            object: "part/a".into(),
+            boxes: vec![crate::params::ObjectBox {
+                object: "part/boss".into(),
+                min: [70.0, 70.0, 40.0],
+                max: [90.0, 90.0, 60.0],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        let pivot = orbit_at(&mut state, &mut cx, Some(hit_b));
+        assert!((pivot - vec3(0.08, 0.08, 0.05)).length() < 1e-5, "expected focused feature centre, got {pivot:?}");
+
+        // 3. With a face picked on part A, orbiting turns around that picked face's centre.
+        state.picks.list = std::sync::Arc::new(vec![crate::tools::picks::PickView {
+            id: "p1".into(),
+            kind: "face".into(),
+            label: "a.top".into(),
+            object: "part/a".into(),
+            at: Some(([70.0, 70.0, 40.0], [0.0, 0.0, 1.0])),
+            bounds: None,
+            outline: std::sync::Arc::new(vec![
+                vec![[50.0, 50.0, 40.0], [90.0, 50.0, 40.0]],
+                vec![[90.0, 50.0, 40.0], [90.0, 90.0, 40.0]],
+            ]),
+            surface: None,
+            tint: Vec::new(),
+        }]);
+        let pivot = orbit_at(&mut state, &mut cx, None);
+        assert!((pivot - vec3(0.07, 0.07, 0.04)).length() < 1e-5, "expected picked face centre, got {pivot:?}");
+    }
+
+    #[test]
+    fn period_frames_selected_feature_not_just_owning_object() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let pane = PaneId::PRIMARY;
+        let mut state = AppState::default();
+        state.plate.bed_max = [350.0, 320.0];
+        let mut scene = Scene::empty();
+        let a_id = ElementId::from_index(0);
+        // Large 200 x 200 x 100 mm body centred at (0.10, 0.10, 0.05).
+        let a_bounds = Aabb { min: vec3(0.0, 0.0, 0.0), max: vec3(0.20, 0.20, 0.10) };
+        scene.elements.push(Element { id: a_id, name: "part/body".into(), bounds: aabb_empty(), ranges: Vec::new(), triangle_count: 0 });
+        scene.set_field_bounds(a_id, a_bounds);
+        scene.bounds = a_bounds;
+        state.plate.parts.push(PlatePart {
+            object: "part/body".into(),
+            element: Some(a_id),
+            printed: true,
+            model_from_printer: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            ..Default::default()
+        });
+        state.scene = std::sync::Arc::new(scene);
+        state.scene_state.select_only(a_id);
+        state.params.parts.push(std::sync::Arc::new(crate::params::PartParamsView {
+            object: "part/body".into(),
+            boxes: vec![crate::params::ObjectBox {
+                object: "part/corner_boss".into(),
+                min: [170.0, 170.0, 80.0],
+                max: [190.0, 190.0, 100.0],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+
+        let press_period = |state: &mut AppState, cx: &mut Cx| -> Camera {
+            let mut nav = Navigator::default();
+            nav.handle(
+                cx,
+                &ViewportInput {
+                    rect: TEST_RECT,
+                    kind: ViewportInputKind::KeyDown { key: KeyCode::Period, mods: KeyModifiers::default(), repeat: false },
+                    hit: None,
+                },
+                state,
+            );
+            // Advance glide to completion.
+            for step in 1..=60 {
+                nav.handle(
+                    cx,
+                    &ViewportInput {
+                        rect: TEST_RECT,
+                        kind: ViewportInputKind::Frame { dt: 1.0 / 60.0, time: step as f64 / 60.0 },
+                        hit: None,
+                    },
+                    state,
+                );
+            }
+            *state.view.camera(pane)
+        };
+
+        // 1. Whole object only -> frames body centre (0.10, 0.10, 0.05).
+        let cam_body = press_period(&mut state, &mut cx);
+        assert!((cam_body.target - aabb_center(&a_bounds)).length() < 1e-4, "body centre: {:?}", cam_body.target);
+
+        // 2. Focused feature (`params.focus`) on the corner -> frames boss centre (0.18, 0.18, 0.09) closer than body.
+        state.params.focus = Some("part/corner_boss".into());
+        let cam_feat = press_period(&mut state, &mut cx);
+        assert!((cam_feat.target - vec3(0.18, 0.18, 0.09)).length() < 1e-4, "focused feature centre: {:?}", cam_feat.target);
+        assert!(cam_feat.distance() < cam_body.distance() * 0.5, "should zoom in to feature: {} vs {}", cam_feat.distance(), cam_body.distance());
+
+        // 3. Tree-selected feature (`source.selected` without `params.focus`) -> still frames that feature.
+        state.params.focus = None;
+        state.source.instance = "part".into();
+        state.source.selected = Some("corner_boss".into());
+        let cam_tree = press_period(&mut state, &mut cx);
+        assert!((cam_tree.target - vec3(0.18, 0.18, 0.09)).length() < 1e-4, "tree feature centre: {:?}", cam_tree.target);
+        state.source.selected = None;
+
+        // 4. Picked face on top-left corner -> frames the picked face, NOT the whole body.
+        state.picks.list = std::sync::Arc::new(vec![crate::tools::picks::PickView {
+            id: "p_face".into(),
+            kind: "face".into(),
+            label: "body.top_pocket".into(),
+            object: "part/body".into(),
+            at: Some(([20.0, 180.0, 100.0], [0.0, 0.0, 1.0])),
+            bounds: None,
+            outline: std::sync::Arc::new(vec![
+                vec![[10.0, 170.0, 100.0], [30.0, 170.0, 100.0], [30.0, 190.0, 100.0], [10.0, 190.0, 100.0]],
+            ]),
+            surface: Some(std::sync::Arc::new(crate::tools::picks::PickSurface {
+                positions: vec![[10.0, 170.0, 100.0], [30.0, 170.0, 100.0], [30.0, 190.0, 100.0], [10.0, 190.0, 100.0]],
+                indices: vec![0, 1, 2, 0, 2, 3],
+            })),
+            tint: Vec::new(),
+        }]);
+        let cam_face = press_period(&mut state, &mut cx);
+        assert!((cam_face.target - vec3(0.02, 0.18, 0.10)).length() < 1e-4, "picked face centre: {:?}", cam_face.target);
+
+        // 5. Picked single vertex (`at` only) -> centres cleanly on vertex with sane camera distance & ortho clip planes.
+        state.picks.list = std::sync::Arc::new(vec![crate::tools::picks::PickView {
+            id: "p_vtx".into(),
+            kind: "spot".into(),
+            label: "v0".into(),
+            object: "part/body".into(),
+            at: Some(([195.0, 5.0, 100.0], [0.0, 0.0, 1.0])),
+            bounds: None,
+            outline: std::sync::Arc::new(Vec::new()),
+            surface: None,
+            tint: Vec::new(),
+        }]);
+        state.view.camera_mut(pane).ortho = true;
+        let cam_vtx = press_period(&mut state, &mut cx);
+        assert!((cam_vtx.target - vec3(0.195, 0.005, 0.10)).length() < 1e-4, "picked vertex centre: {:?}", cam_vtx.target);
+        assert!(cam_vtx.distance().is_finite() && cam_vtx.distance() > 0.01);
+        assert!(cam_vtx.far > cam_vtx.near + 0.2, "ortho clip planes must keep full body unclipped: near={} far={}", cam_vtx.near, cam_vtx.far);
+
+        // 6. Selected measurement (with no picks/parts selected) -> frames the measurement.
+        state.picks.list = std::sync::Arc::new(Vec::new());
+        state.scene_state.selection.set.clear();
+        state.view.camera_mut(pane).ortho = false;
+        state.measurements.push(Measurement {
+            name: None,
+            kind: MeasureKind::Distance,
+            points: vec![vec3(0.01, 0.02, 0.03), vec3(0.05, 0.02, 0.03)],
+            value: 0.04,
+            label: "40.0 mm".into(),
+            circle: None,
+            gap: None,
+            normals: Vec::new(),
+        });
+        state.selected_measure = Some(0);
+        let cam_meas = press_period(&mut state, &mut cx);
+        assert!((cam_meas.target - vec3(0.03, 0.02, 0.03)).length() < 1e-4, "selected measurement centre: {:?}", cam_meas.target);
     }

@@ -5,6 +5,9 @@
 //! the file browser, the keymap help, the command palette).
 
 pub mod about;
+pub mod ai_panel;
+pub mod analysis_panel;
+pub mod analysis_side;
 pub mod arm;
 pub mod scan;
 pub mod busy;
@@ -90,11 +93,14 @@ pub fn script_mod(vm: &mut ScriptVm) {
     scan::script_mod(vm);
     force::script_mod(vm);
     mech_actions::script_mod(vm);
+    analysis_side::script_mod(vm);
     progress_card::script_mod(vm);
     view_pie::script_mod(vm);
     stage::script_mod(vm);
     device3d::script_mod(vm);
     slice_panel::script_mod(vm);
+    analysis_panel::script_mod(vm);
+    ai_panel::script_mod(vm);
     keymap::script_mod(vm);
     about::script_mod(vm);
     model_sources::script_mod(vm);
@@ -156,6 +162,10 @@ pub fn redraw_now(cx: &mut Cx, root: &WidgetRef, paths: &[&[LiveId]]) {
                 for body in bodies {
                     body.widget(cx, ids!(part_side)).redraw(cx);
                 }
+            }
+            // Slice, Strength, Force and Mechanics are consolidated into Analysis: redraw it too.
+            if matches!(editor, editors::Editor::Slice | editors::Editor::Strength | editors::Editor::Force | editors::Editor::Mechanics) {
+                dock.redraw_tab(cx, editors::Editor::Analysis.tab());
             }
             if editor.repeatable() {
                 let tabs: Vec<LiveId> = dock.borrow_mut().map(|mut dock| {

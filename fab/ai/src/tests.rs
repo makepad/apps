@@ -1828,7 +1828,7 @@ fn viewport_step_points_rows_and_marker_moves() {
     let source = format!("{PRELUDE}{CUT_SECTION}let eased = m.brep.fillet(body, 3mm, {{edges: m.edge(body.side(section.front), body.side(section.right))}})\nlet shelled = m.brep.shell(eased, 2mm, {{open: body.top}})\nobject(shelled)\n");
     tool_ok(&mut s, "script", &[("request_id", "cut"), ("expected", &h), ("script", "cut.cad.splash"), ("source", &source)]);
     let hit = ViewHit { object: "cut/shelled".into(), on: "cut/eased".into(), at: [20., 30., -10.], normal: [0., 1., 0.], dir: [0., -1., 0.], depth: 100., pixel: 0.1 };
-    let point = |gesture| ViewPick::Point { hit: Some(hit.clone()), gesture, kind: "any".into() };
+    let point = |gesture| ViewPick::Point { hit: Some(hit.clone()), gesture, kind: "any".into(), edge_loop: false };
     let click = s.view_pick(point(Gesture::Click { add: false }));
     assert!(click.ok, "installed step hit should resolve: {}", click.text);
     let pick = &s.picks.list[0];
@@ -3613,6 +3613,402 @@ fn direct_modify_plans_work_for_exact_and_mesh_parts() {
     assert!(src.contains("m.offset(") && src.contains("m.shell(") && src.contains("m.mirror(") && src.contains("[-5mm, 0mm, 0mm]"), "mesh modify ops script:\n{src}");
 }
 
+#[test]
+fn sketch_extrude_bidirectional_edge_bevel_and_preservation() {
+    use fab_model::sketch::{Make, Sketch, Solid, Spline};
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+    s.rebuild().unwrap();
+    let mut sk = Sketch::default();
+    sk.splines.push(Spline {
+        name: "spline1".into(),
+        points: vec![[100.0, 100.0], [140.0, 100.0], [140.0, 140.0], [100.0, 140.0]],
+        z: 0.0,
+        smooth: false,
+        closed: true,
+        handles: Vec::new(),
+        shape: Some("rect 120 120 40 40 0 4 0".into()),
+        plane: None,
+        project: None,
+    });
+    sk.solids.push(Solid {
+        name: "extrude1".into(),
+        make: Make::Extrude {
+            of: "spline1".into(),
+            height: 60.0,
+            top: 5.0,
+            bottom: 0.0,
+            top_chamfer: false,
+            bottom_chamfer: false,
+            taper: [1.0, 1.0],
+            twist: 0.0,
+        },
+    });
+    let changes = fab_model::sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sk);
+    let r = s.commit("create sketch extrude", changes);
+    assert!(r.ok, "create sketch extrude failed: {}", r.text);
+
+    // 1. Select a vertical edge on the top-filleted extrusion and build a bidirectional EdgeBevelPlan.
+    let pick = s.call(
+        "select",
+        &args(r#"{"set":[{"solid":"sketch1/extrude1_done","select":"m.edge(extrude1_body.side(0), extrude1_body.side(1))"}]}"#),
+        None,
+    );
+    assert!(pick.ok, "pick failed: {}", pick.text);
+    let eb = s.edge_bevel_plan(&[]).expect("edge_bevel_plan must succeed on sketch extrusion edge");
+    assert!(eb.chamfer.is_some(), "exact edge bevel must expose both round and chamfer plans");
+
+    // 2. Commit Fillet 3.0 mm and inspect CommittedBevel.
+    let r_fillet = s.commit("fillet vertical edge", eb.round.template.changes(3.0));
+    assert!(r_fillet.ok, "fillet commit failed: {}", r_fillet.text);
+    let compiled = s.compiled.as_ref().expect("compiled program present");
+    let (bevel, is_chamfer) = crate::round::committed_bevel(compiled, "sketch1.cad.splash", "extrude1_done")
+        .expect("committed_bevel must extract base and edges from committed BrepFillet");
+    assert!(!is_chamfer && bevel.is_brep);
+
+    // 3. Swap committed Fillet -> Chamfer 2.5 mm directly without re-picking the consumed sharp edge.
+    let r_swap = s.commit("swap to chamfer", bevel.switch_template(true).changes(2.5));
+    assert!(r_swap.ok, "post-commit Fillet -> Chamfer swap failed: {}", r_swap.text);
+    let src_chamfer = s.model.source("sketch1.cad.splash").unwrap().to_string();
+    assert!(src_chamfer.contains("m.brep.chamfer(extrude1_done_base, 2.5mm"), "expected chamfer rewrite:\n{src_chamfer}");
+
+    // 4. Subsequent Sketch::parse -> edit height -> Sketch::source preserves the edge bevel!
+    let mut parsed = Sketch::parse(&src_chamfer).expect("beveled sketch must still parse as a Sketch");
+    assert!(parsed.has_post_ops("extrude1"), "parsed sketch must remember post-op edge bevel");
+    if let Make::Extrude { height, .. } = &mut parsed.solids[0].make {
+        *height = 80.0;
+    }
+    let regenerated = parsed.source();
+    assert!(
+        regenerated.contains("m.brep.chamfer(extrude1_done_base, 2.5mm"),
+        "Sketch::source must preserve edge bevel after height edit:\n{regenerated}"
+    );
+    let r_edit = s.commit(
+        "raise beveled extrusion height",
+        fab_model::sketch::changes("sketch1", "sketch1.cad.splash", false, false, &parsed),
+    );
+    assert!(r_edit.ok, "rebuilding sketch with preserved edge bevel failed: {}", r_edit.text);
+
+    // 5. Removing the solid via Sketch::without_solids prunes its post-ops cleanly.
+    let pruned = parsed.without_solids(&["extrude1".to_string()]);
+    assert!(!pruned.has_post_ops("extrude1"));
+    assert!(!pruned.source().contains("m.brep.chamfer("));
+
+    // 6. Clearing bevel back to 0 mm sharp works and Sketch::parse collapses the identity alias.
+    let r_clear = s.commit("clear edge bevel", bevel.clear_template().changes(0.0));
+    assert!(r_clear.ok, "clear edge bevel failed: {}", r_clear.text);
+    let src_cleared = s.model.source("sketch1.cad.splash").unwrap().to_string();
+    let parsed_cleared = Sketch::parse(&src_cleared).expect("cleared sketch parses");
+    assert!(!parsed_cleared.has_post_ops("extrude1"), "identity alias collapses after clearing to 0 mm");
+
+    // 7. Re-applying Fillet on two vertical edges selected together works watertight.
+    let pick2 = s.call(
+        "select",
+        &args(r#"{"set":[
+            {"solid":"sketch1/extrude1_done","select":"m.edge(extrude1_body.side(0), extrude1_body.side(1))"},
+            {"solid":"sketch1/extrude1_done","select":"m.edge(extrude1_body.side(2), extrude1_body.side(3))"}
+        ]}"#),
+        None,
+    );
+    assert!(pick2.ok, "multi-edge pick failed: {}", pick2.text);
+    let eb2 = s.edge_bevel_plan(&[]).expect("multi-edge edge_bevel_plan succeeds");
+    assert!(eb2.chamfer.is_some());
+    let r_multi = s.commit("fillet two edges", eb2.round.template.changes(3.0));
+    assert!(r_multi.ok, "multi-edge fillet commit failed: {}", r_multi.text);
+}
+
+#[test]
+fn edge_pick_includes_beveled_continuation_for_fillet_and_chamfer() {
+    use fab_model::sketch::{Make, Sketch, Solid, Spline};
+    let make_session = |top: f64, top_chamfer: bool, bottom: f64| {
+        let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+        s.rebuild().unwrap();
+        let mut sk = Sketch::default();
+        sk.splines.push(Spline {
+            name: "spline1".into(),
+            points: vec![[100.0, 100.0], [140.0, 100.0], [140.0, 140.0], [100.0, 140.0]],
+            z: 0.0,
+            smooth: false,
+            closed: true,
+            handles: Vec::new(),
+            shape: Some("rect 120 120 40 40 0 4 0".into()),
+            plane: None,
+            project: None,
+        });
+        sk.solids.push(Solid {
+            name: "extrude1".into(),
+            make: Make::Extrude {
+                of: "spline1".into(),
+                height: 60.0,
+                top,
+                bottom,
+                top_chamfer,
+                bottom_chamfer: false,
+                taper: [1.0, 1.0],
+                twist: 0.0,
+            },
+        });
+        let changes = fab_model::sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sk);
+        let r = s.commit("create", changes);
+        assert!(r.ok, "create failed: {}", r.text);
+        s
+    };
+
+    // 1. Sharp (unbeveled) extrusion: picking vertical edge yields a plain 1-segment edge.
+    {
+        let mut s = make_session(0.0, false, 0.0);
+        let r = s.call("select", &args(r#"{"set":[{"solid":"sketch1/extrude1_done","kind":"edge","at":[140,30,-100]}]}"#), None);
+        assert!(r.ok, "sharp edge pick failed: {}", r.text);
+        assert_eq!(s.picks.list.len(), 1);
+        assert_eq!(s.picks.list[0].kind, crate::picks::Kind::Edge);
+        assert_eq!(s.picks.list[0].outline.len(), 1);
+        assert_eq!(s.picks.list[0].selector.as_deref(), Some("m.edge(extrude1_body.side(0), extrude1_body.side(1))"));
+    }
+
+    // 2. Top-filleted, top+bottom-filleted, and top-chamfered extrusions: picking either the
+    // straight vertical edge OR its beveled continuation selects the full chain and bevels cleanly.
+    for (label, top_chamfer, bottom, expected_segments) in [
+        ("top_fillet", false, 0.0, 2usize),
+        ("top_and_bottom_fillet", false, 4.0, 3usize),
+        ("top_chamfer", true, 0.0, 2usize),
+    ] {
+        let mut s = make_session(5.0, top_chamfer, bottom);
+        let b = s.exact_body("sketch1/extrude1_done").unwrap().unwrap();
+        let bevel_edge = b
+            .edges
+            .iter()
+            .find(|e| {
+                !e.smooth
+                    && e.points.first().is_some_and(|p| (p[0] - 140.0).abs() < 0.1 && (p[1] - 55.0).abs() < 0.1 && (p[2] + 100.0).abs() < 0.1)
+                    && e.points.last().is_some_and(|p| p[1] > 59.0)
+            })
+            .unwrap_or_else(|| panic!("{label}: expected top corner bevel continuation edge"));
+        let bevel_mid = bevel_edge.points[bevel_edge.points.len() / 2];
+
+        // Click straight vertical edge with kind:"edge" -> automatically selects the full chain including beveled part(s).
+        let pick_vert = s.call("select", &args(r#"{"set":[{"solid":"sketch1/extrude1_done","kind":"edge","at":[140,30,-100]}]}"#), None);
+        assert!(pick_vert.ok, "{label} vert pick failed: {}", pick_vert.text);
+        assert_eq!(s.picks.list.len(), 1);
+        assert_eq!(s.picks.list[0].kind, crate::picks::Kind::Chain, "{label}: expected Chain");
+        assert_eq!(s.picks.list[0].outline.len(), expected_segments, "{label}: expected {expected_segments} segments in outline");
+        let sel_from_vert = s.picks.list[0].selector.clone();
+        assert_eq!(sel_from_vert.as_deref(), Some("m.edge(extrude1_body.side(0), extrude1_body.side(1), {chain: true})"));
+
+        // Click directly on the curved/angled beveled continuation -> selects the exact same canonical chain!
+        let bevel_req = format!(
+            r#"{{"set":[{{"solid":"sketch1/extrude1_done","kind":"edge","at":[{},{},{}]}}]}}"#,
+            bevel_mid[0], bevel_mid[1], bevel_mid[2]
+        );
+        let pick_bevel = s.call("select", &args(&bevel_req), None);
+        assert!(pick_bevel.ok, "{label} bevel pick failed: {}", pick_bevel.text);
+        assert_eq!(s.picks.list.len(), 1);
+        assert_eq!(s.picks.list[0].kind, crate::picks::Kind::Chain, "{label}: bevel pick must also select Chain");
+        assert_eq!(s.picks.list[0].outline.len(), expected_segments, "{label}: bevel pick outline count");
+        assert_eq!(s.picks.list[0].selector, sel_from_vert, "{label}: clicking bevel part must yield identical canonical selector");
+
+        // Both Fillet and Chamfer commit watertight across the full chain.
+        let eb = s.edge_bevel_plan(&[]).unwrap_or_else(|e| panic!("{label} edge_bevel_plan failed: {e}"));
+        let rf = s.commit("fillet beveled chain", eb.round.template.changes(3.0));
+        assert!(rf.ok, "{label} fillet chain failed: {}", rf.text);
+        assert!(s.undo_redo(fab_model::HistoryAction::Undo).ok);
+
+        let pick_again = s.call("select", &args(r#"{"set":[{"solid":"sketch1/extrude1_done","kind":"edge","at":[140,30,-100]}]}"#), None);
+        assert!(pick_again.ok);
+        let eb = s.edge_bevel_plan(&[]).unwrap();
+        let rc = s.commit("chamfer beveled chain", eb.chamfer.unwrap().template.changes(3.0));
+        assert!(rc.ok, "{label} chamfer chain failed: {}", rc.text);
+    }
+}
+
+#[test]
+fn beveled_edge_chain_overflow_refuses_fast_with_fit_hint() {
+    use fab_model::sketch::{Make, Sketch, Solid, Spline};
+    for (label, bottom, expected_hint) in [
+        ("top_fillet", 0.0, "(fits up to 4.9 mm)"),
+        ("top_and_bottom_fillet", 4.0, "(fits up to 3.9 mm)"),
+    ] {
+        let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Fast);
+        s.rebuild().unwrap();
+        let mut sk = Sketch::default();
+        sk.splines.push(Spline {
+            name: "spline1".into(),
+            points: vec![[100.0, 100.0], [140.0, 100.0], [140.0, 140.0], [100.0, 140.0]],
+            z: 0.0,
+            smooth: false,
+            closed: true,
+            handles: Vec::new(),
+            shape: Some("rect 120 120 40 40 0 4 0".into()),
+            plane: None,
+            project: None,
+        });
+        sk.solids.push(Solid {
+            name: "extrude1".into(),
+            make: Make::Extrude {
+                of: "spline1".into(),
+                height: 60.0,
+                top: 5.0,
+                bottom,
+                top_chamfer: false,
+                bottom_chamfer: false,
+                taper: [1.0, 1.0],
+                twist: 0.0,
+            },
+        });
+        let changes = fab_model::sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sk);
+        assert!(s.commit("create", changes).ok);
+        let r = s.call("select", &args(r#"{"set":[{"solid":"sketch1/extrude1_done","kind":"edge","at":[140,30,-100]}]}"#), None);
+        assert!(r.ok);
+        let eb = s.edge_bevel_plan(&[]).unwrap();
+        let ch = eb.chamfer.as_ref().unwrap();
+
+        for (op, tpl) in [("fillet", &eb.round.template), ("chamfer", &ch.template)] {
+            // Overflowing size must refuse cleanly with the exact fit hint both in preview and probe.
+            let err = s.preview_changes(&tpl.changes(6.0), None).err()
+                .unwrap_or_else(|| panic!("{label} {op} 6mm should refuse"));
+            assert!(
+                err.contains(expected_hint),
+                "{label} {op} 6mm should report {expected_hint}, got: {err}"
+            );
+            let probe_err = s.model.probe_instance_brep(&tpl.changes(6.0), "sketch1", fab_model::Modelling::Fast, None)
+                .expect_err("probe should refuse overflowing bevel");
+            assert!(
+                probe_err.contains(expected_hint),
+                "{label} {op} 6mm probe should report {expected_hint}, got: {probe_err}"
+            );
+            // Valid size below the existing bevel radius succeeds via both probe and preview_changes.
+            assert!(
+                s.model.probe_instance_brep(&tpl.changes(3.0), "sketch1", fab_model::Modelling::Fast, None).is_ok(),
+                "{label} {op} 3mm probe should succeed"
+            );
+            assert!(
+                s.preview_changes(&tpl.changes(3.0), None).is_ok(),
+                "{label} {op} 3mm preview should succeed"
+            );
+        }
+    }
+}
+
+#[test]
+fn beveled_edges_can_be_reselected_and_reedited_in_edge_and_any_modes() {
+    use fab_model::sketch::{Make, Sketch, Solid, Spline};
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Fast);
+    s.rebuild().unwrap();
+    let mut sk = Sketch::default();
+    sk.splines.push(Spline {
+        name: "spline1".into(),
+        points: vec![[100.0, 100.0], [140.0, 100.0], [140.0, 140.0], [100.0, 140.0]],
+        z: 0.0,
+        smooth: false,
+        closed: true,
+        handles: Vec::new(),
+        shape: Some("rect 120 120 40 40 0 4 0".into()),
+        plane: None,
+        project: None,
+    });
+    sk.solids.push(Solid {
+        name: "extrude1".into(),
+        make: Make::Extrude {
+            of: "spline1".into(),
+            height: 60.0,
+            top: 5.0,
+            bottom: 0.0,
+            top_chamfer: false,
+            bottom_chamfer: false,
+            taper: [1.0, 1.0],
+            twist: 0.0,
+        },
+    });
+    assert!(s.commit("create", fab_model::sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sk)).ok);
+
+    // 1. Bevel corner 1 (+X, -Z at [140, 30, -100]) with Fillet 3 mm, then clear picks.
+    let r = s.call("select", &args(r#"{"set":[{"solid":"sketch1/extrude1_done","kind":"edge","at":[140,30,-100]}]}"#), None);
+    assert!(r.ok, "initial edge pick failed: {}", r.text);
+    let eb1 = s.edge_bevel_plan(&[]).unwrap();
+    assert!(s.commit("fillet corner 1", eb1.round.template.changes(3.0)).ok);
+    assert!(s.call("select", &args(r#"{"clear":true}"#), None).ok);
+
+    // 2. Click back on the filleted corner 1 in Edge mode: surface is recessed by ~3*(sqrt(2)-1) ≈ 1.24 mm.
+    let r_re_fillet = s.call("select", &args(r#"{"set":[{"solid":"sketch1/extrude1_done","kind":"edge","at":[139.1,30,-100.9]}]}"#), None);
+    assert!(r_re_fillet.ok, "re-selecting filleted edge in Edge mode failed: {}", r_re_fillet.text);
+    assert_eq!(s.picks.list.len(), 1);
+    assert!(s.picks.list[0].editable_bevel, "pick on filleted corner must be marked editable_bevel");
+    assert_eq!(s.picks.list[0].label, "fillet 3 mm");
+    assert!(!s.picks.list[0].outline.is_empty(), "filleted corner outline must not be empty");
+
+    let eb_re = s.edge_bevel_plan(&[]).expect("edge_bevel_plan must re-open on filleted edge");
+    assert!((eb_re.round.value - 3.0).abs() < 1e-6, "expected +3.0 mm fillet value, got {}", eb_re.round.value);
+    let bevel1 = match eb_re.existing {
+        Some(crate::round::ExistingBevel::Statement { bevel, chamfer }) => {
+            assert!(!chamfer, "expected Fillet state");
+            bevel
+        }
+        other => panic!("expected ExistingBevel::Statement for filleted edge, got {other:?}"),
+    };
+
+    // 3. Resize fillet 3 mm -> 4 mm, then switch to Chamfer 2.5 mm.
+    assert!(s.commit("resize fillet", bevel1.set_template(false).changes(4.0)).ok);
+    assert!(s.commit("switch to chamfer", bevel1.switch_template(true).changes(2.5)).ok);
+    assert!(s.call("select", &args(r#"{"clear":true}"#), None).ok);
+
+    // 4. Re-select the CHAMFERED corner 1 in Edge mode (narrow chamfer strip near 135° boundary edges!).
+    let r_re_chamfer = s.call("select", &args(r#"{"set":[{"solid":"sketch1/extrude1_done","kind":"edge","at":[138.75,30,-101.25]}]}"#), None);
+    assert!(r_re_chamfer.ok, "re-selecting chamfered edge in Edge mode failed: {}", r_re_chamfer.text);
+    assert_eq!(s.picks.list.len(), 1);
+    assert!(s.picks.list[0].editable_bevel, "pick on chamfered corner must be marked editable_bevel: {:?}", s.picks.list[0]);
+    assert_eq!(s.picks.list[0].label, "chamfer 2.5 mm");
+    let eb_ch = s.edge_bevel_plan(&[]).expect("edge_bevel_plan must re-open on chamfered edge");
+    assert!((eb_ch.round.value + 2.5).abs() < 1e-6, "expected -2.5 mm chamfer value, got {}", eb_ch.round.value);
+    let bevel_ch = match eb_ch.existing {
+        Some(crate::round::ExistingBevel::Statement { bevel, chamfer }) => {
+            assert!(chamfer, "expected Chamfer state");
+            bevel
+        }
+        other => panic!("expected ExistingBevel::Statement for chamfered edge, got {other:?}"),
+    };
+
+    // 5. Bevel corner 2 (-X, -Z at [100, 30, -100]) as a SECOND stacked bevel, then re-select corner 1!
+    let r_c2 = s.call("select", &args(r#"{"set":[{"solid":"sketch1/extrude1_done","kind":"edge","at":[100,30,-100]}]}"#), None);
+    assert!(r_c2.ok, "selecting un-beveled corner 2 failed: {}", r_c2.text);
+    assert_eq!(s.picks.list[0].kind, crate::picks::Kind::Chain, "un-beveled corner 2 must still select as a Chain");
+    let eb2 = s.edge_bevel_plan(&[]).unwrap();
+    assert!(s.commit("fillet corner 2", eb2.round.template.changes(2.0)).ok);
+    assert!(s.call("select", &args(r#"{"clear":true}"#), None).ok);
+
+    // Re-select earlier stacked bevel on corner 1 and resize it cleanly without breaking corner 2!
+    let r_c1_again = s.call("select", &args(r#"{"set":[{"solid":"sketch1/extrude1_done","kind":"edge","at":[138.75,30,-101.25]}]}"#), None);
+    assert!(r_c1_again.ok, "re-selecting earlier stacked bevel failed: {}", r_c1_again.text);
+    assert!(s.picks.list[0].editable_bevel);
+    let eb_c1 = s.edge_bevel_plan(&[]).unwrap();
+    let bevel_c1 = match eb_c1.existing {
+        Some(crate::round::ExistingBevel::Statement { bevel, chamfer }) => {
+            assert!(chamfer);
+            assert_ne!(bevel.solid, "extrude1_done", "earlier bevel must target its renamed step, not the latest step");
+            bevel
+        }
+        other => panic!("expected earlier bevel statement, got {other:?}"),
+    };
+    let r_resize_earlier = s.commit("resize earlier chamfer", bevel_c1.set_template(true).changes(3.5));
+    assert!(r_resize_earlier.ok, "resizing earlier stacked bevel failed: {}", r_resize_earlier.text);
+    let _ = bevel_ch;
+
+    // 6. Clicking the top bevel strip (`extrude1_up`) in Edge mode opens SignedParam for `extrude1_top`.
+    let r_top = s.call("select", &args(r#"{"set":[{"solid":"sketch1/extrude1_done","kind":"edge","at":[120,58.5,-101.5]}]}"#), None);
+    assert!(r_top.ok, "selecting top bevel strip in Edge mode failed: {}", r_top.text);
+    assert!(s.picks.list[0].editable_bevel);
+    let eb_top = s.edge_bevel_plan(&[]).expect("edge_bevel_plan must open on top bevel strip");
+    assert!((eb_top.round.value - 5.0).abs() < 1e-6, "expected +5.0 mm top bevel, got {}", eb_top.round.value);
+    let top_tpl = match eb_top.existing {
+        Some(crate::round::ExistingBevel::SignedParam { template }) => template,
+        other => panic!("expected ExistingBevel::SignedParam for top bevel, got {other:?}"),
+    };
+    let r_top_resize = s.commit("resize top bevel", top_tpl.changes(4.5));
+    assert!(r_top_resize.ok, "resizing top bevel via SignedParam failed: {}", r_top_resize.text);
+    assert!(s.call("select", &args(r#"{"clear":true}"#), None).ok);
+    let r_top_again = s.call("select", &args(r#"{"set":[{"solid":"sketch1/extrude1_done","kind":"edge","at":[120,58.7,-101.3]}]}"#), None);
+    assert!(r_top_again.ok, "re-selecting resized top bevel failed: {}", r_top_again.text);
+    let eb_top_again = s.edge_bevel_plan(&[]).unwrap();
+    assert!((eb_top_again.round.value - 4.5).abs() < 1e-6, "expected +4.5 mm resized top bevel, got {}", eb_top_again.round.value);
+}
+
 /// fab.sketch_check reads each constrained sketch the built plate takes: a plate whose height
 /// nothing holds says it has one degree of freedom, which points still move and along what, and
 /// what its driven dimension measures; fab.inspect lists the sketch in short with its script.
@@ -3876,4 +4272,1005 @@ fn fab_export_strict_blocks_open_mesh_with_witnesses() {
     let bytes = std::fs::read(&path).unwrap();
     assert!(!bytes[..5].eq_ignore_ascii_case(b"solid") && bytes.len() == 84 + 50 * u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vertex_pick_bevel_and_reedit_flow() {
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+    s.rebuild().unwrap();
+    let h = head(&s);
+    let source = format!("{PRELUDE}let block = m.brep.box({{size: [20mm 20mm 20mm]}})\nobject(block)\n");
+    tool_ok(&mut s, "script", &[("request_id", "vb"), ("expected", &h), ("script", "vbevel.cad.splash"), ("source", &source)]);
+    let obj_id = s
+        .last
+        .as_ref()
+        .unwrap()
+        .plate
+        .parts
+        .iter()
+        .find(|p| p.object.starts_with("vbevel/"))
+        .map(|p| p.object.clone())
+        .unwrap();
+
+    // 1. Pick a corner vertex in "vertex" mode by model point near [10, 10, 10].
+    let r = s.call(
+        "select",
+        &args(&format!(r#"{{"set": {{"solid": "{obj_id}", "at": [9.8, 9.9, 9.8], "kind": "vertex"}}}}"#)),
+        None,
+    );
+    assert!(r.ok, "vertex pick failed: {}", r.text);
+    assert_eq!(s.picks.list.len(), 1);
+    let p0 = &s.picks.list[0];
+    assert_eq!(p0.kind, crate::picks::Kind::Vertex);
+    assert_eq!(p0.selector.as_deref(), Some("m.vertex(block.front, block.right, block.top)"));
+    assert_eq!(p0.outline.len(), 3, "corner vertex highlights 3 incident edge ticks");
+    let (vat, vdir) = p0.at.expect("snapped exact corner position & outward dir");
+    assert!((vat[0] - 10.0).abs() < 1e-4 && (vat[1] - 10.0).abs() < 1e-4 && (vat[2] - 10.0).abs() < 1e-4, "snapped to exact vertex: {vat:?}");
+    assert!(vdir[0] > 0.5 && vdir[1] > 0.5 && vdir[2] > 0.5, "outward corner bisector: {vdir:?}");
+
+    // 2. Add a second corner vertex by selector and verify bidirectional EdgeBevelPlan.
+    let r = s.call(
+        "select",
+        &args(&format!(r#"{{"add": {{"solid": "{obj_id}", "select": "m.vertex(block.front, block.left, block.top)"}}}}"#)),
+        None,
+    );
+    assert!(r.ok, "second vertex pick failed: {}", r.text);
+    assert_eq!(s.picks.list.len(), 2);
+    let eb = s.edge_bevel_plan(&[]).expect("edge_bevel_plan on 2 vertices");
+    assert!(eb.chamfer.is_some(), "vertices support both Round and Chamfer");
+    assert!(eb.existing.is_none());
+
+    // 3. Commit Round (3 mm) on both corners and verify script + watertight B-rep + 8 faces.
+    let commit = s.commit(crate::round::TOOL, eb.round.template.changes(3.0));
+    assert!(commit.ok, "commit vertex round failed: {}", commit.text);
+    let src_after = s.model.source("vbevel.cad.splash").unwrap().to_string();
+    assert!(
+        src_after.contains("m.brep.fillet(block_box, 3mm, {vertices: [m.vertex(block_box.front, block_box.right, block_box.top) m.vertex(block_box.front, block_box.left, block_box.top)]})"),
+        "unexpected script after vertex round:\n{src_after}"
+    );
+    let body = s.exact_body(&obj_id).unwrap().unwrap();
+    assert_eq!(body.faces.len(), 8, "2 rounded corners -> 8 faces");
+
+    // 4. Re-select the beveled corner face in "vertex" mode and verify it re-opens as editable bevel.
+    let corner_face = body
+        .faces
+        .iter()
+        .find(|f| f.kind == "sphere" && f.at[0] > 0.0)
+        .expect("spherical rounded corner face present");
+    let hit = crate::picks::ViewHit {
+        object: obj_id.clone(),
+        on: obj_id.clone(),
+        at: corner_face.at,
+        normal: [1.0, 1.0, 1.0],
+        dir: [-1.0, -1.0, -1.0],
+        depth: 10.0,
+        pixel: 0.2,
+    };
+    let r = s.view_pick(crate::picks::ViewPick::Point {
+        hit: Some(hit),
+        kind: "vertex".into(),
+        gesture: crate::picks::Gesture::Click { add: false },
+        edge_loop: false,
+    });
+    assert!(r.ok, "re-selecting beveled corner in vertex mode failed: {}", r.text);
+    assert_eq!(s.picks.list.len(), 1);
+    assert!(s.picks.list[0].editable_bevel, "beveled corner must be marked editable_bevel");
+    let re = s.edge_bevel_plan(&[]).expect("edge_bevel_plan on re-selected beveled corner");
+    let Some(crate::round::ExistingBevel::Statement { bevel, chamfer }) = re.existing else {
+        panic!("expected ExistingBevel::Statement, got {:?}", re.existing);
+    };
+    assert!(!chamfer, "currently a fillet");
+    assert!(bevel.vertices_expr.is_some(), "CommittedBevel captured vertices_expr");
+
+    // 5. Switch the committed vertex fillet to a 4 mm Chamfer in place!
+    let sw = s.commit(crate::round::TOOL, bevel.switch_template(true).changes(4.0));
+    assert!(sw.ok, "switching vertex fillet to chamfer failed: {}", sw.text);
+    let src_ch = s.model.source("vbevel.cad.splash").unwrap().to_string();
+    assert!(src_ch.contains("m.brep.chamfer(block_box, 4mm, {vertices:"), "switched to chamfer:\n{src_ch}");
+    let body_ch = s.exact_body(&obj_id).unwrap().unwrap();
+    assert_eq!(body_ch.faces.len(), 8, "2 chamfered corners -> 8 faces");
+}
+
+#[test]
+fn off_mesh_silhouette_and_nested_merge_vertex_pick_and_bevel() {
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+    s.rebuild().unwrap();
+    let h = head(&s);
+    // Doubly-nested merged exact part (`op1.op1.box1` + `op1.op2` cylinder so inner `top` collides
+    // across boolean operands and leaves the box's top face without a top-level writable name).
+    let source = format!(
+        "{PRELUDE}\
+fn merge_op_1() {{\n\
+    let op1 = m.brep.place(m.brep.box({{size: [30mm 30mm 30mm]}}), {{}})\n\
+    let op2 = m.brep.place(m.brep.cylinder({{radius: 5mm height: 30mm}}), {{at: [-8mm 0mm 0mm]}})\n\
+    let merged_body = m.brep.subtract(op1, op2)\n\
+    return m.brep.place(merged_body, {{}})\n\
+}}\n\
+fn merge_op_2() {{\n\
+    return m.brep.cylinder({{radius: 4mm height: 10mm}})\n\
+}}\n\
+let op1 = m.brep.place(merge_op_1(), {{at: [0mm 0mm 0mm]}})\n\
+let op2 = m.brep.place(merge_op_2(), {{at: [0mm 15mm 0mm]}})\n\
+let merged_body = m.brep.subtract(op1, op2)\n\
+let merged_done = m.brep.place(merged_body, {{}})\n\
+object(merged_done, name: \"merged\")\n"
+    );
+    tool_ok(&mut s, "script", &[("request_id", "nmv"), ("expected", &h), ("script", "nested_merge.cad.splash"), ("source", &source)]);
+    let ev = s.last.as_ref().unwrap().clone();
+    let (idx, _part) = ev
+        .plate
+        .parts
+        .iter()
+        .enumerate()
+        .find(|(_, p)| p.object.starts_with("nested_merge/"))
+        .unwrap();
+    let to_plate = ev.model_to_plate[idx];
+
+    // Top-right-front box corner in model space is [15, 15, 15]; map it into plate frame.
+    let corner_plate = fab_model::params::xf_point(&to_plate, [15.0, 15.0, 15.0]);
+    // Shoot a ray from front-top looking past the right silhouette edge (+1.0 mm in +X, outside the box!).
+    let from = [corner_plate[0], corner_plate[1] - 120.0, corner_plate[2] + 40.0];
+    let aim = [corner_plate[0] + 1.0, corner_plate[1], corner_plate[2] + 1.0];
+    let d = [aim[0] - from[0], aim[1] - from[1], aim[2] - from[2]];
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let dir = [d[0] / len, d[1] / len, d[2] / len];
+    assert!(s.tracer().unwrap().hit(from, dir).is_none(), "ray must graze outside the mesh silhouette");
+
+    let pick_reply = s.view_pick(crate::picks::ViewPick::Select(makepad_model::json::obj(vec![
+        (
+            "ray",
+            makepad_model::json::obj(vec![
+                ("from", makepad_model::json::Value::Arr(from.iter().map(|&x| makepad_model::json::Value::F64(x)).collect())),
+                ("dir", makepad_model::json::Value::Arr(dir.iter().map(|&x| makepad_model::json::Value::F64(x)).collect())),
+            ]),
+        ),
+        ("pixel", makepad_model::json::Value::Arr(vec![makepad_model::json::Value::F64(0.0), makepad_model::json::Value::F64(0.002)])),
+        ("kind", makepad_model::json::s("vertex")),
+    ])));
+    assert!(pick_reply.ok, "off-mesh silhouette vertex pick on nested merge failed: {}", pick_reply.text);
+    assert_eq!(s.picks.list.len(), 1, "must select the silhouette corner vertex");
+    let picked = &s.picks.list[0];
+    assert_eq!(picked.kind, crate::picks::Kind::Vertex);
+    let (vat, _) = picked.at.expect("snapped exact corner position");
+    assert!((vat[0] - 15.0).abs() < 1e-3 && (vat[1] - 15.0).abs() < 1e-3 && (vat[2] - 15.0).abs() < 1e-3, "snapped to [15, 15, 15], got {vat:?}");
+
+    // Verify we can immediately plan & commit a 3 mm Round bevel on that selected corner!
+    let eb = s.edge_bevel_plan(&[]).expect("edge_bevel_plan on nested-merge corner vertex");
+    assert!(eb.chamfer.is_some());
+    let commit = s.commit(crate::round::TOOL, eb.round.template.changes(3.0));
+    assert!(commit.ok, "beveling nested-merge corner failed: {}", commit.text);
+    let src_after = s.model.source("nested_merge.cad.splash").unwrap().to_string();
+    assert!(src_after.contains("m.brep.fillet(merged_done_"), "vertex fillet written cleanly:\n{src_after}");
+}
+
+#[test]
+fn filleted_box_merged_at_identity_keeps_outer_edge_selection_and_bevel() {
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+    s.rebuild().unwrap();
+    let h = head(&s);
+    // Matches the exact structure `merge.rs` writes when cutting a pocket out of a filleted box:
+    // `op1` is placed at `{}` (identity) because the pocket sits inside `op1`'s bounding box.
+    let source = format!(
+        "{PRELUDE}\
+fn merge_op_1() {{\n\
+    let box1 = m.brep.box({{size: [60mm 40mm 60mm]}})\n\
+    let filleted = m.brep.fillet(box1, 10mm, {{edges: m.edge(box1.top, box1.left)}})\n\
+    return filleted\n\
+}}\n\
+fn merge_op_2() {{\n\
+    let box2 = m.brep.box({{size: [20mm 20mm 20mm]}})\n\
+    let filleted2 = m.brep.fillet(box2, 4mm, {{edges: m.edge(box2.bottom, box2.right)}})\n\
+    return filleted2\n\
+}}\n\
+let op1 = m.brep.place(merge_op_1(), {{}})\n\
+let op2 = m.brep.place(merge_op_2(), {{at: [0mm 15mm 0mm]}})\n\
+let merged_body = m.brep.subtract(op1, op2)\n\
+let merged_done = m.brep.place(merged_body, {{}})\n\
+object(merged_done, name: \"merged\")\n"
+    );
+    tool_ok(&mut s, "script", &[("request_id", "fbm"), ("expected", &h), ("script", "filleted_merge.cad.splash"), ("source", &source)]);
+    let ev = s.last.as_ref().unwrap().clone();
+    let (idx, part) = ev
+        .plate
+        .parts
+        .iter()
+        .enumerate()
+        .find(|(_, p)| p.object.starts_with("filleted_merge/"))
+        .unwrap();
+    let to_plate = ev.model_to_plate[idx];
+    let vol_before = s.exact_body(&part.object).unwrap().unwrap().measure.volume;
+
+    // 1. Outer top-back edge midpoint in model space is [0, 20, -30] (tangent chain through left fillet).
+    let back_plate = fab_model::params::xf_point(&to_plate, [0.0, 20.0, -30.0]);
+    let from = [back_plate[0], back_plate[1] - 80.0, back_plate[2] + 80.0];
+    let aim = [back_plate[0], back_plate[1] + 0.5, back_plate[2] - 0.5];
+    let d = [aim[0] - from[0], aim[1] - from[1], aim[2] - from[2]];
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let dir = [d[0] / len, d[1] / len, d[2] / len];
+
+    let pick_reply = s.view_pick(crate::picks::ViewPick::Select(makepad_model::json::obj(vec![
+        (
+            "ray",
+            makepad_model::json::obj(vec![
+                ("from", makepad_model::json::Value::Arr(from.iter().map(|&x| makepad_model::json::Value::F64(x)).collect())),
+                ("dir", makepad_model::json::Value::Arr(dir.iter().map(|&x| makepad_model::json::Value::F64(x)).collect())),
+            ]),
+        ),
+        ("pixel", makepad_model::json::Value::Arr(vec![makepad_model::json::Value::F64(0.0), makepad_model::json::Value::F64(0.002)])),
+        ("kind", makepad_model::json::s("edge")),
+    ])));
+    assert!(pick_reply.ok, "outer top-back edge pick on filleted merged box failed: {}", pick_reply.text);
+    assert_eq!(s.picks.list.len(), 1);
+    let picked = &s.picks.list[0];
+    assert_eq!(picked.kind, crate::picks::Kind::Chain);
+    let sel = picked.selector.as_deref().unwrap_or("");
+    assert!(sel.contains("op1.back") && sel.contains("chain: true"), "expected promoted op1.* outer chain selector, got `{sel}`");
+
+    // 2. Outer top-right sharp edge midpoint in model space is [30, 20, 0] (single sharp edge).
+    let right_plate = fab_model::params::xf_point(&to_plate, [30.0, 20.0, 0.0]);
+    let from_r = [right_plate[0] + 80.0, right_plate[1], right_plate[2] + 80.0];
+    let aim_r = [right_plate[0] - 0.5, right_plate[1], right_plate[2] - 0.5];
+    let d_r = [aim_r[0] - from_r[0], aim_r[1] - from_r[1], aim_r[2] - from_r[2]];
+    let len_r = (d_r[0] * d_r[0] + d_r[1] * d_r[1] + d_r[2] * d_r[2]).sqrt();
+    let dir_r = [d_r[0] / len_r, d_r[1] / len_r, d_r[2] / len_r];
+    let pick_right = s.view_pick(crate::picks::ViewPick::Select(makepad_model::json::obj(vec![
+        (
+            "ray",
+            makepad_model::json::obj(vec![
+                ("from", makepad_model::json::Value::Arr(from_r.iter().map(|&x| makepad_model::json::Value::F64(x)).collect())),
+                ("dir", makepad_model::json::Value::Arr(dir_r.iter().map(|&x| makepad_model::json::Value::F64(x)).collect())),
+            ]),
+        ),
+        ("pixel", makepad_model::json::Value::Arr(vec![makepad_model::json::Value::F64(0.0), makepad_model::json::Value::F64(0.002)])),
+        ("kind", makepad_model::json::s("edge")),
+    ])));
+    assert!(pick_right.ok, "outer top-right edge pick on filleted merged box failed: {}", pick_right.text);
+    assert_eq!(s.picks.list.len(), 1);
+    assert_eq!(s.picks.list[0].kind, crate::picks::Kind::Edge);
+    assert_eq!(s.picks.list[0].selector.as_deref(), Some("m.edge(op1.right, op1.top)"));
+
+    // Verify we can immediately fillet that outer edge and volume decreases cleanly.
+    let eb = s.edge_bevel_plan(&[]).expect("edge_bevel_plan on merged outer edge");
+    let commit = s.commit(crate::round::TOOL, eb.round.template.changes(3.0));
+    assert!(commit.ok, "filleting merged outer edge failed: {}", commit.text);
+    let vol_after = s.exact_body(&part.object).unwrap().unwrap().measure.volume;
+    assert!(vol_after < vol_before - 10.0, "expected outer edge fillet to trim volume: before={vol_before} after={vol_after}");
+}
+
+#[test]
+fn nested_merge_outer_edges_selectable_on_and_off_mesh_and_bevelable() {
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+    s.rebuild().unwrap();
+    let h = head(&s);
+    // Doubly-nested merge where inner `top` collides across boolean operands inside `merge_op_1()`.
+    let source = format!(
+        "{PRELUDE}\
+fn merge_op_1() {{\n\
+    let op1 = m.brep.place(m.brep.box({{size: [30mm 30mm 30mm]}}), {{}})\n\
+    let op2 = m.brep.place(m.brep.cylinder({{radius: 5mm height: 30mm}}), {{at: [-8mm 0mm 0mm]}})\n\
+    let merged_body = m.brep.subtract(op1, op2)\n\
+    return m.brep.place(merged_body, {{}})\n\
+}}\n\
+fn merge_op_2() {{\n\
+    return m.brep.box({{size: [10mm 10mm 10mm]}})\n\
+}}\n\
+let op1 = m.brep.place(merge_op_1(), {{}})\n\
+let op2 = m.brep.place(merge_op_2(), {{at: [0mm 12mm 0mm]}})\n\
+let merged_body = m.brep.subtract(op1, op2)\n\
+let merged_done = m.brep.place(merged_body, {{}})\n\
+object(merged_done, name: \"merged\")\n"
+    );
+    tool_ok(&mut s, "script", &[("request_id", "nme"), ("expected", &h), ("script", "nested_merge_edges.cad.splash"), ("source", &source)]);
+    let ev = s.last.as_ref().unwrap().clone();
+    let (idx, part) = ev
+        .plate
+        .parts
+        .iter()
+        .enumerate()
+        .find(|(_, p)| p.object.starts_with("nested_merge_edges/"))
+        .unwrap();
+    let to_plate = ev.model_to_plate[idx];
+    let vol_before = s.exact_body(&part.object).unwrap().unwrap().measure.volume;
+
+    // 1. On-mesh outer top-right edge midpoint [15, 15, 0].
+    let edge_plate = fab_model::params::xf_point(&to_plate, [15.0, 15.0, 0.0]);
+    let from = [edge_plate[0] + 70.0, edge_plate[1], edge_plate[2] + 70.0];
+    let aim = [edge_plate[0] - 0.5, edge_plate[1], edge_plate[2] - 0.5];
+    let d = [aim[0] - from[0], aim[1] - from[1], aim[2] - from[2]];
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let dir = [d[0] / len, d[1] / len, d[2] / len];
+
+    let on_mesh_reply = s.view_pick(crate::picks::ViewPick::Select(makepad_model::json::obj(vec![
+        (
+            "ray",
+            makepad_model::json::obj(vec![
+                ("from", makepad_model::json::Value::Arr(from.iter().map(|&x| makepad_model::json::Value::F64(x)).collect())),
+                ("dir", makepad_model::json::Value::Arr(dir.iter().map(|&x| makepad_model::json::Value::F64(x)).collect())),
+            ]),
+        ),
+        ("pixel", makepad_model::json::Value::Arr(vec![makepad_model::json::Value::F64(0.0), makepad_model::json::Value::F64(0.002)])),
+        ("kind", makepad_model::json::s("edge")),
+    ])));
+    assert!(on_mesh_reply.ok, "on-mesh nested-merge outer edge pick failed: {}", on_mesh_reply.text);
+    assert_eq!(s.picks.list.len(), 1);
+    assert!(matches!(s.picks.list[0].kind, crate::picks::Kind::Edge | crate::picks::Kind::Chain));
+    assert!(!s.picks.list[0].outline.is_empty(), "picked outer edge must produce outline");
+
+    // 2. Off-mesh silhouette ray passing 1.0 mm outside the outer top-right edge [15, 15, 0] (+X outside the box).
+    let from_out = [edge_plate[0] + 1.0, edge_plate[1], edge_plate[2] + 100.0];
+    let dir_out = [0.0, 0.0, -1.0];
+    assert!(s.tracer().unwrap().hit(from_out, dir_out).is_none(), "ray must graze outside the mesh silhouette");
+
+    for filter in ["any", "edge"] {
+        let off_mesh_reply = s.view_pick(crate::picks::ViewPick::Select(makepad_model::json::obj(vec![
+            (
+                "ray",
+                makepad_model::json::obj(vec![
+                    ("from", makepad_model::json::Value::Arr(from_out.iter().map(|&x| makepad_model::json::Value::F64(x)).collect())),
+                    ("dir", makepad_model::json::Value::Arr(dir_out.iter().map(|&x| makepad_model::json::Value::F64(x)).collect())),
+                ]),
+            ),
+            ("pixel", makepad_model::json::Value::Arr(vec![makepad_model::json::Value::F64(0.0), makepad_model::json::Value::F64(0.002)])),
+            ("kind", makepad_model::json::s(filter)),
+        ])));
+        assert!(off_mesh_reply.ok, "off-mesh silhouette edge pick ({filter}) failed: {}", off_mesh_reply.text);
+        assert_eq!(s.picks.list.len(), 1, "expected 1 pick in {filter} mode");
+        assert!(matches!(s.picks.list[0].kind, crate::picks::Kind::Edge | crate::picks::Kind::Chain), "expected edge in {filter} mode, got {:?}", s.picks.list[0].kind);
+    }
+
+    // 3. Plan & commit a 2.5 mm fillet on that unnamed outer edge (`{near: [...]}` selector).
+    let eb = s.edge_bevel_plan(&[]).expect("edge_bevel_plan on unnamed nested-merge outer edge");
+    let commit = s.commit(crate::round::TOOL, eb.round.template.changes(2.5));
+    assert!(commit.ok, "filleting unnamed outer edge failed: {}", commit.text);
+    let vol_after = s.exact_body(&part.object).unwrap().unwrap().measure.volume;
+    assert!(vol_after < vol_before - 10.0, "expected outer edge fillet to trim volume: before={vol_before} after={vol_after}");
+}
+
+#[test]
+fn any_pick_resolves_vertex_edge_and_face() {
+    use crate::picks::{Gesture, Kind, ViewHit, ViewPick};
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+    s.rebuild().unwrap();
+    let h = head(&s);
+    let source = format!("{PRELUDE}let block = m.brep.box({{size: [20mm 20mm 20mm]}})\nobject(block)\n");
+    tool_ok(&mut s, "script", &[("request_id", "ap"), ("expected", &h), ("script", "anypick.cad.splash"), ("source", &source)]);
+    let obj_id = s
+        .last
+        .as_ref()
+        .unwrap()
+        .plate
+        .parts
+        .iter()
+        .find(|p| p.object.starts_with("anypick/"))
+        .map(|p| p.object.clone())
+        .unwrap();
+    let hit_at = |at: [f64; 3]| ViewHit {
+        object: obj_id.clone(),
+        on: obj_id.clone(),
+        at,
+        normal: [0.0, 1.0, 0.0],
+        dir: [0.0, -1.0, 0.0],
+        depth: 100.0,
+        pixel: 0.2,
+    };
+
+    // 1. Hover + click near corner [10, 10, 10] resolves Vertex with snapped vertex_at.
+    let hv = s.view_pick(ViewPick::Point { hit: Some(hit_at([9.6, 10.0, 9.6])), kind: "any".into(), gesture: Gesture::Hover, edge_loop: false });
+    assert!(hv.ok && hv.text.contains("kind: \"vertex\"") && hv.text.contains("vertex_at"), "expected vertex hover: {}", hv.text);
+    assert!(s.picks.last_hover_surface.is_none(), "vertex hover must not carry face surface");
+    let cv = s.view_pick(ViewPick::Point { hit: Some(hit_at([9.6, 10.0, 9.6])), kind: "any".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
+    assert!(cv.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Vertex, "expected vertex pick: {}", cv.text);
+    assert!(s.picks.list[0].surface.is_none(), "vertex pick must not carry face surface");
+
+    // 2. Hover + click along top-front edge midpoint [0, 10, 10] resolves Edge.
+    let he = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "any".into(), gesture: Gesture::Hover, edge_loop: false });
+    assert!(he.ok && he.text.contains("kind: \"edge\""), "expected edge hover: {}", he.text);
+    assert!(s.picks.last_hover_surface.is_none(), "edge hover must not carry face surface");
+    let ce = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "any".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
+    assert!(ce.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Edge, "expected edge pick: {}", ce.text);
+    assert!(s.picks.list[0].surface.is_none(), "edge pick must not carry face surface");
+
+    // 3. Hover + click on top face interior [0, 10, 0] resolves Face with surface triangles.
+    let hf = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "any".into(), gesture: Gesture::Hover, edge_loop: false });
+    assert!(hf.ok && hf.text.contains("kind: \"face\""), "expected face hover: {}", hf.text);
+    let hover_surf = s.picks.last_hover_surface.clone().expect("face hover must populate last_hover_surface");
+    assert!(hover_surf.indices.len() >= 6 && hover_surf.indices.len() % 3 == 0, "top face hover surface has triangles");
+    assert!(hover_surf.positions.iter().all(|p| (p[1] - 10.0).abs() < 1e-4), "top face hover surface vertices lie on y=10: {:?}", hover_surf.positions);
+    let cf = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "any".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
+    assert!(cf.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Face, "expected face pick: {}", cf.text);
+    let pick_surf = s.picks.list[0].surface.as_ref().expect("selected face must populate Pick.surface");
+    assert_eq!(pick_surf.indices.len(), hover_surf.indices.len());
+    assert!(pick_surf.positions.iter().all(|p| (p[1] - 10.0).abs() < 1e-4), "selected top face vertices lie on y=10");
+
+    // 4. Oblique view grazing a side face near a sharp vertical edge still picks that single edge
+    //    (even when 3D distance along the tilted face exceeds the 6px 3D sphere!), and Shift-clicking
+    //    a second edge adds it for multi-edge beveling.
+    let oblique_dir = [-0.25_f64, 0.0, -0.968_f64];
+    let hit_oblique_e1 = ViewHit {
+        object: obj_id.clone(),
+        on: obj_id.clone(),
+        at: [10.0, 5.0, 8.6], // 1.4 mm back from front vertical edge [10, y, 10], but only ~0.35 mm (~3.5 px) perpendicular to oblique ray!
+        normal: [1.0, 0.0, 0.0],
+        dir: oblique_dir,
+        depth: 100.0,
+        pixel: 0.1,
+    };
+    let e1 = s.view_pick(ViewPick::Point { hit: Some(hit_oblique_e1), kind: "any".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
+    assert!(e1.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Edge, "oblique grazing click near sharp edge must pick Edge, not Face: {}", e1.text);
+
+    let hit_e2 = ViewHit {
+        object: obj_id.clone(),
+        on: obj_id.clone(),
+        at: [0.0, 10.0, 9.7],
+        normal: [0.0, 1.0, 0.0],
+        dir: [0.0, -1.0, 0.0],
+        depth: 100.0,
+        pixel: 0.1,
+    };
+    let e2 = s.view_pick(ViewPick::Point { hit: Some(hit_e2), kind: "any".into(), gesture: Gesture::Click { add: true }, edge_loop: false });
+    assert!(e2.ok && s.picks.list.len() == 2 && s.picks.list.iter().all(|p| p.kind == Kind::Edge), "Shift-add must accumulate multiple edges: {}", e2.text);
+    let eb = s.edge_bevel_plan(&[]).expect("multi-edge bevel plan succeeds");
+    assert_eq!(eb.round.picks.len(), 2);
+
+    // 5. Feature hover + click on an exact solid populate surface triangles (while retaining outline fallback).
+    let hfeat = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "feature".into(), gesture: Gesture::Hover, edge_loop: false });
+    assert!(hfeat.ok && hfeat.text.contains("kind: \"feature\""), "expected feature hover: {}", hfeat.text);
+    let feat_hover_surf = s.picks.last_hover_surface.clone().expect("feature hover must populate last_hover_surface");
+    assert!(feat_hover_surf.indices.len() >= 6 && feat_hover_surf.indices.len() % 3 == 0);
+    let cfeat = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "feature".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
+    assert!(cfeat.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Feature, "expected feature pick: {}", cfeat.text);
+    assert!(s.picks.list[0].surface.is_some(), "selected feature must populate Pick.surface");
+    assert!(!s.picks.list[0].outline.is_empty(), "selected feature retains outline fallback");
+}
+
+#[test]
+fn combined_pick_filters_resolve_requested_subsets() {
+    use crate::picks::{Gesture, Kind, ViewHit, ViewPick};
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+    s.rebuild().unwrap();
+    let h = head(&s);
+    let source = format!("{PRELUDE}let block = m.brep.box({{size: [20mm 20mm 20mm]}})\nobject(block)\n");
+    tool_ok(&mut s, "script", &[("request_id", "cp"), ("expected", &h), ("script", "combopick.cad.splash"), ("source", &source)]);
+    let obj_id = s
+        .last
+        .as_ref()
+        .unwrap()
+        .plate
+        .parts
+        .iter()
+        .find(|p| p.object.starts_with("combopick/"))
+        .map(|p| p.object.clone())
+        .unwrap();
+    let hit_at = |at: [f64; 3]| ViewHit {
+        object: obj_id.clone(),
+        on: obj_id.clone(),
+        at,
+        normal: [0.0, 1.0, 0.0],
+        dir: [0.0, -1.0, 0.0],
+        depth: 100.0,
+        pixel: 0.2,
+    };
+
+    // 1. vertex+edge picks Vertex at corner, Edge on edge, and ignores face interior.
+    let v = s.view_pick(ViewPick::Point { hit: Some(hit_at([9.6, 10.0, 9.6])), kind: "vertex+edge".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
+    assert!(v.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Vertex, "vertex+edge corner: {}", v.text);
+    let e = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "vertex+edge".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
+    assert!(e.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Edge, "vertex+edge edge: {}", e.text);
+    let f_miss = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "vertex+edge".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
+    assert!(!f_miss.ok, "vertex+edge must not pick face interior: {}", f_miss.text);
+
+    // 2. edge+face skips Vertex at corner (picks Edge instead), picks Edge on edge, and picks Face in interior.
+    let c_ef = s.view_pick(ViewPick::Point { hit: Some(hit_at([9.6, 10.0, 9.6])), kind: "edge+face".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
+    assert!(c_ef.ok && s.picks.list.len() == 1 && s.picks.list[0].kind != Kind::Vertex, "edge+face must not pick vertex: {}", c_ef.text);
+    let e_ef = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "edge+face".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
+    assert!(e_ef.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Edge, "edge+face edge: {}", e_ef.text);
+    let f_ef = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "edge+face".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
+    assert!(f_ef.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Face, "edge+face interior: {}", f_ef.text);
+
+    // 3. vertex+face picks Vertex at corner and Face along an edge midpoint (never Edge).
+    let v_vf = s.view_pick(ViewPick::Point { hit: Some(hit_at([9.6, 10.0, 9.6])), kind: "vertex+face".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
+    assert!(v_vf.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Vertex, "vertex+face corner: {}", v_vf.text);
+    let m_vf = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "vertex+face".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
+    assert!(m_vf.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Face, "vertex+face ignores edges and picks face: {}", m_vf.text);
+
+    // 4. edge+body picks Edge near edge and falls back to Body on face interior.
+    let e_eb = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 9.7])), kind: "edge+body".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
+    assert!(e_eb.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Edge, "edge+body edge: {}", e_eb.text);
+    let b_eb = s.view_pick(ViewPick::Point { hit: Some(hit_at([0.0, 10.0, 0.0])), kind: "edge+body".into(), gesture: Gesture::Click { add: false }, edge_loop: false });
+    assert!(b_eb.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Body, "edge+body interior falls back to body: {}", b_eb.text);
+}
+
+#[test]
+fn alt_edge_loop_hover_and_selection_on_box_bevel_and_rounded_perimeters() {
+    use crate::picks::{Gesture, Kind, ViewHit, ViewPick};
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+    s.rebuild().unwrap();
+    let h = head(&s);
+
+    // 1. Plain box: Alt-hover previews the 4-edge face-boundary loop on whichever side of the
+    //    edge the cursor rests (top vs front), Alt-click selects all 4 edges with clicked edge
+    //    last, and Shift+Alt-click adds/toggles loops cleanly.
+    let box_src = format!(
+        "{PRELUDE}\
+let b = m.brep.box({{size: [20mm 20mm 20mm] at: [0, 0, 0]}})\n\
+object(b)\n"
+    );
+    tool_ok(&mut s, "script", &[("request_id", "box"), ("expected", &h), ("script", "loopbox.cad.splash"), ("source", &box_src)]);
+    let obj_id = s
+        .last
+        .as_ref()
+        .unwrap()
+        .plate
+        .parts
+        .iter()
+        .find(|p| p.object.starts_with("loopbox/"))
+        .map(|p| p.object.clone())
+        .unwrap();
+    let hit_on = |at: [f64; 3], normal: [f64; 3], dir: [f64; 3]| ViewHit {
+        object: obj_id.clone(),
+        on: obj_id.clone(),
+        at,
+        normal,
+        dir,
+        depth: 100.0,
+        pixel: 0.2,
+    };
+
+    // Single-edge hover without Alt has 1 polyline in outline.
+    let h_single = s.view_pick(ViewPick::Point {
+        hit: Some(hit_on([0.0, 10.0, 9.7], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0])),
+        kind: "edge".into(),
+        gesture: Gesture::Hover,
+        edge_loop: false,
+    });
+    assert!(h_single.ok, "single edge hover failed: {}", h_single.text);
+    let v_single = makepad_script::syntax::parse_value(&h_single.text).unwrap();
+    assert_eq!(v_single.field("outline").unwrap().value.items().unwrap().len(), 1, "non-Alt hover previews 1 edge");
+    assert!(s.picks.list.is_empty(), "hover must not mutate picks");
+
+    // Alt-hover on top side of top-front edge previews all 4 top edges.
+    let h_top_loop = s.view_pick(ViewPick::Point {
+        hit: Some(hit_on([0.0, 10.0, 9.7], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0])),
+        kind: "any".into(),
+        gesture: Gesture::Hover,
+        edge_loop: true,
+    });
+    assert!(h_top_loop.ok, "Alt top loop hover failed: {}", h_top_loop.text);
+    let v_top = makepad_script::syntax::parse_value(&h_top_loop.text).unwrap();
+    assert_eq!(v_top.field("outline").unwrap().value.items().unwrap().len(), 4, "Alt-hover on top-front edge previews all 4 top loop edges: {}", h_top_loop.text);
+    assert!(h_top_loop.text.contains("loop (4 edges)"), "Alt-hover reports loop count: {}", h_top_loop.text);
+    assert!(s.picks.list.is_empty(), "Alt-hover must not mutate picks");
+
+    // Alt-hover on front side of the SAME top-front edge previews the 4 front-face edges.
+    let h_front_loop = s.view_pick(ViewPick::Point {
+        hit: Some(hit_on([0.0, 9.7, 10.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0])),
+        kind: "any".into(),
+        gesture: Gesture::Hover,
+        edge_loop: true,
+    });
+    assert!(h_front_loop.ok, "Alt front loop hover failed: {}", h_front_loop.text);
+    let v_front = makepad_script::syntax::parse_value(&h_front_loop.text).unwrap();
+    let front_lines = v_front.field("outline").unwrap().value.items().unwrap();
+    assert_eq!(front_lines.len(), 4, "Alt-hover from front face previews all 4 front loop edges");
+    // Verify the front loop includes points at y = -10 (bottom-front edge), distinguishing it from top loop!
+    assert!(h_front_loop.text.contains("-10"), "front loop must reach bottom-front edge (y=-10): {}", h_front_loop.text);
+
+    // Alt-click on top side selects all 4 top edges, with clicked top-front edge last.
+    let c_top = s.view_pick(ViewPick::Point {
+        hit: Some(hit_on([0.0, 10.0, 9.7], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0])),
+        kind: "any".into(),
+        gesture: Gesture::Click { add: false },
+        edge_loop: true,
+    });
+    assert!(c_top.ok && s.picks.list.len() == 4, "Alt-click must select 4 top edges: {}", c_top.text);
+    assert!(s.picks.list.iter().all(|p| p.kind == Kind::Edge && p.selector.as_deref().is_some_and(|sel| sel.contains("b.top"))));
+    assert!(
+        s.picks.list.last().unwrap().selector.as_deref().is_some_and(|sel| sel.contains("b.front") && sel.contains("b.top")),
+        "clicked seed edge must be placed last for bevel handle anchoring: {:?}",
+        s.picks.list.iter().map(|p| &p.selector).collect::<Vec<_>>()
+    );
+    let eb = s.edge_bevel_plan(&[]).expect("edge_bevel_plan succeeds on Alt-selected 4-edge loop");
+    assert_eq!(eb.round.picks.len(), 4);
+
+    // Shift+Alt-click on bottom loop adds all 4 bottom edges (8 total).
+    let c_bot_add = s.view_pick(ViewPick::Point {
+        hit: Some(hit_on([0.0, -10.0, 9.7], [0.0, -1.0, 0.0], [0.0, 1.0, 0.0])),
+        kind: "edge".into(),
+        gesture: Gesture::Click { add: true },
+        edge_loop: true,
+    });
+    assert!(c_bot_add.ok && s.picks.list.len() == 8, "Shift+Alt-click adds 4 bottom edges (8 total): {}", c_bot_add.text);
+
+    // Shift+Alt-click on top loop again toggles all 4 top edges off (4 bottom edges remain).
+    let c_top_off = s.view_pick(ViewPick::Point {
+        hit: Some(hit_on([0.0, 10.0, 9.7], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0])),
+        kind: "edge".into(),
+        gesture: Gesture::Click { add: true },
+        edge_loop: true,
+    });
+    assert!(c_top_off.ok && s.picks.list.len() == 4, "Shift+Alt-click on already-selected loop toggles it off: {}", c_top_off.text);
+    assert!(s.picks.list.iter().all(|p| p.selector.as_deref().is_some_and(|sel| sel.contains("b.bottom"))));
+
+    // Ray JSON `fab.select` path (`loop: true`) matches ViewPick::Point behavior.
+    let ev = s.last.as_ref().unwrap();
+    let idx = ev.plate.parts.iter().position(|p| p.object == obj_id).unwrap();
+    let m2p = ev.model_to_plate[idx];
+    let to_plate = |p: [f64; 3]| -> [f64; 3] {
+        std::array::from_fn(|r| m2p[r][0] * p[0] + m2p[r][1] * p[1] + m2p[r][2] * p[2] + m2p[r][3])
+    };
+    let top_front_plate = to_plate([0.0, 10.0, 9.7]);
+    let above_plate = to_plate([0.0, 60.0, 9.7]);
+    let ray_dir = [
+        top_front_plate[0] - above_plate[0],
+        top_front_plate[1] - above_plate[1],
+        top_front_plate[2] - above_plate[2],
+    ];
+    let ray_hover_json = format!(
+        r#"{{"ray":{{"from":[{},{},{}],"dir":[{},{},{}]}},"pixel":[0.2,0.0],"kind":"any","hover":true,"loop":true}}"#,
+        above_plate[0], above_plate[1], above_plate[2], ray_dir[0], ray_dir[1], ray_dir[2]
+    );
+    let rh = s.view_pick(ViewPick::Select(args(&ray_hover_json)));
+    assert!(rh.ok && rh.text.contains("loop (4 edges)"), "ray select hover with loop:true previews 4 edges: {}", rh.text);
+
+    // 2. Chamfered top box: lower chamfer ring has valence-4 corners -> Alt-click on front face
+    //    side of lower chamfer edge follows valence-4 opposite edges around all 4 lower ring edges!
+    let h = head(&s);
+    let cham_src = format!(
+        "{PRELUDE}\
+let b = m.brep.box({{size: [20mm 20mm 20mm] at: [0, 0, 0]}})\n\
+let c = m.brep.chamfer(b, 2mm, {{edges: [m.edge(b.top, b.front) m.edge(b.top, b.right) m.edge(b.top, b.back) m.edge(b.top, b.left)]}})\n\
+object(c)\n"
+    );
+    tool_ok(&mut s, "script", &[("request_id", "cham"), ("expected", &h), ("script", "loopbox.cad.splash"), ("source", &cham_src)]);
+    let c_obj = s.last.as_ref().unwrap().plate.parts.iter().find(|p| p.object.starts_with("loopbox/")).unwrap().object.clone();
+    // Lower chamfer edge on front face is at y = 8, z = 10; probe slightly below on front face [0, 7.8, 10].
+    let lower_hit = ViewHit {
+        object: c_obj.clone(),
+        on: c_obj.clone(),
+        at: [0.0, 7.8, 10.0],
+        normal: [0.0, 0.0, 1.0],
+        dir: [0.0, 0.0, -1.0],
+        depth: 100.0,
+        pixel: 0.2,
+    };
+    let c_lower = s.view_pick(ViewPick::Point { hit: Some(lower_hit), kind: "edge".into(), gesture: Gesture::Click { add: false }, edge_loop: true });
+    assert!(c_lower.ok && s.picks.list.len() == 4, "valence-4 lower chamfer ring selects all 4 ring edges: {}", c_lower.text);
+    // Every selected edge lies at y ≈ 8 (not down at bottom y = -10).
+    assert!(
+        s.picks.list.iter().all(|p| p.outline.iter().flatten().all(|pt| (pt[1] - 8.0).abs() < 0.2)),
+        "lower chamfer loop must stay on the valence-4 equatorial ring at y=8: {:?}",
+        s.picks.list.iter().map(|p| &p.selector).collect::<Vec<_>>()
+    );
+
+    // 3. Partially filleted box (1 vertical corner filleted -> 5 top edges: 3 tangent + 2 sharp):
+    //    Alt-click selects all 5 edges of the closed top perimeter!
+    let h = head(&s);
+    let partial_src = format!(
+        "{PRELUDE}\
+let b = m.brep.box({{size: [20mm 20mm 20mm] at: [0, 0, 0]}})\n\
+let p = m.brep.fillet(b, 3mm, {{edges: m.edge(b.front, b.right)}})\n\
+object(p)\n"
+    );
+    tool_ok(&mut s, "script", &[("request_id", "part"), ("expected", &h), ("script", "loopbox.cad.splash"), ("source", &partial_src)]);
+    let p_obj = s.last.as_ref().unwrap().plate.parts.iter().find(|p| p.object.starts_with("loopbox/")).unwrap().object.clone();
+    let p_hit = ViewHit {
+        object: p_obj.clone(),
+        on: p_obj.clone(),
+        at: [0.0, 10.0, 9.7],
+        normal: [0.0, 1.0, 0.0],
+        dir: [0.0, -1.0, 0.0],
+        depth: 100.0,
+        pixel: 0.2,
+    };
+    let c_part = s.view_pick(ViewPick::Point { hit: Some(p_hit), kind: "any".into(), gesture: Gesture::Click { add: false }, edge_loop: true });
+    assert!(c_part.ok && s.picks.list.len() == 5, "1-corner-filleted box top loop must select all 5 perimeter edges: {}", c_part.text);
+
+    // 4. Fully rounded vertical-corners box (8 tangent top edges): Alt-hover previews all 8 edges,
+    //    Alt-click selects the single clean Chain pick covering all 8 edges!
+    let h = head(&s);
+    let round_src = format!(
+        "{PRELUDE}\
+let b = m.brep.box({{size: [20mm 20mm 20mm] at: [0, 0, 0]}})\n\
+let r = m.brep.fillet(b, 3mm, {{edges: [m.edge(b.front, b.right) m.edge(b.right, b.back) m.edge(b.back, b.left) m.edge(b.left, b.front)]}})\n\
+object(r)\n"
+    );
+    tool_ok(&mut s, "script", &[("request_id", "rnd"), ("expected", &h), ("script", "loopbox.cad.splash"), ("source", &round_src)]);
+    let r_obj = s.last.as_ref().unwrap().plate.parts.iter().find(|p| p.object.starts_with("loopbox/")).unwrap().object.clone();
+    let r_hit = ViewHit {
+        object: r_obj.clone(),
+        on: r_obj.clone(),
+        at: [0.0, 10.0, 9.7],
+        normal: [0.0, 1.0, 0.0],
+        dir: [0.0, -1.0, 0.0],
+        depth: 100.0,
+        pixel: 0.2,
+    };
+    let h_rnd = s.view_pick(ViewPick::Point { hit: Some(r_hit.clone()), kind: "any".into(), gesture: Gesture::Hover, edge_loop: true });
+    assert!(h_rnd.ok, "rounded box Alt-hover failed: {}", h_rnd.text);
+    let v_rnd = makepad_script::syntax::parse_value(&h_rnd.text).unwrap();
+    assert_eq!(v_rnd.field("outline").unwrap().value.items().unwrap().len(), 8, "rounded box Alt-hover previews all 8 tangent loop edges");
+    let c_rnd = s.view_pick(ViewPick::Point { hit: Some(r_hit), kind: "any".into(), gesture: Gesture::Click { add: false }, edge_loop: true });
+    assert!(c_rnd.ok && s.picks.list.len() == 1 && s.picks.list[0].kind == Kind::Chain && s.picks.list[0].outline.len() == 8, "rounded box Alt-click picks clean 8-edge tangent chain: {}", c_rnd.text);
+}
+
+#[test]
+fn pose_tool_fk_and_ik_on_articulated_arm() {
+    let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Exact);
+    s.rebuild().unwrap();
+    let h = head(&s);
+    let source = format!(
+        "{PRELUDE}\
+let base = m.box({{size: [30mm 8mm 18mm] at: [0, 4mm, 0]}})\n\
+let lower_arm = m.box({{size: [8mm 8mm 34mm] at: [0, 4mm, 22mm]}})\n\
+let upper_arm = m.box({{size: [8mm 8mm 30mm] at: [0, 4mm, 48mm]}})\n\
+let shoulder = m.hinge(base, lower_arm, {{at: [0, 4mm, 8mm], lower: -85°, upper: 85°}})\n\
+let elbow = m.hinge(lower_arm, upper_arm, {{at: [0, 4mm, 36mm], lower: -120°, upper: 120°}})\n\
+m.anchor(base, {{at: [0, 4mm, 0], fixed: true}})\n"
+    );
+    tool_ok(&mut s, "script", &[("request_id", "arm1"), ("expected", &h), ("script", "arm.cad.splash"), ("source", &source)]);
+
+    // 1. Inspect kinematic rig.
+    let info = s.call("pose", &args(r#"{"action":"info"}"#), None);
+    assert!(info.ok, "pose info failed: {}", info.text);
+    assert!(info.text.contains("root: \"arm/base\"") && info.text.contains("joint: \"shoulder\"") && info.text.contains("joint: \"elbow\""), "info: {}", info.text);
+    assert!(info.text.contains("posed: false"), "starts at rest: {}", info.text);
+
+    // 2. Forward Kinematics (`set`).
+    let fk = s.call("pose", &args(r#"{"action":"set","joints":{"shoulder":30,"elbow":-45}}"#), None);
+    assert!(fk.ok, "pose set failed: {}", fk.text);
+    assert!(fk.text.contains("posed: true") && fk.text.contains("30") && fk.text.contains("-45"), "fk: {}", fk.text);
+
+    // 3. Inverse Kinematics (`ik`) targeting a reachable XZ position in the hinge plane.
+    let ik = s.call("pose", &args(r#"{"action":"ik","part":"upper_arm","to":[22, 4, 40]}"#), None);
+    assert!(ik.ok, "pose ik failed: {}", ik.text);
+    assert!(ik.text.contains("converged: true"), "ik should converge: {}", ik.text);
+
+    // 4. Reset back to rest pose.
+    let rst = s.call("pose", &args(r#"{"action":"reset"}"#), None);
+    assert!(rst.ok && rst.text.contains("posed: false"), "reset: {}", rst.text);
+}
+
+#[test]
+fn session_sweep_cap_fillet_and_chamfer() {
+    use fab_model::sketch::{Make, Sketch, Solid, Spline};
+    let ring = |cx: f64, cy: f64, r: f64, n: usize| -> Vec<[f64; 2]> {
+        (0..n)
+            .map(|i| {
+                let a = i as f64 / n as f64 * std::f64::consts::TAU;
+                [cx + r * a.cos(), cy + r * a.sin()]
+            })
+            .collect()
+    };
+    let spiral_pts: Vec<[f64; 2]> = (0..48)
+        .map(|i| {
+            let u = i as f64 / 47.0;
+            let a = u * 2.0 * std::f64::consts::TAU;
+            let r = 18.0 * (0.2 + 0.8 * u);
+            [100.0 + r * a.cos(), 100.0 + r * a.sin()]
+        })
+        .collect();
+    let arc_pts: Vec<[f64; 2]> = (0..13)
+        .map(|i| {
+            let a = i as f64 / 12.0 * std::f64::consts::FRAC_PI_2;
+            [80.0 + 30.0 * a.cos(), 80.0 + 30.0 * a.sin()]
+        })
+        .collect();
+
+    let cases: Vec<(&str, Spline, Spline)> = vec![
+        (
+            "circle_arc_path",
+            Spline {
+                name: "prof".into(),
+                points: ring(40.0, 40.0, 5.0, 12),
+                z: 0.0,
+                smooth: true,
+                closed: true,
+                handles: Vec::new(),
+                shape: Some("circle 40 40 5 0 0 0 0".into()),
+                plane: None,
+                project: None,
+            },
+            Spline {
+                name: "rail".into(),
+                points: arc_pts,
+                z: 5.0,
+                smooth: true,
+                closed: false,
+                handles: Vec::new(),
+                shape: Some("arc 80 80 30 90 0 0 0".into()),
+                plane: None,
+                project: None,
+            },
+        ),
+        (
+            "circle_spiral_3d",
+            Spline {
+                name: "prof".into(),
+                points: ring(40.0, 40.0, 3.0, 12),
+                z: 0.0,
+                smooth: true,
+                closed: true,
+                handles: Vec::new(),
+                shape: Some("circle 40 40 3 0 0 0 0".into()),
+                plane: None,
+                project: None,
+            },
+            Spline {
+                name: "rail".into(),
+                points: spiral_pts,
+                z: 5.0,
+                smooth: true,
+                closed: false,
+                handles: Vec::new(),
+                shape: Some("spiral 100 100 18 3.6 2 0 0 35".into()),
+                plane: None,
+                project: None,
+            },
+        ),
+        (
+            "rect_spline_path",
+            Spline {
+                name: "prof".into(),
+                points: vec![[35.0, 36.0], [45.0, 36.0], [45.0, 44.0], [35.0, 44.0]],
+                z: 0.0,
+                smooth: false,
+                closed: true,
+                handles: Vec::new(),
+                shape: Some("rect 40 40 10 8 0 4 0".into()),
+                plane: None,
+                project: None,
+            },
+            Spline {
+                name: "rail".into(),
+                points: vec![[80.0, 80.0], [100.0, 110.0], [130.0, 95.0], [150.0, 120.0]],
+                z: 5.0,
+                smooth: true,
+                closed: false,
+                handles: Vec::new(),
+                shape: None,
+                plane: None,
+                project: None,
+            },
+        ),
+        (
+            "rrect_spline_path",
+            Spline {
+                name: "prof".into(),
+                points: vec![
+                    [36.5, 36.0],
+                    [43.5, 36.0],
+                    [45.0, 37.5],
+                    [45.0, 42.5],
+                    [43.5, 44.0],
+                    [36.5, 44.0],
+                    [35.0, 42.5],
+                    [35.0, 37.5],
+                ],
+                z: 0.0,
+                smooth: false,
+                closed: true,
+                handles: Vec::new(),
+                shape: Some("rect 40 40 10 8 1.5 4 0".into()),
+                plane: None,
+                project: None,
+            },
+            Spline {
+                name: "rail".into(),
+                points: vec![[80.0, 80.0], [100.0, 110.0], [130.0, 95.0], [150.0, 120.0]],
+                z: 5.0,
+                smooth: true,
+                closed: false,
+                handles: Vec::new(),
+                shape: None,
+                plane: None,
+                project: None,
+            },
+        ),
+        (
+            "ellipse_spline_path",
+            Spline {
+                name: "prof".into(),
+                points: (0..12)
+                    .map(|i| {
+                        let a = i as f64 / 12.0 * std::f64::consts::TAU;
+                        [40.0 + 7.0 * a.cos(), 40.0 + 4.0 * a.sin()]
+                    })
+                    .collect(),
+                z: 0.0,
+                smooth: true,
+                closed: true,
+                handles: Vec::new(),
+                shape: Some("circle 40 40 7 4 0 0 0".into()),
+                plane: None,
+                project: None,
+            },
+            Spline {
+                name: "rail".into(),
+                points: vec![[80.0, 80.0], [100.0, 110.0], [130.0, 95.0], [150.0, 120.0]],
+                z: 5.0,
+                smooth: true,
+                closed: false,
+                handles: Vec::new(),
+                shape: None,
+                plane: None,
+                project: None,
+            },
+        ),
+    ];
+
+    for (label, prof, rail) in cases {
+        let mut s = Session::new(Machine::dual_nozzle_350(), std::env::temp_dir(), fab_model::Modelling::Fast);
+        s.rebuild().unwrap();
+        let sk = Sketch {
+            splines: vec![prof, rail],
+            solids: vec![Solid {
+                name: "sweep1".into(),
+                make: Make::Sweep {
+                    profile: "prof".into(),
+                    path: "rail".into(),
+                    path_3d: Vec::new(),
+                },
+            }],
+            tail: Vec::new(),
+        };
+        let r = s.commit("add sweep", fab_model::sketch::changes("sketch1", "sketch1.cad.splash", true, false, &sk));
+        assert!(r.ok, "{label}: sweep build failed: {}", r.text);
+
+        let b = s.exact_body("sketch1/sweep1").unwrap().expect("exact body");
+        let start_cap = b
+            .faces
+            .iter()
+            .find(|f| crate::inspect::face_pick(&b, f.id).is_some_and(|n| n.ends_with(".start")))
+            .unwrap_or_else(|| panic!("{label}: missing .start cap face"))
+            .id;
+        let first_edge = b
+            .edges
+            .iter()
+            .find(|e| !e.smooth && e.faces.contains(&start_cap))
+            .unwrap_or_else(|| panic!("{label}: missing sharp start-cap edge"));
+        let pt = first_edge.points[first_edge.points.len() / 2];
+        let req = format!(
+            r#"{{"set":[{{"solid":"sketch1/sweep1","kind":"edge","at":[{},{},{}]}}]}}"#,
+            pt[0], pt[1], pt[2]
+        );
+        let pk = s.call("select", &args(&req), None);
+        assert!(pk.ok, "{label}: select start-cap edge failed: {}", pk.text);
+
+        let eb = s.edge_bevel_plan(&[]).unwrap_or_else(|e| panic!("{label}: edge_bevel_plan failed: {e}"));
+        let rf = s.commit("fillet start cap", eb.round.template.changes(1.2));
+        assert!(rf.ok, "{label}: start cap round failed: {}", rf.text);
+
+        // Fillet the second cap (.end) on top of the first fillet.
+        let b2 = s.exact_body("sketch1/sweep1").unwrap().unwrap();
+        let end_edge = b2
+            .edges
+            .iter()
+            .find(|e| {
+                !e.smooth
+                    && e.faces.iter().any(|&fid| {
+                        crate::inspect::face_pick(&b2, fid).is_some_and(|n| n.ends_with(".end"))
+                    })
+            })
+            .unwrap_or_else(|| panic!("{label}: missing sharp end-cap edge after first fillet"));
+        let pt2 = end_edge.points[end_edge.points.len() / 2];
+        let req2 = format!(
+            r#"{{"set":[{{"solid":"sketch1/sweep1","kind":"edge","at":[{},{},{}]}}]}}"#,
+            pt2[0], pt2[1], pt2[2]
+        );
+        let pk2 = s.call("select", &args(&req2), None);
+        assert!(pk2.ok, "{label}: select end-cap edge failed: {}", pk2.text);
+        let eb2 = s.edge_bevel_plan(&[]).unwrap_or_else(|e| panic!("{label}: end-cap edge_bevel_plan failed: {e}"));
+        let rf2 = s.commit("fillet end cap", eb2.round.template.changes(1.2));
+        assert!(rf2.ok, "{label}: end cap round failed: {}", rf2.text);
+
+        // Undo both fillets and verify chamfer on the start cap edge.
+        let _ = s.undo_redo(fab_model::HistoryAction::Undo);
+        let _ = s.undo_redo(fab_model::HistoryAction::Undo);
+        let pk_ch = s.call("select", &args(&req), None);
+        assert!(pk_ch.ok, "{label}: re-select for chamfer failed: {}", pk_ch.text);
+        let eb_c = s.edge_bevel_plan(&[]).unwrap_or_else(|e| panic!("{label}: chamfer plan failed: {e}"));
+        let ch = eb_c.chamfer.expect("chamfer plan available on sweep cap edge");
+        let rc = s.commit("chamfer start cap", ch.template.changes(1.2));
+        assert!(rc.ok, "{label}: start cap chamfer failed: {}", rc.text);
+    }
 }

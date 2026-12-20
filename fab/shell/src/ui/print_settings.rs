@@ -155,7 +155,7 @@ script_mod! {
         }
         head := View{
             width: Fill height: Fit flow: Down spacing: 4
-            padding: Inset{left: theme.prop_pad right: theme.prop_pad top: 2 bottom: 8}
+            padding: Inset{left: theme.prop_pad * 2.0 right: theme.prop_pad * 2.0 top: 2 bottom: 8}
             note := mod.widgets.FabLabelSmall{width: Fill text: ""}
         }
         body := mod.widgets.FabScroll{

@@ -135,7 +135,7 @@ script_mod! {
     // the made part's check and answer, Clear result.
     mod.widgets.FabCalibrateStepsBase = #(FabCalibrateSteps::register_widget(vm))
     mod.widgets.FabCalibrateSteps = set_type_default() do mod.widgets.FabCalibrateStepsBase{
-        width: Fill height: Fit flow: Down
+        width: Fill height: Fit flow: Down spacing: theme.prop_section_gap * 2.0
         Step := PropSection{
             margin: Inset{}
             header +: {hdr +: {

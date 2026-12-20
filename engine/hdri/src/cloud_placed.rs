@@ -458,11 +458,10 @@ const LAW_WIDTH_LEAST: usize = 1024;
 /// The GPU record's part in its key.
 const GPU_KEY_PART: f32 = 29.0;
 
-/// Smooth minimum (polynomial, Quilez's): `a` and `b` joined over `k` metres.
+/// Smooth union (minimum) of `a` and `b` over blend width `k` metres (`C^2`-continuous).
 #[inline]
 fn smin(a: f32, b: f32, k: f32) -> f32 {
-    let h = (0.5 + 0.5 * (b - a) / k).clamp(0.0, 1.0);
-    b + (a - b) * h - k * h * (1.0 - h)
+    crate::smooth_join::smooth_join(a, b, k)
 }
 
 pub(crate) use crate::patterns::smooth as smoothstep;

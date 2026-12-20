@@ -129,15 +129,54 @@ script_mod! {
                 workspaces := mod.widgets.FabWorkspaceTabs{}
                 CapRule{}
                 FabTip{ text: #(keymap::tooltip(Key::Chat))
-                    chat := CapIcon{ a11y: {label: "AI assistant"} draw_icon +: { svg: crate_resource("self://resources/icons/spark.svg") } }
+                    chat := CapIcon{
+                        a11y: {label: "AI assistant"}
+                        draw_icon +: {
+                            ai_on: instance(0.0)
+                            svg: crate_resource("self://resources/icons/spark.svg")
+                            get_color: fn() {
+                                let base = self.color.mix(fab.color_accent, self.ai_on)
+                                return base
+                                    .mix(self.color_focus, self.focus * self.focus_tint)
+                                    .mix(self.color_hover, self.hover)
+                                    .mix(self.color_down, self.down)
+                                    .mix(self.color_disabled, self.disabled)
+                            }
+                        }
+                    }
                 }
                 // Fab's own settings (how the 3D views take the mouse, ...) in their flyout
                 FabTip{ text: "Settings: how the 3D views take the mouse"
-                    settings := CapIcon{ a11y: {label: "Settings"} padding: Inset{left: 8.5 right: 8.5 top: 7.5 bottom: 7.5} draw_icon +: { svg: crate_resource("self://resources/icons/cog.svg") } }
+                    settings := CapIcon{ a11y: {label: "Settings"} draw_icon +: { svg: crate_resource("self://resources/icons/cog.svg") } }
                 }
                 CapRule{}
                 FabTip{ text: "Print the sliced plate (asks first)"
-                    print := mod.widgets.FabButtonAccent{ text: "Print" height: 24 padding: Inset{left: 14 right: 14} }
+                    print := mod.widgets.FabButton{
+                        text: "Print"
+                        height: 24
+                        padding: Inset{left: 14 right: 14}
+                        draw_bg +: {
+                            color: vec4(0.0, 0.0, 0.0, 0.0)
+                            color_hover: fab.color_button_hover
+                            color_down: fab.color_button_down
+                            color_focus: vec4(0.0, 0.0, 0.0, 0.0)
+                            color_disabled: vec4(0.0, 0.0, 0.0, 0.0)
+                            border_radius: fab.radius
+                            border_size: 1.0
+                            border_color: fab.color_accent
+                            border_color_hover: fab.color_accent_hover
+                            border_color_down: fab.color_accent_hover
+                            border_color_focus: fab.color_focus_ring
+                            border_color_disabled: fab.color_group_border
+                        }
+                        draw_text +: {
+                            color: fab.color_accent
+                            color_hover: fab.color_accent_hover
+                            color_down: fab.color_accent_hover
+                            color_focus: fab.color_accent
+                            color_disabled: fab.color_disabled_ink
+                        }
+                    }
                 }
             }
         }
@@ -252,9 +291,13 @@ pub fn handle_actions(cx: &mut Cx, bar: &WidgetRef, actions: &Actions, state: &A
         cx.action(ShowPanel(Editor::Printer));
         // The slice to print is the one the view shows; a plate not sliced yet slices now, and
         // the confirm card says how far it is and what still stands in the way.
-        // printing is Print's: the 3D editor leaves Design (modelling) for it
+        // printing is Print's: the 3D editor leaves Design (modelling) or Product for it
         if state.modeling() {
             cx.action(ShellAction::SetModeling(false));
+        }
+        if state.product_mode() {
+            cx.action(ShellAction::SetModeling(false));
+            cx.action(ShellAction::SetPlateMode(PlateMode::Design));
         }
         if !state.print.can_send() {
             cx.action(ShellAction::SetRenderMode(RenderMode::Slice));
@@ -262,7 +305,7 @@ pub fn handle_actions(cx: &mut Cx, bar: &WidgetRef, actions: &Actions, state: &A
         cx.action(PrintAction::AskPrint(true));
     }
     if bar.button(cx, ids!(right.chat)).clicked(actions) {
-        cx.action(ShellAction::Command("toggle chat".into()));
+        cx.action(ShellAction::ToggleAi);
     }
     // Settings: its flyout under the cog, and what is picked there
     let cog = bar.widget(cx, ids!(right.settings));
@@ -444,6 +487,8 @@ pub struct Caption {
     /// The shown one is Design's (its code toggle shows).
     pub design: bool,
     pub code: bool,
+    /// The AI assistant dock editor is visible in the active workspace.
+    pub ai: bool,
     /// The plate is also open in another Fab window.
     pub also_open: bool,
 }
@@ -465,6 +510,7 @@ impl Caption {
             }),
             design: state.ui.kind() == Workspace::Design,
             code: state.ui.code_shown(),
+            ai: state.ui.ai_visible(),
             also_open: state.ui.also_open,
         }
     }
@@ -513,6 +559,10 @@ pub fn sync(cx: &mut Cx, bar: &WidgetRef, caption: &Caption) {
     // (what is on the plate is the status bar's to say)
     bar.label(cx, ids!(middle.title.doc_state)).set_text(cx, "");
     bar.widget(cx, ids!(also)).set_visible(cx, caption.also_open);
+    if let Some(mut chat) = bar.button(cx, ids!(right.chat)).borrow_mut() {
+        chat.draw_icon.set_dyn_instance(cx, id!(ai_on), &[u8::from(caption.ai) as f32]);
+        chat.redraw(cx);
+    }
     if let Some(mut tabs) = bar.widget(cx, ids!(workspaces)).borrow_mut::<FabWorkspaceTabs>() {
         tabs.set(cx, caption.tabs.clone(), caption.current, caption.temp.clone());
     }
@@ -562,6 +612,15 @@ mod tests {
         let caption = Caption::of(&state);
         assert!(state.apply_core(&ShellAction::ShowCode(!state.ui.code_shown())), "the code toggle changes Design");
         assert_ne!(Caption::of(&state), caption, "code_shown changes the caption");
+
+        let caption = Caption::of(&state);
+        assert!(!caption.ai, "fresh Design workspace starts with ai=false");
+        assert!(state.apply_core(&ShellAction::ShowAi(true)), "ShowAi(true) opens the docked AI editor");
+        let with_ai = Caption::of(&state);
+        assert_ne!(with_ai, caption, "docked AI state changes the caption");
+        assert!(with_ai.ai, "Caption::ai reflects docked AI visibility");
+        assert!(state.apply_core(&ShellAction::ToggleAi), "ToggleAi closes the docked AI editor");
+        assert!(!Caption::of(&state).ai, "Caption::ai clears when docked AI closes");
 
         state.plates.plates.push(PlateCard {
             id: "plate".into(),

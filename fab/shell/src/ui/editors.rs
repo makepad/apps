@@ -33,14 +33,16 @@ pub enum Editor {
     /// 2026-11-29; the Plate view's step line stays). Kept so a saved layout that names it still reads.
     Steps,
     Code,
+    /// Retired: consolidated into [`Editor::Analysis`]. Kept so saved layouts still read.
     Mechanics,
+    /// Retired: consolidated into [`Editor::Analysis`]. Kept so saved layouts still read.
     Slice,
     /// The Arm workspace's run controls, figures and checks, and its view of the cell.
     Arm,
     ArmCell,
     /// The Arm workspace's comparison of every option's time against the H2D's.
     ArmCompare,
-    /// Design's Force render mode: the study's material, fixtures and loads, and results.
+    /// Retired: consolidated into [`Editor::Analysis`]. Kept so saved layouts still read.
     Force,
     /// The Scan workspace's controls and figures, and its view of the scan.
     Scan,
@@ -62,7 +64,7 @@ pub enum Editor {
     Overrides,
     /// Test prints: the small prints that try a setting before the whole plate.
     TestPrints,
-    /// What would break first, from the slice, and the fixes that help, as one undo step.
+    /// Retired: consolidated into [`Editor::Analysis`]. Kept so saved layouts still read.
     Strength,
     /// The selected part's shape parameters.
     /// Retired: the part's parameters are a section of the Part editor. Kept so a saved layout
@@ -83,8 +85,8 @@ pub enum Editor {
     /// Retired: the frame profiler graph, a debugging tool. Kept so a saved layout that names it
     /// still reads.
     Performance,
-    /// Where the 3D models of electronics parts may come from, and every external resource's
-    /// licence.
+    /// Retired: 3D Model Sources is a tab of the About dialog (`FabAbout`). Kept so saved layouts
+    /// that name it still read.
     ModelSources,
     /// The project's targets and the evidence for each verdict.
     Requirements,
@@ -92,6 +94,10 @@ pub enum Editor {
     /// Retired: the plate journal's records, a debugging view (the journal itself is still
     /// written). Kept so a saved layout that names it still reads.
     Journal,
+    /// Consolidated analysis editor: Slice, Strength, Force and Mechanics in folding sections.
+    Analysis,
+    /// Fab's docked AI assistant editor (`FabAiPanel`).
+    Ai,
 }
 
 /// The kinds of editor the app's gates ask about: a sim, a host or a park follows whether an
@@ -110,14 +116,13 @@ pub enum Family {
 
 /// The area menu's groups (Blender's editor-type menu): a heading and its editors, in order.
 /// Experimental's editors are offered only while View › Experimental has their family on.
-pub const MENU: [(&str, &[Editor]); 7] = [
-    ("3D views", &[Editor::Viewport, Editor::Device]),
+pub const MENU: [(&str, &[Editor]); 6] = [
+    ("3D views", &[Editor::Viewport]),
     ("Plate data", &[Editor::Plates, Editor::Code]),
+    ("Assistant", &[Editor::Ai]),
     ("Print", &[Editor::Slicer, Editor::Overrides, Editor::Printer]),
-    ("Analysis", &[Editor::Slice, Editor::Strength, Editor::Force, Editor::Mechanics]),
     ("Electronics", &[Editor::Circuit, Editor::Board, Editor::Library, Editor::Checks, Editor::Requirements, Editor::Bom, Editor::Bench, Editor::BoardControls, Editor::Scope, Editor::Transport, Editor::Firmware]),
     ("Experimental", &[Editor::Arm, Editor::ArmCell, Editor::ArmCompare, Editor::Scan, Editor::ScanView]),
-    ("Settings", &[Editor::ModelSources]),
 ];
 
 /// What the app knows of an editor type.
@@ -140,7 +145,7 @@ const fn def(editor: Editor, tab: LiveId, kind: LiveId, name: &'static str, titl
 }
 
 /// Every editor, in [`Editor`]'s order.
-pub const EDITORS: [EditorDef; 41] = [
+pub const EDITORS: [EditorDef; 43] = [
     def(Editor::Viewport, live_id!(tab_viewport), live_id!(Viewport), "3D", "3D", true),
     def(Editor::Device, live_id!(tab_device), live_id!(Device), "Product", "Product", false),
     def(Editor::Plates, live_id!(tab_plates), live_id!(Plates), "Project browser", "Project browser", false),
@@ -182,6 +187,8 @@ pub const EDITORS: [EditorDef; 41] = [
     def(Editor::Requirements, live_id!(tab_requirements), live_id!(Requirements), "Requirements", "Requirements", false),
     def(Editor::Bom, live_id!(tab_bom), live_id!(Bom), "BOM", "BOM", false),
     def(Editor::Journal, live_id!(tab_journal), live_id!(Journal), "Journal", "Journal", false),
+    def(Editor::Analysis, live_id!(tab_analysis), live_id!(Analysis), "Analysis", "Analysis", false),
+    def(Editor::Ai, live_id!(tab_ai), live_id!(Ai), "AI", "AI assistant", false),
 ];
 
 // The table is in the enum's order, so an editor finds its row by its discriminant; each editor
@@ -221,7 +228,7 @@ impl Editor {
     }
 
     pub fn has_tools(self) -> bool {
-        matches!(self, Editor::Viewport | Editor::Circuit)
+        self == Editor::Circuit
     }
 
     pub fn tools_move(self) -> bool {
@@ -258,7 +265,7 @@ impl Editor {
 
     /// An editor no area shows any more (it went into another), kept for the layouts that name it.
     pub fn retired(self) -> bool {
-        matches!(self, Editor::Parts | Editor::Part | Editor::Parameters | Editor::Paint | Editor::Camera | Editor::Calibrate | Editor::Jobs | Editor::Settings | Editor::TestPrints | Editor::Performance | Editor::Journal | Editor::Steps)
+        matches!(self, Editor::Device | Editor::Parts | Editor::Part | Editor::Parameters | Editor::Paint | Editor::Camera | Editor::Calibrate | Editor::Jobs | Editor::Settings | Editor::TestPrints | Editor::Performance | Editor::Journal | Editor::Steps | Editor::Slice | Editor::Strength | Editor::Force | Editor::Mechanics | Editor::Analysis | Editor::ModelSources)
     }
 
     pub fn of_kind(kind: LiveId) -> Option<Editor> {

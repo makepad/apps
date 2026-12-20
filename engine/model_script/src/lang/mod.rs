@@ -68,8 +68,8 @@ pub use vm::{Obj, ParamCall, Reader, V};
 pub use makepad_csg_sdf as csg_sdf;
 pub use makepad_csg_graph as csg_graph;
 
-use makepad_csg_graph::edges::{EdgeFilter, EdgeKind, EdgeName, EdgeSel, Face as FaceRole, FaceName, Role};
-use makepad_csg_graph::{Align, BoolMode, BrepOp, SplitPiece, SplitPins, Font, SdfKernel, SdfNode, SdfShape, GearSpec, Graph, HoleKind, LoftSection, MirrorPlane, NodeId, Op, Open, Path3, Plane, Ring, Seg, Shape, Sketch, P3};
+use makepad_csg_graph::edges::{EdgeFilter, EdgeKind, EdgeName, EdgeSel, Face as FaceRole, FaceName, Role, VertexName, VertexSel};
+use makepad_csg_graph::{Align, BoolMode, BrepOp, SplitPiece, SplitPins, Font, SdfKernel, SdfNode, SdfShape, GearSpec, Graph, HoleKind, LoftFrame, LoftSection, MirrorPlane, NodeId, Op, Open, Path3, Plane, Ring, Seg, Shape, Sketch, P3};
 use makepad_csg_mech::weave::{self, Frame, SquareLink, Weave, WeaveProfile};
 use makepad_csg_cad::constrain as solve;
 use names::Names;
@@ -1602,6 +1602,36 @@ impl<'o> Fields<'o> {
             other => self.err(format!("'{key}' must be text, not {}", other.describe())),
         }
     }
+    fn opt_text_or_id(&self, key: &str) -> Res<Option<String>> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(V::Str(s) | V::Id(s)) => Ok(Some(s.clone())),
+            Some(other) => self.err(format!("'{key}' must be text or a name, not {}", other.describe())),
+        }
+    }
+    fn text_font(&self) -> Res<Font> {
+        let family = self.opt_text_or_id("font")?.unwrap_or_default();
+        let style = self.opt_text_or_id("style")?.unwrap_or_default();
+        let weight = self.opt_num("weight")?.map(|w| w.round().clamp(100.0, 900.0) as u16);
+        let italic = self.flag("italic", false)?;
+        let has_cut = !style.trim().is_empty() || weight.is_some() || italic;
+        let fam = family.trim();
+        if !has_cut {
+            if fam.is_empty() || fam.eq_ignore_ascii_case("sans") {
+                return Ok(Font::Sans);
+            }
+            if fam.eq_ignore_ascii_case("mono") {
+                return Ok(Font::Mono);
+            }
+        }
+        let default_w = if fam.is_empty() || fam.eq_ignore_ascii_case("sans") { 600 } else { 400 };
+        Ok(Font::System {
+            family: if fam.is_empty() { "IBM Plex Sans".to_string() } else { fam.to_string() },
+            style,
+            weight: weight.unwrap_or(default_w),
+            italic,
+        })
+    }
     /// Reading the two optics fields costs O(1) per solid.
     fn optics(&self) -> Res<Option<Optics>> {
         let Some(value) = self.obj.get("optics") else { return Ok(None) };
@@ -2184,6 +2214,26 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
             }
             "BrepTorus" => Op::Brep { op: BrepOp::Torus { radius: f.len("radius")?, tube: f.len("tube")? }, inputs: Vec::new() },
             "BrepExtrude" => Op::Brep { op: BrepOp::Extrude { sketch: self.sketch(&f, "sketch")?, plane: plane_of(f.choice("plane", "xz")?), height: f.len("height")?, both: f.flag("both", false)? }, inputs: Vec::new() },
+            "BrepText" => Op::Brep {
+                op: BrepOp::Text {
+                    text: f.text("text")?,
+                    size: f.len("size")?,
+                    depth: f.len("depth")?,
+                    spacing: f.opt_len("spacing")?.unwrap_or(0.0),
+                    line_height: f.opt_num("line_height")?.unwrap_or(1.6).clamp(0.4, 6.0),
+                    align: match f.choice("align", "left")? {
+                        "center" => Align::Center,
+                        "right" => Align::Right,
+                        _ => Align::Left,
+                    },
+                    valign: f.opt_num("valign")?.map(|v| v.clamp(0.0, 1.0)),
+                    font: f.text_font()?,
+                    kerning: f.flag("kerning", true)?,
+                    uppercase: f.flag("uppercase", false)?,
+                    plane: plane_of(f.choice("plane", "xz")?),
+                },
+                inputs: Vec::new(),
+            },
             "BrepRevolve" => Op::Brep { op: BrepOp::Revolve { sketch: self.sketch(&f, "sketch")?, angle: f.opt_angle("angle")?.unwrap_or(360.0) }, inputs: Vec::new() },
             "BrepSweep" => {
                 let path = f.points3("path")?;
@@ -2210,7 +2260,19 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                 for s in list {
                     let Some(so) = s.obj().filter(|o| o.proto.as_deref() == Some("Section")) else { return f.err(format!("a section is a Section{{sketch at}}, not {}", s.describe())) };
                     let sf = self.fields(so)?;
-                    sections.push(LoftSection { sketch: self.sketch(&sf, "sketch")?, at: sf.len("at")? });
+                    let has_frame = sf.get("origin").is_some() || sf.get("u").is_some() || sf.get("v").is_some();
+                    let (at, frame) = if has_frame {
+                        let origin = sf.p3("origin")?;
+                        let u = sf.nums("u", sf.need("u")?, 3)?;
+                        let v = sf.nums("v", sf.need("v")?, 3)?;
+                        (
+                            sf.opt_len("at")?.unwrap_or(0.0),
+                            Some(LoftFrame { origin, u: [u[0], u[1], u[2]], v: [v[0], v[1], v[2]] }),
+                        )
+                    } else {
+                        (sf.len("at")?, None)
+                    };
+                    sections.push(LoftSection { sketch: self.sketch(&sf, "sketch")?, at, frame });
                 }
                 Op::Brep { op: BrepOp::Loft { sections, plane: plane_of(f.choice("plane", "xz")?) }, inputs: Vec::new() }
             }
@@ -2244,8 +2306,25 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                 }
                 if bypassed {
                     brep_bypass(source)
+                } else if f.get("vertices").is_some() {
+                    if f.get("edges").is_some() {
+                        return f.err("pass either 'edges' or 'vertices', not both");
+                    }
+                    let op = BrepOp::BevelVertex { size: f.len("radius")?, round: true, vertices: self.vertices(&f, source)? };
+                    self.skipped(id, op, source)
                 } else {
-                    let op = BrepOp::Fillet { radius: f.len("radius")?, edges: self.edges(&f, source)? };
+                    let mode = match f.choice("mode", "round")? {
+                        "chordal" => makepad_csg_graph::FilletMode::Chordal,
+                        "g2" => makepad_csg_graph::FilletMode::G2,
+                        "g3" => makepad_csg_graph::FilletMode::G3,
+                        _ => makepad_csg_graph::FilletMode::Round,
+                    };
+                    let tension = match f.opt_num("tension")? {
+                        Some(t) if t.is_finite() && (0.05..=0.95).contains(&t) => Some(t),
+                        Some(t) => return f.err(format!("'tension' must be between 0.05 and 0.95, not {t}")),
+                        None => None,
+                    };
+                    let op = BrepOp::Fillet { radius: f.len("radius")?, edges: self.edges(&f, source)?, mode, tension };
                     self.skipped(id, op, source)
                 }
             }
@@ -2256,6 +2335,12 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                 }
                 if bypassed {
                     brep_bypass(source)
+                } else if f.get("vertices").is_some() {
+                    if f.get("edges").is_some() {
+                        return f.err("pass either 'edges' or 'vertices', not both");
+                    }
+                    let op = BrepOp::BevelVertex { size: f.len("size")?, round: false, vertices: self.vertices(&f, source)? };
+                    self.skipped(id, op, source)
                 } else {
                     let op = BrepOp::Chamfer { size: f.len("size")?, edges: self.edges(&f, source)? };
                     self.skipped(id, op, source)
@@ -2297,6 +2382,41 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                         return self.placed(&f, source);
                     }
                     self.skipped(id, BrepOp::Pull { face, by }, source)
+                }
+            }
+            "BrepTransformFace" => {
+                let source = brep_child(self, "source", f.need("source")?)?;
+                if is_empty_mesh(self, source) {
+                    return self.placed(&f, source);
+                }
+                if bypassed {
+                    brep_bypass(source)
+                } else {
+                    let face = self.selector_face(&f, "face", f.need("face")?, source)?;
+                    let translate = f.opt_p3("translate")?.unwrap_or([0.0; 3]);
+                    let origin = f.opt_p3("origin")?.unwrap_or([0.0; 3]);
+                    let axis = f.dir("axis", Some([0.0, 1.0, 0.0]))?;
+                    let angle = f.opt_angle("angle")?.unwrap_or(0.0);
+                    let scale = match f.get("scale") {
+                        None => [1.0, 1.0],
+                        Some(v @ V::Num(_)) => {
+                            let s = f.number("scale", v)?;
+                            [s, s]
+                        }
+                        Some(v) => {
+                            let a = f.nums("scale", v, 2)?;
+                            [a[0], a[1]]
+                        }
+                    };
+                    let u = f.dir("u", Some([1.0, 0.0, 0.0]))?;
+                    let v = f.dir("v", Some([0.0, 0.0, 1.0]))?;
+                    let no_move = translate.iter().all(|c| c.abs() <= 1e-9);
+                    let no_rot = angle.abs() <= 1e-9;
+                    let no_scale = (scale[0] - 1.0).abs() <= 1e-9 && (scale[1] - 1.0).abs() <= 1e-9;
+                    if no_move && no_rot && no_scale {
+                        return self.placed(&f, source);
+                    }
+                    self.skipped(id, BrepOp::TransformFace { face, translate, origin, axis, angle, scale, u, v }, source)
                 }
             }
             "BrepOffset" => {
@@ -2399,7 +2519,19 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                 for s in list {
                     let Some(so) = s.obj().filter(|o| o.proto.as_deref() == Some("Section")) else { return f.err(format!("a section is a Section{{sketch at}}, not {}", s.describe())) };
                     let sf = self.fields(so)?;
-                    sections.push(LoftSection { sketch: self.sketch(&sf, "sketch")?, at: sf.len("at")? });
+                    let has_frame = sf.get("origin").is_some() || sf.get("u").is_some() || sf.get("v").is_some();
+                    let (at, frame) = if has_frame {
+                        let origin = sf.p3("origin")?;
+                        let u = sf.nums("u", sf.need("u")?, 3)?;
+                        let v = sf.nums("v", sf.need("v")?, 3)?;
+                        (
+                            sf.opt_len("at")?.unwrap_or(0.0),
+                            Some(LoftFrame { origin, u: [u[0], u[1], u[2]], v: [v[0], v[1], v[2]] }),
+                        )
+                    } else {
+                        (sf.len("at")?, None)
+                    };
+                    sections.push(LoftSection { sketch: self.sketch(&sf, "sketch")?, at, frame });
                 }
                 Op::Loft { sections, plane: plane_of(f.choice("plane", "xz")?) }
             }
@@ -2423,12 +2555,16 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                 size: f.len("size")?,
                 depth: f.len("depth")?,
                 spacing: f.opt_len("spacing")?.unwrap_or(0.0),
+                line_height: f.opt_num("line_height")?.unwrap_or(1.6).clamp(0.4, 6.0),
                 align: match f.choice("align", "left")? {
                     "center" => Align::Center,
                     "right" => Align::Right,
                     _ => Align::Left,
                 },
-                font: if f.choice("font", "sans")? == "mono" { Font::Mono } else { Font::Sans },
+                valign: f.opt_num("valign")?.map(|v| v.clamp(0.0, 1.0)),
+                font: f.text_font()?,
+                kerning: f.flag("kerning", true)?,
+                uppercase: f.flag("uppercase", false)?,
                 plane: plane_of(f.choice("plane", "xz")?),
             },
             "Gear" => {
@@ -2854,8 +2990,16 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
         };
         let exact = matches!(self.graph.node(node).op, Op::Brep { .. });
         // Each exact solid names its faces at its own placement. A hole drilled under
-        // scale or a skipped step already ends in one.
+        // scale or a skipped step already ends in one. An explicit `m.brep.place(source, {})`
+        // wrapping a scoped/fn-call solid (e.g. `m.brep.place(merge_op_1(), {})`) keeps its
+        // own identity `BrepOp::Place` step so it owns a distinct top-level key and promotes
+        // unambiguous ancestor face names cleanly, while top-level pass-throughs like
+        // `m.brep.place(extrude1_body, {})` continue to elide and preserve `extrude1_body.*`.
+        let scoped_brep_place = exact
+            && f.proto.name == "BrepPlace"
+            && self.solids.iter().any(|s| s.node == node && (s.call.is_some() || s.id.contains('.')));
         if at.is_none() && rotate.is_none() && scale.is_none()
+            && !scoped_brep_place
             && (!exact || matches!(self.graph.node(node).op, Op::Brep { op: BrepOp::Place { .. }, .. })) {
             return Ok(node);
         }
@@ -3918,6 +4062,7 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                     "convex" => e.convex = b(x)?,
                     "concave" => e.concave = b(x)?,
                     "seam" => e.seam = b(x)?,
+                    "chain" => e.chain = b(x)?,
                     "y" => {
                         let a = f.nums("edges.y", x, 2)?;
                         e.y = Some((a[0] * unit, a[1] * unit));
@@ -3980,6 +4125,54 @@ impl<'a, 'v, 'b> Lower<'a, 'v, 'b> {
                 }
                 v => sel.any.push(one(v)?),
             }
+        }
+        Ok(sel)
+    }
+
+    fn vertices(&mut self, f: &Fields, input: NodeId) -> Res<VertexSel> {
+        let items: Vec<V> = match f.get("vertices") {
+            None => return Ok(VertexSel::default()),
+            Some(V::Arr(list)) => list.clone(),
+            Some(v) => vec![v.clone()],
+        };
+        let mut sel = VertexSel::default();
+        for v in &items {
+            match v {
+                V::Obj(o) if o.proto.as_deref() == Some("Vertex") => {
+                    let Some(V::Arr(face_vals)) = o.get("faces") else {
+                        return f.err("m.vertex needs at least three faces");
+                    };
+                    let mut faces = Vec::with_capacity(face_vals.len());
+                    for fv in face_vals {
+                        faces.push(self.face_name(f, "vertices", fv, input)?);
+                    }
+                    let near = match o.get("near") {
+                        Some(p) => Some(f.p3_of("m.vertex near", p)?),
+                        None => None,
+                    };
+                    sel.named.push(VertexName { faces, near });
+                    self.selector_at(o.loc);
+                }
+                V::Obj(o) => {
+                    let mut saw_near = false;
+                    for (k, x) in &o.fields {
+                        match k.as_str() {
+                            "near" => {
+                                sel.near.push(f.p3_of("vertices.near", x)?);
+                                saw_near = true;
+                            }
+                            other => return f.err(format!("vertices has no condition '{other}' (use m.vertex(f1, f2, f3) or {{near: [x y z]}})")),
+                        }
+                    }
+                    if !saw_near {
+                        return f.err("a vertex selector is m.vertex(f1, f2, f3) or {near: [x y z]}");
+                    }
+                }
+                other => return f.err(format!("a vertex selector is m.vertex(f1, f2, f3) or {{near: [x y z]}}, not {}", other.describe())),
+            }
+        }
+        if sel.is_empty() {
+            return f.err("'vertices' needs at least one vertex selector");
         }
         Ok(sel)
     }

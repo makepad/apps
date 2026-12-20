@@ -573,13 +573,15 @@ fn build_with(
             // An overlay shades each facet by its degree, 0..5: six materials, one slot a facet.
             material_slots: match overlay {
                 SurfaceOverlay::None => vec![mat],
-                SurfaceOverlay::Overhangs => fab_printability::OVERHANG_COLORS.iter().enumerate().map(|(d, c)| material(&mut b, &format!("Overhang {d}"), *c, 0.65)).collect(),
-                SurfaceOverlay::ThinWalls => fab_printability::THICKNESS_COLORS.iter().enumerate().map(|(d, c)| material(&mut b, &format!("Thin wall {d}"), *c, 0.65)).collect(),
+                _ => overlay.colors().iter().enumerate().map(|(d, c)| material(&mut b, &format!("{overlay:?} {d}"), *c, 0.72)).collect(),
             },
             face_material_slots: match overlay {
                 SurfaceOverlay::None => None,
+                SurfaceOverlay::All => ev.shown_all_risk(i),
                 SurfaceOverlay::Overhangs => ev.shown_overhang(i),
                 SurfaceOverlay::ThinWalls => ev.shown_thickness(i),
+                SurfaceOverlay::Flimsy => ev.shown_flimsy(i),
+                SurfaceOverlay::Clearance => ev.shown_clearance(i),
             }.filter(|degrees| degrees.len() == tris).map(|degrees| degrees.iter().map(|d| *d as u32).collect()).unwrap_or_else(|| vec![0; tris]),
             ..Default::default()
         };

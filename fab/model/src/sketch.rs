@@ -210,23 +210,35 @@ pub struct Spline {
     pub project: Option<SketchProject>,
 }
 
+/// Wall/sheet thickness settings carried by a `Make::Loft` converted from (or acting as) an open
+/// or hollow sheet/wall loft.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoftWall {
+    pub thickness: f64,
+    pub outward: bool,
+    pub sheet: bool,
+}
+
 /// What a solid of the sketch is made as, from splines named in it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Make {
-    /// Through closed splines, bottom to top, with optional independent top and bottom round or
-    /// chamfer bevels (mm; none at 0).
+    /// Through closed or open splines, bottom to top, with optional independent top and bottom
+    /// round or chamfer bevels (mm; none at 0). When `wall` is `Some`, lofts an open or hollow
+    /// sheet/wall of the given thickness instead of a capped solid.
     Loft {
         of: Vec<String>,
         top: f64,
         bottom: f64,
         top_chamfer: bool,
         bottom_chamfer: bool,
+        wall: Option<LoftWall>,
     },
     /// A closed spline raised `height` mm off its plane, its top and bottom edges bevelled (mm;
     /// none at 0), each independently round (`false`) or chamfered (`true`). Height and bevels are
     /// the script's params, each with a handle in the view (a drag sets it) and a field in the
-    /// part's panel. `taper`: the top outline scaled about its middle (1: straight up); `twist`:
-    /// the top outline rotated about its middle (degrees CCW; 0: unrotated).
+    /// part's panel. `taper`: `[scale_x, scale_y]` scaling the top outline about its middle
+    /// (`[1.0, 1.0]`: straight up; equal values: uniform taper; unequal values: non-uniform /
+    /// elliptical taper); `twist`: the top outline rotated about its middle (degrees CCW; 0: unrotated).
     Extrude {
         of: String,
         height: f64,
@@ -234,13 +246,13 @@ pub enum Make {
         bottom: f64,
         top_chamfer: bool,
         bottom_chamfer: bool,
-        taper: f64,
+        taper: [f64; 2],
         twist: f64,
     },
     /// A closed planar region (outer boundary + optional holes, in plate mm on plane `z`) raised
-    /// `height` mm off its plane with independent top/bottom round or chamfer bevels, taper, and
-    /// top rotation (`twist`, degrees CCW). Produced by extruding overlapping sketch fill areas
-    /// or composed multi-segment shapes.
+    /// `height` mm off its plane with independent top/bottom round or chamfer bevels, `[scale_x, scale_y]`
+    /// taper, and top rotation (`twist`, degrees CCW). Produced by extruding overlapping sketch fill
+    /// areas or composed multi-segment shapes.
     ExtrudeRegion {
         z: f64,
         outer: Vec<[f64; 2]>,
@@ -250,20 +262,22 @@ pub enum Make {
         bottom: f64,
         top_chamfer: bool,
         bottom_chamfer: bool,
-        taper: f64,
+        taper: [f64; 2],
         twist: f64,
     },
     /// A spline revolved around the vertical `+Z` axis. On an open spline, `wall` sets the
     /// revolved shell thickness in mm (`> 0`: grown outward from the spline; `< 0`: grown inward
     /// toward the axis; `0`: closed solid down to the Z axis).
     Lathe { of: String, wall: f64 },
-    /// A closed spline (the profile, about its middle) along an open one (the path).
-    Sweep { profile: String, path: String },
+    /// A closed spline (the profile, about its middle) swept along an open, closed, or projected
+    /// rail (`path`). When `path` is projected onto a 3D surface, `path_3d` holds the sampled
+    /// plate-space `[x, y, z]` mm points on that surface (closed loops repeat the first point).
+    Sweep { profile: String, path: String, path_3d: Vec<[f64; 3]> },
     /// A wall standing `height` mm on a closed spline's outline, `thickness` mm thick, grown
     /// outward from it or inward. A `sheet` is the outline's own extrusion: a wall of a hair
     /// ([`SHEET`]) that never prints, to be thickened into a wall (a circle's: a pipe). Its top
     /// rim is spline `rim`: the outline lifted to its top ([`Sketch::sync_rims`]).
-    Wall { of: String, rim: String, height: f64, thickness: f64, outward: bool, sheet: bool, taper: f64 },
+    Wall { of: String, rim: String, height: f64, thickness: f64, outward: bool, sheet: bool, taper: [f64; 2] },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -705,6 +719,605 @@ fn push_open_curve_segs(
     }
 }
 
+/// Integer grid resolution for exact planar 2D ribbon union (`1 unit = 0.001 mm`), matching
+/// [`mm`] serialization precision losslessly so formatted polygon vertices never shift or collapse.
+const RIBBON_GRID: f64 = 1000.0;
+
+/// Built 2D cross-section(s) for an open-spline sheet or wall.
+enum OpenRibbon {
+    /// Clean smooth open curve whose exact NURBS `Path` was verified free of self-intersections.
+    SmoothPath(String),
+    /// Guaranteed simple planar regions `(outer_ccw, holes_cw)` on the `0.001 mm` grid.
+    Regions(Vec<(Vec<[f64; 2]>, Vec<Vec<[f64; 2]>>)>),
+}
+
+fn point_seg_dist_sq_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let len2 = abx * abx + aby * aby;
+    if len2 <= 1e-18 {
+        let dx = p[0] - a[0];
+        let dy = p[1] - a[1];
+        return dx * dx + dy * dy;
+    }
+    let t = (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / len2).clamp(0.0, 1.0);
+    let dx = p[0] - (a[0] + abx * t);
+    let dy = p[1] - (a[1] + aby * t);
+    dx * dx + dy * dy
+}
+
+fn seg_seg_dist_sq_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> f64 {
+    point_seg_dist_sq_2d(a, c, d)
+        .min(point_seg_dist_sq_2d(b, c, d))
+        .min(point_seg_dist_sq_2d(c, a, b))
+        .min(point_seg_dist_sq_2d(d, a, b))
+}
+
+fn segs_intersect_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let eps = 1e-9;
+    if a[0].max(b[0]) < c[0].min(d[0]) - eps
+        || c[0].max(d[0]) < a[0].min(b[0]) - eps
+        || a[1].max(b[1]) < c[1].min(d[1]) - eps
+        || c[1].max(d[1]) < a[1].min(b[1]) - eps
+    {
+        return false;
+    }
+    let orient = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| {
+        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    };
+    let on_box = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| {
+        r[0] >= p[0].min(q[0]) - eps
+            && r[0] <= p[0].max(q[0]) + eps
+            && r[1] >= p[1].min(q[1]) - eps
+            && r[1] <= p[1].max(q[1]) + eps
+    };
+    let (o1, o2, o3, o4) = (orient(a, b, c), orient(a, b, d), orient(c, d, a), orient(c, d, b));
+    let oeps = 1e-12;
+    if (o1 > oeps && o2 < -oeps || o1 < -oeps && o2 > oeps)
+        && (o3 > oeps && o4 < -oeps || o3 < -oeps && o4 > oeps)
+    {
+        return true;
+    }
+    (o1.abs() <= oeps && on_box(a, b, c))
+        || (o2.abs() <= oeps && on_box(a, b, d))
+        || (o3.abs() <= oeps && on_box(c, d, a))
+        || (o4.abs() <= oeps && on_box(c, d, b))
+}
+
+/// True when `loop_pts` is a strictly simple, positive-area CCW ribbon loop with no self-crossings
+/// and non-degenerate clearance between non-local sides (safe to emit directly as a smooth B-rep
+/// `Path` or crisp mitered `Polygon`).
+fn is_simple_ribbon_loop(loop_pts: &[[f64; 2]], thickness: f64) -> bool {
+    let n = loop_pts.len();
+    if n < 4 {
+        return false;
+    }
+    if signed_area2(loop_pts) <= thickness * 0.05 {
+        return false;
+    }
+    let min_clear = (thickness * 0.12).min(0.02);
+    let min_clear_sq = min_clear * min_clear;
+    for i in 0..n {
+        let a = loop_pts[i];
+        let b = loop_pts[(i + 1) % n];
+        if (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-4 {
+            return false;
+        }
+        for j in (i + 2)..n {
+            if i == 0 && j + 1 == n {
+                continue;
+            }
+            let c = loop_pts[j];
+            let d = loop_pts[(j + 1) % n];
+            if segs_intersect_2d(a, b, c, d) {
+                return false;
+            }
+            let ring_gap = (j - i).min(n - (j - i));
+            if ring_gap > 2 && seg_seg_dist_sq_2d(a, b, c, d) < min_clear_sq {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Exact integer-grid segment intersection check (`i128` predicates).
+fn grid_segs_intersect(a: makepad_fab_slicer::Pt, b: makepad_fab_slicer::Pt, c: makepad_fab_slicer::Pt, d: makepad_fab_slicer::Pt) -> bool {
+    if a.x.max(b.x) < c.x.min(d.x) || c.x.max(d.x) < a.x.min(b.x) || a.y.max(b.y) < c.y.min(d.y) || c.y.max(d.y) < a.y.min(b.y) {
+        return false;
+    }
+    let orient = |p: makepad_fab_slicer::Pt, q: makepad_fab_slicer::Pt, r: makepad_fab_slicer::Pt| -> i128 {
+        (q.x as i128 - p.x as i128) * (r.y as i128 - p.y as i128) - (q.y as i128 - p.y as i128) * (r.x as i128 - p.x as i128)
+    };
+    let on_box = |p: makepad_fab_slicer::Pt, q: makepad_fab_slicer::Pt, r: makepad_fab_slicer::Pt| -> bool {
+        r.x >= p.x.min(q.x) && r.x <= p.x.max(q.x) && r.y >= p.y.min(q.y) && r.y <= p.y.max(q.y)
+    };
+    let (o1, o2, o3, o4) = (orient(a, b, c), orient(a, b, d), orient(c, d, a), orient(c, d, b));
+    if (o1 > 0 && o2 < 0 || o1 < 0 && o2 > 0) && (o3 > 0 && o4 < 0 || o3 < 0 && o4 > 0) {
+        return true;
+    }
+    (o1 == 0 && on_box(a, b, c))
+        || (o2 == 0 && on_box(a, b, d))
+        || (o3 == 0 && on_box(c, d, a))
+        || (o4 == 0 && on_box(c, d, b))
+}
+
+fn pt_in_or_on_tri(p: makepad_fab_slicer::Pt, a: makepad_fab_slicer::Pt, b: makepad_fab_slicer::Pt, c: makepad_fab_slicer::Pt) -> bool {
+    let orient = |u: makepad_fab_slicer::Pt, v: makepad_fab_slicer::Pt, w: makepad_fab_slicer::Pt| -> i128 {
+        (v.x as i128 - u.x as i128) * (w.y as i128 - u.y as i128) - (v.y as i128 - u.y as i128) * (w.x as i128 - u.x as i128)
+    };
+    let (d1, d2, d3) = (orient(a, b, p), orient(b, c, p), orient(c, a, p));
+    let has_neg = d1 < 0 || d2 < 0 || d3 < 0;
+    let has_pos = d1 > 0 || d2 > 0 || d3 > 0;
+    !(has_neg && has_pos)
+}
+
+/// Remove micro-edges and near-collinear vertices from an integer-grid ring while strictly
+/// preserving simplicity, orientation, and disjointness from `other_rings`.
+fn clean_grid_ring(mut ring: Vec<makepad_fab_slicer::Pt>, other_rings: &[&[makepad_fab_slicer::Pt]], min_edge: i64) -> Vec<makepad_fab_slicer::Pt> {
+    let area2 = |pts: &[makepad_fab_slicer::Pt]| -> i128 {
+        let n = pts.len();
+        if n < 3 {
+            return 0;
+        }
+        (0..n)
+            .map(|i| {
+                let a = pts[i];
+                let b = pts[(i + 1) % n];
+                a.x as i128 * b.y as i128 - b.x as i128 * a.y as i128
+            })
+            .sum()
+    };
+    let orig_area2 = area2(&ring);
+    if orig_area2 == 0 || ring.len() <= 3 {
+        return ring;
+    }
+    let min_edge_sq = (min_edge as i128) * (min_edge as i128);
+    let mut cur_area2 = orig_area2;
+    let mut changed = true;
+    while changed && ring.len() > 3 {
+        changed = false;
+        let mut i = 0usize;
+        while i < ring.len() && ring.len() > 3 {
+            let n = ring.len();
+            let prev = ring[(i + n - 1) % n];
+            let curr = ring[i];
+            let next = ring[(i + 1) % n];
+            let d0_sq = (curr.x as i128 - prev.x as i128).pow(2) + (curr.y as i128 - prev.y as i128).pow(2);
+            let d1_sq = (next.x as i128 - curr.x as i128).pow(2) + (next.y as i128 - curr.y as i128).pow(2);
+            let chord_sq = (next.x as i128 - prev.x as i128).pow(2) + (next.y as i128 - prev.y as i128).pow(2);
+            let tri_area2 = (curr.x as i128 - prev.x as i128) * (next.y as i128 - prev.y as i128)
+                - (curr.y as i128 - prev.y as i128) * (next.x as i128 - prev.x as i128);
+            // Candidate for removal: micro-edge (< min_edge) or near-collinear (< 1.5 µm deviation).
+            let near_collinear = chord_sq > 0 && (tri_area2 * tri_area2) * 4 <= chord_sq * 9;
+            let short = d0_sq < min_edge_sq || d1_sq < min_edge_sq;
+            if !(short || near_collinear) || prev == next {
+                i += 1;
+                continue;
+            }
+            let next_area2 = cur_area2 - tri_area2;
+            if next_area2.signum() != orig_area2.signum() || next_area2.abs() * 2 < orig_area2.abs() {
+                i += 1;
+                continue;
+            }
+            // Reject if chord (prev, next) crosses any other edge of `ring` or `other_rings`, or
+            // if any vertex of `ring`/`other_rings` lies inside triangle (prev, curr, next).
+            let pi = (i + n - 1) % n;
+            let ni = (i + 1) % n;
+            let mut safe = true;
+            for j in 0..n {
+                let j1 = (j + 1) % n;
+                if j == pi || j == i || j == ni || j1 == pi || j1 == i {
+                    continue;
+                }
+                if grid_segs_intersect(prev, next, ring[j], ring[j1]) {
+                    safe = false;
+                    break;
+                }
+            }
+            if safe {
+                for (k, &pt) in ring.iter().enumerate() {
+                    if k != pi && k != i && k != ni && pt_in_or_on_tri(pt, prev, curr, next) {
+                        safe = false;
+                        break;
+                    }
+                }
+            }
+            if safe {
+                'outer: for &other in other_rings {
+                    let m = other.len();
+                    for j in 0..m {
+                        if grid_segs_intersect(prev, next, other[j], other[(j + 1) % m])
+                            || pt_in_or_on_tri(other[j], prev, curr, next)
+                        {
+                            safe = false;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            if safe {
+                ring.remove(i);
+                cur_area2 = next_area2;
+                changed = true;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    ring
+}
+
+/// Build guaranteed simple, watertight planar 2D region(s) for ANY open spline (including sharp
+/// hairpins, backtracking segments, acute polylines, and self-intersecting loops) via exact `i128`
+/// planar union on the `0.001 mm` grid.
+fn build_open_ribbon_regions(
+    raw: &[[f64; 2]],
+    handles: &[[f64; 2]],
+    smooth: bool,
+    custom: bool,
+    curves: bool,
+    signed_t: f64,
+) -> Vec<(Vec<[f64; 2]>, Vec<Vec<[f64; 2]>>)> {
+    use makepad_fab_slicer::clip::{self, FillRule};
+    use makepad_fab_slicer::offset::{self, Join};
+    use makepad_fab_slicer::{Polygon, Pt};
+
+    let outward = signed_t >= 0.0;
+    let t = signed_t.abs().max(0.05);
+    let raw_center: Vec<[f64; 2]> = if curves && raw.len() >= 3 {
+        let per = (192 / raw.len().max(1)).clamp(8, 16);
+        curve_with_handles(raw, if custom { handles } else { &[] }, smooth, false, per)
+    } else {
+        raw.to_vec()
+    };
+    let mut center: Vec<[f64; 2]> = Vec::with_capacity(raw_center.len());
+    for &p in &raw_center {
+        if center.last().is_none_or(|q| (p[0] - q[0]).hypot(p[1] - q[1]) >= 0.005) {
+            center.push(p);
+        }
+    }
+    if let Some(&last) = raw_center.last() {
+        if center.last().is_some_and(|q| (last[0] - q[0]).hypot(last[1] - q[1]) >= 1e-4) {
+            center.push(last);
+        }
+    }
+    if center.len() < 2 {
+        return Vec::new();
+    }
+    let to_pt = |p: [f64; 2]| Pt::new((p[0] * RIBBON_GRID).round() as i64, (p[1] * RIBBON_GRID).round() as i64);
+
+    // Precompute segment geometry so adjacent quads and convex round-join fans share exact grid
+    // corners and cancel seamlessly along shared interior seams.
+    struct SegInfo {
+        b: [f64; 2],
+        dir: [f64; 2],
+        ov: [f64; 2],
+        pa: Pt,
+        pb: Pt,
+        qa: Pt,
+        qb: Pt,
+    }
+    let mut segs: Vec<SegInfo> = Vec::with_capacity(center.len() - 1);
+    for w in center.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let l = dx.hypot(dy);
+        if l < 1e-4 {
+            continue;
+        }
+        let dir = [dx / l, dy / l];
+        let ov = if outward { [dir[1] * t, -dir[0] * t] } else { [-dir[1] * t, dir[0] * t] };
+        let (pa, pb) = (to_pt(a), to_pt(b));
+        if pa == pb {
+            continue;
+        }
+        let qa = to_pt([a[0] + ov[0], a[1] + ov[1]]);
+        let qb = to_pt([b[0] + ov[0], b[1] + ov[1]]);
+        segs.push(SegInfo { b, dir, ov, pa, pb, qa, qb });
+    }
+    if segs.is_empty() {
+        return Vec::new();
+    }
+
+    let mut polys: Vec<Polygon> = Vec::with_capacity(segs.len() * 2);
+    for s in &segs {
+        let mut quad = if outward {
+            vec![s.pa, s.qa, s.qb, s.pb]
+        } else {
+            vec![s.pa, s.pb, s.qb, s.qa]
+        };
+        quad.dedup();
+        if quad.len() >= 3 {
+            let p = Polygon::new(quad);
+            if p.area2() > 0 {
+                polys.push(p);
+            }
+        }
+    }
+    for w in segs.windows(2) {
+        let (s0, s1) = (&w[0], &w[1]);
+        let cross = s0.dir[0] * s1.dir[1] - s0.dir[1] * s1.dir[0];
+        let dot = s0.dir[0] * s1.dir[0] + s0.dir[1] * s1.dir[1];
+        let exact_rev = cross.abs() <= 1e-9 && dot < -0.5;
+        let is_convex = exact_rev || if outward { cross > 1e-9 } else { cross < -1e-9 };
+        if !is_convex {
+            continue;
+        }
+        let theta = if exact_rev { std::f64::consts::PI } else { cross.abs().atan2(dot) };
+        let steps = ((theta / (std::f64::consts::PI / 6.0)).ceil() as usize).clamp(1, 8);
+        let a0 = s0.ov[1].atan2(s0.ov[0]);
+        let sgn = if outward { 1.0 } else { -1.0 };
+        let mut arc: Vec<Pt> = Vec::with_capacity(steps + 1);
+        arc.push(s0.qb);
+        for k in 1..steps {
+            let ang = a0 + sgn * theta * (k as f64 / steps as f64);
+            arc.push(to_pt([s0.b[0] + t * ang.cos(), s0.b[1] + t * ang.sin()]));
+        }
+        arc.push(s1.qa);
+        let mut fan: Vec<Pt> = Vec::with_capacity(arc.len() + 1);
+        fan.push(s0.pb);
+        if outward {
+            fan.extend(arc);
+        } else {
+            fan.extend(arc.into_iter().rev());
+        }
+        fan.dedup();
+        while fan.len() > 2 && fan[0] == *fan.last().unwrap() {
+            fan.pop();
+        }
+        if fan.len() >= 3 {
+            let p = Polygon::new(fan);
+            if p.area2() > 0 {
+                polys.push(p);
+            }
+        }
+    }
+    if polys.is_empty() {
+        return Vec::new();
+    }
+
+    let mut ex = clip::union(&polys, FillRule::Positive);
+    if ex.is_empty() {
+        return Vec::new();
+    }
+
+    // If any vertex is shared by two rings or visited twice in one ring (pinch vertex), a tiny
+    // morphological grow resolves the exact grid touch into strictly disjoint simple loops.
+    let has_pinch = |regions: &[makepad_fab_slicer::ExPolygon]| {
+        let mut seen = std::collections::HashSet::new();
+        regions.iter().flat_map(|e| e.rings()).flat_map(|r| &r.pts).any(|&pt| !seen.insert(pt))
+    };
+    for grow in [2.0, 5.0] {
+        if !has_pinch(&ex) {
+            break;
+        }
+        let grown = offset::offset_ex(&ex, grow, Join::Miter(2.0));
+        if !grown.is_empty() {
+            ex = grown;
+        }
+    }
+
+    // Filter microscopic sliver islands/holes (< 0.01 mm² for holes, < 0.001 mm² for islands).
+    const MIN_ISLAND_AREA2: i128 = 2_000;
+    const MIN_HOLE_AREA2: i128 = 20_000;
+    let largest_idx = (0..ex.len()).max_by_key(|&i| ex[i].contour.area2()).unwrap_or(0);
+    let min_edge = ((t * 0.04).clamp(0.004, 0.015) * RIBBON_GRID).round() as i64;
+    let mut out = Vec::new();
+    for (idx, e) in ex.into_iter().enumerate() {
+        if idx != largest_idx && e.contour.area2() < MIN_ISLAND_AREA2 {
+            continue;
+        }
+        let mut holes: Vec<Vec<Pt>> = e
+            .holes
+            .into_iter()
+            .filter(|h| h.pts.len() >= 3 && h.area2().abs() >= MIN_HOLE_AREA2)
+            .map(|h| h.pts)
+            .collect();
+        let hole_refs: Vec<&[Pt]> = holes.iter().map(Vec::as_slice).collect();
+        let contour_pts = clean_grid_ring(e.contour.pts, &hole_refs, min_edge);
+        if contour_pts.len() < 3 {
+            continue;
+        }
+        let mut cleaned_holes: Vec<Vec<[f64; 2]>> = Vec::with_capacity(holes.len());
+        for hi in 0..holes.len() {
+            let hole = std::mem::take(&mut holes[hi]);
+            let mut others: Vec<&[Pt]> = Vec::with_capacity(holes.len());
+            others.push(&contour_pts);
+            for (hj, other) in holes.iter().enumerate() {
+                if hj != hi && !other.is_empty() {
+                    others.push(other);
+                }
+            }
+            let ch = clean_grid_ring(hole, &others, min_edge);
+            if ch.len() >= 3 {
+                let mut h_mm: Vec<[f64; 2]> = ch.iter().map(|p| [p.x as f64 / RIBBON_GRID, p.y as f64 / RIBBON_GRID]).collect();
+                if signed_area2(&h_mm) > 0.0 {
+                    h_mm.reverse();
+                }
+                holes[hi] = ch;
+                cleaned_holes.push(h_mm);
+            }
+        }
+        let mut outer_mm: Vec<[f64; 2]> = contour_pts.iter().map(|p| [p.x as f64 / RIBBON_GRID, p.y as f64 / RIBBON_GRID]).collect();
+        if signed_area2(&outer_mm) < 0.0 {
+            outer_mm.reverse();
+        }
+        if outer_mm.len() >= 3 {
+            out.push((outer_mm, cleaned_holes));
+        }
+    }
+    out
+}
+
+/// Format one planar `(outer, holes)` region as a Splash sketch (`Polygon` or `Sketch{shapes}`).
+fn region_sketch_expr(outer: &[[f64; 2]], holes: &[Vec<[f64; 2]>]) -> String {
+    if holes.is_empty() {
+        format!("Polygon{{points: [{}]}}", pts(outer))
+    } else {
+        let mut shapes = Vec::with_capacity(1 + holes.len());
+        shapes.push(format!("Polygon{{points: [{}]}}", pts(outer)));
+        for h in holes {
+            shapes.push(format!("Polygon{{points: [{}]}}", pts(h)));
+        }
+        format!("Sketch{{shapes: [{}]}}", shapes.join(" "))
+    }
+}
+
+/// Build watertight CCW 2D ribbon cross-section(s) from an open spline thickened by `signed_t` mm
+/// (`> 0` on the right-hand normal side, `< 0` on the left-hand normal side). Preserves an exact
+/// smooth NURBS `Path` when the offset is provably simple, and falls back to exact `i128` planar
+/// union (`makepad_fab_slicer::clip::union`) for hairpins, acute bends, and self-crossing splines.
+fn open_ribbon_regions(
+    raw_in: &[[f64; 2]],
+    handles_in: &[[f64; 2]],
+    smooth: bool,
+    signed_t: f64,
+) -> OpenRibbon {
+    let mut raw = raw_in.to_vec();
+    let custom = has_custom_handles(handles_in, smooth) && handles_in.len() == raw.len();
+    let handles = if custom { handles_in.to_vec() } else { Vec::new() };
+    if !custom {
+        raw.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6);
+    }
+    if raw.len() < 2 {
+        return OpenRibbon::SmoothPath(format!("Polygon{{points: [{}]}}", pts(&raw)));
+    }
+    let curves = has_curves(raw.len(), &handles, smooth);
+    let outward = signed_t >= 0.0;
+    let t = signed_t.abs().max(0.05);
+    let st = if outward { t } else { -t };
+    let dist2 = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+
+    // Fast path for clean smooth open curves: verify the actual interpolated `Path` loop is
+    // strictly simple before emitting exact NURBS `SplineTo` segments.
+    if curves && raw.len() >= 3 {
+        let mut base_pts = curve_with_handles(&raw, if custom { &handles } else { &[] }, smooth, false, 6);
+        base_pts.dedup_by(|a, b| dist2(*a, *b) < 1e-4);
+        if base_pts.len() >= 2 {
+            let raw_off: Vec<[f64; 2]> = (0..base_pts.len())
+                .map(|i| {
+                    let n = open_outward_normal(&base_pts, i);
+                    [base_pts[i][0] + st * n[0], base_pts[i][1] + st * n[1]]
+                })
+                .collect();
+            let off = clean_open_offset(&base_pts, raw_off);
+            if off.len() == base_pts.len() && off.len() >= 2 {
+                let raw_dense = curve_with_handles(&raw, if custom { &handles } else { &[] }, smooth, false, 12);
+                let off_dense = if off.len() >= 3 { curve(&off, true, false, 4) } else { off.clone() };
+                let mut check_loop: Vec<[f64; 2]> = if outward {
+                    off_dense.into_iter().chain(raw_dense.into_iter().rev()).collect()
+                } else {
+                    raw_dense.into_iter().chain(off_dense.into_iter().rev()).collect()
+                };
+                check_loop.dedup_by(|a, b| dist2(*a, *b) < 1e-5);
+                while check_loop.len() > 2 && dist2(check_loop[0], *check_loop.last().unwrap()) < 1e-5 {
+                    check_loop.pop();
+                }
+                if is_simple_ribbon_loop(&check_loop, t) {
+                    let mut segs: Vec<String> = Vec::new();
+                    let from = if outward {
+                        let start = off[0];
+                        if off.len() >= 3 {
+                            segs.push(format!("SplineTo{{points: [{}]}}", pts(&off[1..])));
+                        } else {
+                            segs.push(format!("LineTo{{to: [{}, {}]}}", mm(off[1][0]), mm(off[1][1])));
+                        }
+                        let raw_last = raw[raw.len() - 1];
+                        if dist2(off[off.len() - 1], raw_last) > 1e-4 {
+                            segs.push(format!("LineTo{{to: [{}, {}]}}", mm(raw_last[0]), mm(raw_last[1])));
+                        }
+                        let mut raw_rev = raw.clone();
+                        raw_rev.reverse();
+                        let mut h_rev = handles.clone();
+                        if custom {
+                            h_rev.reverse();
+                        }
+                        push_open_curve_segs(&mut segs, &raw_rev, &h_rev, smooth, custom, false);
+                        if dist2(raw[0], start) > 1e-4 {
+                            segs.push(format!("LineTo{{to: [{}, {}]}}", mm(start[0]), mm(start[1])));
+                        }
+                        start
+                    } else {
+                        let start = raw[0];
+                        push_open_curve_segs(&mut segs, &raw, &handles, smooth, custom, false);
+                        let off_last = off[off.len() - 1];
+                        if dist2(raw[raw.len() - 1], off_last) > 1e-4 {
+                            segs.push(format!("LineTo{{to: [{}, {}]}}", mm(off_last[0]), mm(off_last[1])));
+                        }
+                        let mut off_rev = off.clone();
+                        off_rev.reverse();
+                        if off_rev.len() >= 3 {
+                            segs.push(format!("SplineTo{{points: [{}]}}", pts(&off_rev[1..])));
+                        } else {
+                            segs.push(format!("LineTo{{to: [{}, {}]}}", mm(off_rev[1][0]), mm(off_rev[1][1])));
+                        }
+                        if dist2(off[0], start) > 1e-4 {
+                            segs.push(format!("LineTo{{to: [{}, {}]}}", mm(start[0]), mm(start[1])));
+                        }
+                        start
+                    };
+                    return OpenRibbon::SmoothPath(format!("Path{{from: {} segs: [{}]}}", pts(&[from]), segs.join(" ")));
+                }
+            }
+        }
+    } else {
+        // Fast path for clean non-crossing straight polylines: keep crisp mitered corners when
+        // the mitered polygon is strictly simple.
+        let seg_n = |i: usize| -> [f64; 2] {
+            let d = [raw[i + 1][0] - raw[i][0], raw[i + 1][1] - raw[i][1]];
+            let l = d[0].hypot(d[1]).max(1e-9);
+            [d[1] / l, -d[0] / l]
+        };
+        let n_pts = raw.len();
+        let off: Vec<[f64; 2]> = (0..n_pts)
+            .map(|i| {
+                if i == 0 {
+                    let n = seg_n(0);
+                    [raw[0][0] + st * n[0], raw[0][1] + st * n[1]]
+                } else if i + 1 == n_pts {
+                    let n = seg_n(n_pts - 2);
+                    [raw[i][0] + st * n[0], raw[i][1] + st * n[1]]
+                } else {
+                    let n0 = seg_n(i - 1);
+                    let n1 = seg_n(i);
+                    let b = [n0[0] + n1[0], n0[1] + n1[1]];
+                    let bl = b[0].hypot(b[1]);
+                    if bl > 1e-6 {
+                        let bu = [b[0] / bl, b[1] / bl];
+                        let cos_h = (n0[0] * bu[0] + n0[1] * bu[1]).max(0.33);
+                        let sc = (st / cos_h).clamp(-3.0 * t, 3.0 * t);
+                        [raw[i][0] + sc * bu[0], raw[i][1] + sc * bu[1]]
+                    } else {
+                        [raw[i][0] + st * n0[0], raw[i][1] + st * n0[1]]
+                    }
+                }
+            })
+            .collect();
+        let mut loop_pts: Vec<[f64; 2]> = if outward {
+            off.iter().copied().chain(raw.iter().rev().copied()).collect()
+        } else {
+            raw.iter().copied().chain(off.iter().rev().copied()).collect()
+        };
+        loop_pts.dedup_by(|a, b| dist2(*a, *b) < 1e-6);
+        while loop_pts.len() > 2 && dist2(loop_pts[0], loop_pts[loop_pts.len() - 1]) < 1e-6 {
+            loop_pts.pop();
+        }
+        if is_simple_ribbon_loop(&loop_pts, t) {
+            return OpenRibbon::Regions(vec![(loop_pts, Vec::new())]);
+        }
+    }
+
+    // General path: exact `i128` planar union handles hairpins, acute reversals, clustered points,
+    // and self-intersecting splines without ever producing a self-intersecting B-rep profile.
+    let regions = build_open_ribbon_regions(&raw, &handles, smooth, custom, curves, st);
+    if !regions.is_empty() {
+        return OpenRibbon::Regions(regions);
+    }
+    OpenRibbon::SmoothPath(format!("Polygon{{points: [{}]}}", pts(&raw)))
+}
+
 /// Build a watertight CCW closed 2D ribbon sketch from an open spline thickened by `signed_t` mm
 /// (`> 0` on the right-hand normal side, `< 0` on the left-hand normal side). Used for open-spline
 /// flat sheets (`Make::Wall { sheet: true }`), extruded/thickened open walls (`sheet: false`), and
@@ -715,128 +1328,16 @@ fn open_ribbon_sketch_text(
     smooth: bool,
     signed_t: f64,
 ) -> String {
-    let mut raw = raw_in.to_vec();
-    let custom = has_custom_handles(handles_in, smooth) && handles_in.len() == raw.len();
-    let handles = if custom { handles_in.to_vec() } else { Vec::new() };
-    if !custom {
-        raw.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6);
-    }
-    if raw.len() < 2 {
-        return format!("Polygon{{points: [{}]}}", pts(&raw));
-    }
-    let curves = has_curves(raw.len(), &handles, smooth);
-    let outward = signed_t >= 0.0;
-    let t = signed_t.abs().max(0.05);
-    let st = if outward { t } else { -t };
-    let base_pts: Vec<[f64; 2]> = if curves && raw.len() >= 3 {
-        let mut s = curve_with_handles(&raw, if custom { &handles } else { &[] }, smooth, false, 6);
-        s.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-4);
-        s
-    } else {
-        raw.clone()
-    };
-    if base_pts.len() < 2 {
-        return format!("Polygon{{points: [{}]}}", pts(&raw));
-    }
-    let mut off: Vec<[f64; 2]> = if curves && raw.len() >= 3 {
-        (0..base_pts.len())
-            .map(|i| {
-                let n = open_outward_normal(&base_pts, i);
-                [base_pts[i][0] + st * n[0], base_pts[i][1] + st * n[1]]
-            })
-            .collect()
-    } else {
-        let seg_n = |i: usize| -> [f64; 2] {
-            let d = [base_pts[i + 1][0] - base_pts[i][0], base_pts[i + 1][1] - base_pts[i][1]];
-            let l = d[0].hypot(d[1]).max(1e-9);
-            [d[1] / l, -d[0] / l]
-        };
-        let n_pts = base_pts.len();
-        (0..n_pts)
-            .map(|i| {
-                if i == 0 {
-                    let n = seg_n(0);
-                    [base_pts[0][0] + st * n[0], base_pts[0][1] + st * n[1]]
-                } else if i + 1 == n_pts {
-                    let n = seg_n(n_pts - 2);
-                    [base_pts[i][0] + st * n[0], base_pts[i][1] + st * n[1]]
-                } else {
-                    let n0 = seg_n(i - 1);
-                    let n1 = seg_n(i);
-                    let b = [n0[0] + n1[0], n0[1] + n1[1]];
-                    let bl = b[0].hypot(b[1]);
-                    if bl > 1e-6 {
-                        let bu = [b[0] / bl, b[1] / bl];
-                        let cos_h = (n0[0] * bu[0] + n0[1] * bu[1]).max(0.33);
-                        let sc = (st / cos_h).clamp(-3.0 * t, 3.0 * t);
-                        [base_pts[i][0] + sc * bu[0], base_pts[i][1] + sc * bu[1]]
-                    } else {
-                        [base_pts[i][0] + st * n0[0], base_pts[i][1] + st * n0[1]]
-                    }
-                }
-            })
-            .collect()
-    };
-    off = clean_open_offset(&base_pts, off);
-    let dist2 = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
-    if curves && raw.len() >= 3 && off.len() >= 2 {
-        let mut segs: Vec<String> = Vec::new();
-        let from = if outward {
-            let start = off[0];
-            if off.len() >= 3 {
-                segs.push(format!("SplineTo{{points: [{}]}}", pts(&off[1..])));
+    match open_ribbon_regions(raw_in, handles_in, smooth, signed_t) {
+        OpenRibbon::SmoothPath(sk) => sk,
+        OpenRibbon::Regions(regions) => {
+            if let Some((outer, holes)) = regions.first() {
+                region_sketch_expr(outer, holes)
             } else {
-                segs.push(format!("LineTo{{to: [{}, {}]}}", mm(off[1][0]), mm(off[1][1])));
+                format!("Polygon{{points: [{}]}}", pts(raw_in))
             }
-            let raw_last = raw[raw.len() - 1];
-            if dist2(off[off.len() - 1], raw_last) > 1e-4 {
-                segs.push(format!("LineTo{{to: [{}, {}]}}", mm(raw_last[0]), mm(raw_last[1])));
-            }
-            let mut raw_rev = raw.clone();
-            raw_rev.reverse();
-            let mut h_rev = handles.clone();
-            if custom {
-                h_rev.reverse();
-            }
-            push_open_curve_segs(&mut segs, &raw_rev, &h_rev, smooth, custom, false);
-            if dist2(raw[0], start) > 1e-4 {
-                segs.push(format!("LineTo{{to: [{}, {}]}}", mm(start[0]), mm(start[1])));
-            }
-            start
-        } else {
-            let start = raw[0];
-            push_open_curve_segs(&mut segs, &raw, &handles, smooth, custom, false);
-            let off_last = off[off.len() - 1];
-            if dist2(raw[raw.len() - 1], off_last) > 1e-4 {
-                segs.push(format!("LineTo{{to: [{}, {}]}}", mm(off_last[0]), mm(off_last[1])));
-            }
-            let mut off_rev = off.clone();
-            off_rev.reverse();
-            if off_rev.len() >= 3 {
-                segs.push(format!("SplineTo{{points: [{}]}}", pts(&off_rev[1..])));
-            } else {
-                segs.push(format!("LineTo{{to: [{}, {}]}}", mm(off_rev[1][0]), mm(off_rev[1][1])));
-            }
-            if dist2(off[0], start) > 1e-4 {
-                segs.push(format!("LineTo{{to: [{}, {}]}}", mm(start[0]), mm(start[1])));
-            }
-            start
-        };
-        return format!("Path{{from: {} segs: [{}]}}", pts(&[from]), segs.join(" "));
+        }
     }
-    let mut loop_pts: Vec<[f64; 2]> = if outward {
-        off.iter().copied().chain(raw.iter().rev().copied()).collect()
-    } else {
-        raw.iter().copied().chain(off.iter().rev().copied()).collect()
-    };
-    loop_pts.dedup_by(|a, b| dist2(*a, *b) < 1e-6);
-    while loop_pts.len() > 2 && dist2(loop_pts[0], loop_pts[loop_pts.len() - 1]) < 1e-6 {
-        loop_pts.pop();
-    }
-    if signed_area2(&loop_pts) < 0.0 {
-        loop_pts.reverse();
-    }
-    format!("Polygon{{points: [{}]}}", pts(&loop_pts))
 }
 
 /// Build a flat closed CCW 2D sketch bounded between two coplanar open splines (used when lofting
@@ -872,6 +1373,158 @@ fn coplanar_open_loft_sketch(
     format!("Polygon{{points: [{}]}}", pts(&loop_pts))
 }
 
+/// Evenly sample `n` points (`n >= 2`) along an open polyline from `line[0]` to `line[last]`.
+fn resample_open(line: &[[f64; 2]], n: usize) -> Vec<[f64; 2]> {
+    if line.len() < 2 || n < 2 {
+        return line.to_vec();
+    }
+    let seg = |i: usize| (line[i + 1][0] - line[i][0]).hypot(line[i + 1][1] - line[i][1]);
+    let total: f64 = (0..line.len() - 1).map(seg).sum();
+    if total <= 1e-9 {
+        return vec![line[0], line[line.len() - 1]];
+    }
+    let mut out = Vec::with_capacity(n);
+    let (mut i, mut walked) = (0usize, 0.0);
+    for k in 0..n {
+        if k == 0 {
+            out.push(line[0]);
+            continue;
+        }
+        if k + 1 == n {
+            out.push(line[line.len() - 1]);
+            continue;
+        }
+        let want = total * k as f64 / (n - 1) as f64;
+        while i + 2 < line.len() && walked + seg(i) < want {
+            walked += seg(i);
+            i += 1;
+        }
+        let s = seg(i);
+        let t = if s > 1e-12 { ((want - walked) / s).clamp(0.0, 1.0) } else { 0.0 };
+        out.push([line[i][0] + (line[i + 1][0] - line[i][0]) * t, line[i][1] + (line[i + 1][1] - line[i][1]) * t]);
+    }
+    out
+}
+
+/// Remove consecutive duplicate vertices (within 1e-4 mm) from a closed ring while keeping
+/// matching per-vertex handles synchronized.
+fn dedup_ring_with_handles(pts: &mut Vec<[f64; 2]>, handles: &mut Vec<[f64; 2]>) {
+    let keep_h = handles.len() == pts.len();
+    let mut out_p: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+    let mut out_h: Vec<[f64; 2]> = if keep_h { Vec::with_capacity(handles.len()) } else { Vec::new() };
+    for (i, &p) in pts.iter().enumerate() {
+        if out_p.last().is_none_or(|q| (p[0] - q[0]).hypot(p[1] - q[1]) > 1e-4) {
+            out_p.push(p);
+            if keep_h {
+                out_h.push(handles[i]);
+            }
+        }
+    }
+    while out_p.len() > 2 && (out_p[0][0] - out_p[out_p.len() - 1][0]).hypot(out_p[0][1] - out_p[out_p.len() - 1][1]) <= 1e-4 {
+        out_p.pop();
+        if keep_h {
+            out_h.pop();
+        }
+    }
+    *pts = out_p;
+    if keep_h {
+        *handles = out_h;
+    }
+}
+
+/// Remove consecutive duplicate vertices (within 1e-4 mm) from an open curve while keeping
+/// matching per-vertex handles synchronized.
+fn dedup_open_with_handles(pts: &mut Vec<[f64; 2]>, handles: &mut Vec<[f64; 2]>) {
+    let keep_h = handles.len() == pts.len();
+    let mut out_p: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+    let mut out_h: Vec<[f64; 2]> = if keep_h { Vec::with_capacity(handles.len()) } else { Vec::new() };
+    for (i, &p) in pts.iter().enumerate() {
+        if out_p.last().is_none_or(|q| (p[0] - q[0]).hypot(p[1] - q[1]) > 1e-4) {
+            out_p.push(p);
+            if keep_h {
+                out_h.push(handles[i]);
+            }
+        }
+    }
+    *pts = out_p;
+    if keep_h {
+        *handles = out_h;
+    }
+}
+
+/// Uniform 4-curve CCW closed ribbon sketch for open-spline lofts (`SplineTo`, `LineTo`,
+/// `SplineTo`, `LineTo`), guaranteeing identical curve topology across any mix of straight
+/// polylines, 2-point lines, smooth Catmull-Rom curves, and custom-handle splines.
+fn open_loft_ribbon_sketch_text(
+    raw_in: &[[f64; 2]],
+    handles_in: &[[f64; 2]],
+    smooth: bool,
+    signed_t: f64,
+) -> String {
+    const SAMPLES: usize = 16;
+    let mut raw = raw_in.to_vec();
+    let mut handles = handles_in.to_vec();
+    dedup_open_with_handles(&mut raw, &mut handles);
+    if raw.len() < 2 {
+        return format!("Polygon{{points: [{}]}}", pts(&raw));
+    }
+    let sampled = curve_with_handles(&raw, &handles, smooth, false, 12);
+    let mut base = resample_open(&sampled, SAMPLES);
+    base.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-4);
+    if base.len() < 2 {
+        base = vec![raw[0], raw[raw.len() - 1]];
+    }
+    if base.len() == 2 {
+        base = resample_open(&base, SAMPLES);
+    }
+    let t = signed_t.abs().max(0.05);
+    let outward = signed_t >= 0.0;
+    let st = if outward { t } else { -t };
+    let mut off: Vec<[f64; 2]> = (0..base.len())
+        .map(|i| {
+            let n = open_outward_normal(&base, i);
+            [base[i][0] + st * n[0], base[i][1] + st * n[1]]
+        })
+        .collect();
+    off = clean_open_offset(&base, off);
+    if off.len() < 3 {
+        let n0 = open_outward_normal(&base, 0);
+        let n1 = open_outward_normal(&base, base.len() - 1);
+        let a = [base[0][0] + st * n0[0], base[0][1] + st * n0[1]];
+        let b = [base[base.len() - 1][0] + st * n1[0], base[base.len() - 1][1] + st * n1[1]];
+        off = vec![a, [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5], b];
+    }
+    let base_last = base[base.len() - 1];
+    let off_last = off[off.len() - 1];
+    if outward {
+        let mut base_rev = base.clone();
+        base_rev.reverse();
+        format!(
+            "Path{{from: {} segs: [SplineTo{{points: [{}]}} LineTo{{to: [{}, {}]}} SplineTo{{points: [{}]}} LineTo{{to: [{}, {}]}}]}}",
+            pts(&[off[0]]),
+            pts(&off[1..]),
+            mm(base_last[0]),
+            mm(base_last[1]),
+            pts(&base_rev[1..]),
+            mm(off[0][0]),
+            mm(off[0][1]),
+        )
+    } else {
+        let mut off_rev = off.clone();
+        off_rev.reverse();
+        format!(
+            "Path{{from: {} segs: [SplineTo{{points: [{}]}} LineTo{{to: [{}, {}]}} SplineTo{{points: [{}]}} LineTo{{to: [{}, {}]}}]}}",
+            pts(&[base[0]]),
+            pts(&base[1..]),
+            mm(off_last[0]),
+            mm(off_last[1]),
+            pts(&off_rev[1..]),
+            mm(base[0][0]),
+            mm(base[0][1]),
+        )
+    }
+}
+
 /// Normalize a closed 2D loop (and optional matching per-vertex handles) to counter-clockwise winding.
 fn normalize_closed_ccw(pts: &mut Vec<[f64; 2]>, handles: &mut Vec<[f64; 2]>) {
     if pts.len() >= 3 && signed_area2(pts) < 0.0 {
@@ -885,34 +1538,103 @@ fn normalize_closed_ccw(pts: &mut Vec<[f64; 2]>, handles: &mut Vec<[f64; 2]>) {
     }
 }
 
-/// Cyclically rotate `pts` (and matching `handles`) to best align its starting vertex with `prev`.
-fn align_ring_start(prev: &[[f64; 2]], pts: &mut Vec<[f64; 2]>, handles: &mut Vec<[f64; 2]>) {
+fn dist3_sq(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let (dx, dy, dz) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    dx * dx + dy * dy + dz * dz
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Map plate-frame mm `(px, py, pz)` (Z-up) to script-frame mm `(px, pz, -py)` (Y-up, Z-front).
+fn plate_to_script(p: [f64; 3]) -> [f64; 3] {
+    [p[0], p[2], -p[1]]
+}
+
+fn fmt_unit3(v: [f64; 3]) -> String {
+    let r6 = |x: f64| {
+        let y = (x * 1_000_000.0).round() / 1_000_000.0;
+        if y.abs() < 1e-12 { 0.0 } else { y }
+    };
+    format!("[{}, {}, {}]", r6(v[0]), r6(v[1]), r6(v[2]))
+}
+
+/// Cyclically rotate `pts` (and matching `handles`) to best align its 3D points with `prev_3d`.
+/// Supports both matching-count rings (exact vertex-to-vertex sum) and mismatched-count rings
+/// (sampled angular correspondence so periodic splines never twist 180°).
+fn align_ring_start_3d(
+    prev_3d: &[[f64; 3]],
+    pts: &mut Vec<[f64; 2]>,
+    handles: &mut Vec<[f64; 2]>,
+    to_3d: impl Fn([f64; 2]) -> [f64; 3],
+) {
     let n = pts.len();
-    if n < 3 || prev.len() != n {
+    let m = prev_3d.len();
+    if n < 3 || m < 3 {
         return;
     }
-    let best = (0..n)
-        .min_by(|&a, &b| {
-            let cost = |shift: usize| -> f64 {
-                (0..n)
-                    .map(|i| {
-                        let p = prev[i];
-                        let q = pts[(i + shift) % n];
-                        let dx = p[0] - q[0];
-                        let dy = p[1] - q[1];
-                        dx * dx + dy * dy
-                    })
-                    .sum()
-            };
-            cost(a).total_cmp(&cost(b))
-        })
-        .unwrap_or(0);
+    let cur_3d: Vec<[f64; 3]> = pts.iter().map(|&p| to_3d(p)).collect();
+    let best = if m == n {
+        (0..n)
+            .min_by(|&a, &b| {
+                let cost = |shift: usize| -> f64 {
+                    (0..n).map(|i| dist3_sq(prev_3d[i], cur_3d[(i + shift) % n])).sum()
+                };
+                cost(a).total_cmp(&cost(b))
+            })
+            .unwrap_or(0)
+    } else {
+        let probes = 8usize.min(m).min(n);
+        (0..n)
+            .min_by(|&a, &b| {
+                let cost = |shift: usize| -> f64 {
+                    (0..probes)
+                        .map(|k| {
+                            let pi = (k * m) / probes;
+                            let qi = (shift + (k * n) / probes) % n;
+                            dist3_sq(prev_3d[pi], cur_3d[qi])
+                        })
+                        .sum()
+                };
+                cost(a).total_cmp(&cost(b))
+            })
+            .unwrap_or(0)
+    };
     if best > 0 {
         pts.rotate_left(best);
         if handles.len() == n {
             handles.rotate_left(best);
         }
     }
+}
+
+/// Parse an exact rounded-rectangle spline (`// shape name: rect cx cy sx sy corner sides turn`
+/// with `corner > 0`) into its 4 unfilleted 2D corners (in the spline's own plane) and a safe
+/// fillet radius guaranteed to preserve all 4 straight sides and 4 circular arcs (8 curves total),
+/// even when the rounding grip was dragged all the way to a pill/stadium shape.
+fn parse_rounded_rect(sp: &Spline) -> Option<([[f64; 2]; 4], f64)> {
+    let shape = sp.shape.as_deref()?;
+    let mut words = shape.split_whitespace();
+    if words.next()? != "rect" {
+        return None;
+    }
+    let nums: Vec<f64> = words.map(|v| v.parse().ok()).collect::<Option<_>>()?;
+    let [cx, cy, sx, sy, corner, _sides, turn] = nums[..] else { return None };
+    let (hw, hh) = (sx.abs() * 0.5, sy.abs() * 0.5);
+    if hw <= 1e-4 || hh <= 1e-4 || corner <= 1e-6 {
+        return None;
+    }
+    let min_half = hw.min(hh);
+    let max_r = (min_half - 0.02).min(min_half * 0.995);
+    if max_r <= 1e-4 {
+        return None;
+    }
+    let r = corner.min(max_r);
+    let (sn, cs) = turn.to_radians().sin_cos();
+    let corners = [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]]
+        .map(|p| [cx + p[0] * cs - p[1] * sn, cy + p[0] * sn + p[1] * cs]);
+    Some((corners, r))
 }
 
 /// Build the closed 2D profile sketch (radius `x >= 0`, height `y >= 0`) for `Make::Lathe` and
@@ -1261,24 +1983,56 @@ fn lathe_profile_and_origin(s: &Spline) -> (Vec<[f64; 2]>, Vec<[f64; 2]>, [f64; 
 }
 
 /// `points` scaled by `k` about `about`.
-fn scaled(points: &[[f64; 2]], about: [f64; 2], k: f64) -> Vec<[f64; 2]> {
-    points.iter().map(|p| [about[0] + (p[0] - about[0]) * k, about[1] + (p[1] - about[1]) * k]).collect()
+fn taper_is_straight(t: [f64; 2]) -> bool {
+    (t[0] - 1.0).abs() < 1e-6 && (t[1] - 1.0).abs() < 1e-6
 }
 
-/// `points` scaled by `k` and turned `twist_deg` degrees CCW about `about`.
-pub fn transformed(points: &[[f64; 2]], about: [f64; 2], k: f64, twist_deg: f64) -> Vec<[f64; 2]> {
+fn taper_is_uniform(t: [f64; 2]) -> bool {
+    (t[0] - t[1]).abs() < 1e-6
+}
+
+fn format_taper_token(t: [f64; 2]) -> String {
+    if taper_is_uniform(t) {
+        format!("{}", t[0])
+    } else {
+        format!("{}x{}", t[0], t[1])
+    }
+}
+
+fn parse_taper_token(s: &str) -> Option<[f64; 2]> {
+    if let Some((a, b)) = s.split_once('x') {
+        let tx: f64 = a.parse().ok()?;
+        let ty: f64 = b.parse().ok()?;
+        Some([tx, ty])
+    } else {
+        let t: f64 = s.parse().ok()?;
+        Some([t, t])
+    }
+}
+
+fn scaled_xy(points: &[[f64; 2]], about: [f64; 2], k: [f64; 2]) -> Vec<[f64; 2]> {
+    points.iter().map(|p| [about[0] + (p[0] - about[0]) * k[0], about[1] + (p[1] - about[1]) * k[1]]).collect()
+}
+
+/// `points` scaled by `[kx, ky]` and turned `twist_deg` degrees CCW about `about`.
+pub fn transformed_xy(points: &[[f64; 2]], about: [f64; 2], k: [f64; 2], twist_deg: f64) -> Vec<[f64; 2]> {
     if twist_deg.abs() < 1e-9 {
-        return scaled(points, about, k);
+        return scaled_xy(points, about, k);
     }
     let (sn, cs) = twist_deg.to_radians().sin_cos();
     points
         .iter()
         .map(|p| {
-            let rx = (p[0] - about[0]) * k;
-            let ry = (p[1] - about[1]) * k;
+            let rx = (p[0] - about[0]) * k[0];
+            let ry = (p[1] - about[1]) * k[1];
             [about[0] + rx * cs - ry * sn, about[1] + rx * sn + ry * cs]
         })
         .collect()
+}
+
+/// `points` scaled uniformly by `k` and turned `twist_deg` degrees CCW about `about`.
+pub fn transformed(points: &[[f64; 2]], about: [f64; 2], k: f64, twist_deg: f64) -> Vec<[f64; 2]> {
+    transformed_xy(points, about, [k, k], twist_deg)
 }
 
 /// Remove consecutive duplicate vertices (within 1e-4 mm) from a closed ring.
@@ -2096,23 +2850,25 @@ fn place_on_plane(expr: &str, pl: SketchPlane) -> String {
 /// side; below 0: shrunk, a corner sharp once its rounding is used up). None for any other
 /// spline, whose points are its outline (a polygon, a star, a sharp rectangle: exact already),
 /// or a shape grown to nothing.
-/// Parse a text shape tag (`text <cx> <cy> <size> <mono> <turn> <escaped_text>`).
-pub fn parse_text_shape(shape: &str) -> Option<(String, f64, bool, [f64; 2], f64)> {
-    let rest = shape.strip_prefix("text ")?;
-    let mut iter = rest.splitn(6, ' ');
-    let cx: f64 = iter.next()?.parse().ok()?;
-    let cy: f64 = iter.next()?.parse().ok()?;
-    let size: f64 = iter.next()?.parse().ok()?;
-    let mono = match iter.next()? {
-        "1" | "mono" | "true" => true,
-        "0" | "sans" | "false" => false,
-        _ => return None,
-    };
-    let turn: f64 = iter.next()?.parse().ok()?;
-    let raw = iter.next().unwrap_or("");
-    if ![cx, cy, size, turn].iter().all(|v| v.is_finite()) || size <= 0.0 {
-        return None;
-    }
+/// Parsed text shape metadata stored in `// shape <name>: text ...` or `text2 ...`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParsedTextShape {
+    pub text: String,
+    pub size: f64,
+    pub center: [f64; 2],
+    pub turn: f64,
+    pub font: String,
+    pub style: String,
+    pub weight: u16,
+    pub italic: bool,
+    pub spacing: f64,
+    pub line_height: f64,
+    pub align: u8,
+    pub kerning: bool,
+    pub uppercase: bool,
+}
+
+fn unescape_text_body(raw: &str) -> String {
     let mut text = String::with_capacity(raw.len());
     let mut chars = raw.chars();
     while let Some(c) = chars.next() {
@@ -2130,7 +2886,158 @@ pub fn parse_text_shape(shape: &str) -> Option<(String, f64, bool, [f64; 2], f64
             text.push(c);
         }
     }
-    Some((text, size, mono, [cx, cy], turn))
+    text
+}
+
+fn pct_decode_token(tok: &str) -> String {
+    if tok == "-" {
+        return String::new();
+    }
+    let bytes = tok.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| tok.to_string())
+}
+
+/// Parse a text shape tag (`text ...` legacy or `text2 ...` full typography).
+pub fn parse_text_shape(shape: &str) -> Option<ParsedTextShape> {
+    if let Some(rest) = shape.strip_prefix("text2 ") {
+        let mut iter = rest.splitn(14, ' ');
+        let cx: f64 = iter.next()?.parse().ok()?;
+        let cy: f64 = iter.next()?.parse().ok()?;
+        let size: f64 = iter.next()?.parse().ok()?;
+        let turn: f64 = iter.next()?.parse().ok()?;
+        let spacing: f64 = iter.next()?.parse().ok()?;
+        let line_height: f64 = iter.next()?.parse().ok()?;
+        let align: u8 = iter.next()?.parse().ok()?;
+        let weight: u16 = iter.next()?.parse().ok()?;
+        let italic = iter.next()? == "1";
+        let kerning = iter.next()? != "0";
+        let uppercase = iter.next()? == "1";
+        let font = pct_decode_token(iter.next()?);
+        let style = pct_decode_token(iter.next()?);
+        let raw = iter.next().unwrap_or("");
+        if ![cx, cy, size, turn, spacing, line_height].iter().all(|v| v.is_finite()) || size <= 0.0 {
+            return None;
+        }
+        return Some(ParsedTextShape {
+            text: unescape_text_body(raw),
+            size,
+            center: [cx, cy],
+            turn,
+            font: if font.is_empty() { "IBM Plex Sans".to_string() } else { font },
+            style: if style.is_empty() { "Regular".to_string() } else { style },
+            weight: weight.clamp(100, 900),
+            italic,
+            spacing,
+            line_height: line_height.clamp(0.4, 6.0),
+            align: align.min(2),
+            kerning,
+            uppercase,
+        });
+    }
+    let rest = shape.strip_prefix("text ")?;
+    let mut iter = rest.splitn(6, ' ');
+    let cx: f64 = iter.next()?.parse().ok()?;
+    let cy: f64 = iter.next()?.parse().ok()?;
+    let size: f64 = iter.next()?.parse().ok()?;
+    let mono = match iter.next()? {
+        "1" | "mono" | "true" => true,
+        "0" | "sans" | "false" => false,
+        _ => return None,
+    };
+    let turn: f64 = iter.next()?.parse().ok()?;
+    let raw = iter.next().unwrap_or("");
+    if ![cx, cy, size, turn].iter().all(|v| v.is_finite()) || size <= 0.0 {
+        return None;
+    }
+    Some(ParsedTextShape {
+        text: unescape_text_body(raw),
+        size,
+        center: [cx, cy],
+        turn,
+        font: if mono { "Liberation Mono".to_string() } else { "IBM Plex Sans".to_string() },
+        style: if mono { "Regular".to_string() } else { "SemiBold".to_string() },
+        weight: if mono { 400 } else { 600 },
+        italic: false,
+        spacing: 0.0,
+        line_height: 1.6,
+        align: 1,
+        kerning: true,
+        uppercase: false,
+    })
+}
+
+fn push_text_typography_opts(t: &ParsedTextShape, opts: &mut Vec<String>) {
+    if t.spacing.abs() > 1e-4 {
+        opts.push(format!("spacing: {}", mm(t.spacing)));
+    }
+    if (t.line_height - 1.6).abs() > 1e-4 {
+        opts.push(format!("line_height: {:.3}", t.line_height).trim_end_matches('0').trim_end_matches('.').to_string());
+    }
+    let align_sym = match t.align {
+        0 => "@left",
+        2 => "@right",
+        _ => "@center",
+    };
+    opts.push(format!("align: {align_sym}"));
+    if t.align != 1 {
+        opts.push("valign: 0.5".to_string());
+    }
+    let fam = t.font.trim();
+    if fam.eq_ignore_ascii_case("Liberation Mono") || fam.eq_ignore_ascii_case("mono") {
+        if t.style.eq_ignore_ascii_case("Regular") && !t.italic && t.weight == 400 {
+            opts.push("font: @mono".to_string());
+        } else {
+            opts.push(format!("font: {}", splash_string_lit(fam)));
+            opts.push(format!("style: {}", splash_string_lit(&t.style)));
+            opts.push(format!("weight: {}", t.weight));
+            if t.italic {
+                opts.push("italic: true".to_string());
+            }
+        }
+    } else if fam.is_empty() || fam.eq_ignore_ascii_case("IBM Plex Sans") || fam.eq_ignore_ascii_case("sans") {
+        if t.style.eq_ignore_ascii_case("SemiBold") && !t.italic && t.weight == 600 {
+            opts.push("font: @sans".to_string());
+        } else {
+            opts.push(format!("font: {}", splash_string_lit("IBM Plex Sans")));
+            if !t.style.is_empty() {
+                opts.push(format!("style: {}", splash_string_lit(&t.style)));
+            }
+            opts.push(format!("weight: {}", t.weight));
+            if t.italic {
+                opts.push("italic: true".to_string());
+            }
+        }
+    } else {
+        opts.push(format!("font: {}", splash_string_lit(fam)));
+        if !t.style.is_empty() {
+            opts.push(format!("style: {}", splash_string_lit(&t.style)));
+        }
+        opts.push(format!("weight: {}", t.weight));
+        if t.italic {
+            opts.push("italic: true".to_string());
+        }
+    }
+    if !t.kerning {
+        opts.push("kerning: false".to_string());
+    }
+    if t.uppercase {
+        opts.push("uppercase: true".to_string());
+    }
 }
 
 fn splash_string_lit(s: &str) -> String {
@@ -2149,18 +3056,42 @@ fn splash_string_lit(s: &str) -> String {
     out
 }
 
-/// Emit `m.text({text: ..., size: ..., depth: <height_expr>, ...})` positioned on `sp`'s plane,
-/// centre, `z`, and `turn`.
-fn text_extrude_expr(sp: &Spline, height_val: f64, height_expr: &str) -> Option<String> {
-    let (text, size, mono, center, turn) = parse_text_shape(sp.shape.as_deref()?)?;
-    if text.trim().is_empty() {
+/// Emit local `@xz` `m.brep.text({text: ..., size: ..., depth: <height_expr>, ...})` positioned
+/// at `sp`'s local 2D centre `(center[0], base_z_expr, -center[1])` and in-plane `turn` (before
+/// any `sp.plane` placement so `{edges: {top: true}}` / `{edges: {bottom: true}}` operate cleanly
+/// in local upright coordinates even for 3-axis rotated text).
+fn text_local_brep_expr(sp: &Spline, height_expr: &str, base_z_expr: &str) -> Option<String> {
+    let t = parse_text_shape(sp.shape.as_deref()?)?;
+    if t.text.trim().is_empty() {
         return None;
     }
-    let font = if mono { "@mono" } else { "@sans" };
+    let mut opts = vec![
+        format!("text: {}", splash_string_lit(&t.text)),
+        format!("size: {}", mm(t.size)),
+        format!("depth: {height_expr}"),
+    ];
+    push_text_typography_opts(&t, &mut opts);
+    opts.push("plane: @xz".to_string());
+    if base_z_expr != "0" || t.center[0].abs() > 1e-4 || t.center[1].abs() > 1e-4 {
+        opts.push(format!("at: [{}, {base_z_expr}, {}]", mm(t.center[0]), mm(-t.center[1])));
+    }
+    if t.turn.abs() > 1e-4 {
+        opts.push(format!("rotate: [0°, {}, 0°]", deg(t.turn)));
+    }
+    Some(format!("m.brep.text({{{}}})", opts.join(" ")))
+}
+
+/// Emit `m.brep.text({text: ..., size: ..., depth: <height_expr>, ...})` positioned on `sp`'s
+/// plane, centre, `z`, and `turn`.
+fn text_extrude_expr(sp: &Spline, height_val: f64, height_expr: &str) -> Option<String> {
+    let t = parse_text_shape(sp.shape.as_deref()?)?;
+    if t.text.trim().is_empty() {
+        return None;
+    }
     let z0 = if height_val < 0.0 { sp.z + height_val } else { sp.z };
     let (at, rot) = if let Some(pl) = sp.plane {
-        let origin = pl.to_plate(center, z0);
-        let (sn, cs) = turn.to_radians().sin_cos();
+        let origin = pl.to_plate(t.center, z0);
+        let (sn, cs) = t.turn.to_radians().sin_cos();
         let u = [
             pl.u[0] * cs + pl.v[0] * sn,
             pl.u[1] * cs + pl.v[1] * sn,
@@ -2173,23 +3104,22 @@ fn text_extrude_expr(sp: &Spline, height_val: f64, height_expr: &str) -> Option<
         ];
         SketchPlane { origin, u, v, normal: pl.normal }.to_script_at_rotate()
     } else {
-        ([center[0], z0, -center[1]], [0.0, turn, 0.0])
+        ([t.center[0], z0, -t.center[1]], [0.0, t.turn, 0.0])
     };
     let mut opts = vec![
-        format!("text: {}", splash_string_lit(&text)),
-        format!("size: {}", mm(size)),
+        format!("text: {}", splash_string_lit(&t.text)),
+        format!("size: {}", mm(t.size)),
         format!("depth: {height_expr}"),
-        "align: @center".to_string(),
-        format!("font: {font}"),
-        "plane: @xz".to_string(),
     ];
+    push_text_typography_opts(&t, &mut opts);
+    opts.push("plane: @xz".to_string());
     if at.iter().any(|v| v.abs() > 1e-4) {
         opts.push(format!("at: [{}, {}, {}]", mm(at[0]), mm(at[1]), mm(at[2])));
     }
     if rot.iter().any(|v| v.abs() > 1e-4) {
         opts.push(format!("rotate: [{}, {}, {}]", deg(rot[0]), deg(rot[1]), deg(rot[2])));
     }
-    Some(format!("m.text({{{}}})", opts.join(" ")))
+    Some(format!("m.brep.text({{{}}})", opts.join(" ")))
 }
 
 /// Emit an exact B-rep Splash expression extruding closed spline `sp` from local height `z_start`
@@ -2218,6 +3148,574 @@ pub fn extrude_brep_expr(sp: &Spline, z_start: f64, height: f64) -> Option<Strin
     })
 }
 
+fn plane_same(a: Option<SketchPlane>, b: Option<SketchPlane>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(pa), Some(pb)) => {
+            let eq3 = |u: [f64; 3], v: [f64; 3], tol: f64| {
+                (u[0] - v[0]).abs() <= tol && (u[1] - v[1]).abs() <= tol && (u[2] - v[2]).abs() <= tol
+            };
+            eq3(pa.origin, pb.origin, 1e-3)
+                && eq3(pa.u, pb.u, 1e-4)
+                && eq3(pa.v, pb.v, 1e-4)
+                && eq3(pa.normal, pb.normal, 1e-4)
+        }
+        _ => false,
+    }
+}
+
+fn point_in_poly_2d(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = (poly[i][0], poly[i][1]);
+        let (xj, yj) = (poly[j][0], poly[j][1]);
+        if ((yi > p[1]) != (yj > p[1]))
+            && (p[0] < (xj - xi) * (p[1] - yi) / (yj - yi) + xi)
+        {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Group closed coplanar splines into `(outer_index, hole_indices)` regions using even-odd
+/// strict containment. Disjoint splines each become `(i, vec![])`; concentric annular inset rings
+/// become `(outer_idx, vec![inner_idx])`.
+pub fn group_coplanar_regions(splines: &[Spline]) -> Vec<(usize, Vec<usize>)> {
+    let n = splines.len();
+    if n <= 1 {
+        return (0..n).map(|i| (i, Vec::new())).collect();
+    }
+    let areas: Vec<f64> = splines
+        .iter()
+        .map(|s| if s.closed && s.points.len() >= 3 { signed_area_2d(&s.points).abs() } else { 0.0 })
+        .collect();
+    let mut parent: Vec<Option<usize>> = vec![None; n];
+    let mut depth: Vec<usize> = vec![0; n];
+    for i in 0..n {
+        if areas[i] <= 1e-6 {
+            continue;
+        }
+        let sample = splines[i].points[0];
+        let mut best_parent: Option<(usize, f64)> = None;
+        let mut count = 0usize;
+        for j in 0..n {
+            if i == j || areas[j] <= areas[i] * 1.001 {
+                continue;
+            }
+            if (splines[i].z - splines[j].z).abs() > 1e-3 || !plane_same(splines[i].plane, splines[j].plane) {
+                continue;
+            }
+            if point_in_poly_2d(sample, &splines[j].points) {
+                count += 1;
+                if best_parent.is_none_or(|(_, ba)| areas[j] < ba) {
+                    best_parent = Some((j, areas[j]));
+                }
+            }
+        }
+        depth[i] = count;
+        parent[i] = best_parent.map(|(j, _)| j);
+    }
+    let mut holes_of: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n {
+        if depth[i] % 2 == 1 {
+            if let Some(p) = parent[i] {
+                holes_of[p].push(i);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for i in 0..n {
+        if depth[i] % 2 == 0 {
+            out.push((i, std::mem::take(&mut holes_of[i])));
+        }
+    }
+    if out.is_empty() {
+        return (0..n).map(|i| (i, Vec::new())).collect();
+    }
+    out
+}
+
+/// Emit an exact B-rep Splash expression extruding closed outer spline `outer` with optional
+/// coplanar interior hole splines `holes` from local height `z_start` by positive `height` mm.
+pub fn extrude_region_brep_expr(
+    outer: &Spline,
+    holes: &[&Spline],
+    z_start: f64,
+    height: f64,
+) -> Option<String> {
+    if holes.is_empty() {
+        return extrude_brep_expr(outer, z_start, height);
+    }
+    if !outer.closed || outer.points.len() < 3 || !height.is_finite() || height <= 1e-4 {
+        return None;
+    }
+    let sketch_of = |sp: &Spline| -> Option<String> {
+        if !sp.closed || sp.points.len() < 3 {
+            return None;
+        }
+        let mut sp2 = sp.clone();
+        sp2.z = z_start;
+        let mut pts_norm = sp2.points.clone();
+        let mut h_norm = sp2.handles.clone();
+        normalize_closed_ccw(&mut pts_norm, &mut h_norm);
+        sp2.points = pts_norm;
+        sp2.handles = h_norm;
+        Some(
+            exact_outline(&sp2, 1.0, 0.0, 0.0)
+                .unwrap_or_else(|| spline_sketch_text(&sp2.points, &sp2.handles, sp2.smooth)),
+        )
+    };
+    let mut shapes = Vec::with_capacity(1 + holes.len());
+    shapes.push(sketch_of(outer)?);
+    for h in holes {
+        shapes.push(sketch_of(h)?);
+    }
+    let body = format!(
+        "m.brep.extrude({{sketch: Sketch{{shapes: [{}]}} plane: @xz height: {} at: [0, {}, 0]}})",
+        shapes.join(" "),
+        mm(height),
+        mm(z_start),
+    );
+    Some(match outer.plane {
+        Some(pl) => place_on_plane(&body, pl),
+        None => body,
+    })
+}
+
+/// Proper 2D segment-segment intersection test (`(a, b)` vs `(c, d)`), returning true when they
+/// cross or touch within `eps`.
+fn segs_touch_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], eps: f64) -> bool {
+    seg_seg_dist_sq_2d(a, b, c, d) <= eps * eps
+}
+
+/// Ray `orig + t * dir` (`t > 0`) intersection with axis-aligned box `[u0, u1] x [v0, v1]`
+/// (assuming `orig` lies strictly inside the box). Returns `(hit_point, perimeter_s)` where
+/// `perimeter_s` runs CCW in `[0, 4)`: bottom `[0,1)`, right `[1,2)`, top `[2,3)`, left `[3,4)`.
+fn ray_hit_box_2d(orig: [f64; 2], dir: [f64; 2], u0: f64, v0: f64, u1: f64, v1: f64) -> Option<([f64; 2], f64)> {
+    let w = (u1 - u0).max(1e-9);
+    let h = (v1 - v0).max(1e-9);
+    let mut best_t = f64::INFINITY;
+    let mut best_hit = [0.0; 2];
+    let mut best_s = 0.0;
+    // Right edge u = u1
+    if dir[0] > 1e-12 {
+        let t = (u1 - orig[0]) / dir[0];
+        let v = orig[1] + t * dir[1];
+        if t > 0.0 && t < best_t && v >= v0 - 1e-6 && v <= v1 + 1e-6 {
+            let vc = v.clamp(v0, v1);
+            best_t = t;
+            best_hit = [u1, vc];
+            best_s = 1.0 + (vc - v0) / h;
+        }
+    }
+    // Left edge u = u0
+    if dir[0] < -1e-12 {
+        let t = (u0 - orig[0]) / dir[0];
+        let v = orig[1] + t * dir[1];
+        if t > 0.0 && t < best_t && v >= v0 - 1e-6 && v <= v1 + 1e-6 {
+            let vc = v.clamp(v0, v1);
+            best_t = t;
+            best_hit = [u0, vc];
+            best_s = 3.0 + (v1 - vc) / h;
+        }
+    }
+    // Top edge v = v1
+    if dir[1] > 1e-12 {
+        let t = (v1 - orig[1]) / dir[1];
+        let u = orig[0] + t * dir[0];
+        if t > 0.0 && t < best_t && u >= u0 - 1e-6 && u <= u1 + 1e-6 {
+            let uc = u.clamp(u0, u1);
+            best_t = t;
+            best_hit = [uc, v1];
+            best_s = 2.0 + (u1 - uc) / w;
+        }
+    }
+    // Bottom edge v = v0
+    if dir[1] < -1e-12 {
+        let t = (v0 - orig[1]) / dir[1];
+        let u = orig[0] + t * dir[0];
+        if t > 0.0 && t < best_t && u >= u0 - 1e-6 && u <= u1 + 1e-6 {
+            let uc = u.clamp(u0, u1);
+            best_t = t;
+            best_hit = [uc, v0];
+            best_s = (uc - u0) / w;
+        }
+    }
+    best_t.is_finite().then_some((best_hit, best_s.rem_euclid(4.0)))
+}
+
+fn unit_2d(v: [f64; 2]) -> Option<[f64; 2]> {
+    let l = v[0].hypot(v[1]);
+    (l > 1e-9 && l.is_finite()).then(|| [v[0] / l, v[1] / l])
+}
+
+fn rot_2d(v: [f64; 2], deg: f64) -> [f64; 2] {
+    let (s, c) = deg.to_radians().sin_cos();
+    [v[0] * c - v[1] * s, v[0] * s + v[1] * c]
+}
+
+fn signed_area_2d(poly: &[[f64; 2]]) -> f64 {
+    let n = poly.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut a = 0.0;
+    for i in 0..n {
+        let p = poly[i];
+        let q = poly[(i + 1) % n];
+        a += p[0] * q[1] - q[0] * p[1];
+    }
+    0.5 * a
+}
+
+/// Build a closed 2D CCW Splash sketch expression (`Polygon{...}` or `Path{...}`) for the
+/// half-space cutter bounded by open drawing object `sp` and closed around outer rectangle
+/// `target_uv = ([tu0, tv0], [tu1, tv1])` in `sp`'s plane, emitting one Splash sketch expression
+/// per uniform scale factor in `scales` (scaled about `[0, 0]` with guaranteed identical curve
+/// count and topology across every scale — used for perspective-projected cutting lofts).
+///
+/// Returns `(splash_sketch_exprs, closed_polygon_2d)` where `closed_polygon_2d` is a dense CCW
+/// 2D polygon approximation of the exact unscaled (`1.0`) half-space region.
+pub fn open_slice_half_space_scaled(
+    sp: &Spline,
+    target_uv: ([f64; 2], [f64; 2]),
+    scales: &[f64],
+) -> Result<(Vec<String>, Vec<[f64; 2]>), String> {
+    if sp.closed {
+        return Err("Expected an open curve for half-space slicing.".into());
+    }
+    let has_h = sp.handles.len() == sp.points.len();
+    let mut raw: Vec<[f64; 2]> = Vec::with_capacity(sp.points.len());
+    let mut handles: Vec<[f64; 2]> = Vec::with_capacity(sp.handles.len());
+    for (i, &p) in sp.points.iter().enumerate() {
+        if raw.last().is_none_or(|prev| (p[0] - prev[0]).hypot(p[1] - prev[1]) > 1e-4) {
+            raw.push(p);
+            if has_h {
+                handles.push(sp.handles[i]);
+            }
+        }
+    }
+    if raw.len() < 2 {
+        return Err("The selected curve needs at least two distinct points to slice.".into());
+    }
+
+    // Exact circular arc shape (`arc cx cy r sweep 0 0 turn`) when non-degenerate.
+    let arc_exact = sp.shape.as_deref().and_then(|s| {
+        let mut it = s.split_whitespace();
+        if it.next()? != "arc" {
+            return None;
+        }
+        let w: Vec<f64> = it.map(|v| v.parse().ok()).collect::<Option<_>>()?;
+        let [cx, cy, r, sweep, _, _, turn] = w[..] else { return None };
+        if r <= 1e-3 || sweep.abs() < 1.0 || sweep.abs() > 350.0 {
+            return None;
+        }
+        let a0 = turn.to_radians();
+        let am = (turn + sweep * 0.5).to_radians();
+        let a1 = (turn + sweep).to_radians();
+        let p0 = [cx + r * a0.cos(), cy + r * a0.sin()];
+        let pm = [cx + r * am.cos(), cy + r * am.sin()];
+        let p1 = [cx + r * a1.cos(), cy + r * a1.sin()];
+        let sgn = sweep.signum();
+        let tan_end = [-a1.sin() * sgn, a1.cos() * sgn];
+        let tan_start_back = [a0.sin() * sgn, -a0.cos() * sgn];
+        let steps = ((sweep.abs() / 6.0).ceil() as usize).clamp(8, 72);
+        let mut pts_arc = Vec::with_capacity(steps + 1);
+        for k in 0..=steps {
+            let a = (turn + sweep * (k as f64 / steps as f64)).to_radians();
+            pts_arc.push([cx + r * a.cos(), cy + r * a.sin()]);
+        }
+        Some((p0, pm, p1, tan_start_back, tan_end, pts_arc))
+    });
+
+    let sampled: Vec<[f64; 2]> = if let Some((_, _, _, _, _, ref arc_pts)) = arc_exact {
+        arc_pts.clone()
+    } else {
+        let dense = curve_with_handles(&raw, &handles, sp.smooth, false, 16);
+        let mut out = Vec::with_capacity(dense.len());
+        for p in dense {
+            if out.last().is_none_or(|prev: &[f64; 2]| (p[0] - prev[0]).hypot(p[1] - prev[1]) > 1e-4) {
+                out.push(p);
+            }
+        }
+        out
+    };
+    if sampled.len() < 2 {
+        return Err("The selected curve is too short to slice.".into());
+    }
+    let total_len: f64 = sampled.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum();
+    if total_len < 0.1 {
+        return Err("The selected curve is too short to slice.".into());
+    }
+    for i in 0..sampled.len().saturating_sub(1) {
+        for j in (i + 2)..sampled.len().saturating_sub(1) {
+            if segs_touch_2d(sampled[i], sampled[i + 1], sampled[j], sampled[j + 1], 1e-3) {
+                return Err("Cannot slice with a self-intersecting curve — adjust the spline so it does not cross itself.".into());
+            }
+        }
+    }
+
+    // Outer rectangle strictly enclosing both the target's 2D footprint and the curve.
+    let (mut u0, mut v0) = (target_uv.0[0], target_uv.0[1]);
+    let (mut u1, mut v1) = (target_uv.1[0], target_uv.1[1]);
+    for &p in &sampled {
+        u0 = u0.min(p[0]);
+        v0 = v0.min(p[1]);
+        u1 = u1.max(p[0]);
+        v1 = v1.max(p[1]);
+    }
+    let diag = (u1 - u0).hypot(v1 - v0);
+    let pad = (diag * 0.75 + 25.0).max(30.0);
+    let (bu0, bv0, bu1, bv1) = (u0 - pad, v0 - pad, u1 + pad, v1 + pad);
+
+    let p_start = sampled[0];
+    let p_end = *sampled.last().unwrap();
+    let mid = [
+        sampled.iter().map(|p| p[0]).sum::<f64>() / sampled.len() as f64,
+        sampled.iter().map(|p| p[1]).sum::<f64>() / sampled.len() as f64,
+    ];
+    let chord = unit_2d([p_end[0] - p_start[0], p_end[1] - p_start[1]]).unwrap_or([1.0, 0.0]);
+    let (tan_start_back, tan_end) = if let Some((_, _, _, ts, te, _)) = &arc_exact {
+        (*ts, *te)
+    } else {
+        let te = unit_2d([p_end[0] - sampled[sampled.len() - 2][0], p_end[1] - sampled[sampled.len() - 2][1]]).unwrap_or(chord);
+        let ts = unit_2d([p_start[0] - sampled[1][0], p_start[1] - sampled[1][1]]).unwrap_or([-chord[0], -chord[1]]);
+        (ts, te)
+    };
+
+    // Check ray (origin -> hit) avoids intersecting the sampled curve and doesn't fold back onto
+    // its adjacent endpoint segment.
+    let ray_clear = |origin: [f64; 2], hit: [f64; 2], dir: [f64; 2], is_end: bool| -> bool {
+        let adj_away = if is_end {
+            unit_2d([sampled[sampled.len() - 2][0] - p_end[0], sampled[sampled.len() - 2][1] - p_end[1]])
+        } else {
+            unit_2d([sampled[1][0] - p_start[0], sampled[1][1] - p_start[1]])
+        };
+        if let Some(a) = adj_away {
+            // Never fold back within ~10 deg of the curve itself.
+            if dir[0] * a[0] + dir[1] * a[1] > 0.985 {
+                return false;
+            }
+        }
+        let skip = if is_end { sampled.len() - 2 } else { 0 };
+        for i in 0..sampled.len() - 1 {
+            if i == skip {
+                continue;
+            }
+            if segs_touch_2d(origin, hit, sampled[i], sampled[i + 1], 1e-2) {
+                return false;
+            }
+        }
+        true
+    };
+
+    let build_candidates = |primary: [f64; 2], fallback: [f64; 2], radial: Option<[f64; 2]>| -> Vec<[f64; 2]> {
+        let mut dirs = vec![primary, fallback];
+        if let Some(r) = radial {
+            dirs.push(r);
+        }
+        for deg in [15.0, -15.0, 30.0, -30.0, 45.0, -45.0, 60.0, -60.0, 90.0, -90.0, 120.0, -120.0, 150.0, -150.0] {
+            dirs.push(rot_2d(primary, deg));
+            dirs.push(rot_2d(fallback, deg));
+        }
+        dirs
+    };
+
+    let end_dirs = build_candidates(tan_end, chord, unit_2d([p_end[0] - mid[0], p_end[1] - mid[1]]));
+    let start_dirs = build_candidates(tan_start_back, [-chord[0], -chord[1]], unit_2d([p_start[0] - mid[0], p_start[1] - mid[1]]));
+
+    let mut chosen: Option<([f64; 2], f64, [f64; 2], f64)> = None;
+    'search: for &de in &end_dirs {
+        let Some((exit_e, s_e)) = ray_hit_box_2d(p_end, de, bu0, bv0, bu1, bv1) else { continue };
+        if !ray_clear(p_end, exit_e, de, true) {
+            continue;
+        }
+        for &ds in &start_dirs {
+            let Some((exit_s, s_s)) = ray_hit_box_2d(p_start, ds, bu0, bv0, bu1, bv1) else { continue };
+            if !ray_clear(p_start, exit_s, ds, false) {
+                continue;
+            }
+            if (exit_e[0] - exit_s[0]).hypot(exit_e[1] - exit_s[1]) < 1.0 {
+                continue;
+            }
+            if segs_touch_2d(p_end, exit_e, p_start, exit_s, 1e-2) {
+                continue;
+            }
+            chosen = Some((exit_e, s_e, exit_s, s_s));
+            break 'search;
+        }
+    }
+    let Some((exit_end, s_end, exit_start, s_start)) = chosen else {
+        return Err("Could not extend the open curve cleanly across the object — try simplifying or straightening its ends.".into());
+    };
+
+    // Walk CCW around B's boundary from s_end to s_start.
+    let box_corners = [[bu0, bv0], [bu1, bv0], [bu1, bv1], [bu0, bv1]];
+    let delta_s = (s_start - s_end).rem_euclid(4.0);
+    let mut corners_ccw: Vec<[f64; 2]> = Vec::new();
+    let first_k = (s_end.floor() as i32) + 1;
+    for step in 0..4 {
+        let k = first_k + step;
+        let advance = (k as f64) - s_end;
+        if advance > 1e-6 && advance < delta_s - 1e-6 {
+            let corner = box_corners[(k.rem_euclid(4)) as usize];
+            if (corner[0] - exit_end[0]).hypot(corner[1] - exit_end[1]) > 1e-3
+                && (corner[0] - exit_start[0]).hypot(corner[1] - exit_start[1]) > 1e-3
+            {
+                corners_ccw.push(corner);
+            }
+        }
+    }
+
+    // Build dense 2D polygon approximation and verify positive CCW area.
+    let mut poly = sampled.clone();
+    let push_pt = |list: &mut Vec<[f64; 2]>, p: [f64; 2]| {
+        if list.last().is_none_or(|prev| (p[0] - prev[0]).hypot(p[1] - prev[1]) > 1e-4) {
+            list.push(p);
+        }
+    };
+    push_pt(&mut poly, exit_end);
+    for &c in &corners_ccw {
+        push_pt(&mut poly, c);
+    }
+    push_pt(&mut poly, exit_start);
+    if poly.len() > 2 && (poly[0][0] - poly.last().unwrap()[0]).hypot(poly[0][1] - poly.last().unwrap()[1]) < 1e-4 {
+        poly.pop();
+    }
+    if signed_area_2d(&poly) <= 1e-3 {
+        return Err("Could not construct a valid half-space from this curve.".into());
+    }
+
+    let sc = |p: [f64; 2], k: f64| [p[0] * k, p[1] * k];
+
+    // Pure 2-point straight line: collinear exit_start -> raw[0] -> raw[1] -> exit_end collapses
+    // into one crisp straight edge on the cutting plane (zero extra seam vertices).
+    if arc_exact.is_none() && raw.len() == 2 {
+        let v01 = [raw[1][0] - raw[0][0], raw[1][1] - raw[0][1]];
+        let l01 = v01[0].hypot(v01[1]).max(1e-9);
+        let c1 = ((exit_end[0] - raw[0][0]) * v01[1] - (exit_end[1] - raw[0][1]) * v01[0]).abs() / l01;
+        let c2 = ((exit_start[0] - raw[0][0]) * v01[1] - (exit_start[1] - raw[0][1]) * v01[0]).abs() / l01;
+        if c1 < 1e-3 && c2 < 1e-3 {
+            let mut quad = Vec::with_capacity(2 + corners_ccw.len());
+            quad.push(exit_start);
+            quad.push(exit_end);
+            quad.extend_from_slice(&corners_ccw);
+            let exprs = scales
+                .iter()
+                .map(|&k| {
+                    let qk: Vec<[f64; 2]> = quad.iter().map(|&p| sc(p, k)).collect();
+                    format!("Polygon{{points: [{}]}}", pts(&qk))
+                })
+                .collect();
+            return Ok((exprs, poly));
+        }
+    }
+
+    let base_start_pt = arc_exact.as_ref().map_or(raw[0], |(p0, _, _, _, _, _)| *p0);
+    let has_end_ext = (exit_end[0] - p_end[0]).hypot(exit_end[1] - p_end[1]) > 1e-3;
+    let has_start_ext = (exit_start[0] - base_start_pt[0]).hypot(exit_start[1] - base_start_pt[1]) > 1e-3;
+    let custom = has_custom_handles(&handles, sp.smooth);
+
+    let mut exprs = Vec::with_capacity(scales.len());
+    for &k in scales {
+        let mut segs: Vec<String> = Vec::new();
+        let start_pt = if let Some((p0, pm, p1, _, _, _)) = &arc_exact {
+            let pmk = sc(*pm, k);
+            let p1k = sc(*p1, k);
+            segs.push(format!(
+                "ArcTo{{through: [{}, {}] to: [{}, {}]}}",
+                mm4(pmk[0]), mm4(pmk[1]), mm4(p1k[0]), mm4(p1k[1])
+            ));
+            sc(*p0, k)
+        } else {
+            let raw_k: Vec<[f64; 2]> = raw.iter().map(|&p| sc(p, k)).collect();
+            push_open_curve_segs(&mut segs, &raw_k, &handles, sp.smooth, custom, false);
+            raw_k[0]
+        };
+        if has_end_ext {
+            let ek = sc(exit_end, k);
+            segs.push(format!("LineTo{{to: [{}, {}]}}", mm4(ek[0]), mm4(ek[1])));
+        }
+        for &c in &corners_ccw {
+            let ck = sc(c, k);
+            segs.push(format!("LineTo{{to: [{}, {}]}}", mm4(ck[0]), mm4(ck[1])));
+        }
+        let sk = sc(exit_start, k);
+        segs.push(format!("LineTo{{to: [{}, {}]}}", mm4(sk[0]), mm4(sk[1])));
+        if has_start_ext {
+            segs.push(format!("LineTo{{to: [{}, {}]}}", mm4(start_pt[0]), mm4(start_pt[1])));
+        }
+        exprs.push(format!(
+            "Path{{from: [{}, {}] segs: [{}]}}",
+            mm4(start_pt[0]), mm4(start_pt[1]), segs.join(" ")
+        ));
+    }
+    Ok((exprs, poly))
+}
+
+/// `target_uv = ([tu0, tv0], [tu1, tv1])` in `sp`'s plane.
+///
+/// Returns `(splash_sketch_expr, closed_polygon_2d)` where `closed_polygon_2d` is a dense CCW
+/// 2D polygon approximation of the exact half-space region.
+pub fn open_slice_half_space(
+    sp: &Spline,
+    target_uv: ([f64; 2], [f64; 2]),
+) -> Result<(String, Vec<[f64; 2]>), String> {
+    let (mut exprs, poly) = open_slice_half_space_scaled(sp, target_uv, &[1.0])?;
+    Ok((exprs.pop().unwrap(), poly))
+}
+
+/// Build a closed 2D CCW Splash sketch expression (or `None` sketch with `Some(text_expr)` for
+/// text shapes) plus a dense 2D polygon approximation of closed drawing object `sp` in `sp`'s plane.
+pub fn closed_slice_sketch(sp: &Spline) -> Result<(String, Vec<[f64; 2]>), String> {
+    if !sp.closed || sp.points.len() < 3 {
+        return Err("Expected a closed drawing shape with at least three points.".into());
+    }
+    let mut sp2 = sp.clone();
+    let mut pts_norm = sp2.points.clone();
+    let mut h_norm = sp2.handles.clone();
+    normalize_closed_ccw(&mut pts_norm, &mut h_norm);
+    sp2.points = pts_norm;
+    sp2.handles = h_norm;
+    let sk = exact_outline(&sp2, 1.0, 0.0, 0.0)
+        .unwrap_or_else(|| spline_sketch_text(&sp2.points, &sp2.handles, sp2.smooth));
+    let poly = curve_with_handles(&sp2.points, &sp2.handles, sp2.smooth, true, 16);
+    if poly.len() < 3 || signed_area_2d(&poly).abs() < 1e-4 {
+        return Err("The selected closed shape has zero area.".into());
+    }
+    Ok((sk, poly))
+}
+
+/// Emit `m.text(...)` for a text spline shifted relative to `origin_plate` from `w_lo` by positive
+/// `height` mm along `sp`'s plane normal. Returns `None` if `sp` is not a text shape.
+pub fn text_slice_body_expr(sp: &Spline, origin_plate: [f64; 3], w_lo: f64, height: f64) -> Option<String> {
+    let mut sp2 = sp.clone();
+    sp2.z = w_lo;
+    if let Some(mut pl) = sp2.plane {
+        pl.origin = [
+            pl.origin[0] - origin_plate[0],
+            pl.origin[1] - origin_plate[1],
+            pl.origin[2] - origin_plate[2],
+        ];
+        sp2.plane = Some(pl);
+    } else {
+        sp2.plane = Some(SketchPlane {
+            origin: [-origin_plate[0], -origin_plate[1], -origin_plate[2]],
+            u: [1.0, 0.0, 0.0],
+            v: [0.0, 1.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+        });
+    }
+    text_extrude_expr(&sp2, height, &mm(height))
+}
+
 fn exact_outline(sp: &Spline, k: f64, grow: f64, twist_deg: f64) -> Option<String> {
     let w: Vec<f64> = sp.shape.as_ref()?.split_whitespace().skip(1).map(|v| v.parse().ok()).collect::<Option<_>>()?;
     let kind = sp.shape.as_ref()?.split_whitespace().next()?;
@@ -2225,7 +3723,7 @@ fn exact_outline(sp: &Spline, k: f64, grow: f64, twist_deg: f64) -> Option<Strin
     let c = sp.centre();
     let at = [c[0] + (cx - c[0]) * k, c[1] + (cy - c[1]) * k];
     match kind {
-        "circle" => {
+        "circle" if sy <= 1e-6 || (sx.abs() - sy.abs()).abs() <= 1e-4 * sx.abs().max(sy.abs()).max(1.0) => {
             let r = sx.abs() * k + grow;
             (r > 1e-6).then(|| format!("Circle{{radius: {} at: [{}, {}]}}", mm(r), mm(at[0]), mm(at[1])))
         }
@@ -2242,6 +3740,159 @@ fn exact_outline(sp: &Spline, k: f64, grow: f64, twist_deg: f64) -> Option<Strin
         }
         _ => None,
     }
+}
+
+/// Sample a sketch spline's 2D rail densely enough that `m.brep.sweep`'s centripetal C2 cubic
+/// B-spline closely follows the exact curve drawn in the viewport (`curve_with_handles`), including
+/// uneven-span smooth splines, custom tangent handles, and mixed straight+curved spans.
+fn sweep_path_points(path: &Spline) -> Vec<[f64; 2]> {
+    let n = path.points.len();
+    if n < 2 {
+        return path.points.clone();
+    }
+    let custom = path.has_custom_handles();
+    // 2-point straight segment: keep exact 2-point line segment.
+    if !path.closed && n == 2 && !custom {
+        return path.points.clone();
+    }
+    // Parametric spirals are already densely sampled uniformly in turn angle; preserve their
+    // exact sample cadence so `spiral_height()` rises linearly with turn angle.
+    if !custom && path.shape.as_deref().is_some_and(|s| s.starts_with("spiral ")) {
+        return path.points.clone();
+    }
+    if !path.smooth && !custom {
+        return path.edges();
+    }
+    let spans = if path.closed { n } else { n - 1 };
+    if !custom && spans >= 32 {
+        let mut pts = path.points.clone();
+        if path.closed && pts.len() >= 3 {
+            pts.push(pts[0]);
+        }
+        return pts;
+    }
+    if !has_curves(n, &path.handles, path.smooth) {
+        return path.edges();
+    }
+    // Distribute ~48 samples across spans proportionally to each span's chord length so adjacent
+    // long and short spans keep uniform sample spacing across anchors (preventing C2 cubic
+    // interpolation overshoot when a long span meets a short tight turn).
+    let span_lens: Vec<f64> = (0..spans)
+        .map(|i| {
+            let a = path.points[i];
+            let b = path.points[(i + 1) % n];
+            (b[0] - a[0]).hypot(b[1] - a[1])
+        })
+        .collect();
+    let total_len: f64 = span_lens.iter().sum::<f64>().max(1e-9);
+    let target_total: f64 = if !custom && spans >= 16 { (spans * 2) as f64 } else { 64.0 };
+    let min_per: usize = if !custom && spans >= 16 { 2 } else { 4 };
+    let max_per: usize = 32;
+    let span_steps: Vec<usize> = span_lens
+        .iter()
+        .map(|&l| ((l / total_len) * target_total).round() as usize)
+        .map(|k| k.clamp(min_per, max_per))
+        .collect();
+    let tangents: Vec<([f64; 2], [f64; 2])> = (0..n)
+        .map(|i| vertex_tangents(&path.points, &path.handles, path.smooth, path.closed, i))
+        .collect();
+    let total_steps: usize = span_steps.iter().sum();
+    let mut out = Vec::with_capacity(total_steps + 1);
+    for i in 0..spans {
+        let per = span_steps[i];
+        let i1 = (i + 1) % n;
+        let p1 = path.points[i];
+        let p2 = path.points[i1];
+        let h1 = vertex_handle(&path.handles, i, path.smooth);
+        let h2 = vertex_handle(&path.handles, i1, path.smooth);
+        if h1[0].abs() < 1e-4 && h1[1] < 1e-4 && h2[0].abs() < 1e-4 && h2[1] < 1e-4 {
+            // Subdivide straight spans inside mixed-handle splines so C2 sweep interpolation
+            // stays tight along the straight segment instead of bowing.
+            for k in 0..per {
+                let t = k as f64 / per as f64;
+                out.push([p1[0] + (p2[0] - p1[0]) * t, p1[1] + (p2[1] - p1[1]) * t]);
+            }
+            continue;
+        }
+        let m1 = tangents[i].1;
+        let m2 = tangents[i1].0;
+        let b1 = [p1[0] + m1[0] / 3.0, p1[1] + m1[1] / 3.0];
+        let b2 = [p2[0] - m2[0] / 3.0, p2[1] - m2[1] / 3.0];
+        for k in 0..per {
+            let t = k as f64 / per as f64;
+            let u = 1.0 - t;
+            let (u2, t2) = (u * u, t * t);
+            let (w0, w1, w2, w3) = (u2 * u, 3.0 * u2 * t, 3.0 * u * t2, t2 * t);
+            out.push([
+                w0 * p1[0] + w1 * b1[0] + w2 * b2[0] + w3 * p2[0],
+                w0 * p1[1] + w1 * b1[1] + w2 * b2[1] + w3 * p2[1],
+            ]);
+        }
+    }
+    out.push(if path.closed { path.points[0] } else { path.points[n - 1] });
+    out
+}
+
+/// Remove consecutive near-duplicate 3D sweep waypoints (which would fail `ops::sweep`'s
+/// non-zero step guard after `mm()` rounding), always preserving exact start/end endpoints.
+fn dedup_sweep_way_3d(pts: Vec<[f64; 3]>, closed: bool) -> Vec<[f64; 3]> {
+    if pts.len() <= 2 {
+        return pts;
+    }
+    const MIN_STEP_SQ: f64 = 5e-3 * 5e-3;
+    let dist_sq = |a: [f64; 3], b: [f64; 3]| {
+        (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
+    };
+    let last = *pts.last().unwrap();
+    let mut out = Vec::with_capacity(pts.len());
+    out.push(pts[0]);
+    for &p in &pts[1..pts.len() - 1] {
+        if dist_sq(*out.last().unwrap(), p) >= MIN_STEP_SQ {
+            out.push(p);
+        }
+    }
+    let end_pt = if closed { pts[0] } else { last };
+    while out.len() > 1 && dist_sq(*out.last().unwrap(), end_pt) < MIN_STEP_SQ {
+        out.pop();
+    }
+    out.push(end_pt);
+    out
+}
+
+/// Centered 2D Splash sketch expression for a sweep profile, using exact analytical primitives
+/// (`Circle`, filleted `Polygon`) when applicable so circular profiles sweep cleanly.
+fn sweep_profile_sketch(p: &Spline, local: &[[f64; 2]]) -> String {
+    if !p.has_custom_handles() {
+        if let Some(sh) = p.shape.as_deref() {
+            let mut it = sh.split_whitespace();
+            if let Some(kind) = it.next() {
+                if let Some(w) = it.map(|v| v.parse::<f64>().ok()).collect::<Option<Vec<f64>>>() {
+                    if let [_, _, sx, sy, corner, _sides, turn] = w[..] {
+                        match kind {
+                            "circle" if sy <= 1e-6 || (sx.abs() - sy.abs()).abs() <= 1e-4 * sx.abs().max(sy.abs()).max(1.0) => {
+                                let r = sx.abs();
+                                if r > 1e-6 {
+                                    return format!("Circle{{radius: {}}}", mm(r));
+                                }
+                            }
+                            "rect" if corner > 1e-6 => {
+                                let (hw, hh) = (sx.abs() * 0.5, sy.abs() * 0.5);
+                                if hw > 1e-6 && hh > 1e-6 {
+                                    let r = corner.min(hw).min(hh).min(hw.min(hh) * 0.999);
+                                    let (sn, cs) = turn.to_radians().sin_cos();
+                                    let corners = [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]]
+                                        .map(|q| [q[0] * cs - q[1] * sn, q[0] * sn + q[1] * cs]);
+                                    return format!("Polygon{{points: [{}] fillet: {}}}", pts(&corners), mm(r));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    spline_sketch_text(local, &p.handles, p.smooth)
 }
 
 fn pts(points: &[[f64; 2]]) -> String {
@@ -2302,6 +3953,17 @@ impl Spline {
         }
     }
 
+    /// Signed 3D rise (mm along the sketch plane normal) if this spline is a 3D spiral
+    /// (`// shape <name>: spiral cx cy outer inner turns sides turn <height>`).
+    pub fn spiral_height(&self) -> f64 {
+        let Some(text) = self.shape.as_deref() else { return 0.0 };
+        let mut w = text.split_whitespace();
+        if w.next() != Some("spiral") {
+            return 0.0;
+        }
+        w.nth(7).and_then(|tok| tok.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0)
+    }
+
     /// A straight spline's path: its corners (closed when it is), with points along each edge (a
     /// sweep runs a smooth curve through its path; these keep it straight).
     pub fn edges(&self) -> Vec<[f64; 2]> {
@@ -2328,7 +3990,7 @@ impl Make {
             Make::Extrude { of: s, .. } | Make::Lathe { of: s, .. } => vec![s.as_str()],
             Make::ExtrudeRegion { .. } => Vec::new(),
             Make::Wall { of, rim, .. } => vec![of.as_str(), rim.as_str()],
-            Make::Sweep { profile, path } => vec![profile.as_str(), path.as_str()],
+            Make::Sweep { profile, path, .. } => vec![profile.as_str(), path.as_str()],
         }
     }
 }
@@ -2347,7 +4009,12 @@ impl Sketch {
     pub fn check(&self, make: &Make) -> Result<(), String> {
         let get = |n: &str| self.spline(n).ok_or_else(|| format!("no spline {n} in the sketch"));
         match make {
-            Make::Loft { of, .. } => {
+            Make::Loft { of, wall, .. } => {
+                if let Some(w) = wall {
+                    if !w.thickness.is_finite() || w.thickness <= 0.0 {
+                        return Err("Loft: wall thickness must be above zero".into());
+                    }
+                }
                 let of = of.iter().map(|n| get(n)).collect::<Result<Vec<_>, _>>()?;
                 if of.len() < 2 {
                     return Err("Loft: select two splines at least".into());
@@ -2358,27 +4025,41 @@ impl Sketch {
                     return Err("Loft: select either all closed splines or all open splines".into());
                 }
                 let min_pts = if all_closed { 3 } else { 2 };
-                if of.iter().any(|s| s.points.len() < min_pts) {
-                    return Err("Loft: each spline needs enough points".into());
-                }
-                let base_pl = of[0].plane_frame();
-                let base_plane = of[0].plane;
-                let mut heights: Vec<f64> = Vec::with_capacity(of.len());
                 for s in &of {
-                    let pl = s.plane_frame();
-                    let dot = base_pl.normal[0] * pl.normal[0]
-                        + base_pl.normal[1] * pl.normal[1]
-                        + base_pl.normal[2] * pl.normal[2];
-                    if dot.abs() < 0.999 {
-                        return Err("Loft: its splines must lie on parallel planes".into());
+                    let mut p = s.points.clone();
+                    let mut h = s.handles.clone();
+                    if all_closed {
+                        dedup_ring_with_handles(&mut p, &mut h);
+                    } else {
+                        dedup_open_with_handles(&mut p, &mut h);
                     }
-                    let (_, h) = Self::loft_section_in_plane(s, base_plane);
-                    heights.push(h);
+                    if p.len() < min_pts {
+                        return Err("Loft: each spline needs enough points".into());
+                    }
                 }
-                heights.sort_by(|a, b| a.total_cmp(b));
-                let coplanar_open = all_open && of.len() == 2 && (heights[0] - heights[1]).abs() < 1e-4;
-                if !coplanar_open && heights.windows(2).any(|w| (w[0] - w[1]).abs() < 1e-4) {
-                    return Err("Loft: move one spline to a different height along the plane normal (or select two open splines to span a flat sheet)".into());
+                if Self::loft_sections_parallel(&of) {
+                    let base_plane = of[0].plane;
+                    let mut heights: Vec<f64> = of
+                        .iter()
+                        .map(|s| Self::loft_section_in_plane(s, base_plane).1)
+                        .collect();
+                    heights.sort_by(|a, b| a.total_cmp(b));
+                    let coplanar_open = all_open && of.len() == 2 && (heights[0] - heights[1]).abs() < 1e-4;
+                    if !coplanar_open && heights.windows(2).any(|w| (w[0] - w[1]).abs() < 1e-4) {
+                        return Err("Loft: move one spline to a different height along the plane normal (or select two open splines to span a flat sheet)".into());
+                    }
+                } else {
+                    // Non-parallel 3D multi-plane loft: verify sections do not collapse to one point.
+                    let centers: Vec<[f64; 3]> = of.iter().map(|s| s.point_3d(s.centre(), 0.0)).collect();
+                    let mut max_d2 = 0.0_f64;
+                    for i in 0..centers.len() {
+                        for j in i + 1..centers.len() {
+                            max_d2 = max_d2.max(dist3_sq(centers[i], centers[j]));
+                        }
+                    }
+                    if max_d2 < 1e-4 {
+                        return Err("Loft: move one spline away from the other in 3D space so their sections do not overlap at the same center".into());
+                    }
                 }
             }
             Make::Extrude { of: s, height: h, taper, twist, .. } => {
@@ -2387,11 +4068,11 @@ impl Sketch {
                     return Err("Extrude: the spline must be closed".into());
                 }
                 if let Some(sh) = sp.shape.as_deref() {
-                    if let Some((text, size, ..)) = parse_text_shape(sh) {
-                        if text.trim().is_empty() {
+                    if let Some(t) = parse_text_shape(sh) {
+                        if t.text.trim().is_empty() {
                             return Err("Extrude: enter at least one character of text".into());
                         }
-                        if size <= 0.0 {
+                        if t.size <= 0.0 {
                             return Err("Extrude: text size must be above zero".into());
                         }
                     }
@@ -2399,7 +4080,7 @@ impl Sketch {
                 if !h.is_finite() || h.abs() < 0.05 {
                     return Err("Extrude: the height must be non-zero".into());
                 }
-                if !taper.is_finite() || *taper <= 0.0 {
+                if !taper[0].is_finite() || !taper[1].is_finite() || taper[0] <= 0.0 || taper[1] <= 0.0 {
                     return Err("Extrude: the taper must be above zero".into());
                 }
                 if !twist.is_finite() {
@@ -2416,7 +4097,7 @@ impl Sketch {
                 if !height.is_finite() || height.abs() < 0.05 {
                     return Err("Extrude: the height must be non-zero".into());
                 }
-                if !taper.is_finite() || *taper <= 0.0 {
+                if !taper[0].is_finite() || !taper[1].is_finite() || taper[0] <= 0.0 || taper[1] <= 0.0 {
                     return Err("Extrude: the taper must be above zero".into());
                 }
                 if !twist.is_finite() {
@@ -2438,27 +4119,47 @@ impl Sketch {
                     return Err("Lathe: the spline needs two points at least".into());
                 }
             }
-            Make::Sweep { profile, path } => {
-                if !get(profile)?.closed {
-                    return Err("Sweep: its profile must be a closed spline".into());
+            Make::Sweep { profile, path, .. } => {
+                if profile == path {
+                    return Err("Sweep: profile and rail must be two different curves".into());
                 }
-                if get(path)?.closed {
-                    return Err("Sweep: its path must be an open spline (end it with a middle click or Enter)".into());
+                let prof = get(profile)?;
+                if !prof.closed || prof.points.len() < 3 {
+                    return Err("Sweep: its profile must be a closed shape or spline".into());
+                }
+                let rail = get(path)?;
+                let min_pts = if rail.closed { 3 } else { 2 };
+                if rail.points.len() < min_pts {
+                    return Err("Sweep: its rail needs at least two points".into());
                 }
             }
         }
         Ok(())
     }
 
+    /// Whether all loft splines share parallel workplane normals (within ~2.5°).
+    fn loft_sections_parallel(of: &[&Spline]) -> bool {
+        let Some(first) = of.first() else { return true };
+        let base_n = first.plane_frame().normal;
+        of.iter().all(|s| dot3(base_n, s.plane_frame().normal).abs() >= 0.999)
+    }
+
     /// The off-axis 3D sketch plane of `make`, if its defining spline(s) lie on one and its
     /// builder emits local `@xz` geometry. (`Make::Lathe` builds in the `@xy` revolve plane and
-    /// applies [`place_lathe_on_plane`] directly inside [`Self::builder`].)
+    /// applies [`place_lathe_on_plane`] directly inside [`Self::builder`]; `Make::Sweep` and
+    /// non-parallel 3D lofts place their 3D path / sections directly in script coordinates.)
     fn solid_plane(&self, make: &Make) -> Option<SketchPlane> {
         match make {
-            Make::Loft { of, .. } => of.first().and_then(|n| self.spline(n)).and_then(|s| s.plane),
+            Make::Loft { of, .. } => {
+                let secs: Vec<&Spline> = of.iter().filter_map(|n| self.spline(n)).collect();
+                if Self::loft_sections_parallel(&secs) {
+                    secs.first().and_then(|s| s.plane)
+                } else {
+                    None
+                }
+            }
             Make::Extrude { of, .. } | Make::Wall { of, .. } => self.spline(of).and_then(|s| s.plane),
-            Make::Sweep { path, .. } => self.spline(path).and_then(|s| s.plane),
-            Make::Lathe { .. } | Make::ExtrudeRegion { .. } => None,
+            Make::Lathe { .. } | Make::ExtrudeRegion { .. } | Make::Sweep { .. } => None,
         }
     }
 
@@ -2491,88 +4192,451 @@ impl Sketch {
     /// front).
     fn builder(&self, make: &Make) -> String {
         match make {
-            // Matching straight polygons keep crisp corners, matching smooth splines keep their
-            // exact control loops, mixed shapes resample cleanly, and open splines loft as sheets.
-            Make::Loft { of, .. } => {
-                let base_plane = self.solid_plane(make);
-                let mut of: Vec<(&Spline, Vec<[f64; 2]>, Vec<[f64; 2]>, f64)> = of
-                    .iter()
-                    .filter_map(|n| {
-                        let s = self.spline(n)?;
-                        let (mut pts, z) = Self::loft_section_in_plane(s, base_plane);
-                        let mut handles = s.handles.clone();
-                        if s.closed {
-                            normalize_closed_ccw(&mut pts, &mut handles);
+            // Matching rounded rects keep exact analytical arcs, matching straight polygons keep
+            // crisp corners, matching smooth splines keep their control loops, mixed shapes
+            // resample cleanly with 3D seam alignment, open splines loft as uniform 4-curve
+            // ribbons, and non-parallel 3D planes loft directly on their own 3D frames.
+            Make::Loft { of, wall, .. } => {
+                struct LoftSec<'a> {
+                    sp: &'a Spline,
+                    pts: Vec<[f64; 2]>,
+                    handles: Vec<[f64; 2]>,
+                    /// Parallel-mode scalar offset along `base_plane` normal.
+                    z: f64,
+                    /// Optional explicit 3D frame in plate mm `(origin, u, v)` for non-parallel lofts.
+                    plate_frame: Option<([f64; 3], [f64; 3], [f64; 3])>,
+                    /// True when `u` was negated relative to `sp.plane_frame()` so `u × v` aligns
+                    /// with the loft progression.
+                    flipped_u: bool,
+                }
+                impl<'a> LoftSec<'a> {
+                    fn to_3d(&self, p: [f64; 2]) -> [f64; 3] {
+                        match self.plate_frame {
+                            Some((o, u, v)) => [
+                                o[0] + u[0] * p[0] + v[0] * p[1],
+                                o[1] + u[1] * p[0] + v[1] * p[1],
+                                o[2] + u[2] * p[0] + v[2] * p[1],
+                            ],
+                            None => [p[0], p[1], self.z],
                         }
-                        Some((s, pts, handles, z))
+                    }
+                    fn emit_section(&self, sketch_expr: &str) -> String {
+                        match self.plate_frame {
+                            Some((o, u, v)) => {
+                                let os = plate_to_script(o);
+                                let us = plate_to_script(u);
+                                let vs = plate_to_script(v);
+                                format!(
+                                    "Section{{sketch: {sketch_expr} origin: [{}, {}, {}] u: {} v: {}}}",
+                                    mm(os[0]),
+                                    mm(os[1]),
+                                    mm(os[2]),
+                                    fmt_unit3(us),
+                                    fmt_unit3(vs),
+                                )
+                            }
+                            None => format!("Section{{sketch: {sketch_expr} at: {}}}", mm(self.z)),
+                        }
+                    }
+                }
+
+                let raw_secs: Vec<&Spline> = of.iter().filter_map(|n| self.spline(n)).collect();
+                if raw_secs.len() < 2 {
+                    return String::new();
+                }
+                let parallel = Self::loft_sections_parallel(&raw_secs);
+                let base_plane = if parallel { raw_secs[0].plane } else { None };
+                let mut secs: Vec<LoftSec<'_>> = if parallel {
+                    let mut list: Vec<LoftSec<'_>> = raw_secs
+                        .into_iter()
+                        .map(|s| {
+                            let (mut pts, z) = Self::loft_section_in_plane(s, base_plane);
+                            let mut handles = s.handles.clone();
+                            if s.closed {
+                                dedup_ring_with_handles(&mut pts, &mut handles);
+                                normalize_closed_ccw(&mut pts, &mut handles);
+                            } else {
+                                dedup_open_with_handles(&mut pts, &mut handles);
+                            }
+                            LoftSec { sp: s, pts, handles, z, plate_frame: None, flipped_u: false }
+                        })
+                        .collect();
+                    list.sort_by(|a, b| a.z.total_cmp(&b.z));
+                    list
+                } else {
+                    // Order non-parallel sections along their 3D centroid progression (for 2
+                    // sections keep selected order; for 3+ sort along the widest pair axis).
+                    let mut ordered: Vec<(&Spline, [f64; 3])> = raw_secs
+                        .into_iter()
+                        .map(|s| (s, s.point_3d(s.centre(), 0.0)))
+                        .collect();
+                    if ordered.len() > 2 {
+                        let mut best = (0usize, 1usize, -1.0_f64);
+                        for i in 0..ordered.len() {
+                            for j in i + 1..ordered.len() {
+                                let d2 = dist3_sq(ordered[i].1, ordered[j].1);
+                                if d2 > best.2 {
+                                    best = (i, j, d2);
+                                }
+                            }
+                        }
+                        let a = ordered[best.0].1;
+                        let b = ordered[best.1].1;
+                        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                        let dl = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-9);
+                        let axis = [d[0] / dl, d[1] / dl, d[2] / dl];
+                        ordered.sort_by(|x, y| dot3(x.1, axis).total_cmp(&dot3(y.1, axis)));
+                    }
+                    let centers: Vec<[f64; 3]> = ordered.iter().map(|(_, c)| *c).collect();
+                    let mut list = Vec::with_capacity(ordered.len());
+                    let mut prev_oriented_n: Option<[f64; 3]> = None;
+                    for (i, (s, _)) in ordered.into_iter().enumerate() {
+                        let pl = s.plane_frame();
+                        let prog = if i == 0 {
+                            [centers[1][0] - centers[0][0], centers[1][1] - centers[0][1], centers[1][2] - centers[0][2]]
+                        } else if i + 1 == centers.len() {
+                            [centers[i][0] - centers[i - 1][0], centers[i][1] - centers[i - 1][1], centers[i][2] - centers[i - 1][2]]
+                        } else {
+                            [centers[i + 1][0] - centers[i - 1][0], centers[i + 1][1] - centers[i - 1][1], centers[i + 1][2] - centers[i - 1][2]]
+                        };
+                        let pl_len = (prog[0] * prog[0] + prog[1] * prog[1] + prog[2] * prog[2]).sqrt();
+                        let align_dir = if pl_len > 1e-6 {
+                            let u_prog = [prog[0] / pl_len, prog[1] / pl_len, prog[2] / pl_len];
+                            if dot3(pl.normal, u_prog).abs() >= 1e-3 {
+                                u_prog
+                            } else {
+                                prev_oriented_n.unwrap_or(pl.normal)
+                            }
+                        } else {
+                            prev_oriented_n.unwrap_or(pl.normal)
+                        };
+                        let flipped_u = dot3(pl.normal, align_dir) < 0.0;
+                        let u = if flipped_u { [-pl.u[0], -pl.u[1], -pl.u[2]] } else { pl.u };
+                        let v = pl.v;
+                        let oriented_n = if flipped_u { [-pl.normal[0], -pl.normal[1], -pl.normal[2]] } else { pl.normal };
+                        prev_oriented_n = Some(oriented_n);
+                        let origin = pl.to_plate([0.0, 0.0], s.z);
+                        let mut pts = if flipped_u {
+                            s.points.iter().map(|p| [-p[0], p[1]]).collect()
+                        } else {
+                            s.points.clone()
+                        };
+                        let mut handles = s.handles.clone();
+                        if flipped_u {
+                            for h in &mut handles {
+                                h[0] = -h[0];
+                            }
+                        }
+                        if s.closed {
+                            dedup_ring_with_handles(&mut pts, &mut handles);
+                            normalize_closed_ccw(&mut pts, &mut handles);
+                        } else {
+                            dedup_open_with_handles(&mut pts, &mut handles);
+                        }
+                        list.push(LoftSec {
+                            sp: s,
+                            pts,
+                            handles,
+                            z: 0.0,
+                            plate_frame: Some((origin, u, v)),
+                            flipped_u,
+                        });
+                    }
+                    list
+                };
+
+                let all_open = secs.iter().all(|sec| !sec.sp.closed);
+                if all_open {
+                    let wall_t = wall.map_or(SHEET, |w| if w.sheet { SHEET } else { w.thickness });
+                    let wall_out = wall.map_or(true, |w| w.outward);
+                    if parallel && secs.len() == 2 && (secs[0].z - secs[1].z).abs() < 1e-4 {
+                        let sk = coplanar_open_loft_sketch(secs[0].sp, &secs[0].pts, secs[1].sp, &secs[1].pts);
+                        return format!("m.brep.extrude({{sketch: {sk} plane: @xz height: {} at: [0, {}, 0]}})", mm(wall_t), mm(secs[0].z));
+                    }
+                    // Align consecutive open spline directions in 3D space so the loft ribbon
+                    // never twists 180° when two splines were drawn in opposite directions.
+                    for i in 1..secs.len() {
+                        let p0 = secs[i - 1].to_3d(secs[i - 1].pts[0]);
+                        let p1 = secs[i - 1].to_3d(*secs[i - 1].pts.last().unwrap());
+                        let q0 = secs[i].to_3d(secs[i].pts[0]);
+                        let q1 = secs[i].to_3d(*secs[i].pts.last().unwrap());
+                        let same = dist3_sq(p0, q0).sqrt() + dist3_sq(p1, q1).sqrt();
+                        let opp = dist3_sq(p0, q1).sqrt() + dist3_sq(p1, q0).sqrt();
+                        if opp < same {
+                            secs[i].pts.reverse();
+                            if secs[i].handles.len() == secs[i].pts.len() {
+                                secs[i].handles.reverse();
+                                for h in &mut secs[i].handles {
+                                    h[0] = -h[0];
+                                }
+                            }
+                        }
+                    }
+                    // Keep 3D ribbon offset side consistent across non-parallel planes.
+                    let first_signed_t = if wall_out { wall_t } else { -wall_t };
+                    let mut prev_off_3d: Option<[f64; 3]> = None;
+                    let mut sections: Vec<String> = Vec::with_capacity(secs.len());
+                    for sec in &secs {
+                        let n2 = open_outward_normal(&sec.pts, 0);
+                        let p_a = sec.to_3d([0.0, 0.0]);
+                        let p_b = sec.to_3d(n2);
+                        let off_3d = [p_b[0] - p_a[0], p_b[1] - p_a[1], p_b[2] - p_a[2]];
+                        let signed_t = if let Some(prev) = prev_off_3d {
+                            if dot3(prev, off_3d) < 0.0 { -wall_t } else { wall_t }
+                        } else {
+                            first_signed_t
+                        };
+                        let eff_off = if signed_t < 0.0 { [-off_3d[0], -off_3d[1], -off_3d[2]] } else { off_3d };
+                        prev_off_3d = Some(eff_off);
+                        let sk = open_loft_ribbon_sketch_text(&sec.pts, &sec.handles, sec.sp.smooth, signed_t);
+                        sections.push(sec.emit_section(&sk));
+                    }
+                    return format!("m.brep.loft({{sections: [{}] plane: @xz}})", sections.join("\n    "));
+                }
+
+                // Closed hollow sheet/wall loft: subtract an end-extended inner loft from the outer loft.
+                if let Some(w) = wall {
+                    let t = if w.sheet { SHEET } else { w.thickness };
+                    let d = if w.outward { t } else { -t };
+                    let all_straight = secs.iter().all(|sec| !sec.sp.has_curves());
+                    let all_same_len = secs[0].pts.len() >= 3 && secs.iter().all(|sec| sec.pts.len() == secs[0].pts.len());
+                    let straight_poly = all_straight && all_same_len;
+                    let mut outer_rings: Vec<Vec<[f64; 2]>> = Vec::with_capacity(secs.len());
+                    let mut inner_rings: Vec<Vec<[f64; 2]>> = Vec::with_capacity(secs.len());
+                    for sec in &secs {
+                        let (mut own, mut grown) = if straight_poly {
+                            (sec.pts.clone(), offset_points(&sec.pts, &sec.handles, false, d))
+                        } else {
+                            let own_raw = resample(&curve_with_handles(&sec.pts, &sec.handles, sec.sp.smooth, true, 12), LOFT_POINTS);
+                            let grown_raw = resample(&offset_points(&sec.pts, &sec.handles, sec.sp.smooth, d), LOFT_POINTS);
+                            (own_raw, grown_raw)
+                        };
+                        let mut empty_h = Vec::new();
+                        normalize_closed_ccw(&mut own, &mut empty_h);
+                        normalize_closed_ccw(&mut grown, &mut empty_h);
+                        if w.outward {
+                            outer_rings.push(grown);
+                            inner_rings.push(own);
+                        } else {
+                            outer_rings.push(own);
+                            inner_rings.push(grown);
+                        }
+                    }
+                    for i in 1..secs.len() {
+                        let prev_o: Vec<[f64; 3]> = outer_rings[i - 1].iter().map(|&p| secs[i - 1].to_3d(p)).collect();
+                        let prev_i: Vec<[f64; 3]> = inner_rings[i - 1].iter().map(|&p| secs[i - 1].to_3d(p)).collect();
+                        let mut empty_h = Vec::new();
+                        let sec_i = &secs[i];
+                        align_ring_start_3d(&prev_o, &mut outer_rings[i], &mut empty_h, |p| sec_i.to_3d(p));
+                        align_ring_start_3d(&prev_i, &mut inner_rings[i], &mut empty_h, |p| sec_i.to_3d(p));
+                    }
+                    let ring_sketch = |ring: &[[f64; 2]]| -> String {
+                        if straight_poly {
+                            format!("Polygon{{points: [{}]}}", pts(ring))
+                        } else {
+                            let through: Vec<[f64; 2]> = ring[1..].iter().copied().chain(std::iter::once(ring[0])).collect();
+                            format!("Path{{from: {} segs: [SplineTo{{points: [{}]}}]}}", pts(&ring[..1]), pts(&through))
+                        }
+                    };
+                    let outer_secs: Vec<String> = secs
+                        .iter()
+                        .zip(&outer_rings)
+                        .map(|(sec, ring)| sec.emit_section(&ring_sketch(ring)))
+                        .collect();
+                    let outer_loft = format!("m.brep.loft({{sections: [{}] plane: @xz}})", outer_secs.join("\n    "));
+
+                    let emit_at_z = |ring: &[[f64; 2]], z: f64| -> String {
+                        format!("Section{{sketch: {} at: {}}}", ring_sketch(ring), mm(z))
+                    };
+                    let inner_secs: Vec<String> = if parallel {
+                        if secs.len() == 2 && inner_rings[0].len() == inner_rings[1].len() {
+                            let dz = (secs[1].z - secs[0].z).abs().max(0.2);
+                            let k_lo = -1.0 / dz;
+                            let k_hi = 1.0 + 1.0 / dz;
+                            let lerp_ring = |k: f64| -> Vec<[f64; 2]> {
+                                inner_rings[0]
+                                    .iter()
+                                    .zip(&inner_rings[1])
+                                    .map(|(a, b)| [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k])
+                                    .collect()
+                            };
+                            let ext_lo = lerp_ring(k_lo);
+                            let ext_hi = lerp_ring(k_hi);
+                            let a0 = signed_area2(&inner_rings[0]).max(1e-6);
+                            let a1 = signed_area2(&inner_rings[1]).max(1e-6);
+                            if signed_area2(&ext_lo) > 0.2 * a0 && signed_area2(&ext_hi) > 0.2 * a1 {
+                                vec![
+                                    emit_at_z(&ext_lo, secs[0].z - 1.0),
+                                    emit_at_z(&ext_hi, secs[1].z + 1.0),
+                                ]
+                            } else {
+                                vec![
+                                    emit_at_z(&inner_rings[0], secs[0].z - 1.0),
+                                    emit_at_z(&inner_rings[0], secs[0].z),
+                                    emit_at_z(&inner_rings[1], secs[1].z),
+                                    emit_at_z(&inner_rings[1], secs[1].z + 1.0),
+                                ]
+                            }
+                        } else {
+                            let mut list = Vec::with_capacity(secs.len() + 2);
+                            list.push(emit_at_z(&inner_rings[0], secs[0].z - 1.0));
+                            for (sec, ring) in secs.iter().zip(&inner_rings) {
+                                list.push(sec.emit_section(&ring_sketch(ring)));
+                            }
+                            let last = secs.len() - 1;
+                            list.push(emit_at_z(&inner_rings[last], secs[last].z + 1.0));
+                            list
+                        }
+                    } else {
+                        let emit_shifted = |sec: &LoftSec<'_>, ring: &[[f64; 2]], delta: f64| -> String {
+                            let sk = ring_sketch(ring);
+                            if let Some((o, u, v)) = sec.plate_frame {
+                                let n = [
+                                    u[1] * v[2] - u[2] * v[1],
+                                    u[2] * v[0] - u[0] * v[2],
+                                    u[0] * v[1] - u[1] * v[0],
+                                ];
+                                let o2 = [o[0] + n[0] * delta, o[1] + n[1] * delta, o[2] + n[2] * delta];
+                                let os = plate_to_script(o2);
+                                let us = plate_to_script(u);
+                                let vs = plate_to_script(v);
+                                format!(
+                                    "Section{{sketch: {sk} origin: [{}, {}, {}] u: {} v: {}}}",
+                                    mm(os[0]), mm(os[1]), mm(os[2]), fmt_unit3(us), fmt_unit3(vs),
+                                )
+                            } else {
+                                sec.emit_section(&sk)
+                            }
+                        };
+                        let mut list = Vec::with_capacity(secs.len() + 2);
+                        list.push(emit_shifted(&secs[0], &inner_rings[0], -1.0));
+                        for (sec, ring) in secs.iter().zip(&inner_rings) {
+                            list.push(sec.emit_section(&ring_sketch(ring)));
+                        }
+                        let last = secs.len() - 1;
+                        list.push(emit_shifted(&secs[last], &inner_rings[last], 1.0));
+                        list
+                    };
+                    let inner_loft = format!("m.brep.loft({{sections: [{}] plane: @xz}})", inner_secs.join("\n    "));
+                    return format!("m.brep.subtract({outer_loft}, {inner_loft})");
+                }
+
+                // Exact analytical rounded-rectangle loft when every section is a rounded rect:
+                // emits exact 4-line + 4-arc loops (8 curves each, including max-rounded pills)
+                // aligned in 3D space.
+                let rounded_rects: Option<Vec<(Vec<[f64; 2]>, f64)>> = secs
+                    .iter()
+                    .map(|sec| {
+                        let (raw_corners, r) = parse_rounded_rect(sec.sp)?;
+                        let mut corners: Vec<[f64; 2]> = if parallel {
+                            match (base_plane, sec.sp.plane) {
+                                (Some(bp), Some(sp)) if bp != sp => {
+                                    raw_corners.iter().map(|&p| bp.project_plate(sp.to_plate(p, sec.sp.z)).0).collect()
+                                }
+                                (Some(bp), None) => {
+                                    raw_corners.iter().map(|&p| bp.project_plate([p[0], p[1], sec.sp.z]).0).collect()
+                                }
+                                (None, Some(sp)) => {
+                                    raw_corners.iter().map(|&p| {
+                                        let q = sp.to_plate(p, sec.sp.z);
+                                        [q[0], q[1]]
+                                    }).collect()
+                                }
+                                _ => raw_corners.to_vec(),
+                            }
+                        } else if sec.flipped_u {
+                            raw_corners.iter().map(|&p| [-p[0], p[1]]).collect()
+                        } else {
+                            raw_corners.to_vec()
+                        };
+                        let mut empty_h = Vec::new();
+                        normalize_closed_ccw(&mut corners, &mut empty_h);
+                        Some((corners, r))
                     })
                     .collect();
-                of.sort_by(|a, b| a.3.total_cmp(&b.3));
-                let all_open = !of.is_empty() && of.iter().all(|(s, _, _, _)| !s.closed);
-                if all_open {
-                    if of.len() == 2 && (of[0].3 - of[1].3).abs() < 1e-4 {
-                        let sk = coplanar_open_loft_sketch(of[0].0, &of[0].1, of[1].0, &of[1].1);
-                        return format!("m.brep.extrude({{sketch: {sk} plane: @xz height: {} at: [0, {}, 0]}})", mm(SHEET), mm(of[0].3));
+                if let Some(mut rects) = rounded_rects {
+                    for i in 1..rects.len() {
+                        let prev_3d: Vec<[f64; 3]> = rects[i - 1].0.iter().map(|&p| secs[i - 1].to_3d(p)).collect();
+                        let mut empty_h = Vec::new();
+                        let sec_i = &secs[i];
+                        align_ring_start_3d(&prev_3d, &mut rects[i].0, &mut empty_h, |p| sec_i.to_3d(p));
                     }
-                    let sections: Vec<String> = of
+                    let sections: Vec<String> = secs
                         .iter()
-                        .map(|(s, p, h, z)| {
-                            let sk = open_ribbon_sketch_text(p, h, s.smooth, SHEET);
-                            format!("Section{{sketch: {sk} at: {}}}", mm(*z))
+                        .zip(&rects)
+                        .map(|(sec, (corners, r))| {
+                            let sk = format!("Polygon{{points: [{}] fillet: {}}}", pts(corners), mm(*r));
+                            sec.emit_section(&sk)
                         })
                         .collect();
                     return format!("m.brep.loft({{sections: [{}] plane: @xz}})", sections.join("\n    "));
                 }
-                // Align cyclic starting vertices across consecutive matching-count closed rings to
-                // prevent artificial 180° twist.
-                for i in 1..of.len() {
-                    let prev = of[i - 1].1.clone();
-                    let (_, ref mut cur_pts, ref mut cur_h, _) = of[i];
-                    align_ring_start(&prev, cur_pts, cur_h);
+
+                // Align cyclic starting vertices in 3D space across consecutive closed sections
+                // (works for both matching and differing vertex counts so periodic seams align).
+                for i in 1..secs.len() {
+                    let prev_3d: Vec<[f64; 3]> = secs[i - 1].pts.iter().map(|&p| secs[i - 1].to_3d(p)).collect();
+                    let (left, right) = secs.split_at_mut(i);
+                    let _ = left;
+                    let cur = &mut right[0];
+                    let frame = cur.plate_frame;
+                    let z = cur.z;
+                    align_ring_start_3d(&prev_3d, &mut cur.pts, &mut cur.handles, |p| match frame {
+                        Some((o, u, v)) => [
+                            o[0] + u[0] * p[0] + v[0] * p[1],
+                            o[1] + u[1] * p[0] + v[1] * p[1],
+                            o[2] + u[2] * p[0] + v[2] * p[1],
+                        ],
+                        None => [p[0], p[1], z],
+                    });
                 }
-                let all_straight = !of.is_empty() && of.iter().all(|(s, _, _, _)| !s.has_curves());
-                let straight_rings: Option<Vec<Vec<[f64; 2]>>> = if all_straight {
-                    let rings: Vec<Vec<[f64; 2]>> = of.iter().map(|(_, p, _, _)| dedup_ring(p)).collect();
-                    let n0 = rings[0].len();
-                    (n0 >= 3 && rings.iter().all(|r| r.len() == n0)).then_some(rings)
-                } else {
-                    None
-                };
-                let any_custom_handles = of.iter().any(|(s, _, _, _)| s.has_custom_handles());
-                let all_same_len = !of.is_empty()
-                    && of[0].1.len() >= 3
-                    && of.iter().all(|(_, p, _, _)| p.len() == of[0].1.len());
-                let all_default_smooth = !of.is_empty()
-                    && !any_custom_handles
-                    && of.iter().all(|(s, p, _, _)| s.smooth && p.len() >= 3);
+
+                let all_straight = secs.iter().all(|sec| !sec.sp.has_curves());
+                let all_same_len = secs[0].pts.len() >= 3 && secs.iter().all(|sec| sec.pts.len() == secs[0].pts.len());
+                let any_custom_handles = secs.iter().any(|sec| sec.sp.has_custom_handles());
+                let all_default_smooth = !any_custom_handles && secs.iter().all(|sec| sec.sp.smooth && sec.pts.len() >= 3);
                 let union_sharp: Option<Vec<usize>> = if all_same_len {
-                    let n = of[0].1.len();
+                    let n = secs[0].pts.len();
                     let sharp: Vec<usize> = (0..n)
-                        .filter(|&i| of.iter().any(|(s, _, h, _)| vertex_handle(h, i, s.smooth)[1] < 1e-4))
+                        .filter(|&i| secs.iter().any(|sec| vertex_handle(&sec.handles, i, sec.sp.smooth)[1] < 1e-4))
                         .collect();
                     (!sharp.is_empty()).then_some(sharp)
                 } else {
                     None
                 };
-                let sections: Vec<String> = if let Some(rings) = straight_rings {
-                    of.iter()
-                        .zip(&rings)
-                        .map(|((_, _, _, z), ring)| format!("Section{{sketch: Polygon{{points: [{}]}} at: {}}}", pts(ring), mm(*z)))
+
+                let sections: Vec<String> = if all_straight && all_same_len {
+                    secs.iter()
+                        .map(|sec| sec.emit_section(&format!("Polygon{{points: [{}]}}", pts(&sec.pts))))
                         .collect()
                 } else if all_default_smooth {
-                    of.iter()
-                        .map(|(_, p, _, z)| format!("Section{{sketch: {} at: {}}}", sketch_text(p, true), mm(*z)))
+                    secs.iter()
+                        .map(|sec| sec.emit_section(&sketch_text(&sec.pts, true)))
                         .collect()
                 } else if let Some(sharp) = union_sharp {
-                    of.iter()
-                        .map(|(s, p, h, z)| format!("Section{{sketch: {} at: {}}}", spline_loft_runs_text(p, h, s.smooth, &sharp), mm(*z)))
+                    secs.iter()
+                        .map(|sec| sec.emit_section(&spline_loft_runs_text(&sec.pts, &sec.handles, sec.sp.smooth, &sharp)))
                         .collect()
                 } else {
-                    of.iter()
-                        .map(|(s, p, h, z)| {
-                            let ring = resample(&curve_with_handles(p, h, s.smooth, true, 12), LOFT_POINTS);
+                    // Resample every section to `LOFT_POINTS` and align the resampled loops in 3D
+                    // space so mixed shapes (e.g. rect + rounded rect, circle + spline, differing
+                    // vertex counts) loft smoothly without seam twist.
+                    let mut rings: Vec<Vec<[f64; 2]>> = secs
+                        .iter()
+                        .map(|sec| resample(&curve_with_handles(&sec.pts, &sec.handles, sec.sp.smooth, true, 12), LOFT_POINTS))
+                        .collect();
+                    for i in 1..rings.len() {
+                        let prev_3d: Vec<[f64; 3]> = rings[i - 1].iter().map(|&p| secs[i - 1].to_3d(p)).collect();
+                        let mut empty_h = Vec::new();
+                        let sec_i = &secs[i];
+                        align_ring_start_3d(&prev_3d, &mut rings[i], &mut empty_h, |p| sec_i.to_3d(p));
+                    }
+                    secs.iter()
+                        .zip(&rings)
+                        .map(|(sec, ring)| {
                             let through: Vec<[f64; 2]> = ring[1..].iter().copied().chain(std::iter::once(ring[0])).collect();
-                            format!("Section{{sketch: Path{{from: {} segs: [SplineTo{{points: [{}]}}]}} at: {}}}", pts(&ring[..1]), pts(&through), mm(*z))
+                            let sk = format!("Path{{from: {} segs: [SplineTo{{points: [{}]}}]}}", pts(&ring[..1]), pts(&through));
+                            sec.emit_section(&sk)
                         })
                         .collect()
                 };
@@ -2588,38 +4652,87 @@ impl Sketch {
                 let z1 = z0 + h;
                 if !sp.closed {
                     let st = if *outward { t } else { -t };
-                    if (taper - 1.0).abs() < 1e-6 {
-                        let sk = open_ribbon_sketch_text(&sp.points, &sp.handles, sp.smooth, st);
-                        return format!("m.brep.extrude({{sketch: {sk} plane: @xz height: {} at: [0, {}, 0]}})", mm(h), mm(z0));
+                    let base = open_ribbon_regions(&sp.points, &sp.handles, sp.smooth, st);
+                    if taper_is_straight(*taper) {
+                        return match base {
+                            OpenRibbon::SmoothPath(sk) => {
+                                format!("m.brep.extrude({{sketch: {sk} plane: @xz height: {} at: [0, {}, 0]}})", mm(h), mm(z0))
+                            }
+                            OpenRibbon::Regions(regions) => {
+                                let mut exprs = regions.into_iter().map(|(outer, holes)| {
+                                    let sk = region_sketch_expr(&outer, &holes);
+                                    format!("m.brep.extrude({{sketch: {sk} plane: @xz height: {} at: [0, {}, 0]}})", mm(h), mm(z0))
+                                });
+                                let Some(first) = exprs.next() else { return String::new() };
+                                exprs.fold(first, |acc, next| format!("m.brep.union({acc}, {next})"))
+                            }
+                        };
                     }
                     let c = sp.centre();
-                    let base_sk = open_ribbon_sketch_text(&sp.points, &sp.handles, sp.smooth, st);
-                    let top_pts = scaled(&sp.points, c, *taper);
-                    let top_sk = open_ribbon_sketch_text(&top_pts, &sp.handles, sp.smooth, st * taper.max(0.2));
-                    let (s_lo, s_hi) = if *height < 0.0 { (top_sk, base_sk) } else { (base_sk, top_sk) };
-                    return format!("m.brep.loft({{sections: [Section{{sketch: {s_lo} at: {}}} Section{{sketch: {s_hi} at: {}}}] plane: @xz}})", mm(z0), mm(z1));
+                    if let OpenRibbon::SmoothPath(base_sk) = base {
+                        let top_pts = scaled_xy(&sp.points, c, *taper);
+                        let t_mean = (taper[0] + taper[1]) * 0.5;
+                        if let OpenRibbon::SmoothPath(top_sk) = open_ribbon_regions(&top_pts, &sp.handles, sp.smooth, st * t_mean.max(0.2)) {
+                            let (s_lo, s_hi) = if *height < 0.0 { (top_sk, base_sk) } else { (base_sk, top_sk) };
+                            return format!("m.brep.loft({{sections: [Section{{sketch: {s_lo} at: {}}} Section{{sketch: {s_hi} at: {}}}] plane: @xz}})", mm(z0), mm(z1));
+                        }
+                    }
+                    let regions = match open_ribbon_regions(&sp.points, &sp.handles, sp.smooth, st) {
+                        OpenRibbon::Regions(r) => r,
+                        OpenRibbon::SmoothPath(_) => {
+                            let custom = has_custom_handles(&sp.handles, sp.smooth) && sp.handles.len() == sp.points.len();
+                            let curves = has_curves(sp.points.len(), &sp.handles, sp.smooth);
+                            build_open_ribbon_regions(&sp.points, &sp.handles, sp.smooth, custom, curves, st)
+                        }
+                    };
+                    let h_ref = h.max(0.2);
+                    let at_scale = |k: f64| [(1.0 + (taper[0] - 1.0) * k).max(0.05), (1.0 + (taper[1] - 1.0) * k).max(0.05)];
+                    let (k_lo, k_hi) = if *height < 0.0 { (1.0 + 1.0 / h_ref, -1.0 / h_ref) } else { (-1.0 / h_ref, 1.0 + 1.0 / h_ref) };
+                    let mut exprs = regions.into_iter().map(|(outer, holes)| {
+                        let top_outer = scaled_xy(&outer, c, *taper);
+                        let (lo_o, hi_o) = if *height < 0.0 { (top_outer, outer) } else { (outer, top_outer) };
+                        let mut expr = format!(
+                            "m.brep.loft({{sections: [Section{{sketch: Polygon{{points: [{}]}} at: {}}} Section{{sketch: Polygon{{points: [{}]}} at: {}}}] plane: @xz}})",
+                            pts(&lo_o), mm(z0), pts(&hi_o), mm(z1)
+                        );
+                        for hole in holes {
+                            let h_lo = scaled_xy(&hole, c, at_scale(k_lo));
+                            let h_hi = scaled_xy(&hole, c, at_scale(k_hi));
+                            let cut = format!(
+                                "m.brep.loft({{sections: [Section{{sketch: Polygon{{points: [{}]}} at: {}}} Section{{sketch: Polygon{{points: [{}]}} at: {}}}] plane: @xz}})",
+                                pts(&h_lo), mm(z0 - 1.0), pts(&h_hi), mm(z1 + 1.0)
+                            );
+                            expr = format!("m.brep.subtract({expr}, {cut})");
+                        }
+                        expr
+                    });
+                    let Some(first) = exprs.next() else { return String::new() };
+                    return exprs.fold(first, |acc, next| format!("m.brep.union({acc}, {next})"));
                 }
                 let d = if *outward { t } else { -t };
-                if let (Some(own), Some(grown)) = (exact_outline(sp, 1.0, 0.0, 0.0), exact_outline(sp, 1.0, d, 0.0)) {
-                    let (outer, inner) = if *outward { (grown, own) } else { (own, grown) };
-                    if (taper - 1.0).abs() < 1e-6 {
-                        return format!("m.brep.subtract(m.brep.extrude({{sketch: {outer} plane: @xz height: {} at: [0, {}, 0]}}), m.brep.extrude({{sketch: {inner} plane: @xz height: {} at: [0, {}, 0]}}))", mm(h), mm(z0), mm(h + 2.0), mm(z0 - 1.0));
-                    }
-                    let k_for_z = |z_at: f64| if *height < 0.0 { (sp.z - z_at) / h } else { (z_at - sp.z) / h };
-                    let at = |k: f64| (1.0 + (taper - 1.0) * k).max(0.05);
-                    let side = |g: f64, za: f64, zb: f64| -> Option<String> {
-                        let (ka, kb) = (k_for_z(za), k_for_z(zb));
-                        Some(format!(
-                            "m.brep.loft({{sections: [Section{{sketch: {} at: {}}} Section{{sketch: {} at: {}}}] plane: @xz}})",
-                            exact_outline(sp, at(ka), g * at(ka), 0.0)?, mm(za), exact_outline(sp, at(kb), g * at(kb), 0.0)?, mm(zb)
-                        ))
-                    };
-                    let (go, gi) = if *outward { (t, 0.0) } else { (0.0, -t) };
-                    if let (Some(o), Some(i)) = (side(go, z0, z1), side(gi, z0 - 1.0, z1 + 1.0)) {
-                        return format!("m.brep.subtract({o}, {i})");
+                if taper_is_uniform(*taper) {
+                    if let (Some(own), Some(grown)) = (exact_outline(sp, 1.0, 0.0, 0.0), exact_outline(sp, 1.0, d, 0.0)) {
+                        let (outer, inner) = if *outward { (grown, own) } else { (own, grown) };
+                        if taper_is_straight(*taper) {
+                            return format!("m.brep.subtract(m.brep.extrude({{sketch: {outer} plane: @xz height: {} at: [0, {}, 0]}}), m.brep.extrude({{sketch: {inner} plane: @xz height: {} at: [0, {}, 0]}}))", mm(h), mm(z0), mm(h + 2.0), mm(z0 - 1.0));
+                        }
+                        let tp = taper[0];
+                        let k_for_z = |z_at: f64| if *height < 0.0 { (sp.z - z_at) / h } else { (z_at - sp.z) / h };
+                        let at = |k: f64| (1.0 + (tp - 1.0) * k).max(0.05);
+                        let side = |g: f64, za: f64, zb: f64| -> Option<String> {
+                            let (ka, kb) = (k_for_z(za), k_for_z(zb));
+                            Some(format!(
+                                "m.brep.loft({{sections: [Section{{sketch: {} at: {}}} Section{{sketch: {} at: {}}}] plane: @xz}})",
+                                exact_outline(sp, at(ka), g * at(ka), 0.0)?, mm(za), exact_outline(sp, at(kb), g * at(kb), 0.0)?, mm(zb)
+                            ))
+                        };
+                        let (go, gi) = if *outward { (t, 0.0) } else { (0.0, -t) };
+                        if let (Some(o), Some(i)) = (side(go, z0, z1), side(gi, z0 - 1.0, z1 + 1.0)) {
+                            return format!("m.brep.subtract({o}, {i})");
+                        }
                     }
                 }
-                if (taper - 1.0).abs() < 1e-6 {
+                if taper_is_straight(*taper) {
                     let own = if sp.has_custom_handles() {
                         spline_sketch_text(&sp.points, &sp.handles, sp.smooth)
                     } else {
@@ -2635,25 +4748,42 @@ impl Sketch {
                 let grown = offset_points(&sp.points, &sp.handles, sp.smooth, if *outward { t } else { -t });
                 let (outer, inner) = if *outward { (grown, ring) } else { (ring, grown) };
                 let k_for_z = |z_at: f64| if *height < 0.0 { (sp.z - z_at) / h } else { (z_at - sp.z) / h };
-                let at = |k: f64| (1.0 + (taper - 1.0) * k).max(0.05);
+                let at = |k: f64| [(1.0 + (taper[0] - 1.0) * k).max(0.05), (1.0 + (taper[1] - 1.0) * k).max(0.05)];
                 let loft = |p: &[[f64; 2]], za: f64, zb: f64| format!(
                     "m.brep.loft({{sections: [Section{{sketch: {} at: {}}} Section{{sketch: {} at: {}}}] plane: @xz}})",
-                    sketch_text(&scaled(p, c, at(k_for_z(za))), curved), mm(za), sketch_text(&scaled(p, c, at(k_for_z(zb))), curved), mm(zb));
+                    sketch_text(&scaled_xy(p, c, at(k_for_z(za))), curved), mm(za), sketch_text(&scaled_xy(p, c, at(k_for_z(zb))), curved), mm(zb));
                 format!("m.brep.subtract({}, {})", loft(&outer, z0, z1), loft(&inner, z0 - 1.0, z1 + 1.0))
+            }
+            // text extrusion: exact B-rep glyph curves in local @xz space (placed onto sp.plane
+            // after top/bottom bevels & chamfers in `source()`)
+            Make::Extrude { of: s, .. } if self.spline(s).and_then(|sp| text_local_brep_expr(sp, "ABS_HEIGHT", "BASE_Z")).is_some() => {
+                self.spline(s)
+                    .and_then(|sp| text_local_brep_expr(sp, "ABS_HEIGHT", "BASE_Z"))
+                    .unwrap_or_default()
             }
             // tapered or twisted: a loft from the base outline to the scaled/rotated top outline
             // (ordered strictly bottom-to-top for both positive and negative signed heights)
-            Make::Extrude { of: s, height, taper, twist, .. } if (taper - 1.0).abs() > 1e-6 || twist.abs() > 1e-6 => {
+            Make::Extrude { of: s, height, taper, twist, .. } if !taper_is_straight(*taper) || twist.abs() > 1e-6 => {
                 let Some(sp) = self.spline(s) else { return String::new() };
-                let (foot, top) = if let (Some(f), Some(t)) = (exact_outline(sp, 1.0, 0.0, 0.0), exact_outline(sp, *taper, 0.0, *twist)) {
-                    (f, t)
+                let (foot, top) = if taper_is_uniform(*taper) {
+                    if let (Some(f), Some(t)) = (exact_outline(sp, 1.0, 0.0, 0.0), exact_outline(sp, taper[0], 0.0, *twist)) {
+                        (f, t)
+                    } else {
+                        let base_sk = if sp.has_custom_handles() {
+                            spline_sketch_text(&sp.points, &sp.handles, sp.smooth)
+                        } else {
+                            format!("outline({s})")
+                        };
+                        let top_pts = transformed_xy(&sp.points, sp.centre(), *taper, *twist);
+                        (base_sk, spline_sketch_text(&top_pts, &sp.handles, sp.smooth))
+                    }
                 } else {
                     let base_sk = if sp.has_custom_handles() {
                         spline_sketch_text(&sp.points, &sp.handles, sp.smooth)
                     } else {
                         format!("outline({s})")
                     };
-                    let top_pts = transformed(&sp.points, sp.centre(), *taper, *twist);
+                    let top_pts = transformed_xy(&sp.points, sp.centre(), *taper, *twist);
                     (base_sk, spline_sketch_text(&top_pts, &sp.handles, sp.smooth))
                 };
                 if *height < 0.0 {
@@ -2672,14 +4802,22 @@ impl Sketch {
             }
             Make::ExtrudeRegion { outer, holes, height, taper, twist, .. } => {
                 let h_abs = height.abs();
-                if (taper - 1.0).abs() > 1e-6 || twist.abs() > 1e-6 {
+                if !taper_is_straight(*taper) || twist.abs() > 1e-6 {
                     let c = points_centre(outer);
-                    let outer_base = decompose_region_loop(outer, taper.min(1.0));
-                    let outer_top = transform_region_outline(&outer_base, c, *taper, *twist);
-                    let (lo_sk, hi_sk) = if *height < 0.0 {
-                        (region_outline_text(&outer_top), region_outline_text(&outer_base))
+                    let (lo_sk, hi_sk) = if taper_is_uniform(*taper) {
+                        let outer_base = decompose_region_loop(outer, taper[0].min(1.0));
+                        let outer_top = transform_region_outline(&outer_base, c, taper[0], *twist);
+                        if *height < 0.0 {
+                            (region_outline_text(&outer_top), region_outline_text(&outer_base))
+                        } else {
+                            (region_outline_text(&outer_base), region_outline_text(&outer_top))
+                        }
                     } else {
-                        (region_outline_text(&outer_base), region_outline_text(&outer_top))
+                        let (base_pts, smooth, handles) = region_to_vector_spline(outer);
+                        let top_pts = transformed_xy(&base_pts, c, *taper, *twist);
+                        let b_sk = spline_sketch_text(&base_pts, &handles, smooth);
+                        let t_sk = spline_sketch_text(&top_pts, &handles, smooth);
+                        if *height < 0.0 { (t_sk, b_sk) } else { (b_sk, t_sk) }
                     };
                     let outer_loft = format!(
                         "m.brep.loft({{sections: [Section{{sketch: {lo_sk} at: BASE_Z}} Section{{sketch: {hi_sk} at: BASE_Z + ABS_HEIGHT}}] plane: @xz}})"
@@ -2688,19 +4826,25 @@ impl Sketch {
                         outer_loft
                     } else {
                         let h_ref = h_abs.max(0.2);
-                        let at = |k: f64| (1.0 + (taper - 1.0) * k).max(0.05);
+                        let at_xy = |k: f64| [(1.0 + (taper[0] - 1.0) * k).max(0.05), (1.0 + (taper[1] - 1.0) * k).max(0.05)];
                         let (k_lo, k_hi) = if *height < 0.0 { (1.0 + 1.0 / h_ref, -1.0 / h_ref) } else { (-1.0 / h_ref, 1.0 + 1.0 / h_ref) };
                         let mut expr = outer_loft;
                         for hole in holes {
-                            let s_lo = at(k_lo);
-                            let s_hi = at(k_hi);
-                            let h_base = decompose_region_loop(hole, s_lo.min(s_hi));
-                            let h_lo = transform_region_outline(&h_base, c, s_lo, twist * k_lo);
-                            let h_hi = transform_region_outline(&h_base, c, s_hi, twist * k_hi);
+                            let s_lo = at_xy(k_lo);
+                            let s_hi = at_xy(k_hi);
+                            let (h_lo_sk, h_hi_sk) = if taper_is_uniform(*taper) {
+                                let h_base = decompose_region_loop(hole, s_lo[0].min(s_hi[0]));
+                                let h_lo = transform_region_outline(&h_base, c, s_lo[0], twist * k_lo);
+                                let h_hi = transform_region_outline(&h_base, c, s_hi[0], twist * k_hi);
+                                (region_outline_text(&h_lo), region_outline_text(&h_hi))
+                            } else {
+                                let (h_pts, h_smooth, h_handles) = region_to_vector_spline(hole);
+                                let lo_pts = transformed_xy(&h_pts, c, s_lo, twist * k_lo);
+                                let hi_pts = transformed_xy(&h_pts, c, s_hi, twist * k_hi);
+                                (spline_sketch_text(&lo_pts, &h_handles, h_smooth), spline_sketch_text(&hi_pts, &h_handles, h_smooth))
+                            };
                             let cut = format!(
-                                "m.brep.loft({{sections: [Section{{sketch: {} at: BASE_Z - 1mm}} Section{{sketch: {} at: BASE_Z + ABS_HEIGHT + 1mm}}] plane: @xz}})",
-                                region_outline_text(&h_lo),
-                                region_outline_text(&h_hi),
+                                "m.brep.loft({{sections: [Section{{sketch: {h_lo_sk} at: BASE_Z - 1mm}} Section{{sketch: {h_hi_sk} at: BASE_Z + ABS_HEIGHT + 1mm}}] plane: @xz}})",
                             );
                             expr = format!("m.brep.subtract({expr}, {cut})");
                         }
@@ -2730,19 +4874,38 @@ impl Sketch {
                     mm(-axis_origin[1]),
                 )
             }
-            Make::Sweep { profile, path } => {
+            Make::Sweep { profile, path, path_3d } => {
                 let (Some(p), Some(path)) = (self.spline(profile), self.spline(path)) else { return String::new() };
                 let c = p.centre();
                 let local: Vec<[f64; 2]> = p.points.iter().map(|q| [q[0] - c[0], q[1] - c[1]]).collect();
-                let sketch = spline_sketch_text(&local, &p.handles, p.smooth);
-                let along = if path.has_custom_handles() {
-                    curve_with_handles(&path.points, &path.handles, path.smooth, false, 8)
-                } else if path.smooth {
-                    path.points.clone()
+                let sketch = sweep_profile_sketch(p, &local);
+                let way: Vec<String> = if !path_3d.is_empty() {
+                    path_3d
+                        .iter()
+                        .map(|w| format!("[{}, {}, {}]", mm(w[0]), mm(w[2]), mm(-w[1])))
+                        .collect()
                 } else {
-                    path.edges()
+                    let along = sweep_path_points(path);
+                    let height = path.spiral_height();
+                    let last_idx = along.len().saturating_sub(1).max(1) as f64;
+                    let pts_3d: Vec<[f64; 3]> = along
+                        .iter()
+                        .enumerate()
+                        .map(|(i, q)| {
+                            let extra_h = if height.abs() > 1e-6 {
+                                height * (1.0 - i as f64 / last_idx)
+                            } else {
+                                0.0
+                            };
+                            path.point_3d(*q, extra_h)
+                        })
+                        .collect();
+                    let pts_3d = dedup_sweep_way_3d(pts_3d, path.closed);
+                    pts_3d
+                        .iter()
+                        .map(|w| format!("[{}, {}, {}]", mm(w[0]), mm(w[2]), mm(-w[1])))
+                        .collect()
                 };
-                let way: Vec<String> = along.iter().map(|q| format!("[{}, {}, {}]", mm(q[0]), mm(path.z), mm(-q[1]))).collect();
                 format!("m.brep.sweep({{sketch: {sketch} path: [{}]}})", way.join(" "))
             }
         }
@@ -2800,49 +4963,83 @@ impl Sketch {
                 (false, true) => "round/chamfer",
             };
             let extra = match &solid.make {
-                Make::Loft { top_chamfer, bottom_chamfer, .. } => {
-                    format!(" {}", bevel_style(*top_chamfer, *bottom_chamfer))
+                Make::Loft { top_chamfer, bottom_chamfer, wall, .. } => {
+                    let mut s = format!(" {}", bevel_style(*top_chamfer, *bottom_chamfer));
+                    if let Some(w) = wall {
+                        s.push_str(&format!(
+                            " wall {} {} {}",
+                            mm(w.thickness),
+                            if w.outward { "out" } else { "in" },
+                            if w.sheet { "sheet" } else { "solid" },
+                        ));
+                    }
+                    s
                 }
                 Make::Extrude { top_chamfer, bottom_chamfer, taper, twist, .. }
                 | Make::ExtrudeRegion { top_chamfer, bottom_chamfer, taper, twist, .. } => {
                     let style = bevel_style(*top_chamfer, *bottom_chamfer);
+                    let tp = format_taper_token(*taper);
                     if twist.abs() > 1e-6 {
                         let tw = (twist * 1000.0).round() / 1000.0;
-                        format!(" {style} {taper} {tw}")
+                        format!(" {style} {tp} {tw}")
                     } else {
-                        format!(" {style} {taper}")
+                        format!(" {style} {tp}")
                     }
                 }
                 Make::Lathe { wall, .. } if wall.abs() >= 1e-4 => format!(" {}", mm(*wall)),
                 Make::Sweep { .. } => " profile-path".to_string(),
-                Make::Wall { height, thickness, outward, sheet, taper, .. } => format!(" {} {} {} {} {taper}", mm(*height), mm(*thickness), if *outward { "out" } else { "in" }, if *sheet { "sheet" } else { "solid" }),
+                Make::Wall { height, thickness, outward, sheet, taper, .. } => format!(" {} {} {} {} {}", mm(*height), mm(*thickness), if *outward { "out" } else { "in" }, if *sheet { "sheet" } else { "solid" }, format_taper_token(*taper)),
                 _ => String::new(),
             };
+            if let Make::Sweep { path_3d, .. } = &solid.make {
+                if !path_3d.is_empty() {
+                    let pts_str: Vec<String> = path_3d
+                        .iter()
+                        .map(|p| {
+                            let r = |v: f64| {
+                                let x = (v * 1000.0).round() / 1000.0;
+                                if x.abs() < 1e-9 { 0.0 } else { x }
+                            };
+                            format!("{},{},{}", r(p[0]), r(p[1]), r(p[2]))
+                        })
+                        .collect();
+                    out.push_str(&format!("// sweep_path {n}: {}\n", pts_str.join(" ")));
+                }
+            }
             out.push_str(&format!("// {tag}: {of}{extra} => {n}\n"));
-            if let Make::Loft { of, top, bottom, top_chamfer, bottom_chamfer } = &solid.make {
+            if let Make::Loft { of, top, bottom, top_chamfer, bottom_chamfer, wall: None } = &solid.make {
+                let raw_secs: Vec<&Spline> = of.iter().filter_map(|s| self.spline(s)).collect();
+                let parallel = Self::loft_sections_parallel(&raw_secs);
                 let base_plane = self.solid_plane(&solid.make);
-                let mut secs: Vec<(&Spline, f64)> = of
-                    .iter()
-                    .filter_map(|s| {
-                        let sp = self.spline(s)?;
-                        let (_, z) = Self::loft_section_in_plane(sp, base_plane);
-                        Some((sp, z))
-                    })
-                    .collect();
-                secs.sort_by(|a, b| a.1.total_cmp(&b.1));
                 let span_of = |sp: &Spline| {
                     let (lo, hi) = sp.points.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| {
                         ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])])
                     });
                     (hi[0] - lo[0]).min(hi[1] - lo[1]).max(0.2)
                 };
-                let (lo_sp, hi_sp) = (secs.first().copied(), secs.last().copied());
-                let height = match (lo_sp, hi_sp) {
-                    (Some((_, za)), Some((_, zb))) => (zb - za).abs().max(0.2),
-                    _ => 10.0,
+                let (lo_sp, hi_sp, height) = if parallel {
+                    let mut secs: Vec<(&Spline, f64)> = raw_secs
+                        .iter()
+                        .map(|&sp| (sp, Self::loft_section_in_plane(sp, base_plane).1))
+                        .collect();
+                    secs.sort_by(|a, b| a.1.total_cmp(&b.1));
+                    let (lo, hi) = (secs.first().copied(), secs.last().copied());
+                    let h = match (lo, hi) {
+                        (Some((_, za)), Some((_, zb))) => (zb - za).abs().max(0.2),
+                        _ => 10.0,
+                    };
+                    (lo.map(|(s, _)| s), hi.map(|(s, _)| s), h)
+                } else {
+                    let lo = raw_secs.first().copied();
+                    let hi = raw_secs.last().copied();
+                    let h = match (lo, hi) {
+                        (Some(a), Some(b)) => dist3_sq(a.point_3d(a.centre(), 0.0), b.point_3d(b.centre(), 0.0)).sqrt().max(0.2),
+                        _ => 10.0,
+                    };
+                    (lo, hi, h)
                 };
-                let most_top = (height * 0.4).min(hi_sp.map_or(10.0, |(sp, _)| span_of(sp)) * 0.4).max(0.1);
-                let most_bottom = (height * 0.4).min(lo_sp.map_or(10.0, |(sp, _)| span_of(sp)) * 0.4).max(0.1);
+                let most_top = (height * 0.4).min(hi_sp.map_or(10.0, span_of) * 0.4).max(0.1);
+                let most_bottom = (height * 0.4).min(lo_sp.map_or(10.0, span_of) * 0.4).max(0.1);
                 let (top_v, bot_v) = (top.min(most_top), bottom.min(most_bottom));
                 let signed = |v: f64, ch: bool| if ch && v > 0.0 { -v } else { v };
                 let len = |v: f64| if mm(v) == "0" { "0mm".to_string() } else { mm(v) };
@@ -2850,11 +5047,19 @@ impl Sketch {
                 out.push_str(&format!("let {n}_bottom = param({}, min: -{}, max: {}, label: \"Bottom bevel\", group: \"{n}\")\n", len(signed(bot_v, *bottom_chamfer)), len(most_bottom), len(most_bottom)));
                 out.push_str(&format!("let {n}_body = {}\n", self.builder(&solid.make)));
                 out.push_str(&format!("let {n}_up = if {n}_top > 0 {{ m.brep.fillet({n}_body, {n}_top, {{edges: {{top: true}}}}) }} else {{ if {n}_top < 0 {{ m.brep.chamfer({n}_body, 0mm - {n}_top, {{edges: {{top: true}}}}) }} else {{ {n}_body }} }}\n"));
+                let post = self.post_ops_for(n);
+                let done_lhs = post.map_or_else(|| format!("{n}_done"), |(b, _)| b.to_string());
                 if let Some(pl) = base_plane {
                     out.push_str(&format!("let {n}_bot = if {n}_bottom > 0 {{ m.brep.fillet({n}_up, {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ if {n}_bottom < 0 {{ m.brep.chamfer({n}_up, 0mm - {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ {n}_up }} }}\n"));
-                    out.push_str(&format!("let {n}_done = {}\n", place_on_plane(&format!("{n}_bot"), pl)));
+                    out.push_str(&format!("let {done_lhs} = {}\n", place_on_plane(&format!("{n}_bot"), pl)));
                 } else {
-                    out.push_str(&format!("let {n}_done = if {n}_bottom > 0 {{ m.brep.fillet({n}_up, {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ if {n}_bottom < 0 {{ m.brep.chamfer({n}_up, 0mm - {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ m.brep.place({n}_up, {{}}) }} }}\n"));
+                    out.push_str(&format!("let {done_lhs} = if {n}_bottom > 0 {{ m.brep.fillet({n}_up, {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ if {n}_bottom < 0 {{ m.brep.chamfer({n}_up, 0mm - {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ m.brep.place({n}_up, {{}}) }} }}\n"));
+                }
+                if let Some((_, body)) = post {
+                    out.push_str(body);
+                    if !body.ends_with('\n') {
+                        out.push('\n');
+                    }
                 }
                 out.push_str(&format!("object({n}_done, name: \"{n}\")\n"));
                 continue;
@@ -2869,7 +5074,7 @@ impl Sketch {
                 let (lo, hi) = outer.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
                 let min_span = (hi[0] - lo[0]).min(hi[1] - lo[1]);
                 let h_abs = height.abs();
-                let most_top = (h_abs * 0.4).min(min_span * taper * 0.4).max(0.1);
+                let most_top = (h_abs * 0.4).min(min_span * taper[0].min(taper[1]) * 0.4).max(0.1);
                 let most_bottom = (h_abs * 0.4).min(min_span * 0.4).max(0.1);
                 let (top, bottom) = (top.min(most_top), bottom.min(most_bottom));
                 let signed = |v: f64, ch: bool| if ch && v > 0.0 { -v } else { v };
@@ -2882,7 +5087,15 @@ impl Sketch {
                 out.push_str(&format!("let {n}_bottom = param({}, min: -{}, max: {}, label: \"Bottom bevel\", group: \"{n}\")\n", len(signed(bottom, *bottom_chamfer)), len(most_bottom), len(most_bottom)));
                 out.push_str(&format!("let {n}_body = {}\n", self.builder(&solid.make).replace("ABS_HEIGHT", &format!("{n}_h")).replace("BASE_Z", &format!("{n}_z0"))));
                 out.push_str(&format!("let {n}_up = if {n}_top > 0 {{ m.brep.fillet({n}_body, {n}_top, {{edges: {{top: true}}}}) }} else {{ if {n}_top < 0 {{ m.brep.chamfer({n}_body, 0mm - {n}_top, {{edges: {{top: true}}}}) }} else {{ {n}_body }} }}\n"));
-                out.push_str(&format!("let {n}_done = if {n}_bottom > 0 {{ m.brep.fillet({n}_up, {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ if {n}_bottom < 0 {{ m.brep.chamfer({n}_up, 0mm - {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ m.brep.place({n}_up, {{}}) }} }}\n"));
+                let post = self.post_ops_for(n);
+                let done_lhs = post.map_or_else(|| format!("{n}_done"), |(b, _)| b.to_string());
+                out.push_str(&format!("let {done_lhs} = if {n}_bottom > 0 {{ m.brep.fillet({n}_up, {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ if {n}_bottom < 0 {{ m.brep.chamfer({n}_up, 0mm - {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ m.brep.place({n}_up, {{}}) }} }}\n"));
+                if let Some((_, body)) = post {
+                    out.push_str(body);
+                    if !body.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
                 let (cx, cy, ex, ey) = (mm(c[0]), mm(-c[1]), mm(edge[0]), mm(-edge[1]));
                 out.push_str(&format!("handle({n}_height, Arrow{{from: [{cx}, {z_s}, {cy}] to: [{cx}, {z_s} + {n}_height, {cy}]}})\n"));
                 out.push_str(&format!("let {n}_top_from = if {n}_top < 0 {{ {n}_z0 + {n}_h - {n}_top + 1mm }} else {{ {n}_z0 + {n}_h + 1mm }}\n"));
@@ -2896,39 +5109,35 @@ impl Sketch {
                 // an extrusion: its height and bevels as params, each with a handle (from its
                 // middle along signed height; down from the top and up from the bottom at its rightmost point)
                 (Make::Extrude { of: s, height, top, bottom, top_chamfer, bottom_chamfer, taper, .. }, Some(sp)) => {
-                    if let Some(text_expr) = text_extrude_expr(sp, *height, &format!("{n}_h")) {
-                        let c = sp.centre();
-                        out.push_str(&format!("let {n}_height = param({}, min: -400mm, max: 400mm, label: \"Height\", group: \"{n}\")\n", mm(*height)));
-                        out.push_str(&format!("let {n}_h = if {n}_height < 0 {{ 0mm - {n}_height }} else {{ {n}_height }}\n"));
-                        out.push_str(&format!("let {n}_done = {text_expr}\n"));
-                        if sp.plane.is_none() {
-                            let (cx, cy) = (mm(c[0]), mm(-c[1]));
-                            out.push_str(&format!("handle({n}_height, Arrow{{from: [{cx}, {s}.z, {cy}] to: [{cx}, {s}.z + {n}_height, {cy}]}})\n"));
-                        }
-                        out.push_str(&format!("object({n}_done, name: \"{n}\")\n"));
-                        continue;
-                    }
                     let c = sp.centre();
                     let edge = sp.points.iter().copied().fold([f64::MIN, 0.0], |a, p| if p[0] > a[0] { p } else { a });
                     let (lo, hi) = sp.points.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
-                    let min_span = sp
-                        .shape
-                        .as_deref()
-                        .and_then(|text| {
+                    let span_cap = |scale: [f64; 2]| -> f64 {
+                        if let Some(t) = sp.shape.as_deref().and_then(parse_text_shape) {
+                            (t.size.abs() * 0.12).max(0.2)
+                        } else if let Some(cap) = sp.shape.as_deref().and_then(|text| {
                             let mut w = text.split_whitespace();
                             let kind = w.next()?;
                             let nums: Vec<f64> = w.map(|v| v.parse().ok()).collect::<Option<_>>()?;
                             let [_cx, _cy, sx, sy, ..] = nums[..] else { return None };
                             match kind {
-                                "circle" => Some(sx.abs() * 2.0),
-                                "rect" => Some(sx.abs().min(sy.abs())),
+                                "circle" => {
+                                    let rx = sx.abs() * scale[0];
+                                    let ry = (if sy > 1e-6 { sy.abs() } else { sx.abs() }) * scale[1];
+                                    Some(ellipse_bevel_limit(rx, ry))
+                                }
+                                "rect" => Some((sx.abs() * scale[0]).min(sy.abs() * scale[1]) * 0.4),
                                 _ => None,
                             }
-                        })
-                        .unwrap_or_else(|| (hi[0] - lo[0]).min(hi[1] - lo[1]));
+                        }) {
+                            cap
+                        } else {
+                            (hi[0] - lo[0]).min(hi[1] - lo[1]) * scale[0].min(scale[1]) * 0.4
+                        }
+                    };
                     let h_abs = height.abs();
-                    let most_top = (h_abs * 0.4).min(min_span * taper * 0.4).max(0.1);
-                    let most_bottom = (h_abs * 0.4).min(min_span * 0.4).max(0.1);
+                    let most_top = (h_abs * 0.4).min(span_cap(*taper)).max(0.1);
+                    let most_bottom = (h_abs * 0.4).min(span_cap([1.0, 1.0])).max(0.1);
                     let (top, bottom) = (&top.min(most_top), &bottom.min(most_bottom));
                     let signed = |v: f64, ch: bool| if ch && v > 0.0 { -v } else { v };
                     out.push_str(&format!("let {n}_height = param({}, min: -400mm, max: 400mm, label: \"Height\", group: \"{n}\")\n", mm(*height)));
@@ -2939,11 +5148,25 @@ impl Sketch {
                     out.push_str(&format!("let {n}_bottom = param({}, min: -{}, max: {}, label: \"Bottom bevel\", group: \"{n}\")\n", len(signed(*bottom, *bottom_chamfer)), len(most_bottom), len(most_bottom)));
                     out.push_str(&format!("let {n}_body = {}\n", self.builder(&solid.make).replace("ABS_HEIGHT", &format!("{n}_h")).replace("BASE_Z", &format!("{n}_z0"))));
                     out.push_str(&format!("let {n}_up = if {n}_top > 0 {{ m.brep.fillet({n}_body, {n}_top, {{edges: {{top: true}}}}) }} else {{ if {n}_top < 0 {{ m.brep.chamfer({n}_body, 0mm - {n}_top, {{edges: {{top: true}}}}) }} else {{ {n}_body }} }}\n"));
+                    let post = self.post_ops_for(n);
+                    let done_lhs = post.map_or_else(|| format!("{n}_done"), |(b, _)| b.to_string());
                     if let Some(pl) = sp.plane {
                         out.push_str(&format!("let {n}_bot = if {n}_bottom > 0 {{ m.brep.fillet({n}_up, {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ if {n}_bottom < 0 {{ m.brep.chamfer({n}_up, 0mm - {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ {n}_up }} }}\n"));
-                        out.push_str(&format!("let {n}_done = {}\n", place_on_plane(&format!("{n}_bot"), pl)));
+                        out.push_str(&format!("let {done_lhs} = {}\n", place_on_plane(&format!("{n}_bot"), pl)));
+                        if let Some((_, body)) = post {
+                            out.push_str(body);
+                            if !body.ends_with('\n') {
+                                out.push('\n');
+                            }
+                        }
                     } else {
-                        out.push_str(&format!("let {n}_done = if {n}_bottom > 0 {{ m.brep.fillet({n}_up, {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ if {n}_bottom < 0 {{ m.brep.chamfer({n}_up, 0mm - {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ m.brep.place({n}_up, {{}}) }} }}\n"));
+                        out.push_str(&format!("let {done_lhs} = if {n}_bottom > 0 {{ m.brep.fillet({n}_up, {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ if {n}_bottom < 0 {{ m.brep.chamfer({n}_up, 0mm - {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ m.brep.place({n}_up, {{}}) }} }}\n"));
+                        if let Some((_, body)) = post {
+                            out.push_str(body);
+                            if !body.ends_with('\n') {
+                                out.push('\n');
+                            }
+                        }
                         let (cx, cy, ex, ey) = (mm(c[0]), mm(-c[1]), mm(edge[0]), mm(-edge[1]));
                         out.push_str(&format!("handle({n}_height, Arrow{{from: [{cx}, {s}.z, {cy}] to: [{cx}, {s}.z + {n}_height, {cy}]}})\n"));
                         out.push_str(&format!("let {n}_top_from = if {n}_top < 0 {{ {n}_z0 + {n}_h - {n}_top + 1mm }} else {{ {n}_z0 + {n}_h + 1mm }}\n"));
@@ -2959,11 +5182,23 @@ impl Sketch {
                         Some(pl) => place_on_plane(&built, pl),
                         None => built,
                     };
-                    out.push_str(&format!("let {n} = {placed}\nobject({n})\n"));
+                    let post = self.post_ops_for(n);
+                    let lhs = post.map_or(n.as_str(), |(b, _)| b);
+                    out.push_str(&format!("let {lhs} = {placed}\n"));
+                    if let Some((_, body)) = post {
+                        out.push_str(body);
+                        if !body.ends_with('\n') {
+                            out.push('\n');
+                        }
+                    }
+                    out.push_str(&format!("object({n})\n"));
                 }
             }
         }
         for stmt in &self.tail {
+            if decode_post_ops(stmt).is_some() {
+                continue;
+            }
             out.push_str(stmt);
             if !stmt.ends_with('\n') {
                 out.push('\n');
@@ -2979,12 +5214,14 @@ impl Sketch {
         }
         let mut sketch = Sketch::default();
         let mut pending: Option<(Make, Option<String>)> = None;
+        let mut pending_post: Option<(String, Vec<String>)> = None;
         let mut shape: Option<(String, String)> = None;
         let mut plane_note: Option<(String, SketchPlane)> = None;
         let mut project_note: Option<(String, SketchProject)> = None;
         let mut handles_note: Option<(String, Vec<[f64; 2]>)> = None;
         let mut region_outers: std::collections::HashMap<String, Vec<[f64; 2]>> = std::collections::HashMap::new();
         let mut region_holes: std::collections::HashMap<String, Vec<Vec<[f64; 2]>>> = std::collections::HashMap::new();
+        let mut sweep_paths: std::collections::HashMap<String, Vec<[f64; 3]>> = std::collections::HashMap::new();
         // params the script declares (an extrusion's height and bevels): by name
         let mut params: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
         let mut lines = source.lines().peekable();
@@ -3048,6 +5285,22 @@ impl Sketch {
                 }
                 continue;
             }
+            if let Some((name, body)) = line.strip_prefix("// sweep_path ").and_then(|l| l.split_once(": ")) {
+                let parsed: Option<Vec<[f64; 3]>> = body
+                    .split_whitespace()
+                    .map(|tok| {
+                        let mut it = tok.split(',');
+                        let x = it.next()?.parse::<f64>().ok()?;
+                        let y = it.next()?.parse::<f64>().ok()?;
+                        let z = it.next()?.parse::<f64>().ok()?;
+                        (x.is_finite() && y.is_finite() && z.is_finite()).then_some([x, y, z])
+                    })
+                    .collect();
+                if let Some(pts3) = parsed.filter(|v| v.len() >= 2) {
+                    sweep_paths.insert(name.trim().to_string(), pts3);
+                }
+                continue;
+            }
             // a solid's note: what it is made of, the line before it
             // (`=> name`: the solid it is of, written after its params; without, the next `let`)
             if let Some(note) = line.strip_prefix("// ").and_then(|n| n.split_once(": ")) {
@@ -3065,14 +5318,34 @@ impl Sketch {
                 };
                 let make = match (note.0, words.as_slice()) {
                     ("loft", of) if !of.is_empty() => {
-                        let (splines, (top_chamfer, bottom_chamfer)) = if of.len() >= 2 {
-                            if let Some(st) = parse_style(of[of.len() - 1]) {
-                                (&of[..of.len() - 1], st)
+                        let (rest, wall) = if of.len() >= 6 && of[of.len() - 4] == "wall" {
+                            if let (Some(thickness), true, true) = (
+                                num(of[of.len() - 3]),
+                                matches!(of[of.len() - 2], "out" | "in"),
+                                matches!(of[of.len() - 1], "sheet" | "solid"),
+                            ) {
+                                (
+                                    &of[..of.len() - 4],
+                                    Some(LoftWall {
+                                        thickness,
+                                        outward: of[of.len() - 2] == "out",
+                                        sheet: of[of.len() - 1] == "sheet",
+                                    }),
+                                )
                             } else {
-                                (of, (false, false))
+                                (of, None)
                             }
                         } else {
-                            (of, (false, false))
+                            (of, None)
+                        };
+                        let (splines, (top_chamfer, bottom_chamfer)) = if rest.len() >= 2 {
+                            if let Some(st) = parse_style(rest[rest.len() - 1]) {
+                                (&rest[..rest.len() - 1], st)
+                            } else {
+                                (rest, (false, false))
+                            }
+                        } else {
+                            (rest, (false, false))
                         };
                         Some(Make::Loft {
                             of: splines.iter().map(|s| s.to_string()).collect(),
@@ -3080,6 +5353,7 @@ impl Sketch {
                             bottom: 0.0,
                             top_chamfer,
                             bottom_chamfer,
+                            wall,
                         })
                     }
                     ("extrude", [s, style, rest @ ..]) => {
@@ -3091,7 +5365,7 @@ impl Sketch {
                             bottom: 0.0,
                             top_chamfer,
                             bottom_chamfer,
-                            taper: rest.first().and_then(|t| t.parse().ok()).unwrap_or(1.0),
+                            taper: rest.first().and_then(|t| parse_taper_token(t)).unwrap_or([1.0, 1.0]),
                             twist: rest.get(1).and_then(|t| t.parse().ok()).unwrap_or(0.0),
                         })
                     }
@@ -3106,17 +5380,18 @@ impl Sketch {
                             bottom: 0.0,
                             top_chamfer,
                             bottom_chamfer,
-                            taper: rest.first().and_then(|t| t.parse().ok()).unwrap_or(1.0),
+                            taper: rest.first().and_then(|t| parse_taper_token(t)).unwrap_or([1.0, 1.0]),
                             twist: rest.get(1).and_then(|t| t.parse().ok()).unwrap_or(0.0),
                         })
                     }
                     ("lathe", [s]) => Some(Make::Lathe { of: s.to_string(), wall: 0.0 }),
                     ("lathe", [s, w]) => Some(Make::Lathe { of: s.to_string(), wall: num(w)? }),
-                    ("wall", [of, rim, h, t, way, kind, rest @ ..]) => Some(Make::Wall { of: of.to_string(), rim: rim.to_string(), height: num(h)?, thickness: num(t)?, outward: *way == "out", sheet: *kind == "sheet", taper: rest.first().and_then(|t| t.parse().ok()).unwrap_or(1.0) }),
-                    ("sweep", [profile, path, "profile-path"]) => Some(Make::Sweep { profile: profile.to_string(), path: path.to_string() }),
+                    ("wall", [of, rim, h, t, way, kind, rest @ ..]) => Some(Make::Wall { of: of.to_string(), rim: rim.to_string(), height: num(h)?, thickness: num(t)?, outward: *way == "out", sheet: *kind == "sheet", taper: rest.first().and_then(|t| parse_taper_token(t)).unwrap_or([1.0, 1.0]) }),
+                    ("sweep", [profile, path, "profile-path"]) => Some(Make::Sweep { profile: profile.to_string(), path: path.to_string(), path_3d: Vec::new() }),
                     _ => None,
                 };
                 pending = make.map(|m| (m, named));
+                pending_post = None;
                 continue;
             }
             // an extrusion or loft is emitted by its name (`object(e1_done, name: "e1")`)
@@ -3147,11 +5422,34 @@ impl Sketch {
                         *outer = region_outers.remove(named).unwrap_or_default();
                         *holes = region_holes.remove(named).unwrap_or_default();
                     }
+                    if let Make::Sweep { path_3d, .. } = &mut make {
+                        *path_3d = sweep_paths.remove(named).unwrap_or_default();
+                    }
+                    if let Some((base_var, steps)) = pending_post.take() {
+                        let identity = format!("let {named}_done = {base_var}");
+                        let identity_place = format!("let {named}_done = m.brep.place({base_var}, {{}})");
+                        let is_noop = steps.len() == 1
+                            && (steps[0].trim() == identity || steps[0].trim() == identity_place);
+                        if !steps.is_empty() && !is_noop {
+                            sketch.tail.push(encode_post_ops(named, &base_var, &steps));
+                        }
+                    }
                     sketch.solids.push(Solid { name: named.into(), make });
                 }
                 continue;
             }
             let Some(rest) = line.strip_prefix("let ") else { continue };
+            let mut full_let = raw.trim_end().to_string();
+            let mut depth = brace_paren_delta(line);
+            while depth > 0 {
+                if let Some(next_raw) = lines.next() {
+                    full_let.push('\n');
+                    full_let.push_str(next_raw.trim_end());
+                    depth += brace_paren_delta(next_raw);
+                } else {
+                    break;
+                }
+            }
             let Some((name, value)) = rest.split_once(" = ") else { continue };
             let name = name.trim();
             if let Some(v) = value.strip_prefix("param(").and_then(|v| v.split(',').next()) {
@@ -3178,8 +5476,71 @@ impl Sketch {
                     handles.resize(points.len(), [0.0, default_vertex_scale(is_smooth)]);
                 }
                 sketch.splines.push(Spline { name: name.into(), points, z: num(z)?, smooth: is_smooth, closed: closed.trim() == "true", handles, shape, plane, project });
-            } else if pending.as_ref().is_some_and(|(_, n)| n.as_deref().is_none_or(|n| n == name)) {
+            } else if let Some((ref make_ref, Some(ref named))) = pending {
+                let uses_done = matches!(make_ref, Make::Loft { wall: None, .. } | Make::Extrude { .. } | Make::ExtrudeRegion { .. });
+                let done_var = format!("{named}_done");
+                let done_prefix = format!("{named}_done_");
+                let direct_prefix = format!("{named}_");
+                if uses_done && name.starts_with(&done_prefix) {
+                    if let Some((_, steps)) = &mut pending_post {
+                        steps.push(full_let.trim_start().to_string());
+                    } else {
+                        pending_post = Some((name.to_string(), Vec::new()));
+                    }
+                    continue;
+                } else if uses_done && name == done_var {
+                    if let Some((_, steps)) = &mut pending_post {
+                        steps.push(full_let.trim_start().to_string());
+                    }
+                    continue;
+                } else if !uses_done && name.starts_with(&direct_prefix) {
+                    if let Some((_, steps)) = &mut pending_post {
+                        steps.push(full_let.trim_start().to_string());
+                    } else {
+                        pending_post = Some((name.to_string(), Vec::new()));
+                    }
+                    continue;
+                } else if named == name {
+                    let (mut make, _) = pending.take()?;
+                    if let Some((base_var, mut steps)) = pending_post.take() {
+                        steps.push(full_let.trim_start().to_string());
+                        let identity = format!("let {name} = {base_var}");
+                        let identity_place = format!("let {name} = m.brep.place({base_var}, {{}})");
+                        let is_noop = steps.len() == 1
+                            && (steps[0].trim() == identity || steps[0].trim() == identity_place);
+                        if !is_noop {
+                            sketch.tail.push(encode_post_ops(name, &base_var, &steps));
+                        }
+                    }
+                    // an extrusion's height and bevels are its params' (a handle's drag sets them)
+                    if let Make::Extrude { height, top, bottom, top_chamfer, bottom_chamfer, .. } = &mut make {
+                        let p = |k: &str| params.get(&format!("{name}_{k}")).copied();
+                        *height = p("height").unwrap_or(*height);
+                        let (tv, bv) = (p("top").unwrap_or(0.0), p("bottom").unwrap_or(0.0));
+                        *top = tv.abs();
+                        *bottom = bv.abs();
+                        if tv < 0.0 {
+                            *top_chamfer = true;
+                        } else if tv > 0.0 {
+                            *top_chamfer = false;
+                        }
+                        if bv < 0.0 {
+                            *bottom_chamfer = true;
+                        } else if bv > 0.0 {
+                            *bottom_chamfer = false;
+                        }
+                    }
+                    if let Make::Sweep { path_3d, .. } = &mut make {
+                        *path_3d = sweep_paths.remove(name).unwrap_or_default();
+                    }
+                    sketch.solids.push(Solid { name: name.into(), make });
+                }
+            } else if pending.as_ref().is_some_and(|(_, n)| n.is_none()) {
                 let (mut make, _) = pending.take()?;
+                pending_post = None;
+                if let Make::Sweep { path_3d, .. } = &mut make {
+                    *path_3d = sweep_paths.remove(name).unwrap_or_default();
+                }
                 // an extrusion's height and bevels are its params' (a handle's drag sets them)
                 if let Make::Extrude { height, top, bottom, top_chamfer, bottom_chamfer, .. } = &mut make {
                     let p = |k: &str| params.get(&format!("{name}_{k}")).copied();
@@ -3212,24 +5573,87 @@ impl Sketch {
     /// Each wall's top rim as its outline lifted to its top: the rim follows the outline's
     /// points and plane and the wall's height.
     pub fn sync_rims(&mut self) {
-        let lifts: Vec<(String, Spline, f64, f64)> = self.solids.iter().filter_map(|s| match &s.make {
+        let lifts: Vec<(String, Spline, f64, [f64; 2])> = self.solids.iter().filter_map(|s| match &s.make {
             Make::Wall { of, rim, height, taper, .. } => Some((rim.clone(), self.spline(of)?.clone(), *height, *taper)),
             _ => None,
         }).collect();
         for (rim, of, height, taper) in lifts {
             if let Some(r) = self.splines.iter_mut().find(|s| s.name == rim) {
                 // (scaled by the taper: its top; a shape's parameters no longer describe it then)
-                let points = scaled(&of.points, of.centre(), taper).iter().map(|p| p.map(|v| (v * 1000.0).round() / 1000.0)).collect();
-                let shape = if (taper - 1.0).abs() < 1e-6 { of.shape } else { None };
+                let points = scaled_xy(&of.points, of.centre(), taper).iter().map(|p| p.map(|v| (v * 1000.0).round() / 1000.0)).collect();
+                let shape = if taper_is_straight(taper) { of.shape } else { None };
                 (r.points, r.smooth, r.closed, r.handles, r.shape, r.plane, r.project, r.z) = (points, of.smooth, of.closed, of.handles, shape, of.plane, None, of.z + height);
             }
         }
     }
 
-    /// Convert an extruded solid (`Make::Extrude` or hole-free `Make::ExtrudeRegion`) into a
-    /// `Make::Loft` by materializing its extruded top end shape (with current taper & rotation)
-    /// as a real editable freeform spline at `z + height` while preserving all top/bottom bevel
-    /// and chamfer properties. Returns the newly created top spline's name.
+    /// Promote any `Make::Wall` whose top `rim` spline was edited (diverging from its base outline)
+    /// into a `Make::Loft` carrying the wall's thickness/sheet settings, so moving vertices or
+    /// reshaping the top rim converts the extrusion into an editable loft instead of snapping back
+    /// during [`Self::sync_rims`]. Returns `Ok(true)` if at least one wall was converted.
+    pub fn promote_edited_wall_rims(&mut self, old: &Sketch, edited: &[&str]) -> Result<bool, String> {
+        if edited.is_empty() {
+            return Ok(false);
+        }
+        let mut promoted = false;
+        let round_pt = |p: [f64; 2]| [(p[0] * 1000.0).round() / 1000.0, (p[1] * 1000.0).round() / 1000.0];
+        let rim_matches_synced = |of: &Spline, rim: &Spline, height: f64, taper: [f64; 2]| -> bool {
+            if rim.points.len() != of.points.len()
+                || rim.smooth != of.smooth
+                || rim.closed != of.closed
+                || rim.handles != of.handles
+                || rim.plane != of.plane
+                || (rim.z - (of.z + height)).abs() > 1e-3
+            {
+                return false;
+            }
+            let expected_shape = if taper_is_straight(taper) { of.shape.as_deref() } else { None };
+            if rim.shape.as_deref() != expected_shape {
+                return false;
+            }
+            let expected_pts: Vec<[f64; 2]> = scaled_xy(&of.points, of.centre(), taper).into_iter().map(round_pt).collect();
+            rim.points
+                .iter()
+                .zip(&expected_pts)
+                .all(|(a, b)| (a[0] - b[0]).abs() <= 1e-3 && (a[1] - b[1]).abs() <= 1e-3)
+        };
+        for idx in 0..self.solids.len() {
+            let Make::Wall { of, rim, height, thickness, outward, sheet, taper } = self.solids[idx].make.clone() else {
+                continue;
+            };
+            if rim.is_empty() || !edited.iter().any(|&n| n == rim) {
+                continue;
+            }
+            let (Some(cur_of), Some(cur_rim)) = (self.spline(&of), self.spline(&rim)) else {
+                continue;
+            };
+            if old.spline(&rim) == Some(cur_rim) {
+                continue;
+            }
+            // If base and rim were edited together in lockstep (e.g. multi-selected and shifted as one),
+            // keep it as a Wall extrusion.
+            if edited.iter().any(|&n| n == of) && rim_matches_synced(cur_of, cur_rim, height, taper) {
+                continue;
+            }
+            let candidate = Make::Loft {
+                of: vec![of, rim],
+                top: 0.0,
+                bottom: 0.0,
+                top_chamfer: false,
+                bottom_chamfer: false,
+                wall: Some(LoftWall { thickness, outward, sheet }),
+            };
+            self.check(&candidate)?;
+            self.solids[idx].make = candidate;
+            promoted = true;
+        }
+        Ok(promoted)
+    }
+
+    /// Convert an extruded solid (`Make::Extrude`, hole-free `Make::ExtrudeRegion`, or `Make::Wall`)
+    /// into a `Make::Loft` by materializing its extruded top end shape (with current taper &
+    /// rotation) as a real editable freeform spline at `z + height` while preserving bevel/chamfer
+    /// or wall/sheet properties. Returns the top spline's name.
     pub fn convert_extrude_to_loft(&mut self, solid_name: &str) -> Result<String, String> {
         let Some(idx) = self.solids.iter().position(|s| s.name == solid_name) else {
             return Err(format!("Extrusion '{solid_name}' is no longer in the sketch."));
@@ -3248,10 +5672,10 @@ impl Sketch {
                         && w.nth(4).and_then(|v| v.parse::<f64>().ok()).is_some_and(|r| r > 1e-6)
                 });
                 let (top_pts, top_smooth, top_handles) = if is_rounded_rect {
-                    let transformed_ring = transformed(&base.points, base.centre(), taper, twist);
+                    let transformed_ring = transformed_xy(&base.points, base.centre(), taper, twist);
                     region_to_vector_spline(&transformed_ring)
                 } else {
-                    let pts: Vec<[f64; 2]> = transformed(&base.points, base.centre(), taper, twist)
+                    let pts: Vec<[f64; 2]> = transformed_xy(&base.points, base.centre(), taper, twist)
                         .into_iter()
                         .map(round_pt)
                         .collect();
@@ -3275,6 +5699,7 @@ impl Sketch {
                     bottom,
                     top_chamfer,
                     bottom_chamfer,
+                    wall: None,
                 };
                 Ok(top_name)
             }
@@ -3287,7 +5712,7 @@ impl Sketch {
                     return Err("Extruded region outline has too few points.".into());
                 }
                 let c = points_centre(&outer);
-                let top_pts: Vec<[f64; 2]> = transformed(&bot_pts, c, taper, twist)
+                let top_pts: Vec<[f64; 2]> = transformed_xy(&bot_pts, c, taper, twist)
                     .into_iter()
                     .map(round_pt)
                     .collect();
@@ -3321,15 +5746,873 @@ impl Sketch {
                     bottom,
                     top_chamfer,
                     bottom_chamfer,
+                    wall: None,
                 };
                 Ok(top_name)
+            }
+            Make::Wall { of, rim, thickness, outward, sheet, .. } => {
+                self.sync_rims();
+                if rim.is_empty() || self.spline(&rim).is_none() {
+                    return Err(format!("Top rim spline '{rim}' is missing from the sketch."));
+                }
+                let candidate = Make::Loft {
+                    of: vec![of, rim.clone()],
+                    top: 0.0,
+                    bottom: 0.0,
+                    top_chamfer: false,
+                    bottom_chamfer: false,
+                    wall: Some(LoftWall { thickness, outward, sheet }),
+                };
+                self.check(&candidate)?;
+                self.solids[idx].make = candidate;
+                Ok(rim)
             }
             _ => Err(format!("'{solid_name}' is not an extrusion.")),
         }
     }
+}
+
+/// Direction of a box-modeling edge loop cut (`Ctrl+R`) on an extruded or lofted sketch solid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeLoopAxis {
+    /// Horizontal cross-section ring cut(s) between section `span` and `span + 1`.
+    Horizontal { span: usize },
+    /// Vertical longitudinal loop cut(s) splitting perimeter segment `edge` (and optional opposite
+    /// segment `opp_edge`) across every cross-section spline of the solid.
+    Vertical { edge: usize, opp_edge: Option<usize> },
+}
+
+/// Evaluate a point at parameter `t` in `(0, 1)` along segment `seg` of `s` (cubic Bezier when
+/// curved, linear chord when straight).
+fn eval_spline_segment(s: &Spline, seg: usize, t: f64) -> [f64; 2] {
+    let n = s.points.len();
+    let i1 = (seg + 1) % n;
+    let p1 = s.points[seg];
+    let p2 = s.points[i1];
+    if !s.has_curves() {
+        return [p1[0] + (p2[0] - p1[0]) * t, p1[1] + (p2[1] - p1[1]) * t];
+    }
+    let h1 = vertex_handle(&s.handles, seg, s.smooth);
+    let h2 = vertex_handle(&s.handles, i1, s.smooth);
+    if h1[0].abs() < 1e-4 && h1[1] < 1e-4 && h2[0].abs() < 1e-4 && h2[1] < 1e-4 {
+        return [p1[0] + (p2[0] - p1[0]) * t, p1[1] + (p2[1] - p1[1]) * t];
+    }
+    let m1 = vertex_tangents(&s.points, &s.handles, s.smooth, s.closed, seg).1;
+    let m2 = vertex_tangents(&s.points, &s.handles, s.smooth, s.closed, i1).0;
+    let b1 = [p1[0] + m1[0] / 3.0, p1[1] + m1[1] / 3.0];
+    let b2 = [p2[0] - m2[0] / 3.0, p2[1] - m2[1] / 3.0];
+    let u = 1.0 - t;
+    let (u2, t2) = (u * u, t * t);
+    let (w0, w1, w2, w3) = (u2 * u, 3.0 * u2 * t, 3.0 * u * t2, t2 * t);
+    [
+        w0 * p1[0] + w1 * b1[0] + w2 * b2[0] + w3 * p2[0],
+        w0 * p1[1] + w1 * b1[1] + w2 * b2[1] + w3 * p2[1],
+    ]
+}
+
+/// Find the cyclic shift and reversal aligning `sec`'s 3D vertices to `ref_3d` (matching `n` points).
+fn align_section_indices(ref_3d: &[[f64; 3]], sec: &Spline) -> (usize, bool) {
+    let n = ref_3d.len();
+    if n < 2 || sec.points.len() != n {
+        return (0, false);
+    }
+    let cur_3d: Vec<[f64; 3]> = sec.points.iter().map(|&p| sec.point_3d(p, 0.0)).collect();
+    let d2 = |a: [f64; 3], b: [f64; 3]| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2);
+    let mut best = (0usize, false, f64::MAX);
+    for rev in [false, true] {
+        for shift in 0..n {
+            let cost: f64 = (0..n)
+                .map(|i| {
+                    let j = if rev { (shift + n - i) % n } else { (shift + i) % n };
+                    d2(ref_3d[i], cur_3d[j])
+                })
+                .sum();
+            if cost < best.2 {
+                best = (shift, rev, cost);
+            }
+        }
+    }
+    (best.0, best.1)
+}
+
+/// Map a segment index `seg` from reference section onto an aligned section with `(shift, rev)`.
+fn map_segment_index(n: usize, seg: usize, shift: usize, rev: bool) -> (usize, bool) {
+    if !rev {
+        ((shift + seg) % n, false)
+    } else {
+        // Reversed vertex order maps segment (seg -> seg+1) to ((shift - seg - 1) -> (shift - seg)) reversed.
+        ((shift + n - (seg + 1) % n) % n, true)
+    }
+}
+
+/// Insert `cuts` evenly spaced vertices into `seg_list` (each `(seg_idx, reversed)`) of spline `s`.
+fn insert_cuts_into_spline(s: &mut Spline, segs: &[(usize, bool)], cuts: usize) {
+    let round_pt = |p: [f64; 2]| [(p[0] * 1000.0).round() / 1000.0, (p[1] * 1000.0).round() / 1000.0];
+    let n = s.points.len();
+    let max_seg = if s.closed { n } else { n.saturating_sub(1) };
+    let mut plan: Vec<(usize, Vec<[f64; 2]>)> = Vec::with_capacity(segs.len());
+    for &(seg, rev) in segs {
+        if seg >= max_seg || plan.iter().any(|(idx, _)| *idx == seg) {
+            continue;
+        }
+        let mut pts = Vec::with_capacity(cuts);
+        for c in 1..=cuts {
+            let raw_t = c as f64 / (cuts + 1) as f64;
+            let t = if rev { 1.0 - raw_t } else { raw_t };
+            pts.push(round_pt(eval_spline_segment(s, seg, t)));
+        }
+        if rev {
+            pts.reverse();
+        }
+        plan.push((seg, pts));
+    }
+    // Insert from highest segment index down so earlier segment indices remain valid.
+    plan.sort_by(|a, b| b.0.cmp(&a.0));
+    let had_handles = !s.handles.is_empty();
+    let default_h = if s.smooth { [0.0, 1.0] } else { [0.0, 0.0] };
+    if had_handles && s.handles.len() < s.points.len() {
+        s.handles.resize(s.points.len(), default_h);
+    }
+    for (seg, pts) in plan {
+        let insert_at = seg + 1;
+        let is_straight_seg = !s.has_curves()
+            || ({
+                let h1 = vertex_handle(&s.handles, seg, s.smooth);
+                let h2 = vertex_handle(&s.handles, (seg + 1) % s.points.len(), s.smooth);
+                h1[0].abs() < 1e-4 && h1[1] < 1e-4 && h2[0].abs() < 1e-4 && h2[1] < 1e-4
+            });
+        let h_new = if is_straight_seg { [0.0, 0.0] } else { [0.0, 1.0] };
+        for (k, pt) in pts.into_iter().enumerate() {
+            s.points.insert(insert_at + k, pt);
+            if had_handles {
+                s.handles.insert(insert_at + k, h_new);
+            }
+        }
+    }
+    s.shape = None;
+}
+
+impl Sketch {
+    /// Cut `cuts` (`1..=24`) evenly spaced box-modeling edge loops into extruded/lofted/wall solid
+    /// `solid_name`, returning the editable section spline name(s) to highlight/select afterwards.
+    pub fn apply_edge_loop_cut(
+        &mut self,
+        solid_name: &str,
+        axis: EdgeLoopAxis,
+        cuts: usize,
+    ) -> Result<Vec<String>, String> {
+        let cuts = cuts.clamp(1, 24);
+        let Some(idx) = self.solids.iter().position(|s| s.name == solid_name) else {
+            return Err(format!("Solid '{solid_name}' is no longer in the sketch."));
+        };
+        let round_pt = |p: [f64; 2]| [(p[0] * 1000.0).round() / 1000.0, (p[1] * 1000.0).round() / 1000.0];
+        let round_z = |z: f64| (z * 1000.0).round() / 1000.0;
+
+        // Special-case Horizontal cuts directly on `Make::Extrude` so twist rotates smoothly
+        // (`twist * t`) rather than linearly chord-interpolating rotated vertices.
+        if let (EdgeLoopAxis::Horizontal { span: 0 }, Make::Extrude { of, height, top, bottom, top_chamfer, bottom_chamfer, taper, twist }) =
+            (axis, self.solids[idx].make.clone())
+        {
+            let Some(base) = self.spline(&of).cloned() else {
+                return Err(format!("Base spline '{of}' is missing from the sketch."));
+            };
+            let is_rounded_rect = base.shape.as_deref().is_some_and(|sh| {
+                let mut w = sh.split_whitespace();
+                w.next() == Some("rect")
+                    && w.nth(4).and_then(|v| v.parse::<f64>().ok()).is_some_and(|r| r > 1e-6)
+            });
+            let c = base.centre();
+            let make_section = |t: f64| -> (Vec<[f64; 2]>, bool, Vec<[f64; 2]>) {
+                let tp = [1.0 + (taper[0] - 1.0) * t, 1.0 + (taper[1] - 1.0) * t];
+                let tw = twist * t;
+                if is_rounded_rect {
+                    let ring = transformed_xy(&base.points, c, tp, tw);
+                    region_to_vector_spline(&ring)
+                } else {
+                    let pts: Vec<[f64; 2]> = transformed_xy(&base.points, c, tp, tw)
+                        .into_iter()
+                        .map(round_pt)
+                        .collect();
+                    (pts, base.smooth, base.handles.clone())
+                }
+            };
+            // Normalize rounded-rect base too so all sections share the exact same compact vector topology.
+            if is_rounded_rect {
+                let (b_pts, b_sm, b_h) = make_section(0.0);
+                if let Some(bs) = self.splines.iter_mut().find(|s| s.name == of) {
+                    bs.points = b_pts;
+                    bs.smooth = b_sm;
+                    bs.handles = b_h;
+                    bs.shape = None;
+                }
+            } else if let Some(bs) = self.splines.iter_mut().find(|s| s.name == of) {
+                bs.shape = None;
+            }
+            let mut section_names = Vec::with_capacity(cuts + 2);
+            section_names.push(of.clone());
+            let mut added_names = Vec::with_capacity(cuts);
+            for k in 1..=cuts {
+                let t = k as f64 / (cuts + 1) as f64;
+                let (pts, smooth, handles) = make_section(t);
+                let nm = self.free_name("spline");
+                self.splines.push(Spline {
+                    name: nm.clone(),
+                    points: pts,
+                    z: round_z(base.z + height * t),
+                    smooth,
+                    closed: true,
+                    handles,
+                    shape: None,
+                    plane: base.plane,
+                    project: None,
+                });
+                section_names.push(nm.clone());
+                added_names.push(nm);
+            }
+            let (top_pts, top_sm, top_h) = make_section(1.0);
+            let top_name = self.free_name("spline");
+            self.splines.push(Spline {
+                name: top_name.clone(),
+                points: top_pts,
+                z: round_z(base.z + height),
+                smooth: top_sm,
+                closed: true,
+                handles: top_h,
+                shape: None,
+                plane: base.plane,
+                project: None,
+            });
+            section_names.push(top_name);
+            let candidate = Make::Loft {
+                of: section_names,
+                top,
+                bottom,
+                top_chamfer,
+                bottom_chamfer,
+                wall: None,
+            };
+            self.check(&candidate)?;
+            self.solids[idx].make = candidate;
+            return Ok(added_names);
+        }
+
+        // Convert Extrude / ExtrudeRegion / Wall into a Loft first so horizontal & vertical cuts
+        // operate uniformly on editable cross-section splines.
+        if !matches!(self.solids[idx].make, Make::Loft { .. }) {
+            self.convert_extrude_to_loft(solid_name)?;
+        }
+
+        let Make::Loft { mut of, top, bottom, top_chamfer, bottom_chamfer, wall } = self.solids[idx].make.clone() else {
+            return Err(format!("Edge loop cut is not supported on '{solid_name}'."));
+        };
+        if of.len() < 2 {
+            return Err("Loft needs at least two sections to cut edge loops.".into());
+        }
+
+        match axis {
+            EdgeLoopAxis::Horizontal { span } => {
+                if span + 1 >= of.len() {
+                    return Err(format!("Loop span {span} is out of range for '{solid_name}'."));
+                }
+                let Some(sec_a) = self.spline(&of[span]).cloned() else {
+                    return Err(format!("Loft section '{}' is missing.", of[span]));
+                };
+                let Some(sec_b) = self.spline(&of[span + 1]).cloned() else {
+                    return Err(format!("Loft section '{}' is missing.", of[span + 1]));
+                };
+                // Normalize both bounding sections into matching point counts & 3D vertex alignment.
+                let (pts_a, h_a, pts_b, h_b, smooth_mid, closed_mid) = if sec_a.points.len() == sec_b.points.len() && sec_a.points.len() >= 2 {
+                    let ref_3d: Vec<[f64; 3]> = sec_a.points.iter().map(|&p| sec_a.point_3d(p, 0.0)).collect();
+                    let (shift, rev) = if sec_a.closed && sec_b.closed {
+                        align_section_indices(&ref_3d, &sec_b)
+                    } else {
+                        (0, false)
+                    };
+                    let n = sec_a.points.len();
+                    let aligned_b: Vec<[f64; 2]> = (0..n)
+                        .map(|i| {
+                            let j = if rev { (shift + n - i) % n } else { (shift + i) % n };
+                            sec_b.points[j]
+                        })
+                        .collect();
+                    let ha: Vec<[f64; 2]> = (0..n).map(|i| vertex_handle(&sec_a.handles, i, sec_a.smooth)).collect();
+                    let hb: Vec<[f64; 2]> = (0..n)
+                        .map(|i| {
+                            let j = if rev { (shift + n - i) % n } else { (shift + i) % n };
+                            vertex_handle(&sec_b.handles, j, sec_b.smooth)
+                        })
+                        .collect();
+                    (sec_a.points.clone(), ha, aligned_b, hb, sec_a.smooth || sec_b.smooth, sec_a.closed && sec_b.closed)
+                } else {
+                    let sample_count = sec_a.points.len().max(sec_b.points.len()).clamp(16, LOFT_POINTS);
+                    let ra = resample(&curve_with_handles(&sec_a.points, &sec_a.handles, sec_a.smooth, sec_a.closed, 12), sample_count);
+                    let mut rb = resample(&curve_with_handles(&sec_b.points, &sec_b.handles, sec_b.smooth, sec_b.closed, 12), sample_count);
+                    let ref_3d: Vec<[f64; 3]> = ra.iter().map(|&p| sec_a.point_3d(p, 0.0)).collect();
+                    let tmp_b = Spline { points: rb.clone(), ..sec_b.clone() };
+                    let (shift, rev) = align_section_indices(&ref_3d, &tmp_b);
+                    let n = ra.len();
+                    rb = (0..n)
+                        .map(|i| {
+                            let j = if rev { (shift + n - i) % n } else { (shift + i) % n };
+                            rb[j]
+                        })
+                        .collect();
+                    (ra, Vec::new(), rb, Vec::new(), true, sec_a.closed && sec_b.closed)
+                };
+
+                let plane_mid = if sec_a.plane == sec_b.plane { sec_a.plane } else { sec_a.plane.or(sec_b.plane) };
+                let mut added_names = Vec::with_capacity(cuts);
+                for k in 1..=cuts {
+                    let t = k as f64 / (cuts + 1) as f64;
+                    let (pts_k, z_k) = if sec_a.plane == sec_b.plane {
+                        let pts_k: Vec<[f64; 2]> = pts_a
+                            .iter()
+                            .zip(&pts_b)
+                            .map(|(a, b)| round_pt([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]))
+                            .collect();
+                        (pts_k, round_z(sec_a.z + (sec_b.z - sec_a.z) * t))
+                    } else {
+                        let pl = plane_mid.unwrap_or_else(|| SketchPlane::horizontal(0.0));
+                        let mut z_sum = 0.0;
+                        let mut pts_k = Vec::with_capacity(pts_a.len());
+                        for (a, b) in pts_a.iter().zip(&pts_b) {
+                            let pa = sec_a.point_3d(*a, 0.0);
+                            let pb = sec_b.point_3d(*b, 0.0);
+                            let pm = [pa[0] + (pb[0] - pa[0]) * t, pa[1] + (pb[1] - pa[1]) * t, pa[2] + (pb[2] - pa[2]) * t];
+                            let (uv, h) = pl.project_plate(pm);
+                            pts_k.push(round_pt(uv));
+                            z_sum += h;
+                        }
+                        let z_avg = round_z(z_sum / pts_k.len().max(1) as f64);
+                        (pts_k, z_avg)
+                    };
+                    let handles_k = if !h_a.is_empty() && h_a.len() == h_b.len() {
+                        let blended: Vec<[f64; 2]> = h_a
+                            .iter()
+                            .zip(&h_b)
+                            .map(|(a, b)| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t])
+                            .collect();
+                        if has_custom_handles(&blended, smooth_mid) {
+                            blended
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    let nm = self.free_name("spline");
+                    self.splines.push(Spline {
+                        name: nm.clone(),
+                        points: pts_k,
+                        z: z_k,
+                        smooth: smooth_mid,
+                        closed: closed_mid,
+                        handles: handles_k,
+                        shape: None,
+                        plane: plane_mid,
+                        project: None,
+                    });
+                    of.insert(span + k, nm.clone());
+                    added_names.push(nm);
+                }
+                let candidate = Make::Loft { of, top, bottom, top_chamfer, bottom_chamfer, wall };
+                self.check(&candidate)?;
+                self.solids[idx].make = candidate;
+                Ok(added_names)
+            }
+            EdgeLoopAxis::Vertical { edge, opp_edge } => {
+                let Some(ref_sec) = self.spline(&of[0]).cloned() else {
+                    return Err(format!("Base section '{}' is missing.", of[0]));
+                };
+                let n = ref_sec.points.len();
+                let max_seg = if ref_sec.closed { n } else { n.saturating_sub(1) };
+                if n < 2 || edge >= max_seg {
+                    return Err("Selected vertical loop edge is out of range.".into());
+                }
+                if of.iter().any(|nm| self.spline(nm).is_none_or(|s| s.points.len() != n)) {
+                    return Err("Vertical loop cuts require loft sections with matching vertex counts.".into());
+                }
+                let ref_3d: Vec<[f64; 3]> = ref_sec.points.iter().map(|&p| ref_sec.point_3d(p, 0.0)).collect();
+                let mut ref_segs: Vec<usize> = vec![edge];
+                if let Some(opp) = opp_edge {
+                    if opp < max_seg && opp != edge {
+                        ref_segs.push(opp);
+                    }
+                }
+                for (si, nm) in of.iter().enumerate() {
+                    let Some(sec) = self.splines.iter_mut().find(|s| s.name == *nm) else {
+                        return Err(format!("Loft section '{nm}' is missing."));
+                    };
+                    let (shift, rev) = if si == 0 || !sec.closed {
+                        (0, false)
+                    } else {
+                        align_section_indices(&ref_3d, sec)
+                    };
+                    let mapped: Vec<(usize, bool)> = ref_segs
+                        .iter()
+                        .map(|&seg| map_segment_index(n, seg, shift, rev))
+                        .collect();
+                    insert_cuts_into_spline(sec, &mapped, cuts);
+                }
+                let candidate = Make::Loft { of: of.clone(), top, bottom, top_chamfer, bottom_chamfer, wall };
+                self.check(&candidate)?;
+                self.solids[idx].make = candidate;
+                // Select the top section spline so the newly created vertices are immediately visible.
+                Ok(of.last().cloned().into_iter().collect())
+            }
+        }
+    }
+}
+
+/// Direct-manipulation transform applied to a cap face of an extruded or lofted sketch solid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SketchFaceOp {
+    /// Translate the face by `delta` mm in sketch/plate coordinates.
+    Move { delta: [f64; 3] },
+    /// Rotate the face about `axis` (unit vector in sketch/plate coords) through `origin` by `deg` degrees.
+    Rotate { axis: [f64; 3], deg: f64 },
+    /// Scale the face about `origin` along orthonormal face tangents `(u, v)` by `[su, sv]`.
+    Scale { factors: [f64; 2] },
+}
+
+fn rodrigues3(v: [f64; 3], axis: [f64; 3], rad: f64) -> [f64; 3] {
+    let (s, c) = rad.sin_cos();
+    let kdv = axis[0] * v[0] + axis[1] * v[1] + axis[2] * v[2];
+    let cx = axis[1] * v[2] - axis[2] * v[1];
+    let cy = axis[2] * v[0] - axis[0] * v[2];
+    let cz = axis[0] * v[1] - axis[1] * v[0];
+    [
+        v[0] * c + cx * s + axis[0] * kdv * (1.0 - c),
+        v[1] * c + cy * s + axis[1] * kdv * (1.0 - c),
+        v[2] * c + cz * s + axis[2] * kdv * (1.0 - c),
+    ]
+}
+
+fn unit_vec3(v: [f64; 3]) -> Option<[f64; 3]> {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    (l > 1e-12).then(|| [v[0] / l, v[1] / l, v[2] / l])
+}
+
+/// Replace whole-word occurrences of `from` with `to` (where neither neighbor is ASCII identifier char).
+fn replace_ident_token(text: &str, from: &str, to: &str) -> String {
+    let bytes = text.as_bytes();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if text[i..].starts_with(from) {
+            let before_ok = i == 0 || !is_id(bytes[i - 1]);
+            let end = i + from.len();
+            let after_ok = end == bytes.len() || !is_id(bytes[end]);
+            if before_ok && after_ok {
+                out.push_str(to);
+                i = end;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+impl Sketch {
+    /// Rewrite preserved post-op selectors for `solid_name` after converting an `Extrude` (whose
+    /// caps are named `.top`/`.bottom`) into a `Loft` (whose caps are named `.end`/`.start`).
+    fn rewrite_post_ops_extrude_to_loft(&mut self, solid_name: &str) {
+        let top_from = format!("{solid_name}_body.top");
+        let top_to = format!("{solid_name}_body.end");
+        let bot_from = format!("{solid_name}_body.bottom");
+        let bot_to = format!("{solid_name}_body.start");
+        for entry in &mut self.tail {
+            let Some((name, base, body)) = decode_post_ops(entry) else { continue };
+            if name != solid_name {
+                continue;
+            }
+            let base = base.to_string();
+            let rewritten = replace_ident_token(&replace_ident_token(body, &top_from, &top_to), &bot_from, &bot_to);
+            let lines: Vec<String> = rewritten.lines().map(str::to_string).collect();
+            *entry = encode_post_ops(solid_name, &base, &lines);
+        }
+    }
+
+    /// Transform a cap face (`top`/`bottom` or `start`/`end`) of an extruded or lofted solid in
+    /// sketch/plate coordinates (`origin` = face pivot mm, `frame` = `[U, V, N]` unit axes).
+    /// Converts `Extrude`/`ExtrudeRegion`/`Wall` into a `Loft` automatically whenever needed
+    /// (sideways move, twist, 3D plane tilt, or scale) while preserving bevels and post-ops.
+    pub fn transform_face_cap(
+        &mut self,
+        solid_name: &str,
+        origin: [f64; 3],
+        frame: [[f64; 3]; 3],
+        op: SketchFaceOp,
+    ) -> Result<(), String> {
+        let Some(idx) = self.solids.iter().position(|s| s.name == solid_name) else {
+            return Err(format!("Solid '{solid_name}' is no longer in the sketch."));
+        };
+        let round3 = |v: f64| {
+            let r = (v * 1000.0).round() / 1000.0;
+            if r.abs() < 1e-12 { 0.0 } else { r }
+        };
+        let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let floor_plane = SketchPlane {
+            origin: [0.0, 0.0, 0.0],
+            u: [1.0, 0.0, 0.0],
+            v: [0.0, 1.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+        };
+
+        // Fast-path: pure normal translation on a plain Make::Extrude without post-ops adjusts
+        // height (or base z + height for the bottom cap) without converting to a loft.
+        if let SketchFaceOp::Move { delta } = op {
+            if !self.has_post_ops(solid_name) {
+                if let Make::Extrude { of, height, .. } = self.solids[idx].make.clone() {
+                    if let Some(sp) = self.spline(&of).cloned() {
+                        let pl = sp.plane.unwrap_or(floor_plane);
+                        let dn = dot3(delta, pl.normal);
+                        let perp = [
+                            delta[0] - pl.normal[0] * dn,
+                            delta[1] - pl.normal[1] * dn,
+                            delta[2] - pl.normal[2] * dn,
+                        ];
+                        let perp_len = dot3(perp, perp).sqrt();
+                        if perp_len < 1e-3 && dn.abs() > 1e-4 {
+                            let c2 = sp.centre();
+                            let bot_3d = pl.to_plate(c2, sp.z);
+                            let top_3d = pl.to_plate(c2, sp.z + height);
+                            let d_bot = dot3(
+                                [origin[0] - bot_3d[0], origin[1] - bot_3d[1], origin[2] - bot_3d[2]],
+                                pl.normal,
+                            )
+                            .abs();
+                            let d_top = dot3(
+                                [origin[0] - top_3d[0], origin[1] - top_3d[1], origin[2] - top_3d[2]],
+                                pl.normal,
+                            )
+                            .abs();
+                            if d_top <= d_bot {
+                                let new_h = round3(height + dn);
+                                if new_h.abs() < 0.2 {
+                                    return Err("Extrusion height must stay at least 0.2 mm.".into());
+                                }
+                                if let Make::Extrude { height: h_ref, .. } = &mut self.solids[idx].make {
+                                    *h_ref = new_h;
+                                }
+                                return Ok(());
+                            } else {
+                                let new_h = round3(height - dn);
+                                if new_h.abs() < 0.2 {
+                                    return Err("Extrusion height must stay at least 0.2 mm.".into());
+                                }
+                                if let Some(sp_mut) = self.splines.iter_mut().find(|s| s.name == of) {
+                                    sp_mut.z = round3(sp_mut.z + dn);
+                                }
+                                if let Make::Extrude { height: h_ref, .. } = &mut self.solids[idx].make {
+                                    *h_ref = new_h;
+                                }
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Convert Extrude / ExtrudeRegion / Wall into a Loft so the cap spline can be moved,
+        // sheared, twisted, tilted in 3D, or scaled independently of the base.
+        if !matches!(self.solids[idx].make, Make::Loft { .. }) {
+            let had_post = self.has_post_ops(solid_name);
+            self.convert_extrude_to_loft(solid_name)?;
+            if had_post {
+                self.rewrite_post_ops_extrude_to_loft(solid_name);
+            }
+        }
+
+        let Make::Loft { of, .. } = self.solids[idx].make.clone() else {
+            return Err(format!("Solid '{solid_name}' does not support cap face transforms."));
+        };
+        if of.len() < 2 {
+            return Err("Loft needs at least two sections.".into());
+        }
+        // Pick whichever end section (`of.first()` or `of.last()`) sits closest to `origin`.
+        let dist_end = |name: &str| -> f64 {
+            let Some(s) = self.spline(name) else { return f64::MAX };
+            let c = s.point_3d(s.centre(), 0.0);
+            let d = [c[0] - origin[0], c[1] - origin[1], c[2] - origin[2]];
+            dot3(d, d)
+        };
+        let target_name = if dist_end(&of[of.len() - 1]) <= dist_end(&of[0]) {
+            of[of.len() - 1].clone()
+        } else {
+            of[0].clone()
+        };
+        let Some(sp) = self.splines.iter_mut().find(|s| s.name == target_name) else {
+            return Err(format!("Section spline '{target_name}' is missing from the sketch."));
+        };
+
+        let pl = sp.plane.unwrap_or(floor_plane);
+        match op {
+            SketchFaceOp::Move { delta } => {
+                if let Some(mut p) = sp.plane {
+                    p.origin = [
+                        round3(p.origin[0] + delta[0]),
+                        round3(p.origin[1] + delta[1]),
+                        round3(p.origin[2] + delta[2]),
+                    ];
+                    sp.plane = Some(p);
+                } else {
+                    for pt in &mut sp.points {
+                        pt[0] = round3(pt[0] + delta[0]);
+                        pt[1] = round3(pt[1] + delta[1]);
+                    }
+                    sp.z = round3(sp.z + delta[2]);
+                    sp.shape = None;
+                }
+            }
+            SketchFaceOp::Rotate { axis, deg } => {
+                let ax = unit_vec3(axis).ok_or_else(|| "Invalid rotation axis.".to_string())?;
+                let rad = deg.to_radians();
+                let align = dot3(ax, pl.normal);
+                if align.abs() >= 0.9995 {
+                    // Pure in-plane rotation (twist) around the cap's normal.
+                    let signed_rad = if align >= 0.0 { rad } else { -rad };
+                    let (s, c) = signed_rad.sin_cos();
+                    let (c2, _) = pl.project_plate(origin);
+                    for pt in &mut sp.points {
+                        let dx = pt[0] - c2[0];
+                        let dy = pt[1] - c2[1];
+                        pt[0] = round3(c2[0] + c * dx - s * dy);
+                        pt[1] = round3(c2[1] + s * dx + c * dy);
+                    }
+                    sp.shape = None;
+                } else {
+                    // 3D tilt out of the current plane: construct a rotated SketchPlane centered
+                    // at `origin` so local 2D coordinates relative to `origin` stay exact.
+                    let pts_local: Vec<[f64; 2]> = sp
+                        .points
+                        .iter()
+                        .map(|&pt| {
+                            let q3 = pl.to_plate(pt, sp.z);
+                            let rel = [q3[0] - origin[0], q3[1] - origin[1], q3[2] - origin[2]];
+                            [round3(dot3(rel, pl.u)), round3(dot3(rel, pl.v))]
+                        })
+                        .collect();
+                    let u_rot = unit_vec3(rodrigues3(pl.u, ax, rad))
+                        .ok_or_else(|| "Degenerate rotated plane U axis.".to_string())?;
+                    let n_rot = unit_vec3(rodrigues3(pl.normal, ax, rad))
+                        .ok_or_else(|| "Degenerate rotated plane normal.".to_string())?;
+                    let v_raw = [
+                        n_rot[1] * u_rot[2] - n_rot[2] * u_rot[1],
+                        n_rot[2] * u_rot[0] - n_rot[0] * u_rot[2],
+                        n_rot[0] * u_rot[1] - n_rot[1] * u_rot[0],
+                    ];
+                    let v_rot = unit_vec3(v_raw)
+                        .ok_or_else(|| "Degenerate rotated plane V axis.".to_string())?;
+                    sp.points = pts_local;
+                    sp.z = 0.0;
+                    sp.shape = None;
+                    sp.plane = Some(SketchPlane {
+                        origin: [round3(origin[0]), round3(origin[1]), round3(origin[2])],
+                        u: u_rot,
+                        v: v_rot,
+                        normal: n_rot,
+                    });
+                }
+            }
+            SketchFaceOp::Scale { factors: [su, sv] } => {
+                let (su, sv) = (su.clamp(0.05, 20.0), sv.clamp(0.05, 20.0));
+                let [fu, fv, fnm] = frame;
+                for pt in &mut sp.points {
+                    let q3 = pl.to_plate(*pt, sp.z);
+                    let rel = [q3[0] - origin[0], q3[1] - origin[1], q3[2] - origin[2]];
+                    let du = dot3(rel, fu) * su;
+                    let dv = dot3(rel, fv) * sv;
+                    let dn = dot3(rel, fnm);
+                    let q3_new = [
+                        origin[0] + fu[0] * du + fv[0] * dv + fnm[0] * dn,
+                        origin[1] + fu[1] * du + fv[1] * dv + fnm[1] * dn,
+                        origin[2] + fu[2] * du + fv[2] * dv + fnm[2] * dn,
+                    ];
+                    let (p2, _) = pl.project_plate(q3_new);
+                    pt[0] = round3(p2[0]);
+                    pt[1] = round3(p2[1]);
+                }
+                sp.shape = None;
+            }
+        }
+
+        let make = self.solids[idx].make.clone();
+        self.check(&make)?;
+        Ok(())
+    }
+}
+
+/// Maximum valid bevel depth (mm) for a circle or 12-point spline ellipse with semi-axes `(rx, ry)`.
+/// True circles keep the standard `40%` of diameter (`0.8 * r`); ellipses are additionally bounded
+/// by the 12-point spline wall's minimum radius of curvature (`~0.81 * b^2 / a`).
+pub fn ellipse_bevel_limit(rx: f64, ry: f64) -> f64 {
+    let (rx, ry) = (rx.abs(), ry.abs());
+    let a = rx.max(ry);
+    let b = rx.min(ry);
+    if a <= 1e-9 || b <= 1e-9 {
+        return 0.0;
+    }
+    let span_cap = b * 2.0 * 0.4;
+    if (a - b) <= 1e-4 * a.max(1.0) {
+        span_cap
+    } else {
+        span_cap.min(0.81 * b * b / a)
+    }
+}
+
+/// Summary of a sole full-cap bevel/chamfer post-op (`m.brep.fillet` or `m.brep.chamfer`
+/// targeting the full top or bottom rim of a sketch extrusion).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CapBevelPostOp {
+    pub is_top: bool,
+    pub size: f64,
+    pub chamfer: bool,
+    pub has_custom_mode: bool,
+}
+
+impl Sketch {
+    /// Whether `solid_name` has preserved post-op statements (such as per-edge fillets/chamfers
+    /// added via `Edit::After`) chained onto its generated solid variable.
+    pub fn has_post_ops(&self, solid_name: &str) -> bool {
+        self.post_ops_for(solid_name).is_some()
+    }
+
+    /// If `edges` (the selector inside `{edges: ...}`) addresses the full top (`Some(true)`) or
+    /// full bottom (`Some(false)`) cap rim of `solid_name`, return that cap side.
+    pub fn cap_side_of_edges_expr(&self, solid_name: &str, edges: &str) -> Option<bool> {
+        let edges = edges.trim();
+        if edges == "{top: true}" {
+            return Some(true);
+        }
+        if edges == "{bottom: true}" {
+            return Some(false);
+        }
+        // Single closed smooth wall (`side(0)` paired with `.top`/`.end` or `.bottom`/`.start`),
+        // with or without trailing `{chain: true}` / `{near: [...]}` options.
+        let solid = self.solids.iter().find(|s| s.name == solid_name)?;
+        let single_wall = match &solid.make {
+            Make::Extrude { of, .. } => self.spline(of).is_some_and(|sp| {
+                sp.closed
+                    && (sp.shape.as_deref().is_some_and(|t| t.starts_with("circle "))
+                        || (sp.smooth && !sp.has_custom_handles()))
+            }),
+            _ => false,
+        };
+        if !single_wall {
+            return None;
+        }
+        let body_var = format!("{solid_name}_body");
+        let edge_args = edges.strip_prefix("m.edge(")?.strip_suffix(')')?;
+        let mut args_it = edge_args.split(',');
+        let a = args_it.next()?.trim();
+        let b = args_it.next()?.trim();
+        let side0 = format!("{body_var}.side(0)");
+        let top_sel = format!("{body_var}.top");
+        let end_sel = format!("{body_var}.end");
+        let bot_sel = format!("{body_var}.bottom");
+        let start_sel = format!("{body_var}.start");
+        let is_pair = |x: &str, y: &str| (a == x && b == y) || (a == y && b == x);
+        if is_pair(&side0, &top_sel) || is_pair(&side0, &end_sel) {
+            Some(true)
+        } else if is_pair(&side0, &bot_sel) || is_pair(&side0, &start_sel) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// If `solid_name`'s preserved post-ops consist solely of a single `m.brep.fillet` or
+    /// `m.brep.chamfer` on its full top or bottom cap rim, return its cap side, size, and style.
+    pub fn sole_cap_bevel_post_op(&self, solid_name: &str) -> Option<CapBevelPostOp> {
+        let (_, body) = self.post_ops_for(solid_name)?;
+        let stmts: Vec<&str> = body.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        if stmts.len() != 1 {
+            return None;
+        }
+        let stmt = stmts[0];
+        let done_prefix = format!("let {solid_name}_done = ");
+        let rhs = stmt.strip_prefix(&done_prefix)?.trim();
+        let (chamfer, args) = if let Some(rest) = rhs.strip_prefix("m.brep.fillet(") {
+            (false, rest.strip_suffix(')')?)
+        } else if let Some(rest) = rhs.strip_prefix("m.brep.chamfer(") {
+            (true, rest.strip_suffix(')')?)
+        } else {
+            return None;
+        };
+        let mut parts = args.splitn(3, ',');
+        let _base = parts.next()?.trim();
+        let size_str = parts.next()?.trim();
+        let opts = parts.next()?.trim();
+        let size = size_str
+            .strip_suffix("mm")
+            .unwrap_or(size_str)
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)?;
+        let has_custom_mode = opts.contains("mode:") || opts.contains("tension:");
+        let inner = opts.strip_prefix('{')?.strip_suffix('}')?.trim();
+        let edges_part = inner.strip_prefix("edges:")?.trim();
+        // Trim any trailing `mode: ...` / `tension: ...` options after the edge selector.
+        let edges = edges_part
+            .split(" mode:")
+            .next()
+            .unwrap_or(edges_part)
+            .split(" tension:")
+            .next()
+            .unwrap_or(edges_part)
+            .trim();
+        let is_top = self.cap_side_of_edges_expr(solid_name, edges)?;
+        Some(CapBevelPostOp { is_top, size, chamfer, has_custom_mode })
+    }
+
+    /// Remove preserved post-op statements belonging to `solid_name`. Returns true if any existed.
+    pub fn drop_post_ops(&mut self, solid_name: &str) -> bool {
+        let before = self.tail.len();
+        self.tail.retain(|entry| {
+            decode_post_ops(entry).is_none_or(|(name, _, _)| name != solid_name)
+        });
+        self.tail.len() != before
+    }
+
+    /// Keep preserved post-op cap face selectors synced when a sketch solid switches between
+    /// straight `m.brep.extrude` (`.top`/`.bottom`) and tapered/twisted `m.brep.loft` (`.end`/`.start`).
+    pub fn sync_post_ops_cap_names(&mut self, solid_name: &str, to_loft: bool) {
+        if to_loft {
+            self.rewrite_post_ops_extrude_to_loft(solid_name);
+        } else {
+            let top_from = format!("{solid_name}_body.end");
+            let top_to = format!("{solid_name}_body.top");
+            let bot_from = format!("{solid_name}_body.start");
+            let bot_to = format!("{solid_name}_body.bottom");
+            for entry in &mut self.tail {
+                let Some((name, base, body)) = decode_post_ops(entry) else { continue };
+                if name != solid_name {
+                    continue;
+                }
+                let base = base.to_string();
+                let rewritten = replace_ident_token(&replace_ident_token(body, &top_from, &top_to), &bot_from, &bot_to);
+                let lines: Vec<String> = rewritten.lines().map(str::to_string).collect();
+                *entry = encode_post_ops(solid_name, &base, &lines);
+            }
+        }
+    }
+
+    fn post_ops_for(&self, solid_name: &str) -> Option<(&str, &str)> {
+        self.tail.iter().find_map(|entry| {
+            let (name, base, body) = decode_post_ops(entry)?;
+            (name == solid_name).then_some((base, body))
+        })
+    }
 
     /// Keep only tail statements that do not directly reference a removed solid variable
-    /// (preserving `m.strokes(...)`, `Flood{...}`, and fills on surviving solids).
+    /// (preserving `m.strokes(...)`, `Flood{...}`, fills, and post-ops on surviving solids).
     pub fn filtered_tail(&self, kept_solids: &[Solid]) -> Vec<String> {
         let removed: Vec<&str> = self
             .solids
@@ -3447,9 +6730,30 @@ fn brace_paren_delta(s: &str) -> i32 {
     d
 }
 
+const POST_OP_PREFIX: &str = "// post-op ";
+
+fn encode_post_ops(solid_name: &str, base_var: &str, steps: &[String]) -> String {
+    let mut s = format!("{POST_OP_PREFIX}{solid_name} {base_var}");
+    for step in steps {
+        s.push('\n');
+        s.push_str(step);
+    }
+    s
+}
+
+fn decode_post_ops(entry: &str) -> Option<(&str, &str, &str)> {
+    let rest = entry.strip_prefix(POST_OP_PREFIX)?;
+    let (header, body) = rest.split_once('\n')?;
+    let (solid_name, base_var) = header.split_once(' ')?;
+    Some((solid_name, base_var, body))
+}
+
 /// True if a preserved statement's first argument directly names a deleted solid's variable
 /// (e.g. `m.fill(extrude1_done, ...)` or `m.support_block(wall1)`).
 fn stmt_targets_removed(stmt: &str, removed: &[&str]) -> bool {
+    if let Some((solid_name, _, _)) = decode_post_ops(stmt) {
+        return removed.iter().any(|name| *name == solid_name);
+    }
     let trimmed = stmt.trim();
     let Some(open) = trimmed.find('(') else { return false };
     let args = trimmed[open + 1..].trim_start();
@@ -3527,7 +6831,7 @@ impl SolidFrame {
                     return None;
                 }
                 let c = sp.centre();
-                let top_pts = transformed(&sp.points, c, *taper, *twist);
+                let top_pts = transformed_xy(&sp.points, c, *taper, *twist);
                 let (min, max) = Self::bounds_of(&sp.points, &top_pts, sp.z, sp.z + height);
                 let (base_span, base_turn) = Self::shape_span_turn(sp);
                 Some(Self {
@@ -3539,13 +6843,13 @@ impl SolidFrame {
                     z_top: sp.z + height,
                     base_span,
                     base_turn,
-                    top_taper: [*taper, *taper],
+                    top_taper: *taper,
                     top_twist: *twist,
                 })
             }
             Make::ExtrudeRegion { z, outer, height, taper, twist, .. } if outer.len() >= 3 => {
                 let c = points_centre(outer);
-                let top_pts = transformed(outer, c, *taper, *twist);
+                let top_pts = transformed_xy(outer, c, *taper, *twist);
                 let (min, max) = Self::bounds_of(outer, &top_pts, *z, *z + height);
                 Some(Self {
                     min,
@@ -3556,7 +6860,7 @@ impl SolidFrame {
                     z_top: *z + height,
                     base_span: Self::points_span(outer),
                     base_turn: 0.0,
-                    top_taper: [*taper, *taper],
+                    top_taper: *taper,
                     top_twist: *twist,
                 })
             }
@@ -3566,7 +6870,7 @@ impl SolidFrame {
                     return None;
                 }
                 let c = sp.centre();
-                let top_pts = transformed(&sp.points, c, *taper, 0.0);
+                let top_pts = transformed_xy(&sp.points, c, *taper, 0.0);
                 let (min, max) = Self::bounds_of(&sp.points, &top_pts, sp.z, sp.z + height);
                 let (base_span, base_turn) = Self::shape_span_turn(sp);
                 Some(Self {
@@ -3578,7 +6882,7 @@ impl SolidFrame {
                     z_top: sp.z + height,
                     base_span,
                     base_turn,
-                    top_taper: [*taper, *taper],
+                    top_taper: *taper,
                     top_twist: 0.0,
                 })
             }
@@ -3937,27 +7241,262 @@ pub fn changes(instance: &str, file: &str, new: bool, renew: bool, sketch: &Sket
         // a sheet never prints: it is to be thickened
         if let Make::Wall { sheet, .. } = s.make {
             out.push(place(PlaceArg::Print(!sheet)));
+        } else if let Make::Loft { wall: Some(w), .. } = s.make {
+            out.push(place(PlaceArg::Print(!w.sheet)));
         }
         // an extrusion's or loft's height/bevels are the script's own: no value kept beside it
-        if let Make::Extrude { of, .. } = &s.make {
-            let is_text = sketch
-                .spline(of)
-                .and_then(|sp| sp.shape.as_deref())
-                .and_then(parse_text_shape)
-                .is_some();
-            let params: &[&str] = if is_text { &["height"] } else { &["height", "top", "bottom"] };
-            for p in params {
-                out.push(Change::Param { instance: instance.into(), name: format!("{}_{p}", s.name), value: None });
-            }
-        } else if matches!(s.make, Make::ExtrudeRegion { .. }) {
+        if matches!(s.make, Make::Extrude { .. } | Make::ExtrudeRegion { .. }) {
             for p in ["height", "top", "bottom"] {
                 out.push(Change::Param { instance: instance.into(), name: format!("{}_{p}", s.name), value: None });
             }
-        } else if matches!(s.make, Make::Loft { .. }) {
+        } else if matches!(s.make, Make::Loft { wall: None, .. }) {
             for p in ["top", "bottom"] {
                 out.push(Change::Param { instance: instance.into(), name: format!("{}_{p}", s.name), value: None });
             }
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spiral_height_parses_optional_8th_token() {
+        let flat = Spline {
+            name: "s1".into(),
+            points: vec![[0.0, 0.0], [10.0, 0.0]],
+            z: 0.0,
+            smooth: true,
+            closed: false,
+            handles: Vec::new(),
+            shape: Some("spiral 0 0 20 5 3 0 0".into()),
+            plane: None,
+            project: None,
+        };
+        assert_eq!(flat.spiral_height(), 0.0);
+
+        let helix = Spline {
+            shape: Some("spiral 0 0 20 20 3 0 0 45.5".into()),
+            ..flat.clone()
+        };
+        assert!((helix.spiral_height() - 45.5).abs() < 1e-9);
+
+        let downward = Spline {
+            shape: Some("spiral 0 0 20 5 2 1 30 -25".into()),
+            ..flat
+        };
+        assert!((downward.spiral_height() + 25.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sweep_along_3d_helical_spiral_rises_in_3d_and_does_not_double_place() {
+        let profile = Spline {
+            name: "p".into(),
+            points: (0..12)
+                .map(|i| {
+                    let a = i as f64 / 12.0 * std::f64::consts::TAU;
+                    [2.0 * a.cos(), 2.0 * a.sin()]
+                })
+                .collect(),
+            z: 0.0,
+            smooth: true,
+            closed: true,
+            handles: Vec::new(),
+            shape: Some("circle 0 0 2 0 0 0 0".into()),
+            plane: None,
+            project: None,
+        };
+        // 2-turn cylindrical helix of radius 15mm, height 40mm starting at z = 5mm.
+        let steps = 32usize;
+        let path_pts: Vec<[f64; 2]> = (0..=steps)
+            .map(|i| {
+                let u = i as f64 / steps as f64;
+                let a = u * 2.0 * std::f64::consts::TAU;
+                [15.0 * a.cos(), 15.0 * a.sin()]
+            })
+            .collect();
+        let path = Spline {
+            name: "h".into(),
+            points: path_pts,
+            z: 5.0,
+            smooth: true,
+            closed: false,
+            handles: Vec::new(),
+            shape: Some("spiral 0 0 15 15 2 0 0 40".into()),
+            plane: None,
+            project: None,
+        };
+        let sketch = Sketch {
+            splines: vec![profile, path],
+            solids: vec![Solid {
+                name: "spring".into(),
+                make: Make::Sweep { profile: "p".into(), path: "h".into(), path_3d: Vec::new() },
+            }],
+            tail: Vec::new(),
+        };
+        let src = sketch.source();
+        // Shape comment preserves the 8th height token across source/parse roundtrip.
+        let parsed = Sketch::parse(&src).expect("3D spiral sweep sketch parses");
+        assert!((parsed.spline("h").unwrap().spiral_height() - 40.0).abs() < 1e-6);
+
+        // Generated m.brep.sweep path starts at raised inner/center top Y = 45mm (5 + 40) and
+        // ends at the outer base Y = 5mm.
+        let sweep_line = src
+            .lines()
+            .find(|l| l.contains("m.brep.sweep("))
+            .expect("sweep builder line present");
+        let top_pos = sweep_line.find("[15mm, 45mm, 0]").expect("start point at top z=45mm");
+        let base_pos = sweep_line.find("[15mm, 5mm, 0]").expect("end point at base z=5mm");
+        assert!(top_pos < base_pos, "inner start (45mm) precedes outer base (5mm): {sweep_line}");
+
+        // Off-axis workplane sweep must NOT wrap m.brep.sweep in a redundant place_on_plane.
+        let mut off_axis = sketch.clone();
+        off_axis.splines[1].plane = Some(SketchPlane {
+            origin: [10.0, 20.0, 30.0],
+            u: [1.0, 0.0, 0.0],
+            v: [0.0, 0.0, 1.0],
+            normal: [0.0, -1.0, 0.0],
+        });
+        let off_src = off_axis.source();
+        assert!(
+            !off_src.contains("m.brep.place(m.brep.sweep("),
+            "off-axis sweep path is already in 3D script coordinates and must not be double-placed"
+        );
+    }
+
+    #[test]
+    fn non_uniform_elliptical_taper_roundtrips_and_converts_to_ellipse_loft() {
+        let circle_pts: Vec<[f64; 2]> = (0..12)
+            .map(|i| {
+                let a = i as f64 / 12.0 * std::f64::consts::TAU;
+                [20.0 * a.cos(), 20.0 * a.sin()]
+            })
+            .collect();
+        let sketch = Sketch {
+            splines: vec![Spline {
+                name: "c1".into(),
+                points: circle_pts,
+                z: 0.0,
+                smooth: true,
+                closed: true,
+                handles: Vec::new(),
+                shape: Some("circle 0 0 20 0 0 0 0".into()),
+                plane: None,
+                project: None,
+            }],
+            solids: vec![Solid {
+                name: "e1".into(),
+                make: Make::Extrude {
+                    of: "c1".into(),
+                    height: 30.0,
+                    top: 0.0,
+                    bottom: 0.0,
+                    top_chamfer: false,
+                    bottom_chamfer: false,
+                    taper: [0.5, 1.2],
+                    twist: 15.0,
+                },
+            }],
+            tail: Vec::new(),
+        };
+        let src = sketch.source();
+        assert!(src.contains("0.5x1.2 15"), "non-uniform taper token formatted with twist: {src}");
+        assert!(src.contains("m.brep.loft(") && !src.contains("Circle{"), "non-uniform circle taper lofts smooth ellipse splines");
+        let parsed = Sketch::parse(&src).expect("non-uniform taper sketch parses cleanly");
+        match &parsed.solids[0].make {
+            Make::Extrude { taper, twist, .. } => {
+                assert!((taper[0] - 0.5).abs() < 1e-6 && (taper[1] - 1.2).abs() < 1e-6, "parsed taper {taper:?}");
+                assert!((twist - 15.0).abs() < 1e-6);
+            }
+            other => panic!("expected Extrude, got {other:?}"),
+        }
+
+        // Convert to Loft produces a true elliptical top spline with semi-axes 10mm x 24mm (rotated 15°).
+        let mut conv = parsed;
+        let top_name = conv.convert_extrude_to_loft("e1").expect("convert elliptical extrude to loft");
+        let top_sp = conv.spline(&top_name).expect("converted top spline");
+        let (sn, cs) = (-15.0f64).to_radians().sin_cos();
+        let (mut max_x, mut max_y) = (0.0f64, 0.0f64);
+        for p in &top_sp.points {
+            let ux = (p[0] * cs - p[1] * sn).abs();
+            let uy = (p[0] * sn + p[1] * cs).abs();
+            max_x = max_x.max(ux);
+            max_y = max_y.max(uy);
+        }
+        assert!((max_x - 10.0).abs() < 0.05 && (max_y - 24.0).abs() < 0.05, "elliptical semi-axes {max_x:.2} x {max_y:.2}");
+    }
+
+    #[test]
+    fn ellipse_bevel_limit_and_cap_post_op_helpers() {
+        // Circle keeps 0.8 * r; elongated ellipse is bounded by 0.81 * b^2 / a.
+        assert!((ellipse_bevel_limit(50.0, 50.0) - 40.0).abs() < 1e-9);
+        let lim = ellipse_bevel_limit(98.45, 43.6);
+        assert!(lim > 15.0 && lim < 15.9, "ellipse limit should sit just inside R_min (~15.88), got {lim}");
+
+        let pts: Vec<[f64; 2]> = (0..12)
+            .map(|i| {
+                let a = i as f64 / 12.0 * std::f64::consts::TAU;
+                [98.45 * a.cos(), 43.6 * a.sin()]
+            })
+            .collect();
+        let mut sk = Sketch {
+            splines: vec![Spline {
+                name: "spline1".into(),
+                points: pts,
+                z: 0.0,
+                smooth: true,
+                closed: true,
+                handles: Vec::new(),
+                shape: Some("circle 0 0 98.45 43.6 0 0 0".into()),
+                plane: None,
+                project: None,
+            }],
+            solids: vec![Solid {
+                name: "extrude1".into(),
+                make: Make::Extrude {
+                    of: "spline1".into(),
+                    height: 120.0,
+                    top: 0.0,
+                    bottom: 0.0,
+                    top_chamfer: false,
+                    bottom_chamfer: false,
+                    taper: [1.0, 1.0],
+                    twist: 0.0,
+                },
+            }],
+            tail: vec![encode_post_ops(
+                "extrude1",
+                "extrude1_done_base",
+                &["let extrude1_done = m.brep.fillet(extrude1_done_base, 12mm, {edges: m.edge(extrude1_body.side(0), extrude1_body.top, {chain: true})})".into()],
+            )],
+        };
+        let src = sk.source();
+        assert!(src.contains("max: 15.6"), "extrude1_top max should use ellipse_bevel_limit:\n{src}");
+
+        let cap = sk.sole_cap_bevel_post_op("extrude1").expect("detects sole cap bevel post-op");
+        assert!(cap.is_top && !cap.chamfer && !cap.has_custom_mode && (cap.size - 12.0).abs() < 1e-9);
+
+        // Switching to loft rewrites `.top` -> `.end` and stays recognized; switching back restores `.top`.
+        sk.sync_post_ops_cap_names("extrude1", true);
+        let cap_loft = sk.sole_cap_bevel_post_op("extrude1").expect("recognized after .top -> .end");
+        assert!(cap_loft.is_top);
+        assert!(sk.source().contains("extrude1_body.end"));
+
+        sk.sync_post_ops_cap_names("extrude1", false);
+        assert!(sk.source().contains("extrude1_body.top"));
+
+        // Custom fillet modes are flagged so procedural preview defers to the exact kernel.
+        sk.tail = vec![encode_post_ops(
+            "extrude1",
+            "extrude1_done_base",
+            &["let extrude1_done = m.brep.fillet(extrude1_done_base, 8mm, {edges: m.edge(extrude1_body.side(0), extrude1_body.bottom) mode: @g2})".into()],
+        )];
+        let cap_g2 = sk.sole_cap_bevel_post_op("extrude1").expect("detects G2 bottom cap bevel");
+        assert!(!cap_g2.is_top && cap_g2.has_custom_mode && (cap_g2.size - 8.0).abs() < 1e-9);
+
+        assert!(sk.drop_post_ops("extrude1"));
+        assert!(!sk.has_post_ops("extrude1"));
+    }
 }

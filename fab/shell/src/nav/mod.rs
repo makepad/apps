@@ -149,13 +149,12 @@ struct Marquee {
     active: bool,
 }
 
-/// The parts a marquee from `m.from` to `m.to` takes in the view `rect`: their boxes on screen
-/// wholly inside it when dragged rightwards, touching it when dragged leftwards (as CAD programs
-/// do). Parts out of the view or partly behind the eye are not taken. O(parts).
+/// The parts a marquee from `m.from` to `m.to` takes in the view `rect`: only parts whose
+/// projected screen-space bounding boxes are completely encompassed by the marquee (regardless of
+/// drag direction). Parts out of the view or partly behind the eye are not taken. O(parts).
 fn marquee_pick(state: &AppState, pane: PaneId, rect: Rect, m: &Marquee) -> Vec<ElementId> {
     let lo = dvec2(m.from.x.min(m.to.x), m.from.y.min(m.to.y));
     let hi = dvec2(m.from.x.max(m.to.x), m.from.y.max(m.to.y));
-    let crossing = m.to.x < m.from.x;
     let proj = ViewProjector::new(*state.view.camera(pane), rect);
     let mut out = Vec::new();
     for p in state.plate.parts.iter().filter(|p| !p.hidden) {
@@ -174,8 +173,7 @@ fn marquee_pick(state: &AppState, pane: PaneId, rect: Rect, m: &Marquee) -> Vec<
         }
         if !seen { continue; }
         let inside = sl.x >= lo.x && sl.y >= lo.y && sh.x <= hi.x && sh.y <= hi.y;
-        let touching = sl.x <= hi.x && sh.x >= lo.x && sl.y <= hi.y && sh.y >= lo.y;
-        if inside || (crossing && touching) {
+        if inside {
             out.push(e);
         }
     }
@@ -357,7 +355,7 @@ impl Default for Navigator {
             pivot: None,
             anim: None,
             auto_persp: false,
-            emulate_numpad: true,
+            emulate_numpad: false,
             marquee: None,
             switched: None,
             held_orbit: Vec::new(),
@@ -521,16 +519,234 @@ impl Navigator {
         self.anim = (!done).then_some(anim);
         self.commit(state, camera, preset);
     }
+}
 
+fn aabb_of_mm_box(
+    min_mm: [f64; 3],
+    max_mm: [f64; 3],
+    pose: Option<&crate::model::state::Pose>,
+) -> Option<Aabb> {
+    if !min_mm.iter().chain(max_mm.iter()).all(|v| v.is_finite())
+        || min_mm[0] > max_mm[0]
+        || min_mm[1] > max_mm[1]
+        || min_mm[2] > max_mm[2]
+    {
+        return None;
+    }
+    let mut out = aabb_empty();
+    for bits in 0..8 {
+        let mut p = vec3(
+            (if bits & 1 == 0 { min_mm[0] } else { max_mm[0] } * 0.001) as f32,
+            (if bits & 2 == 0 { min_mm[1] } else { max_mm[1] } * 0.001) as f32,
+            (if bits & 4 == 0 { min_mm[2] } else { max_mm[2] } * 0.001) as f32,
+        );
+        if let Some(pose) = pose {
+            p = crate::model::state::pose_apply(pose, p);
+        }
+        if p.is_finite() {
+            out = aabb_union_point(&out, p);
+        }
+    }
+    (!aabb_is_empty(&out)).then_some(out)
+}
+
+/// World-space (metres) bounding box of the active selection, preferring the most specific
+/// selected feature first: picked sub-element(s) (face, edge, vertex, feature, body) -> focused /
+/// selected feature in the Parts tree -> selected 2D sketch vertices/curves/regions -> selected
+/// measurement -> selected 3D object(s) (honouring live poses).
+pub fn selected_bounds(state: &AppState) -> Option<Aabb> {
+    // 1. Sub-element picks (selected faces, edges, vertices, features, bodies).
+    if !state.picks.list.is_empty() {
+        let mut b = aabb_empty();
+        let mut push_mm = |p: [f64; 3]| {
+            if p.iter().all(|v| v.is_finite()) {
+                let w = vec3((p[0] * 0.001) as f32, (p[1] * 0.001) as f32, (p[2] * 0.001) as f32);
+                if w.is_finite() {
+                    b = aabb_union_point(&b, w);
+                }
+            }
+        };
+        for pick in state.picks.list.iter() {
+            let mut had_geom = false;
+            if let Some(surface) = &pick.surface {
+                for &pt in &surface.positions {
+                    if let Some(q) = crate::tools::picks::on_plate_for(state, &pick.object, Some(&pick.label), pt) {
+                        push_mm(q);
+                        had_geom = true;
+                    }
+                }
+            }
+            for line in pick.outline.iter() {
+                for &pt in line {
+                    if let Some(q) = crate::tools::picks::on_plate_for(state, &pick.object, Some(&pick.label), pt) {
+                        push_mm(q);
+                        had_geom = true;
+                    }
+                }
+            }
+            if !had_geom {
+                if let Some((b_lo, b_hi)) = pick.bounds {
+                    for bits in 0..8 {
+                        let pt = [
+                            if bits & 1 == 0 { b_lo[0] } else { b_hi[0] },
+                            if bits & 2 == 0 { b_lo[1] } else { b_hi[1] },
+                            if bits & 4 == 0 { b_lo[2] } else { b_hi[2] },
+                        ];
+                        if let Some(q) = crate::tools::picks::on_plate_for(state, &pick.object, Some(&pick.label), pt) {
+                            push_mm(q);
+                            had_geom = true;
+                        }
+                    }
+                }
+            }
+            if !had_geom {
+                if let Some((pt, _)) = pick.at {
+                    if let Some(q) = crate::tools::picks::on_plate_for(state, &pick.object, Some(&pick.label), pt) {
+                        push_mm(q);
+                    }
+                }
+            }
+        }
+        if !aabb_is_empty(&b) {
+            return Some(b);
+        }
+    }
+
+    // 2. Focused or tree-selected feature in the Parts / Features outliner or viewport.
+    if state.scene_state.selection.set.len() <= 1 {
+        let focus_owned: Option<String> = state.params.focus.clone().or_else(|| {
+            let id = state.source.selected.as_deref()?;
+            if let Some(f) = state.source.feature(id) {
+                if !f.object.is_empty() {
+                    return Some(f.object.clone());
+                }
+            }
+            (!state.source.instance.is_empty()).then(|| format!("{}/{id}", state.source.instance))
+        });
+        if let Some(focus) = focus_owned.as_deref() {
+            let sel_el = state.scene_state.selection.set.iter().next().copied();
+            for pp in &state.params.parts {
+                let el = state.plate.parts.iter().find(|p| p.object == pp.object).and_then(|p| p.element);
+                if let (Some(sel), Some(part_el)) = (sel_el, el) {
+                    if part_el != sel {
+                        continue;
+                    }
+                }
+                if let Some(ob) = pp.object_box(focus) {
+                    let pose = el.and_then(|e| state.scene_state.pose(e));
+                    if let Some(b) = aabb_of_mm_box(ob.min, ob.max, pose.as_ref()) {
+                        return Some(b);
+                    }
+                }
+            }
+            if let Some(area) = state.params.areas.iter().find(|a| a.object == focus) {
+                let mut b = aabb_empty();
+                for body in area.shown_bodies(&state.params) {
+                    for pt in body.positions {
+                        if pt.iter().all(|v| v.is_finite()) {
+                            let w = vec3((pt[0] * 0.001) as f32, (pt[1] * 0.001) as f32, (pt[2] * 0.001) as f32);
+                            if w.is_finite() {
+                                b = aabb_union_point(&b, w);
+                            }
+                        }
+                    }
+                }
+                if !aabb_is_empty(&b) {
+                    return Some(b);
+                }
+            }
+        }
+    }
+
+    // 3. Selected 2D sketch vertices, curves, text, or overlapping regions/segments.
+    if let Some(b) = crate::tools::sketch::selected_bounds_world(state) {
+        if !aabb_is_empty(&b) && b.min.is_finite() && b.max.is_finite() {
+            return Some(b);
+        }
+    }
+
+    // 4. Selected measurement.
+    if let Some(m) = state.selected_measure.and_then(|i| state.measurements.get(i)) {
+        let mut b = aabb_empty();
+        for &p in &m.points {
+            if p.is_finite() {
+                b = aabb_union_point(&b, p);
+            }
+        }
+        if let Some(c) = &m.circle {
+            let center = vec3(c.center[0] as f32, c.center[1] as f32, c.center[2] as f32);
+            let r = (c.radius as f32).max(0.0);
+            if center.is_finite() && r.is_finite() {
+                let pad = vec3(r, r, r);
+                b = aabb_union(&b, &Aabb { min: center - pad, max: center + pad });
+            }
+        }
+        if !aabb_is_empty(&b) {
+            return Some(b);
+        }
+    }
+
+    // 5. Selected 3D object(s), honouring live poses.
+    if !state.scene_state.selection.set.is_empty() {
+        let mut b = aabb_empty();
+        for &id in &state.scene_state.selection.set {
+            let el_bounds = state
+                .scene
+                .element(id)
+                .map(|e| e.bounds)
+                .filter(|eb| !aabb_is_empty(eb))
+                .or_else(|| {
+                    let i = state.plate.part_of(id)?;
+                    let p = &state.plate.parts[i];
+                    let min = vec3((p.min_mm[0] * 0.001) as f32, (p.min_mm[1] * 0.001) as f32, (p.min_mm[2] * 0.001) as f32);
+                    let max = vec3((p.max_mm[0] * 0.001) as f32, (p.max_mm[1] * 0.001) as f32, (p.max_mm[2] * 0.001) as f32);
+                    (min.x <= max.x && min.y <= max.y && min.z <= max.z).then_some(Aabb { min, max })
+                });
+            if let Some(eb) = el_bounds {
+                if let Some(pose) = state.scene_state.pose(id) {
+                    for bits in 0..8 {
+                        let c = vec3(
+                            if bits & 1 == 0 { eb.min.x } else { eb.max.x },
+                            if bits & 2 == 0 { eb.min.y } else { eb.max.y },
+                            if bits & 4 == 0 { eb.min.z } else { eb.max.z },
+                        );
+                        let p = crate::model::state::pose_apply(&pose, c);
+                        if p.is_finite() {
+                            b = aabb_union_point(&b, p);
+                        }
+                    }
+                } else {
+                    b = aabb_union(&b, &eb);
+                }
+            }
+        }
+        if !aabb_is_empty(&b) {
+            return Some(b);
+        }
+    }
+
+    None
+}
+
+/// World-space (metres) centre of the active selection, preferring the most specific selected
+/// feature first: picked sub-element(s) (face, edge, vertex, feature) -> focused feature ->
+/// selected sketch curve/vertices -> selected measurement -> selected 3D object(s) (including live poses).
+pub fn selected_orbit_pivot(state: &AppState) -> Option<Vec3f> {
+    selected_bounds(state).map(|b| aabb_center(&b))
+}
+
+impl Navigator {
     /// Turn to the selection's centre (else the plate's) and orbit about it from where the
     /// camera stands: the way back to orbiting a thing after the pivot ended up next to the eye.
     pub fn orbit_around_selection(&mut self, state: &mut AppState) {
-        let b = state.selection_bounds().unwrap_or(state.scene.bounds);
-        if aabb_is_empty(&b) {
+        let centre = selected_orbit_pivot(state).or_else(|| {
+            let b = state.scene.bounds;
+            (!aabb_is_empty(&b)).then(|| aabb_center(&b))
+        });
+        let Some(centre) = centre else {
             return;
-        }
+        };
         let mut to = self.heading(state);
-        let centre = aabb_center(&b);
         if (to.eye - centre).length() < orbit::MIN_DISTANCE * 10.0 {
             return;
         }
@@ -553,14 +769,17 @@ impl Navigator {
         self.begin_drag(drag, *state.view.camera(self.pane));
     }
 
-    /// What an orbit that starts on `press` turns about. On an object the view shows whole, the
-    /// object's centre; on an object the view is zoomed into, or on the plate, the point pressed;
-    /// off both, the selection's centre, else the plate's.
+    /// What an orbit turns about: always the selected object / feature when something is selected;
+    /// otherwise, on an object the view shows whole its centre, on an object zoomed into or the
+    /// plate the point pressed, else the plate's centre / look point.
     fn orbit_pivot(&self, state: &AppState, press: Option<Press>) -> Vec3f {
+        if let Some(p) = selected_orbit_pivot(state) {
+            return p;
+        }
         match press.filter(|p| p.point.is_finite()) {
             Some(press) => press.part.and_then(|e| framed_centre(state, self.pane, self.last_rect, e)).unwrap_or(press.point),
             None => {
-                let b = state.selection_bounds().unwrap_or(state.scene.bounds);
+                let b = state.scene.bounds;
                 if aabb_is_empty(&b) {
                     state.view.camera(self.pane).target
                 } else {
@@ -717,7 +936,8 @@ impl Navigator {
                 // click also selects the part. The Force tool's double-click
                 // opens a load's editor instead.
                 let force = state.force_tool() && state.heatmap_part().is_some();
-                if button == PointerButton::Primary && tap_count >= 2 && !mods.shift && !force {
+                let on_text = crate::tools::sketch::double_click_targets_text(state, input.rect, self.pane, pos, input.hit);
+                if button == PointerButton::Primary && tap_count >= 2 && !mods.shift && !force && !on_text {
                     if let Some(hit) = input.hit {
                         let mut to = *state.view.camera(self.pane);
                         orbit::recenter(&mut to, hit.point);
@@ -751,7 +971,7 @@ impl Navigator {
                 crate::ui::redraw(cx, &[ids!(tool_overlay)]);
                 InputResponse { consumed: true, cursor: Some(MouseCursor::Crosshair), ..Default::default() }
             }
-            ViewportInputKind::PointerMove { delta, buttons, .. } => {
+            ViewportInputKind::PointerMove { delta, buttons, mods, .. } => {
                 let mut initial_delta = None;
                 if self.drag.is_none() {
                     if let Some((kind, travel, press)) = self.pending.as_mut() {
@@ -761,7 +981,8 @@ impl Navigator {
                             return InputResponse::default();
                         }
                         *travel += delta;
-                        if travel.length() < DRAG_THRESHOLD_PT {
+                        let thresh = if crate::tools::picks::active(state) && mods.shift { 8.0 } else { DRAG_THRESHOLD_PT };
+                        if travel.length() < thresh {
                             return InputResponse::default();
                         }
                         let (kind, press) = (*kind, *press);
@@ -830,8 +1051,12 @@ impl Navigator {
                 }
             }
             ViewportInputKind::Scroll { delta, pos, mods, trackpad, began, momentum } => {
-                // The brush takes Shift+scroll (its size) before the camera pans.
-                if crate::tools::paint::owns_scroll(state, &mods) || crate::tools::sculpt::owns_scroll(state, &mods) {
+                // The brush takes Shift+scroll (its size) and edge-loop mode takes scroll (cut count)
+                // before the camera zooms or pans.
+                if crate::tools::paint::owns_scroll(state, &mods)
+                    || crate::tools::sculpt::owns_scroll(state, &mods)
+                    || crate::tools::sketch::owns_scroll(state)
+                {
                     return InputResponse::default();
                 }
                 // Passive OS momentum (e.g. macOS trackpad inertia still draining after a prior
@@ -1009,6 +1234,9 @@ impl Navigator {
                 InputResponse::consumed()
             }
             ViewportInputKind::KeyDown { key, mods, repeat } => {
+                if crate::tools::creation_text_active() {
+                    return InputResponse::default();
+                }
                 self.handle_orbit_key(cx, state, key, mods, repeat)
             }
             ViewportInputKind::KeyUp { key, .. } => {
@@ -1032,8 +1260,22 @@ impl Navigator {
         repeat: bool,
     ) -> InputResponse {
         if repeat {
-            // Held preset keys would fight their own animation.
-            return InputResponse::default();
+            // Held preset or orbit keys would fight their own animation / held-orbit loop;
+            // still consume them so OS repeats do not leak to other handlers.
+            let handled = !mods.logo && !mods.alt && !mods.shift
+                && (self.preset_for_key(key, mods).is_some()
+                    || (!mods.control && self.orbit_step_for_key(key).is_some()));
+            return InputResponse { consumed: handled, ..Default::default() };
+        }
+        // Shift+O: orbit around the selection (else the plate) from where the camera is.
+        if key == KeyCode::KeyO && mods.shift && !mods.logo && !mods.alt && !mods.control {
+            self.orbit_around_selection(state);
+            return InputResponse {
+                consumed: true,
+                redraw: true,
+                wants_frames: true,
+                ..Default::default()
+            };
         }
         if mods.logo || mods.alt || mods.shift {
             return InputResponse::default();
@@ -1057,8 +1299,14 @@ impl Navigator {
             let preset = state.view.pane(self.pane).preset;
             let mut to = self.heading(state);
             self.break_auto_ortho(&mut to, preset);
-            orbit::orbit_trackball(&mut to, dx, dy);
+            if let Some(pivot) = selected_orbit_pivot(state) {
+                orbit::orbit_about(&mut to, pivot, OrbitStyle::Trackball, dx, dy);
+            } else {
+                orbit::orbit_trackball(&mut to, dx, dy);
+            }
+            let held = self.held_orbit.clone();
             self.glide(state, to, ANIM_FAST, None);
+            self.held_orbit = held;
             if !self.held_orbit.iter().any(|(k, _)| *k == key) {
                 self.held_orbit.push((key, (dx, dy)));
             }
@@ -1085,21 +1333,13 @@ impl Navigator {
                     ..Default::default()
                 }
             }
-            // O: orbit around the selection (else the plate) from where the camera is.
-            KeyCode::KeyO => {
-                self.orbit_around_selection(state);
-                InputResponse {
-                    consumed: true,
-                    redraw: true,
-                    wants_frames: true,
-                    ..Default::default()
-                }
-            }
             KeyCode::Period | KeyCode::NumpadDecimal => {
                 let b = state
                     .selection_bounds()
                     .unwrap_or_else(|| state.frame_all_bounds_in(self.pane));
                 self.frame(cx, state, b, true);
+                state.request_parts_reveal();
+                cx.redraw_all();
                 InputResponse {
                     consumed: true,
                     redraw: true,
@@ -1252,6 +1492,9 @@ impl Navigator {
             self.commit(state, cam, preset);
             if done {
                 self.anim = None;
+                if !self.held_orbit.is_empty() {
+                    wants = true;
+                }
             } else {
                 wants = true;
             }
@@ -1261,15 +1504,25 @@ impl Navigator {
             let since = *self.held_since.get_or_insert(time);
             let ramp = ((time - since) / HELD_ORBIT_RAMP).clamp(0.0, 1.0) as f32;
             let ease = ramp * ramp * (3.0 - 2.0 * ramp);
-            let (dx, dy) = self.held_orbit.iter().fold((0.0, 0.0), |(x, y), (_, (dx, dy))| (x + dx.signum(), y + dy.signum()));
-            let rate = orbit_step_points() * HELD_ORBIT_STEPS * ease * dt;
-            let preset = state.view.pane(self.pane).preset;
-            let mut cam = *state.view.camera(self.pane);
-            self.break_auto_ortho(&mut cam, preset);
-            orbit::orbit_trackball(&mut cam, dx * rate, dy * rate);
-            self.commit(state, cam, None);
+            let sign0 = |v: f32| if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 };
+            let (dx, dy) = self
+                .held_orbit
+                .iter()
+                .fold((0.0f32, 0.0f32), |(x, y), (_, (dx, dy))| (x + sign0(*dx), y + sign0(*dy)));
+            if dx != 0.0 || dy != 0.0 {
+                let rate = orbit_step_points() * HELD_ORBIT_STEPS * ease * dt;
+                let preset = state.view.pane(self.pane).preset;
+                let mut cam = *state.view.camera(self.pane);
+                self.break_auto_ortho(&mut cam, preset);
+                if let Some(pivot) = selected_orbit_pivot(state) {
+                    orbit::orbit_about(&mut cam, pivot, OrbitStyle::Trackball, dx * rate, dy * rate);
+                } else {
+                    orbit::orbit_trackball(&mut cam, dx * rate, dy * rate);
+                }
+                self.commit(state, cam, None);
+                redraw = true;
+            }
             wants = true;
-            redraw = true;
         } else if let Some((drag, vel)) = self.inertia {
             let step = vel * dt as f64;
             let style = state.view.orbit_style;
@@ -1376,6 +1629,12 @@ impl NavController for Navigator {
         let preset = state.view.pane(self.pane).preset;
         let mut to = self.heading(state);
         to.frame_bounds(&bounds, aspect);
+        // Keep clip planes wide enough for the whole scene so framing a small feature on a large
+        // object never slices away the surrounding geometry in orthographic or perspective views.
+        let clip = aabb_union(&bounds, &state.scene.bounds);
+        if !aabb_is_empty(&clip) {
+            to.fit_clip_planes(&clip, aspect);
+        }
         self.glide(
             state,
             to,
@@ -1464,7 +1723,11 @@ impl NavController for Navigator {
         let preset = state.view.pane(self.pane).preset;
         let mut cam = *state.view.camera(self.pane);
         self.break_auto_ortho(&mut cam, preset);
-        self.apply_orbit(&mut cam, style, dx, dy);
+        if let Some(pivot) = selected_orbit_pivot(state) {
+            orbit::orbit_about(&mut cam, pivot, style, dx, dy);
+        } else {
+            self.apply_orbit(&mut cam, style, dx, dy);
+        }
         self.commit(state, cam, None);
     }
 

@@ -120,7 +120,7 @@ pub fn check_line(c: &MechCheckView) -> String {
     }
 }
 
-const CHECK_TIP: &str = "Checks each joint as designed: the closest the parts come, the layers where a bead could tack them together, and how far it turns before they touch. The view marks what it finds; the sim then uses the measured range.";
+pub(crate) const CHECK_TIP: &str = "Checks each joint as designed: the closest the parts come, the layers where a bead could tack them together, and how far it turns before they touch. The view marks what it finds; the sim then uses the measured range.";
 
 /// A force or a torque as the panel reads it: its size, to two figures past the point at most.
 fn reading(v: f64) -> String {

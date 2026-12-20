@@ -2176,3 +2176,41 @@ fn script_constrained_sketch_under_constrained_and_redundant() {
     let errors = eval(&strict).err().expect("freedom left is an error when asked");
     assert!(errors[0].message.contains("sketch 'loose' is under-constrained, 1 degree of freedom left: point b, point c can still move"), "{errors:?}");
 }
+
+#[test]
+fn brep_fillet_modes_and_tension_lower_cleanly() {
+    use makepad_csg_graph::FilletMode;
+    let src = "use mod.model.*
+use mod.fab.*
+let m = mod.model
+let b = m.brep.box({size: [20mm 20mm 20mm]})
+let r_round = m.brep.fillet(b, 2mm, {edges: {top: true}})
+let r_chord = m.brep.fillet(b, 2mm, {edges: {top: true} mode: @chordal})
+let r_g2 = m.brep.fillet(b, 2mm, {edges: {top: true} mode: @g2 tension: 0.75})
+let r_g3 = m.brep.fillet(b, 2mm, {edges: {top: true} mode: @g3 tension: 0.25})
+place(r_g2)
+";
+    let p = eval(src).unwrap_or_else(|e| panic!("{e:?}"));
+    let mode_of = |name: &str| {
+        let s = p.solid(name).unwrap();
+        let steps = csg_graph::eval::brep_steps(&p.graph, s.node);
+        steps
+            .iter()
+            .find_map(|st| match &st.op {
+                BrepOp::Fillet { mode, tension, .. } => Some((*mode, *tension)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected BrepOp::Fillet for {name}"))
+    };
+    assert_eq!(mode_of("r_round"), (FilletMode::Round, None));
+    assert_eq!(mode_of("r_chord"), (FilletMode::Chordal, None));
+    assert_eq!(mode_of("r_g2"), (FilletMode::G2, Some(0.75)));
+    assert_eq!(mode_of("r_g3"), (FilletMode::G3, Some(0.25)));
+
+    let bad = "use mod.model.*
+let m = mod.model
+let b = m.brep.box({size: [20mm 20mm 20mm]})
+let r = m.brep.fillet(b, 2mm, {edges: {top: true} mode: @g2 tension: 1.5})
+";
+    assert!(eval(bad).is_err(), "tension outside 0.05..=0.95 must be rejected");
+}

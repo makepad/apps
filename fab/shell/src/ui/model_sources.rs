@@ -83,7 +83,7 @@ pub struct FabModelSources {
 }
 
 /// What the settings page says under a source's switch.
-fn note(sources: &ModelSources, source: ModelSource) -> String {
+pub(crate) fn note(sources: &ModelSources, source: ModelSource) -> String {
     let used = sources.last_used(source).map_or(String::new(), |at| format!(" Last used {}.", date(at)));
     match source {
         ModelSource::KicadLocal => format!("Reads the 3D models of KiCad's library from its folder; no network.{used}"),

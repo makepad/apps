@@ -9,9 +9,11 @@ mod force;
 mod grow_live;
 mod calibrate;
 mod chat;
+mod chat_dock;
 mod clipboard;
 mod merge;
 mod project;
+mod sketch_slice;
 mod closed_box;
 mod device_assembly;
 mod motion_link;
@@ -40,6 +42,8 @@ mod mech_check;
 mod mech_flex;
 mod mech_loose;
 mod mechanics;
+mod pose;
+mod post_op;
 mod model_host;
 mod ghost;
 mod sdf_live;
@@ -96,7 +100,7 @@ use fab::workspaces::{ListOp, WorkspaceId, Workspaces};
 use fab_elec_view::flow::FlowStage;
 use fab::ui::review_strip::{ReviewAction, ReviewNext};
 use makepad_ai_services::wire::{ServiceManifest, TaskAction, TaskCard, ToolResult};
-use makepad_app_shell::chat::{self as shell_chat, ChatCaller, ChatDock, ChatHost};
+use crate::chat_dock::{self as shell_chat, ChatCaller, ChatDock, ChatHost};
 use makepad_model::json::{self, Value};
 use model_host::{HostAction, ModelHost, Status};
 use undo_order::{Target, Tops, UndoOrder};
@@ -186,20 +190,8 @@ script_mod! {
                     spacing: 0
                     margin: 0
                     padding: 0
-                    // The one chat (F10 or Cmd+K shows and hides it) docks
-                    // to the right of the shell.
-                    chat_split := Splitter{width: Fill height: Fill axis: SplitterAxis.Horizontal align: SplitterAlign.FromB(380) size: 6
-                        // Folded here, not from code: a live patch re-applies this template.
-                        collapse: SplitterCollapse.B
-                        fold: SplitterCollapse.B
-                        a: View{width: Fill height: Fill
-                            shell := FabShell{}
-                        }
-                        // its own list: the chat redraws itself as it changes
-                        b: View{width: Fill height: Fill new_batch: true
-                            ai_chat := AiChatPanel{width: Fill height: Fill}
-                        }
-                    }
+                    // The AI assistant is a first-class dock editor (`Editor::Ai`) inside FabShell.
+                    shell := FabShell{}
                     // what comes and goes: notices, hints, the slice, the jobs, the plate's counts
                     status_bar := mod.widgets.FabStatusBar{}
                     // Offscreen review passes for fab.render (1x1, invisible).
@@ -331,6 +323,164 @@ impl TurnLayout {
     }
 }
 
+/// Cap face of a freshly extruded solid to auto-select once its build lands, enabling seamless
+/// `inset -> extrude -> inset` workflows.
+#[derive(Clone, Debug)]
+pub(crate) struct CapSelectTarget {
+    /// `(instance, object_name)` resolved via `clipboard::resolve_part_ids`.
+    pub(crate) object: (String, String),
+    /// Interior point on the cap face in plate coordinates (mm), or direct local model
+    /// coordinates when `in_model_space` is true.
+    pub(crate) point: [f64; 3],
+    /// Expected outward cap normal in the same frame as `point` (unit vector).
+    pub(crate) normal: [f64; 3],
+    /// When true, `point` and `normal` are already in the solid's local model frame (invariant to
+    /// drop/arrange placement for standalone `SketchMake` extrusions).
+    pub(crate) in_model_space: bool,
+}
+
+fn closed_spline_poly_2d(sp: &fab_model::sketch::Spline) -> Vec<[f64; 2]> {
+    let mut pts = fab::tools::sketch::curve_with_handles(&sp.points, &sp.handles, sp.smooth, true, 12);
+    if pts.len() > 1 {
+        let first = pts[0];
+        let last = *pts.last().unwrap();
+        if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-6 {
+            pts.pop();
+        }
+    }
+    pts
+}
+
+pub(crate) fn surface_extrude_cap_targets(
+    c: &fab_model::program::Compiled,
+    splines: &[(String, String)],
+    height: f64,
+    object: (String, String),
+) -> Vec<CapSelectTarget> {
+    if !height.is_finite() || height.abs() < 0.1 {
+        return Vec::new();
+    }
+    let mut unique: Vec<(String, String)> = Vec::with_capacity(splines.len());
+    for pair in splines {
+        if !unique.contains(pair) {
+            unique.push(pair.clone());
+        }
+    }
+    let mut loaded: Vec<fab_model::sketch::Spline> = Vec::with_capacity(unique.len());
+    for (inst, sp_name) in &unique {
+        let Some((_, sk, _)) = plate_edit::sketch_of(c, inst) else { continue };
+        let Some(sp) = sk.spline(sp_name).cloned() else { continue };
+        if sp.closed && sp.points.len() >= 3 {
+            loaded.push(sp);
+        }
+    }
+    if loaded.is_empty() {
+        return Vec::new();
+    }
+    let grouped = fab_model::sketch::group_coplanar_regions(&loaded);
+    let mut out = Vec::with_capacity(grouped.len());
+    for (outer_idx, hole_indices) in grouped {
+        let outer_sp = &loaded[outer_idx];
+        let outer_poly = closed_spline_poly_2d(outer_sp);
+        let hole_polys: Vec<Vec<[f64; 2]>> = hole_indices
+            .iter()
+            .map(|&hi| closed_spline_poly_2d(&loaded[hi]))
+            .collect();
+        let anchor_2d = fab::tools::sketch_regions::interior_anchor(&outer_poly, &hole_polys);
+        let point = outer_sp.point_3d(anchor_2d, height);
+        // For both upward union bosses (`height > 0`) and downward subtract pockets (`height < 0`),
+        // the exposed cap/floor face faces `+plane.normal`.
+        let normal = outer_sp.plane.map_or([0.0, 0.0, 1.0], |pl| pl.normal);
+        out.push(CapSelectTarget {
+            object: object.clone(),
+            point,
+            normal,
+            in_model_space: false,
+        });
+    }
+    out
+}
+
+pub(crate) fn sketch_make_cap_targets(
+    c: &fab_model::program::Compiled,
+    action: &PartAction,
+    created: &[(String, String)],
+) -> Vec<CapSelectTarget> {
+    let mut makes: Vec<(&str, &fab::api::SketchMake)> = Vec::new();
+    match action {
+        PartAction::SketchMake { instance, make } => makes.push((instance.as_str(), make)),
+        PartAction::SketchMakeMany { instance, makes: ms } => {
+            for m in ms {
+                makes.push((instance.as_str(), m));
+            }
+        }
+        PartAction::SketchMakeBatch { batches } => {
+            let mut grouped: Vec<(&str, Vec<&fab::api::SketchMake>)> = Vec::new();
+            for (instance, ms) in batches {
+                if ms.is_empty() {
+                    continue;
+                }
+                if let Some((_, list)) = grouped.iter_mut().find(|(i, _)| *i == instance.as_str()) {
+                    list.extend(ms.iter());
+                } else {
+                    grouped.push((instance.as_str(), ms.iter().collect()));
+                }
+            }
+            for (inst, ms) in grouped {
+                for m in ms {
+                    makes.push((inst, m));
+                }
+            }
+        }
+        _ => return Vec::new(),
+    }
+    if makes.len() != created.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for ((inst, make), obj) in makes.into_iter().zip(created.iter()) {
+        match make {
+            fab::api::SketchMake::Extrude { of, height, .. } if height.is_finite() && height.abs() >= 0.1 => {
+                let Some((_, sk, _)) = plate_edit::sketch_of(c, inst) else { continue };
+                let Some(sp) = sk.spline(of) else { continue };
+                if !sp.closed || sp.points.len() < 3 {
+                    continue;
+                }
+                let outer_poly = closed_spline_poly_2d(sp);
+                let anchor_2d = fab::tools::sketch_regions::interior_anchor(&outer_poly, &[]);
+                let pt_plate = sp.point_3d(anchor_2d, *height);
+                let n_base = sp.plane.map_or([0.0, 0.0, 1.0], |pl| pl.normal);
+                let n_plate = if *height >= 0.0 {
+                    n_base
+                } else {
+                    [-n_base[0], -n_base[1], -n_base[2]]
+                };
+                out.push(CapSelectTarget {
+                    object: obj.clone(),
+                    point: [pt_plate[0], pt_plate[2], -pt_plate[1]],
+                    normal: [n_plate[0], n_plate[2], -n_plate[1]],
+                    in_model_space: true,
+                });
+            }
+            fab::api::SketchMake::ExtrudeRegion { z, outer, holes, height, .. }
+                if height.is_finite() && height.abs() >= 0.1 && outer.len() >= 3 =>
+            {
+                let anchor_2d = fab::tools::sketch_regions::interior_anchor(outer, holes);
+                let pt_plate = [anchor_2d[0], anchor_2d[1], *z + *height];
+                let n_plate = [0.0, 0.0, if *height >= 0.0 { 1.0 } else { -1.0 }];
+                out.push(CapSelectTarget {
+                    object: obj.clone(),
+                    point: [pt_plate[0], pt_plate[2], -pt_plate[1]],
+                    normal: [n_plate[0], n_plate[2], -n_plate[1]],
+                    in_model_space: true,
+                });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 #[derive(Script, ScriptHook)]
 pub struct App {
     #[live]
@@ -363,14 +513,29 @@ pub struct App {
     /// Set when a text widget answered `Event::TextCopy` or `Event::TextCut` just before `KeyDown`.
     #[rust]
     text_clipboard_handled: bool,
-    /// Pending post-paste selection waiting for its `host.edit` job (`(job_id, splines, objects)`).
+    /// Pending post-edit selection waiting for its `host.edit` job (`(job_id, label, splines, objects)`).
     #[rust]
-    paste_job: Option<(u64, Vec<(String, String)>, Vec<(String, String)>)>,
+    paste_job: Option<(u64, &'static str, Vec<(String, String)>, Vec<(String, String)>)>,
+    /// Pending post-duplicate selection waiting for its `host.edit` job (`(job_id, prior_objects)`).
+    #[rust]
+    select_added_job: Option<(u64, std::collections::HashSet<String>)>,
     /// Newly pasted 3D part IDs waiting for the next `ShellAction::SceneUpdated` (`(part_ids, keep_sketch)`).
     #[rust]
     select_parts_after: Option<(Vec<String>, bool)>,
+    /// Pending post-extrude cap face selection waiting for its `host.edit` job.
+    #[rust]
+    cap_select_job: Option<(u64, Vec<CapSelectTarget>)>,
+    /// Resolved cap face targets waiting for the next `ShellAction::SceneUpdated`.
+    #[rust]
+    cap_select_after: Option<Vec<(String, [f64; 3], [f64; 3], bool)>>,
+    /// Worker pick call ID for automatic post-extrude cap face selection.
+    #[rust]
+    cap_select_pick_id: Option<u64>,
     #[rust]
     calibration_job: Option<u64>,
+    /// Active floating AI object-edit turn `(receipt, started)`.
+    #[rust]
+    ai_object_edit: Option<(u64, bool)>,
     /// The model worker (started on the first event).
     #[rust]
     host: Option<ModelHost>,
@@ -420,11 +585,17 @@ pub struct App {
     /// The document and layout histories and temporary layout the chat's turn buttons reflect.
     #[rust]
     turn_shown: Option<(Tops, Tops, u64, u64, Option<WorkspaceId>, u64)>,
-    /// The model worker meshes the field parts too (the view shows meshes: Mesh shading).
+    /// The model worker meshes the field parts too (the view shows meshes: Mesh shading or Analysis overlay).
     #[rust]
     meshing_fields: bool,
+    /// Last surface printability heatmap overlay pushed to `self.host`.
+    #[rust]
+    shown_overlay: fab_printability::SurfaceOverlay,
     #[rust]
     modelling: Option<fab::api::Modelling>,
+    /// Last `auto_arrange` state pushed to `self.host` (`false` in Design mode, `true` in Print).
+    #[rust]
+    auto_arrange: Option<bool>,
     #[rust]
     chat: ChatDock,
     /// The headset's microphone into the chat (`voice`).
@@ -496,6 +667,12 @@ pub struct App {
     /// The Mechanics workspace's live sim.
     #[rust]
     mech: mechanics::MechSim,
+    /// Mechanical Forward & Inverse Kinematics controller (`Tool::Pose`).
+    #[rust]
+    pose: pose::PoseController,
+    /// Post-operation `Tab` numeric adjustment controller.
+    #[rust]
+    post_op: post_op::PostOpController,
     /// Mechanics' closed box: a board's case closed, running its board.
     #[rust]
     closed_box: closed_box::ClosedBox,
@@ -682,7 +859,7 @@ pub struct App {
     round: Option<round::RoundCmd>,
     /// The outstanding worker plan request and its operation.
     #[rust]
-    round_ask: Option<(u64, fab_ai::round::Op)>,
+    round_ask: Option<round::RoundAsk>,
     /// A Modify operation waiting for the user's next edge/face click to launch its 3D handle.
     #[rust]
     pending_modify: Option<fab_ai::round::Op>,
@@ -692,6 +869,9 @@ pub struct App {
     /// What the command's last commit says once its plate shows: where it was held, and why.
     #[rust]
     round_said: Option<String>,
+    /// Why the command's last commit failed (`round_done` -> `host_done`).
+    #[rust]
+    round_fail: Option<String>,
     #[rust]
     round_rev: u64,
     /// The job of a typed commit refused for a lost selector: its strip line goes with the draft.
@@ -705,6 +885,19 @@ pub struct App {
     /// preview on screen across deselection until the committed plate arrives.
     #[rust]
     sketch_job: Option<u64>,
+    /// Label of the active sketch bevel/chamfer commit (`"Top bevel"`, `"Bottom chamfer"`, etc.)
+    /// so capped or refused bevels report cleanly in the plate notice bar instead of silently
+    /// resetting back to 0.
+    #[rust]
+    sketch_bevel_label: Option<(u64, String)>,
+    /// Optimistic spline edits waiting on their `SketchSet` worker job so 2D splines and Bezier
+    /// handles never snap back to pre-drag positions between mouse release and `HostAction::Done`.
+    #[rust]
+    sketch_pending: Vec<(u64, String, Vec<fab::api::SketchSpline>)>,
+    /// True once optimistic sketch edits were applied to `state.plate.sketches` so a failed or
+    /// cancelled job knows to restore `state.plate` from committed `self.plate`.
+    #[rust]
+    sketch_restorable: bool,
     /// The colour or brush edit on the worker: its refusal appears in the plate view.
     paint_job: Option<u64>,
     /// The pitch switch whose replay is out on the GPU route (planned by the model's host, run
@@ -814,9 +1007,11 @@ pub struct App {
     /// The selection a ghost last showed under: changing it ends the ghost.
     #[rust]
     ghost_selection: Vec<String>,
-    /// The committed plate's notice, and whether a preview replaced it.
+    /// The committed plate's notice, whether it is an error, and whether a preview replaced it.
     #[rust]
     committed_notice: String,
+    #[rust]
+    committed_notice_error: bool,
     #[rust]
     notice_is_preview: bool,
     /// The chord exact parts are shown at (mm).
@@ -875,6 +1070,12 @@ impl App {
         if self.mode_after(action) == Some(PlateMode::Mechanics) && self.state.tool != Tool::Select {
             // Mechanics gives empty-space presses to navigation when the mode changes.
             self.dispatch(cx, &ShellAction::SetTool(Tool::Select));
+        }
+
+        if matches!(action, ShellAction::SetSection(_)) {
+            if let Some(hint @ fab::tools::post_op::GestureHint::Section { .. }) = fab::tools::post_op::take_gesture() {
+                self.stage_post_op_from_hint(0, hint, None);
+            }
         }
         match action {
             ShellAction::MeasureFit { a, b, turn } => {
@@ -943,6 +1144,24 @@ impl App {
             let dialog = FileDialog::new().set_title("Load a matcap image".into()).set_id(live_id!(fab_load_matcap))
                 .add_filter("Matcap images".into(), fab::matcap::MATCAP_EXTENSIONS.iter().map(|e| e.to_string()).collect());
             cx.open_select_file_dialog(dialog);
+            return true;
+        }
+        if let ShellAction::LoadEnvironmentExrDialog = action {
+            let dialog = FileDialog::new().set_title("Load OpenEXR HDRI environment".into()).set_id(live_id!(fab_load_hdri_exr))
+                .add_filter("OpenEXR HDRI".into(), vec!["exr".into()]);
+            cx.open_select_file_dialog(dialog);
+            return true;
+        }
+        if let ShellAction::ExportRenderExrDialog = action {
+            let dialog = FileDialog::new().set_title("Export HDR OpenEXR (+ AOVs)".into()).set_id(live_id!(fab_export_exr))
+                .add_filter("OpenEXR".into(), vec!["exr".into()]);
+            cx.open_save_file_dialog(dialog);
+            return true;
+        }
+        if let ShellAction::ExportRenderPngDialog = action {
+            let dialog = FileDialog::new().set_title("Export Product Shot PNG".into()).set_id(live_id!(fab_export_png))
+                .add_filter("PNG image".into(), vec!["png".into()]);
+            cx.open_save_file_dialog(dialog);
             return true;
         }
         if let ShellAction::ImportFile(path) = action {
@@ -1029,6 +1248,9 @@ impl App {
         let old_modeling = self.state.modeling();
         let old_overlay = self.state.print.overlay;
         let core_changed = self.state.apply_core(action);
+        if self.state.tool == Tool::Pose && self.state.print_mode() {
+            self.state.tool = Tool::Select;
+        }
         self.sync_modeling_plate_state(cx, old_modeling);
         if self.state.print.overlay != old_overlay {
             if let Some(host) = &mut self.host { host.overlay(self.state.print.overlay); }
@@ -1044,6 +1266,7 @@ impl App {
         }
         changed |= core_changed;
         if let ShellAction::SceneUpdated { scene, .. } = action {
+            self.pose.sync(self.plate.as_ref(), &mut self.state);
             let ready = self.step_view.committed_gen == Some(self.step_view.gen) && self.step_view.scene.as_ref().is_some_and(|s| Arc::ptr_eq(scene, s)) && !self.previewing;
             self.state.steps.installed = ready.then_some(self.state.scene_revision);
             if self.step_view.target.is_some() || self.step_view.leaving.take().is_some() {
@@ -1061,6 +1284,7 @@ impl App {
                         fab::tools::sketch::edit(cx, |d| {
                             d.selected.clear();
                             d.fills.clear();
+                            d.inset_extrude_focus = false;
                             d.picked = None;
                             d.picked_points.clear();
                             d.change = None;
@@ -1070,6 +1294,9 @@ impl App {
                         });
                     }
                 }
+            }
+            if let Some(caps) = self.cap_select_after.take() {
+                self.request_cap_face_selection(caps);
             }
         }
         if self.state.model_sources.bits() != sources_before {
@@ -1083,8 +1310,8 @@ impl App {
             };
         }
         // The electronics host starts with its editors, whichever action put them on screen (a
-        // workspace choice or a demo), or with Mechanics' closed box.
-        if self.state.ui.shows(Family::Electronics) || closed_box::ClosedBox::showing(&self.state) {
+        // workspace choice or a demo), with Mechanics' closed box, or with Product mode.
+        if self.state.ui.shows(Family::Electronics) || closed_box::ClosedBox::showing(&self.state) || self.state.ui.in_mode(PlateMode::Product) {
             self.start_elec(cx);
         }
         changed |= tools::apply(cx, &mut self.state, action);
@@ -1100,6 +1327,77 @@ impl App {
                 }
             }
             ShellAction::Quit => self.quit(cx),
+            ShellAction::AiEditSelected { objects, prompt } => {
+                let prompt = prompt.trim();
+                if !prompt.is_empty() && !objects.is_empty() {
+                    let mut all_sketches = true;
+                    let described: Vec<String> = objects
+                        .iter()
+                        .map(|obj| {
+                            if let Some(part) = self.state.plate.parts.iter().find(|p| p.object == *obj) {
+                                all_sketches = false;
+                                let name = part.name.trim();
+                                if !name.is_empty() && name != obj {
+                                    return format!("`{obj}` ({name})");
+                                }
+                                return format!("`{obj}`");
+                            }
+                            if let Some(sk) = self.state.plate.sketches.iter().find(|s| format!("{}/{}", s.instance, s.name) == *obj) {
+                                return format!("`{}` (in sketch `{}`)", sk.name, sk.instance);
+                            }
+                            all_sketches = false;
+                            format!("`{obj}`")
+                        })
+                        .collect();
+                    let picks_note = if self.picks.is_empty() {
+                        String::new()
+                    } else {
+                        let list: Vec<String> = self
+                            .picks
+                            .iter()
+                            .filter(|p| objects.iter().any(|o| o == &p.object))
+                            .map(|p| format!("{} {}", p.kind.name(), p.label))
+                            .collect();
+                        if list.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (active picks: {})", list.join(", "))
+                        }
+                    };
+                    let (singular, plural) = if all_sketches {
+                        ("sketch", "sketches")
+                    } else {
+                        ("object", "objects")
+                    };
+                    let words = if described.len() == 1 {
+                        format!("Update the selected {singular} {}{picks_note}: {prompt}", described[0])
+                    } else {
+                        format!("Update the selected {plural} {}{picks_note}: {prompt}", described.join(", "))
+                    };
+                    let receipt = self.chat.outbox().say_tracked_quiet(words);
+                    self.ai_object_edit = Some((receipt, false));
+                    self.state.ui.ai_object_busy = true;
+                    self.state.ui.ai_object_targets = objects.clone();
+                    fab::ui::redraw(cx, &[ids!(ai_prompt), ids!(tab_viewport)]);
+                    cx.new_next_frame();
+                    changed = true;
+                }
+            }
+            ShellAction::NewProject(kind) => {
+                self.new_project(cx, *kind);
+                changed = true;
+            }
+            ShellAction::StartAiProject(prompt) => {
+                let prompt = prompt.trim();
+                if !prompt.is_empty() {
+                    let _ = shell_chat::retarget(self, cx);
+                    self.chat.outbox().say(prompt.to_string());
+                    cx.action(ShellAction::ShowAi(true));
+                    self.ui.redraw(cx);
+                    cx.new_next_frame();
+                    changed = true;
+                }
+            }
             ShellAction::SetTool(t) if *t != Tool::Select => {
                 if self.pending_modify.take().is_some() {
                     fab::tools::session::with(|s| s.hint = String::new());
@@ -1118,10 +1416,13 @@ impl App {
     }
 
     /// The standing plate notice for `ev`: bed/nozzle/below-plate blocking issues are only shown
-    /// in Print/Plate view (`!state.modeling()`); Design view models free of the printer plate.
-    fn committed_notice_for(&self, ev: &fab_model::eval::Evaluated) -> String {
+    /// in Print/Plate view (`state.print_mode()`); Design and Product model/present free of the plate.
+    /// Returns `(message, is_error)` where `is_error` is true when a model solid failed validation
+    /// or is not closed.
+    fn committed_notice_for(&self, ev: &fab_model::eval::Evaluated) -> (String, bool) {
         let mut problems = Vec::new();
-        if !self.state.modeling() {
+        let mut is_error = false;
+        if self.state.print_mode() {
             let blocking = ev.blocking_issues();
             if blocking > 0 {
                 problems.push(format!("{blocking} part(s) off the printable volume or a nozzle's reach"));
@@ -1133,10 +1434,76 @@ impl App {
                 }
             }
         }
-        if let Some(w) = ev.warnings.first() {
-            problems.push(w.to_string());
+        if !ev.warnings.is_empty() {
+            // Prioritize hard modeling failures (open/non-closed solids or kernel errors).
+            let severe = |w: &String| w.contains("is not closed") || w.contains("failed") || w.contains("error");
+            let primary = ev.warnings.iter().find(|w| severe(w)).unwrap_or(&ev.warnings[0]);
+            if severe(primary) {
+                is_error = true;
+            }
+            if ev.warnings.len() == 1 {
+                problems.push(primary.to_string());
+            } else {
+                problems.push(format!("{primary} (+{} more)", ev.warnings.len() - 1));
+            }
         }
-        problems.join(" · ")
+        (problems.join(" · "), is_error)
+    }
+
+    fn request_cap_face_selection(&mut self, caps: Vec<(String, [f64; 3], [f64; 3], bool)>) {
+        let Some(host) = &mut self.host else { return };
+        let mut items = Vec::with_capacity(caps.len());
+        for (object, pt, norm, in_model_space) in caps {
+            let Some(part) = self.state.plate.parts.iter().find(|p| p.object == object) else {
+                continue;
+            };
+            let (at_m, norm_m) = if in_model_space {
+                (pt, norm)
+            } else {
+                let p_m = fab_model::params::xf_point(&part.model_from_printer, pt);
+                let n_m = fab_model::params::xf_dir(&part.model_from_printer, norm);
+                let l = (n_m[0] * n_m[0] + n_m[1] * n_m[1] + n_m[2] * n_m[2]).sqrt();
+                let n_unit = if l > 1e-9 { [n_m[0] / l, n_m[1] / l, n_m[2] / l] } else { norm };
+                (p_m, n_unit)
+            };
+            items.push(json::obj(vec![
+                ("solid", json::s(&object)),
+                ("kind", json::s("face")),
+                (
+                    "at",
+                    json::Value::Arr(vec![
+                        json::Value::F64(at_m[0]),
+                        json::Value::F64(at_m[1]),
+                        json::Value::F64(at_m[2]),
+                    ]),
+                ),
+                (
+                    "normal",
+                    json::Value::Arr(vec![
+                        json::Value::F64(norm_m[0]),
+                        json::Value::F64(norm_m[1]),
+                        json::Value::F64(norm_m[2]),
+                    ]),
+                ),
+                ("max_off", json::Value::F64(1.0)),
+            ]));
+        }
+        if items.is_empty() {
+            return;
+        }
+        let id = host.view_pick(fab_ai::picks::ViewPick::Select(json::obj(vec![
+            ("set", json::Value::Arr(items)),
+            ("best_effort", json::Value::Bool(true)),
+        ])));
+        self.cap_select_pick_id = Some(id);
+    }
+
+    fn apply_committed_notice(&mut self) {
+        if self.committed_notice_error {
+            self.state.ui.notices.stand_error(NoticeView::Plate, self.committed_notice.clone());
+        } else {
+            self.state.ui.notices.stand(NoticeView::Plate, self.committed_notice.clone());
+        }
     }
 
     /// Sync Design vs Print plate-blocking display state (red tint and standing warning notice)
@@ -1146,11 +1513,39 @@ impl App {
         if now_modeling == was_modeling {
             return;
         }
+        // Leave tools that belong exclusively to the workflow being exited.
+        if now_modeling {
+            if matches!(self.state.tool, Tool::SettingsHere | Tool::NoTrees) {
+                self.state.tool = Tool::Select;
+            }
+        } else {
+            if matches!(self.state.tool, Tool::Sketch | Tool::Primitive(_)) {
+                fab::tools::primitive::cancel(cx);
+                self.state.tool = Tool::Select;
+            }
+            if matches!(self.state.ui.gizmo, GizmoMode::Shape | GizmoMode::Paint | GizmoMode::Sculpt | GizmoMode::Force) {
+                self.state.ui.gizmo = GizmoMode::Off;
+            }
+            fab::tools::sketch::clear_selection(cx);
+            if fab::tools::array::active() {
+                fab::tools::array::cancel_drag(cx);
+                fab::tools::array::cancel(cx);
+            }
+        }
         plate_scene::SHOW_BLOCKED.store(!now_modeling, std::sync::atomic::Ordering::Relaxed);
+        let want_auto = !now_modeling;
+        if self.auto_arrange != Some(want_auto) {
+            if let Some(host) = &mut self.host {
+                self.auto_arrange = Some(want_auto);
+                host.auto_arrange(want_auto);
+            }
+        }
         if let Some(ev) = self.plate.clone() {
-            self.committed_notice = self.committed_notice_for(&ev);
+            let (text, is_err) = self.committed_notice_for(&ev);
+            self.committed_notice = text;
+            self.committed_notice_error = is_err;
             if !self.notice_is_preview {
-                self.state.ui.notices.stand(NoticeView::Plate, self.committed_notice.clone());
+                self.apply_committed_notice();
             }
             if ev.blocking_issues() > 0 {
                 if let Some(host) = &mut self.host {
@@ -1533,6 +1928,7 @@ impl App {
             "right" | "right view" => Action(ShellAction::PresetView(PresetView::Right)),
             "iso" | "isometric" => Action(ShellAction::PresetView(PresetView::Isometric)),
             "ortho" | "perspective" | "toggle ortho" => Action(ShellAction::ToggleOrtho),
+            "xray" | "x-ray" | "toggle xray" => Action(ShellAction::ToggleXray),
             "hide selected" => Action(ShellAction::HideSelected),
             "unhide all" => Action(ShellAction::UnhideAll),
             "isolate" | "isolate selected" => Action(ShellAction::IsolateSelected),
@@ -1640,17 +2036,19 @@ impl App {
             "repeat last" => {
                 let again = self.state.picks.repeat.as_ref().and_then(|r| Some((round::operation(&r.command)?, r.value)));
                 if let Some((op, value)) = again {
-                    if self.round_start(cx, op) {
-                        self.round_again = Some((op, value));
-                    }
+                    self.round_repeat(cx, op, value);
                 } else {
-                    fab::tools::session::with(|s| s.hint = "Nothing to repeat yet: fillet, chamfer, pull, hole, shell, offset or mirror first".into());
+                    fab::tools::session::with(|s| s.hint = "Nothing to repeat yet: fillet, chamfer, pull, shell, offset or mirror first".into());
                     fab::ui::redraw(cx, &[ids!(tool_overlay)]);
                 }
                 Handled
             }
             "insert selector" => {
                 self.insert_selectors(cx);
+                Handled
+            }
+            "cancel command" => {
+                self.round_end(cx);
                 Handled
             }
             "drop to plate" => {
@@ -1677,7 +2075,16 @@ impl App {
                 self.paste_clipboard(cx);
                 Handled
             }
+            "select all" => {
+                self.select_all_objects(cx);
+                Handled
+            }
             "arrange plate" => {
+                if self.state.modeling() {
+                    let was = self.state.modeling();
+                    self.state.apply_core(&ShellAction::SetModeling(false));
+                    self.sync_modeling_plate_state(cx, was);
+                }
                 cx.action(PartAction::Arrange);
                 Handled
             }
@@ -1734,6 +2141,10 @@ impl App {
                     self.pop_mark(cx);
                     return true;
                 }
+                KeyCode::KeyZ if m.is_primary() && !m.shift && !cx.key_focus_takes_text() && fab::tools::sketch::text_editing() => {
+                    fab::tools::text_editor::handle_undo(cx);
+                    return true;
+                }
                 KeyCode::KeyZ if m.is_primary() && !cx.key_focus_takes_text() => {
                     self.history_step(cx, !m.shift);
                     return true;
@@ -1742,7 +2153,7 @@ impl App {
                     self.export(if m.shift { "stl" } else { "3mf" });
                     return true;
                 }
-                KeyCode::KeyR if m.is_primary() => {
+                KeyCode::KeyR if m.is_primary() && !(m.control && !m.logo && self.state.ui.in_mode(PlateMode::Design)) => {
                     cx.action(ShellAction::SetRenderMode(fab::api::RenderMode::Slice));
                     cx.action(fab::print::PrintAction::Slice);
                     return true;
@@ -1776,12 +2187,17 @@ impl App {
             || self.state.ui.about_open
             || !self.state.ui.trash_ask.is_empty()
             || self.state.ui.command_palette_open;
-        if !modal_open && !cx.key_focus_takes_text() && !ke.is_repeat
+        if !modal_open && !cx.key_focus_takes_text() && !fab::tools::creation_text_active() && !ke.is_repeat
             && m.is_primary() && !m.shift && !m.alt
             && !self.state.ui.in_mode(PlateMode::Mechanics)
+            && !self.state.ui.in_mode(PlateMode::Product)
             && !self.state.ui.shows(Family::Electronics)
         {
             match ke.key_code {
+                KeyCode::KeyA => {
+                    self.select_all_objects(cx);
+                    return true;
+                }
                 KeyCode::KeyC if !text_clipboard_handled => {
                     let has_sel = !self.state.scene_state.selection.set.is_empty()
                         || !fab::tools::sketch::selected(&self.state).is_empty();
@@ -1817,12 +2233,23 @@ impl App {
         // keyboard: the view under the pointer is what the person is at
         if !modal_open && !ke.is_repeat && ke.key_code == KeyCode::KeyQ
             && !m.control && !m.alt && !m.shift && !m.logo && self.state.view.pointer_pane.is_some()
+            && !fab::tools::creation_text_active()
+            && !fab::tools::ai_prompt::open()
         {
             cx.action(fab::ui::stage::StageAction::ViewPie);
             return true;
         }
         if modal_open || cx.key_focus_takes_text() {
             return false;
+        }
+        // Tab switches to live inline textual dimension input during 3D primitive or sketch creation
+        // (handled before `is_repeat` so Backspace and Up/Down arrows repeat smoothly while typing).
+        if !self.state.ui.in_mode(PlateMode::Mechanics)
+            && !self.state.ui.in_mode(PlateMode::Product)
+            && !self.state.ui.shows(Family::Electronics)
+            && fab::tools::handle_creation_key(cx, &self.state, ke)
+        {
+            return true;
         }
 
         if ke.is_repeat {
@@ -1847,10 +2274,6 @@ impl App {
             }
             return true;
         }
-        if ke.key_code == KeyCode::Backtick && plain && self.state.ui.kind() == Workspace::Design {
-            cx.action(ShellAction::ShowCode(!self.state.ui.code_shown()));
-            return true;
-        }
         if self.state.ui.in_mode(PlateMode::Mechanics) && plain {
             let action = match ke.key_code {
                 KeyCode::KeyG => Some(fab::MechAction::Tool(fab::MechTool::Grab)),
@@ -1869,41 +2292,165 @@ impl App {
         }
         // The plate's bare keys. Mechanics has its own above; Electronics parks the plate, and its
         // sheet and board take their tool keys themselves (W, L, Q, B, P, A, V ...).
-        let model_keys = !self.state.ui.in_mode(PlateMode::Mechanics) && !self.state.ui.shows(Family::Electronics);
-        if plain && model_keys && fab::tools::array::active() {
-            match ke.key_code {
-                KeyCode::Escape => {
-                    if !fab::tools::array::cancel_drag(cx) {
-                        fab::tools::array::cancel(cx);
-                    }
+        let model_keys = !self.state.ui.in_mode(PlateMode::Mechanics)
+            && !self.state.ui.in_mode(PlateMode::Product)
+            && !self.state.ui.shows(Family::Electronics);
+        let pose_keys = !self.state.print_mode()
+            && !self.state.ui.shows(Family::Electronics)
+            && self.state.pose.has_joints();
+        if plain && pose_keys {
+            if ke.key_code == KeyCode::KeyJ {
+                let next = if self.state.tool == Tool::Pose { Tool::Select } else { Tool::Pose };
+                cx.action(ShellAction::SetTool(next));
+                return true;
+            }
+            if self.state.tool == Tool::Pose {
+                if ke.key_code == KeyCode::Escape {
+                    cx.action(ShellAction::SetTool(Tool::Select));
+                    cx.set_cursor(MouseCursor::Default);
+                    fab::ui::redraw(cx, &[ids!(viewport), ids!(pose_tool), ids!(pose_bar), ids!(tab_viewport)]);
                     return true;
                 }
-                KeyCode::ReturnKey if fab::tools::array::has_target() => {
-                    fab::tools::array::apply(cx, &self.state);
+                let action = match ke.key_code {
+                    KeyCode::KeyI => Some(fab::api::PoseAction::SetMode(fab::api::PoseMode::Ik)),
+                    KeyCode::KeyF => Some(fab::api::PoseAction::SetMode(fab::api::PoseMode::Fk)),
+                    KeyCode::KeyL => self.state.pose.selected_joint.map(fab::api::PoseAction::ToggleLock),
+                    KeyCode::KeyR => Some(fab::api::PoseAction::ResetAll),
+                    _ => None,
+                };
+                if let Some(a) = action {
+                    cx.action(a);
                     return true;
                 }
-                _ => {}
             }
         }
-        if plain && model_keys && ke.key_code == KeyCode::Escape && self.pending_modify.take().is_some() {
-            fab::tools::session::with(|s| s.hint = String::new());
-            fab::ui::redraw(cx, &[ids!(tool_overlay)]);
-            return true;
-        }
-        if plain && model_keys && ke.key_code == KeyCode::Escape && self.state.steps.editing.is_some() {
-            cx.action(fab::ui::steps::StepsAction::Edit(None));
-            return true;
-        }
-        if plain && model_keys && ke.key_code == KeyCode::Escape && self.state.steps.marker.is_some() && self.state.tool == Tool::Select {
-            cx.action(fab::ui::steps::StepsAction::Show(None));
-            return true;
-        }
-        if plain && model_keys && self.state.tool == Tool::MeasureFit {
-            match ke.key_code {
-                KeyCode::KeyR => { cx.action(ShellAction::TurnFit); return true; }
-                KeyCode::Escape => { cx.action(ShellAction::ClearFit); return true; }
-                _ => {}
+        if plain && model_keys && ke.key_code == KeyCode::Escape {
+            // Let transient view popups / flyouts close first without touching tools.
+            if fab::ui::view_pie::active()
+                || fab::tools::transform::pie_active()
+                || fab::ui::stage::transient_popup_open()
+                || fab::ui::stage::arranging_open()
+                || self.state.picks.other.is_some()
+                || self.state.picks.menu.is_some()
+                || self.state.force.typing.is_some()
+                || fab::tools::ai_prompt::open()
+            {
+                return false;
             }
+            // Cancel an active modal transform (G/R/S) and ensure Selection mode.
+            if fab::tools::transform::modal_active() {
+                cx.action(fab::tools::transform::GizmoModal::Finish(false));
+                if self.state.ui.gizmo != GizmoMode::Off {
+                    cx.action(StageAction::Gizmo(GizmoMode::Off));
+                }
+                return true;
+            }
+            if fab::tools::sketch::is_sweep_picking() {
+                fab::tools::sketch::cancel_sweep_pick(cx);
+                return true;
+            }
+            if fab::tools::sketch::is_project_picking() {
+                fab::tools::sketch::cancel_project_pick(cx);
+                return true;
+            }
+            if fab::tools::sketch::is_offset_active() {
+                fab::tools::sketch::cancel_offset_op(cx);
+                return true;
+            }
+            if fab::tools::sketch::is_bridge_active() {
+                fab::tools::sketch::cancel_bridge_op(cx);
+                return true;
+            }
+            if fab::tools::sketch::is_edge_loop_active() {
+                fab::tools::sketch::cancel_edge_loop_op(cx);
+                return true;
+            }
+            if fab::tools::sketch::is_slice_picking() {
+                fab::tools::sketch::cancel_slice_pick(cx);
+                return true;
+            }
+            if fab::tools::sketch::changing() {
+                fab::tools::sketch::finish(cx, &self.state, false);
+                if self.state.ui.gizmo != GizmoMode::Off {
+                    cx.action(StageAction::Gizmo(GizmoMode::Off));
+                }
+                return true;
+            }
+            // End any active tool, gizmo, overlay, or creation mode and switch to Selection mode
+            // (`Tool::Select` + `GizmoMode::Off`), regardless of whether the viewport has key focus.
+            let in_tool_mode = self.state.tool != Tool::Select
+                || self.state.ui.gizmo != GizmoMode::Off
+                || self.state.ui.lay_flat
+                || self.state.ui.marker
+                || fab::tools::array::active()
+                || fab::tools::merge::active_overlap_pick().is_some()
+                || fab::tools::merge::dragging()
+                || fab::tools::sketch::lift_or_grip_active()
+                || self.round.is_some()
+                || self.state.params.command.is_some()
+                || self.pending_modify.is_some()
+                || self.state.steps.editing.is_some()
+                || self.state.steps.marker.is_some();
+            if in_tool_mode {
+                if self.round.is_some() || self.state.params.command.is_some() {
+                    self.round_end(cx);
+                }
+                self.pending_modify = None;
+                if self.state.steps.editing.is_some() {
+                    cx.action(fab::ui::steps::StepsAction::Edit(None));
+                }
+                if self.state.steps.marker.is_some() {
+                    cx.action(fab::ui::steps::StepsAction::Show(None));
+                }
+                if self.state.tool == Tool::MeasureFit {
+                    cx.action(ShellAction::ClearFit);
+                }
+                if fab::tools::array::active() {
+                    fab::tools::array::cancel_drag(cx);
+                    fab::tools::array::cancel(cx);
+                }
+                fab::tools::merge::cancel_overlap_pick(cx);
+                fab::tools::merge::cancel_drag(cx);
+                fab::tools::sketch::cancel_active_edit(cx);
+                if self.state.ui.marker {
+                    cx.action(fab::tools::annotate::MarkAction::Leave);
+                }
+                if self.state.force.focus.is_some() {
+                    cx.action(fab::api::ForceAction::Focus { object: String::new(), index: None });
+                }
+                if !self.state.picks.list.is_empty() {
+                    self.pick_action(cx, &fab::tools::picks::PickAction::Clear);
+                }
+                if self.state.ui.lay_flat {
+                    cx.action(StageAction::LayFlat(false));
+                }
+                fab::tools::paint::cancel();
+                fab::tools::sculpt::cancel();
+                fab::tools::primitive::cancel(cx);
+                fab::tools::session::with(|s| {
+                    s.measure.clear();
+                    s.measure_drag = None;
+                    s.section_drag = None;
+                    s.hint.clear();
+                });
+                if self.state.tool != Tool::Select {
+                    cx.action(ShellAction::SetTool(Tool::Select));
+                }
+                if self.state.ui.gizmo != GizmoMode::Off {
+                    cx.action(StageAction::Gizmo(GizmoMode::Off));
+                }
+                cx.set_cursor(MouseCursor::Default);
+                fab::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+                return true;
+            }
+        }
+        if plain && model_keys && fab::tools::array::active() && ke.key_code == KeyCode::ReturnKey && fab::tools::array::has_target() {
+            fab::tools::array::apply(cx, &self.state);
+            return true;
+        }
+        if plain && model_keys && self.state.tool == Tool::MeasureFit && ke.key_code == KeyCode::KeyR {
+            cx.action(ShellAction::TurnFit);
+            return true;
         }
         // The sculpt strip's brushes override plate keys only while Sculpt is the tool.
         if plain && model_keys && tools::sculpt::active(&self.state) {
@@ -1929,7 +2476,7 @@ impl App {
                 return true;
             }
         }
-        if ke.key_code == KeyCode::KeyL && plain && model_keys {
+        if ke.key_code == KeyCode::KeyL && m.shift && !m.control && !m.alt && !m.logo && model_keys {
             cx.action(ShellAction::SetRenderMode(self.slice_toggled()));
             return true;
         }
@@ -1952,20 +2499,33 @@ impl App {
                 return true;
             }
         }
+        // Confirm active boolean pick with Enter when unambiguous (multi-selected or single candidate).
+        if plain && model_keys && matches!(ke.key_code, KeyCode::ReturnKey | KeyCode::NumpadEnter)
+            && fab::tools::merge::active_overlap_pick().is_some()
+        {
+            if fab::tools::merge::confirm_overlap_pick(cx) {
+                cx.redraw_all();
+                return true;
+            }
+        }
         // The paint strip's tools, while Paint is the tool.
-        if plain && model_keys && tools::paint::active(&self.state) {
+        if model_keys && tools::paint::active(&self.state) {
             let st = &self.state.ui;
             let mut acts: Vec<StageAction> = Vec::new();
-            match ke.key_code {
-                KeyCode::KeyB => { acts.push(StageAction::PaintErase(false)); acts.push(StageAction::PaintMode(PaintMode::Brush)); }
-                KeyCode::KeyX => acts.push(StageAction::PaintErase(!st.paint_erase)),
-                KeyCode::KeyF => acts.push(StageAction::PaintMode(PaintMode::Feature)),
-                KeyCode::KeyP => acts.push(StageAction::PaintMode(PaintMode::Part)),
-                KeyCode::KeyN => acts.push(StageAction::PaintMode(PaintMode::Flood)),
-                KeyCode::KeyV => acts.push(StageAction::PaintMode(PaintMode::Pattern)),
-                KeyCode::LBracket => acts.push(StageAction::PaintRadius(st.paint_radius / 1.25)),
-                KeyCode::RBracket => acts.push(StageAction::PaintRadius(st.paint_radius * 1.25)),
-                _ => {}
+            if m.shift && !m.control && !m.alt && !m.logo && ke.key_code == KeyCode::KeyB {
+                acts.push(StageAction::PaintErase(false));
+                acts.push(StageAction::PaintMode(PaintMode::Brush));
+            } else if plain {
+                match ke.key_code {
+                    KeyCode::KeyX => acts.push(StageAction::PaintErase(!st.paint_erase)),
+                    KeyCode::KeyF => acts.push(StageAction::PaintMode(PaintMode::Feature)),
+                    KeyCode::KeyP => acts.push(StageAction::PaintMode(PaintMode::Part)),
+                    KeyCode::KeyN => acts.push(StageAction::PaintMode(PaintMode::Flood)),
+                    KeyCode::KeyV => acts.push(StageAction::PaintMode(PaintMode::Pattern)),
+                    KeyCode::LBracket => acts.push(StageAction::PaintRadius(st.paint_radius / 1.25)),
+                    KeyCode::RBracket => acts.push(StageAction::PaintRadius(st.paint_radius * 1.25)),
+                    _ => {}
+                }
             }
             if !acts.is_empty() {
                 for a in acts { cx.action(a); }
@@ -1975,6 +2535,14 @@ impl App {
         if model_keys && !m.control && !m.logo {
             let mut handled = true;
             match ke.key_code {
+                KeyCode::KeyD if m.shift && !m.alt && !fab::tools::transform::modal_active() && !fab::tools::sketch::changing() => {
+                    if self.state.slice_blocks_edits() {
+                        self.state.ui.notices.say(NoticeView::Plate, "Switch to Design to duplicate parts.".into());
+                        cx.redraw_all();
+                    } else {
+                        fab::ui::parts::duplicate_selected(cx, &self.state, false);
+                    }
+                }
                 KeyCode::KeyH if m.alt && !m.shift => tools::isolate::unhide_all(cx),
                 KeyCode::KeyH if m.shift && !m.alt => tools::isolate::isolate_selected(cx),
                 KeyCode::KeyH if plain => tools::isolate::hide_selected(cx),
@@ -2035,6 +2603,236 @@ impl App {
             cx.action(fab::ui::stage::StageAction::ViewPie);
             return true;
         }
+        // Active Face Inset mode (`I` on selected face): direct numeric typing, +/- stepping,
+        // Enter to commit curve(s) on the surface, Esc / I to cancel.
+        if fab::tools::sketch::is_face_inset_active() && !m.control && !m.logo && !m.alt {
+            let typed_ch = match ke.key_code {
+                KeyCode::Key0 | KeyCode::Numpad0 if !m.shift => Some('0'),
+                KeyCode::Key1 | KeyCode::Numpad1 if !m.shift => Some('1'),
+                KeyCode::Key2 | KeyCode::Numpad2 if !m.shift => Some('2'),
+                KeyCode::Key3 | KeyCode::Numpad3 if !m.shift => Some('3'),
+                KeyCode::Key4 | KeyCode::Numpad4 if !m.shift => Some('4'),
+                KeyCode::Key5 | KeyCode::Numpad5 if !m.shift => Some('5'),
+                KeyCode::Key6 | KeyCode::Numpad6 if !m.shift => Some('6'),
+                KeyCode::Key7 | KeyCode::Numpad7 if !m.shift => Some('7'),
+                KeyCode::Key8 | KeyCode::Numpad8 if !m.shift => Some('8'),
+                KeyCode::Key9 | KeyCode::Numpad9 if !m.shift => Some('9'),
+                KeyCode::Period | KeyCode::NumpadDecimal if !m.shift => Some('.'),
+                _ => None,
+            };
+            if let Some(ch) = typed_ch {
+                fab::tools::sketch::face_inset_push_char(cx, ch);
+                return true;
+            }
+            match ke.key_code {
+                KeyCode::Escape | KeyCode::KeyI if !ke.is_repeat => {
+                    fab::tools::sketch::cancel_face_inset_op(cx);
+                    return true;
+                }
+                KeyCode::ReturnKey | KeyCode::NumpadEnter if !ke.is_repeat => {
+                    fab::tools::sketch::commit_face_inset_op(cx, &self.state);
+                    return true;
+                }
+                KeyCode::Backspace => {
+                    fab::tools::sketch::face_inset_pop_char(cx);
+                    return true;
+                }
+                KeyCode::Equals | KeyCode::NumpadAdd | KeyCode::ArrowUp => {
+                    let step = if m.shift { 0.1 } else { 0.5 };
+                    fab::tools::sketch::step_face_inset(cx, step);
+                    return true;
+                }
+                KeyCode::Minus | KeyCode::NumpadSubtract if !m.shift => {
+                    if fab::tools::sketch::face_inset_allows_signed()
+                        && !fab::tools::sketch::face_inset_has_typed()
+                    {
+                        fab::tools::sketch::face_inset_push_char(cx, '-');
+                    } else {
+                        fab::tools::sketch::step_face_inset(cx, -0.5);
+                    }
+                    return true;
+                }
+                KeyCode::Minus | KeyCode::NumpadSubtract | KeyCode::ArrowDown => {
+                    let step = if m.shift { 0.1 } else { 0.5 };
+                    fab::tools::sketch::step_face_inset(cx, -step);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        // Drawing, 3D primitive, and pick-filter shortcuts (Design mode, outside modal transforms
+        // and active spline point edits).
+        if model_keys
+            && self.state.ui.in_mode(PlateMode::Design)
+            && !self.state.slice_blocks_edits()
+            && !fab::tools::transform::modal_active()
+            && !fab::tools::sketch::changing()
+        {
+            let ctrl_only = m.control && !m.logo && !m.alt && !m.shift;
+            let shift_only = m.shift && !m.control && !m.logo && !m.alt;
+            if ctrl_only {
+                let prim = match ke.key_code {
+                    KeyCode::Key1 => Some(fab::api::PrimitiveKind::Box),
+                    KeyCode::Key2 => Some(fab::api::PrimitiveKind::Cylinder),
+                    KeyCode::Key3 => Some(fab::api::PrimitiveKind::Sphere),
+                    KeyCode::Key4 => Some(fab::api::PrimitiveKind::Cone),
+                    KeyCode::Key5 => Some(fab::api::PrimitiveKind::Torus),
+                    _ => None,
+                };
+                if let Some(kind) = prim {
+                    fab::tools::primitive::activate_or_cycle(cx, self.state.tool, kind, ke.is_repeat);
+                    return true;
+                }
+                match ke.key_code {
+                    KeyCode::KeyO => {
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, Some(fab::api::ShapeKind::Circle), true, false, None, ke.is_repeat);
+                        return true;
+                    }
+                    KeyCode::KeyQ => {
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, Some(fab::api::ShapeKind::Rect), true, false, None, ke.is_repeat);
+                        return true;
+                    }
+                    KeyCode::KeyL => {
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, None, false, false, None, ke.is_repeat);
+                        return true;
+                    }
+                    KeyCode::KeyP => {
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, None, true, false, None, ke.is_repeat);
+                        return true;
+                    }
+                    KeyCode::KeyA => {
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, Some(fab::api::ShapeKind::Arc), true, false, None, ke.is_repeat);
+                        return true;
+                    }
+                    KeyCode::KeyG => {
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, Some(fab::api::ShapeKind::Polygon), true, false, Some(6), ke.is_repeat);
+                        return true;
+                    }
+                    KeyCode::KeyS => {
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, Some(fab::api::ShapeKind::Spiral), true, false, None, ke.is_repeat);
+                        return true;
+                    }
+                    KeyCode::KeyT => {
+                        fab::tools::sketch::activate_or_cycle_tool(cx, self.state.tool, None, false, true, None, ke.is_repeat);
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            if plain {
+                let pick_filter = match ke.key_code {
+                    KeyCode::Key1 => Some(fab::tools::picks::PickKind::Vertex),
+                    KeyCode::Key2 => Some(fab::tools::picks::PickKind::Edge),
+                    KeyCode::Key3 => Some(fab::tools::picks::PickKind::Face),
+                    KeyCode::Key4 => Some(fab::tools::picks::PickKind::Body),
+                    KeyCode::Key5 => Some(fab::tools::picks::PickKind::Any),
+                    _ => None,
+                };
+                if let Some(kind) = pick_filter {
+                    if fab::tools::array::active() {
+                        fab::tools::array::cancel(cx);
+                    }
+                    if self.state.tool != Tool::Select {
+                        cx.action(ShellAction::SetTool(Tool::Select));
+                    }
+                    if self.state.ui.gizmo != GizmoMode::Shape {
+                        cx.action(StageAction::Gizmo(GizmoMode::Shape));
+                    }
+                    cx.action(fab::tools::picks::PickAction::Filter(kind));
+                    return true;
+                }
+                if ke.key_code == KeyCode::KeyI
+                    && !ke.is_repeat
+                    && (self.state.picks.list.iter().any(|p| matches!(p.kind.as_str(), "face" | "feature" | "edge" | "chain"))
+                        || fab::tools::sketch::can_inset_selection(&self.state)
+                        || fab::tools::picks::active(&self.state))
+                {
+                    fab::tools::sketch::start_face_inset_op(cx, &self.state);
+                    return true;
+                }
+            }
+            if shift_only {
+                match ke.key_code {
+                    KeyCode::KeyF => {
+                        if fab::tools::sketch::start_offset_op(cx, &self.state) {
+                            return true;
+                        }
+                    }
+                    KeyCode::KeyJ => {
+                        if fab::tools::sketch::start_bridge_op(cx, &self.state) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Ctrl+R: toggle box-modeling Edge Loop Cut mode in Design view.
+        if ke.key_code == KeyCode::KeyR
+            && m.control
+            && !m.logo
+            && !m.alt
+            && !m.shift
+            && model_keys
+            && !ke.is_repeat
+        {
+            if fab::tools::sketch::is_edge_loop_active() {
+                fab::tools::sketch::cancel_edge_loop_op(cx);
+            } else {
+                fab::tools::sketch::start_edge_loop_op(cx, &self.state);
+            }
+            return true;
+        }
+        // Active Offset Curve mode keyboard controls (Esc cancels, Enter commits).
+        if fab::tools::sketch::is_offset_active() && !m.control && !m.logo && !m.alt && !ke.is_repeat {
+            match ke.key_code {
+                KeyCode::Escape => {
+                    fab::tools::sketch::cancel_offset_op(cx);
+                    return true;
+                }
+                KeyCode::ReturnKey | KeyCode::NumpadEnter => {
+                    fab::tools::sketch::commit_offset_op(cx, &self.state);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        // Active Bridge Splines mode keyboard controls (Esc cancels, Enter commits).
+        if fab::tools::sketch::is_bridge_active() && !m.control && !m.logo && !m.alt && !ke.is_repeat {
+            match ke.key_code {
+                KeyCode::Escape => {
+                    fab::tools::sketch::cancel_bridge_op(cx);
+                    return true;
+                }
+                KeyCode::ReturnKey | KeyCode::NumpadEnter => {
+                    fab::tools::sketch::commit_bridge_op(cx, &self.state);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        // Active Edge Loop Cut mode keyboard controls (Esc cancels, Enter executes, +/- adjusts count).
+        if fab::tools::sketch::is_edge_loop_active() && !m.control && !m.logo && !m.alt {
+            match ke.key_code {
+                KeyCode::Escape if !ke.is_repeat => {
+                    fab::tools::sketch::cancel_edge_loop_op(cx);
+                    return true;
+                }
+                KeyCode::ReturnKey | KeyCode::NumpadEnter if !ke.is_repeat => {
+                    fab::tools::sketch::commit_edge_loop_op(cx, &self.state);
+                    return true;
+                }
+                KeyCode::Equals | KeyCode::NumpadAdd | KeyCode::ArrowUp => {
+                    fab::tools::sketch::step_edge_loop_cuts(cx, 1);
+                    return true;
+                }
+                KeyCode::Minus | KeyCode::NumpadSubtract | KeyCode::ArrowDown => {
+                    fab::tools::sketch::step_edge_loop_cuts(cx, -1);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         // a part's change after the pointer (G, R, S): X, Y, Z keep it to an axis, Shift and one
         // to the plane across it; Enter applies it, Escape puts it back
         let shifted = m.shift && !m.control && !m.alt && !m.logo;
@@ -2055,12 +2853,12 @@ impl App {
         }
         // G, R and S with a spline's control points picked: theirs (after the pointer), not the gizmo's
         let point_edit = match ke.key_code {
-            KeyCode::KeyG => Some(fab::tools::sketch::EditKind::Grab),
-            KeyCode::KeyR => Some(fab::tools::sketch::EditKind::Turn),
-            KeyCode::KeyS => Some(fab::tools::sketch::EditKind::Scale),
+            KeyCode::KeyG if plain => Some(fab::tools::sketch::EditKind::Grab),
+            KeyCode::KeyR if plain => Some(fab::tools::sketch::EditKind::Turn),
+            KeyCode::KeyS if plain => Some(fab::tools::sketch::EditKind::Scale),
             _ => None,
         };
-        if let Some(kind) = point_edit.filter(|_| plain && model_keys && !ke.is_repeat) {
+        if let Some(kind) = point_edit.filter(|_| model_keys && !ke.is_repeat) {
             if fab::tools::sketch::changing() {
                 return true;
             }
@@ -2071,21 +2869,18 @@ impl App {
         // a spline change after the pointer: X, Y, Z keep it to an axis; Enter applies, Escape
         // puts it back. Delete takes selected splines out.
         if (plain || shifted) && model_keys && fab::tools::sketch::changing() {
-            // (Shift and an axis: the plane across it; a spline lies on its level, so across X
-            // is along Y, across Y along X, across Z free)
-            let (x, y) = if shifted { (Some(fab::tools::sketch::Axis::Y), Some(fab::tools::sketch::Axis::X)) } else { (Some(fab::tools::sketch::Axis::X), Some(fab::tools::sketch::Axis::Y)) };
-            if shifted && ke.key_code == KeyCode::KeyZ {
-                fab::tools::sketch::free_axis(cx);
-                return true;
-            }
             let axis = match ke.key_code {
-                KeyCode::KeyX => x,
-                KeyCode::KeyY => y,
+                KeyCode::KeyX => Some(fab::tools::sketch::Axis::X),
+                KeyCode::KeyY => Some(fab::tools::sketch::Axis::Y),
                 KeyCode::KeyZ => Some(fab::tools::sketch::Axis::Z),
                 _ => None,
             };
             if let Some(axis) = axis {
-                return fab::tools::sketch::axis_key(cx, axis);
+                return if shifted {
+                    fab::tools::sketch::plane_key(cx, axis)
+                } else {
+                    fab::tools::sketch::axis_key(cx, axis)
+                };
             }
             if matches!(ke.key_code, KeyCode::ReturnKey | KeyCode::Escape) {
                 fab::tools::sketch::finish(cx, &self.state, ke.key_code == KeyCode::ReturnKey);
@@ -2098,19 +2893,58 @@ impl App {
             && !cx.key_focus_takes_text() && fab::tools::sketch::delete_selected(cx, &self.state) {
             return true;
         }
-        // G, R, S with a part selected in Select: its change after the pointer, Blender's way
+        // G, R, S with a part (or face pick in Shape mode) selected in Select: modal transform following the pointer
+        let face_gizmo_ready = self.state.ui.gizmo == GizmoMode::Shape
+            && self.state.params.command.is_none()
+            && !self.state.picks.list.is_empty()
+            && self.state.picks.list.iter().all(|p| p.kind == "face");
         if plain && model_keys && !ke.is_repeat && self.state.tool == Tool::Select
-            && matches!(self.state.ui.gizmo, GizmoMode::Off | GizmoMode::Move | GizmoMode::Rotate | GizmoMode::Scale)
-            && fab::ui::parts::active_part(&self.state).is_some() && !cx.key_focus_takes_text()
+            && (matches!(self.state.ui.gizmo, GizmoMode::Off | GizmoMode::Move | GizmoMode::Rotate | GizmoMode::Scale) && fab::ui::parts::active_part(&self.state).is_some()
+                || face_gizmo_ready)
+            && !cx.key_focus_takes_text()
         {
-            let kind = match ke.key_code { KeyCode::KeyG => Some(0), KeyCode::KeyR => Some(1), KeyCode::KeyS => Some(2), _ => None };
+            let kind = match ke.key_code {
+                KeyCode::KeyG => Some(0),
+                KeyCode::KeyR => Some(1),
+                KeyCode::KeyS => Some(2),
+                _ => None,
+            };
             if let Some(kind) = kind {
                 cx.action(fab::tools::transform::GizmoModal::Start(kind));
                 return true;
             }
         }
+        if ke.key_code == KeyCode::KeyB && plain && model_keys && self.state.ui.in_mode(PlateMode::Design) {
+            if self.state.slice_blocks_edits() {
+                self.state.ui.notices.say(NoticeView::Plate, "Switch to Design to run booleans.".into());
+                cx.redraw_all();
+                return true;
+            }
+            if fab::tools::sketch::is_slice_picking() {
+                fab::tools::sketch::cancel_slice_pick(cx);
+                cx.redraw_all();
+                return true;
+            }
+            if self.state.tool != Tool::Select {
+                self.dispatch(cx, &ShellAction::SetTool(Tool::Select));
+            }
+            if matches!(self.state.ui.gizmo, GizmoMode::Paint | GizmoMode::Sculpt | GizmoMode::Force) {
+                self.state.ui.gizmo = GizmoMode::Off;
+                cx.action(StageAction::Gizmo(GizmoMode::Off));
+            }
+            if fab::tools::merge::active_overlap_pick().is_none()
+                && !fab::tools::sketch::selected_cutter_keys(&self.state).is_empty()
+                && fab::tools::sketch::selected_slice_targets(&self.state).len() < 2
+            {
+                fab::tools::sketch::start_slice_pick(cx, &self.state);
+            } else {
+                fab::tools::merge::cycle_bool_mode(cx, &self.state);
+            }
+            cx.redraw_all();
+            return true;
+        }
         let gizmo = match ke.key_code {
-            KeyCode::KeyB if plain && model_keys => Some(GizmoMode::Paint),
+            KeyCode::KeyB if shifted && model_keys => Some(GizmoMode::Paint),
             KeyCode::KeyK if plain && self.state.ui.in_mode(PlateMode::Design) => Some(GizmoMode::Sculpt),
             KeyCode::KeyW if plain && model_keys => Some(GizmoMode::Off),
             KeyCode::KeyG if plain && model_keys => Some(GizmoMode::Move),
@@ -2161,6 +2995,11 @@ impl App {
         let action = match ke.key_code {
             KeyCode::KeyZ if model_keys && m.alt && !m.control && !m.logo && !m.shift => Some(ShellAction::ToggleXray),
             KeyCode::Home => Some(ShellAction::FrameAll),
+            KeyCode::Period | KeyCode::NumpadDecimal
+                if plain && !fab::tools::creation_text_active() && self.state.force.typing.is_none() =>
+            {
+                Some(ShellAction::FrameSelected)
+            }
             _ => None,
         };
         if let Some(a) = action {
@@ -2556,6 +3395,19 @@ impl App {
     /// One undo or redo press, queued in the shared order whichever pane has the focus.
     fn history_step(&mut self, cx: &mut Cx, undo: bool) {
         self.cancel_clay_pitch(cx);
+        // While actively drawing a spline, multi-step shape, 3D primitive, or measurement,
+        // Undo removes the last placed anchor/vertex without touching committed model history.
+        if undo && fab::tools::undo_drawing_step(cx, &self.state) {
+            return;
+        }
+        // While the Pose tool is active, Undo/Redo steps through kinematic pose history first.
+        if self.state.tool == Tool::Pose {
+            let act = if undo { fab::api::PoseAction::Undo } else { fab::api::PoseAction::Redo };
+            if self.pose.apply(&act, &mut self.state) {
+                fab::ui::redraw(cx, &[ids!(viewport), ids!(pose_tool), ids!(pose_bar)]);
+                return;
+            }
+        }
         // While the Object Array tool is open, Undo/Redo steps through the in-flow array option
         // and spacing adjustments without disturbing the underlying model's history.
         if fab::tools::array::active() {
@@ -2877,6 +3729,7 @@ impl App {
             cx.redraw_all();
         }
         // A volume from the Overrides editor or a menu: picked once it is built, or why not in the status.
+        let mut fail_line: Option<String> = self.round_fail.take();
         if self.volume_call == Some(done.id) {
             self.volume_call = None;
             let reply = makepad_script::syntax::parse_value(&done.text).ok();
@@ -2885,7 +3738,7 @@ impl App {
                 Some(solid) => self.select_after = Some(solid),
                 None => {
                     log!("fab: settings volume refused: {}", done.text);
-                    self.state.ui.notices.say(NoticeView::Plate, model_host::reason(&done.text));
+                    fail_line = Some(format!("Settings volume failed: {}", modeling_failure_why(&done.text)));
                 }
             }
         }
@@ -2893,28 +3746,28 @@ impl App {
             self.study_job = None;
             if !done.ok {
                 log!("fab: study edit refused: {}", done.text);
-                self.state.ui.notices.say(NoticeView::Plate, study_edit::refusal(&done.text));
+                fail_line = Some(study_edit::refusal(&done.text));
             }
         }
         if self.test_lay == Some(done.id) {
             self.test_lay = None;
             if !done.ok {
                 log!("fab: test print lay refused: {}", done.text);
-                self.state.ui.notices.say(NoticeView::Plate, model_host::reason(&done.text));
+                fail_line = Some(format!("Lay flat failed: {}", modeling_failure_why(&done.text)));
             }
         }
         if self.reset_job == Some(done.id) {
             self.reset_job = None;
             if !done.ok {
                 log!("fab: box setting reset refused: {}", done.text);
-                self.state.ui.notices.say(NoticeView::Plate, format!("Not reset: {}", done.text));
+                fail_line = Some(format!("Reset failed: {}", modeling_failure_why(&done.text)));
             }
         }
         if self.paint_job == Some(done.id) {
             self.paint_job = None;
             if !done.ok {
                 log!("fab: paint edit refused: {}", done.text);
-                self.state.ui.notices.say(NoticeView::Plate, paint_edit::refusal(&done.text));
+                fail_line = Some(paint_edit::refusal(&done.text));
                 fab::tools::paint::cancel();
             }
         }
@@ -2922,7 +3775,7 @@ impl App {
             self.sculpt_jobs.pop_front();
             if !done.ok {
                 log!("fab: sculpt edit refused: {}", done.text);
-                self.state.ui.notices.say(NoticeView::Plate, paint_edit::refusal(&done.text));
+                fail_line = Some(paint_edit::refusal(&done.text));
             }
             // in the plate now (this job's plate swaps in below), or refused
             fab::tools::sculpt::landed();
@@ -2936,6 +3789,9 @@ impl App {
             self.place_job = None;
             if !done.ok || done.update.is_none() {
                 self.state.scene_state.set_nudge(None);
+                if !done.ok && model_host::reason(&done.text) != "cancelled" {
+                    fail_line = Some(format!("Move failed: {}", modeling_failure_why(&done.text)));
+                }
             }
         }
         if let Some((_, id, armed)) = &mut self.demo_card {
@@ -3076,10 +3932,10 @@ impl App {
             } else if !done.ok && model_host::reason(&done.text) != "cancelled" {
                 let why = model_host::reason(&done.text);
                 if let Some(pv) = self.param_view(&c.key) {
-                    cap_line = Some(cap_msg(Some(&pv), &pv.value, &why));
+                    fail_line = Some(cap_msg(Some(&pv), &pv.value, &why));
                     self.state.params.refuse(&c.key, pv.value.clone(), Cx::time_now());
                 } else if c.key.ends_with("/merged_seam") {
-                    cap_line = Some(merge::seam_cap_message(0.0, &why));
+                    fail_line = Some(merge::seam_cap_message(0.0, &why));
                 }
             }
         }
@@ -3104,10 +3960,28 @@ impl App {
                 self.slice_live_fields(cx);
             }
         }
+        if switched {
+            self.sketch_pending.clear();
+            self.sketch_restorable = false;
+        } else {
+            self.sketch_pending.retain(|(id, _, _)| *id > done.id);
+        }
         if self.sketch_job.is_some_and(|id| id <= done.id) {
             self.sketch_job = None;
+            let bevel_label = self.sketch_bevel_label.take_if(|(id, _)| *id <= done.id).map(|(_, l)| l);
             if done.update.is_none() {
                 self.restore_committed(cx);
+                if !done.ok && model_host::reason(&done.text) != "cancelled" {
+                    if let Some(label) = bevel_label {
+                        fail_line = Some(format!("{label} failed: {}", modeling_failure_why(&done.text)));
+                    }
+                }
+            } else if let (Some(label), Some((hold, why))) = (bevel_label, &done.capped) {
+                if let Some(v) = hold.num() {
+                    let mag = format!("{:.2}", v.abs());
+                    let mag = mag.trim_end_matches('0').trim_end_matches('.');
+                    cap_line = Some(format!("{label} capped at {mag} mm: {}", fab::params::round_numbers(&fab::params::failure_reason(why), 2)));
+                }
             }
         }
         if done.update.is_none() && !done.ok && self.taper_shown {
@@ -3116,17 +3990,39 @@ impl App {
         if done.update.is_none() && self.subobject_drag.active.as_ref().is_some_and(|a| a.settling_job == Some(done.id)) {
             self.end_subobject_drag(cx, true);
         }
-        if (done.update.is_none() || !done.ok) && self.paste_job.as_ref().is_some_and(|(id, _, _)| *id == done.id) {
-            self.paste_job = None;
-            if !done.ok {
-                self.state.ui.notices.say(NoticeView::Plate, format!("Paste failed: {}", model_host::reason(&done.text)));
+        if (done.update.is_none() || !done.ok) && self.paste_job.as_ref().is_some_and(|(id, _, _, _)| *id == done.id) {
+            let label = self.paste_job.take().map_or("Edit", |(_, l, _, _)| l);
+            if !done.ok && model_host::reason(&done.text) != "cancelled" {
+                fail_line = Some(format!("{label} failed: {}", modeling_failure_why(&done.text)));
+            }
+        }
+        if (done.update.is_none() || !done.ok) && self.cap_select_job.as_ref().is_some_and(|(id, _)| *id == done.id) {
+            self.cap_select_job = None;
+        }
+        if (done.update.is_none() || !done.ok) && self.select_added_job.as_ref().is_some_and(|(id, _)| *id == done.id) {
+            self.select_added_job = None;
+            if !done.ok && model_host::reason(&done.text) != "cancelled" {
+                fail_line = Some(format!("Duplicate failed: {}", modeling_failure_why(&done.text)));
             }
         }
         if switched {
             self.select_parts_after = None;
+            self.select_added_job = None;
+            self.cap_select_job = None;
+            self.cap_select_after = None;
+            self.cap_select_pick_id = None;
+        }
+        if done.update.is_none() {
+            if let Some((measurements, measures_structure)) = done.measures.clone() {
+                tools::measure::install(&mut self.state, measurements, measures_structure);
+                fab::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_parts), ids!(tab_viewport)]);
+            }
         }
         if let Some((ev, scene, markers, mut params, program, measurements, _, measures_structure)) = done.update.clone() {
-            self.taper_shown = false;
+            if self.sketch_pending.is_empty() {
+                self.taper_shown = false;
+                self.sketch_restorable = false;
+            }
             self.subobject_drag.reset_for_new_head();
             if self.state.tool == Tool::MeasureFit && (switched || self.plate.as_ref().is_none_or(|plate| plate.content != ev.content)) {
                 tools::session::with(|s| s.fit.clear());
@@ -3197,12 +4093,13 @@ impl App {
                 info.whole_active = self.state.plate.whole_active.take().filter(|o| info.whole_parts().iter().any(|p| p.object == *o));
             }
             self.state.plate = info;
+            self.apply_pending_sketches();
             switch_watch::mark("plate info");
             // Until its scene installs, the parts are the old scene's elements: a selected part
             // stays selected, and the code panel on its script (with the caret where it was).
             self.show_eyes();
             self.state.sync_plate_elements();
-            if let Some((_, splines, objects)) = self.paste_job.take_if(|(id, _, _)| *id == done.id) {
+            if let Some((_, _, splines, objects)) = self.paste_job.take_if(|(id, _, _, _)| *id == done.id) {
                 let valid_splines: Vec<(String, String)> = splines
                     .into_iter()
                     .filter(|(inst, name)| self.state.plate.sketches.iter().any(|s| s.instance == *inst && s.name == *name))
@@ -3234,6 +4131,29 @@ impl App {
                     cx.action(ShellAction::ClearSelection);
                 }
             }
+            if let Some((_, targets)) = self.cap_select_job.take_if(|(id, _)| *id == done.id) {
+                let mut resolved = Vec::with_capacity(targets.len());
+                if let Some((c, _)) = &self.program {
+                    for t in targets {
+                        for part_id in clipboard::resolve_part_ids(c, std::slice::from_ref(&t.object)) {
+                            resolved.push((part_id, t.point, t.normal, t.in_model_space));
+                        }
+                    }
+                }
+                if !resolved.is_empty() {
+                    self.cap_select_after = Some(resolved);
+                }
+            }
+            if let Some((_, prior)) = self.select_added_job.take_if(|(id, _)| *id == done.id) {
+                let added: Vec<String> = self.state.plate.parts
+                    .iter()
+                    .filter(|p| !prior.contains(&p.object))
+                    .map(|p| p.object.clone())
+                    .collect();
+                if !added.is_empty() {
+                    self.select_parts_after = Some((added, false));
+                }
+            }
             // a committed plate: its fields are the truth once no drag is live
             if self.state.params.dragging.is_none() {
                 self.state.params.sdf_live.clear();
@@ -3253,6 +4173,7 @@ impl App {
             let frame = (!self.framed || (!had_parts && !self.state.plate.parts.is_empty())) && !std::mem::take(&mut self.keep_view);
             self.framed = true;
             self.plate = Some(ev.clone());
+            self.pose.sync(self.plate.as_ref(), &mut self.state);
             if let Some(focus) = self.state.params.focus.clone() {
                 if let Some(obj) = self.part_object_for_feature(&focus) {
                     self.prewarm_subobject_split(&obj, &focus);
@@ -3340,6 +4261,13 @@ impl App {
                 self.showing_bed = false;
                 if self.state.plate.whole.is_none() {
                     cx.action(ShellAction::SceneUpdated { scene, frame: behind_monitor });
+                    if let Some((_, inst, splines)) = self.sketch_pending.last().cloned() {
+                        self.spline_extrude_preview(cx, &fab::api::SketchLive {
+                            instance: inst,
+                            splines,
+                            remake: None,
+                        });
+                    }
                 }
             }
             // Monitor frames its job, and the plate's model may arrive behind it.
@@ -3358,8 +4286,10 @@ impl App {
                 cx.action(ShellAction::FrameFrom { bounds, look: vec3(0.0, 0.0, 1.0), up: vec3(0.0, 1.0, 0.0) });
             }
             switch_watch::mark("scene");
-            self.committed_notice = self.committed_notice_for(&ev);
-            self.state.ui.notices.stand(NoticeView::Plate, self.committed_notice.clone());
+            let (text, is_err) = self.committed_notice_for(&ev);
+            self.committed_notice = text;
+            self.committed_notice_error = is_err;
+            self.apply_committed_notice();
             self.notice_is_preview = false;
             self.ui.window(cx, ids!(main_window)).set_title(cx, &format!("{} · Fab", self.status.name));
             self.refresh_steps(cx, true);
@@ -3374,34 +4304,30 @@ impl App {
                 None
             }
         });
+        let cancelled = model_host::reason(&done.text) == "cancelled";
         if let Some(message) = step_notice {
-            self.state.ui.notices.say(NoticeView::Plate, message);
+            self.notice_is_preview = false;
+            if !done.ok && done.update.is_none() {
+                self.state.ui.notices.error(NoticeView::Plate, message);
+            } else {
+                self.state.ui.notices.warn(NoticeView::Plate, message);
+            }
         } else if done.update.is_some() {
             if let Some(message) = cap_line.take() {
-                self.state.ui.notices.say(NoticeView::Plate, message);
+                self.state.ui.notices.warn(NoticeView::Plate, message);
             }
-        } else if !handled_print_setup_fail && !done.ok && !self.calls.pending.contains_key(&done.id) && !self.host.as_ref().and_then(|h| h.call_job(done.id)).and_then(|j| makepad_widgets::jobs::board().get(j)).is_some_and(|j| j.shown_elsewhere) {
-            // A command of Fab's own failed: say why (a job shown in a place of its own, a load
-            // on the view's progress card, says it there, and a cancelled load leaves the bed's
-            // line as it was).
-            let message = makepad_script::syntax::parse_value(&done.text)
-                .ok()
-                .and_then(|v| v.field("error").and_then(|f| f.value.string().map(str::to_string)))
-                .unwrap_or(done.text.clone());
-            // A failure the job strip already shows in full (its line is not cut short) is said
-            // once, there; a longer reason keeps its plain text.
-            let job_reason = model_host::job_reason(&done.text);
-            let on_strip = makepad_widgets::jobs::snapshot().iter().any(|j| {
-                matches!(&j.end, makepad_widgets::jobs::JobEnd::Failed { reason, .. } if *reason == job_reason) && j.line().chars().count() <= fab::ui::job_strip::JOB_LINE_CHARS
-            });
-            match cap_line.take() {
-                Some(m) => self.state.ui.notices.say(NoticeView::Plate, m),
-                None if on_strip => self.state.ui.notices.clear(NoticeView::Plate),
-                None => self.state.ui.notices.stand(NoticeView::Plate, message),
-            }
+        } else if !handled_print_setup_fail && !done.ok && !cancelled && !self.calls.pending.contains_key(&done.id) && !self.host.as_ref().and_then(|h| h.call_job(done.id)).and_then(|j| makepad_widgets::jobs::board().get(j)).is_some_and(|j| j.shown_elsewhere) {
+            // A modeling command of Fab's own failed: always surface a red status bar warning
+            // with the cleaned human-readable reason (even when the job strip also shows it).
+            let message = fail_line
+                .or_else(|| cap_line.take())
+                .unwrap_or_else(|| format!("Operation failed: {}", modeling_failure_why(&done.text)));
+            self.notice_is_preview = false;
+            self.state.ui.notices.error(NoticeView::Plate, message);
         }
         if self.delete_jobs.remove(&done.id) && done.ok {
             self.committed_notice.clear();
+            self.committed_notice_error = false;
         }
         self.request_reslice();
         if self.state.print.sending.len() > sending_before { cx.action(ShellAction::SetWorkspace(Workspace::Monitor)); }
@@ -3447,6 +4373,7 @@ impl App {
             Some(Err(e)) => self.calls.finish(done.id, chat::Answer { ok: false, text: format!("{{\"error\":{:?}}}", e), images: Vec::new() }),
             None => self.calls.finish(done.id, chat::Answer { ok: done.ok, text: if done.ok { done.text.clone() } else { shown_error(&done.text) }, images: done.images.iter().map(|(l, png)| (l.clone(), std::sync::Arc::from(png.as_slice()))).collect() }),
         }
+        self.post_op_on_done(cx, done, switched);
         // Panels in dock tabs draw in their own lists: redraw everything.
         cx.redraw_all();
     }
@@ -3535,7 +4462,11 @@ impl App {
             let h = (hint * scale).floor() / scale;
             let sign = if mid < 0.0 { -1.0 } else { 1.0 };
             let candidate = fab::params::ParamValue::Num(sign * h);
-            (h > 0.0 && !cap.knows(&candidate) && cap.blocked(&candidate).is_none()).then_some(candidate)
+            if h > 0.0 && !cap.knows(&candidate) && cap.blocked(&candidate).is_none() {
+                return Some(candidate);
+            }
+            let step_past = fab::params::ParamValue::Num(sign * (((h + 1.0 / scale) * scale).round() / scale));
+            (h > 0.0 && !cap.knows(&step_past) && cap.blocked(&step_past).is_none()).then_some(step_past)
         });
         let next = if let Some(value) = hint_probe.or(probe_default) {
             Some((value, false))
@@ -3573,7 +4504,14 @@ impl App {
         use fab::api::SketchMake;
         let v = value.num()?;
         let part = self.state.plate.parts.iter().find(|p| p.object == object)?;
-        let (instance, name, make) = self.state.plate.sketch_solids.iter().find(|(i, n, _)| *i == part.script && *n == part.name)?;
+        let emitted = part.object.split_once('/').map_or(part.name.as_str(), |(_, n)| n);
+        let stem = emitted.strip_suffix("_done").unwrap_or(emitted);
+        let (instance, name, make) = self
+            .state
+            .plate
+            .sketch_solids
+            .iter()
+            .find(|(i, n, _)| *i == part.script && (*n == stem || *n == emitted || *n == part.name))?;
         let param = key.rsplit(['.', '/', ':']).next()?;
         let suffix = param.strip_prefix(name.as_str())?;
         let mut next = make.clone();
@@ -3680,8 +4618,27 @@ impl App {
                 match placed {
                     Ok(mut edit) if edit.fields.len() == 1 => {
                         let (key, value) = edit.fields.remove(0);
-                        let (object, value) = (object.clone(), param_view::value(&value));
-                        self.param_action(cx, &if *done { P::Commit { object, key, value } } else { P::Preview { object, key, value } });
+                        let base_snap = if *done { self.capture_post_op_base() } else { None };
+                        let prev_job = self.param_job;
+                        let (obj_c, val_c) = (object.clone(), param_view::value(&value));
+                        self.param_action(cx, &if *done { P::Commit { object: obj_c, key, value: val_c } } else { P::Preview { object: obj_c, key, value: val_c } });
+                        if *done && self.param_job != prev_job {
+                            if let Some(id) = self.param_job {
+                                let anchor = pivot.unwrap_or_else(|| self.post_op_anchor_for_object(Some(object)));
+                                self.post_op.stage_pending(
+                                    id,
+                                    post_op::LastOpKind::FeaturePlace {
+                                        object: object.clone(),
+                                        feature: feature.clone(),
+                                        gesture,
+                                        pivot: *pivot,
+                                    },
+                                    anchor,
+                                    self.state.view.active_plate(),
+                                    base_snap,
+                                );
+                            }
+                        }
                     }
                     Ok(edit) if edit.fields.len() > 1 => {
                         let changes_res: Result<Vec<fab_model::Change>, String> = match &self.program {
@@ -3695,7 +4652,7 @@ impl App {
                         let changes = match changes_res {
                             Ok(ch) => ch,
                             Err(e) => {
-                                self.state.ui.notices.say(NoticeView::Plate, e);
+                                self.state.ui.notices.error(NoticeView::Plate, modeling_failure_why(&e));
                                 cx.redraw_all();
                                 return;
                             }
@@ -3747,6 +4704,9 @@ impl App {
                             if !self.field_drawn(object) && self.state.params.rebuilding.as_ref().is_none_or(|r| r.object != *object) {
                                 self.state.params.rebuilding = Some(fab::params::Rebuilding { object: object.clone(), since: Cx::time_now() });
                             }
+                            let base_snap = self.capture_post_op_base();
+                            let anchor = pivot.unwrap_or_else(|| self.post_op_anchor_for_object(Some(object)));
+                            let pane = self.state.view.active_plate();
                             if let Some(host) = &mut self.host {
                                 host.cancel_subobject_split();
                                 self.preview_floor = host.cancel_preview();
@@ -3758,13 +4718,25 @@ impl App {
                                     }
                                 }
                                 self.param_commit = Some(ParamCommit { id, key: primary_key, said: None, value: primary_model_val });
+                                self.post_op.stage_pending(
+                                    id,
+                                    post_op::LastOpKind::FeaturePlace {
+                                        object: object.clone(),
+                                        feature: feature.clone(),
+                                        gesture,
+                                        pivot: *pivot,
+                                    },
+                                    anchor,
+                                    pane,
+                                    base_snap,
+                                );
                             }
                             cx.redraw_all();
                         }
                     }
                     Ok(_) => {}
                     Err(e) => {
-                        self.state.ui.notices.say(NoticeView::Plate, e);
+                        self.state.ui.notices.error(NoticeView::Plate, modeling_failure_why(&e));
                         cx.redraw_all();
                     }
                 }
@@ -3879,7 +4851,7 @@ impl App {
                 if good.is_none() && self.param_job.is_none() && self.committed_params.iter().find_map(|pp| pp.param(key)).is_some_and(|p| p.formula.is_none() && p.value == asked) {
                     self.param_action(cx, &P::Cancel { object: object.clone() });
                     if let Some(m) = said {
-                        self.state.ui.notices.say(NoticeView::Plate, m);
+                        self.state.ui.notices.error(NoticeView::Plate, m);
                     }
                     return;
                 }
@@ -3912,6 +4884,11 @@ impl App {
                 if !field && self.state.params.rebuilding.as_ref().is_none_or(|r| r.object != *object) {
                     self.state.params.rebuilding = Some(fab::params::Rebuilding { object: object.clone(), since: Cx::time_now() });
                 }
+                let base_snap = self.capture_post_op_base();
+                let staged_param = fab::tools::post_op::take_gesture();
+                let pv_meta = self.param_view(key);
+                let anchor_fallback = self.post_op_anchor_for_object(Some(object));
+                let active_pane = self.state.view.active_plate();
                 let Some(host) = &mut self.host else { return };
                 // A preview still to come is older than the commit: never shown over it. One
                 // building the value let go goes on: the commit reads what it builds.
@@ -3927,6 +4904,49 @@ impl App {
                     }
                 }
                 self.param_commit = Some(ParamCommit { id, key: key.clone(), said, value: param_view::model_value(&asked) });
+                if matches!(asked, fab::params::ParamValue::Num(_) | fab::params::ParamValue::Point(_) | fab::params::ParamValue::Profile(_)) {
+                    let param_op = match staged_param {
+                        Some(fab::tools::post_op::GestureHint::ParamHandle {
+                            key: k, label, unit, min, max, integer, precision, point_index, anchor_mm, pane, ..
+                        }) if k == *key => Some((
+                            post_op::LastOpKind::ParamHandle {
+                                key: k, label, unit, min, max, integer, precision, point_index, value: asked.clone(),
+                            },
+                            anchor_mm,
+                            pane,
+                        )),
+                        _ => pv_meta.map(|p| {
+                            let unit: &'static str = match p.kind {
+                                fab::params::ParamKind::Angle => "°",
+                                fab::params::ParamKind::Ratio => "×",
+                                fab::params::ParamKind::Count => "",
+                                _ => "mm",
+                            };
+                            let integer = matches!(p.kind, fab::params::ParamKind::Count);
+                            let prec = fab::params::precision(p.kind, p.step).clamp(0, 3) as u8;
+                            let lo = p.limits[0].unwrap_or(p.min.min(-2000.0));
+                            let hi = p.limits[1].unwrap_or(p.max.max(2000.0));
+                            (
+                                post_op::LastOpKind::ParamHandle {
+                                    key: key.clone(),
+                                    label: p.label.clone(),
+                                    unit,
+                                    min: lo,
+                                    max: hi,
+                                    integer,
+                                    precision: prec,
+                                    point_index: None,
+                                    value: asked.clone(),
+                                },
+                                anchor_fallback,
+                                active_pane,
+                            )
+                        }),
+                    };
+                    if let Some((kind, anchor_mm, pane)) = param_op {
+                        self.post_op.stage_pending(id, kind, anchor_mm, pane, base_snap);
+                    }
+                }
             }
             P::Link { object, key, code, value } => {
                 if self.param_job.is_none() && self.committed_params.iter().find_map(|pp| pp.param(key)).and_then(|p| p.formula.as_deref()) == Some(code.as_str()) {
@@ -3972,6 +4992,7 @@ impl App {
                     self.state.params.rebuilding = None;
                 }
             }
+            P::SetBevelStyle(_) | P::SetBevelTension { .. } => {}
         }
         if matches!(a, P::Commit { .. } | P::Link { .. }) && self.state.steps.editing.is_some() {
             self.step_view.edit_job = self.param_job;
@@ -3981,6 +5002,24 @@ impl App {
             fab::ui::redraw_now(cx, &self.ui, &[ids!(tab_viewport), ids!(shape_handles), ids!(tab_part), ids!(xr)]);
         } else {
             cx.redraw_all();
+        }
+    }
+
+    /// Re-apply optimistic `SketchSet` spline updates still in flight on the worker so 2D
+    /// curves and Bezier handles never snap back before their `HostAction::Done` arrives.
+    fn apply_pending_sketches(&mut self) {
+        for (_, instance, splines) in &self.sketch_pending {
+            for updated in splines {
+                if let Some(existing) = self
+                    .state
+                    .plate
+                    .sketches
+                    .iter_mut()
+                    .find(|s| s.instance == *instance && s.name == updated.name)
+                {
+                    *existing = updated.clone();
+                }
+            }
         }
     }
 
@@ -4000,22 +5039,29 @@ impl App {
         }
         self.clear_lost(cx);
         if std::mem::take(&mut self.notice_is_preview) {
-            self.state.ui.notices.stand(NoticeView::Plate, self.committed_notice.clone());
+            self.apply_committed_notice();
         }
-        if !self.previewing {
+        let restore_sketch = std::mem::take(&mut self.sketch_restorable);
+        if !self.previewing && !restore_sketch {
             return;
         }
+        let was_previewing = self.previewing;
         self.previewing = false;
-        self.state.params.parts = self.committed_params.clone();
+        if was_previewing {
+            self.state.params.parts = self.committed_params.clone();
+        }
         if let Some(ev) = self.plate.clone() {
             self.plate_revision += 1;
             self.state.plate = plate_edit::plate_info(self.program.as_ref().map(|(c, _)| c.as_ref()), &ev, self.plate_revision);
+            self.apply_pending_sketches();
             self.show_eyes();
             self.state.sync_plate_elements();
         }
-        if let Some(scene) = self.model_scene.clone() {
-            if !self.wants_bed_only() {
-                cx.action(ShellAction::SceneUpdated { scene, frame: false });
+        if was_previewing {
+            if let Some(scene) = self.model_scene.clone() {
+                if !self.wants_bed_only() {
+                    cx.action(ShellAction::SceneUpdated { scene, frame: false });
+                }
             }
         }
         self.ui.redraw(cx);
@@ -4516,7 +5562,7 @@ impl App {
                 let edit = fab_model::Edit::Rename { solid: id.clone(), to: to.clone() };
                 let Some(inst) = self.program.as_ref().and_then(|(p, _)| p.instance(&self.state.source.instance)) else { return };
                 if let Err(message) = makepad_model_script::lang::edit::apply(&inst.script.program, &edit) {
-                    self.state.ui.notices.say(NoticeView::Plate, message);
+                    self.state.ui.notices.error(NoticeView::Plate, format!("Rename failed: {}", modeling_failure_why(&message)));
                     self.ui.redraw(cx);
                     return;
                 }
@@ -4568,7 +5614,7 @@ impl App {
                         }
                     }
                     Err(message) => {
-                        self.state.ui.notices.say(NoticeView::Plate, message);
+                        self.state.ui.notices.error(NoticeView::Plate, modeling_failure_why(&message));
                         self.ui.redraw(cx);
                     }
                 }
@@ -4602,7 +5648,6 @@ impl App {
                 match op {
                     "Fillet" | "BrepFillet" => { self.round_start(cx, fab_ai::round::Op::Round); return; }
                     "Chamfer" | "BrepChamfer" => { self.round_start(cx, fab_ai::round::Op::Chamfer); return; }
-                    "Hole" | "BrepHole" => { self.round_start(cx, fab_ai::round::Op::Hole); return; }
                     "Mirror" | "BrepMirror" => { self.round_start(cx, fab_ai::round::Op::Mirror); return; }
                     "Shell" | "BrepShell" => { self.round_start(cx, fab_ai::round::Op::Shell); return; }
                     "Offset" | "BrepOffset" => { self.round_start(cx, fab_ai::round::Op::Offset); return; }
@@ -4722,8 +5767,9 @@ impl App {
             return;
         }
         self.plate = Some(ev.clone());
+        self.pose.sync(self.plate.as_ref(), &mut self.state);
         self.model_scene = Some(scene.clone());
-        if !self.previewing && !self.showing_bed && self.state.plate.whole.is_none() && !self.subobject_drag.is_active() {
+        if !self.previewing && !self.taper_shown && !self.showing_bed && self.state.plate.whole.is_none() && !self.subobject_drag.is_active() {
             cx.action(ShellAction::SceneUpdated { scene: scene.clone(), frame: false });
         }
     }
@@ -4750,8 +5796,9 @@ impl App {
                 Err(e) if !e.is_empty() => Some((p.line.map(|(l, _)| l.saturating_sub(1) as usize), shown_error(e))),
                 _ => None,
             };
-            let Some(tab) = self.state.source.tab_mut() else { return };
-            tab.problem = problem.clone();
+            if let Some(tab) = self.state.source.tab_mut() {
+                tab.problem = problem.clone();
+            }
             if self.state.source.viewed.as_ref() == Some(&self.state.source.file) {
                 self.state.source.problem = problem;
             }
@@ -4761,7 +5808,9 @@ impl App {
                     self.restore_committed(cx);
                     return;
                 }
-                Err(_) => {
+                Err(e) => {
+                    self.state.ui.notices.error(NoticeView::Plate, format!("Build failed: {}", modeling_failure_why(e)));
+                    self.notice_is_preview = true;
                     cx.redraw_all();
                     return;
                 }
@@ -4789,7 +5838,7 @@ impl App {
                 }
                 self.mark_lost(cx, &ev.lost, update.4.as_ref().map(|(c, _)| c), p.value.clone().map(|v| (p.key.clone(), v)));
                 if let Some(lost) = ev.lost.first() {
-                    self.state.ui.notices.say(NoticeView::Plate, format!("{} · draft built in {:.0} ms: {}", p.key, ev.millis, lost.hint));
+                    self.state.ui.notices.warn(NoticeView::Plate, format!("{} · draft built in {:.0} ms: {}", p.key, ev.millis, lost.hint));
                 } else {
                     self.state.ui.notices.clear(NoticeView::Plate);
                 }
@@ -4806,10 +5855,14 @@ impl App {
                                 held.message = if key.ends_with("/merged_seam") {
                                     merge::seam_cap_message(held.hold.num().unwrap_or(0.0), &held.why)
                                 } else {
-                                    pv.as_ref().map(|pv| fab::params::cap_message(pv, &held.hold, &held.why)).unwrap_or_else(|| held.why.clone())
+                                    pv.as_ref().map(|pv| fab::params::cap_message(pv, &held.hold, &held.why)).unwrap_or_else(|| modeling_failure_why(&held.why))
                                 };
                             }
-                            self.state.ui.notices.say(NoticeView::Plate, held.message.clone());
+                            if held.hold.num().is_some_and(|v| v.abs() <= 1e-6) {
+                                self.state.ui.notices.error(NoticeView::Plate, held.message.clone());
+                            } else {
+                                self.state.ui.notices.warn(NoticeView::Plate, held.message.clone());
+                            }
                         }
                         if !is_re_preview { self.cap_step(key); }
                     } else {
@@ -4837,7 +5890,7 @@ impl App {
                             if key.ends_with("/merged_seam") {
                                 merge::seam_cap_message(h.num().unwrap_or(0.0), why)
                             } else {
-                                pv.as_ref().map(|pv| fab::params::cap_message(pv, h, why)).unwrap_or_else(|| why.to_string())
+                                pv.as_ref().map(|pv| fab::params::cap_message(pv, h, why)).unwrap_or_else(|| modeling_failure_why(why))
                             }
                         };
                         let next = self.held.as_ref().filter(|h| h.key == *key)
@@ -4847,22 +5900,31 @@ impl App {
                                 held.why = e.clone();
                                 held.message = format_cap(&held.hold, e);
                                 held.next = None;
-                                self.state.ui.notices.say(NoticeView::Plate, held.message.clone());
+                                if held.hold.num().is_some_and(|v| v.abs() <= 1e-6) {
+                                    self.state.ui.notices.error(NoticeView::Plate, held.message.clone());
+                                } else {
+                                    self.state.ui.notices.warn(NoticeView::Plate, held.message.clone());
+                                }
                             }
                             if !is_re_preview { self.cap_step(key); }
                         } else {
                             let message = format_cap(&hold, e);
+                            let blocked_at_zero = hold.num().is_some_and(|v| v.abs() <= 1e-6);
                             self.state.params.cap(key, hold.clone(), Cx::time_now(), true);
-                            self.state.ui.notices.say(NoticeView::Plate, message.clone());
+                            if blocked_at_zero {
+                                self.state.ui.notices.error(NoticeView::Plate, message.clone());
+                            } else {
+                                self.state.ui.notices.warn(NoticeView::Plate, message.clone());
+                            }
                             self.held = Some(Held { key: key.clone(), hold, why: e.clone(), message, next: None });
                             self.cap_step(key);
                         }
                     } else {
-                        self.state.ui.notices.say(NoticeView::Plate, e.clone());
+                        self.state.ui.notices.error(NoticeView::Plate, modeling_failure_why(e));
                     }
                 }
             }
-            Err(e) => self.state.ui.notices.say(NoticeView::Plate, e.clone()),
+            Err(e) => self.state.ui.notices.error(NoticeView::Plate, modeling_failure_why(e)),
         }
         self.notice_is_preview = true;
         self.ui.redraw(cx);
@@ -5903,8 +6965,9 @@ impl App {
         }
         if changed { self.remap(); }
         // Every issue entry point navigates the plate, including from a held Monitor job.
+        // In 3D Analysis mode, stay in Analysis with the live heatmap instead of switching to Slice.
         if let A::SelectIssue(index) = a {
-            if self.state.print.report().issues.get(*index).is_some() {
+            if self.state.print.report().issues.get(*index).is_some() && !self.state.analysis_mode() {
                 if self.state.print.monitor_holds() {
                     self.dispatch(cx, &ShellAction::SetWorkspace(Workspace::Design));
                 }
@@ -5917,14 +6980,17 @@ impl App {
             return changed;
         }
         if let fab::print::PrintAction::SurfaceOverlay(overlay) = a {
+            self.shown_overlay = *overlay;
             if let Some(host) = &mut self.host { host.overlay(*overlay); }
         }
         if let fab::print::PrintAction::SelectIssue(index) = a {
             if let Some(issue) = self.state.print.report().issues.get(*index) {
                 let b = issue.footprint;
-                let z = issue.at_mm[2] as f32 * 0.001;
-                let min = vec3(b.min[0] as f32 * 0.001 - 0.003, b.min[1] as f32 * 0.001 - 0.003, z - 0.003);
-                let max = vec3(b.max[0] as f32 * 0.001 + 0.003, b.max[1] as f32 * 0.001 + 0.003, z + 0.003);
+                let pad = if self.state.analysis_mode() { 0.008 } else { 0.003 };
+                let z_lo = (issue.lowest_z.min(issue.at_mm[2]) as f32) * 0.001 - pad;
+                let z_hi = (issue.highest_z.max(issue.at_mm[2]) as f32) * 0.001 + pad;
+                let min = vec3(b.min[0] as f32 * 0.001 - pad, b.min[1] as f32 * 0.001 - pad, z_lo);
+                let max = vec3(b.max[0] as f32 * 0.001 + pad, b.max[1] as f32 * 0.001 + pad, z_hi);
                 cx.action(ShellAction::FrameBox(fab::Aabb { min, max }));
             }
         }
@@ -6051,27 +7117,87 @@ impl App {
         self.after_views.retain(|id, _| pending.contains_key(id));
     }
 
-    /// File > New Plate: the plate on the bed is saved (it stays in Open Recent), an empty one
-    /// takes its place.
-    /// A new plate, in a fresh workspace: a temporary layout goes back, and the shown
-    /// workspace returns to its own layout and mode (one step its menu's "Undo layout change"
-    /// takes back).
+    /// File > New: reopen the app launch view (3D view on the left, Project browser docked on the
+    /// right) so the user can choose a new project type (`Design`, `Print`, `Electronics`),
+    /// prompt the AI, or open an existing project from the browser.
     fn new_plate(&mut self, cx: &mut Cx) {
+        let was_modeling = self.state.modeling();
+        if self.state.print.test_mode {
+            cx.action(fab::print::PrintAction::TestMode(false));
+        }
+        if self.state.render_mode() == fab::api::RenderMode::Slice {
+            cx.action(ShellAction::SetRenderMode(self.state.normal_mode()));
+        }
+        self.state.open_startup_view();
+        self.sync_modeling_plate_state(cx, was_modeling);
+        self.ui.redraw(cx);
+        cx.redraw_all();
+    }
+
+    /// Start a new empty project in the chosen workflow (`Design`, `Print`, or `Electronics`).
+    /// Dismisses any temporary layout, smoothly closes the Project browser dock (plus Slicer
+    /// and Printers tabs if open), and switches directly into the chosen mode or workspace.
+    fn new_project(&mut self, cx: &mut Cx, kind: fab::api::NewProjectKind) {
+        use fab::api::NewProjectKind;
+        use fab::ui::areas::WorkspaceOp;
+        use fab::ui::editors::Editor;
         self.bed_asked(cx);
         self.send_typing();
         self.model_command("new", &[], false);
-        // a fresh layout has no Program beside the plate (its toggle off, its width kept)
-        let (_, width) = fab::view_prefs::load_code();
-        fab::view_prefs::save_code(false, width);
         let list = &self.state.ui.workspaces;
-        // the new plate in the default workspace (3D modeling, at its own layout), whichever
-        // showed before (the Project browser's, say); none in the row: the shown one
-        let shown = list.of_origin(fab::workspaces::Origin::Design).unwrap_or_else(|| list.after_dismiss());
         if list.temp_shown() {
             cx.action(ShellAction::EditWorkspaces(fab::workspaces::ListOp::Dismiss));
         }
-        cx.action(ShellAction::SwitchWorkspace(shown));
-        cx.action(ShellAction::EditWorkspaces(fab::workspaces::ListOp::Reset(shown)));
+        match kind {
+            NewProjectKind::Design | NewProjectKind::Print => {
+                let base = list.after_dismiss();
+                let shown = if list.get(base).is_some_and(|d| d.shows(fab::ui::editors::Family::Plate) && d.mode.is_none()) {
+                    base
+                } else {
+                    list.of_origin(fab::workspaces::Origin::Design).unwrap_or(base)
+                };
+                let to_close: Vec<_> = list
+                    .get(shown)
+                    .map(|d| {
+                        let all = d.tree.instances();
+                        let unwanted: Vec<_> = all
+                            .iter()
+                            .copied()
+                            .filter(|(_, i)| matches!(i.editor, Editor::Plates | Editor::Slicer | Editor::Printer))
+                            .collect();
+                        if unwanted.len() < all.len() { unwanted } else { Vec::new() }
+                    })
+                    .unwrap_or_default();
+                if shown != list.current {
+                    cx.action(ShellAction::SwitchWorkspace(shown));
+                }
+                if !self.state.ui.in_mode(PlateMode::Design) {
+                    cx.action(ShellAction::SetPlateMode(PlateMode::Design));
+                }
+                if self.state.print.test_mode {
+                    cx.action(fab::print::PrintAction::TestMode(false));
+                }
+                if kind == NewProjectKind::Design {
+                    cx.action(ShellAction::SetModeling(true));
+                    if self.state.render_mode() == fab::api::RenderMode::Slice {
+                        cx.action(ShellAction::SetRenderMode(self.state.normal_mode()));
+                    }
+                } else {
+                    cx.action(ShellAction::SetModeling(false));
+                }
+                if !to_close.is_empty() {
+                    cx.action(ShellAction::LayoutGroup(true));
+                    for (area, instance) in to_close {
+                        cx.action(ShellAction::EditAreas(WorkspaceOp::CloseTab { area, instance }));
+                    }
+                    cx.action(ShellAction::LayoutGroup(false));
+                }
+            }
+            NewProjectKind::Electronics => {
+                cx.action(ShellAction::ClosePlates);
+                cx.action(ShellAction::SetWorkspace(Workspace::Electronics));
+            }
+        }
     }
 
     /// A demo plate, by key ([`demo_part::DEMOS`]).
@@ -6334,6 +7460,24 @@ impl App {
         s.scene_state.selection.set.iter().filter_map(|e| s.plate.part_of(*e)).map(|i| s.plate.parts[i].object.clone()).collect()
     }
 
+    fn select_all_objects(&mut self, cx: &mut Cx) {
+        if self.round.is_none() && !self.state.picks.list.is_empty() {
+            self.pick_action(cx, &fab::tools::picks::PickAction::Clear);
+        }
+        let picked: Vec<ElementId> = self
+            .state
+            .scene
+            .elements
+            .iter()
+            .map(|e| e.id)
+            .filter(|id| self.state.is_visible(*id) && !self.state.plate.is_context(*id))
+            .collect();
+        let picked_splines = fab::tools::sketch::all_selectable(&self.state, &picked);
+        fab::tools::sketch::apply_marquee(cx, &self.state, picked_splines, false);
+        cx.action(ShellAction::SelectSet(picked));
+        fab::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
+    }
+
     fn copy_or_cut(&mut self, cx: &mut Cx, cut: bool) {
         if self.state.ui.in_mode(PlateMode::Mechanics) {
             return;
@@ -6375,7 +7519,7 @@ impl App {
                 self.state.ui.notices.say(NoticeView::Plate, summary);
             }
             Err(why) => {
-                self.state.ui.notices.say(NoticeView::Plate, why);
+                self.state.ui.notices.error(NoticeView::Plate, why);
             }
         }
         cx.redraw_all();
@@ -6405,14 +7549,14 @@ impl App {
                 if let Some(host) = &mut self.host {
                     self.preview_floor = host.cancel_preview();
                     let job = host.edit(plan.changes);
-                    self.paste_job = Some((job, plan.select_splines, plan.select_objects));
+                    self.paste_job = Some((job, "Paste", plan.select_splines, plan.select_objects));
                     self.state.ui.notices.say(NoticeView::Plate, plan.summary);
                 } else {
-                    self.state.ui.notices.say(NoticeView::Plate, "The plate is not ready to paste yet.".into());
+                    self.state.ui.notices.error(NoticeView::Plate, "Paste failed: the plate is not ready yet.".into());
                 }
             }
             Err(why) => {
-                self.state.ui.notices.say(NoticeView::Plate, why);
+                self.state.ui.notices.error(NoticeView::Plate, format!("Paste failed: {}", modeling_failure_why(&why)));
             }
         }
         cx.redraw_all();
@@ -6486,7 +7630,7 @@ impl App {
         }
         let Some((_, _, now)) = self.state.plate.sketch_solids.iter().find(|(i, n, _)| *i == live.instance && n == name) else { return false };
         let (Some(t0), Some(t1), Some(h0), Some(h1)) = (taper_of(now), taper_of(make), height_of(now), height_of(make)) else { return false };
-        if h0 <= 1e-6 || h1 <= 1e-6 {
+        if h0.abs() <= 1e-6 || h1.abs() <= 1e-6 || h0.signum() != h1.signum() {
             return false;
         }
         let bevel_edit = match (now, make) {
@@ -6539,14 +7683,28 @@ impl App {
         };
         let Some(plate) = self.plate.clone() else { return false };
         let prefix = format!("{}/", live.instance);
-        let Some(i) = plate.plate.parts.iter().position(|p| p.name == *name && p.object.starts_with(&prefix)) else { return false };
         let started = std::time::Instant::now();
         let (c, z0) = (centre(&s.points), s.z);
         let mut ev = (*plate).clone();
-        let Some(rm) = ev.render.get_mut(i) else { return false };
+        let (to_plate, rm) = if let Some(i) = plate.plate.parts.iter().position(|p| p.name == *name && p.object.starts_with(&prefix)) {
+            let to_plate = plate.model_to_plate.get(i).copied();
+            let Some(rm) = ev.render.get_mut(i) else { return false };
+            (to_plate, rm)
+        } else if let Some(i) = plate.plate.excluded.iter().position(|e| e.part.name == *name && e.part.object.starts_with(&prefix)) {
+            let to_plate = Some(plate.plate.excluded[i].model_to_plate);
+            let Some(rm) = ev.plate.excluded.get_mut(i).map(|e| &mut e.render) else { return false };
+            (to_plate, rm)
+        } else {
+            return false;
+        };
 
+        let (has_post_ops, sole_cap) = self.program.as_ref()
+            .and_then(|(c, _)| plate_edit::sketch_of(c, &live.instance))
+            .map(|(_, sk, _)| (sk.has_post_ops(name), sk.sole_cap_bevel_post_op(name)))
+            .unwrap_or((false, None));
+        let usable_cap = sole_cap.filter(|cap| !cap.has_custom_mode);
         let mut built_bevel = false;
-        if bevel_edit || s.plane.is_some() {
+        if bevel_edit || s.plane.is_some() || usable_cap.is_some() {
             let extrude_vals = match make {
                 SketchMake::Extrude { height, top, bottom, top_chamfer, bottom_chamfer, taper, twist, .. } => {
                     Some((*height, *top, *bottom, *top_chamfer, *bottom_chamfer, *taper, *twist))
@@ -6557,17 +7715,31 @@ impl App {
                 _ => None,
             };
             if let Some((height, top, bottom, top_chamfer, bottom_chamfer, taper, twist)) = extrude_vals {
-                // Only replace with the sketch-space procedural preview when the part is still
-                // aligned with its sketch (i.e. not moved/rotated/scaled via `place(...)`).
-                let unplaced = self.state.plate.parts.iter()
-                    .find(|p| p.object == plate.plate.parts[i].object)
-                    .is_some_and(|p| {
-                        p.origin.iter().all(|v| v.abs() < 0.05)
-                            && p.turn.iter().all(|v| v.abs() < 0.05)
-                            && p.scale.iter().all(|v| (*v - 1.0).abs() < 1e-3)
-                    });
-                if unplaced {
-                    if let Some(mesh) = bevel_preview::extrude_mesh(s, height, top, bottom, top_chamfer, bottom_chamfer, taper, twist) {
+                // Use the procedural preview whenever no post-op edge bevels are chained onto the
+                // extrusion OR when the sole post-op is a standard full-cap bevel (which folds into
+                // top/bottom preview or is absorbed when dragging that cap's diamond handle).
+                let eff_bevels = if !has_post_ops {
+                    Some((top, top_chamfer, bottom, bottom_chamfer))
+                } else if let Some(cap) = usable_cap {
+                    if cap.is_top {
+                        if top > 1e-4 {
+                            Some((top, top_chamfer, bottom, bottom_chamfer))
+                        } else {
+                            Some((cap.size, cap.chamfer, bottom, bottom_chamfer))
+                        }
+                    } else if bottom > 1e-4 {
+                        Some((top, top_chamfer, bottom, bottom_chamfer))
+                    } else {
+                        Some((top, top_chamfer, cap.size, cap.chamfer))
+                    }
+                } else {
+                    None
+                };
+                if let Some((eff_top, eff_top_ch, eff_bot, eff_bot_ch)) = eff_bevels {
+                    if let Some(mut mesh) = bevel_preview::extrude_mesh(s, height, eff_top, eff_bot, eff_top_ch, eff_bot_ch, taper, twist) {
+                        if let Some(m) = to_plate {
+                            bevel_preview::place_mesh(&mut mesh, &m);
+                        }
                         *rm = mesh;
                         built_bevel = true;
                     }
@@ -6579,7 +7751,10 @@ impl App {
         }
 
         if !built_bevel {
-            let straight = (t0 - 1.0).abs() < 1e-6 && (t1 - 1.0).abs() < 1e-6;
+            let straight = (t0[0] - 1.0).abs() < 1e-6
+                && (t0[1] - 1.0).abs() < 1e-6
+                && (t1[0] - 1.0).abs() < 1e-6
+                && (t1[1] - 1.0).abs() < 1e-6;
             let scale_z = h1 / h0;
             if straight {
                 for p in &mut rm.positions {
@@ -6604,10 +7779,11 @@ impl App {
                 }
             } else {
                 for p in &mut rm.positions {
-                    let k = (p[2] as f64 - z0) / h0;
-                    let f = (1.0 + (t1 - 1.0) * k.clamp(0.0, 1.0)) / (1.0 + (t0 - 1.0) * k.clamp(0.0, 1.0)).max(1e-6);
-                    p[0] = (c[0] + (p[0] as f64 - c[0]) * f) as f32;
-                    p[1] = (c[1] + (p[1] as f64 - c[1]) * f) as f32;
+                    let kc = ((p[2] as f64 - z0) / h0).clamp(0.0, 1.0);
+                    let fx = (1.0 + (t1[0] - 1.0) * kc) / (1.0 + (t0[0] - 1.0) * kc).max(1e-6);
+                    let fy = (1.0 + (t1[1] - 1.0) * kc) / (1.0 + (t0[1] - 1.0) * kc).max(1e-6);
+                    p[0] = (c[0] + (p[0] as f64 - c[0]) * fx) as f32;
+                    p[1] = (c[1] + (p[1] as f64 - c[1]) * fy) as f32;
                     p[2] = (z0 + (p[2] as f64 - z0) * scale_z) as f32;
                 }
                 // the normals again, each vertex's from the faces about it (a shared vertex is a smooth
@@ -6639,6 +7815,25 @@ impl App {
         self.taper_shown = true;
         cx.action(ShellAction::SceneUpdated { scene, frame: false });
         true
+    }
+
+    /// True when any solid in `self.state.plate.sketch_solids` depends on a spline in `live`.
+    fn sketch_live_affects_solid(&self, live: &fab::api::SketchLive) -> bool {
+        use fab::api::SketchMake;
+        let moved_names: Vec<&str> = live.splines.iter().map(|s| s.name.as_str()).collect();
+        self.state.plate.sketch_solids.iter().any(|(inst, _, make)| {
+            *inst == live.instance
+                && match make {
+                    SketchMake::Loft { of, .. } => of.iter().any(|n| moved_names.contains(&n.as_str())),
+                    SketchMake::Extrude { of, .. } | SketchMake::Wall { of, .. } | SketchMake::Lathe { of, .. } => {
+                        moved_names.contains(&of.as_str())
+                    }
+                    SketchMake::ExtrudeRegion { .. } => true,
+                    SketchMake::Sweep { profile, path } => {
+                        moved_names.contains(&profile.as_str()) || moved_names.contains(&path.as_str())
+                    }
+                }
+        })
     }
 
     /// Instant procedural mesh preview when dragging 2D shape grips (circle radius, rectangle
@@ -6693,23 +7888,31 @@ impl App {
             else {
                 return false;
             };
-            let unplaced = self
-                .state
-                .plate
-                .parts
-                .iter()
-                .find(|p| p.object == plate.plate.parts[i].object)
-                .is_some_and(|p| {
-                    p.origin.iter().all(|v| v.abs() < 0.05)
-                        && p.turn.iter().all(|v| v.abs() < 0.05)
-                        && p.scale.iter().all(|v| (*v - 1.0).abs() < 1e-3)
-                });
-            if !unplaced {
-                return false;
-            }
-            let Some(mesh) = bevel_preview::extrude_mesh(spline, *height, *top, *bottom, *top_chamfer, *bottom_chamfer, *taper, *twist) else {
+            let (has_post_ops, sole_cap) = self
+                .program
+                .as_ref()
+                .and_then(|(c, _)| plate_edit::sketch_of(c, &live.instance))
+                .map(|(_, sk, _)| (sk.has_post_ops(name), sk.sole_cap_bevel_post_op(name)))
+                .unwrap_or((false, None));
+            let (eff_top, eff_top_ch, eff_bot, eff_bot_ch) = if !has_post_ops {
+                (*top, *top_chamfer, *bottom, *bottom_chamfer)
+            } else if let Some(cap) = sole_cap.filter(|c| !c.has_custom_mode) {
+                if cap.is_top && *top <= 1e-4 {
+                    (cap.size, cap.chamfer, *bottom, *bottom_chamfer)
+                } else if !cap.is_top && *bottom <= 1e-4 {
+                    (*top, *top_chamfer, cap.size, cap.chamfer)
+                } else {
+                    return false;
+                }
+            } else {
                 return false;
             };
+            let Some(mut mesh) = bevel_preview::extrude_mesh(spline, *height, eff_top, eff_bot, eff_top_ch, eff_bot_ch, *taper, *twist) else {
+                return false;
+            };
+            if let Some(m) = plate.model_to_plate.get(i) {
+                bevel_preview::place_mesh(&mut mesh, m);
+            }
             updates.push((i, mesh));
         }
         let mut ev = (*plate).clone();
@@ -6740,6 +7943,13 @@ impl App {
                 }
                 self.restore_committed(cx);
                 return;
+            }
+            // Pure 2D splines with no dependent 3D solids already render live at 60 FPS in the
+            // overlay; never flood the B-rep worker with `preview_source` jobs while dragging them.
+            if let Some(live) = preview.as_ref() {
+                if live.remake.is_none() && !self.sketch_live_affects_solid(live) {
+                    return;
+                }
             }
             let Some(host) = &mut self.host else { return };
             match preview.as_ref().and_then(|live| plate_edit::sketch_preview(&self.program.as_ref()?.0, live)) {
@@ -6868,7 +8078,7 @@ impl App {
                 }
                 self.restore_committed(cx);
                 if let Some(h) = held {
-                    self.state.ui.notices.say(NoticeView::Plate, h.message);
+                    self.state.ui.notices.error(NoticeView::Plate, h.message);
                 }
                 cx.redraw_all();
                 return;
@@ -6887,10 +8097,33 @@ impl App {
                     self.state.params.rebuilding = Some(fab::params::Rebuilding { object, since: Cx::time_now() });
                 }
             }
+            let seam_meta = self
+                .state
+                .plate
+                .merged_seams
+                .iter()
+                .find(|s| s.instance == *instance)
+                .map(|s| (s.max, s.object.clone()));
+            let seam_anchor = self.post_op_anchor_for_object(seam_meta.as_ref().map(|(_, o)| o.as_str()));
+            let seam_max = seam_meta.map_or(50.0, |(m, _)| m);
+            let base_snap = self.capture_post_op_base();
+            let pane = self.state.view.active_plate();
             if let Some(host) = &mut self.host {
                 self.preview_floor = host.commit_preview(&key, &fab_model::params::PValue::Num(commit_signed));
                 let id = host.seam_bevel(instance.clone(), commit_val, *chamfer, good);
                 self.param_job = Some(id);
+                self.post_op.stage_pending(
+                    id,
+                    post_op::LastOpKind::SeamBevel {
+                        instance: instance.clone(),
+                        value: commit_val,
+                        chamfer: *chamfer,
+                        max: seam_max,
+                    },
+                    seam_anchor,
+                    pane,
+                    base_snap,
+                );
                 self.param_commit = Some(ParamCommit {
                     id,
                     key,
@@ -6917,13 +8150,92 @@ impl App {
                     if let Some(host) = &mut self.host {
                         self.preview_floor = host.cancel_preview();
                         let job = host.edit(edits);
-                        self.paste_job = Some((job, vec![(instance.clone(), top_spline)], Vec::new()));
+                        self.paste_job = Some((job, "Convert to loft", vec![(instance.clone(), top_spline)], Vec::new()));
                         self.state.ui.notices.say(NoticeView::Plate, format!("Converted {name} into an editable spline loft"));
                     }
                 }
                 Err(msg) => {
-                    self.state.ui.notices.say(NoticeView::Plate, msg);
+                    self.state.ui.notices.error(NoticeView::Plate, format!("Convert to loft failed: {}", modeling_failure_why(&msg)));
                 }
+            }
+            cx.redraw_all();
+            return;
+        }
+        if let PartAction::SketchEdgeLoopCut { instance, name, axis, cuts } = a {
+            if self.state.ui.in_mode(PlateMode::Mechanics) || self.state.slice_blocks_edits() {
+                self.state.ui.notices.say(NoticeView::Plate, "Switch to Design to cut edge loops.".into());
+                cx.redraw_all();
+                return;
+            }
+            let Some((c, _)) = &self.program else {
+                self.state.ui.notices.say(NoticeView::Plate, "The plate is still being built.".into());
+                cx.redraw_all();
+                return;
+            };
+            match plate_edit::edge_loop_cut_edits(c, instance, name, *axis, *cuts) {
+                Ok((edits, select_splines)) => {
+                    let base_snap = self.capture_post_op_base();
+                    let obj = format!("{instance}/{name}");
+                    let anchor_mm = self.post_op_anchor_for_object(Some(&obj));
+                    let pane = self.state.view.active_plate();
+                    if let Some(host) = &mut self.host {
+                        self.preview_floor = host.cancel_preview();
+                        let job = host.edit(edits);
+                        self.post_op.stage_pending(
+                            job,
+                            post_op::LastOpKind::SketchEdgeLoopCut {
+                                instance: instance.clone(),
+                                name: name.clone(),
+                                axis: *axis,
+                                cuts: *cuts,
+                            },
+                            anchor_mm,
+                            pane,
+                            base_snap,
+                        );
+                        let keys: Vec<(String, String)> = select_splines
+                            .into_iter()
+                            .map(|sp| (instance.clone(), sp))
+                            .collect();
+                        let count_str = if *cuts == 1 { "1 edge loop".to_string() } else { format!("{cuts} edge loops") };
+                        self.paste_job = Some((job, "Edge loop cut", keys, Vec::new()));
+                        self.state.ui.notices.say(NoticeView::Plate, format!("Cut {count_str} in {name}"));
+                    }
+                }
+                Err(msg) => {
+                    self.state.ui.notices.error(NoticeView::Plate, format!("Edge loop cut failed: {}", modeling_failure_why(&msg)));
+                }
+            }
+            cx.redraw_all();
+            return;
+        }
+        if let PartAction::FaceTransform { object, picks, label, origin, frame, op } = a {
+            if self.state.ui.in_mode(PlateMode::Mechanics) || self.state.slice_blocks_edits() {
+                self.state.ui.notices.say(NoticeView::Plate, "Switch to Design to edit faces.".into());
+                cx.redraw_all();
+                return;
+            }
+            let base_snap = self.capture_post_op_base();
+            let pre_picks = (*self.picks).clone();
+            let pane = self.state.view.active_plate();
+            if let Some(host) = &mut self.host {
+                self.preview_floor = host.cancel_preview();
+                let job = host.face_transform(object.clone(), picks.clone(), label.clone(), *origin, *frame, op.clone());
+                self.post_op.stage_pending(
+                    job,
+                    post_op::LastOpKind::FaceTransform {
+                        object: object.clone(),
+                        picks: picks.clone(),
+                        pre_picks,
+                        label: label.clone(),
+                        origin: *origin,
+                        frame: *frame,
+                        op: op.clone(),
+                    },
+                    *origin,
+                    pane,
+                    base_snap,
+                );
             }
             cx.redraw_all();
             return;
@@ -6941,17 +8253,91 @@ impl App {
             };
             match merge::surface_extrude_plan(c, ev, instance, spline, target, *height) {
                 Ok(plan) => {
+                    let base_snap = self.capture_post_op_base();
+                    let anchor_mm = self.post_op_anchor_for_spline(instance, spline);
+                    let pane = self.state.view.active_plate();
+                    let cap_targets = surface_extrude_cap_targets(
+                        c,
+                        &[(instance.clone(), spline.clone())],
+                        *height,
+                        (plan.instance.clone(), plan.object_name.clone()),
+                    );
                     if let Some(host) = &mut self.host {
                         self.preview_floor = host.cancel_preview();
                         let job = host.edit(plan.changes);
-                        self.paste_job = Some((job, Vec::new(), vec![(plan.instance, plan.object_name)]));
+                        self.post_op.stage_pending(
+                            job,
+                            post_op::LastOpKind::SketchSurfaceExtrude {
+                                splines: vec![(instance.clone(), spline.clone())],
+                                target: target.clone(),
+                                height: *height,
+                            },
+                            anchor_mm,
+                            pane,
+                            base_snap,
+                        );
+                        self.paste_job = Some((job, "Surface extrude", Vec::new(), vec![(plan.instance, plan.object_name)]));
+                        self.cap_select_job = (!cap_targets.is_empty()).then_some((job, cap_targets));
                         self.state.ui.notices.say(NoticeView::Plate, plan.summary);
                     } else {
-                        self.state.ui.notices.say(NoticeView::Plate, "The plate is not ready yet.".into());
+                        self.state.ui.notices.error(NoticeView::Plate, "Surface extrude failed: the plate is not ready yet.".into());
                     }
                 }
                 Err(msg) => {
-                    self.state.ui.notices.say(NoticeView::Plate, msg);
+                    self.state.ui.notices.error(NoticeView::Plate, format!("Surface extrude failed: {}", modeling_failure_why(&msg)));
+                }
+            }
+            cx.redraw_all();
+            return;
+        }
+        if let PartAction::SketchSurfaceExtrudeMany { splines, target, height } = a {
+            if self.state.ui.in_mode(PlateMode::Mechanics) || self.state.slice_blocks_edits() {
+                self.state.ui.notices.say(NoticeView::Plate, "Switch to Design to extrude on a surface.".into());
+                cx.redraw_all();
+                return;
+            }
+            let (Some((c, _)), Some(ev)) = (&self.program, &self.plate) else {
+                self.state.ui.notices.say(NoticeView::Plate, "The plate is still being built.".into());
+                cx.redraw_all();
+                return;
+            };
+            match merge::surface_extrude_many_plan(c, ev, splines, target, *height) {
+                Ok(plan) => {
+                    let base_snap = self.capture_post_op_base();
+                    let anchor_mm = splines
+                        .first()
+                        .map(|(i, s)| self.post_op_anchor_for_spline(i, s))
+                        .unwrap_or_else(|| self.post_op_anchor_for_object(Some(target)));
+                    let pane = self.state.view.active_plate();
+                    let cap_targets = surface_extrude_cap_targets(
+                        c,
+                        splines,
+                        *height,
+                        (plan.instance.clone(), plan.object_name.clone()),
+                    );
+                    if let Some(host) = &mut self.host {
+                        self.preview_floor = host.cancel_preview();
+                        let job = host.edit(plan.changes);
+                        self.post_op.stage_pending(
+                            job,
+                            post_op::LastOpKind::SketchSurfaceExtrude {
+                                splines: splines.clone(),
+                                target: target.clone(),
+                                height: *height,
+                            },
+                            anchor_mm,
+                            pane,
+                            base_snap,
+                        );
+                        self.paste_job = Some((job, "Surface extrude", Vec::new(), vec![(plan.instance, plan.object_name)]));
+                        self.cap_select_job = (!cap_targets.is_empty()).then_some((job, cap_targets));
+                        self.state.ui.notices.say(NoticeView::Plate, plan.summary);
+                    } else {
+                        self.state.ui.notices.error(NoticeView::Plate, "Surface extrude failed: the plate is not ready yet.".into());
+                    }
+                }
+                Err(msg) => {
+                    self.state.ui.notices.error(NoticeView::Plate, format!("Surface extrude failed: {}", modeling_failure_why(&msg)));
                 }
             }
             cx.redraw_all();
@@ -6970,17 +8356,74 @@ impl App {
             };
             match project::project_extrude_plan(c, ev, instance, spline, target, *dir, *height, *conformal) {
                 Ok(plan) => {
+                    let base_snap = self.capture_post_op_base();
+                    let anchor_mm = self.post_op_anchor_for_spline(instance, spline);
+                    let pane = self.state.view.active_plate();
                     if let Some(host) = &mut self.host {
                         self.preview_floor = host.cancel_preview();
                         let job = host.edit(plan.changes);
-                        self.paste_job = Some((job, Vec::new(), vec![(plan.instance, plan.object_name)]));
+                        self.post_op.stage_pending(
+                            job,
+                            post_op::LastOpKind::SketchProjectExtrude {
+                                instance: instance.clone(),
+                                spline: spline.clone(),
+                                target: target.clone(),
+                                dir: *dir,
+                                height: *height,
+                                conformal: *conformal,
+                            },
+                            anchor_mm,
+                            pane,
+                            base_snap,
+                        );
+                        self.paste_job = Some((job, "Project extrude", Vec::new(), vec![(plan.instance.clone(), plan.object_name.clone())]));
+                        if let Some((point, normal)) = plan.cap_plate {
+                            self.cap_select_job = Some((
+                                job,
+                                vec![CapSelectTarget {
+                                    object: (plan.instance, plan.object_name),
+                                    point,
+                                    normal,
+                                    in_model_space: false,
+                                }],
+                            ));
+                        }
                         self.state.ui.notices.say(NoticeView::Plate, plan.summary);
                     } else {
-                        self.state.ui.notices.say(NoticeView::Plate, "The plate is not ready yet.".into());
+                        self.state.ui.notices.error(NoticeView::Plate, "Project extrude failed: the plate is not ready yet.".into());
                     }
                 }
                 Err(msg) => {
-                    self.state.ui.notices.say(NoticeView::Plate, msg);
+                    self.state.ui.notices.error(NoticeView::Plate, format!("Project extrude failed: {}", modeling_failure_why(&msg)));
+                }
+            }
+            cx.redraw_all();
+            return;
+        }
+        if let PartAction::SketchSlice { splines, targets, camera } = a {
+            if self.state.ui.in_mode(PlateMode::Mechanics) || self.state.slice_blocks_edits() {
+                self.state.ui.notices.say(NoticeView::Plate, "Switch to Design to slice objects.".into());
+                cx.redraw_all();
+                return;
+            }
+            let (Some((c, _)), Some(ev)) = (&self.program, &self.plate) else {
+                self.state.ui.notices.say(NoticeView::Plate, "The plate is still being built.".into());
+                cx.redraw_all();
+                return;
+            };
+            match sketch_slice::slice_plan(c, ev, splines, targets, *camera) {
+                Ok(plan) => {
+                    if let Some(host) = &mut self.host {
+                        self.preview_floor = host.cancel_preview();
+                        let job = host.edit(plan.changes);
+                        self.paste_job = Some((job, "Slice", Vec::new(), plan.created));
+                        self.state.ui.notices.say(NoticeView::Plate, plan.summary);
+                    } else {
+                        self.state.ui.notices.error(NoticeView::Plate, "Slice failed: the plate is not ready yet.".into());
+                    }
+                }
+                Err(msg) => {
+                    self.state.ui.notices.error(NoticeView::Plate, format!("Slice failed: {}", modeling_failure_why(&msg)));
                 }
             }
             cx.redraw_all();
@@ -7006,14 +8449,14 @@ impl App {
                     if let Some(host) = &mut self.host {
                         self.preview_floor = host.cancel_preview();
                         let job = host.edit(plan.changes);
-                        self.paste_job = Some((job, Vec::new(), vec![(plan.instance, plan.object_name)]));
+                        self.paste_job = Some((job, "Compose", Vec::new(), vec![(plan.instance, plan.object_name)]));
                         self.state.ui.notices.say(NoticeView::Plate, plan.summary);
                     } else {
-                        self.state.ui.notices.say(NoticeView::Plate, "The plate is not ready to compose yet.".into());
+                        self.state.ui.notices.error(NoticeView::Plate, "Boolean failed: the plate is not ready yet.".into());
                     }
                 }
                 Err(msg) => {
-                    self.state.ui.notices.say(NoticeView::Plate, msg);
+                    self.state.ui.notices.error(NoticeView::Plate, format!("Boolean failed: {}", modeling_failure_why(&msg)));
                 }
             }
             cx.redraw_all();
@@ -7048,14 +8491,17 @@ impl App {
                     }
                 }
                 Err(message) => {
-                    self.state.ui.notices.say(NoticeView::Plate, message);
+                    self.state.ui.notices.error(NoticeView::Plate, format!("Boolean mode failed: {}", modeling_failure_why(&message)));
                     self.ui.redraw(cx);
                 }
             }
             cx.redraw_all();
             return;
         }
-        if self.state.slice_blocks_edits() && matches!(a, PartAction::Place { .. } | PartAction::Scale { .. } | PartAction::Drop { .. } | PartAction::LayFlat { .. } | PartAction::Tilt { .. } | PartAction::SetVisible { .. } | PartAction::SetHidden { .. } | PartAction::SetPrint { .. } | PartAction::Preview(Some(_)) | PartAction::Arrange | PartAction::SetArrangeGap(_) | PartAction::SeamBevel { .. } | PartAction::SetComposeRole { .. } | PartAction::SketchLoft { .. } | PartAction::SketchArray { .. } | PartAction::ObjectArray { .. } | PartAction::MakeReal { .. } | PartAction::AddPrimitive { .. }) {
+        if self.state.slice_blocks_edits() && matches!(a, PartAction::Place { .. } | PartAction::Scale { .. } | PartAction::Drop { .. } | PartAction::LayFlat { .. } | PartAction::Tilt { .. } | PartAction::SetVisible { .. } | PartAction::SetHidden { .. } | PartAction::SetPrint { .. } | PartAction::Preview(Some(_)) | PartAction::Arrange | PartAction::PinArranged | PartAction::SetArrangeGap(_) | PartAction::DuplicateLinked { .. } | PartAction::DuplicateCopy { .. } | PartAction::DuplicateParts { .. } | PartAction::SeamBevel { .. } | PartAction::SetComposeRole { .. } | PartAction::SketchMakeBatch { .. } | PartAction::SketchSurfaceExtrudeMany { .. } | PartAction::SketchLoft { .. } | PartAction::SketchSweep { .. } | PartAction::SketchSlice { .. } | PartAction::SketchArray { .. } | PartAction::ObjectArray { .. } | PartAction::MakeReal { .. } | PartAction::AddPrimitive { .. }) {
+            return;
+        }
+        if matches!(a, PartAction::Arrange) && self.state.modeling() {
             return;
         }
         let deletion = match a {
@@ -7092,12 +8538,25 @@ impl App {
             PartAction::SettingsHere { area, z } => {
                 // the box goes on the picked part
                 let picked = fab::ui::parts::active_part(&self.state).and_then(|i| self.state.plate.parts.get(i)).map(|p| p.object.clone());
-                let edit = match (&self.program, &self.plate, picked) {
+                let base_snap = self.capture_post_op_base();
+                let edit = match (&self.program, &self.plate, picked.as_deref()) {
                     (_, _, None) => Err(format!("Print settings here: {}, the box goes on it", fab::ui::stage::SELECT_A_PART)),
-                    (Some((program, _)), Some(ev), Some(object)) => shape_edit::settings_on_plate(program, ev, &object, *area, *z),
+                    (Some((program, _)), Some(ev), Some(object)) => shape_edit::settings_on_plate(program, ev, object, *area, *z),
                     _ => Err("Print settings here: the plate is still being built; draw the volume again once its parts show".to_string()),
                 };
-                self.settings_here_edit(edit, &format!("{area:?} at z {z:.2}"));
+                if let Some(job) = self.settings_here_edit(edit, &format!("{area:?} at z {z:.2}")) {
+                    let anchor_mm = match *area {
+                        fab::api::BedArea::Rect { min, max } => [0.5 * (min[0] + max[0]), 0.5 * (min[1] + max[1]), *z],
+                        fab::api::BedArea::Disc { centre, .. } => [centre[0], centre[1], *z],
+                    };
+                    self.post_op.stage_pending(
+                        job,
+                        post_op::LastOpKind::BedAreaOp { no_trees: false, object: picked, area: *area, z: *z },
+                        anchor_mm,
+                        self.state.view.active_plate(),
+                        base_snap,
+                    );
+                }
                 cx.redraw_all();
             }
             PartAction::SettingsVolume { object, feature, shape } => {
@@ -7153,10 +8612,33 @@ impl App {
                         PartAction::PaintStroke { object, .. } | PartAction::SculptStroke { object, .. } | PartAction::PaintFlood { object, .. } | PartAction::PaintPattern { object, .. } | PartAction::Study { object, .. } => ev.plate.placed_parts().position(|p| p.object == *object).and_then(|i| ev.placed_frame(i)).copied(),
                         _ => None,
                     };
+                    let staged_force = if matches!(a, PartAction::Study { .. }) {
+                        fab::tools::post_op::take_gesture()
+                    } else {
+                        None
+                    };
+                    let base_snap = if staged_force.is_some() { self.capture_post_op_base() } else { None };
                     if let Some(host) = &mut self.host {
                         let job = host.paint_edit(self.status.switched, a.clone(), frame);
                         match a {
-                            PartAction::Study { .. } => self.study_job = Some(job),
+                            PartAction::Study { object, .. } => {
+                                self.study_job = Some(job);
+                                if let Some(fab::tools::post_op::GestureHint::ForceLoad { index, kind, value, anchor_mm, pane }) = staged_force {
+                                    self.post_op.stage_pending(
+                                        job,
+                                        post_op::LastOpKind::ForceLoad {
+                                            object: object.clone(),
+                                            index,
+                                            kind,
+                                            value,
+                                            frame,
+                                        },
+                                        anchor_mm,
+                                        pane,
+                                        base_snap,
+                                    );
+                                }
+                            }
                             PartAction::SculptStroke { .. } => self.sculpt_jobs.push_back(job),
                             PartAction::ResetAreaSetting { .. } => self.reset_job = Some(job),
                             _ => self.paint_job = Some(job),
@@ -7170,23 +8652,38 @@ impl App {
                     return;
                 }
                 // Moves share the headset's edit path; everything else is a model batch.
-                if let Some(moves) = plate_edit::moves(&ev, a) {
+                if let Some(moves) = plate_edit::moves(&ev, a, self.state.modeling()) {
+                    let hint = fab::tools::post_op::take_gesture();
+                    let base_snap = self.capture_post_op_base();
                     if let (false, Some(host)) = (moves.is_empty(), &mut self.host) {
-                        self.place_job = Some(host.place(moves));
+                        let job = host.place(moves);
+                        self.place_job = Some(job);
+                        post_op::stage_from_part_action(self, job, a, hint, base_snap);
                     }
                     return;
                 }
                 let Some((program, _)) = &self.program else { return };
                 let created_sketch_solids = plate_edit::sketch_make_created(program, a);
-                let edits = match plate_edit::edits(program, &ev, a) {
+                let created_sketch_caps = if !created_sketch_solids.is_empty() {
+                    sketch_make_cap_targets(program, a, &created_sketch_solids)
+                } else {
+                    Vec::new()
+                };
+                let edits = match a {
+                    PartAction::DuplicateParts { objects, copy } => {
+                        plate_edit::duplicate_parts(program, &ev, objects, *copy, self.state.modeling())
+                    }
+                    _ => plate_edit::edits(program, &ev, a),
+                };
+                let edits = match edits {
                     Ok(edits) => edits,
                     Err(why) => {
-                        self.state.ui.notices.say(NoticeView::Plate, why);
+                        self.state.ui.notices.error(NoticeView::Plate, modeling_failure_why(&why));
                         cx.redraw_all();
                         return;
                     }
                 };
-                let sketch_edit = matches!(a, PartAction::SketchRemake { .. } | PartAction::SketchSet { .. });
+                let sketch_edit = matches!(a, PartAction::SketchRemake { .. } | PartAction::SketchSet { .. } | PartAction::SketchBridge { .. });
                 if edits.is_empty() {
                     if sketch_edit && (self.previewing || self.taper_shown) {
                         if let Some(host) = &mut self.host {
@@ -7194,11 +8691,107 @@ impl App {
                         }
                         self.restore_committed(cx);
                     }
-                } else if let Some(host) = &mut self.host {
+                } else if self.host.is_some() {
                     if sketch_edit {
-                        self.preview_floor = host.cancel_preview();
+                        self.preview_floor = self.host.as_mut().unwrap().cancel_preview();
                     }
-                    let job = host.edit(edits);
+                    let duplicate_kind = match a {
+                        PartAction::DuplicateParts { copy, .. } => Some(*copy),
+                        PartAction::DuplicateLinked { .. } => Some(false),
+                        PartAction::DuplicateCopy { .. } => Some(true),
+                        _ => None,
+                    };
+                    let duplicate_count = edits.len();
+                    let prior_objects = duplicate_kind.map(|_| {
+                        self.state.plate.parts.iter().map(|p| p.object.clone()).collect::<std::collections::HashSet<_>>()
+                    });
+                    let staged_hint = fab::tools::post_op::take_gesture();
+                    let base_snap = self.capture_post_op_base();
+                    let sketch_bevel_cap = match a {
+                        PartAction::SketchRemake { instance, name, make } => {
+                            let prev = plate_edit::sketch_of(program, instance).and_then(|(_, sk, _)| {
+                                let is_text = match make {
+                                    SketchMake::Extrude { of, .. } => sk
+                                        .splines
+                                        .iter()
+                                        .find(|s| s.name == *of)
+                                        .is_some_and(|s| s.shape.as_deref().is_some_and(|t| t.starts_with("text "))),
+                                    _ => false,
+                                };
+                                let pm = plate_edit::from_make(&sk.solids.iter().find(|s| s.name == *name)?.make);
+                                Some((pm, is_text))
+                            });
+                            prev.and_then(|(pm, is_text)| {
+                                let bevels = |m: &SketchMake| -> Option<(f64, f64)> {
+                                    match m {
+                                        SketchMake::Extrude { top, bottom, top_chamfer, bottom_chamfer, .. }
+                                        | SketchMake::ExtrudeRegion { top, bottom, top_chamfer, bottom_chamfer, .. }
+                                        | SketchMake::Loft { top, bottom, top_chamfer, bottom_chamfer, .. } => {
+                                            let s = |v: f64, ch: bool| if ch && v > 0.0 { -v } else { v };
+                                            Some((s(*top, *top_chamfer), s(*bottom, *bottom_chamfer)))
+                                        }
+                                        _ => None,
+                                    }
+                                };
+                                let (pt, pb) = bevels(&pm)?;
+                                let (nt, nb) = bevels(make)?;
+                                let top_chg = (nt - pt).abs() > 1e-4;
+                                let bot_chg = (nb - pb).abs() > 1e-4;
+                                let (is_top, prev_v, asked) = if top_chg && !bot_chg && nt.abs() > 1e-4 {
+                                    (true, pt, nt)
+                                } else if bot_chg && !top_chg && nb.abs() > 1e-4 {
+                                    (false, pb, nb)
+                                } else {
+                                    return None;
+                                };
+                                let good = if prev_v * asked > 0.0 && prev_v.abs() < asked.abs() { prev_v } else { 0.0 };
+                                let label = format!(
+                                    "{} {}",
+                                    if is_top { "Top" } else { "Bottom" },
+                                    if asked < 0.0 { "chamfer" } else { "bevel" }
+                                );
+                                let param_key = format!("{instance}/{name}_{}", if is_top { "top" } else { "bottom" });
+                                Some((
+                                    label,
+                                    model_host::SketchBevelCap {
+                                        instance: instance.clone(),
+                                        name: name.clone(),
+                                        param_key,
+                                        is_top,
+                                        make: make.clone(),
+                                        asked,
+                                        good,
+                                        decimals: if is_text { 2 } else { 1 },
+                                    },
+                                ))
+                            })
+                        }
+                        _ => None,
+                    };
+                    let job = if let Some((label, cap)) = sketch_bevel_cap {
+                        let id = self.host.as_mut().unwrap().edit_sketch_bevel(edits, cap);
+                        self.sketch_bevel_label = Some((id, label));
+                        id
+                    } else {
+                        self.host.as_mut().unwrap().edit(edits)
+                    };
+                    post_op::stage_from_part_action(self, job, a, staged_hint, base_snap);
+                    if let (Some(copy), Some(prior)) = (duplicate_kind, prior_objects) {
+                        self.select_added_job = Some((job, prior));
+                        let summary = if copy {
+                            if duplicate_count == 1 {
+                                "Duplicated 1 copy".to_string()
+                            } else {
+                                format!("Duplicated {duplicate_count} copies")
+                            }
+                        } else if duplicate_count == 1 {
+                            "Created 1 linked instance".to_string()
+                        } else {
+                            format!("Created {duplicate_count} linked instances")
+                        };
+                        self.state.ui.notices.say(NoticeView::Plate, summary);
+                        cx.redraw_all();
+                    }
                     if matches!(a, PartAction::AddPrimitive { .. }) {
                         // Keep the user's current camera view when placing interactively on an empty plate,
                         // and ensure parameter handles (`FabShapeHandles`) will show immediately on selection.
@@ -7210,9 +8803,35 @@ impl App {
                     }
                     if sketch_edit {
                         self.sketch_job = Some(job);
+                        if let PartAction::SketchSet { instance, splines } = a {
+                            self.sketch_pending.push((job, instance.clone(), splines.clone()));
+                            self.sketch_restorable = true;
+                            self.apply_pending_sketches();
+                            self.plate_revision += 1;
+                            self.state.plate.revision = self.plate_revision;
+                            self.spline_extrude_preview(cx, &fab::api::SketchLive {
+                                instance: instance.clone(),
+                                splines: splines.clone(),
+                                remake: None,
+                            });
+                            fab::ui::redraw_now(cx, &self.ui, &[ids!(tool_overlay), ids!(tab_viewport)]);
+                        }
                     }
                     if !created_sketch_solids.is_empty() {
-                        self.paste_job = Some((job, Vec::new(), created_sketch_solids));
+                        let label = match a {
+                            PartAction::SketchLoft { .. } => "Loft",
+                            PartAction::SketchSweep { .. } => "Sweep",
+                            PartAction::SketchMake { make: fab::api::SketchMake::Loft { .. }, .. } => "Loft",
+                            PartAction::SketchMake { make: fab::api::SketchMake::Sweep { .. }, .. } => "Sweep",
+                            PartAction::SketchMake { make: fab::api::SketchMake::Lathe { .. }, .. } => "Revolve",
+                            PartAction::SketchMake { .. } | PartAction::SketchMakeMany { .. } | PartAction::SketchMakeBatch { .. } => "Sketch solid",
+                            PartAction::AddPrimitive { .. } | PartAction::Add { .. } => "Add primitive",
+                            _ => "Edit",
+                        };
+                        self.paste_job = Some((job, label, Vec::new(), created_sketch_solids));
+                        if !created_sketch_caps.is_empty() {
+                            self.cap_select_job = Some((job, created_sketch_caps));
+                        }
                     }
                     if let PartAction::SetPrint { objects, print } = a {
                         self.eyes.extend(objects.iter().map(|object| (job, object.clone(), Eye::Print(*print))));
@@ -7272,7 +8891,7 @@ impl App {
                     self.select_after = Some(tool);
                 }
             }
-            Err(e) => self.state.ui.notices.say(NoticeView::Plate, e),
+            Err(e) => self.state.ui.notices.error(NoticeView::Plate, modeling_failure_why(&e)),
         }
     }
 
@@ -7380,6 +8999,8 @@ impl App {
                 return;
             }
         };
+        let base_snap = self.capture_post_op_base();
+        let test_hint = if matches!(a, A::Place { .. }) { fab::tools::post_op::take_gesture() } else { None };
         let Some(host) = &mut self.host else {
             self.state.ui.notices.say(NoticeView::Plate, "Test print: the plate is not ready for edits yet".into());
             return;
@@ -7388,6 +9009,9 @@ impl App {
         let id = host.test_prints(vec![edit]);
         if let A::Place { .. } = a {
             self.test_place = self.state.ui.test_drag.clone().map(|d| (id, d));
+            if let Some(hint) = test_hint {
+                self.stage_post_op_from_hint(id, hint, base_snap);
+            }
         }
         cx.redraw_all();
     }
@@ -7437,9 +9061,22 @@ impl App {
             (Some((program, _)), Some(ev)) => shape_edit::no_trees_on_plate(program, ev, area),
             _ => Err("No trees here: the plate is still being built; draw the area again once its parts show".to_string()),
         };
+        let base_snap = self.capture_post_op_base();
+        let pane = self.state.view.active_plate();
+        let anchor_mm = match area {
+            fab::api::BedArea::Rect { min, max } => [0.5 * (min[0] + max[0]), 0.5 * (min[1] + max[1]), 0.0],
+            fab::api::BedArea::Disc { centre, .. } => [centre[0], centre[1], 0.0],
+        };
         let (said, refused) = match (edit, &mut self.host) {
             (Ok((changes, solid, name)), Some(host)) => {
-                host.edit(changes);
+                let job = host.edit(changes);
+                self.post_op.stage_pending(
+                    job,
+                    post_op::LastOpKind::BedAreaOp { no_trees: true, object: None, area, z: 0.0 },
+                    anchor_mm,
+                    pane,
+                    base_snap,
+                );
                 self.select_after = Some(solid);
                 (format!("No trees here: added to {name}; its supports plan again"), false)
             }
@@ -7448,7 +9085,7 @@ impl App {
         };
         log!("fab no trees: {area:?}: {said}");
         if refused {
-            self.state.ui.notices.say(NoticeView::Plate, said);
+            self.state.ui.notices.error(NoticeView::Plate, said);
         }
     }
 
@@ -7457,10 +9094,11 @@ impl App {
     /// solid is picked once it is built, its panel rows beside its size. A refusal appears in the plate view.
     /// A print settings volume's edit (drawn, or over a part from a menu, `what`): written, one
     /// undo step, and picked once the plate rebuilds; or why not, in the plate view.
-    fn settings_here_edit(&mut self, edit: Result<(Vec<fab_model::Change>, String, String), String>, what: &str) {
+    fn settings_here_edit(&mut self, edit: Result<(Vec<fab_model::Change>, String, String), String>, what: &str) -> Option<u64> {
+        let mut job = None;
         let (said, refused) = match (edit, &mut self.host) {
             (Ok((changes, solid, name)), Some(host)) => {
-                host.edit(changes);
+                job = Some(host.edit(changes));
                 self.select_after = Some(solid);
                 (format!("Print settings here: added to {name}, a solid infill to start; it slices again"), false)
             }
@@ -7469,8 +9107,9 @@ impl App {
         };
         log!("fab settings here: {what}: {said}");
         if refused {
-            self.state.ui.notices.say(NoticeView::Plate, said);
+            self.state.ui.notices.error(NoticeView::Plate, said);
         }
+        job
     }
 
     fn register_loaders(&mut self) {
@@ -7508,7 +9147,25 @@ impl MatchEvent for App {
                 fab::ui::redraw_now(cx, &self.ui, redraw.0);
             }
             if let Some(a) = action.downcast_ref::<ShellAction>() {
+                let prev_sel = matches!(
+                    a,
+                    ShellAction::SelectOnly(_)
+                        | ShellAction::SelectToggle(_)
+                        | ShellAction::SelectAdd(_)
+                        | ShellAction::SelectSet(_)
+                        | ShellAction::ClearSelection
+                )
+                .then(|| self.state.scene_state.selection.clone());
                 changed |= self.dispatch(cx, a);
+                if let Some(prev) = prev_sel {
+                    if prev.active != self.state.scene_state.selection.active || prev.set != self.state.scene_state.selection.set {
+                        self.pick_hover_stale = true;
+                        self.pick_hover_next = None;
+                        if self.state.picks.under.take().is_some() {
+                            fab::ui::redraw_now(cx, &self.ui, &[ids!(tool_overlay), ids!(viewport)]);
+                        }
+                    }
+                }
                 follow |= shows_workspace(a);
             }
             follow |= action.downcast_ref::<fab::print::PrintAction>().is_some_and(|a|
@@ -7516,6 +9173,16 @@ impl MatchEvent for App {
             if let Some(FileDialogAction::SaveFileSelected { id, path }) = action.downcast_ref::<FileDialogAction>() {
                 if *id == live_id!(fab_save_as) {
                     self.model_command("save", &[("path", json::s(path.to_string_lossy()))], false);
+                }
+                if *id == live_id!(fab_export_exr) {
+                    let mut p = path.clone();
+                    if p.extension().is_none() { p.set_extension("exr"); }
+                    cx.action(ShellAction::ExportRenderToPath { path: p, exr: true });
+                }
+                if *id == live_id!(fab_export_png) {
+                    let mut p = path.clone();
+                    if p.extension().is_none() { p.set_extension("png"); }
+                    cx.action(ShellAction::ExportRenderToPath { path: p, exr: false });
                 }
             }
             if let Some(FileDialogAction::FileSelected { id, paths }) = action.downcast_ref::<FileDialogAction>() {
@@ -7543,6 +9210,21 @@ impl MatchEvent for App {
                     for path in paths {
                         self.colour_picture(path.clone());
                         changed = true;
+                    }
+                }
+                if *id == live_id!(fab_load_hdri_exr) {
+                    if let Some(path) = paths.first() {
+                        match fab::api::load_environment_exr(path) {
+                            Ok(light) => {
+                                cx.action(ShellAction::SetCustomEnvironmentExr {
+                                    path: path.to_string_lossy().into_owned(),
+                                    light,
+                                });
+                            }
+                            Err(err) => {
+                                log!("fab load EXR HDRI failed: {err}");
+                            }
+                        }
                     }
                 }
                 if *id == live_id!(fab_load_matcap) {
@@ -7593,6 +9275,24 @@ impl MatchEvent for App {
             if let Some(a) = action.downcast_ref::<MeasureAction>() {
                 match a {
                     MeasureAction::Select(index) => changed |= tools::measure::select(&mut self.state, *index),
+                    MeasureAction::Delete(index) => {
+                        // Optimistically remove immediately on the UI thread so deleting measurements
+                        // in 3D feels instant while the metadata-only worker edit persists & logs undo.
+                        if *index < self.state.measurements.len() {
+                            self.state.measurements.remove(*index);
+                            self.state.selected_measure = match self.state.selected_measure {
+                                Some(sel) if sel == *index => None,
+                                Some(sel) if sel > *index => Some(sel - 1),
+                                other => other,
+                            };
+                            self.state.measures_structure = self.state.measures_structure.wrapping_add(1);
+                            changed = true;
+                            fab::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_parts), ids!(tab_viewport)]);
+                        }
+                        if let (Some(edit), Some(host)) = (model_host::measurement_action(a), &mut self.host) {
+                            host.edit(vec![edit]);
+                        }
+                    }
                     _ => {
                         if let (Some(edit), Some(host)) = (model_host::measurement_action(a), &mut self.host) {
                             host.edit(vec![edit]);
@@ -7602,6 +9302,30 @@ impl MatchEvent for App {
             }
             if let Some(e) = action.downcast_ref::<img2mesh::Img2MeshEvent>() {
                 self.img2mesh_event(cx, e);
+            }
+            if let Some(a) = action.downcast_ref::<fab::tools::post_op::PostOpAction>() {
+                self.post_op_action(cx, a);
+            }
+            if let Some(a) = action.downcast_ref::<fab::api::PoseAction>() {
+                if self.pose.apply(a, &mut self.state) {
+                    fab::ui::redraw(cx, &[ids!(viewport), ids!(pose_tool), ids!(pose_bar), ids!(tab_viewport)]);
+                }
+                match a {
+                    fab::api::PoseAction::SetJoint { preview: false, .. }
+                    | fab::api::PoseAction::SetBall { preview: false, .. }
+                    | fab::api::PoseAction::IkEnd => {
+                        if let Some(hint @ fab::tools::post_op::GestureHint::Pose { .. }) = fab::tools::post_op::take_gesture() {
+                            self.stage_post_op_from_hint(0, hint, None);
+                        }
+                    }
+                    fab::api::PoseAction::Undo
+                    | fab::api::PoseAction::Redo
+                    | fab::api::PoseAction::ResetJoint(_)
+                    | fab::api::PoseAction::ResetAll => {
+                        self.post_op.invalidate(cx);
+                    }
+                    _ => {}
+                }
             }
             if let Some(a) = action.downcast_ref::<fab::api::MechAction>() {
                 // the closed box's play, pause, speed and Listen go to its board
@@ -7716,8 +9440,21 @@ impl MatchEvent for App {
             }
             if let Some(a) = action.downcast_ref::<StageAction>() {
                 fab::ui::stage::apply(&mut self.state, a);
-                if matches!(a, StageAction::Gizmo(m) if *m != GizmoMode::Shape) && self.pending_modify.take().is_some() {
-                    fab::tools::session::with(|s| s.hint = String::new());
+                if matches!(a, StageAction::Gizmo(_)) {
+                    self.state.picks.sequential = false;
+                }
+                if matches!(a, StageAction::Gizmo(m) if *m != GizmoMode::Shape) {
+                    if self.round.as_ref().is_some_and(round::RoundCmd::is_passive) {
+                        self.round_end(cx);
+                    }
+                    if self.pending_modify.take().is_some() {
+                        fab::tools::session::with(|s| s.hint = String::new());
+                    }
+                    self.pick_hover_stale = true;
+                    self.pick_hover_next = None;
+                    if self.state.picks.under.take().is_some() {
+                        fab::ui::redraw_now(cx, &self.ui, &[ids!(tool_overlay), ids!(viewport)]);
+                    }
                 }
                 if let StageAction::SculptPitch(_) = a {
                     self.cancel_clay_pitch(cx);
@@ -8029,6 +9766,9 @@ impl MatchEvent for App {
                     HostAction::RoundPlan { id, plan } => {
                         self.round_planned(cx, *id, plan);
                     }
+                    HostAction::EdgeBevelPlan { id, plan } => {
+                        self.edge_bevel_planned(cx, *id, plan);
+                    }
                     HostAction::Fit { id, result } => {
                         if self.state.tool == Tool::MeasureFit && tools::session::with(|s| s.fit.accept(cx, *id, result)) {
                             fab::ui::redraw_plates(cx, &self.ui, &[ids!(viewport), ids!(tool_overlay)]);
@@ -8184,19 +9924,10 @@ impl MatchEvent for App {
         let modify = live_id!(fab_modify);
         if let Some(anchor) = fab::ui::popover::dropdown_clicked(actions, modify) {
             let has_part = fab::ui::parts::active_part(&self.state).is_some();
-            let can_merge = !fab::tools::merge::overlapping_selection(&self.state).is_empty();
-            fab::ui::popover::open_menu(cx, modify, code_edit::modify_menu(has_part, can_merge), anchor, fab::ui::popover::MenuPlace::Below);
+            fab::ui::popover::open_menu(cx, modify, code_edit::modify_menu(has_part), anchor, fab::ui::popover::MenuPlace::Below);
         }
         if let Some(pick) = fab::ui::popover::menu_picked(actions, modify) {
-            if pick == LiveId::from_str("modify_merge") {
-                let objects = fab::tools::merge::overlapping_selection(&self.state);
-                if objects.len() >= 2 {
-                    self.part_action(cx, &PartAction::Merge { objects });
-                } else {
-                    self.state.ui.notices.say(NoticeView::Plate, "Select two or more overlapping objects to merge.".into());
-                    self.ui.redraw(cx);
-                }
-            } else if let Some(feature) = code_edit::add_pick(pick) {
+            if let Some(feature) = code_edit::add_pick(pick) {
                 self.add_feature(cx, feature);
             } else if let Some(op) = code_edit::shape_pick(pick) {
                 if let Some(object) = fab::ui::parts::active_part(&self.state).map(|i| self.state.plate.parts[i].object.clone()) {
@@ -8225,14 +9956,29 @@ impl MatchEvent for App {
                 host.modelling(modelling_of(self.state.ui.modelling));
             }
         }
-        // Field parts have meshes only while the view shows meshes, or a pane path-traces the
-        // plate: the tracer takes triangles alone, so without them a field part (a vase, a
-        // lattice) is missing from the shot.
-        let meshes = self.state.view.look == fab::api::PartLook::Mesh || self.state.any_traced();
+        let want_auto = self.state.print_mode();
+        if self.auto_arrange != Some(want_auto) {
+            if let Some(host) = &mut self.host {
+                self.auto_arrange = Some(want_auto);
+                host.auto_arrange(want_auto);
+            }
+        }
+        // Field parts have meshes while the view shows meshes, a surface analysis heatmap is active,
+        // or a pane path-traces the plate: all three require per-triangle mesh geometry.
+        let overlay = self.state.print.overlay;
+        let meshes = self.state.view.look == fab::api::PartLook::Mesh
+            || self.state.any_traced()
+            || overlay != fab_printability::SurfaceOverlay::None;
         if meshes != self.meshing_fields {
             if let Some(host) = &mut self.host {
                 self.meshing_fields = meshes;
                 host.mesh_fields(meshes);
+            }
+        }
+        if overlay != self.shown_overlay {
+            if let Some(host) = &mut self.host {
+                self.shown_overlay = overlay;
+                host.overlay(overlay);
             }
         }
         // Exact parts refine as the view closes in, a level at a time, off the UI thread.
@@ -8431,6 +10177,22 @@ fn shown_error(text: &str) -> String {
     fab::params::round_numbers(text, fab::params::ERROR_DECIMALS)
 }
 
+/// Extract a concise, user-facing explanation of why a modeling operation failed, stripping
+/// transport wrappers, script coordinates, and excessive floating-point precision.
+pub(crate) fn modeling_failure_why(raw: &str) -> String {
+    let reason = model_host::reason(raw);
+    let cleaned = fab::params::failure_reason(&reason);
+    let base = if cleaned.is_empty() { reason.as_str() } else { cleaned.as_str() };
+    let lines: Vec<&str> = base.lines().map(str::trim).filter(|l| !l.is_empty()).take(2).collect();
+    let joined = lines.join(" · ");
+    let rounded = fab::params::round_numbers(&joined, fab::params::ERROR_DECIMALS);
+    if rounded.is_empty() {
+        "could not build the requested geometry".to_string()
+    } else {
+        rounded
+    }
+}
+
 /// The chord (mm) an exact part is shown at: about half a pixel of a typical view, in steps, so a
 /// zoom passes few levels. The slicer has its own, finer one.
 fn exact_detail_of(c: &fab::api::Camera) -> f64 {
@@ -8450,7 +10212,6 @@ impl AppMain for App {
         // host's desktop sheet in the host's appearance, before the theme loads.
         fab::theme::wear_host_sheet(vm);
         makepad_widgets::script_mod(vm);
-        makepad_app_aichat::script_mod(vm);
         fab::script_mod(vm);
         review::script_mod(vm);
         makepad_xr_ui::script_mod(vm);
@@ -8509,7 +10270,7 @@ impl AppMain for App {
         // chord, and the chord it was moved off answers no more. Not while typing, nor while the
         // reference listens for a new chord.
         if let Event::KeyDown(ke) | Event::KeyUp(ke) = event {
-            if !cx.key_focus_takes_text() && !fab::ui::keymap::capturing() {
+            if !cx.key_focus_takes_text() && !fab::tools::creation_text_active() && !fab::ui::keymap::capturing() {
                 match fab::ui::keymap::remap(ke) {
                     fab::ui::keymap::Remap::Pass => {}
                     fab::ui::keymap::Remap::Swallow => return,
@@ -8685,13 +10446,25 @@ impl AppMain for App {
                 // a driven run (tests) starts from no preference unless one is named
                 let load_view = !driven || std::env::var_os("FAB_VIEW_PREFS").is_some();
                 self.apply_startup_prefs(fab::api::StartupPrefs::load(load_view));
+                let explicit_open = std::env::args().skip(1).any(|a| {
+                    a == "--open"
+                        || a.starts_with("--open=")
+                        || a == "--demo"
+                        || a.starts_with("--demo=")
+                        || !a.starts_with('-')
+                });
+                if !driven && !explicit_open {
+                    self.state.open_startup_view();
+                }
                 self.model_choices = (fab_elec_parts::model_board::choices_changed(), kicad_models::load_choices());
                 // A lane's test instance is not the person: it neither brings back nor changes the
                 // machine's plates, unless it asks for a plate store of its own (`FAB_PLATES=1`,
                 // under a home of its own).
                 let test_lane = std::env::var_os("MAKEPAD_TEST_LANE").is_some();
                 let own_plates = std::env::var_os("FAB_PLATES").is_some_and(|v| v == "1");
-                let mut host = ModelHost::start_in(cx, (!driven && !test_lane) || own_plates, &self.dirs);
+                let initial_auto_arrange = self.state.print_mode();
+                let mut host = ModelHost::start_in_mode(cx, (!driven && !test_lane) || own_plates, &self.dirs, initial_auto_arrange);
+                self.auto_arrange = Some(initial_auto_arrange);
                 host.colour_mode(self.state.view.colours, self.state.print.target_printer().is_some());
                 self.host = Some(host);
                 snapshot_service::register(cx);
@@ -8707,8 +10480,12 @@ impl AppMain for App {
                 self.printing.sync_calibration(&mut self.state.print);
                 self.ghosts = Some(ghost::GhostWorker::start(cx, self.printing.machine().expect("Fab defaults have a valid machine").clone(), modelling_of(self.state.ui.modelling)));
                 live_slice::set_print_setup(self.printing.check_setup(&self.state.print));
-                // The AI column starts folded: the header's spark button opens it.
-                shell_chat::set_open(self, cx, false);
+                // Detach Window's external F10 AI overlay: Fab owns the assistant inside its Dock.
+                {
+                    let req = cx.global::<makepad_widgets::ai_slot::AiSlotRequests>();
+                    req.docked = true;
+                    req.is_open = self.state.ui.ai_visible();
+                }
                 self.open_from_args(cx);
             }
         }
@@ -8738,7 +10515,68 @@ impl AppMain for App {
             makepad_ai_services::engine::local_model::stop_hub_find();
             makepad_csg_math::shutdown();
         }
+        // Clicking outside the floating post-op Tab pills (anywhere in the window, sidebar, or
+        // viewport) or losing window focus commits any edited adjustment before the click can
+        // deselect or start a new gesture.
+        if fab::tools::post_op::active() {
+            match event {
+                Event::MouseDown(e) => {
+                    if e.button.is_primary() {
+                        if fab::tools::post_op::handle_pointer_down(cx, e.abs) {
+                            return;
+                        }
+                    } else {
+                        fab::tools::post_op::commit_or_cancel_on_blur(cx);
+                    }
+                }
+                Event::WindowLostFocus(_) => {
+                    fab::tools::post_op::commit_or_cancel_on_blur(cx);
+                }
+                _ => {}
+            }
+        }
         // (while the Keymap reference listens for a new chord, a press is that chord, not a shortcut)
+        if !fab::ui::keymap::capturing() && !cx.key_focus_takes_text() && fab::tools::sketch::text_editing() {
+            match event {
+                Event::TextCopy(e) => {
+                    if let Some(sel) = fab::tools::text_editor::handle_copy() {
+                        *e.response.borrow_mut() = Some(sel);
+                        self.text_clipboard_handled = true;
+                        return;
+                    }
+                }
+                Event::TextCut(e) => {
+                    if let Some(sel) = fab::tools::text_editor::handle_cut(cx) {
+                        *e.response.borrow_mut() = Some(sel);
+                        self.text_clipboard_handled = true;
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Event::TextInput(te) = event {
+            if !fab::ui::keymap::capturing() && !cx.key_focus_takes_text()
+                && fab::tools::handle_creation_text(cx, &self.state, &te.input)
+            {
+                return;
+            }
+        }
+        if let Event::ImeAction(ia) = event {
+            if !fab::ui::keymap::capturing() && !cx.key_focus_takes_text() && fab::tools::creation_text_active() {
+                let synth = match ia.action {
+                    ImeAction::Done | ImeAction::Go | ImeAction::Send => Some(KeyCode::ReturnKey),
+                    ImeAction::Next => Some(KeyCode::Tab),
+                    _ => None,
+                };
+                if let Some(key_code) = synth {
+                    let ke = KeyEvent { key_code, is_repeat: false, modifiers: KeyModifiers::default(), time: Cx::time_now() };
+                    if fab::tools::handle_creation_key(cx, &self.state, &ke) {
+                        return;
+                    }
+                }
+            }
+        }
         if let Event::KeyDown(ke) = event {
             if !fab::ui::keymap::capturing() && self.global_key(cx, ke) {
                 return;
@@ -8899,6 +10737,7 @@ impl AppMain for App {
         switch_watch::mark("before the widgets");
         self.ui
             .handle_event(cx, event, &mut Scope::with_data(&mut self.state));
+        fab::tools::sync_creation_ime(cx);
         if let Event::TextCopy(e) | Event::TextCut(e) = event {
             self.text_clipboard_handled = e.written().is_some();
         }
@@ -8931,6 +10770,19 @@ impl AppMain for App {
                 }
             }
             shell_chat::pump(self, cx);
+            if self.ai_object_edit.is_some_and(|(_, started)| started) {
+                let busy = self
+                    .chat
+                    .panel(cx, &self.ui)
+                    .and_then(|p| p.borrow::<makepad_app_aichat::AiChatPanel>().and_then(|c| c.state().map(|s| s.status.is_busy())))
+                    .unwrap_or(false);
+                if !busy {
+                    self.ai_object_edit = None;
+                    self.state.ui.ai_object_busy = false;
+                    self.state.ui.ai_object_targets.clear();
+                    fab::ui::redraw_now(cx, &self.ui, &[ids!(ai_prompt), ids!(tab_viewport)]);
+                }
+            }
             if let Some(elec) = &mut self.elec {
                 let panel = self.chat.panel(cx, &self.ui);
                 let chat = panel.as_ref().and_then(|p| p.borrow::<makepad_app_aichat::AiChatPanel>());
@@ -9199,7 +11051,7 @@ impl App {
         match (instance.editor, kind) {
             (Editor::Scope, FocusKind::Net) => Ok(Point::Lane(instance.tab(), text.to_string())),
             (Editor::Scope, _) => Err(format!("a Scope shows nets; {text} is a {word}")),
-            (Editor::Device, FocusKind::Part) | (Editor::Circuit | Editor::Board, _) => Ok(Point::View(Focus { kind, sel, origin: FocusOrigin::Ai })),
+            (Editor::Device | Editor::Viewport, FocusKind::Part) | (Editor::Circuit | Editor::Board, _) => Ok(Point::View(Focus { kind, sel, origin: FocusOrigin::Ai })),
             (editor, _) => Err(format!("the {} shows parts; {text} is a {word}", editor.title())),
         }
     }
@@ -9424,6 +11276,46 @@ fn the_colour_mode_tool_sets_and_reads_the_viewport() {
 }
 
 impl App {
+    fn pose_tool_answer(&mut self, cx: &mut Cx, args: &Value) -> chat::Answer {
+        self.pose.sync(self.plate.as_ref(), &mut self.state);
+        if !self.state.pose.has_joints() {
+            return chat::Answer {
+                ok: true,
+                text: r#"{check: @not_checked, why: "no object has joints: m.hinge, m.ball, m.slider, m.bearing, m.chain", joints: []}"#.into(),
+                images: Vec::new(),
+            };
+        }
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("info");
+        let res: Result<(Option<(String, makepad_csg_mech::kinematics::IkResult)>, bool), String> = match action {
+            "info" => Ok((None, false)),
+            "reset" => {
+                self.pose.apply(&fab::api::PoseAction::ResetAll, &mut self.state);
+                Ok((None, true))
+            }
+            "set" => fab_ai::mech::parse_pose_joints(args)
+                .and_then(|pairs| self.pose.set_joints_by_name(&pairs, &mut self.state))
+                .map(|_| (None, true)),
+            "ik" => fab_ai::mech::parse_pose_ik(args)
+                .and_then(|(part, target, pins)| self.pose.solve_ik_by_name(&part, target, &pins, &mut self.state))
+                .map(|r| (Some(r), true)),
+            other => Err(format!("action is info, set, ik or reset, not '{other}'")),
+        };
+        match res {
+            Ok((ik_res, changed)) => {
+                if changed {
+                    fab::ui::redraw(cx, &[ids!(viewport), ids!(pose_tool), ids!(pose_bar), ids!(tab_viewport)]);
+                }
+                let (Some(rig), Some(st)) = (self.pose.rig(), self.pose.pose_state()) else {
+                    return chat::Answer { ok: false, text: r#"{error: "pose state unavailable"}"#.into(), images: Vec::new() };
+                };
+                let ik_ref = ik_res.as_ref().map(|(n, r)| (n.as_str(), r));
+                let val = fab_ai::mech::pose_value(rig, st, ik_ref);
+                chat::Answer { ok: true, text: fab_ai::out::text(&val), images: Vec::new() }
+            }
+            Err(why) => chat::Answer { ok: false, text: format!("{{error: {}}}", fab_ai::out::quote(&why)), images: Vec::new() },
+        }
+    }
+
     fn dispatch_tool(&mut self, cx: &mut Cx, id: u64, tool: &str, args: Value) {
         let tool = chat::short_tool(tool).to_string();
         if matches!(tool.as_str(), "journal_list" | "journal_read" | "journal_copy" | "journal_replay") {
@@ -9512,6 +11404,12 @@ impl App {
                 }
                 &self.state
             });
+            self.calls.finish(id, answer);
+            return;
+        }
+        if tool == "pose" {
+            self.calls.pending.insert(id, tool);
+            let answer = self.pose_tool_answer(cx, &args);
             self.calls.finish(id, answer);
             return;
         }
@@ -9635,6 +11533,23 @@ impl ChatHost for App {
         self.ui.clone()
     }
 
+    fn chat_is_open(&self) -> bool {
+        self.state.ui.ai_visible()
+    }
+
+    fn chat_set_open(&mut self, cx: &mut Cx, open: bool) {
+        let changed = self.state.apply_core(&ShellAction::ShowAi(open));
+        if changed {
+            cx.action(ShellAction::ShowAi(open));
+            self.ui.redraw(cx);
+        } else if open {
+            let shell = self.ui.widget(cx, ids!(shell));
+            if let Some(s) = shell.borrow::<fab::ui::shell::FabShell>() {
+                s.focus_ai_input(cx);
+            };
+        }
+    }
+
     fn chat_services(&mut self) -> Vec<ServiceManifest> {
         chat::services()
     }
@@ -9664,9 +11579,30 @@ impl ChatHost for App {
         id
     }
 
-    fn chat_said(&mut self, _cx: &mut Cx, receipt: u64, said: shell_chat::ChatSaid) {
+    fn chat_said(&mut self, cx: &mut Cx, receipt: u64, said: shell_chat::ChatSaid) {
         if let Some(draft) = self.elec.as_mut().and_then(|e| e.draft.as_mut()).filter(|d| d.receipt() == receipt) {
             draft.said(said);
+        }
+        if self.ai_object_edit.is_some_and(|(r, _)| r == receipt) {
+            match said {
+                shell_chat::ChatSaid::Started(_) => {
+                    self.ai_object_edit = Some((receipt, true));
+                }
+                shell_chat::ChatSaid::Queued => {}
+                shell_chat::ChatSaid::Stopped | shell_chat::ChatSaid::Failed | shell_chat::ChatSaid::Cancelled => {
+                    self.ai_object_edit = None;
+                    self.state.ui.ai_object_busy = false;
+                    self.state.ui.ai_object_targets.clear();
+                    fab::ui::redraw(cx, &[ids!(ai_prompt), ids!(tab_viewport)]);
+                }
+                shell_chat::ChatSaid::Refused(why) => {
+                    self.ai_object_edit = None;
+                    self.state.ui.ai_object_busy = false;
+                    self.state.ui.ai_object_targets.clear();
+                    self.state.ui.notices.say(NoticeView::Plate, why.into());
+                    fab::ui::redraw(cx, &[ids!(ai_prompt), ids!(tab_viewport)]);
+                }
+            }
         }
     }
 
@@ -9698,7 +11634,7 @@ impl ChatHost for App {
         let _ = self.voice.toggle(cx, None);
     }
 
-    fn chat_voice_says(&mut self, _cx: &mut Cx) -> Vec<makepad_app_shell::chat::VoiceSays> {
+    fn chat_voice_says(&mut self, _cx: &mut Cx) -> Vec<crate::chat_dock::VoiceSays> {
         self.voice.take_says()
     }
 
@@ -9944,7 +11880,8 @@ fn app_construction_skips_shell_prefs_and_startup_prefs_apply_before_first_draw(
         assert_eq!(state.view.look, fab::view_prefs::default_look());
         assert_eq!(details(state), (DragDetail::Realtime, SlicedDetail::Fast, TracedDetail::Fast, true));
         assert_eq!(navigation(state), (NavScheme::Fab, false, PART_SIDE_W));
-        assert!(state.ui.code_shown());
+        assert!(!state.ui.code_shown());
+        assert!(state.ui.workspaces.current().tree.showing(fab::ui::editors::Editor::Plates).is_some());
         assert!(!state.view.camera(state.view.lead_plate()).ortho);
     }
 
@@ -10066,5 +12003,39 @@ struct TestViewMade {
 impl std::fmt::Debug for TestViewMade {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "TestViewMade({}, {} parts)", self.gen, self.plate.plate.parts.len())
+    }
+}
+
+#[cfg(test)]
+mod status_error_tests {
+    use super::*;
+
+    #[test]
+    fn modeling_failure_why_strips_wrapper_and_rounds_floats() {
+        let raw = r#"{error: "the project would not build, nothing committed: main.cad:42:9: fillet1 (Fillet): radius 12.000001 mm is too large (fits up to 3.499999 mm): a face it runs onto is narrower than that"}"#;
+        let why = modeling_failure_why(raw);
+        assert!(
+            !why.contains("nothing committed") && !why.contains("main.cad:42:9") && !why.contains("fillet1 (Fillet)"),
+            "expected cleaned reason, got: {why}"
+        );
+        assert!(why.contains("fits up to 3.500 mm") || why.contains("fits up to 3.5 mm"), "got: {why}");
+        assert!(why.contains("a face it runs onto is narrower than that"), "got: {why}");
+    }
+
+    #[test]
+    fn modeling_failure_why_handles_empty_input() {
+        assert_eq!(modeling_failure_why(""), "could not build the requested geometry");
+        assert_eq!(modeling_failure_why("   "), "could not build the requested geometry");
+    }
+
+    #[test]
+    fn seam_cap_message_cleans_wrapper_and_marks_zero_as_failed() {
+        let zero = merge::seam_cap_message(0.0, "the project would not build, nothing committed: a.cad:10:2: s (Fillet): edges do not meet smoothly");
+        assert!(zero.starts_with("Intersection bevel failed:"), "got: {zero}");
+        assert!(!zero.contains("a.cad:10:2"), "got: {zero}");
+
+        let partial = merge::seam_cap_message(2.5, "the project would not build, nothing committed: a.cad:10:2: s (Fillet): fits up to 2.51234 mm");
+        assert!(partial.starts_with("Intersection fillet held at 2.5 mm:"), "got: {partial}");
+        assert!(!partial.contains("a.cad:10:2"), "got: {partial}");
     }
 }

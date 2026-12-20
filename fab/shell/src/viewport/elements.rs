@@ -78,6 +78,8 @@ pub(super) struct ViewKey {
     /// The parts other layers draw in their place: See-Through's and the cased boards'.
     see: u64,
     glass: bool,
+    xray: bool,
+    colours: fab_plate::ColourMode,
     /// The items printed into their parts that the Sliced view's top layer has not reached the
     /// pause for ([`AppState::embed_waits`]): moving the top layer shows or hides them.
     waits: u64,
@@ -102,6 +104,8 @@ pub(super) fn view_key(state: &AppState, pane: PaneId) -> ViewKey {
         floor: state.floor_shown_in(pane),
         see,
         glass: state.view.glass,
+        xray: state.view.xray,
+        colours: state.view.colours,
         // O(embedded items × pauses) per frame and pane: a handful, none on most plates.
         poses: state.poses_key(state.pane_poses(pane)),
         case: (

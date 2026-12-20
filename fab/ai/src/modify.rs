@@ -67,7 +67,7 @@ impl Session {
     fn resolve_modify_target(&mut self, ids: &[String], empty_hint: &str) -> Result<Target, String> {
         if let Some(target) = object_target(ids) {
             let located = self.locate(target)?;
-            let exact = self.exact_body(&located.name)?;
+            let exact = self.exact_topology(&located.name)?;
             let bounds = exact
                 .as_ref()
                 .map(|b| (b.measure.min, b.measure.max))
@@ -91,7 +91,7 @@ impl Session {
         if let Some(other) = picks.iter().find(|p| p.on != last.on) {
             return Err(format!("the picks are on different steps: `{}` and `{}`", last.on, other.on));
         }
-        let exact = self.exact_body(&last.on)?;
+        let exact = self.exact_topology(&last.on)?;
         let bounds = exact
             .as_ref()
             .map(|b| (b.measure.min, b.measure.max))

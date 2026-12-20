@@ -1,7 +1,7 @@
 use super::*;
 use crate::journal::{self, Plate};
 use makepad_ai_services::{engine::RegistryUp, ServiceRegistry, wire::{CallOrigin, ServiceCall, ServiceDown, ToolOutcome}};
-use makepad_app_shell::chat::{ChatCaller, ChatHost};
+use crate::chat_dock::{ChatCaller, ChatHost};
 use makepad_strict_json::{obj, s};
 use std::sync::mpsc::channel;
 
@@ -46,7 +46,7 @@ fn mechanical_calls_rebuild_the_saved_revision_even_after_cancellation() {
     // An in-process service port exercises the shell parser, before Fab dispatch.
     app.chat.handle_event(&Event::Draw(Default::default()));
     app.chat.handle_event(&Event::Signal);
-    makepad_app_shell::chat::pump(&mut app, &mut cx);
+    crate::chat_dock::pump(&mut app, &mut cx);
     let registry = ServiceRegistry::process();
     let endpoint = registry.pick_instance("fab", None).unwrap();
     let raw = "{unfinished";
@@ -55,7 +55,7 @@ fn mechanical_calls_rebuild_the_saved_revision_even_after_cancellation() {
         args: raw.into(), caller: None, origin: CallOrigin::Remote });
     frame.validate().expect("the envelope is valid, only the arguments are malformed");
     assert!(registry.send(&endpoint, frame));
-    makepad_app_shell::chat::pump(&mut app, &mut cx);
+    crate::chat_dock::pump(&mut app, &mut cx);
     assert!(registry.pump().iter().any(|up| matches!(up, RegistryUp::Result(_, reply)
         if reply.call_id == "wire" && reply.outcome == ToolOutcome::Refused && !reply.text.contains(raw))),
         "the shell must refuse the call without echoing the malformed arguments");

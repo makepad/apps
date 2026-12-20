@@ -1,8 +1,7 @@
 //! What a viewer at a height of its own sees (`AtmosphereParams::viewer_height_m`; item 3 of the sky add-ons survey).
 //!
-//! Above level the sky is the sky-view table marched from the viewer's height ([`sky_lut`]; from 200 m it is the
-//! calibrated table, bit for bit). At and below level three more tables, phase-free as the sky-view table is (the
-//! phase is applied for the lookup's own direction, `ViewerSky::shade`):
+//! Above level the sky is the sky-view table marched from the viewer's height. At and below level three more tables,
+//! phase-free as the sky-view table is (the phase is applied for the lookup's own direction, `ViewerSky::shade`):
 //!
 //! - the band from level down to the ray that grazes the ground, `dip` below it (1.4 deg from 2000 m, 0.45 deg from
 //!   200, 0.05 deg from 2): rays that pass over the curved ground and leave through the air, the haze seen over the
@@ -10,8 +9,7 @@
 //! - below the grazing ray, the air between the viewer and the ground the ray meets and that ground's own light
 //!   through it: the ground point is lit at its own height and by its own sun height (over a far ground the sun stands
 //!   up to `dip` higher or lower than overhead), so a far ground fades into the haze by its distance, as real ground
-//!   does, where the older sky blended it over a fixed 3 deg band (aerial perspective as in Hillaire 2020; the lower
-//!   half of a sky-view table, which Physical Atmosphere 2 keeps, as an idea; our own code);
+//!   does, where the older sky blended it over a fixed 3 deg band;
 //! - the same over any distance ([`ViewerSky::through`]): a floor stands its eye below the viewer and knows how far each
 //!   of its texels is, so it is seen through the air over its own distance, and only once. Its ground can lie below the
 //!   planet's (a Mountain's valley under a viewer lower than its drop, a flat floor's eye over a lower viewer), so these
@@ -19,14 +17,20 @@
 //!
 //! A march puts its steps where the air is densest: a ray that dips falls to its lowest point and rises again, and
 //! both stretches crowd toward that point (from a height most of a grazing ray's light comes from round there); a ray
-//! that meets the ground crowds toward the ground. Each step is weighed at its middle, as `view_steps` weighs it.
+//! that meets the ground crowds toward the ground. All ray marching and in-scattering delegates to
+//! `crate::atmosphere_transport` with exact homogeneous step transmittance weighting.
 
 use makepad_draw::*;
 
+use crate::atmosphere_transport::{
+    build_dipping_bounds, build_escape_bounds, build_quadratic_bounds, integrate_in_scatter,
+    march_ray_bounds, PhaseSplitRadiance,
+};
+
 use super::{
-    apparent_elevation, distance_to_ground, distance_to_mesosphere_top, distance_to_top, gamut_floor, rayleigh_phase,
-    refracted_transmittance_from, view_step, Aerosol, DepthTable, Medium, MultiScatter, RayStep, SkyLut, Spectrum, BANDS,
-    LUT_HEIGHT, LUT_WIDTH, MESOSPHERE_STEPS, PLANET_RADIUS, SUN_IRRADIANCE, VIEW_STEPS,
+    apparent_elevation, distance_to_ground, distance_to_top, gamut_floor, rayleigh_phase,
+    refracted_transmittance_from, Aerosol, DepthTable, Medium, MultiScatter, Spectrum, BANDS,
+    LUT_WIDTH, MESOSPHERE_STEPS, PLANET_RADIUS, SHELL, SUN_IRRADIANCE, VIEW_STEPS,
 };
 
 /// Rows of the band between level and the grazing ray (squared toward the grazing ray, where it changes fastest).
@@ -73,18 +77,18 @@ impl Planes {
         Planes { air: vec![Vec3f::default(); n], haze: vec![Vec3f::default(); n], strat: vec![Vec3f::default(); n], multi: vec![Vec3f::default(); n] }
     }
 
-    fn push(&mut self, medium: &Medium, [air, haze, strat, multi]: &[Spectrum; 4]) {
-        self.air.push(medium.light_rgb(air));
-        self.haze.push(medium.light_rgb(haze));
-        self.strat.push(medium.light_rgb(strat));
-        self.multi.push(medium.light_rgb(multi));
+    fn push(&mut self, medium: &Medium, rad: &PhaseSplitRadiance) {
+        self.air.push(medium.light_rgb(&rad.air));
+        self.haze.push(medium.light_rgb(&rad.aerosol));
+        self.strat.push(medium.light_rgb(&rad.strat));
+        self.multi.push(medium.light_rgb(&rad.multi));
     }
 
-    fn set(&mut self, at: usize, medium: &Medium, [air, haze, strat, multi]: &[Spectrum; 4]) {
-        self.air[at] = medium.light_rgb(air);
-        self.haze[at] = medium.light_rgb(haze);
-        self.strat[at] = medium.light_rgb(strat);
-        self.multi[at] = medium.light_rgb(multi);
+    fn set(&mut self, at: usize, medium: &Medium, rad: &PhaseSplitRadiance) {
+        self.air[at] = medium.light_rgb(&rad.air);
+        self.haze[at] = medium.light_rgb(&rad.aerosol);
+        self.strat[at] = medium.light_rgb(&rad.strat);
+        self.multi[at] = medium.light_rgb(&rad.multi);
     }
 
     /// Every texel of the four planes times `k`, per channel.
@@ -107,73 +111,6 @@ impl Planes {
     }
 }
 
-/// A ray's steps from radius `r0` at elevation sine `view_sin` between the distances `bounds` (one step between each
-/// two, weighed at its middle: `view_step`, the sky-view table's own step), and its optical depth to the last bound.
-/// With `depths` it also hands over the optical depth after every step.
-fn march(medium: &Medium, view_sin: f64, r0: f64, bounds: &[f64], mut depths: Option<&mut Vec<Spectrum>>) -> (Vec<RayStep>, Spectrum) {
-    let mut steps = Vec::with_capacity(bounds.len().saturating_sub(1));
-    let mut depth = [0.0f64; BANDS];
-    for pair in bounds.windows(2) {
-        let (t0, t1) = (pair[0], pair[1]);
-        steps.push(view_step(medium, r0, view_sin, 0.5 * (t0 + t1), t1 - t0, &mut depth));
-        if let Some(depths) = depths.as_mut() {
-            depths.push(depth);
-        }
-    }
-    (steps, depth)
-}
-
-/// The bounds of a ray from radius `r0` at elevation sine `view_sin` that leaves through the top of the air, from
-/// `from` metres along it: VIEW_STEPS steps over the dense air (crowded toward `from`, as `segment` crowds a row of the
-/// sky-view table), then MESOSPHERE_STEPS over the mesosphere above it (as `march_segment` steps it).
-fn rising_bounds(r0: f64, view_sin: f64, from: f64, bounds: &mut Vec<f64>) {
-    let top = distance_to_top(r0, view_sin);
-    crowd_from(from, top, VIEW_STEPS, bounds);
-    bounds.pop();
-    crowd_from(top, distance_to_mesosphere_top(r0, view_sin).max(top), MESOSPHERE_STEPS, bounds);
-}
-
-/// `in_scatter` for a ray from radius `r0`: what reaches the viewer along `steps` with the sun at elevation sine
-/// `sun_sin` and view-sun cosine `nu`, per unit of the sun's light above the air, without the phase, in its four parts
-/// (the air's, the low haze's, the stratosphere's, the multiple scattering's). With `each` it also hands over the sums
-/// after every step (the aerial table's distances).
-fn scatter(table: &DepthTable, steps: &[RayStep], r0: f64, sun_sin: f64, nu: f64, multi: &MultiScatter, mut each: Option<&mut dyn FnMut(&[Spectrum; 4])>) -> [Spectrum; 4] {
-    let mut sums = [[0.0f64; BANDS]; 4];
-    for step in steps {
-        let (t, r) = (step.p[0], step.r);
-        let mu_sun = (r0 * sun_sin + t * nu) / r;
-        let sun_t = table.transmittance_at(&step.depth, mu_sun);
-        let psi = multi.at((step.ms_row, step.ms_ty), mu_sun);
-        for k in 0..BANDS {
-            sums[0][k] += sun_t[k] * step.air[k];
-            sums[1][k] += sun_t[k] * step.haze[k];
-            sums[2][k] += sun_t[k] * step.strat[k];
-            sums[3][k] += (step.air[k] + step.haze[k] + step.strat[k]) * psi[k];
-        }
-        if let Some(each) = each.as_mut() {
-            each(&sums);
-        }
-    }
-    sums
-}
-
-/// `n` steps' bounds over [`from`, `to`], quadratically crowded toward `from`: `from + (to - from) u^2`, as `segment`
-/// spaces a ray of the sky-view table.
-fn crowd_from(from: f64, to: f64, n: usize, bounds: &mut Vec<f64>) {
-    for i in 0..=n {
-        let u = i as f64 / n as f64;
-        bounds.push(from + (to - from) * u * u);
-    }
-}
-
-/// `n` steps' bounds over [`from`, `to`], crowded toward `to`.
-fn crowd_to(from: f64, to: f64, n: usize, bounds: &mut Vec<f64>) {
-    for i in 0..=n {
-        let u = 1.0 - i as f64 / n as f64;
-        bounds.push(to - (to - from) * u * u);
-    }
-}
-
 /// A transmittance per band as one per channel: the light of a white ground through it (each channel's bands
 /// weighted as `Medium::rgb` weighs them).
 fn through_rgb(medium: &Medium, t: &Spectrum) -> Vec3f {
@@ -182,50 +119,17 @@ fn through_rgb(medium: &Medium, t: &Spectrum) -> Vec3f {
 }
 
 /// The kind whose phase the stratosphere's plane takes: the continental's whatever the low haze's, None when the low
-/// haze is continental too (as `build_sky_lut` keeps it).
+/// haze is continental too.
 fn strat_aerosol(medium: &Medium) -> Option<Aerosol> {
     let continental = Aerosol::named("continental");
     (medium.aerosol != continental).then_some(continental)
-}
-
-/// The sky-view table from radius `r0` (`build_sky_lut`'s rows and columns, its steps through the dense air and the
-/// mesosphere, its four planes).
-pub(super) fn sky_lut(medium: &Medium, table: &DepthTable, sun_sin: f64, multi: &MultiScatter, r0: f64) -> SkyLut {
-    let sun_cos = (1.0 - sun_sin * sun_sin).max(0.0).sqrt();
-    let n = LUT_WIDTH * LUT_HEIGHT;
-    let mut lut = SkyLut {
-        aerosol: medium.aerosol,
-        strat_aerosol: strat_aerosol(medium),
-        air: Vec::with_capacity(n),
-        haze: Vec::with_capacity(n),
-        strat: Vec::with_capacity(n),
-        multi: Vec::with_capacity(n),
-    };
-    let mut bounds = Vec::with_capacity(VIEW_STEPS + MESOSPHERE_STEPS + 1);
-    for j in 0..LUT_HEIGHT {
-        let v = j as f64 / (LUT_HEIGHT - 1) as f64;
-        let elevation = std::f64::consts::FRAC_PI_2 * v * v;
-        let (view_sin, view_cos) = elevation.sin_cos();
-        bounds.clear();
-        rising_bounds(r0, view_sin, 0.0, &mut bounds);
-        let (steps, _) = march(medium, view_sin, r0, &bounds, None);
-        for i in 0..LUT_WIDTH {
-            let phi = std::f64::consts::PI * i as f64 / (LUT_WIDTH - 1) as f64;
-            let nu = view_cos * sun_cos * phi.cos() + view_sin * sun_sin;
-            let [air, haze, strat, ms] = scatter(table, &steps, r0, sun_sin, nu, multi, None);
-            lut.air.push(medium.light_rgb(&air));
-            lut.haze.push(medium.light_rgb(&haze));
-            lut.strat.push(medium.light_rgb(&strat));
-            lut.multi.push(medium.light_rgb(&ms));
-        }
-    }
-    lut
 }
 
 /// The light on a level ground at the planet's surface with the sun at elevation `e` (radians), per unit of the sun's
 /// light above the air, per band: the sun's from where it is seen, through the bent path (as `Atmosphere::new` lights
 /// its ground), and the sky's, summed over a coarse dome marched from the ground.
 fn ground_light(medium: &Medium, table: &DepthTable, multi: &MultiScatter, e: f64) -> Spectrum {
+    let opt = medium.to_optical_medium();
     let seen = apparent_elevation(e as f32) as f64;
     let rise = seen.sin().max(0.0);
     let sun = refracted_transmittance_from(medium, seen, 0.0);
@@ -239,22 +143,18 @@ fn ground_light(medium: &Medium, table: &DepthTable, multi: &MultiScatter, e: f6
         let el = (j as f64 + 0.5) * d_el;
         let (s, c) = el.sin_cos();
         bounds.clear();
-        // the dense air's DOME_STEPS, then the mesosphere's (which lights a far ground in deep twilight)
-        let top = distance_to_top(PLANET_RADIUS, s);
-        crowd_from(0.0, top, DOME_STEPS, &mut bounds);
-        bounds.pop();
-        crowd_from(top, distance_to_mesosphere_top(PLANET_RADIUS, s).max(top), MESOSPHERE_STEPS, &mut bounds);
-        let (steps, _) = march(medium, s, PLANET_RADIUS, &bounds, None);
+        build_escape_bounds(&SHELL, PLANET_RADIUS, s, 0.0, DOME_STEPS, MESOSPHERE_STEPS, &mut bounds);
+        let (steps, _) = march_ray_bounds(&SHELL, medium, &opt, &table.inner, &multi.inner, PLANET_RADIUS, s, &bounds, None);
         // a cell's solid angle, doubled for the mirrored half, times its cosine on the level ground
         let weight = 2.0 * c * d_el * d_phi * s;
         for i in 0..DOME_COLUMNS {
             let phi = (i as f64 + 0.5) * d_phi;
             let nu = (c * sun_cos * phi.cos() + s * sun_sin).clamp(-1.0, 1.0);
-            let [air, haze, strat, ms] = scatter(table, &steps, PLANET_RADIUS, sun_sin, nu, multi, None);
+            let rad = integrate_in_scatter(&steps, &table.inner, &multi.inner, PLANET_RADIUS, sun_sin, nu, None);
             let (pr, pm) = (rayleigh_phase(nu), medium.aerosol.phase(nu));
             let ps = strat_kind.as_ref().map_or(pm, |kind| kind.phase(nu));
             for k in 0..BANDS {
-                light[k] += (air[k] * pr + haze[k] * pm + strat[k] * ps + ms[k]) * weight;
+                light[k] += (rad.air[k] * pr + rad.aerosol[k] * pm + rad.strat[k] * ps + rad.multi[k]) * weight;
             }
         }
     }
@@ -268,7 +168,7 @@ pub struct AirLight {
     /// The sun's light scattered once toward the viewer by the air, the low haze and the stratosphere's haze, each by
     /// its phase: the Rayleigh blue and the haze's glow toward the sun, which a cloud that hides the sun takes away.
     pub sunlit: Vec3f,
-    /// The light scattered toward the viewer after more than one scattering (the isotropic source of Hillaire 2020):
+    /// The light scattered toward the viewer after more than one scattering (from the isotropic multi-order field):
     /// the sky's light and the lit ground's scattered by the air on the way, which a deck replaces with its own.
     pub diffuse: Vec3f,
 }
@@ -319,6 +219,7 @@ impl ViewerSky {
     /// The viewer at radius `r0` (above the calibrated 200 m or below it), the sun at elevation sine `sun_sin`, the
     /// ground of albedo `albedo` below.
     pub(super) fn new(medium: &Medium, table: &DepthTable, multi: &MultiScatter, sun_sin: f64, r0: f64, albedo: Vec3f) -> ViewerSky {
+        let opt = medium.to_optical_medium();
         let sun_cos = (1.0 - sun_sin * sun_sin).max(0.0).sqrt();
         let dip = (PLANET_RADIUS / r0).min(1.0).acos();
         let mut bounds = Vec::with_capacity(FALL_STEPS + VIEW_STEPS + MESOSPHERE_STEPS + 2);
@@ -330,16 +231,14 @@ impl ViewerSky {
             let v = j as f64 / (BAND_ROWS - 1) as f64;
             let e = -dip + dip * v * v;
             let (view_sin, view_cos) = e.sin_cos();
-            let lowest = (-r0 * view_sin).max(0.0);
             bounds.clear();
-            crowd_to(0.0, lowest, FALL_STEPS, &mut bounds);
-            bounds.pop();
-            rising_bounds(r0, view_sin, lowest, &mut bounds);
-            let (steps, _) = march(medium, view_sin, r0, &bounds, None);
+            build_dipping_bounds(&SHELL, r0, view_sin, 0.0, FALL_STEPS, VIEW_STEPS, MESOSPHERE_STEPS, &mut bounds);
+            let (steps, _) = march_ray_bounds(&SHELL, medium, &opt, &table.inner, &multi.inner, r0, view_sin, &bounds, None);
             for i in 0..LUT_WIDTH {
                 let phi = std::f64::consts::PI * i as f64 / (LUT_WIDTH - 1) as f64;
                 let nu = view_cos * sun_cos * phi.cos() + view_sin * sun_sin;
-                band.push(medium, &scatter(table, &steps, r0, sun_sin, nu, multi, None));
+                let rad = integrate_in_scatter(&steps, &table.inner, &multi.inner, r0, sun_sin, nu, None);
+                band.push(medium, &rad);
             }
         }
 
@@ -369,14 +268,14 @@ impl ViewerSky {
             let (view_sin, view_cos) = e.sin_cos();
             let length = distance_to_ground(r0, view_sin);
             bounds.clear();
-            crowd_to(0.0, length, GROUND_STEPS, &mut bounds);
-            let (steps, depth) = march(medium, view_sin, r0, &bounds, None);
-            let through: Spectrum = depth.map(|d| (-d).exp());
+            build_quadratic_bounds(0.0, length, GROUND_STEPS, false, &mut bounds);
+            let (steps, through) = march_ray_bounds(&SHELL, medium, &opt, &table.inner, &multi.inner, r0, view_sin, &bounds, None);
             ground_through.push(through_rgb(medium, &through));
             for i in 0..GROUND_COLUMNS {
                 let phi = std::f64::consts::PI * i as f64 / (GROUND_COLUMNS - 1) as f64;
                 let nu = view_cos * sun_cos * phi.cos() + view_sin * sun_sin;
-                ground.push(medium, &scatter(table, &steps, r0, sun_sin, nu, multi, None));
+                let rad = integrate_in_scatter(&steps, &table.inner, &multi.inner, r0, sun_sin, nu, None);
+                ground.push(medium, &rad);
                 // the ground point's own sun height: the sun's cosine to the vertical there
                 let mu_sun = ((r0 * sun_sin + length * nu) / PLANET_RADIUS).clamp(-1.0, 1.0);
                 let light = light_at(mu_sun.asin());
@@ -403,20 +302,27 @@ impl ViewerSky {
             bounds.push(0.0);
             bounds.extend((0..AERIAL_SLICES).map(|k| (AERIAL_NEAR_M * (ratio.ln() * k as f64).exp()).min(end)));
             depths.clear();
-            let (steps, _) = march(medium, view_sin, r0, &bounds, Some(&mut depths));
-            // the transmittance after each slice, from the march's own optical depth
+            let (steps, trans_end) = march_ray_bounds(&SHELL, medium, &opt, &table.inner, &multi.inner, r0, view_sin, &bounds, Some(&mut depths));
+            // the transmittance after each active slice, then held constant past the top of the air
             for depth in &depths {
                 aerial_through.push(through_rgb(medium, &depth.map(|d| (-d).exp())));
+            }
+            let end_rgb = through_rgb(medium, &trans_end);
+            for _ in depths.len()..AERIAL_SLICES {
+                aerial_through.push(end_rgb);
             }
             for i in 0..AERIAL_COLUMNS {
                 let phi = std::f64::consts::PI * i as f64 / (AERIAL_COLUMNS - 1) as f64;
                 let nu = view_cos * sun_cos * phi.cos() + view_sin * sun_sin;
                 let mut k = 0;
-                let mut record = |sums: &[Spectrum; 4]| {
+                let mut record = |sums: &PhaseSplitRadiance| {
                     aerial.set((j * AERIAL_SLICES + k) * AERIAL_COLUMNS + i, medium, sums);
                     k += 1;
                 };
-                scatter(table, &steps, r0, sun_sin, nu, multi, Some(&mut record));
+                let final_rad = integrate_in_scatter(&steps, &table.inner, &multi.inner, r0, sun_sin, nu, Some(&mut record));
+                for rem in k..AERIAL_SLICES {
+                    aerial.set((j * AERIAL_SLICES + rem) * AERIAL_COLUMNS + i, medium, &final_rad);
+                }
             }
         }
 

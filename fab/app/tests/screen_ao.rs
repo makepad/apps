@@ -78,7 +78,7 @@ object(block)
 const PLATE: &str = r#"place("block", object: "block", at: [120mm 100mm], name: "Block")"#;
 
 /// The viewport's widget path, for its live diagnostics.
-const VIEWPORT: &str = "body.chat_split.shell.main.dock.tab_viewport.viewport";
+const VIEWPORT: &str = "body.shell.main.dock.tab_viewport.viewport";
 
 fn remote(app: &TestApp, args: &[String]) -> Result<Vec<String>, String> {
     let client = makepad_remote::Client::connect(&app.remote_endpoint()).map_err(|e| format!("connect: {e:?}"))?;

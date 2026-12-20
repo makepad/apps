@@ -20,7 +20,7 @@ script_mod! {
     use mod.draw
 
     let Seg = mod.widgets.FabSegmentTab{ height: 22 padding: Inset{left: 10 right: 10 top: 0 bottom: 0} }
-    let Segs = mod.widgets.FabButtonGroup{ width: Fill height: Fit flow: Right{wrap: true} spacing: 2 }
+    let Segs = mod.widgets.FabButtonGroup{ width: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}} height: Fit flow: Right{wrap: true} spacing: 2 wrap_spacing: 2 }
     let Heading = mod.widgets.FabHeaderLabel{ width: Fill height: Fit margin: Inset{top: 4} }
     let Wrapped = mod.widgets.FabLabel{ width: Fill height: Fit flow: Right{wrap: true} text: "" }
     // A readout on the property rows' columns: its name muted and right-aligned, the value beside it.
@@ -97,9 +97,9 @@ const STUDY_AS_MENU: LiveId = live_id!(fab_force_study_as);
 
 const STATS: [&[LiveId]; STAT_ROWS] = [ids!(r0), ids!(r1), ids!(r2), ids!(r3), ids!(r4), ids!(r5), ids!(r6)];
 /// The busy line's tip while the study is not converged: what Refine does.
-const REFINE_TIP: &str = "The safety factor away from the fixtures differs between the cell sizes, or the part is thin for them: Refine solves one size finer, about this long here";
+pub(crate) const REFINE_TIP: &str = "The safety factor away from the fixtures differs between the cell sizes, or the part is thin for them: Refine solves one size finer, about this long here";
 /// The busy line's tip while no AI hub answers: what Start AI Hub does.
-const START_HUB_TIP: &str = "Force's solves run on the AI hub. Start AI Hub starts this machine's AI Hub app (its icon then sits in the menu bar or tray); the study goes on once it answers";
+pub(crate) const START_HUB_TIP: &str = "Force's solves run on the AI hub. Start AI Hub starts this machine's AI Hub app (its icon then sits in the menu bar or tray); the study goes on once it answers";
 pub const FLOOR_ROWS: usize = 5;
 const FLOOR: [&[LiveId]; FLOOR_ROWS] = [ids!(q0), ids!(q1), ids!(q2), ids!(q3), ids!(q4)];
 
@@ -268,7 +268,7 @@ pub fn magnify(scene: &ForceScene, deform: f64) -> f64 {
 }
 
 /// A factor to two significant figures, for reading.
-fn round_factor(f: f64) -> String {
+pub(crate) fn round_factor(f: f64) -> String {
     if f <= 0.0 {
         return "0".into();
     }

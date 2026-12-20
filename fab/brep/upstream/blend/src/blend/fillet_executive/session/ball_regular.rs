@@ -1028,6 +1028,9 @@ pub fn ball_is_regular(
     target: &mut Brep,
     solver: &mut SolverObject,
 ) -> Result<BallStation> {
+    if let Some(station) = wall_and_plane_ball_regular(k, target, solver)? {
+        return Ok(station);
+    }
     let first = ball_is_regular_scan(k, target, solver)?;
     let (rolls, on_edge) = rolls_a_ball(solver);
     if !rolls
@@ -1041,6 +1044,75 @@ pub fn ball_is_regular(
         return Ok(first);
     }
     dip_pass(k, target, solver, first)
+}
+
+/// Closed-form regularity check for a constant-offset blend along a closed smooth edge between a
+/// plane and a straight-extruded cubic B-spline wall. Avoids running dozens of offset-surface
+/// Newton solves and dip-pass drops when the wall's exact minimum inward radius of curvature
+/// settles regularity analytically.
+fn wall_and_plane_ball_regular(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+) -> Result<Option<BallStation>> {
+    use crate::blend::fillet_section::wall_plane::wall_and_plane_min_radius;
+    let (rolls, on_edge) = rolls_a_ball(solver);
+    if !rolls || on_edge {
+        return Ok(None);
+    }
+    let Some((_, _, closed)) = edge_of(target, solver)? else {
+        return Ok(None);
+    };
+    if !closed {
+        return Ok(None);
+    }
+    let ops = ops_of(solver);
+    if ops.solver().rolled_edges.iter().any(Option::is_some) {
+        return Ok(None);
+    }
+    let (Some(s0), Some(s1)) = (ops.solver().surface(0)?, ops.solver().surface(1)?) else {
+        return Ok(None);
+    };
+    let d0 = s0.surface.offset_distance();
+    let d1 = s1.surface.offset_distance();
+    let (r0, r1) = (d0.abs(), d1.abs());
+    if !(r0 > EFF_ZERO && r1 > EFF_ZERO && (r0 - r1).abs() <= EFF_ZERO * (1.0 + r0)) {
+        return Ok(None);
+    }
+    let sides = [d0.signum(), d1.signum()];
+    let Some(r_min) = wall_and_plane_min_radius(
+        k,
+        [s0.surface.base_surface(), s1.surface.base_surface()],
+        sides,
+        [r0, r1],
+    )?
+    else {
+        return Ok(None);
+    };
+    if r0 < r_min * (1.0 - 1.0e-6) {
+        let margin = if r_min.is_finite() { 1.0 - r0 / r_min } else { 1.0 };
+        Ok(Some(BallStation {
+            check: BallCheck::Regular,
+            radius: r0,
+            enclosed: margin,
+            progress: margin,
+            works: r0,
+            fits: if r_min.is_finite() { r_min } else { BIG_DOUBLE },
+            law: false,
+            ball: true,
+        }))
+    } else {
+        Ok(Some(BallStation {
+            check: BallCheck::NotEnclosed,
+            radius: r0,
+            enclosed: 1.0 - r0 / r_min,
+            progress: 1.0 - r0 / r_min,
+            works: r_min,
+            fits: r_min,
+            law: false,
+            ball: true,
+        }))
+    }
 }
 
 /// The solver's edge (its first edge use's): its evaluation curve, interval and whether it is

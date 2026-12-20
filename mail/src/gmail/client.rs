@@ -6,7 +6,7 @@ use super::{
     parse::{self, HistoryPage, LabelMap, MessageListPage, Profile},
     rate_limit::{
         classify_google_http_error, jitter, next_delay, parse_retry_after, BackoffPolicy, ErrorClass, QuotaLimiter,
-        DAILY_QUOTA_PAUSE, MAX_ATTEMPTS,
+        DAILY_QUOTA_PAUSE, MAX_ATTEMPTS, MESSAGE_GET_UNITS,
     },
     GmailError,
 };
@@ -61,6 +61,7 @@ pub struct GmailClient {
     endpoints: GmailEndpoints,
     tokens: Arc<TokenManager>,
     pacing: Arc<Pacing>,
+    interactive: bool,
     cancel: CancelToken,
     /// The account's own token, when this client is a view of it with a
     /// token of its own ([`GmailClient::with_cancel`]).
@@ -81,7 +82,7 @@ impl GmailClient {
         backoff: BackoffPolicy,
     ) -> Self {
         let pacing = Arc::new(Pacing { quota, backoff, daily_pause: Mutex::new(None) });
-        Self { endpoints, tokens, pacing, cancel, account_cancel: None, #[cfg(test)] imap_fixture: None }
+        Self { endpoints, tokens, pacing, interactive: false, cancel, account_cancel: None, #[cfg(test)] imap_fixture: None }
     }
     /// The same account, quota, backoff and sign-in under one more cancel
     /// token: `cancel` stops this view's requests and waits at once, also
@@ -92,11 +93,20 @@ impl GmailClient {
             endpoints: self.endpoints.clone(),
             tokens: self.tokens.clone(),
             pacing: self.pacing.clone(),
+            interactive: false,
             cancel,
             account_cancel: Some(self.account_cancel.clone().unwrap_or_else(|| self.cancel.clone())),
             #[cfg(test)]
             imap_fixture: self.imap_fixture.clone(),
         }
+    }
+    /// Only this view can spend the reserved burst. Keep sync readers
+    /// waiting across retries and any separate requests for body parts.
+    pub(super) fn with_interactive_read<T>(&self, cancel: CancelToken, read: impl FnOnce(&Self) -> T) -> T {
+        let _priority = self.pacing.quota.interactive_read();
+        let mut client = self.with_cancel(cancel);
+        client.interactive = true;
+        read(&client)
     }
     pub fn tokens(&self) -> &Arc<TokenManager> {
         &self.tokens
@@ -167,7 +177,6 @@ impl GmailClient {
                 return Err(GmailError::QuotaPaused { until });
             }
             self.pacing.backoff.wait_if_needed(&self.cancel)?;
-            self.pacing.quota.acquire(call.cost, &self.cancel)?;
             let token = match refreshed.take() {
                 Some(token) => token,
                 None => match self.tokens.valid_access_token(&self.cancel) {
@@ -179,6 +188,16 @@ impl GmailClient {
                     Err(error) => return Err(error),
                 },
             };
+            // Admit the call after a potentially slow token refresh, just
+            // before sending. A call ahead of us may set a server pause.
+            if self.interactive {
+                self.pacing.quota.acquire(call.cost, &self.cancel)?;
+            } else {
+                self.pacing.quota.acquire_background(call.cost, &self.cancel)?;
+            }
+            if self.cancelled() || self.is_backing_off() || self.daily_pause().is_some() {
+                continue;
+            }
             let request = self.request(&call, &token).map_err(|error| GmailError::Protocol(error.to_string()))?;
             let response = match request_no_redirect(request) {
                 Ok(response) => response,
@@ -309,7 +328,7 @@ impl GmailClient {
                 "/messages/{}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=Reply-To&metadataHeaders=References&metadataHeaders=Sender&metadataHeaders=Return-Path&metadataHeaders=List-Id&metadataHeaders=List-Unsubscribe&metadataHeaders=Precedence&metadataHeaders=Auto-Submitted",
                 percent_encode(id)
             ),
-            5,
+            MESSAGE_GET_UNITS,
             MIB,
         )
     }
@@ -325,10 +344,10 @@ impl GmailClient {
             }
             percent_encode(&format!("id,threadId,labelIds,snippet,internalDate,payload(headers,{fields})"))
         });
-        self.get(format!("/messages/{}?fields={fields}&format=full", percent_encode(id)), 5, MIB)
+        self.get(format!("/messages/{}?fields={fields}&format=full", percent_encode(id)), MESSAGE_GET_UNITS, MIB)
     }
     pub fn get_label_ids(&self, id: &str) -> Result<Vec<String>, GmailError> {
-        let json = self.get(format!("/messages/{}?format=minimal&fields=id,labelIds", percent_encode(id)), 5, MIB)?;
+        let json = self.get(format!("/messages/{}?format=minimal&fields=id,labelIds", percent_encode(id)), MESSAGE_GET_UNITS, MIB)?;
         let value = parse::parse_json(&json).map_err(GmailError::Protocol)?;
         if value.get("id").and_then(Value::as_str) != Some(id) {
             return Err(GmailError::Protocol("Unexpected Gmail message id".into()));
@@ -342,7 +361,7 @@ impl GmailClient {
     }
     /// The `format=full` JSON of one message: text and attachment descriptors.
     pub fn get_full(&self, id: &str) -> Result<Vec<u8>, GmailError> {
-        self.get(format!("/messages/{}?format=full", percent_encode(id)), 5, 16 * MIB)
+        self.get(format!("/messages/{}?format=full", percent_encode(id)), MESSAGE_GET_UNITS, 16 * MIB)
     }
     pub fn get_attachment(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>, GmailError> {
         let body = self.get(
@@ -477,6 +496,41 @@ pub(crate) mod tests {
             assert!(matches!(test_client(&server.url, token).verified_email(), Err(GmailError::Terminal(_) | GmailError::Protocol(_))));
         }
         assert_eq!(server.count("GET", "/v1/userinfo"), 3);
+    }
+
+    #[test]
+    fn selected_message_and_body_parts_precede_queued_metadata() {
+        let server = MockServer::start(|request| {
+            if request.path().contains("/attachments/") {
+                MockResponse::json(200, r#"{"size":3,"data":"YWJj"}"#)
+            } else {
+                MockResponse::json(200, "{}")
+            }
+        });
+        let client = test_client(&server.url, "a");
+        let older = client.with_cancel(CancelToken::new());
+        let click = CancelToken::new();
+        let ready = std::sync::Barrier::new(5);
+        std::thread::scope(|scope| {
+            client.with_interactive_read(click.clone(), |selected| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        ready.wait();
+                        older.get_metadata("older").unwrap();
+                    });
+                }
+                ready.wait();
+                selected.get_full("selected").unwrap();
+                assert_eq!(selected.get_attachment("selected", "part").unwrap(), b"abc");
+                click.cancel();
+                assert_eq!(selected.get_full("stale"), Err(GmailError::Cancelled));
+            });
+        });
+        let requests = server.requests();
+        assert_eq!(requests.len(), 6);
+        assert!(requests[0].path().ends_with("/messages/selected"));
+        assert!(requests[1].path().ends_with("/messages/selected/attachments/part"));
+        assert!(requests[2..].iter().all(|request| request.path().ends_with("/messages/older")));
     }
 
     #[test]

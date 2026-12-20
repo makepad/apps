@@ -196,6 +196,7 @@ fn imap_body_backfill_yields_to_interactive_read_and_cancel() {
     let id = page.hits[0].id;
     send(&worker, Request::Read(id));
     wait_for(&worker, "interactive body", |reply| matches!(reply, Reply::Body { id: got, text } if got == id && text.contains("zeppelin")).then_some(()));
+    wait_for(&worker, "cached body", |reply| matches!(reply, Reply::MessageUpdated(row) if row.id == id && row.body_fetched).then_some(()));
     drop(worker);
     assert!(server.client.cancel_token().is_cancelled());
     drop(stalled);

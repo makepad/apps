@@ -4,7 +4,7 @@ use super::GmailError;
 use makepad_network::blocking_http::CancelToken;
 use makepad_strict_json::{parse_depth, Value};
 use std::{
-    sync::Mutex,
+    sync::{Condvar, Mutex},
     time::{Duration, Instant},
 };
 
@@ -13,6 +13,8 @@ use std::{
 pub const QUOTA_UNITS_PER_SECOND: f64 = 100.0;
 /// Units that may be spent at once after a quiet period.
 pub const QUOTA_BURST_UNITS: f64 = 50.0;
+/// Keep one messages.get in the burst for the next click.
+pub(super) const MESSAGE_GET_UNITS: u32 = 5;
 /// Tries of one call, the first included.
 pub const MAX_ATTEMPTS: u32 = 4;
 /// How long nothing is sent after Google reports the daily quota used up.
@@ -40,16 +42,17 @@ pub fn sleep_cancellable(total: Duration, cancel: &CancelToken) -> Result<(), Gm
 struct Bucket {
     tokens: f64,
     last_refill: Instant,
+    interactive: usize,
 }
 
 impl Bucket {
     /// Take `units` at `now` when the bucket holds enough (a call above
     /// the capacity needs a full bucket); else the seconds until it does.
-    fn take(&mut self, units: f64, rate: f64, capacity: f64, now: Instant) -> Option<f64> {
+    fn take(&mut self, units: f64, reserve: f64, rate: f64, capacity: f64, now: Instant) -> Option<f64> {
         let refill = now.duration_since(self.last_refill).as_secs_f64() * rate;
         self.tokens = (self.tokens + refill).min(capacity);
         self.last_refill = now;
-        let needed = units.min(capacity);
+        let needed = (units + reserve).min(capacity);
         if self.tokens >= needed {
             self.tokens -= units;
             None
@@ -64,8 +67,22 @@ impl Bucket {
 /// it is never starved and the calls after it wait for the refill.
 pub struct QuotaLimiter {
     bucket: Mutex<Bucket>,
+    resumed: Condvar,
     rate: f64,
     capacity: f64,
+}
+
+/// One selected message, including any parts fetched separately.
+pub(super) struct InteractiveRead<'a>(&'a QuotaLimiter);
+
+impl Drop for InteractiveRead<'_> {
+    fn drop(&mut self) {
+        let mut bucket = lock(&self.0.bucket);
+        bucket.interactive -= 1;
+        if bucket.interactive == 0 {
+            self.0.resumed.notify_all();
+        }
+    }
 }
 
 impl Default for QuotaLimiter {
@@ -77,20 +94,37 @@ impl Default for QuotaLimiter {
 impl QuotaLimiter {
     pub fn new(rate: f64, capacity: f64) -> Self {
         Self {
-            bucket: Mutex::new(Bucket { tokens: capacity, last_refill: Instant::now() }),
+            bucket: Mutex::new(Bucket { tokens: capacity, last_refill: Instant::now(), interactive: 0 }),
+            resumed: Condvar::new(),
             rate,
             capacity,
         }
     }
+    pub(super) fn interactive_read(&self) -> InteractiveRead<'_> {
+        lock(&self.bucket).interactive += 1;
+        InteractiveRead(self)
+    }
+    pub(super) fn acquire_background(&self, units: u32, cancel: &CancelToken) -> Result<(), GmailError> {
+        self.acquire_with_reserve(units, MESSAGE_GET_UNITS, cancel)
+    }
     pub fn acquire(&self, units: u32, cancel: &CancelToken) -> Result<(), GmailError> {
+        self.acquire_with_reserve(units, 0, cancel)
+    }
+    fn acquire_with_reserve(&self, units: u32, reserve: u32, cancel: &CancelToken) -> Result<(), GmailError> {
+        let mut bucket = lock(&self.bucket);
         loop {
             if cancel.is_cancelled() {
                 return Err(GmailError::Cancelled);
             }
-            // The lock is let go before the sleep.
-            let wait = lock(&self.bucket).take(units as f64, self.rate, self.capacity, Instant::now());
-            let Some(wait) = wait else { return Ok(()) };
-            std::thread::sleep(Duration::from_secs_f64(wait.clamp(0.001, 0.05)));
+            let wait = if reserve != 0 && bucket.interactive != 0 {
+                // Wake on the last read's return, or to check for cancellation.
+                Duration::from_millis(50)
+            } else {
+                let wait = bucket.take(units as f64, reserve as f64, self.rate, self.capacity, Instant::now());
+                let Some(wait) = wait else { return Ok(()) };
+                Duration::from_secs_f64(wait.clamp(0.001, 0.05))
+            };
+            bucket = self.resumed.wait_timeout(bucket, wait).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
         }
     }
 }
@@ -230,6 +264,20 @@ mod tests {
     }
 
     #[test]
+    fn metadata_leaves_a_full_message_in_the_burst() {
+        let now = Instant::now();
+        let mut bucket = Bucket { tokens: QUOTA_BURST_UNITS, last_refill: now, interactive: 0 };
+        let get = MESSAGE_GET_UNITS as f64;
+        let rate = QUOTA_UNITS_PER_SECOND;
+        for _ in 0..9 {
+            assert_eq!(bucket.take(get, get, rate, QUOTA_BURST_UNITS, now), None);
+        }
+        assert_eq!(bucket.take(get, get, rate, QUOTA_BURST_UNITS, now), Some(get / rate));
+        assert_eq!(bucket.take(get, 0.0, rate, QUOTA_BURST_UNITS, now), None);
+        assert_eq!(bucket.tokens, 0.0, "the reserved read is charged in full");
+    }
+
+    #[test]
     fn retry_after_and_error_classification() {
         assert_eq!(parse_retry_after("120", 0), Some(Duration::from_secs(120)), "delta seconds");
         assert_eq!(parse_retry_after(" 0 ", 0), Some(Duration::from_secs(1)), "at least a second");
@@ -277,11 +325,11 @@ mod tests {
         // 1000 units/s with a burst of 10, at one fixed moment: the burst
         // is free, the next call is told how long the refill takes.
         let now = Instant::now();
-        let mut bucket = Bucket { tokens: 10.0, last_refill: now };
-        assert_eq!(bucket.take(10.0, 1000.0, 10.0, now), None, "the burst is immediate");
-        let wait = bucket.take(10.0, 1000.0, 10.0, now).expect("an empty bucket waits");
+        let mut bucket = Bucket { tokens: 10.0, last_refill: now, interactive: 0 };
+        assert_eq!(bucket.take(10.0, 0.0, 1000.0, 10.0, now), None, "the burst is immediate");
+        let wait = bucket.take(10.0, 0.0, 1000.0, 10.0, now).expect("an empty bucket waits");
         assert!((wait - 0.010).abs() < 1e-9, "ten units at 1000 a second: {wait}");
-        assert_eq!(bucket.take(10.0, 1000.0, 10.0, now + Duration::from_millis(11)), None, "granted once refilled");
+        assert_eq!(bucket.take(10.0, 0.0, 1000.0, 10.0, now + Duration::from_millis(11)), None, "granted once refilled");
         // On the real clock: 30 units through that bucket take 20 ms or more.
         let limiter = QuotaLimiter::new(1000.0, 10.0);
         let cancel = CancelToken::new();

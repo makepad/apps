@@ -488,6 +488,23 @@ struct GmailReader {
 }
 
 impl GmailReader {
+    fn full(&self, client: &GmailClient, entry: &SourceEntry) -> Result<MailMessage, String> {
+        let json = client.get_full(&entry.key).map_err(|error| match error {
+            GmailError::NotFound => READ_GONE.to_owned(),
+            other => other.to_string(),
+        })?;
+        let map = self.shared.labels();
+        let fetch = |id: &str| client.get_attachment(&entry.key, id).map_err(|error| error.to_string());
+        let message = parse::full_message(&json, &map, Some(&fetch))?;
+        if has_unknown_labels(&message.label_ids, &map) {
+            if let Ok(labels) = self.shared.load_labels(client, LABEL_RETRY) {
+                let places = resolve_labels(&message.label_ids, &labels);
+                return Ok(MailMessage { mailboxes: places.mailboxes, labels: places.labels, ..message });
+            }
+        }
+        Ok(message)
+    }
+
     /// Parse with the label names at hand; reload them once if the message
     /// carries a label made since.
     fn parsed(
@@ -533,20 +550,10 @@ impl MailReader for GmailReader {
         }))
     }
     fn fetch_full(&self, entry: &SourceEntry) -> Result<MailMessage, String> {
-        let json = self.client.get_full(&entry.key).map_err(|error| match error {
-            GmailError::NotFound => READ_GONE.to_owned(),
-            other => other.to_string(),
-        })?;
-        let map = self.shared.labels();
-        let fetch = |id: &str| self.client.get_attachment(&entry.key, id).map_err(|error| error.to_string());
-        let message = parse::full_message(&json, &map, Some(&fetch))?;
-        if has_unknown_labels(&message.label_ids, &map) {
-            if let Ok(labels) = self.shared.load_labels(&self.client, LABEL_RETRY) {
-                let places = resolve_labels(&message.label_ids, &labels);
-                return Ok(MailMessage { mailboxes: places.mailboxes, labels: places.labels, ..message });
-            }
-        }
-        Ok(message)
+        self.full(&self.client, entry)
+    }
+    fn fetch_interactive(&self, entry: &SourceEntry, cancel: CancelToken) -> Result<MailMessage, String> {
+        self.client.with_interactive_read(cancel, |client| self.full(client, entry))
     }
     fn attachment_by_ref(&self, entry: &SourceEntry, att: &AttachmentRef, index: usize) -> Result<MailAttachment, String> {
         let bytes = if att.remote_id.is_empty() {
@@ -1163,11 +1170,8 @@ pub(crate) mod tests {
             Reply::MessageUpdated(summary) if summary.id == message.id => Some(summary),
             _ => None,
         });
-        let full_text = wait_for(&worker, "full body", |reply| match reply {
-            Reply::Body { id, text } if id == message.id => Some(text),
-            _ => None,
-        });
-        assert!(bodies.first().is_some_and(|text| text.contains("Snippet of m001")), "the cached snippet shows first");
+        let [snippet, full_text] = bodies.as_slice() else { panic!("expected snippet then full body before cache update") };
+        assert!(snippet.contains("Snippet of m001"), "the cached snippet shows first");
         assert!(full_text.contains("The zeppelin of m001 has landed."), "{full_text}");
         assert!(updated.body_fetched && updated.unread, "the text arrived; the flags are the list's own");
         assert_eq!(updated.attachments, ["plan.pdf"]);

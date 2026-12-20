@@ -398,7 +398,11 @@ impl Page {
             // A full float target set (EXT_color_buffer_float) renders and blends RGBA16F too, as web_gl.js reports it.
             gpu_info: WGpuInfo { min_uniform_vectors: gpu.uniforms, float_color_targets: gpu.float_targets, float16_blend_targets: gpu.float_targets, max_texture_size: 8192, max_renderbuffer_size: 8192, unmasked_gpu: true,
                 // WebGL2's usual UNIFORM_BUFFER_OFFSET_ALIGNMENT and MAX_UNIFORM_BLOCK_SIZE (the page's defaults)
-                uniform_buffer_offset_alignment: 256, max_uniform_block_size: 65_536, vendor: gpu.vendor.into(), renderer: gpu.renderer.into() },
+                uniform_buffer_offset_alignment: 256, max_uniform_block_size: 65_536, vendor: gpu.vendor.into(), renderer: gpu.renderer.into(),
+                backend: "webgl2".into(), shader_f16: false, float32_filterable: gpu.float_targets, float32_blendable: gpu.float_targets,
+                texture_bc7: false, texture_astc4x4: false, texture_etc2: false, timestamp_query: false,
+                max_color_attachment_bytes: 0, max_sampled_textures_per_stage: 16, max_inter_stage_vars: 0,
+                max_storage_buffers_vertex: 0, max_texture_3d_size: 2048 },
             cpu_cores: self.environment.cores,
             // This tracing page has no accessibility consumer.
             a11y_enabled: false,

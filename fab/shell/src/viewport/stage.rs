@@ -336,13 +336,6 @@ pub(crate) fn studio_key_dir_for(camera: &Camera, set: StudioSet, extra_turn_deg
     vec3(turned.x * ce, se, turned.z * ce).normalize()
 }
 
-/// The direction toward the default dark studio key (render frame, Y up): above and to
-/// the left of the camera, so it turns with every orbit and its shadow stays visible beside
-/// the part.
-pub(crate) fn studio_key_dir(camera: &Camera) -> Vec3f {
-    studio_key_dir_for(camera, StudioSet::Dark, 0.0)
-}
-
 /// The turn (`Ibl::rotation_deg`) that puts the map's own key, `map_key` in the map's frame,
 /// where the key light hangs: the whole studio turns with the camera, its scrim, strips
 /// and bounce card keep their places round the view. `rotate_y` adds the turn to the
@@ -641,7 +634,7 @@ mod tests {
                 base.target.y + offset.x * s + offset.y * c,
                 base.eye.z,
             );
-            let key = studio_key_dir(&camera);
+            let key = studio_key_dir_for(&camera, StudioSet::Dark, 0.0);
             let turn = studio_turn_deg(key, Some(m));
             let back = level(to_render(camera.eye) - to_render(camera.target));
             let world_dir = |name: &str| {
@@ -670,7 +663,7 @@ mod tests {
     /// The map turns so its own key lies where the key light hangs.
     #[test]
     fn the_studio_map_turns_its_key_to_the_light() {
-        let key = studio_key_dir(&Camera::default());
+        let key = studio_key_dir_for(&Camera::default(), StudioSet::Dark, 0.0);
         for map_key in [vec3(0.6, 0.5, -0.62), vec3(-0.9, 0.3, 0.3), vec3(0.0, 0.4, 0.9)] {
             let turned = makepad_render::env_map::rotate_y(map_key, studio_turn_deg(key, Some(map_key)));
             let (a, b) = (turned.x.atan2(turned.z), key.x.atan2(key.z));

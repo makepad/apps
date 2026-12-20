@@ -107,6 +107,12 @@ pub trait CredentialStore: Send + Sync {
     fn set_aside_unreadable(&self) -> Result<(), CredentialError> {
         Ok(())
     }
+    /// At start, before the first read: bring over the secrets of
+    /// `accounts` that an earlier Mail kept elsewhere, while this store
+    /// holds nothing yet.
+    fn import_legacy(&self, _accounts: &[SavedAccount]) -> Result<(), CredentialError> {
+        Ok(())
+    }
     fn get(&self, account: &str) -> Result<Option<SecretBytes>, CredentialError>;
     fn set(&self, account: &str, secret: &[u8]) -> Result<(), CredentialError>;
     fn delete(&self, account: &str) -> Result<(), CredentialError>;
@@ -181,7 +187,9 @@ pub fn default_credential_store() -> Arc<dyn CredentialStore> {
     #[cfg(all(not(makepad_os), target_os = "macos"))]
     {
         match makepad_widgets::makepad_platform::home::app_data_dir("mail") {
-            Some(dir) => Arc::new(MasterKeyVault::new(dir.join(VAULT_FILE), Arc::new(KeychainMasterKey))),
+            Some(dir) => Arc::new(
+                MasterKeyVault::new(dir.join(VAULT_FILE), Arc::new(KeychainMasterKey)).importing(Arc::new(KeychainLegacyItems)),
+            ),
             None => Arc::new(UnavailableCredentialStore),
         }
     }
@@ -276,7 +284,7 @@ impl CredentialStore for MakepadVaultStore {
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub use vault::{MasterKeyProvider, MasterKeyVault, VAULT_FILE};
+pub use vault::{LegacySecrets, MasterKeyProvider, MasterKeyVault, VAULT_FILE};
 
 /// Every secret in one encrypted, authenticated file beside the account
 /// list, whose single key the operating system keeps. However many
@@ -284,7 +292,7 @@ pub use vault::{MasterKeyProvider, MasterKeyVault, VAULT_FILE};
 /// most once in a process, and never while no vault file exists yet.
 #[cfg(any(target_os = "macos", test))]
 mod vault {
-    use super::{private_dir, wipe, write_private_atomic, CredentialError, CredentialStore, SecretBytes};
+    use super::{private_dir, wipe, write_private_atomic, CredentialError, CredentialStore, SavedAccount, SecretBytes};
     use crate::gmail::oauth::unix_now;
     use makepad_network::blocking_http::secure_random;
     use makepad_os_net::aead_ext::XChaCha20Poly1305;
@@ -302,6 +310,13 @@ mod vault {
         fn load(&self) -> Result<Option<SecretBytes>, CredentialError>;
         /// Store `key`: `Ok(false)` when a key is stored already.
         fn create(&self, key: &[u8]) -> Result<bool, CredentialError>;
+    }
+
+    /// Where an earlier Mail kept each secret as an item of its own. Only
+    /// read, and only to seal those secrets into the first vault.
+    pub trait LegacySecrets: Send + Sync {
+        /// The secret saved under `name`, or `None`. May ask the person.
+        fn get(&self, name: &str) -> Result<Option<SecretBytes>, CredentialError>;
     }
 
     /// The vault key, zeroed when dropped.
@@ -335,6 +350,8 @@ mod vault {
         provider: Arc<dyn MasterKeyProvider>,
         /// Held for every operation: one thread asks for the key, the others wait for its answer.
         key: Mutex<Key>,
+        /// Taken by the first import: a process asks for legacy secrets at most once.
+        legacy: Mutex<Option<Arc<dyn LegacySecrets>>>,
     }
 
     fn io(error: impl std::fmt::Display) -> CredentialError {
@@ -346,7 +363,12 @@ mod vault {
 
     impl MasterKeyVault {
         pub fn new(path: PathBuf, provider: Arc<dyn MasterKeyProvider>) -> Self {
-            Self { path, provider, key: Mutex::new(Key::Unknown) }
+            Self { path, provider, key: Mutex::new(Key::Unknown), legacy: Mutex::new(None) }
+        }
+
+        /// The vault that `import_legacy` fills from `legacy` when no vault file exists yet.
+        pub fn importing(self, legacy: Arc<dyn LegacySecrets>) -> Self {
+            Self { legacy: Mutex::new(Some(legacy)), ..self }
         }
 
         fn state(&self) -> std::sync::MutexGuard<'_, Key> {
@@ -438,6 +460,47 @@ mod vault {
             makepad_widgets::log!("mail: set aside an unreadable credential vault");
             Ok(())
         }
+        /// Reads only the token and client secret each account names, only
+        /// while no vault file exists, and at most once in a process. The
+        /// first refusal or error ends it and writes nothing.
+        fn import_legacy(&self, accounts: &[SavedAccount]) -> Result<(), CredentialError> {
+            if accounts.is_empty() {
+                return Ok(());
+            }
+            let Some(legacy) = self.legacy.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() else {
+                return Ok(());
+            };
+            if self.path.try_exists().map_err(io)? {
+                return Ok(());
+            }
+            let mut state = self.state();
+            let _writers = self.writers()?;
+            if self.read()?.is_some() {
+                return Ok(());
+            }
+            let mut names = Vec::new();
+            for account in accounts {
+                let secret = account.has_client_secret.then(|| account.secret_key());
+                for name in std::iter::once(account.token_key()).chain(secret) {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
+            let mut entries = Entries::new();
+            for name in names {
+                if let Some(secret) = legacy.get(&name)? {
+                    entries.insert(name, secret);
+                }
+            }
+            if entries.is_empty() {
+                return Ok(());
+            }
+            let sealed = seal(self.new_key(&mut state)?, &entries)?;
+            write_private_atomic(&self.path, &sealed).map_err(CredentialError::Io)?;
+            makepad_widgets::log!("mail: sealed {} secrets saved by an earlier Mail into the vault", entries.len());
+            Ok(())
+        }
         fn get(&self, account: &str) -> Result<Option<SecretBytes>, CredentialError> {
             let mut state = self.state();
             let Some(file) = self.read()? else { return Ok(None) };
@@ -507,14 +570,15 @@ mod vault {
 }
 
 #[cfg(target_os = "macos")]
-pub use keychain::KeychainMasterKey;
+pub use keychain::{KeychainLegacyItems, KeychainMasterKey};
 
 /// The vault key: one generic password in the login Keychain, through
 /// Security.framework. It is only ever added or read, never updated or
 /// deleted, so a rebuilt (re-signed) Mail asks the person at most once.
+/// The per-secret items of an earlier Mail are only ever read.
 #[cfg(target_os = "macos")]
 mod keychain {
-    use super::{CredentialError, MasterKeyProvider, SecretBytes, KEYCHAIN_SERVICE};
+    use super::{CredentialError, LegacySecrets, MasterKeyProvider, SecretBytes, KEYCHAIN_SERVICE};
     use std::ffi::c_void;
 
     type CFTypeRef = *const c_void;
@@ -622,12 +686,67 @@ mod keychain {
             )
         })
     }
-    fn failure(status: OSStatus) -> CredentialError {
+    /// What the Keychain refused Mail, and what the person can do about it.
+    type Refusal = (&'static str, &'static str);
+    const VAULT: Refusal = ("open its vault", "Choose Always Allow, then try again");
+    const LEGACY: Refusal = (
+        "bring over the sign-in an earlier Mail saved",
+        "Reopen Mail and choose Always Allow, or sign in again",
+    );
+
+    fn failure(status: OSStatus, (refused, advice): Refusal) -> CredentialError {
         match status {
             AUTH_FAILED | USER_CANCELED | INTERACTION_NOT_ALLOWED => CredentialError::AccessDenied(format!(
-                "the Keychain did not let Mail open its vault ({status}). Choose Always Allow, then try again"
+                "the Keychain did not let Mail {refused} ({status}). {advice}"
             )),
             _ => CredentialError::Io(format!("Keychain error {status}")),
+        }
+    }
+
+    /// The generic password `account` of Mail's service, or `None`. May ask the person.
+    fn find(account: &str, refusal: Refusal) -> Result<Option<SecretBytes>, CredentialError> {
+        let (service, account) = (string(KEYCHAIN_SERVICE)?, string(account)?);
+        // SAFETY: the `kSec*` and `kCFBooleanTrue` globals are immutable
+        // object references the frameworks set up before any code runs.
+        let query = unsafe {
+            dictionary(&[
+                (kSecClass, kSecClassGenericPassword),
+                (kSecAttrService, service.0),
+                (kSecAttrAccount, account.0),
+                (kSecReturnData, kCFBooleanTrue),
+                (kSecMatchLimit, kSecMatchLimitOne),
+            ])?
+        };
+        let mut result: CFTypeRef = std::ptr::null();
+        // SAFETY: `query` is a live dictionary and `result` a valid out pointer.
+        let status = unsafe { SecItemCopyMatching(query.0, &mut result) };
+        let result = CfOwned(result);
+        match status {
+            SUCCESS if !result.0.is_null() => {
+                // SAFETY: with `kSecReturnData` the result is a CFData we own.
+                let bytes = unsafe {
+                    let length = CFDataGetLength(result.0).max(0) as usize;
+                    let pointer = CFDataGetBytePtr(result.0);
+                    if pointer.is_null() || length == 0 {
+                        Vec::new()
+                    } else {
+                        std::slice::from_raw_parts(pointer, length).to_vec()
+                    }
+                };
+                Ok(Some(SecretBytes::new(bytes)))
+            }
+            SUCCESS | ITEM_NOT_FOUND => Ok(None),
+            status => Err(failure(status, refusal)),
+        }
+    }
+
+    /// The generic passwords an earlier Mail kept per secret, under the
+    /// secret's name. Never written, updated or deleted.
+    pub struct KeychainLegacyItems;
+
+    impl LegacySecrets for KeychainLegacyItems {
+        fn get(&self, name: &str) -> Result<Option<SecretBytes>, CredentialError> {
+            find(name, LEGACY)
         }
     }
 
@@ -635,45 +754,13 @@ mod keychain {
 
     impl MasterKeyProvider for KeychainMasterKey {
         fn load(&self) -> Result<Option<SecretBytes>, CredentialError> {
-            let (service, account) = (string(KEYCHAIN_SERVICE)?, string(VAULT_KEY_ACCOUNT)?);
-            // SAFETY: the `kSec*` and `kCFBooleanTrue` globals are immutable
-            // object references the frameworks set up before any code runs.
-            let query = unsafe {
-                dictionary(&[
-                    (kSecClass, kSecClassGenericPassword),
-                    (kSecAttrService, service.0),
-                    (kSecAttrAccount, account.0),
-                    (kSecReturnData, kCFBooleanTrue),
-                    (kSecMatchLimit, kSecMatchLimitOne),
-                ])?
-            };
-            let mut result: CFTypeRef = std::ptr::null();
-            // SAFETY: `query` is a live dictionary and `result` a valid out pointer.
-            let status = unsafe { SecItemCopyMatching(query.0, &mut result) };
-            let result = CfOwned(result);
-            match status {
-                SUCCESS if !result.0.is_null() => {
-                    // SAFETY: with `kSecReturnData` the result is a CFData we own.
-                    let bytes = unsafe {
-                        let length = CFDataGetLength(result.0).max(0) as usize;
-                        let pointer = CFDataGetBytePtr(result.0);
-                        if pointer.is_null() || length == 0 {
-                            Vec::new()
-                        } else {
-                            std::slice::from_raw_parts(pointer, length).to_vec()
-                        }
-                    };
-                    Ok(Some(SecretBytes::new(bytes)))
-                }
-                SUCCESS | ITEM_NOT_FOUND => Ok(None),
-                status => Err(failure(status)),
-            }
+            find(VAULT_KEY_ACCOUNT, VAULT)
         }
 
         fn create(&self, key: &[u8]) -> Result<bool, CredentialError> {
             let (service, account) = (string(KEYCHAIN_SERVICE)?, string(VAULT_KEY_ACCOUNT)?);
             let (label, value) = (string("Makepad Mail")?, data(key)?);
-            // SAFETY: as in `load`; every value is a live CoreFoundation object.
+            // SAFETY: as in `find`; every value is a live CoreFoundation object.
             let item = unsafe {
                 dictionary(&[
                     (kSecClass, kSecClassGenericPassword),
@@ -687,7 +774,7 @@ mod keychain {
             match unsafe { SecItemAdd(item.0, std::ptr::null_mut()) } {
                 SUCCESS => Ok(true),
                 DUPLICATE_ITEM => Ok(false),
-                status => Err(failure(status)),
+                status => Err(failure(status, VAULT)),
             }
         }
     }
@@ -1345,6 +1432,38 @@ impl MasterKeyProvider for TestKey {
     }
 }
 
+/// The items an earlier Mail kept, held in memory: the tests' legacy
+/// Keychain. It records every name asked for.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestLegacy {
+    items: HashMap<String, Vec<u8>>,
+    pub(crate) deny: std::sync::atomic::AtomicBool,
+    asked: Mutex<Vec<String>>,
+}
+
+#[cfg(test)]
+impl TestLegacy {
+    pub(crate) fn holding(items: &[(&str, &[u8])]) -> Self {
+        Self { items: items.iter().map(|(name, bytes)| (name.to_string(), bytes.to_vec())).collect(), ..Default::default() }
+    }
+    /// Every name asked for, in order.
+    pub(crate) fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
+impl LegacySecrets for TestLegacy {
+    fn get(&self, name: &str) -> Result<Option<SecretBytes>, CredentialError> {
+        self.asked.lock().unwrap().push(name.to_owned());
+        if self.deny.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(CredentialError::AccessDenied("the test refused".into()));
+        }
+        Ok(self.items.get(name).cloned().map(SecretBytes::new))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1710,5 +1829,114 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().starts_with("secrets.vault.unreadable-")).collect();
         assert_eq!(aside.len(), 1);
         assert_eq!(std::fs::read(aside[0].path()).unwrap(), good, "the unreadable vault is kept as it was");
+    }
+
+    /// Accounts saved before the vault, each with a client secret, and the
+    /// items an earlier Mail kept for them beside ones it left behind.
+    fn legacy_accounts(dir: &TempDir, emails: &[&str]) -> (AccountConfigStore, Vec<SavedAccount>, Arc<TestLegacy>) {
+        use crate::gmail::oauth::GMAIL_SCOPES;
+        let store = AccountConfigStore::new(dir.path().join("accounts.json"));
+        let mut config = AccountsConfig::default();
+        let mut items = Vec::new();
+        for email in emails {
+            let account = SavedAccount { has_client_secret: true, generation: generation().unwrap(), ..account(email) };
+            let older = SavedAccount { generation: generation().unwrap(), ..account.clone() };
+            items.push((account.token_key(), pair(&format!("refresh-{email}"), GMAIL_SCOPES).to_secret_json().as_str().as_bytes().to_vec()));
+            items.push((account.secret_key(), b"legacy-client-secret".to_vec()));
+            items.push((older.token_key(), b"an older generation".to_vec()));
+            items.push((token_store_key(email), b"from before generations".to_vec()));
+            config.upsert_active(account);
+        }
+        items.push((format!("probe-{}", generation().unwrap()), b"mail".to_vec()));
+        store.save(&config).unwrap();
+        let items: Vec<(&str, &[u8])> = items.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect();
+        (store, config.accounts, Arc::new(TestLegacy::holding(&items)))
+    }
+
+    /// Exactly the token and client secret the account list names move
+    /// into a new vault, once: neither a second import nor a reopened vault
+    /// reads the old items again.
+    #[test]
+    fn legacy_sign_in_moves_into_the_vault_once() {
+        let dir = TempDir::new("legacy-import");
+        let (store, accounts, legacy) = legacy_accounts(&dir, &["a@example.test"]);
+        let path = dir.path().join(VAULT_FILE);
+        let key = Arc::new(TestKey::default());
+        let vault = MasterKeyVault::new(path.clone(), key.clone()).importing(legacy.clone());
+        vault.import_legacy(&accounts).unwrap();
+        let account = &accounts[0];
+        assert_eq!(legacy.asked(), [account.token_key(), account.secret_key()], "only the two items the account names");
+        assert_eq!(key.requests(), (0, 1), "one new vault key, never read back");
+        assert_eq!(store.load_tokens(&vault, account).unwrap().unwrap().refresh_token.as_str(), "refresh-a@example.test");
+        assert_eq!(store.client_secret(&vault, &account.client_id).unwrap().unwrap().as_str(), "legacy-client-secret");
+        assert_eq!(vault.get(&token_store_key(&account.email)).unwrap(), None, "items it did not name stay behind");
+        let shown = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+        assert!(!shown.contains("refresh-a@example.test") && !shown.contains("legacy-client-secret"), "sealed");
+
+        vault.import_legacy(&accounts).unwrap();
+        let reopened = MasterKeyVault::new(path, key.clone()).importing(legacy.clone());
+        reopened.import_legacy(&accounts).unwrap();
+        assert!(store.load_tokens(&reopened, account).unwrap().is_some());
+        assert_eq!(legacy.asked().len(), 2, "the old items are never read again");
+        assert_eq!(key.requests(), (1, 1));
+    }
+
+    /// With a vault in place, or no account listed, nothing is read; when
+    /// none of the named items exists, no vault is made.
+    #[test]
+    fn legacy_items_are_read_only_before_the_first_vault() {
+        let dir = TempDir::new("legacy-skip");
+        let (store, accounts, legacy) = legacy_accounts(&dir, &["a@example.test"]);
+        let path = dir.path().join(VAULT_FILE);
+        let key = Arc::new(TestKey::default());
+        MasterKeyVault::new(path.clone(), key.clone()).importing(legacy.clone()).import_legacy(&[]).unwrap();
+        assert!(legacy.asked().is_empty() && !path.exists(), "no account, nothing to bring over");
+
+        let unrelated = Arc::new(TestLegacy::holding(&[("gmail:tokens:other@example.test", b"other")]));
+        MasterKeyVault::new(path.clone(), key.clone()).importing(unrelated.clone()).import_legacy(&accounts).unwrap();
+        assert_eq!(unrelated.asked().len(), 2);
+        assert!(!path.exists() && key.requests() == (0, 0), "nothing found: no vault and no key");
+
+        // A sign-in made the vault.
+        let (plain, cancel) = (MasterKeyVault::new(path.clone(), key.clone()), CancelToken::new());
+        let attempt = store.preflight(&plain).unwrap();
+        let tokens = pair("signed-in", crate::gmail::oauth::GMAIL_SCOPES);
+        let signed_in = store.commit_sign_in(&plain, attempt, accounts[0].clone(), &tokens, None, &cancel).unwrap();
+        let file = std::fs::read(&path).unwrap();
+        let vault = MasterKeyVault::new(path.clone(), key.clone()).importing(legacy.clone());
+        vault.import_legacy(&accounts).unwrap();
+        vault.import_legacy(&store.load().unwrap().accounts).unwrap();
+        assert!(legacy.asked().is_empty(), "a vault exists: the old items are never read");
+        assert_eq!(std::fs::read(&path).unwrap(), file);
+        assert_eq!(store.load_tokens(&vault, &signed_in).unwrap().unwrap().refresh_token.as_str(), "signed-in");
+    }
+
+    /// The first refusal ends the import: nothing more is asked in this
+    /// run, and neither a vault nor a vault key nor a changed account list
+    /// is left behind. The next start asks again and brings all over.
+    #[test]
+    fn a_refused_legacy_item_stops_at_once_and_writes_nothing() {
+        let dir = TempDir::new("legacy-refused");
+        let (store, accounts, legacy) = legacy_accounts(&dir, &["a@example.test", "b@example.test"]);
+        let list = std::fs::read(&store.path).unwrap();
+        let path = dir.path().join(VAULT_FILE);
+        let key = Arc::new(TestKey::default());
+        legacy.deny.store(true, std::sync::atomic::Ordering::SeqCst);
+        let vault = MasterKeyVault::new(path.clone(), key.clone()).importing(legacy.clone());
+        assert!(matches!(vault.import_legacy(&accounts), Err(CredentialError::AccessDenied(_))));
+        assert_eq!(legacy.asked().len(), 1, "four items named, one asked");
+        vault.import_legacy(&accounts).unwrap();
+        assert!(store.load_tokens(&vault, &accounts[0]).unwrap().is_none());
+        assert_eq!(legacy.asked().len(), 1, "no second request in the same run");
+        assert!(!path.exists() && key.requests() == (0, 0), "no vault and no vault key");
+        assert_eq!(std::fs::read(&store.path).unwrap(), list, "the account list is untouched");
+
+        legacy.deny.store(false, std::sync::atomic::Ordering::SeqCst);
+        let next = MasterKeyVault::new(path, key.clone()).importing(legacy.clone());
+        next.import_legacy(&accounts).unwrap();
+        assert_eq!(legacy.asked().len(), 5);
+        for account in &accounts {
+            assert!(store.load_tokens(&next, account).unwrap().is_some());
+        }
     }
 }

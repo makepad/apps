@@ -894,12 +894,17 @@ fn startup(env: &GmailEnv, requested: Option<&OpenAccount>, demo: bool) -> Start
         Ok(accounts) => (accounts, None),
         Err(error) => (AccountsConfig::default(), Some(error)),
     };
+    // Secrets an earlier Mail kept apart move into the vault before the
+    // first read. A refusal leaves the accounts listed and asks nothing more.
+    if let Err(failure) = env.credentials.import_legacy(&accounts.accounts) {
+        error = Some(failure.to_string());
+    }
     let saved = match requested {
         Some(target) => accounts.accounts.iter().find(|saved| saved.email.eq_ignore_ascii_case(&target.email)),
         None => accounts.active(),
     }.cloned();
     let mut opened = None;
-    if let Some(account) = &saved {
+    if let Some(account) = saved.as_ref().filter(|_| error.is_none()) {
         match open_account(env, account, CancelToken::new()) {
             Ok(Some(client)) => {
                 if requested.is_some_and(|target| target.make_primary) {
@@ -5999,6 +6004,51 @@ mod tests {
             assert_eq!(start.error.as_deref().is_some_and(|error| error.contains("refused access")), refused);
             assert_eq!(start.prefill.secret_hint, if refused { "Client secret" } else { "Stored securely" });
         }
+    }
+
+    /// A sign-in saved before the vault opens without a new browser sign-in.
+    /// A refused item keeps the account listed with the error, and nothing
+    /// more is asked in that run; the next start brings it over.
+    #[test]
+    fn a_start_brings_an_earlier_sign_in_into_the_vault() {
+        use crate::credentials::{MasterKeyVault, TestKey, TestLegacy, VAULT_FILE};
+        let dir = TempDir::new("legacy-start");
+        let (mut env, _) = env(&dir, None);
+        let account = SavedAccount { email: "user@gmail.com".into(), client_id: "c.apps.googleusercontent.com".into(), has_client_secret: true, ..Default::default() };
+        let tokens = OAuthTokens {
+            access_token: SecretString::new("at".into()),
+            refresh_token: SecretString::new("rt".into()),
+            expires_at_unix: unix_now() + 3600,
+            refresh_margin_secs: 300,
+            scope: GMAIL_SCOPES.into(),
+        };
+        let (token, secret) = (token_store_key(&account.email), client_secret_store_key(&account.client_id));
+        let legacy = Arc::new(TestLegacy::holding(&[
+            (token.as_str(), tokens.to_secret_json().as_str().as_bytes()),
+            (secret.as_str(), b"client-secret"),
+        ]));
+        let mut accounts = AccountsConfig::default();
+        accounts.upsert_active(account);
+        env.accounts.save(&accounts).unwrap();
+        let key = Arc::new(TestKey::default());
+        let launch = |env: &mut GmailEnv| {
+            env.credentials = Arc::new(MasterKeyVault::new(dir.path().join(VAULT_FILE), key.clone()).importing(legacy.clone()));
+        };
+
+        legacy.deny.store(true, Ordering::SeqCst);
+        launch(&mut env);
+        let start = startup(&env, None, false);
+        assert!(start.opened.is_none() && start.error.as_deref().is_some_and(|error| error.contains("refused access")));
+        assert_eq!(start.accounts, accounts, "the account stays listed");
+        assert!(startup(&env, None, false).opened.is_none());
+        assert_eq!((legacy.asked().len(), key.requests()), (1, (0, 0)), "one request in the run, and no vault");
+
+        legacy.deny.store(false, Ordering::SeqCst);
+        launch(&mut env);
+        let start = startup(&env, None, false);
+        assert!(start.opened.is_some() && start.error.is_none());
+        assert_eq!(start.prefill.secret_hint, "Stored securely");
+        assert_eq!((legacy.asked(), key.requests()), (vec![token.clone(), token, secret], (0, 1)));
     }
 
     #[test]

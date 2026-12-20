@@ -26,7 +26,7 @@ use crate::{
     bookkeeping_window::BookkeepingContext,
     caption_bar::{MailCaptionAction, MailCaptionBar, MailCaptionState},
     preferences::{MailPreferences, TextScale},
-    settings_view::{account_color, account_label, MailSettingsAction, MailSettingsState, MailSettingsView},
+    settings_view::{account_color, account_label, transport_label, AuthFeedback, MailSettingsAction, MailSettingsState, MailSettingsView},
     pdf_preview_ui::{PdfLoadEvent, PdfPreview},
     compose_ai::{self, AiPhase, ApplyMode, ComposeAiAction, ComposeAiBackend, ComposeAiInput, ComposeAiRun, HubComposeAi, UndoSnapshot},
     contacts::{self, ContactObservation, ContactSeedMsg, ContactSuggestion, ContactTier, SentContactSeeder},
@@ -83,6 +83,8 @@ script_mod! {
     let field_bg = mix(theme.color_bg_app, theme.color_text, 0.07)
     let hairline = mix(theme.color_bg_app, theme.color_text, 0.10)
     let notice_bg = mix(theme.color_bg_app, theme.color_warning, 0.20)
+    let success_bg = mix(theme.color_bg_app, #x24bb79, 0.18)
+    let success_text = mix(#x24bb79, theme.color_text, 0.26)
     // The error role leaned toward the text colour: readable on a light and on a dark ground.
     let error_text = mix(theme.color_error, theme.color_text, 0.35)
     let Text = Label{width: Fill height: Fit padding: 0 draw_text +: {color: theme.color_text wrap: Words text_style: theme.font_regular{font_size: 10.5}}}
@@ -666,6 +668,15 @@ script_mod! {
                 }
             }
         }
+        // A finished sign-in, over the mailbox: it fades on its own and
+        // moves nothing.
+        auth_toast := View{visible: false width: Fill height: Fill align: Align{x: 0.5 y: 1.0} padding: Inset{bottom: 22}
+            RoundedView{width: Fit height: Fit flow: Right spacing: 10 align: Align{y: 0.5} padding: Inset{left: 14 right: 6 top: 5 bottom: 5}
+                draw_bg +: {color: success_bg border_radius: 9}
+                auth_toast_text := Text{width: Fit draw_text +: {color: success_text}}
+                dismiss_toast := QuietButton{text: "Dismiss"}
+            }
+        }
         // Last, so it draws over everything above.
         oauth_sheet := OAuthSheet{}
     }
@@ -904,13 +915,23 @@ fn startup(env: &GmailEnv, requested: Option<&OpenAccount>, demo: bool) -> Start
         }
     }
     let client_id = env_id.clone().or_else(|| saved.as_ref().map(|account| account.client_id.clone()));
-    let stored = client_id.is_some_and(|id| match env.accounts.client_secret(&*env.credentials, &id) {
-        Ok(secret) => secret.is_some(),
-        Err(message) => {
-            error.get_or_insert(message);
-            false
+    let stored = match client_id {
+        None => false,
+        // Never a second request after a failed one: a refused Keychain
+        // prompt is not asked again in the same start.
+        Some(_) if error.is_some() => false,
+        // Opening the account has read this client's secret already.
+        Some(id) if opened.as_ref().is_some_and(|(account, _)| account.client_id == id) => {
+            accounts.accounts.iter().any(|account| account.client_id == id && account.has_client_secret)
         }
-    });
+        Some(id) => match env.accounts.client_secret(&*env.credentials, &id) {
+            Ok(secret) => secret.is_some(),
+            Err(message) => {
+                error = Some(message);
+                false
+            }
+        },
+    };
     Startup { accounts, opened, prefill: prefill(env_id.as_deref(), env_secret.is_some(), saved.as_ref(), stored), error }
 }
 
@@ -1093,6 +1114,26 @@ impl Drop for AuthJob {
 }
 
 const SESSION_EXPIRED: &str = "Gmail session expired — Sign in again";
+
+/// What the last sign-in came to: shown until dismissed or the next sign-in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AuthNotice {
+    /// Fades after `SIGNED_IN_SHOWN`.
+    Success(String),
+    Error(String),
+}
+
+const SIGNED_IN_SHOWN: Duration = Duration::from_secs(6);
+
+/// What a finished sign-in says, by the account list it changed.
+fn signed_in_notice(before: &AccountsConfig, account: &SavedAccount) -> String {
+    let via = transport_label(account.transport);
+    match before.accounts.iter().find(|saved| saved.email.eq_ignore_ascii_case(&account.email)) {
+        Some(saved) if saved.transport != account.transport => format!("{} now connects via {via}", account.email),
+        Some(_) => format!("Re-authorized {} ({via})", account.email),
+        None => format!("Signed in as {} ({via})", account.email),
+    }
+}
 
 /// The sidebar key of the drafts kept on this computer.
 pub const LOCAL_DRAFTS_KEY: &str = "__local_drafts__";
@@ -1297,6 +1338,8 @@ pub struct MailboxView {
     opening: Option<TaskHandle<Startup>>,
     #[rust]
     auth: Option<AuthJob>,
+    #[rust]
+    auth_notice: Option<(AuthNotice, Instant)>,
     /// Sign-out asked for: `None` inside while the worker lets go of the
     /// cache, then the task that revokes and deletes.
     #[rust]
@@ -1775,7 +1818,8 @@ impl MailboxView {
         self.screen = Screen::Mailbox;
         self.needs_reauth = false;
         self.view.widget(cx, ids!(sign_in)).set_visible(cx, false);
-        self.view.widget(cx, ids!(chrome)).set_visible(cx, true);
+        // A sign-in started in Settings keeps Settings open over the reopened mailbox.
+        self.view.widget(cx, ids!(chrome)).set_visible(cx, !self.settings_open);
         self.view.widget(cx, ids!(auth_banner)).set_visible(cx, false);
         self.account = Some(account.clone());
         let transport = account.transport;
@@ -1793,16 +1837,15 @@ impl MailboxView {
         if let Some(context) = self.bookkeeping_context() {
             cx.widget_action(self.widget_uid(), MailboxViewAction::MailboxReopened(context));
         }
-        self.view.redraw(cx);
+        self.show_auth_notice(cx);
     }
-    /// The sign-in controls of both places a sign-in starts from: the
-    /// Connect Gmail screen and the reconnect banner.
+    /// The sign-in controls of every place a sign-in starts from: the
+    /// Connect Gmail screen, the reconnect banner and Settings.
     fn show_auth_state(&mut self, cx: &mut Cx, error: Option<&str>) {
         let waiting = self.auth.is_some();
         let link = self.auth.as_ref().is_some_and(|auth| auth.url.is_some());
         self.view.widget(cx, ids!(sign_in_error)).set_visible(cx, error.is_some());
         self.view.label(cx, ids!(sign_in_error)).set_text(cx, error.unwrap_or(""));
-        self.view.widget(cx, ids!(sign_in_status)).set_visible(cx, waiting);
         self.view.button(cx, ids!(sign_in_google)).set_enabled(cx, !waiting);
         let choice = self.view.button(cx, ids!(transport_choice));
         choice.set_enabled(cx, !waiting);
@@ -1830,6 +1873,43 @@ impl MailboxView {
         if self.screen == Screen::Mailbox {
             self.view.widget(cx, ids!(auth_banner)).set_visible(cx, self.needs_reauth || waiting || error.is_some());
         }
+        self.show_auth_notice(cx);
+    }
+    /// A sign-in that ended or could not start, said wherever the person is.
+    fn auth_failed(&mut self, cx: &mut Cx, error: &str) {
+        self.auth_notice = Some((AuthNotice::Error(error.to_owned()), Instant::now()));
+        self.show_auth_state(cx, Some(error));
+    }
+    /// The person closed the outcome: its error goes from every place too.
+    fn dismiss_auth_notice(&mut self, cx: &mut Cx) {
+        self.auth_notice = None;
+        self.show_auth_state(cx, None);
+    }
+    /// What Settings says about a sign-in.
+    fn auth_feedback(&self) -> AuthFeedback<'_> {
+        match (&self.auth, &self.auth_notice) {
+            (Some(job), _) => AuthFeedback::Waiting { link: job.url.is_some() },
+            (None, Some((AuthNotice::Success(text), _))) => AuthFeedback::Success(text),
+            (None, Some((AuthNotice::Error(text), _))) => AuthFeedback::Error(text),
+            (None, None) => AuthFeedback::Idle,
+        }
+    }
+    /// The sign-in's progress and outcome in Settings and on the form, and
+    /// over the mailbox a success that fades.
+    fn show_auth_notice(&mut self, cx: &mut Cx) {
+        let (waiting, success) = match self.auth_feedback() {
+            AuthFeedback::Waiting { .. } => (true, String::new()),
+            AuthFeedback::Success(text) => (false, text.to_owned()),
+            AuthFeedback::Idle | AuthFeedback::Error(_) => (false, String::new()),
+        };
+        if !success.is_empty() {
+            self.view.label(cx, ids!(sign_in_status)).set_text(cx, &success);
+        }
+        self.view.widget(cx, ids!(sign_in_status)).set_visible(cx, waiting || !success.is_empty());
+        let shown = !success.is_empty() && self.screen == Screen::Mailbox && !self.settings_open;
+        self.view.label(cx, ids!(auth_toast_text)).set_text(cx, &success);
+        self.view.widget(cx, ids!(auth_toast)).set_visible(cx, shown);
+        self.refresh_settings(cx);
         self.view.redraw(cx);
     }
     /// Start a sign-in: from the form, or (`reconnect`) for the account
@@ -1896,13 +1976,16 @@ impl MailboxView {
             Ok(thread) => {
                 thread.detach();
                 self.auth = Some(AuthJob { cancel, events, url: None, handoff: None, launching: None });
+                self.auth_notice = None;
+                self.view.label(cx, ids!(sign_in_status)).set_text(cx, WAITING_FOR_BROWSER);
                 self.show_auth_state(cx, None);
             }
-            Err(error) => self.show_auth_state(cx, Some(&error.to_string())),
+            Err(error) => self.auth_failed(cx, &error.to_string()),
         }
     }
     fn cancel_sign_in(&mut self, cx: &mut Cx) {
         self.auth = None;
+        self.auth_notice = None;
         self.view.widget(cx, ids!(oauth_sheet)).as_oauth_sheet().close(cx);
         self.view.text_input(cx, ids!(oauth_client_secret)).set_text(cx, "");
         self.show_auth_state(cx, None);
@@ -1999,6 +2082,11 @@ impl MailboxView {
                     match result {
                         Ok(account) => {
                             log!("mail: Gmail account connected");
+                            // Said at once, wherever the person is: Settings lists the
+                            // account before the mailbox has reopened.
+                            let notice = signed_in_notice(&self.accounts, &account);
+                            self.accounts.upsert_active(account.clone());
+                            self.auth_notice = Some((AuthNotice::Success(notice), Instant::now()));
                             if self.account.as_ref().is_some_and(|old| old.transport != account.transport || !old.email.eq_ignore_ascii_case(&account.email)) {
                                 self.sync_form(cx);
                                 if !self.close_writer(cx, false) {
@@ -2015,7 +2103,7 @@ impl MailboxView {
                             // worker of the expired session goes first.
                             self.restart(cx, false);
                         }
-                        Err(error) => self.show_auth_state(cx, Some(&error)),
+                        Err(error) => self.auth_failed(cx, &error),
                     }
                 }
             }
@@ -3616,6 +3704,9 @@ impl MailboxView {
         if self.view.button(cx, ids!(dismiss_notice)).clicked(actions) {
             self.view.widget(cx, ids!(account_notice)).set_visible(cx, false);
         }
+        if self.view.button(cx, ids!(dismiss_toast)).clicked(actions) {
+            self.dismiss_auth_notice(cx);
+        }
         if self.help_open && (self.view.button(cx, ids!(dismiss_tips)).clicked(actions) || self.view.button(cx, ids!(close_tips)).clicked(actions)) {
             self.caption_action(cx, MailCaptionAction::ToggleTips);
             return;
@@ -3689,15 +3780,18 @@ impl MailboxView {
             confirm.close(cx);
             self.begin_sign_out(cx, true);
         }
-        if self.switching.is_some() || self.opening.is_some() || self.restart.is_some() || self.signing_out.is_some() {
+        let busy = self.switching.is_some() || self.opening.is_some() || self.restart.is_some() || self.signing_out.is_some();
+        let settings = self.view.widget(cx, ids!(mail_settings)).widget_uid();
+        for action in actions.filter_widget_actions_cast::<MailSettingsAction>(settings) {
+            if !busy || action.is_sign_in_feedback() {
+                self.settings_action(cx, action);
+            }
+        }
+        if busy {
             return;
         }
         if self.view.button(cx, ids!(footer_settings)).clicked(actions) {
             self.set_settings(cx, true);
-        }
-        let settings = self.view.widget(cx, ids!(mail_settings));
-        for action in actions.filter_widget_actions_cast::<MailSettingsAction>(settings.widget_uid()) {
-            self.settings_action(cx, action);
         }
         if self.settings_open { return; }
         self.writer_actions(cx, actions);
@@ -3872,6 +3966,10 @@ impl MailboxView {
     }
     /// Everything that arrives from other threads: taken without waiting.
     fn poll(&mut self, cx: &mut Cx) {
+        if self.auth_notice.as_ref().is_some_and(|(notice, at)| matches!(notice, AuthNotice::Success(_)) && at.elapsed() >= SIGNED_IN_SHOWN) {
+            self.auth_notice = None;
+            self.show_auth_notice(cx);
+        }
         self.poll_preferences(cx);
         self.poll_restart(cx);
         self.poll_gmail(cx);
@@ -5806,6 +5904,101 @@ mod tests {
         assert!(!sheet.is_open() && view.auth.is_none() && cancel.is_cancelled());
         pump_slow(&mut view, &mut cx, "the page session's end", |_| probe.load(Ordering::Acquire));
         view.shutdown(&mut cx);
+    }
+
+    /// A sign-in started in Settings stays there and says how it went, on a
+    /// line that never moves the account cards; a success also shows over
+    /// the mailbox once Settings closes, and fades.
+    #[test]
+    fn sign_in_feedback_shows_in_settings_and_over_the_mailbox() {
+        let dir = TempDir::new("auth-feedback");
+        let (mut cx, root) = root(&dir, None);
+        let mut view = root.borrow_mut::<MailboxView>().unwrap();
+        writing(&mut view, &mut cx, &[]);
+        view.set_settings(&mut cx, true);
+        let card_top = |view: &mut MailboxView, cx: &mut Cx| {
+            draw_at(cx, view, DESKTOP);
+            let card = view.view.flat_list(cx, ids!(account_cards)).item(cx, LiveId::from_str("user@gmail.com"), live_id!(Account)).unwrap();
+            card.area().rect(cx).pos.y
+        };
+        let idle = card_top(&mut view, &mut cx);
+        assert!(shown(&mut view, &mut cx, ids!(accounts_intro)));
+
+        // + Add Account: Settings stays open and says it is waiting.
+        click(&mut view, &mut cx, ids!(add_account));
+        assert!(view.settings_open && view.auth.is_some());
+        assert!(shown(&mut view, &mut cx, ids!(auth_waiting)) && !shown(&mut view, &mut cx, ids!(accounts_intro)));
+        assert_eq!(card_top(&mut view, &mut cx), idle, "the feedback moves no card");
+        // Without a client secret the sign-in fails, and says so in Settings, never behind it.
+        pump(&mut view, &mut cx, "the failed sign-in", |view| view.auth.is_none());
+        let failure = "Enter the client secret for this Desktop app client.";
+        assert!(view.settings_open && shown(&mut view, &mut cx, ids!(auth_error)));
+        assert_eq!(text(&mut view, &mut cx, ids!(auth_error_text)), failure);
+        assert_eq!(text(&mut view, &mut cx, ids!(auth_banner_text)), failure);
+        assert_eq!(card_top(&mut view, &mut cx), idle);
+        click(&mut view, &mut cx, ids!(auth_dismiss_error));
+        assert!(view.auth_notice.is_none() && shown(&mut view, &mut cx, ids!(accounts_intro)) && !shown(&mut view, &mut cx, ids!(auth_error)));
+
+        // A success says who signed in, and the list has the account at once.
+        let (tx, events) = mpsc::channel();
+        view.auth = Some(AuthJob { cancel: CancelToken::new(), events, url: None, handoff: None, launching: None });
+        let added = SavedAccount { email: "second@example.test".into(), ..view.account.clone().unwrap() };
+        tx.send(AuthEvent::Done(Ok(added))).unwrap();
+        view.poll_gmail(&mut cx);
+        let said = "Signed in as second@example.test (Gmail API)";
+        assert!(view.settings_open && shown(&mut view, &mut cx, ids!(auth_success)));
+        assert_eq!(text(&mut view, &mut cx, ids!(auth_success_text)), said);
+        assert_eq!(text(&mut view, &mut cx, ids!(account_count)), "2");
+        assert_eq!(card_top(&mut view, &mut cx), idle);
+        assert!(!shown(&mut view, &mut cx, ids!(auth_toast)), "the mailbox's note waits for Settings to close");
+        view.set_settings(&mut cx, false);
+        assert!(view.screen == Screen::Mailbox && shown(&mut view, &mut cx, ids!(auth_toast)));
+        assert_eq!(text(&mut view, &mut cx, ids!(auth_toast_text)), said);
+        draw(&mut cx, &mut view);
+        view.auth_notice.as_mut().unwrap().1 = Instant::now().checked_sub(SIGNED_IN_SHOWN).unwrap();
+        view.poll(&mut cx);
+        assert!(view.auth_notice.is_none() && !shown(&mut view, &mut cx, ids!(auth_toast)), "a success fades");
+
+        let before = AccountsConfig { active_account: None, accounts: vec![SavedAccount { email: "a@example.test".into(), ..Default::default() }] };
+        let rest = SavedAccount { email: "A@example.test".into(), ..Default::default() };
+        assert_eq!(signed_in_notice(&before, &rest), "Re-authorized A@example.test (Gmail API)");
+        let imap = SavedAccount { transport: Transport::GmailSmtpImap, ..rest };
+        assert_eq!(signed_in_notice(&before, &imap), "A@example.test now connects via SMTP & IMAP");
+        view.shutdown(&mut cx);
+    }
+
+    /// A refused Keychain prompt ends the start after one request; once
+    /// allowed, the start opens the account with one request too.
+    #[test]
+    fn a_refused_vault_key_stops_the_start_after_one_request() {
+        use crate::credentials::{MasterKeyVault, TestKey, VAULT_FILE};
+        let dir = TempDir::new("refused-start");
+        let (mut env, _) = env(&dir, None);
+        let key = Arc::new(TestKey::holding([3; 32]));
+        let vault = MasterKeyVault::new(dir.path().join(VAULT_FILE), key.clone());
+        let account = SavedAccount { email: "user@gmail.com".into(), client_id: "c.apps.googleusercontent.com".into(), has_client_secret: true, ..Default::default() };
+        let tokens = OAuthTokens {
+            access_token: SecretString::new("at".into()),
+            refresh_token: SecretString::new("rt".into()),
+            expires_at_unix: unix_now() + 3600,
+            refresh_margin_secs: 300,
+            scope: GMAIL_SCOPES.into(),
+        };
+        save_tokens(&vault, &account.email, &tokens).unwrap();
+        vault.set(&client_secret_store_key(&account.client_id), b"client-secret").unwrap();
+        let mut accounts = AccountsConfig::default();
+        accounts.upsert_active(account);
+        env.accounts.save(&accounts).unwrap();
+        for refused in [true, false] {
+            key.deny.store(refused, Ordering::SeqCst);
+            env.credentials = Arc::new(MasterKeyVault::new(dir.path().join(VAULT_FILE), key.clone()));
+            let asked = key.requests().0;
+            let start = startup(&env, None, false);
+            assert_eq!(key.requests().0, asked + 1, "refused {refused}: one request for the key");
+            assert_eq!(start.opened.is_some(), !refused);
+            assert_eq!(start.error.as_deref().is_some_and(|error| error.contains("refused access")), refused);
+            assert_eq!(start.prefill.secret_hint, if refused { "Client secret" } else { "Stored securely" });
+        }
     }
 
     #[test]

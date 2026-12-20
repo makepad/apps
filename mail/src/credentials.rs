@@ -1,9 +1,10 @@
 //! Where Mail keeps its secrets and its account list.
 //!
 //! Tokens and the optional OAuth client secret live only in the system's
-//! credential storage (the login Keychain on macOS, DPAPI-protected files on
-//! Windows, the authenticated vault on MakepadOS). `accounts.json` names
-//! the active generation and never holds a secret.
+//! credential storage (on macOS one encrypted vault file whose single key
+//! the login Keychain keeps, DPAPI-protected files on Windows, the
+//! authenticated vault on MakepadOS). `accounts.json` names the active
+//! generation and never holds a secret.
 use crate::gmail::{encoding::sha256_hex, oauth::{unix_now, OAuthTokens}, Transport};
 use makepad_network::blocking_http::{secure_random, CancelToken};
 use makepad_strict_json::{obj, parse, Value};
@@ -101,6 +102,11 @@ pub trait CredentialStore: Send + Sync {
     fn check_cached(&self, _account: &SavedAccount, _access: &SecretString) -> Result<(), CredentialError> {
         Ok(())
     }
+    /// Before a sign-in the person asked for: set aside saved secrets that
+    /// can never be read again, so that signing in can start over.
+    fn set_aside_unreadable(&self) -> Result<(), CredentialError> {
+        Ok(())
+    }
     fn get(&self, account: &str) -> Result<Option<SecretBytes>, CredentialError>;
     fn set(&self, account: &str, secret: &[u8]) -> Result<(), CredentialError>;
     fn delete(&self, account: &str) -> Result<(), CredentialError>;
@@ -174,7 +180,10 @@ pub fn default_credential_store() -> Arc<dyn CredentialStore> {
     }
     #[cfg(all(not(makepad_os), target_os = "macos"))]
     {
-        Arc::new(MacosKeychainStore::new())
+        match makepad_widgets::makepad_platform::home::app_data_dir("mail") {
+            Some(dir) => Arc::new(MasterKeyVault::new(dir.join(VAULT_FILE), Arc::new(KeychainMasterKey))),
+            None => Arc::new(UnavailableCredentialStore),
+        }
     }
     #[cfg(all(not(makepad_os), target_os = "windows"))]
     {
@@ -266,13 +275,246 @@ impl CredentialStore for MakepadVaultStore {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub use keychain::MacosKeychainStore;
+#[cfg(any(target_os = "macos", test))]
+pub use vault::{MasterKeyProvider, MasterKeyVault, VAULT_FILE};
 
-/// Generic passwords in the user's login Keychain, through Security.framework.
+/// Every secret in one encrypted, authenticated file beside the account
+/// list, whose single key the operating system keeps. However many
+/// accounts, generations and rotations there are, the key is asked for at
+/// most once in a process, and never while no vault file exists yet.
+#[cfg(any(target_os = "macos", test))]
+mod vault {
+    use super::{private_dir, wipe, write_private_atomic, CredentialError, CredentialStore, SecretBytes};
+    use crate::gmail::oauth::unix_now;
+    use makepad_network::blocking_http::secure_random;
+    use makepad_os_net::aead_ext::XChaCha20Poly1305;
+    use std::{collections::BTreeMap, path::PathBuf, sync::{Arc, Mutex}};
+
+    pub const VAULT_FILE: &str = "secrets.vault";
+    const MAGIC: &[u8; 8] = b"MPMV1\0\0\0";
+    const AAD: &[u8] = b"nl.makepad.mail.vault.v1";
+    const KEY_LEN: usize = 32;
+    const NONCE_LEN: usize = 24;
+
+    /// The one key that opens the vault, kept by the operating system.
+    pub trait MasterKeyProvider: Send + Sync {
+        /// The stored key, or `None` when none was ever stored. May ask the person.
+        fn load(&self) -> Result<Option<SecretBytes>, CredentialError>;
+        /// Store `key`: `Ok(false)` when a key is stored already.
+        fn create(&self, key: &[u8]) -> Result<bool, CredentialError>;
+    }
+
+    /// The vault key, zeroed when dropped.
+    struct VaultKey([u8; KEY_LEN]);
+
+    impl VaultKey {
+        fn stored(stored: SecretBytes) -> Result<Self, CredentialError> {
+            let bytes = stored.as_bytes().try_into()
+                .map_err(|_| CredentialError::InvalidData("Mail's vault key in the Keychain is damaged.".into()))?;
+            Ok(Self(bytes))
+        }
+    }
+    impl Drop for VaultKey {
+        fn drop(&mut self) {
+            wipe(&mut self.0);
+        }
+    }
+
+    enum Key {
+        /// Not asked for yet.
+        Unknown,
+        /// The provider holds none, yet a vault file exists.
+        Missing,
+        Ready(VaultKey),
+    }
+
+    type Entries = BTreeMap<String, SecretBytes>;
+
+    pub struct MasterKeyVault {
+        path: PathBuf,
+        provider: Arc<dyn MasterKeyProvider>,
+        /// Held for every operation: one thread asks for the key, the others wait for its answer.
+        key: Mutex<Key>,
+    }
+
+    fn io(error: impl std::fmt::Display) -> CredentialError {
+        CredentialError::Io(error.to_string())
+    }
+    fn unreadable() -> CredentialError {
+        CredentialError::InvalidData("Mail's vault is damaged or sealed with another key. Sign in again to start a new one.".into())
+    }
+
+    impl MasterKeyVault {
+        pub fn new(path: PathBuf, provider: Arc<dyn MasterKeyProvider>) -> Self {
+            Self { path, provider, key: Mutex::new(Key::Unknown) }
+        }
+
+        fn state(&self) -> std::sync::MutexGuard<'_, Key> {
+            self.key.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        fn read(&self) -> Result<Option<Vec<u8>>, CredentialError> {
+            match std::fs::read(&self.path) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(io(error)),
+            }
+        }
+
+        /// Serializes the writers of every Mail process; released when dropped.
+        fn writers(&self) -> Result<std::fs::File, CredentialError> {
+            private_dir(self.path.parent().ok_or_else(|| io("Invalid vault path"))?).map_err(CredentialError::Io)?;
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).truncate(false).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let file = options.open(self.path.with_extension("vault.lock")).map_err(io)?;
+            file.lock().map_err(io)?;
+            Ok(file)
+        }
+
+        /// The key that opens the existing file. The provider is asked once;
+        /// a refusal is not remembered, so the person's next sign-in may ask again.
+        fn existing_key<'a>(&self, key: &'a mut Key) -> Result<&'a VaultKey, CredentialError> {
+            if matches!(key, Key::Unknown) {
+                *key = match self.provider.load()? {
+                    Some(stored) => Key::Ready(VaultKey::stored(stored)?),
+                    None => Key::Missing,
+                };
+            }
+            match key {
+                Key::Ready(key) => Ok(key),
+                _ => Err(CredentialError::InvalidData(
+                    "Mail's vault key is missing from the Keychain. Sign in again to start a new vault.".into(),
+                )),
+            }
+        }
+
+        /// The key for a vault not written yet: a new one, unless one is stored already.
+        fn new_key<'a>(&self, key: &'a mut Key) -> Result<&'a VaultKey, CredentialError> {
+            if !matches!(key, Key::Ready(_)) {
+                let mut fresh = VaultKey([0; KEY_LEN]);
+                secure_random(&mut fresh.0).map_err(|_| io("The system is not ready to generate secure credentials"))?;
+                *key = Key::Ready(if self.provider.create(&fresh.0)? {
+                    fresh
+                } else {
+                    VaultKey::stored(self.provider.load()?.ok_or_else(|| io("The Keychain neither kept nor returned Mail's vault key"))?)?
+                });
+            }
+            self.existing_key(key)
+        }
+
+        /// Read, change and reseal the whole vault; `change` says whether it changed anything.
+        fn update(&self, change: impl FnOnce(&mut Entries) -> bool) -> Result<(), CredentialError> {
+            let mut state = self.state();
+            let _writers = self.writers()?;
+            let file = self.read()?;
+            let mut entries = match &file {
+                Some(file) => open(self.existing_key(&mut state)?, file)?,
+                None => Entries::new(),
+            };
+            if !change(&mut entries) {
+                return Ok(());
+            }
+            let key = if file.is_some() { self.existing_key(&mut state)? } else { self.new_key(&mut state)? };
+            write_private_atomic(&self.path, &seal(key, &entries)?).map_err(CredentialError::Io)
+        }
+    }
+
+    impl CredentialStore for MasterKeyVault {
+        fn set_aside_unreadable(&self) -> Result<(), CredentialError> {
+            let mut state = self.state();
+            let _writers = self.writers()?;
+            let Some(file) = self.read()? else { return Ok(()) };
+            match self.existing_key(&mut state).and_then(|key| open(key, &file)) {
+                Err(CredentialError::InvalidData(_)) => {}
+                other => return other.map(drop),
+            }
+            // Kept, never overwritten: the key may still turn up.
+            std::fs::rename(&self.path, self.path.with_extension(format!("vault.unreadable-{}", unix_now()))).map_err(io)?;
+            makepad_widgets::log!("mail: set aside an unreadable credential vault");
+            Ok(())
+        }
+        fn get(&self, account: &str) -> Result<Option<SecretBytes>, CredentialError> {
+            let mut state = self.state();
+            let Some(file) = self.read()? else { return Ok(None) };
+            Ok(open(self.existing_key(&mut state)?, &file)?.remove(account))
+        }
+        fn set(&self, account: &str, secret: &[u8]) -> Result<(), CredentialError> {
+            self.update(|entries| {
+                if entries.get(account).is_some_and(|saved| saved.as_bytes() == secret) {
+                    return false;
+                }
+                entries.insert(account.to_owned(), SecretBytes::new(secret.to_vec()));
+                true
+            })
+        }
+        fn delete(&self, account: &str) -> Result<(), CredentialError> {
+            self.update(|entries| entries.remove(account).is_some())
+        }
+    }
+
+    /// `MAGIC`, a fresh nonce, then the sealed entries: a count, and each
+    /// name and value with its length (little-endian `u32`s).
+    fn seal(key: &VaultKey, entries: &Entries) -> Result<Vec<u8>, CredentialError> {
+        let length = |len: usize| u32::try_from(len).map(u32::to_le_bytes).map_err(|_| io("A secret is too large for the vault"));
+        let size = entries.iter().map(|(name, value)| 8 + name.len() + value.as_bytes().len()).sum::<usize>();
+        // Sized up front: a growing buffer would leave copies of secrets behind.
+        let mut plain = SecretBytes::new(Vec::with_capacity(4 + size));
+        plain.0.extend_from_slice(&length(entries.len())?);
+        for (name, value) in entries {
+            for field in [name.as_bytes(), value.as_bytes()] {
+                plain.0.extend_from_slice(&length(field.len())?);
+                plain.0.extend_from_slice(field);
+            }
+        }
+        let mut nonce = [0; NONCE_LEN];
+        secure_random(&mut nonce).map_err(|_| io("The system is not ready to generate secure credentials"))?;
+        let mut file = MAGIC.to_vec();
+        file.extend_from_slice(&nonce);
+        file.extend(XChaCha20Poly1305::seal(&key.0, &nonce, AAD, plain.as_bytes()));
+        Ok(file)
+    }
+
+    fn open(key: &VaultKey, file: &[u8]) -> Result<Entries, CredentialError> {
+        let body = file.strip_prefix(MAGIC).ok_or_else(unreadable)?;
+        let (nonce, sealed) = body.split_first_chunk::<NONCE_LEN>().ok_or_else(unreadable)?;
+        let plain = SecretBytes::new(XChaCha20Poly1305::open(&key.0, nonce, AAD, sealed).ok_or_else(unreadable)?);
+        decode(plain.as_bytes()).ok_or_else(unreadable)
+    }
+
+    fn decode(mut rest: &[u8]) -> Option<Entries> {
+        fn field<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+            let (length, tail) = rest.split_first_chunk::<4>()?;
+            let (field, tail) = tail.split_at_checked(u32::from_le_bytes(*length) as usize)?;
+            *rest = tail;
+            Some(field)
+        }
+        let (count, tail) = rest.split_first_chunk::<4>()?;
+        rest = tail;
+        let mut entries = Entries::new();
+        for _ in 0..u32::from_le_bytes(*count) {
+            let name = std::str::from_utf8(field(&mut rest)?).ok()?.to_owned();
+            if entries.insert(name, SecretBytes::new(field(&mut rest)?.to_vec())).is_some() {
+                return None;
+            }
+        }
+        rest.is_empty().then_some(entries)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use keychain::KeychainMasterKey;
+
+/// The vault key: one generic password in the login Keychain, through
+/// Security.framework. It is only ever added or read, never updated or
+/// deleted, so a rebuilt (re-signed) Mail asks the person at most once.
 #[cfg(target_os = "macos")]
 mod keychain {
-    use super::{CredentialError, CredentialStore, SecretBytes, KEYCHAIN_SERVICE};
+    use super::{CredentialError, MasterKeyProvider, SecretBytes, KEYCHAIN_SERVICE};
     use std::ffi::c_void;
 
     type CFTypeRef = *const c_void;
@@ -324,10 +566,9 @@ mod keychain {
         static kSecMatchLimitOne: CFTypeRef;
         fn SecItemAdd(attributes: CFTypeRef, result: *mut CFTypeRef) -> OSStatus;
         fn SecItemCopyMatching(query: CFTypeRef, result: *mut CFTypeRef) -> OSStatus;
-        fn SecItemUpdate(query: CFTypeRef, attributes: CFTypeRef) -> OSStatus;
-        fn SecItemDelete(query: CFTypeRef) -> OSStatus;
     }
 
+    const VAULT_KEY_ACCOUNT: &str = "vault-key";
     const UTF8: u32 = 0x0800_0100;
     const SUCCESS: OSStatus = 0;
     const ITEM_NOT_FOUND: OSStatus = -25300;
@@ -383,31 +624,18 @@ mod keychain {
     }
     fn failure(status: OSStatus) -> CredentialError {
         match status {
-            AUTH_FAILED | USER_CANCELED | INTERACTION_NOT_ALLOWED => {
-                CredentialError::AccessDenied(format!("the Keychain denied the request ({status})"))
-            }
+            AUTH_FAILED | USER_CANCELED | INTERACTION_NOT_ALLOWED => CredentialError::AccessDenied(format!(
+                "the Keychain did not let Mail open its vault ({status}). Choose Always Allow, then try again"
+            )),
             _ => CredentialError::Io(format!("Keychain error {status}")),
         }
     }
 
-    pub struct MacosKeychainStore {
-        service: String,
-    }
+    pub struct KeychainMasterKey;
 
-    impl MacosKeychainStore {
-        pub fn new() -> Self {
-            Self { service: KEYCHAIN_SERVICE.into() }
-        }
-    }
-    impl Default for MacosKeychainStore {
-        fn default() -> Self {
-            Self::new()
-        }
-    }
-
-    impl CredentialStore for MacosKeychainStore {
-        fn get(&self, account: &str) -> Result<Option<SecretBytes>, CredentialError> {
-            let (service, account) = (string(&self.service)?, string(account)?);
+    impl MasterKeyProvider for KeychainMasterKey {
+        fn load(&self) -> Result<Option<SecretBytes>, CredentialError> {
+            let (service, account) = (string(KEYCHAIN_SERVICE)?, string(VAULT_KEY_ACCOUNT)?);
             // SAFETY: the `kSec*` and `kCFBooleanTrue` globals are immutable
             // object references the frameworks set up before any code runs.
             let query = unsafe {
@@ -442,56 +670,23 @@ mod keychain {
             }
         }
 
-        fn set(&self, account: &str, secret: &[u8]) -> Result<(), CredentialError> {
-            let (service, account) = (string(&self.service)?, string(account)?);
-            let (label, value) = (string("Makepad Mail")?, data(secret)?);
-            // SAFETY: as in `get`; every value is a live CoreFoundation object.
-            let (query, changes, full) = unsafe {
-                (
-                    dictionary(&[
-                        (kSecClass, kSecClassGenericPassword),
-                        (kSecAttrService, service.0),
-                        (kSecAttrAccount, account.0),
-                    ])?,
-                    dictionary(&[(kSecValueData, value.0), (kSecAttrLabel, label.0)])?,
-                    dictionary(&[
-                        (kSecClass, kSecClassGenericPassword),
-                        (kSecAttrService, service.0),
-                        (kSecAttrAccount, account.0),
-                        (kSecAttrLabel, label.0),
-                        (kSecValueData, value.0),
-                    ])?,
-                )
-            };
-            // SAFETY: the dictionaries are live for each call.
-            let mut status = unsafe { SecItemUpdate(query.0, changes.0) };
-            if status == ITEM_NOT_FOUND {
-                status = unsafe { SecItemAdd(full.0, std::ptr::null_mut()) };
-                if status == DUPLICATE_ITEM {
-                    // Another writer added it in between: update that item once.
-                    status = unsafe { SecItemUpdate(query.0, changes.0) };
-                }
-            }
-            if status == SUCCESS {
-                Ok(())
-            } else {
-                Err(failure(status))
-            }
-        }
-
-        fn delete(&self, account: &str) -> Result<(), CredentialError> {
-            let (service, account) = (string(&self.service)?, string(account)?);
-            // SAFETY: as in `get`.
-            let query = unsafe {
+        fn create(&self, key: &[u8]) -> Result<bool, CredentialError> {
+            let (service, account) = (string(KEYCHAIN_SERVICE)?, string(VAULT_KEY_ACCOUNT)?);
+            let (label, value) = (string("Makepad Mail")?, data(key)?);
+            // SAFETY: as in `load`; every value is a live CoreFoundation object.
+            let item = unsafe {
                 dictionary(&[
                     (kSecClass, kSecClassGenericPassword),
                     (kSecAttrService, service.0),
                     (kSecAttrAccount, account.0),
+                    (kSecAttrLabel, label.0),
+                    (kSecValueData, value.0),
                 ])?
             };
-            // SAFETY: `query` is a live dictionary.
-            match unsafe { SecItemDelete(query.0) } {
-                SUCCESS | ITEM_NOT_FOUND => Ok(()),
+            // SAFETY: `item` is a live dictionary; no result is asked for.
+            match unsafe { SecItemAdd(item.0, std::ptr::null_mut()) } {
+                SUCCESS => Ok(true),
+                DUPLICATE_ITEM => Ok(false),
                 status => Err(failure(status)),
             }
         }
@@ -921,6 +1116,7 @@ impl AccountConfigStore {
             return Err("Set the system clock before signing in.".into());
         }
         let config = self.load()?;
+        store.set_aside_unreadable().map_err(|error| error.to_string())?;
         self.recover_locked(store)?;
         store.check_access().map_err(|error| error.to_string())?;
         let probe = format!("probe-{}", generation()?);
@@ -1104,6 +1300,49 @@ pub fn env_client_credentials() -> (Option<String>, Option<SecretString>) {
     let id = read("MAKEPAD_GMAIL_CLIENT_ID");
     let secret = id.as_ref().and_then(|_| read("MAKEPAD_GMAIL_CLIENT_SECRET")).map(SecretString::new);
     (id, secret)
+}
+
+/// A vault key held in memory that counts each request: the tests' Keychain.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestKey {
+    key: Mutex<Option<Vec<u8>>>,
+    pub(crate) deny: std::sync::atomic::AtomicBool,
+    loads: std::sync::atomic::AtomicUsize,
+    creates: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl TestKey {
+    pub(crate) fn holding(key: [u8; 32]) -> Self {
+        Self { key: Mutex::new(Some(key.to_vec())), ..Default::default() }
+    }
+    /// How often the key was read, and how often one was stored.
+    pub(crate) fn requests(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (self.loads.load(SeqCst), self.creates.load(SeqCst))
+    }
+}
+
+#[cfg(test)]
+impl MasterKeyProvider for TestKey {
+    fn load(&self) -> Result<Option<SecretBytes>, CredentialError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.loads.fetch_add(1, SeqCst);
+        if self.deny.load(SeqCst) {
+            return Err(CredentialError::AccessDenied("the test refused".into()));
+        }
+        Ok(self.key.lock().unwrap().clone().map(SecretBytes::new))
+    }
+    fn create(&self, key: &[u8]) -> Result<bool, CredentialError> {
+        self.creates.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut stored = self.key.lock().unwrap();
+        if stored.is_some() {
+            return Ok(false);
+        }
+        *stored = Some(key.to_vec());
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -1311,6 +1550,7 @@ mod tests {
         // The file vault follows the same contract (its protection is DPAPI on Windows).
         let dir = TempDir::new("vault");
         round_trip(&WindowsDpapiStore::new(dir.path().join("vault")));
+        round_trip(&MasterKeyVault::new(dir.path().join(VAULT_FILE), Arc::new(TestKey::default())));
         assert!(matches!(
             UnavailableCredentialStore.get("x"),
             Err(CredentialError::Unavailable(_))
@@ -1360,5 +1600,115 @@ mod tests {
         assert!(store.load().is_err(), "an unknown version is an error");
         assert_eq!(token_store_key(" User@Gmail.com "), "gmail:tokens:user@gmail.com");
         assert!(client_secret_store_key("abc").starts_with("gmail:client-secret:ba7816bf"));
+    }
+
+    /// Two sign-ins with a client secret, a rotation, a sign-out and every
+    /// read in between ask for the vault key at most once; a reopened vault
+    /// reads it once more and then never again.
+    #[test]
+    fn vault_asks_for_its_one_key_at_most_once() {
+        use crate::gmail::oauth::GMAIL_SCOPES;
+        let dir = TempDir::new("vault-once");
+        let path = dir.path().join(VAULT_FILE);
+        let key = Arc::new(TestKey::default());
+        let vault = MasterKeyVault::new(path.clone(), key.clone());
+        let store = AccountConfigStore::new(dir.path().join("accounts.json"));
+        assert_eq!(vault.get("gmail:tokens:a@example.test").unwrap(), None);
+        vault.delete("gmail:tokens:a@example.test").unwrap();
+        assert_eq!(key.requests(), (0, 0), "no vault yet: nothing to ask for");
+        let (cancel, secret) = (CancelToken::new(), SecretString::new("client-secret-value".into()));
+        let mut saved = Vec::new();
+        for email in ["one@example.test", "two@example.test"] {
+            let attempt = store.preflight(&vault).unwrap();
+            let tokens = pair("refresh-value", GMAIL_SCOPES);
+            saved.push(store.commit_sign_in(&vault, attempt, account(email), &tokens, Some(&secret), &cancel).unwrap());
+        }
+        for account in &saved {
+            assert!(store.load_tokens(&vault, account).unwrap().is_some());
+        }
+        assert_eq!(store.client_secret(&vault, &saved[0].client_id).unwrap(), Some(secret.clone()));
+        let rotated = OAuthTokens { access_token: SecretString::new("rotated-access".into()), ..pair("refresh-value", GMAIL_SCOPES) };
+        store.rotate(&vault, &saved[0], &rotated.refresh_token, &rotated, &cancel).unwrap();
+        assert!(store.disconnect(&vault, &saved[1]).unwrap().is_some());
+        assert_eq!(key.requests(), (0, 1), "the key is made once and never read back");
+
+        let file = std::fs::read(&path).unwrap();
+        assert!(file.starts_with(b"MPMV1\0\0\0"));
+        let shown = String::from_utf8_lossy(&file);
+        for plain in ["client-secret-value", "refresh-value", "rotated-access", "one@example.test", "gmail:tokens"] {
+            assert!(!shown.contains(plain), "{plain} is sealed");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        let reopened = MasterKeyVault::new(path, key.clone());
+        assert_eq!(store.load_tokens(&reopened, &saved[0]).unwrap().unwrap().access_token, rotated.access_token);
+        assert!(store.load_tokens(&reopened, &saved[1]).unwrap().is_none(), "signed out");
+        assert_eq!(store.client_secret(&reopened, &saved[0].client_id).unwrap(), Some(secret));
+        let attempt = store.preflight(&reopened).unwrap();
+        store.commit_sign_in(&reopened, attempt, account("three@example.test"), &pair("third", GMAIL_SCOPES), None, &cancel).unwrap();
+        assert_eq!(key.requests(), (1, 1), "a reopened vault reads its key once");
+    }
+
+    /// A damaged file, a wrong key, a key gone from the Keychain and a
+    /// refused prompt each fail without touching the file. Only a sign-in
+    /// sets an unreadable vault aside, and never one it was refused.
+    #[test]
+    fn unreadable_vault_fails_cleanly_and_only_a_sign_in_sets_it_aside() {
+        use crate::gmail::oauth::GMAIL_SCOPES;
+        let dir = TempDir::new("vault-unreadable");
+        let path = dir.path().join(VAULT_FILE);
+        let name = "gmail:tokens:a@example.test";
+        let sealed = MasterKeyVault::new(path.clone(), Arc::new(TestKey::holding([7; 32])));
+        sealed.set(name, b"secret").unwrap();
+        let good = std::fs::read(&path).unwrap();
+        let mut flipped = good.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        let cases = [
+            ("damaged", flipped, TestKey::holding([7; 32])),
+            ("truncated", good[..20].to_vec(), TestKey::holding([7; 32])),
+            ("foreign", b"not a vault at all, but long enough to hold a nonce".to_vec(), TestKey::holding([7; 32])),
+            ("wrong key", good.clone(), TestKey::holding([9; 32])),
+            ("key gone", good.clone(), TestKey::default()),
+        ];
+        for (case, bytes, key) in cases {
+            std::fs::write(&path, &bytes).unwrap();
+            let key = Arc::new(key);
+            let vault = MasterKeyVault::new(path.clone(), key.clone());
+            assert!(matches!(vault.get(name), Err(CredentialError::InvalidData(_))), "{case}");
+            assert!(matches!(vault.set(name, b"other"), Err(CredentialError::InvalidData(_))), "{case}");
+            assert!(matches!(vault.delete(name), Err(CredentialError::InvalidData(_))), "{case}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{case}: never overwritten");
+            assert!(key.requests().0 <= 1 && key.requests().1 == 0, "{case}: no new key over an old vault");
+        }
+
+        // A refused prompt is an answer for this request only, and sets nothing aside.
+        std::fs::write(&path, &good).unwrap();
+        let key = Arc::new(TestKey::holding([7; 32]));
+        key.deny.store(true, std::sync::atomic::Ordering::SeqCst);
+        let vault = MasterKeyVault::new(path.clone(), key.clone());
+        let store = AccountConfigStore::new(dir.path().join("accounts.json"));
+        assert!(matches!(vault.get(name), Err(CredentialError::AccessDenied(_))));
+        assert!(store.preflight(&vault).unwrap_err().contains("refused access"));
+        assert_eq!((key.requests(), std::fs::read(&path).unwrap()), ((2, 0), good.clone()));
+        key.deny.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(vault.get(name).unwrap().unwrap().as_bytes(), b"secret", "the next request may ask again");
+
+        // With the key gone, signing in keeps the old file beside a new vault.
+        let key = Arc::new(TestKey::default());
+        let vault = MasterKeyVault::new(path.clone(), key.clone());
+        assert!(store.load_tokens(&vault, &account("a@example.test")).is_err());
+        let attempt = store.preflight(&vault).unwrap();
+        let cancel = CancelToken::new();
+        let saved = store.commit_sign_in(&vault, attempt, account("a@example.test"), &pair("new", GMAIL_SCOPES), None, &cancel).unwrap();
+        assert!(store.load_tokens(&vault, &saved).unwrap().is_some());
+        assert_eq!(key.requests(), (1, 1));
+        let aside: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("secrets.vault.unreadable-")).collect();
+        assert_eq!(aside.len(), 1);
+        assert_eq!(std::fs::read(aside[0].path()).unwrap(), good, "the unreadable vault is kept as it was");
     }
 }

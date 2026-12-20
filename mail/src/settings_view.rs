@@ -69,6 +69,12 @@ script_mod! {
         draw_bg +: {border_radius: 7}
         draw_text +: {color: theme.color_text text_style: theme.font_regular{font_size: 10.5}}
     }
+    // One line under the Accounts title: what a sign-in is doing or came to.
+    let Feedback = RoundedView{visible: false width: Fill height: Fit flow: Right spacing: 6 align: Align{y: 0.5}
+        padding: Inset{left: 10 right: 3 top: 4 bottom: 4} draw_bg +: {border_radius: 8}
+    }
+    let FeedbackText = Text{max_lines: 2 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 10}}
+    let FeedbackAction = Action{height: 22 padding: Inset{left: 9 right: 9}}
     let Switch = ToggleFlat{width: 34 height: 22 margin: 0 padding: 0 text: "" align: Align{y: 0.5}
         draw_bg +: {size: 20 pill_aspect: 1.7 border_size: 0 border_radius: 5 knob_inset: 2
             color: hover color_hover: mix(hover, theme.color_text, 0.1) color_active: theme.color_focus
@@ -109,7 +115,24 @@ script_mod! {
                 Row{
                     Stack{
                         Title{text: "Accounts"}
-                        Detail{text: "Connect one or more Gmail or IMAP accounts into a single searchable unified inbox."}
+                        // The intro, or the sign-in's feedback in its place: the
+                        // line keeps one height, so a click moves no account card.
+                        View{width: Fill height: 38 flow: Overlay
+                            accounts_intro := Detail{max_lines: 2 text_overflow: Ellipsis text: "Connect one or more Gmail or IMAP accounts into a single searchable unified inbox."}
+                            auth_waiting := Feedback{draw_bg +: {color: mix(theme.color_bg_app, theme.color_focus, 0.14)}
+                                FeedbackText{text: "Waiting for Google sign-in…"}
+                                auth_copy := FeedbackAction{visible: false text: "Copy Link"}
+                                auth_cancel := FeedbackAction{text: "Cancel"}
+                            }
+                            auth_success := Feedback{draw_bg +: {color: mix(theme.color_bg_app, #x24bb79, 0.14)}
+                                auth_success_text := FeedbackText{draw_text +: {color: success}}
+                                auth_dismiss_success := FeedbackAction{text: "Dismiss"}
+                            }
+                            auth_error := Feedback{draw_bg +: {color: mix(theme.color_bg_app, theme.color_error, 0.12)}
+                                auth_error_text := FeedbackText{draw_text +: {color: danger}}
+                                auth_dismiss_error := FeedbackAction{text: "Dismiss"}
+                            }
+                        }
                     }
                     add_account := Primary{text: "+ Add Account"}
                 }
@@ -259,6 +282,18 @@ pub struct MailSettingsState<'a> {
     pub preferences: MailPreferences,
     pub bookkeeping: bool,
     pub ai_mailboxes: usize,
+    pub auth: AuthFeedback<'a>,
+}
+
+/// What the Accounts page says about a sign-in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AuthFeedback<'a> {
+    #[default]
+    Idle,
+    /// Under way; `link` once its page can be copied for a browser.
+    Waiting { link: bool },
+    Success(&'a str),
+    Error(&'a str),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -276,6 +311,16 @@ pub enum MailSettingsAction {
     TextScale(TextScale),
     BlockRemoteImages(bool),
     Bookkeeping,
+    CancelAuth,
+    CopyAuthLink,
+    DismissAuthNotice,
+}
+
+impl MailSettingsAction {
+    /// The sign-in feedback's buttons, which answer even while the mailbox reopens.
+    pub fn is_sign_in_feedback(&self) -> bool {
+        matches!(self, Self::CancelAuth | Self::CopyAuthLink | Self::DismissAuthNotice)
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -292,6 +337,14 @@ pub fn account_label(accounts: &[SavedAccount]) -> String {
         [] => "No accounts".into(),
         [only] => only.email.clone(),
         many => format!("{} accounts", many.len()),
+    }
+}
+
+/// How Settings and the sign-in feedback name a mail transport.
+pub fn transport_label(transport: Transport) -> &'static str {
+    match transport {
+        Transport::GmailRest => "Gmail API",
+        Transport::GmailSmtpImap => "SMTP & IMAP",
     }
 }
 
@@ -357,7 +410,20 @@ impl MailSettingsView {
         self.view.label(cx, ids!(index_count)).set_text(cx, &state.indexed.to_string());
         self.view.widget(cx, ids!(empty_accounts)).set_visible(cx, accounts.is_empty());
         self.view.widget(cx, ids!(unified_note)).set_visible(cx, accounts.len() > 1);
-        self.view.button(cx, ids!(add_account)).set_enabled(cx, state.can_manage);
+        let (waiting, link, success, error) = match state.auth {
+            AuthFeedback::Idle => (false, false, "", ""),
+            AuthFeedback::Waiting { link } => (true, link, "", ""),
+            AuthFeedback::Success(text) => (false, false, text, ""),
+            AuthFeedback::Error(text) => (false, false, "", text),
+        };
+        self.view.widget(cx, ids!(accounts_intro)).set_visible(cx, state.auth == AuthFeedback::Idle);
+        self.view.widget(cx, ids!(auth_waiting)).set_visible(cx, waiting);
+        self.view.widget(cx, ids!(auth_copy)).set_visible(cx, link);
+        self.view.widget(cx, ids!(auth_success)).set_visible(cx, !success.is_empty());
+        self.view.label(cx, ids!(auth_success_text)).set_text(cx, success);
+        self.view.widget(cx, ids!(auth_error)).set_visible(cx, !error.is_empty());
+        self.view.label(cx, ids!(auth_error_text)).set_text(cx, error);
+        self.view.button(cx, ids!(add_account)).set_enabled(cx, state.can_manage && !waiting);
         self.cards.clear();
         if let Some(mut list) = self.view.flat_list(cx, ids!(account_cards)).borrow_mut() {
             for (index, account) in accounts.iter().enumerate() {
@@ -405,17 +471,14 @@ impl MailSettingsView {
             (false, false) => "Saved",
         };
         card.label(cx, ids!(account_state)).set_text(cx, badge);
-        let transport = match account.transport {
-            Transport::GmailRest => "Gmail API",
-            Transport::GmailSmtpImap => "SMTP & IMAP",
-        };
+        let transport = transport_label(account.transport);
         let detail = if active { format!("{transport} · {} local messages", state.indexed) } else { format!("{transport} · Sync paused") };
         card.label(cx, ids!(transport_detail)).set_text(cx, &detail);
         card.widget(cx, ids!(set_primary)).set_visible(cx, !primary && state.accounts.accounts.len() > 1);
         let credentials = if !state.can_manage {
             "Offline example · No credentials"
         } else if cfg!(target_os = "macos") {
-            "Stored in system Keychain"
+            "Encrypted on this Mac · key in the login Keychain"
         } else {
             "Protected by the system credential store"
         };
@@ -466,6 +529,16 @@ impl MailSettingsView {
             SettingsTab::Accounts if self.can_manage => {
                 if self.view.button(cx, ids!(add_account)).clicked(actions) {
                     cx.widget_action(uid, MailSettingsAction::AddAccount);
+                }
+                for (path, action) in [
+                    (ids!(auth_cancel), MailSettingsAction::CancelAuth),
+                    (ids!(auth_copy), MailSettingsAction::CopyAuthLink),
+                    (ids!(auth_dismiss_success), MailSettingsAction::DismissAuthNotice),
+                    (ids!(auth_dismiss_error), MailSettingsAction::DismissAuthNotice),
+                ] {
+                    if self.view.button(cx, path).clicked(actions) {
+                        cx.widget_action(uid, action);
+                    }
                 }
                 for (email, card) in &self.cards {
                     let action = if card.button(cx, ids!(sign_out)).clicked(actions) {
@@ -558,6 +631,7 @@ mod tests {
             preferences: MailPreferences::default(),
             bookkeeping: true,
             ai_mailboxes: 1,
+            auth: AuthFeedback::Idle,
         }
     }
 
@@ -604,6 +678,30 @@ mod tests {
         config.remove("two@example.test");
         view.set_state(&mut cx, state(&config));
         assert!(cx.capture_actions(|cx| view.actions(cx, &click)).is_empty());
+
+        // A sign-in's feedback takes the intro's line, and its buttons answer.
+        assert!(view.view.widget(&cx, ids!(accounts_intro)).visible() && !view.view.widget(&cx, ids!(auth_waiting)).visible());
+        let shown = [
+            (AuthFeedback::Waiting { link: true }, ids!(auth_waiting), ids!(auth_cancel), MailSettingsAction::CancelAuth),
+            (AuthFeedback::Waiting { link: true }, ids!(auth_waiting), ids!(auth_copy), MailSettingsAction::CopyAuthLink),
+            (AuthFeedback::Success("Signed in as one@example.test (Gmail API)"), ids!(auth_success), ids!(auth_dismiss_success), MailSettingsAction::DismissAuthNotice),
+            (AuthFeedback::Error("Sign-in cancelled"), ids!(auth_error), ids!(auth_dismiss_error), MailSettingsAction::DismissAuthNotice),
+        ];
+        for (auth, pill, path, expected) in shown {
+            view.set_state(&mut cx, MailSettingsState { auth, ..state(&config) });
+            assert!(view.view.widget(&cx, pill).visible() && !view.view.widget(&cx, ids!(accounts_intro)).visible(), "{auth:?}");
+            let waiting = matches!(auth, AuthFeedback::Waiting { .. });
+            assert_eq!(view.view.button(&cx, ids!(add_account)).borrow().unwrap().enabled(), !waiting, "{auth:?}");
+            let button = view.view.button(&cx, path);
+            let press = cx.capture_actions(|cx| cx.widget_action(button.widget_uid(), ButtonAction::Clicked(KeyModifiers::default())));
+            let actions = cx.capture_actions(|cx| view.actions(cx, &press));
+            let action = actions.filter_widget_actions_cast::<MailSettingsAction>(view.widget_uid()).next().unwrap();
+            assert!(action.is_sign_in_feedback() && action == expected, "{auth:?}");
+        }
+        assert_eq!(view.view.label(&cx, ids!(auth_error_text)).text(), "Sign-in cancelled");
+        assert_eq!(view.view.label(&cx, ids!(auth_success_text)).text(), "", "one outcome at a time");
+        view.set_state(&mut cx, state(&config));
+        assert!(view.view.widget(&cx, ids!(accounts_intro)).visible() && !view.view.widget(&cx, ids!(auth_error)).visible());
 
         let appearance = view.view.radio_button(&cx, ids!(appearance_tab));
         let click = cx.capture_actions(|cx| cx.widget_action(appearance.widget_uid(), RadioButtonAction::Clicked));

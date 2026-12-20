@@ -140,10 +140,9 @@ impl MailboxView {
         self.view.widget(cx, ids!(mail_settings)).set_visible(cx, open);
         if open {
             self.close_ac(cx);
-            self.refresh_settings(cx);
         }
+        self.show_auth_notice(cx);
         self.update_actions(cx);
-        self.view.redraw(cx);
     }
 
     pub(super) fn refresh_settings(&self, cx: &mut Cx) {
@@ -167,6 +166,7 @@ impl MailboxView {
             preferences: self.preferences,
             bookkeeping: self.bookkeeping,
             ai_mailboxes: self.smart.mailboxes.len(),
+            auth: self.auth_feedback(),
         });
     }
 
@@ -187,6 +187,9 @@ impl MailboxView {
             A::TextScale(scale) => prefs.text_scale = scale,
             A::BlockRemoteImages(on) => prefs.block_remote_images = on,
             A::LoadOlder => self.toggle_older(cx),
+            A::CancelAuth => self.cancel_sign_in(cx),
+            A::CopyAuthLink => self.copy_sign_in_link(cx),
+            A::DismissAuthNotice => self.dismiss_auth_notice(cx),
             _ if self.auth.is_some() || self.signing_out.is_some() || self.inbox_demo.is_some() => return,
             A::SignOut(email) => {
                 let Some(account) = self.accounts.accounts.iter().find(|a| a.email == email) else { return };
@@ -197,8 +200,8 @@ impl MailboxView {
                 if !self.accounts.accounts.iter().any(|a| a.email == email) { return; }
                 self.switch_account(cx, SwitchAccount { email, after: AfterSwitch::SetPrimary });
             }
+            // A sign-in started here stays here, where its feedback shows.
             A::AddAccount => {
-                self.set_settings(cx, false);
                 self.transport = Transport::GmailRest;
                 self.authorize(cx, self.account.clone(), true);
             }
@@ -209,7 +212,6 @@ impl MailboxView {
                     A::Transport(_, transport) => transport,
                     _ => account.transport,
                 };
-                self.set_settings(cx, false);
                 self.authorize(cx, Some(account), false);
             }
         }

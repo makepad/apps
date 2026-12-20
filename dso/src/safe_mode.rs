@@ -1,6 +1,6 @@
-//! The Safe Mode banner. MakepadOS starts the scope in safe mode after two failed starts; the
-//! banner says so in plain words and offers one-tap repairs, each ending in a restart. On a
-//! normal boot it is hidden and never drawn.
+//! The Safe Mode popup. MakepadOS starts the scope in safe mode after two failed starts; the
+//! popup covers the scope, says so in plain words and offers one-tap repairs, each ending in a
+//! restart. On a normal boot it is hidden and never drawn.
 //!
 //! The repairs run on a pool worker: the kernel finishes its writes (a cache wipe, a kernel
 //! image check) before it restarts, and the UI thread never waits for that.
@@ -12,77 +12,129 @@ script_mod! {
     use mod.widgets.*
 
     let RepairKey = ButtonFlat{
-        width: Fit height: 40 margin: 0 padding: Inset{left: 18 right: 18}
+        width: Fit height: 44 margin: 0 padding: Inset{left: 18 right: 18}
         align: Align{x: 0.5 y: 0.5}
         draw_text +: {
             color: #xf7ecd6 color_hover: #xffffff color_down: #xffffff color_disabled: #x9c917d
-            text_style: theme.font_bold{font_size: 12}
+            text_style: theme.font_bold{font_size: 13}
         }
         draw_bg +: {
-            fill: instance(#x3a2d16)
+            fill: instance(#x2b2214)
             edge: instance(#xffbf40)
             pixel: fn(){
                 let size = self.rect_size
                 let sdf = Sdf2d.viewport(self.pos * size)
-                sdf.box(1.0, 1.0, size.x - 2.0, size.y - 2.0, 9.0)
+                sdf.box(1.0, 1.0, size.x - 2.0, size.y - 2.0, 12.0)
                 let face = mix(self.fill.rgb, vec3(1.0), self.hover * 0.10) * (1.0 - self.down * 0.12)
                 sdf.fill_keep(vec4(face * (1.0 - self.disabled * 0.35), 1.0))
-                sdf.stroke(vec4(self.edge.rgb, mix(0.55, 0.95, self.hover) * (1.0 - self.disabled * 0.6)), 1.2)
+                sdf.stroke(vec4(self.edge.rgb, mix(0.55, 0.95, self.hover) * (1.0 - self.disabled * 0.6)), 1.5)
                 return sdf.result
             }
         }
     }
 
-    mod.widgets.DsoSafeModeBanner = RoundedView{
+    // A repair tile: its button fills it, and the line under the title says what it does.
+    let RepairTile = View{width: Fill height: Fill flow: Overlay align: Align{y: 0.5}}
+    let RepairTitle = RepairKey{
+        width: Fill height: Fill
+        align: Align{x: 0.0 y: 0.5}
+        padding: Inset{left: 24 right: 24 bottom: 26}
+        draw_text +: {text_style: theme.font_bold{font_size: 16}}
+    }
+    let RepairHint = View{
+        width: Fill height: Fill
+        align: Align{y: 0.5}
+        padding: Inset{left: 24 right: 24 top: 30}
+        hint := Label{
+            padding: 0
+            draw_text +: {color: #xbfae8c text_style: theme.font_regular{font_size: 12}}
+        }
+    }
+
+    mod.widgets.DsoSafeModeBanner = SolidView{
         visible: false
-        width: Fill height: Fit
-        flow: Down spacing: 10
-        padding: Inset{left: 16 right: 16 top: 10 bottom: 12}
-        draw_bg +: {color: #x221a0d border_size: 0.0 border_radius: 0.0}
-        View{
-            width: Fill height: 30
-            flow: Right spacing: 12
-            align: Align{y: 0.5}
-            RoundedView{
-                width: Fit height: 26
-                padding: Inset{left: 12 right: 12}
-                align: Align{x: 0.5 y: 0.5}
-                draw_bg +: {color: #xffbf40 border_radius: 13.0}
+        width: Fill height: Fill
+        new_batch: true
+        cursor: MouseCursor.Default grab_key_focus: false
+        align: Align{x: 0.5 y: 0.5}
+        padding: Inset{left: 40 right: 40 top: 32 bottom: 32}
+        draw_bg +: {color: #x0a0d0fe0}
+        RoundedView{
+            width: Fill height: Fit
+            flow: Down
+            padding: Inset{left: 24 right: 24 top: 20 bottom: 14}
+            draw_bg +: {color: #x1d170e border_size: 1.5 border_color: #x6b5426 border_radius: 18.0}
+            View{
+                width: Fill height: 48
+                flow: Right spacing: 14
+                align: Align{y: 0.5}
+                RoundedView{
+                    width: Fit height: 30
+                    padding: Inset{left: 14 right: 14}
+                    align: Align{x: 0.5 y: 0.5}
+                    draw_bg +: {color: #xffbf40 border_radius: 15.0}
+                    Label{
+                        text: "Safe Mode"
+                        draw_text +: {color: #x1d1404 text_style: theme.font_bold{font_size: 13}}
+                    }
+                }
                 Label{
-                    text: "Safe Mode"
-                    draw_text +: {color: #x1d1404 text_style: theme.font_bold{font_size: 12}}
+                    text: "Normal startup failed twice"
+                    draw_text +: {color: #xfff3dc text_style: theme.font_bold{font_size: 20}}
+                }
+                Filler{}
+                safe_mode_hide := RepairKey{
+                    text: "Continue to Scope"
+                    draw_text +: {color: #xd9c9a6 text_style: theme.font_regular{font_size: 13}}
+                    draw_bg +: {fill: #x1d170e edge: #x8a7650}
                 }
             }
             Label{
-                text: "Normal startup failed twice. Choose a repair option or retry:"
-                draw_text +: {color: #xf3e6cc text_style: theme.font_regular{font_size: 13}}
+                width: Fill margin: Inset{top: 8 bottom: 16}
+                text: "The scope did not start normally, so it started in Safe Mode. Each repair below ends in a restart."
+                draw_text +: {color: #xcbbd9f text_style: theme.font_regular{font_size: 14}}
             }
-            Filler{}
-            safe_mode_hide := RepairKey{
-                height: 30 padding: Inset{left: 14 right: 14}
-                text: "Hide"
-                draw_text +: {color: #xc9b994 text_style: theme.font_regular{font_size: 12}}
-                draw_bg +: {fill: #x221a0d edge: #x8a7650}
-            }
-        }
-        View{
-            width: Fill height: 40
-            flow: Right spacing: 10
-            align: Align{y: 0.5}
-            safe_mode_rollback := RepairKey{text: "Roll Back Update"}
-            safe_mode_reset := RepairKey{text: "Reset Cache & Edits"}
-            safe_mode_retry := RepairKey{
-                text: "Retry Normal Boot"
-                draw_text +: {color: #x1d1404 color_hover: #x000000 color_down: #x000000}
-                draw_bg +: {fill: #xffbf40 edge: #xffd98a}
-            }
-            safe_mode_stock := RepairKey{text: "Stock Rigol OS"}
             View{
-                width: Fill height: Fill
-                align: Align{x: 1.0 y: 0.5}
+                width: Fill height: Fit
+                flow: Down spacing: 14
+                View{
+                    width: Fill height: 92
+                    flow: Right spacing: 14
+                    safe_mode_retry_tile := RepairTile{
+                        safe_mode_retry := RepairTitle{
+                            text: "Retry Normal Boot"
+                            draw_text +: {color: #x1d1404 color_hover: #x000000 color_down: #x000000}
+                            draw_bg +: {fill: #xffbf40 edge: #xffd98a}
+                        }
+                        RepairHint{hint +: {
+                            text: "Clear the failed-start count and boot normally"
+                            draw_text +: {color: #x4d3610}
+                        }}
+                    }
+                    safe_mode_rollback_tile := RepairTile{
+                        safe_mode_rollback := RepairTitle{text: "Roll Back Update"}
+                        RepairHint{hint +: {text: "Switch back to the previous working system image"}}
+                    }
+                }
+                View{
+                    width: Fill height: 92
+                    flow: Right spacing: 14
+                    safe_mode_reset_tile := RepairTile{
+                        safe_mode_reset := RepairTitle{text: "Reset Cache & Edits"}
+                        RepairHint{hint +: {text: "Clear cached JIT code and local source changes"}}
+                    }
+                    safe_mode_stock_tile := RepairTile{
+                        safe_mode_stock := RepairTitle{text: "Stock Rigol OS"}
+                        RepairHint{hint +: {text: "Restore the original Rigol oscilloscope firmware"}}
+                    }
+                }
+            }
+            View{
+                width: Fill height: 28 margin: Inset{top: 10}
+                align: Align{y: 0.5}
                 safe_mode_status := Label{
                     text: ""
-                    draw_text +: {color: #xffd98a text_style: theme.font_regular{font_size: 12}}
+                    draw_text +: {color: #xffd98a text_style: theme.font_regular{font_size: 14}}
                 }
             }
         }
@@ -103,7 +155,7 @@ const EBADMSG: i32 = -74;
 const ENOTSUP: i32 = -95;
 const ETIMEDOUT: i32 = -110;
 
-/// One tap on the banner: each ends in a restart.
+/// One tap on the popup: each ends in a restart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Repair {
     /// Make the kernel the last update replaced active again.
@@ -125,6 +177,16 @@ impl Repair {
             Self::ResetLocal => ids!(safe_mode_reset),
             Self::RetryNormal => ids!(safe_mode_retry),
             Self::StockOs => ids!(safe_mode_stock),
+        }
+    }
+
+    /// Its tile: the button and the line that says what it does.
+    fn tile(self) -> &'static [LiveId] {
+        match self {
+            Self::RollBack => ids!(safe_mode_rollback_tile),
+            Self::ResetLocal => ids!(safe_mode_reset_tile),
+            Self::RetryNormal => ids!(safe_mode_retry_tile),
+            Self::StockOs => ids!(safe_mode_stock_tile),
         }
     }
 
@@ -150,7 +212,7 @@ impl Repair {
 }
 
 /// The plain-words line for a repair the system refused (`rc` a negative errno). Status lines
-/// stay within 40 characters: the space right of the buttons at 1024 px.
+/// stay within 40 characters: one short line under the repairs.
 fn refusal(rc: i32) -> String {
     match rc {
         ENOENT => "No earlier update to roll back to.".into(),
@@ -165,7 +227,7 @@ fn refusal(rc: i32) -> String {
     }
 }
 
-/// Where the banner stands.
+/// Where the popup stands.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum Phase {
     #[default]
@@ -175,7 +237,7 @@ enum Phase {
     Hidden,
 }
 
-/// What the banner shows, from the boot flags and the taps. No widgets, no system calls.
+/// What the popup shows, from the boot flags and the taps. No widgets, no system calls.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SafeModeState {
     boot_flags: u32,
@@ -263,7 +325,7 @@ mod system {
     }
 }
 
-/// A desktop preview of the banner: `MAKEPAD_DSO_TEST_SAFE_MODE=1` (safe mode) or `=rollback`
+/// A desktop preview of the popup: `MAKEPAD_DSO_TEST_SAFE_MODE=1` (safe mode) or `=rollback`
 /// (safe mode with an update to roll back). Its repairs answer `-ENOTSUP`.
 #[cfg(not(makepad_os))]
 mod system {
@@ -286,7 +348,7 @@ mod system {
     }
 }
 
-/// The banner's widgets, its state and the repair in flight.
+/// The popup's widgets, its state and the repair in flight.
 #[derive(Default)]
 pub struct SafeModeBanner {
     state: SafeModeState,
@@ -295,7 +357,7 @@ pub struct SafeModeBanner {
 }
 
 impl SafeModeBanner {
-    /// Reads the boot flags once. On a normal boot the banner stays hidden for good.
+    /// Reads the boot flags once. On a normal boot the popup stays hidden for good.
     pub fn start(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         self.state = SafeModeState::new(system::boot_flags());
         if self.state.safe_mode() {
@@ -304,15 +366,19 @@ impl SafeModeBanner {
         }
     }
 
+    /// Whether the popup covers the scope; the scope then takes no pointer input of its own.
+    pub fn visible(&self) -> bool {
+        self.state.visible()
+    }
+
     fn show(&self, cx: &mut Cx, ui: &WidgetRef) {
         ui.widget(cx, ids!(safe_mode_banner)).set_visible(cx, self.state.visible());
         if !self.state.visible() {
             return;
         }
         for repair in Repair::ALL {
-            let button = ui.button(cx, repair.button());
-            button.set_visible(cx, self.state.offers(repair));
-            button.set_enabled(cx, !self.state.busy());
+            ui.widget(cx, repair.tile()).set_visible(cx, self.state.offers(repair));
+            ui.button(cx, repair.button()).set_enabled(cx, !self.state.busy());
         }
         ui.label(cx, ids!(safe_mode_status)).set_text(cx, self.state.status());
     }
@@ -421,6 +487,61 @@ mod tests {
         for line in Repair::ALL.map(|r| r.working().to_string()).iter().chain(&refusals) {
             assert!(line.chars().count() <= STATUS_MAX_CHARS, "{line:?} is longer than {STATUS_MAX_CHARS} characters");
         }
+    }
+
+    #[test]
+    fn the_popup_takes_the_taps_meant_for_the_scope() {
+        use makepad_widgets::event::{TouchPoint, TouchState, TouchUpdateEvent};
+        use std::cell::Cell;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let ui = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            script_mod(vm);
+            let root = script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                View{width: Fill height: Fill flow: Overlay
+                    scope_key := Button{width: Fill height: Fill}
+                    safe_mode_banner := DsoSafeModeBanner{}
+                }
+            });
+            WidgetRef::script_from_value(vm, root)
+        });
+        let mut frame = crate::panels::test_frame(&mut cx);
+        let mut time = 0.0;
+        // A press and its release; a click comes with the release's actions.
+        let mut tap = |cx: &mut Cx, abs: DVec2| {
+            let [_, release] = [TouchState::Start, TouchState::Stop].map(|state| {
+                time += 0.05;
+                let touches = vec![TouchPoint {
+                    state, abs, time, uid: 1, rotation_angle: 0.0, force: 1.0, radius: dvec2(1.0, 1.0),
+                    handled: Cell::new(Area::Empty), sweep_lock: Cell::new(Area::Empty),
+                }];
+                let event = Event::TouchUpdate(TouchUpdateEvent {
+                    time, window_id: WindowId(1, 1), modifiers: KeyModifiers::default(), touches: touches.clone(),
+                });
+                let actions = cx.capture_actions(|cx| ui.handle_event(cx, &event, &mut Scope::empty()));
+                cx.fingers.process_touch_update_end(&touches);
+                actions
+            });
+            release
+        };
+        let mut popup = SafeModeBanner { state: SafeModeState::new(BOOT_FLAG_SAFE_MODE), ..Default::default() };
+        popup.show(&mut cx, &ui);
+        frame(&mut cx, &ui);
+        assert!(!ui.widget(&cx, ids!(safe_mode_rollback_tile)).visible(), "no rollback tile without an update to undo");
+        let corner = dvec2(12.0, 588.0);
+        let actions = tap(&mut cx, corner);
+        assert!(!ui.button(&cx, ids!(scope_key)).clicked(&actions), "the scrim takes a tap over the scope");
+
+        let continue_key = ui.button(&cx, ids!(safe_mode_hide)).area().rect(&cx).center();
+        let actions = tap(&mut cx, continue_key);
+        popup.handle_actions(&mut cx, &ui, &actions);
+        assert!(!popup.visible());
+        frame(&mut cx, &ui);
+        let actions = tap(&mut cx, corner);
+        assert!(ui.button(&cx, ids!(scope_key)).clicked(&actions), "the scope takes taps once the popup is put away");
     }
 
     #[cfg(not(makepad_os))]

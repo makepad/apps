@@ -136,20 +136,12 @@ pub struct PoseController {
 }
 
 impl PoseController {
-    pub fn has_rig(&self) -> bool {
-        self.rig.as_ref().is_some_and(|r| r.movable_joint_count() > 0)
-    }
-
     pub fn rig(&self) -> Option<&KinematicRig> {
         self.rig.as_ref()
     }
 
     pub fn pose_state(&self) -> Option<&PoseState> {
         self.state.as_ref()
-    }
-
-    pub fn frame(&self) -> Option<&KinematicFrame> {
-        self.frame.as_ref()
     }
 
     /// Synchronize with the latest evaluated model (`ev`) and scene element IDs.

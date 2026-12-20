@@ -4201,7 +4201,7 @@ impl SketchText {
     /// Full shaped layout in local glyph millimetres (succeeds even when `text` is empty so
     /// inline 3D caret and selection highlight always render cleanly).
     pub fn layout(&self) -> Option<makepad_csg_cad::TextLayout> {
-        let resolved = makepad_csg_graph::font::resolve(&self.graph_font());
+        let resolved = makepad_csg_graph::font::resolve(&self.graph_font()).ok()?;
         makepad_csg_cad::layout_text(resolved.as_ref(), &self.text, &self.text_style()).ok()
     }
 
@@ -4211,7 +4211,7 @@ impl SketchText {
         if self.text.trim().is_empty() {
             return Vec::new();
         }
-        let resolved = makepad_csg_graph::font::resolve(&self.graph_font());
+        let Ok(resolved) = makepad_csg_graph::font::resolve(&self.graph_font()) else { return Vec::new() };
         let style = self.text_style();
         let tol = makepad_csg_cad::Tolerance::default();
         let Ok(mut regions) = makepad_csg_cad::text_regions_with(resolved.as_ref(), &self.text, &style, &tol) else {
@@ -4235,13 +4235,13 @@ impl SketchText {
     pub fn bounding_box_points(&self) -> Vec<[f64; 2]> {
         let size = self.size.clamp(1.0, 500.0);
         let style = self.text_style();
-        let resolved = makepad_csg_graph::font::resolve(&self.graph_font());
+        let resolved = makepad_csg_graph::font::resolve(&self.graph_font()).ok();
         let tol = makepad_csg_cad::Tolerance::default();
         let mut lo = [f64::MAX; 2];
         let mut hi = [f64::MIN; 2];
         let mut any = false;
         if !self.text.trim().is_empty() {
-            if let Ok(regions) = makepad_csg_cad::text_regions_with(resolved.as_ref(), &self.text, &style, &tol) {
+            if let Some(regions) = resolved.as_ref().and_then(|face| makepad_csg_cad::text_regions_with(face.as_ref(), &self.text, &style, &tol).ok()) {
                 for r in &regions {
                     for &p in &r.outer {
                         lo[0] = lo[0].min(p[0]);
@@ -4256,7 +4256,7 @@ impl SketchText {
         let (x0, y0, x1, y1) = if any && hi[0] > lo[0] && hi[1] > lo[1] {
             let pad = (size * 0.08).clamp(0.4, 2.0);
             (lo[0] - pad, lo[1] - pad, hi[0] + pad, hi[1] + pad)
-        } else if let Some(layout) = makepad_csg_cad::layout_text(resolved.as_ref(), &self.text, &style).ok() {
+        } else if let Some(layout) = resolved.as_ref().and_then(|face| makepad_csg_cad::layout_text(face.as_ref(), &self.text, &style).ok()) {
             let (b0, b1) = layout.bounds();
             let pad = (size * 0.08).clamp(0.4, 2.0);
             (b0[0] - pad, b0[1] - pad, b1[0] + pad, b1[1] + pad)

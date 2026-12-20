@@ -718,7 +718,7 @@ pub fn text_sketch_for(
         kerning,
         uppercase,
     };
-    let resolved = makepad_csg_graph::font::resolve(font);
+    let resolved = makepad_csg_graph::font::resolve(font).map_err(input)?;
     makepad_csg_cad::text_sketch_with(resolved.as_ref(), text, &style)
         .map_err(input)
 }
@@ -751,7 +751,7 @@ pub fn text_regions_for(
         kerning,
         uppercase,
     };
-    let resolved = makepad_csg_graph::font::resolve(font);
+    let resolved = makepad_csg_graph::font::resolve(font).map_err(input)?;
     makepad_csg_cad::text_regions_with(resolved.as_ref(), text, &style, tol)
         .map_err(input)
 }

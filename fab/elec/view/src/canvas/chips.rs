@@ -101,7 +101,7 @@ struct Templates {
 }
 
 impl Templates {
-    fn capture(cx: &Cx, line: &DrawCanvasLine, boxes: &DrawCanvasBox) -> Option<Self> {
+    fn capture(cx: &mut Cx, line: &mut DrawCanvasLine, boxes: &mut DrawCanvasBox) -> Option<Self> {
         Some(Self {
             line: LineTemplate::capture(cx, line)?,
             boxes: BoxTemplate::capture(cx, boxes)?,

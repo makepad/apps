@@ -85,9 +85,10 @@ fn the_sheet_rims_an_emphasised_net_in_its_voltage_and_closes_a_pressed_button()
         }
         if let Event::Draw(event) = event {
             let s = state.as_mut().unwrap();
+            s.line.draw_vars.ensure_compiled(cx);
             let ready = s.line.draw_vars.draw_shader_id.is_some_and(|id| cx.draw_shader_ready(id, true));
             if ready && s.layer.count() == 0 {
-                let template = LineTemplate::capture(cx, &s.line).expect("the line shader's instance layout");
+                let template = LineTemplate::capture(cx, &mut s.line).expect("the line shader's instance layout");
                 let mut out = Vec::new();
                 for (net, y) in WIRES.iter().enumerate() {
                     let mut c = Common::at([0.0, 0.0, 0.0], [0.5, 0.5, 0.5, 1.0]);

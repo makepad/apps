@@ -1286,7 +1286,8 @@ impl Template {
     /// Capture the default row and each named field's offset in `fields` order.
     /// Check the stride, f32 lane format, byte offsets, slot counts, and bounds;
     /// log and return None on any mismatch or if the shader is not compiled.
-    pub fn capture(cx: &Cx, vars: &DrawVars, fields: &[(LiveId, usize)]) -> Option<Template> {
+    pub fn capture(cx: &mut Cx, vars: &mut DrawVars, fields: &[(LiveId, usize)]) -> Option<Template> {
+        vars.ensure_compiled(cx);
         let Some(shader) = vars.draw_shader_id else {
             log!("fab.canvas: the instance shader is not compiled");
             return None;
@@ -1358,7 +1359,7 @@ pub struct LineTemplate(Template);
 
 impl LineTemplate {
     /// Capture and validate the compiled shader's common and shape fields.
-    pub fn capture(cx: &Cx, d: &DrawCanvasLine) -> Option<Self> {
+    pub fn capture(cx: &mut Cx, d: &mut DrawCanvasLine) -> Option<Self> {
         let fields = [
             (live_id!(pose_a), 4),
             (live_id!(pose_b), 4),
@@ -1375,7 +1376,7 @@ impl LineTemplate {
             (live_id!(follow), 2),
             (live_id!(press), 4),
         ];
-        Template::capture(cx, &d.draw_vars, &fields).map(Self)
+        Template::capture(cx, &mut d.draw_vars, &fields).map(Self)
     }
 
     /// Append exactly one complete row, preserving the captured DrawQuad defaults.
@@ -1402,7 +1403,7 @@ pub struct BoxTemplate(Template);
 
 impl BoxTemplate {
     /// Capture and validate the compiled shader's common and shape fields.
-    pub fn capture(cx: &Cx, d: &DrawCanvasBox) -> Option<Self> {
+    pub fn capture(cx: &mut Cx, d: &mut DrawCanvasBox) -> Option<Self> {
         let fields = [
             (live_id!(pose_a), 4),
             (live_id!(pose_b), 4),
@@ -1416,7 +1417,7 @@ impl BoxTemplate {
             (live_id!(stroke), 2),
             (live_id!(fill), 4),
         ];
-        Template::capture(cx, &d.draw_vars, &fields).map(Self)
+        Template::capture(cx, &mut d.draw_vars, &fields).map(Self)
     }
 
     /// Append exactly one complete row, preserving the captured DrawQuad defaults.
@@ -1440,7 +1441,7 @@ pub struct PinTemplate(Template);
 
 impl PinTemplate {
     /// Capture and validate the compiled shader's common and shape fields.
-    pub fn capture(cx: &Cx, d: &DrawCanvasPin) -> Option<Self> {
+    pub fn capture(cx: &mut Cx, d: &mut DrawCanvasPin) -> Option<Self> {
         let fields = [
             (live_id!(pose_a), 4),
             (live_id!(pose_b), 4),
@@ -1454,7 +1455,7 @@ impl PinTemplate {
             (live_id!(size), 1),
             (live_id!(live_pin), 1),
         ];
-        Template::capture(cx, &d.draw_vars, &fields).map(Self)
+        Template::capture(cx, &mut d.draw_vars, &fields).map(Self)
     }
 
     /// Append exactly one complete row, preserving the captured DrawQuad defaults.
@@ -1478,7 +1479,7 @@ pub struct MiniTemplate(Template);
 
 impl MiniTemplate {
     /// Capture and validate the compiled shader's common and shape fields.
-    pub fn capture(cx: &Cx, d: &DrawCanvasMini) -> Option<Self> {
+    pub fn capture(cx: &mut Cx, d: &mut DrawCanvasMini) -> Option<Self> {
         let fields = [
             (live_id!(pose_a), 4),
             (live_id!(pose_b), 4),
@@ -1492,7 +1493,7 @@ impl MiniTemplate {
             (live_id!(stroke), 2),
             (live_id!(fill), 4),
         ];
-        Template::capture(cx, &d.draw_vars, &fields).map(Self)
+        Template::capture(cx, &mut d.draw_vars, &fields).map(Self)
     }
 
     /// Append exactly one complete row, preserving the captured DrawQuad defaults.
@@ -1516,7 +1517,7 @@ pub struct ArcTemplate(Template);
 
 impl ArcTemplate {
     /// Capture and validate the compiled shader's common and shape fields.
-    pub fn capture(cx: &Cx, d: &DrawCanvasArc) -> Option<Self> {
+    pub fn capture(cx: &mut Cx, d: &mut DrawCanvasArc) -> Option<Self> {
         let fields = [
             (live_id!(pose_a), 4),
             (live_id!(pose_b), 4),
@@ -1531,7 +1532,7 @@ impl ArcTemplate {
             (live_id!(stroke), 2),
             (live_id!(fill), 4),
         ];
-        Template::capture(cx, &d.draw_vars, &fields).map(Self)
+        Template::capture(cx, &mut d.draw_vars, &fields).map(Self)
     }
 
     /// Append exactly one complete row, preserving the captured DrawQuad defaults.
@@ -1556,7 +1557,7 @@ pub struct BridgeTemplate(Template);
 
 impl BridgeTemplate {
     /// Capture and validate the compiled shader's common and shape fields.
-    pub fn capture(cx: &Cx, d: &DrawCanvasBridge) -> Option<Self> {
+    pub fn capture(cx: &mut Cx, d: &mut DrawCanvasBridge) -> Option<Self> {
         let fields = [
             (live_id!(pose_a), 4),
             (live_id!(pose_b), 4),
@@ -1572,7 +1573,7 @@ impl BridgeTemplate {
             (live_id!(stroke), 2),
             (live_id!(fade), 4),
         ];
-        Template::capture(cx, &d.draw_vars, &fields).map(Self)
+        Template::capture(cx, &mut d.draw_vars, &fields).map(Self)
     }
 
     /// Append exactly one complete row, preserving the captured DrawQuad defaults.
@@ -1711,6 +1712,7 @@ impl CanvasLayer {
             return;
         }
         let Some(publication) = &self.publication else { return };
+        draw_vars.ensure_compiled(cx);
         let Some(shader) = draw_vars.draw_shader_id else {
             log!("fab.canvas: the layer shader is not compiled");
             return;

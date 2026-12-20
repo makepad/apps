@@ -306,6 +306,7 @@ fn shader_fns_match_their_cpu_twins() {
         }
         if let Event::Draw(event) = event {
             let s = state.as_mut().unwrap();
+            s.quad.draw_vars.ensure_compiled(cx);
             let ready = s.quad.draw_vars.draw_shader_id.is_some_and(|id| cx.draw_shader_ready(id, true));
             if !s.changed && s.ready_frames >= 2 {
                 for i in 256..300 {

@@ -560,14 +560,14 @@ struct Templates {
 }
 
 impl Templates {
-    fn capture(cx: &Cx, line: &DrawCanvasLine, boxes: &DrawCanvasBox, arc: &DrawCanvasArc, bridge: &DrawCanvasBridge, mini: &DrawCanvasMini, pin: &DrawCanvasPin) -> Option<Self> {
+    fn capture(cx: &mut Cx, view: &mut CanvasBar) -> Option<Self> {
         Some(Self {
-            line: LineTemplate::capture(cx, line)?,
-            boxes: BoxTemplate::capture(cx, boxes)?,
-            arc: ArcTemplate::capture(cx, arc)?,
-            bridge: BridgeTemplate::capture(cx, bridge)?,
-            mini: MiniTemplate::capture(cx, mini)?,
-            pin: PinTemplate::capture(cx, pin)?,
+            line: LineTemplate::capture(cx, &mut view.draw_line)?,
+            boxes: BoxTemplate::capture(cx, &mut view.draw_box)?,
+            arc: ArcTemplate::capture(cx, &mut view.draw_arc)?,
+            bridge: BridgeTemplate::capture(cx, &mut view.draw_bridge)?,
+            mini: MiniTemplate::capture(cx, &mut view.draw_mini)?,
+            pin: PinTemplate::capture(cx, &mut view.draw_pin)?,
         })
     }
 }
@@ -1019,7 +1019,7 @@ impl Widget for CanvasBar {
             self.capture_attempted = true;
             self.live.size_states(&self.scene);
             // capture logs the first failure; do not retry (and log) every frame.
-            self.templates = Templates::capture(cx, &self.draw_line, &self.draw_box, &self.draw_arc, &self.draw_bridge, &self.draw_mini, &self.draw_pin);
+            self.templates = Templates::capture(cx, self);
         }
         if self.templates.is_none() {
             return DrawStep::done();
@@ -1105,4 +1105,14 @@ impl Widget for CanvasBar {
         }
         DrawStep::done()
     }
+}
+
+#[test]
+fn all_canvas_shapes_have_templates_before_the_first_draw() {
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    let mut view = cx.with_vm(|vm| {
+        App::script_mod(vm);
+        CanvasBar::script_new_with_default(vm)
+    });
+    assert!(Templates::capture(&mut cx, &mut view).is_some());
 }

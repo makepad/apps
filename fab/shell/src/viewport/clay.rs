@@ -1947,11 +1947,12 @@ impl ClayLayer {
         changed
     }
 
-    pub(super) fn bind_mask(&self, cx: &Cx, object: &str, dv: &mut DrawVars) {
+    pub(super) fn bind_mask(&self, cx: &mut Cx, object: &str, dv: &mut DrawVars) {
         let Some(p) = self.parts.get(object).filter(|p| p.mask_texture.is_some()) else {
             dv.set_uniform(cx, id!(clay_mask_info), &[0.; 4]);
             return;
         };
+        dv.ensure_compiled(cx);
         let slot = dv.draw_shader_id.and_then(|s| {
             cx.draw_shaders[s.index]
                 .mapping

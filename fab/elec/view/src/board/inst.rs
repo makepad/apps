@@ -153,7 +153,8 @@ const TRI: [(LiveId, usize); 2] = [(live_id!(tri_ab), 4), (live_id!(tri_c), 2)];
 impl Template {
     /// Reads the compiled shader's instance mapping (as Scope's arc template does). None, with
     /// a log line, when the shader is not compiled or a field is missing or not an f32 lane.
-    fn capture(cx: &Cx, vars: &DrawVars, what: &str, fields: &[(LiveId, usize)]) -> Option<Template> {
+    fn capture(cx: &mut Cx, vars: &mut DrawVars, what: &str, fields: &[(LiveId, usize)]) -> Option<Template> {
+        vars.ensure_compiled(cx);
         let Some(shader) = vars.draw_shader_id else {
             log!("fab.board: the {what} shader is not compiled");
             return None;
@@ -225,7 +226,7 @@ fn fields(shape: &[(LiveId, usize)]) -> Vec<(LiveId, usize)> {
 pub struct StrokeTemplate(Template);
 
 impl StrokeTemplate {
-    pub fn capture(cx: &Cx, vars: &DrawVars) -> Option<Self> {
+    pub fn capture(cx: &mut Cx, vars: &mut DrawVars) -> Option<Self> {
         Template::capture(cx, vars, "stroke", &fields(&STROKE)).map(Self)
     }
     /// Fields packed from offset 0 in declaration order, for tests (no shader).
@@ -251,7 +252,7 @@ impl StrokeTemplate {
 pub struct PadTemplate(Template);
 
 impl PadTemplate {
-    pub fn capture(cx: &Cx, vars: &DrawVars) -> Option<Self> {
+    pub fn capture(cx: &mut Cx, vars: &mut DrawVars) -> Option<Self> {
         Template::capture(cx, vars, "pad", &fields(&PAD)).map(Self)
     }
     /// Fields packed from offset 0 in declaration order, for tests (no shader).
@@ -278,7 +279,7 @@ impl PadTemplate {
 pub struct TriTemplate(Template);
 
 impl TriTemplate {
-    pub fn capture(cx: &Cx, vars: &DrawVars) -> Option<Self> {
+    pub fn capture(cx: &mut Cx, vars: &mut DrawVars) -> Option<Self> {
         Template::capture(cx, vars, "tri", &fields(&TRI)).map(Self)
     }
     /// Fields packed from offset 0 in declaration order, for tests (no shader).

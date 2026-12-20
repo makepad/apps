@@ -96,7 +96,9 @@
             Target { pass, list: DrawList::new(cx), aux, _depth: depth, size, tiers: FarTiers::default(), palette: PrintPalette::default(), path, far, head, far_ranges: 0 }
         }
 
-        fn ready(&self, cx: &Cx) -> bool {
+        fn ready(&mut self, cx: &mut Cx) -> bool {
+            self.path.draw_vars.ensure_compiled(cx);
+            self.far.draw_vars.ensure_compiled(cx);
             [self.path.draw_vars.draw_shader_id, self.far.draw_vars.draw_shader_id].iter().all(|id| id.is_some_and(|id| cx.draw_shader_ready(id, true)))
         }
 
@@ -219,7 +221,8 @@
             if let Event::Draw(event) = event {
                 let (_, window_pass, list, show, drawn, ready_frames) = state.as_mut().unwrap();
                 // every pipeline in: a draw whose pipeline still builds is left out of its frame
-                let ready = drawn.iter().all(|d| d.far.ready(cx) && d.whole.ready(cx)) && show.draw_vars.draw_shader_id.is_some_and(|id| cx.draw_shader_ready(id, true)) && cx.pipelines_pending() == 0;
+                show.draw_vars.ensure_compiled(cx);
+                let ready = drawn.iter_mut().all(|d| d.far.ready(cx) && d.whole.ready(cx)) && show.draw_vars.draw_shader_id.is_some_and(|id| cx.draw_shader_ready(id, true)) && cx.pipelines_pending() == 0;
                 let mut draw = CxDraw::new(cx, event);
                 let mut cx = Cx2d::new(&mut draw);
                 cx.begin_pass(window_pass, None);

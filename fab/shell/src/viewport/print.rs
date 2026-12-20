@@ -1902,6 +1902,7 @@ impl PrintPlacement {
 /// The palette and the parts row into the slots the shader's mapping gives them (by name: a
 /// slot's index is the mapping's, which need not follow the declaration order).
 fn bind_textures(vars: &mut DrawVars, cx: &mut Cx, palette: &Texture, faded: &Texture, parts: &Texture, offsets: &Texture) {
+    vars.ensure_compiled(cx);
     let Some(shader) = vars.draw_shader_id else { return };
     let slots: Vec<LiveId> = cx.draw_shaders[shader.index].mapping.textures.iter().map(|t| t.id).collect();
     for (i, id) in slots.iter().enumerate() {

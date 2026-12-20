@@ -243,16 +243,14 @@ pub(super) struct Templates {
 }
 
 impl Templates {
-    fn capture(cx: &Cx, line: &DrawCanvasLine, boxes: &DrawCanvasBox, arc: &DrawCanvasArc,
-        bridge: &DrawCanvasBridge, mini: &DrawCanvasMini, pin: &DrawCanvasPin) -> Option<Self>
-    {
+    fn capture(cx: &mut Cx, view: &mut ExplorerView) -> Option<Self> {
         Some(Self {
-            line: LineTemplate::capture(cx, line)?,
-            boxes: BoxTemplate::capture(cx, boxes)?,
-            arc: ArcTemplate::capture(cx, arc)?,
-            bridge: BridgeTemplate::capture(cx, bridge)?,
-            mini: MiniTemplate::capture(cx, mini)?,
-            pin: PinTemplate::capture(cx, pin)?,
+            line: LineTemplate::capture(cx, &mut view.draw_line)?,
+            boxes: BoxTemplate::capture(cx, &mut view.draw_box)?,
+            arc: ArcTemplate::capture(cx, &mut view.draw_arc)?,
+            bridge: BridgeTemplate::capture(cx, &mut view.draw_bridge)?,
+            mini: MiniTemplate::capture(cx, &mut view.draw_mini)?,
+            pin: PinTemplate::capture(cx, &mut view.draw_pin)?,
         })
     }
 }
@@ -4107,7 +4105,7 @@ impl Widget for ExplorerView {
         let tokens = Tokens::for_theme(self.dark);
         if !self.capture_attempted {
             self.capture_attempted = true;
-            self.templates = Templates::capture(cx, &self.draw_line, &self.draw_box, &self.draw_arc, &self.draw_bridge, &self.draw_mini, &self.draw_pin);
+            self.templates = Templates::capture(cx, self);
             if let Some(templates) = &self.templates {
                 // I21: submit the shader even while loading. Alpha zero would skip the draw;
                 // this one transparent instance is outside the pane's clip at alpha one.

@@ -1,0 +1,63 @@
+use mod.prelude.widgets.*
+use mod.widgets.*
+use mod.dso.instrument_styles.*
+use mod.dso.panel_styles.*
+
+mod.dso.panels.raw_workspace = Face{visible: false width: Fill height: Fill flow: Down spacing: 4
+    padding: Inset{left: 8 right: 8 top: 32 bottom: 6}
+    Row{height: 44 spacing: 6
+        raw_title := Value{width: Fill text: "Frozen RAW"}
+        raw_deep := Key{height: 44 text: "Full memory"}
+        raw_latest := Key{height: 44 text: "Freeze latest"}
+        raw_close := Key{height: 44 text: "Close"}
+    }
+    raw_stage := View{width: Fill height: Fill new_batch: true cursor: MouseCursor.Default grab_key_focus: false
+        raw_plot := DsoPlot{raw_inspection: true}
+    }
+    raw_axis := Caption{text: ""}
+    Choices{raw_zoom_tab := Choice{text: "Zoom"} raw_test_tab := Choice{text: "Post-capture test"} raw_ref_tab := Choice{text: "Reference"} raw_hist_tab := Choice{text: "Histogram"}}
+    raw_search_controls := Section{visible: false
+        search_criteria := Choices{visible: false
+            search_kind := Choice{text: "Rising edge"}
+            search_lower := Choice{text: "Level −"}
+            search_raise := Choice{text: "Level +"}
+        }
+        search_exchange := Choices{visible: false
+            search_get_trigger := Choice{text: "Read Edge settings"} search_set_trigger := Choice{text: "Apply Edge settings"}
+        }
+        search_pulse := Choices{visible: false
+            search_shorter := Choice{text: "Width ÷ 2"} search_longer := Choice{text: "Width × 2"}
+        }
+        search_table := Section{visible: false spacing: 4
+            search_row_a := Choice{text: ""}
+            search_row_b := Choice{text: ""}
+            search_row_c := Choice{text: ""}
+        }
+        Choices{
+            search_first := Choice{text: "First"} search_prev := Choice{text: "Previous"}
+            search_next := Choice{text: "Next"} search_last := Choice{text: "Last"}
+            search_edit := Choice{text: "Criteria"} search_list := Choice{text: "Event table"} search_export := Choice{visible: false text: "Save CSV"}
+        }
+    }
+    raw_hist_controls := Section{visible: false
+        hist_gate_controls := Choices{hist_axis := Choice{text: "Voltage"} hist_draw := Choice{text: "Draw gate"} hist_view := Choice{text: "Gate to view"} hist_signal := Choice{text: "Gate to signal"} hist_size := Choice{text: "Size"}}
+        Choices{hist_run := Choice{text: "Accumulate"} hist_zero := Choice{text: "Zero counts"} hist_fit := Choice{text: "Fit gate"} hist_stats := Choice{text: "Statistics"}}
+        hist_details := Section{visible: false spacing: 2
+            hist_extrema := Caption{text: ""} hist_mean := Caption{text: ""} hist_bins := Caption{text: ""}
+        }
+    }
+    raw_test_controls := Section{visible: false
+        Choices{raw_mask := Choice{text: "Create mask"} raw_zone := Choice{text: "Draw zone"} raw_start := Choice{text: "Start test"}}
+        raw_tolerance := Choices{raw_x_tol := Choice{text: "X tolerance"} raw_y_tol := Choice{text: "Y tolerance"}}
+        Choices{raw_failure := Choice{text: "Review failure"} raw_reset := Choice{text: "Reset counts"}}
+    }
+    raw_ref_controls := Section{visible: false
+        Choices{raw_ref_edit := Choice{text: "Position & label"} raw_difference := Choice{text: "Subtract reference"}}
+        raw_ref_editor := Section{visible: false
+            Choices{raw_gain := Choice{text: "Gain"} raw_shift_up := Choice{text: "Move up"} raw_shift_down := Choice{text: "Move down"} raw_restore := Choice{text: "Restore"}}
+            Choices{raw_color := Choice{text: "Color"} raw_label := TextInput{width: Fill height: 44 empty_text: "Reference label"} raw_apply_label := Choice{text: "Set label"}}
+        }
+        raw_ref_slots := Choices{raw_slot := Choice{text: "R1"} raw_store := Choice{text: "Store"} raw_recall := Choice{text: "Recall"} raw_ref_show := Choice{text: "Show"} raw_ref_clear := Choice{text: "Clear"}}
+    }
+    raw_zoom_controls := Choices{raw_out := Choice{text: "Zoom out"} raw_fit := Choice{text: "Full record"} raw_in := Choice{text: "Zoom in"} raw_find := Choice{text: "Find events"}}
+}

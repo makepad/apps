@@ -1,0 +1,14 @@
+use mod.prelude.widgets.*
+use mod.widgets.*
+use mod.dso.instrument_styles.*
+use mod.dso.panel_styles.*
+
+mod.dso.panels.history_settings = Section{visible: false spacing: 8
+    ControlGroup{history_settings_back := Key{text: "‹  System"} SectionTitle{text: "History & cursors"}}
+    ControlGroup{history_label := Ink{width: Fill text: "Live"} history_prev := StepKey{text: "‹"}
+        history_toggle := Key{text: "History / live"} history_next := StepKey{text: "›"}}
+    clear_display := Key{text: "Clear history"}
+    Rule{}
+    ControlGroup{cursor_label := Ink{width: Fill text: "Cursors"} cursor_mode := Key{text: "Cycle cursors"}}
+    Choices{cursor_a_less := Choice{text: "A −"} cursor_a_more := Choice{text: "A +"} cursor_b_less := Choice{text: "B −"} cursor_b_more := Choice{text: "B +"}}
+}

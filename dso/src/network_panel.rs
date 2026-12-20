@@ -149,7 +149,7 @@ pub(super) struct Panel {
     /// The last pairing request this page was opened for.
     announced: Option<String>,
     /// A pairing card has the whole settings sheet.
-    staged: bool,
+    pub(super) staged: bool,
 }
 impl Panel {
     pub(super) fn visibility(&mut self, open: bool) {

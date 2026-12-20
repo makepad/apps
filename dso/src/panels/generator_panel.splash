@@ -1,0 +1,80 @@
+use mod.prelude.widgets.*
+use mod.widgets.*
+use mod.dso.instrument_styles.*
+use mod.dso.panel_styles.*
+
+// Waveforms use the same native, resolution-independent stroke on GLES and Metal.
+let GeneratorWaveKey = Choice{
+    height: 52 text: ""
+    draw_bg +: {
+        wave_kind: instance(0.0)
+        pixel: fn(){
+            let size = self.rect_size
+            let face = glass_lens(self.pos, size, 11.0, self.active, self.hover, self.down, 0.0, self.theme_glass, self.theme_accent)
+            let p = self.pos * size - vec2(size.x * 0.5 - 17.0, size.y * 0.5 - 9.0 + self.down * 0.7)
+            let ink = mix(mix(#xc0d3cc, #x91ffba, self.active), #x75817b, self.disabled)
+            if p.x < -2.0 || p.x > 36.0 || p.y < -2.0 || p.y > 20.0 {return face}
+            if self.wave_kind < 0.5 {
+                let x = clamp(p.x, 0.0, 34.0)
+                let a = x * 0.18480
+                let y = 9.0 - 7.0 * sin(a)
+                let slope = 1.2936 * cos(a)
+                let dist = length(vec2(p.x - x, (p.y - y) / sqrt(1.0 + slope * slope)))
+                return mix(face, ink, 1.0 - smoothstep(0.70, 1.70, dist))
+            }
+            let sdf = Sdf2d.viewport(p)
+            if self.wave_kind < 1.5 {
+                sdf.move_to(0.0,16.0) sdf.line_to(5.0,16.0) sdf.line_to(5.0,2.0)
+                sdf.line_to(18.0,2.0) sdf.line_to(18.0,16.0) sdf.line_to(29.0,16.0)
+                sdf.line_to(29.0,2.0) sdf.line_to(34.0,2.0)
+            } else if self.wave_kind < 2.5 {
+                sdf.move_to(0.0,16.0) sdf.line_to(16.0,2.0) sdf.line_to(16.0,16.0)
+                sdf.line_to(32.0,2.0) sdf.line_to(32.0,16.0) sdf.line_to(34.0,14.4)
+            } else if self.wave_kind < 3.5 {
+                sdf.move_to(0.0,16.0) sdf.line_to(12.0,16.0) sdf.line_to(12.0,2.0)
+                sdf.line_to(19.0,2.0) sdf.line_to(19.0,16.0) sdf.line_to(34.0,16.0)
+            } else if self.wave_kind < 4.5 {
+                sdf.move_to(0.0,9.0) sdf.line_to(4.0,6.0) sdf.line_to(7.0,15.0)
+                sdf.line_to(10.0,3.0) sdf.line_to(13.0,11.0) sdf.line_to(16.0,7.0)
+                sdf.line_to(20.0,16.0) sdf.line_to(23.0,2.0) sdf.line_to(26.0,12.0)
+                sdf.line_to(29.0,5.0) sdf.line_to(34.0,10.0)
+            } else if self.wave_kind < 5.5 {
+                sdf.move_to(0.0,8.0) sdf.line_to(34.0,8.0)
+            } else {
+                sdf.move_to(0.0,14.0) sdf.line_to(5.0,14.0) sdf.line_to(9.0,6.0)
+                sdf.line_to(13.0,9.0) sdf.line_to(18.0,2.0) sdf.line_to(22.0,2.0)
+                sdf.line_to(26.0,15.0) sdf.line_to(30.0,11.0) sdf.line_to(34.0,11.0)
+            }
+            sdf.stroke(ink, 1.8)
+            return sdf.result + face * (1.0 - sdf.result.a)
+        }
+    }
+}
+
+mod.dso.panels.generator_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 4
+    Choices{generator_back := Choice{text: "‹   System"} generator_output := Choice{text: "Output   —"}}
+    Caption{text: "GI/GO   ·   Vpp into high impedance   ·   External load unmeasured"}
+    Caption{text: "Waveform"}
+    generator_waves := View{width: Fill height: Fit flow: Right spacing: 4
+        View{width: Fill{weight: 4} height: 52 flow: Right spacing: 4
+            gen_wave_sine := GeneratorWaveKey{a11y_name: "Sine"}
+            gen_wave_square := GeneratorWaveKey{a11y_name: "Square" draw_bg.wave_kind: 1.}
+            gen_wave_ramp := GeneratorWaveKey{a11y_name: "Ramp" draw_bg.wave_kind: 2.}
+            gen_wave_pulse := GeneratorWaveKey{a11y_name: "Pulse" draw_bg.wave_kind: 3.}
+        }
+        View{width: Fill{weight: 3} height: 52 flow: Right spacing: 4
+            gen_wave_noise := GeneratorWaveKey{a11y_name: "Noise" draw_bg.wave_kind: 4.}
+            gen_wave_dc := GeneratorWaveKey{a11y_name: "DC" draw_bg.wave_kind: 5.}
+            gen_wave_arbitrary := GeneratorWaveKey{a11y_name: "Arbitrary" draw_bg.wave_kind: 6.}
+        }
+    }
+    gen_shape_row := ControlGroup{visible: false
+        generator_shape := Value{width: Fill text: "—"}
+        gen_shape_less := StepKey{text: "−"} gen_shape_more := StepKey{text: "+"}}
+    gen_frequency_row := ControlGroup{StatName{text: "Frequency"} generator_frequency := Value{text: "—"}
+        gen_f_less := StepKey{text: "−"} gen_f_more := StepKey{text: "+"}}
+    gen_amplitude_row := ControlGroup{StatName{text: "Amplitude (Vpp)"} generator_amplitude := Value{text: "—"}
+        gen_a_less := StepKey{text: "−"} gen_a_more := StepKey{text: "+"}}
+    gen_offset_row := ControlGroup{StatName{text: "DC offset"} generator_offset := Value{text: "—"}
+        gen_o_less := StepKey{text: "−"} gen_o_more := StepKey{text: "+"}}
+}

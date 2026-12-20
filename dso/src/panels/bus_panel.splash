@@ -1,0 +1,38 @@
+use mod.prelude.widgets.*
+use mod.widgets.*
+use mod.dso.instrument_styles.*
+use mod.dso.panel_styles.*
+
+mod.dso.panels.bus_panel = Section{visible: false spacing: 1
+    ControlGroup{bus_back := Key{text: "‹  Logic"} bus_title := SectionTitle{width: Fill text: "Bus decode"}}
+    bus_commands := Choices{bus_proto := Choice{text: "I2C"} bus_config := Choice{text: "Inputs & format"} bus_capture := Choice{text: "Capture & decode"}}
+    bus_controls := Section{visible: false
+        bus_source := Choice{text: "Digital pod"}
+        Choices{bus_data := Choice{text: "SDA   D0"} bus_clock := Choice{text: "SCL   D1"} bus_cs := Choice{text: "CS   D2"}}
+        bus_threshold_row := ControlGroup{visible: false bus_threshold := Ink{width: Fill} bus_threshold_down := StepKey{text: "−"} bus_threshold_up := StepKey{text: "+"}}
+        bus_spi_settings := Choices{visible: false bus_spi_mode := Choice{text: "Mode 0"} bus_cs_level := Choice{text: "Select low"}}
+        bus_uart_settings := Section{visible: false
+            Choices{bus_baud := Choice{text: "115200 baud"} bus_uart_bits := Choice{text: "8 bits"} bus_uart_stop := Choice{text: "1 stop"}}
+            Choices{bus_uart_parity := Choice{text: "Parity none"} bus_uart_invert := Choice{text: "Idle high"}}
+        }
+    }
+    bus_status := Ink{width: Fill text: ""}
+    bus_events_table := Section{visible: false spacing: 1
+        ControlGroup{bus_query := TextInput{width: Fill height: 44 empty_text: "Byte, event or error"} bus_keyboard := Key{height: 44 text: "Keypad"} bus_find := Key{height: 44 text: "Find next"}}
+        bus_row0 := Choice{text: ""} bus_row1 := Choice{text: ""} bus_row2 := Choice{text: ""} bus_row3 := Choice{text: ""}
+    }
+    bus_keypad := Section{visible: false spacing: 1
+        ControlGroup{bus_keypad_value := Ink{width: Fill} bus_k_cancel := Key{height: 44 text: "Event table"}}
+        Choices{bus_hex_0 := Choice{text: "0"} bus_hex_1 := Choice{text: "1"} bus_hex_2 := Choice{text: "2"} bus_hex_3 := Choice{text: "3"} bus_hex_4 := Choice{text: "4"} bus_hex_5 := Choice{text: "5"} bus_hex_6 := Choice{text: "6"} bus_hex_7 := Choice{text: "7"}}
+        Choices{bus_hex_8 := Choice{text: "8"} bus_hex_9 := Choice{text: "9"} bus_hex_a := Choice{text: "A"} bus_hex_b := Choice{text: "B"} bus_hex_c := Choice{text: "C"} bus_hex_d := Choice{text: "D"} bus_hex_e := Choice{text: "E"} bus_hex_f := Choice{text: "F"}}
+        Choices{bus_k_error := Choice{text: "Error"} bus_k_nack := Choice{text: "NACK"} bus_k_address := Choice{text: "Address"} bus_k_data := Choice{text: "Data"}}
+        Choices{bus_k_clear := Choice{text: "Clear"} bus_k_find := Choice{text: "Find next"}}
+    }
+    bus_detail := Section{visible: false spacing: 1
+        ControlGroup{bus_event_name := Ink{width: Fill} bus_events := Key{height: 44 text: "Event table"}}
+        bus_event_time := Ink{width: Fill}
+        bus_timeline_box := View{width: Fill height: 134 bus_timeline := BusTimeline{height: Fill}}
+    }
+    bus_navigation := ControlGroup{visible: false bus_page := Ink{width: Fill}
+        bus_prev := StepKey{text: "‹"} bus_next := StepKey{text: "›"} bus_export := Key{height: 44 text: "Save CSV"}}
+}

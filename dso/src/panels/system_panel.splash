@@ -1,0 +1,80 @@
+use mod.prelude.widgets.*
+use mod.widgets.*
+use mod.dso.instrument_styles.*
+use mod.dso.panel_styles.*
+
+mod.dso.panels.system_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 7
+    system_setup := View{width: Fill height: Fit flow: Right spacing: 14
+        Section{spacing: 5
+            SectionTitle{text: "Display"}
+            screen_open := SettingsLink{text: "Screen"}
+            appearance_toggle := SettingsLink{text: "Grid & intensity"}
+            wave_open := SettingsLink{text: "Waveform"}
+            persistence_open := SettingsLink{text: "Phosphor persistence"}
+        }
+        Section{spacing: 5
+            SectionTitle{text: "Instrument"}
+            acquisition_settings_open := SettingsLink{text: "Acquisition"}
+            history_settings_open := SettingsLink{text: "History & cursors"}
+            network_open := SettingsLink{text: "Network & SSH"}
+            ControlGroup{StatName{text: "Numbers"} numbers_on := Choice{text: "On"} numbers_off := Choice{text: "Off"}}
+            screen_sync_toggle := Choice{text: "Screen sync   On"}
+        }
+        Section{spacing: 5
+            SectionTitle{text: "Tools"}
+            generator_open := SettingsLink{text: "Generator"}
+            fra_open := SettingsLink{text: "Frequency response"}
+            replay_open := SettingsLink{text: "Waveform replay"}
+            audio_open := SettingsLink{text: "Stereo audio"}
+            usb_device_open := SettingsLink{text: "USB Device"}
+            data_log_open := SettingsLink{visible: false text: "Data log"}
+        }
+    }
+    acquisition_settings := Section{visible: false spacing: 8
+        ControlGroup{acquisition_settings_back := Key{text: "‹  System"} SectionTitle{text: "Acquisition"}}
+        Choices{auto_setup := Choice{text: "Autoset"} acq_run := Choice{text: "Run"} acq_stop := Choice{text: "Stop"} acq_single := Choice{text: "Arm single"}}
+        Choices{wave_zoom := Choice{text: "4× zoom"} quick_capture := Choice{text: "Screenshot"}}
+        Rule{}
+        Row{channel_tag := Caption{width: Fill text: "INPUT"} run_state := Caption{text: "CONNECTING"}}
+        sampling := Caption{text: "AWAITING DATA"}
+        sample_rate := Caption{text: ""}
+        capture_rate := Caption{text: ""}
+        restore_setup := Key{text: "Restore default setup…"}
+    }
+    appearance_controls := Section{visible: false spacing: 7
+        ControlGroup{appearance_done := Key{text: "‹  System"} SectionTitle{text: "Grid & intensity"}}
+        ControlGroup{StatName{text: "Grid"} graticule_full := Choice{text: "Full"} graticule_half := Choice{text: "Half"} graticule_none := Choice{text: "None"}}
+        grid_brightness := PlotPercent{text: "Grid brightness" min: 0.}
+        trace_intensity := PlotPercent{text: "Trace intensity" min: 1.}
+    }
+    screen_controls := Section{visible: false spacing: 6
+        ControlGroup{screen_back := Key{text: "‹  System"} SectionTitle{width: Fill text: "Screen"} touch_lock_toggle := Key{text: "Lock touch"}}
+        ControlGroup{StatName{text: "Scale labels"} scale_on := Choice{text: "Show"} scale_off := Choice{text: "Hide"}
+            StatName{width: Fit text: "Display FPS"} fps_switch := InputSwitch{height: 44 text: "Show display frame rate" state: CheckState.Off}}
+        cursor_brightness := PlotPercent{text: "Cursor brightness" min: 0. default: 80.}
+        window_transparency := PlotPercent{text: "Window transparency" min: 0.}
+        Row{height: 23 StatName{text: "HDMI output"} Caption{text: "Applies at the next start"}}
+        Choices{hdmi_off := Choice{text: "Off"} hdmi_scope := Choice{text: "Scope 1080p"} hdmi_desktop := Choice{text: "MakepadOS Desktop"}}
+        desktop_navigation_hint := Section{visible: false spacing: 3
+            Caption{text: "Drag sideways to switch views."}
+            Caption{text: "Wheel zooms time. Shift-wheel zooms volts."}
+        }
+    }
+    wave_controls := Section{visible: false spacing: 6
+        ControlGroup{wave_back := Key{text: "‹  System"} SectionTitle{text: "Waveform"}}
+        plot_trace_width := TraceWidth{}
+        Choices{weight_fine := Choice{text: "Fine"} weight_normal := Choice{text: "Normal"} weight_bold := Choice{text: "Bold"} weight_max := Choice{text: "Heavy"}}
+        ControlGroup{StatName{text: "Trace style"} style_vector := Choice{text: "Vector"} style_dots := Choice{text: "Sample dots"}}
+        ControlGroup{depth_label := Ink{width: Fill text: "3D depth"} depth_less := StepKey{text: "−"} depth_more := StepKey{text: "+"}}
+        ControlGroup{StatName{text: "Color grade"} grade_off := Choice{text: "Off"} grade_on := Choice{text: "On"}}
+        grade_clear := Key{text: "Clear exposure"}
+        Caption{text: "Color grade shows how often each cell contains a sample."}
+    }
+    persistence_controls := Section{visible: false spacing: 5
+        ControlGroup{persistence_back := Key{text: "‹  System"} SectionTitle{width: Fill text: "Phosphor persistence"} persist_clear := Key{text: "Clear phosphor"}}
+        Choices{persist_auto := Choice{text: "Auto"} persist_min := Choice{text: "Minimum"} persist_infinite := Choice{text: "Infinite"}}
+        Choices{persist_100 := Choice{text: "100 ms"} persist_200 := Choice{text: "200 ms"} persist_500 := Choice{text: "500 ms"}}
+        Choices{persist_1s := Choice{text: "1 s"} persist_2s := Choice{text: "2 s"} persist_5s := Choice{text: "5 s"} persist_10s := Choice{text: "10 s"}}
+        ControlGroup{StatName{text: "When stopped"} persist_freeze := Choice{text: "Hold accumulated"} persist_last := Choice{text: "Last capture"}}
+    }
+}

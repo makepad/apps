@@ -122,6 +122,17 @@ fn sample_dots(plot: Rect, samples: &[f32], axis: Projection<'_>, out: &mut Vec<
     }
 }
 
+fn push_segment(out: &mut Vec<Segment>, a: Vec2f, b: Vec2f) {
+    // Long runs of identical ADC values are exactly one line.
+    if let Some(last) = out.last_mut() {
+        if last.b == a && b.y == a.y && last.a.y == a.y {
+            last.b = b;
+            return;
+        }
+    }
+    out.push(Segment { a, b });
+}
+
 fn trace_segments(plot: Rect, samples: &[f32], axis: Projection<'_>, out: &mut Vec<Segment>) {
     out.clear();
     intervals(plot, samples, axis, |_, r| {
@@ -136,16 +147,7 @@ fn trace_segments(plot: Rect, samples: &[f32], axis: Projection<'_>, out: &mut V
                 let x = if y == p.y { p.x } else { from.x + (to.x-from.x) * ((y-from.y)/(to.y-from.y)) };
                 vec2f(x as f32, y as f32)
             };
-            let a = clipped(from);
-            let b = clipped(to);
-            // Long runs of identical ADC values are exactly one line.
-            if let Some(last) = out.last_mut() {
-                if last.b == a && b.y == a.y && last.a.y == a.y {
-                    last.b = b;
-                    return;
-                }
-            }
-            out.push(Segment { a, b });
+            push_segment(out, clipped(from), clipped(to));
         };
         let mut prev = r.a;
         let (first, second) = if r.top.x <= r.bottom.x { (r.top, r.bottom) } else { (r.bottom, r.top) };
@@ -156,8 +158,25 @@ fn trace_segments(plot: Rect, samples: &[f32], axis: Projection<'_>, out: &mut V
     });
 }
 
+// Use the same 64 calibrated min/max pairs as a preview history row. A
+// narrow pulse survives even when it lies between the tile's pixel centres.
+fn preview_segments(plot: Rect, frame: &Frame, cal: &PlotCalibration, out: &mut Vec<Segment>) {
+    let mut row = [0.0; 64 * 4];
+    reduce_history(frame, cal.seconds_per_div, &mut row);
+    out.clear();
+    let mut previous = None;
+    for pair in row.chunks_exact(2) {
+        if pair[0] < 0.0 { previous = None; continue; }
+        let b = vec2f(pair[0] * plot.size.x as f32, pair[1] * plot.size.y as f32);
+        if let Some(a) = previous {
+            if a != b { push_segment(out, a, b); }
+        }
+        previous = Some(b);
+    }
+}
+
 pub(super) struct TraceRecord {
-    hardware_id: u64,
+    hardware_id: Option<u64>,
     calibration: PlotCalibration,
     segments: Vec<Segment>,
 }
@@ -204,10 +223,13 @@ impl DsoPlot {
         let weight = self.line_weight();
         let cal = PlotCalibration::new(plot, pixel, frame, self.wave_zoom);
         let cache = &mut self.live_records[frame.channel.index()];
-        if cache.as_ref().is_none_or(|r| r.hardware_id != frame.hardware_frames || r.calibration != cal) {
+        // Every warm-up frame shares the same flat stroke at a given calibration.
+        let hardware_id = (!frame.synthetic_warmup).then_some(frame.hardware_frames);
+        if cache.as_ref().is_none_or(|r| r.hardware_id != hardware_id || r.calibration != cal) {
             let mut segments = cache.take().map(|r| r.segments).unwrap_or_default();
-            trace_segments(plot, &frame.samples, Projection::display(&cal), &mut segments);
-            *cache = Some(TraceRecord { hardware_id: frame.hardware_frames, calibration: cal, segments });
+            if self.preview_kind != 0 { preview_segments(plot, frame, &cal, &mut segments); }
+            else { trace_segments(plot, &frame.samples, Projection::display(&cal), &mut segments); }
+            *cache = Some(TraceRecord { hardware_id, calibration: cal, segments });
         }
         self.draw_rect.end_many_instances(cx);
         cx.push_clip_rect(plot);
@@ -233,6 +255,17 @@ impl DsoPlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_strokes_retain_both_peaks_in_at_most_128_points() {
+        let f = test_waveform(1);
+        let rect = rectangle(0.0, 0.0, 160.0, 32.0);
+        let mut segments = Vec::new();
+        preview_segments(rect, &f, &PlotCalibration::new(rect, 1.0, &f, false), &mut segments);
+        assert!(segments.len() < 128);
+        assert!(segments.iter().any(|s| s.b.y == 23.0));
+        assert!(segments.iter().any(|s| s.b.y == 7.0));
+    }
 
     #[test]
     fn raw_dots_are_original_samples_with_no_intermediate_voltages() {

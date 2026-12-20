@@ -316,18 +316,23 @@ mod render_mode_tests {
     }
 
     #[test]
-    fn settings_fade_releases_its_compositor_at_both_endpoints() {
+    fn settings_keeps_its_texture_until_the_closing_fade_finishes() {
         let mut sheet = SettingsMotion::default();
         let start = Instant::now();
         assert!(!sheet.advance(false, start) && sheet.started.is_none());
+        assert!(!sheet.caches_controls());
         sheet.advance(true, start);
         assert!(sheet.started.is_some());
+        assert!(sheet.caches_controls());
         sheet.advance(true, start + Duration::from_millis(120));
         assert!(sheet.started.is_none() && sheet.amount == 1.);
+        assert!(sheet.caches_controls());
         sheet.advance(false, start + Duration::from_millis(121));
         assert!(sheet.started.is_some());
+        assert!(sheet.caches_controls());
         sheet.advance(false, start + Duration::from_millis(250));
         assert!(sheet.started.is_none() && sheet.amount == 0.);
+        assert!(!sheet.caches_controls());
     }
 
     #[test]

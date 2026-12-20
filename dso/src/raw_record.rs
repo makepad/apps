@@ -360,7 +360,7 @@ impl Instrument {
             let session = self.capture.as_ref().and_then(crate::capture::Capture::session_started);
             if !self.raw.test.start(session) { return false; }
             let ch = self.raw.test.rule.as_ref().unwrap().base().channel;
-            self.raw.test.observe(self.snapshot.as_ref().and_then(|s| s.frames[ch.index()].as_deref()),session);
+            self.raw.test.observe(self.snapshot.as_ref().and_then(|s| s.acquired_frames()[ch.index()].as_deref()),session);
         } else { self.raw.test.running = false; }
         self.dirty = true;
         true

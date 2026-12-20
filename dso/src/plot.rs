@@ -1,6 +1,7 @@
 //! Calibrated 10 × 8 graticule. One batched column retains the extrema of
 //! every ADC sample landing in that physical pixel. Sparse records interpolate
 //! their adjacent samples, without extending the trace beyond the acquisition.
+use crate::WaveformRecord;
 use crate::{capture::{Channel, Coupling, Frame, TriggerSource, TriggerStatus, TriggerSweep}, seconds, volts, ChannelLayout, Instrument, Preset, RenderMode, CHANNELS};
 use makepad_widgets::{event::{DigitId, ScrollEvent, ScrollPhase}, *};
 use std::{sync::Arc, time::Instant};
@@ -497,7 +498,12 @@ script_mod! {
         pixel: fn() { return self.image.sample(self.pos) }
     }
 
-    mod.widgets.DsoPreviewLayer = set_type_default() do #(DsoPreviewLayer::register_widget(vm)){}
+    mod.widgets.DsoPreviewLayer = set_type_default() do #(DsoPreviewLayer::register_widget(vm)){
+        draw_image +: {
+            image: texture_2d(float)
+            pixel: fn() { return self.image.sample(self.pos) * self.color.a }
+        }
+    }
     let PanelRibbon = {
         knot: fn() -> vec3 {
             let signed_bin = self.geom.pos.x
@@ -741,7 +747,7 @@ pub struct DsoPlot {
 
 #[cfg(test)]
 pub(crate) fn test_waveform(id: u64) -> Frame {
-    let mut f = Frame { timing_cache: Default::default(), phase_raw: None, timed_samples: None, sequence: 9, channel: Channel::Ch2, channel_enabled: [true; 4],
+    let mut f = Frame { timing_cache: Default::default(), synthetic_warmup: false, phase_raw: None, timed_samples: None, sequence: 9, channel: Channel::Ch2, channel_enabled: [true; 4],
         samples: vec![0.; 401], dc_volts: 0., mean_volts: 0., rms_volts: 0., min_volts: -2., max_volts: 2.,
         clipped: false, x_increment: 0.0001, adc_sample_rate_hz: 10_000., x_origin: -0.020,
         volts_per_div: 1.0, offset_volts: 0.25, seconds_per_div: 0.004, delay_seconds: 0.003,
@@ -938,7 +944,7 @@ struct WaterfallHistory {
     atlas: Texture,
     origin: Instant,
     stopped_at: Option<Instant>,
-    hardware_id: Option<u64>,
+    record: Option<WaveformRecord>,
     stamps: Vec<f32>,
     next: usize,
     len: usize,
@@ -946,11 +952,11 @@ struct WaterfallHistory {
 
 impl WaterfallHistory {
     fn new(cx: &mut Cx, calibration: PlotCalibration, detail: HistoryDetail, desktop: bool, preview: bool, origin: Instant) -> Self {
-        let (capacity, stored_bins) = if preview { (10, 64) }
+        let (capacity, stored_bins) = if preview { (preview_plot::HISTORY_ROWS, 64) }
             else if desktop { (DESKTOP_HISTORY_ROWS, 1024) } else { (DEVICE_HISTORY_ROWS, 256) };
         let stored_rows = vec![-1.0; stored_bins * capacity * 4];
         let atlas = history_atlas(cx, detail, &stored_rows, capacity);
-        Self { panel: None, calibration, detail, stored_rows, atlas, origin, stopped_at: None, hardware_id: None,
+        Self { panel: None, calibration, detail, stored_rows, atlas, origin, stopped_at: None, record: None,
             stamps: vec![0.0; capacity], next: 0, len: 0 }
     }
 
@@ -967,16 +973,25 @@ impl WaterfallHistory {
     }
 
     fn observe(&mut self, cx: &mut Cx, frame: &Frame) {
-        let fresh = self.hardware_id != Some(frame.hardware_frames);
+        let fresh = self.record != Some(frame.waveform_record());
         if frame.running { self.stopped_at = None; }
         else if fresh || self.stopped_at.is_none() { self.stopped_at = Some(Instant::now()); }
         if !fresh { return; }
-        self.hardware_id = Some(frame.hardware_frames);
+        self.record = Some(frame.waveform_record());
+        let stamp = frame.received_at.saturating_duration_since(self.origin).as_secs_f32();
+        // A surface strip needs two edges, even on the first display frame.
+        if self.len == 0 && frame.synthetic_warmup {
+            self.push(cx, frame, stamp - crate::capture::WARMUP_INTERVAL.as_secs_f32());
+        }
+        self.push(cx, frame, stamp);
+    }
+
+    fn push(&mut self, cx: &mut Cx, frame: &Frame, stamp: f32) {
         let slot = self.next;
         if let Some(panel) = &mut self.panel { panel.invalidate(slot); }
         self.next = (self.next + 1) % self.stamps.len();
         self.len = (self.len + 1).min(self.stamps.len());
-        self.stamps[slot] = frame.received_at.saturating_duration_since(self.origin).as_secs_f32();
+        self.stamps[slot] = stamp;
         let stored_stride = self.stored_rows.len() / self.stamps.len();
         let row = &mut self.stored_rows[slot * stored_stride..(slot + 1) * stored_stride];
         reduce_history(frame, self.calibration.seconds_per_div, row);
@@ -1042,7 +1057,7 @@ impl DsoPlot {
         let active_channels = frame.channel_enabled.iter().filter(|&&on| on).count().max(1);
         let detail = if preview { HistoryDetail::Bins64 } else { HistoryDetail::select(calibration.columns, self.history_bins, desktop, active_channels) };
         if self.waterfall_history[i].as_ref().is_none_or(|h| h.calibration != calibration
-            || h.hardware_id.is_some_and(|id| frame.hardware_frames < id))
+            || h.record.is_some_and(|id| frame.waveform_record() < id))
         {
             self.waterfall_history[i] = Some(WaterfallHistory::new(cx, calibration, detail, desktop, preview, frame.received_at));
         }
@@ -1051,7 +1066,7 @@ impl DsoPlot {
         history.observe(cx, frame);
         if history.len > 1 {
             self.draw_rect.end_many_instances(cx);
-            let panel = !desktop && surface && !preview;
+            let panel = !desktop && surface;
             if panel && history.panel.is_none() {
                 history.panel = Some(PanelSurface::new(cx, history.stamps.len(), detail as usize));
             }
@@ -1109,22 +1124,13 @@ impl DsoPlot {
 
 }
 
-fn is_synthetic_warmup(frame: &Frame) -> bool {
-    frame.timed_samples.is_none()
-        && frame.hardware_frames == 0
-        && !frame.dc_volts.is_finite()
-        && !frame.min_volts.is_finite()
-        && !frame.max_volts.is_finite()
-}
-
-fn uses_live_trace(mode: RenderMode, frame: &Frame, overlay: bool) -> bool {
-    is_synthetic_warmup(frame)
-        || mode == RenderMode::Trace
+fn uses_live_trace(mode: RenderMode, overlay: bool) -> bool {
+    mode == RenderMode::Trace
         || overlay && matches!(mode, RenderMode::Waterfall | RenderMode::Surface)
 }
 
 fn readout_dc_or_status(frame: &Frame, status: &str) -> String {
-    if is_synthetic_warmup(frame) && !status.is_empty() {
+    if frame.synthetic_warmup && !status.is_empty() {
         return status.split_whitespace().collect::<Vec<_>>().join(" ");
     }
     match frame.coupling {
@@ -1143,8 +1149,8 @@ fn plot_status_for_frames(frames: &[Option<Arc<Frame>>; 4], history_record: Opti
         } else {
             state_status.to_owned()
         }
-    } else if history_record.is_none() && frames.iter().flatten().any(|f| is_synthetic_warmup(f)) {
-        state_status.to_owned()
+    } else if history_record.is_none() && frames.iter().flatten().any(|f| f.synthetic_warmup) {
+        crate::capture::WARMUP_STATUS.to_owned()
     } else {
         String::new()
     }
@@ -1229,7 +1235,7 @@ impl DsoPlot {
             x += width + 15.0;
         }
         self.draw_readout.color = normal;
-        let fallback_y = if !drew_status && is_synthetic_warmup(f) && !no_data.is_empty() && plot.size.y >= 42.0 {
+        let fallback_y = if !drew_status && f.synthetic_warmup && !no_data.is_empty() && plot.size.y >= 42.0 {
             let max_w = (plot.size.x - 20.0).max(24.0);
             let mut status = no_data.split_whitespace().collect::<Vec<_>>().join(" ");
             let max_chars = (max_w / 8.0).max(6.0) as usize;
@@ -1682,7 +1688,6 @@ impl DsoPlot {
         // Draw independent histories before the full-resolution live front edges.
         for i in (0..4).filter(|&i| group & (1 << i) != 0) {
             if let Some(f) = data.frames[i].as_deref() {
-                if is_synthetic_warmup(f) { continue; }
                 if matches!(mode, RenderMode::Waterfall | RenderMode::Surface) {
                     self.draw_history(cx, plot, f, pixel, data.depth, mode == RenderMode::Surface, overlay);
                 } else if mode == RenderMode::Phosphor || sampled_trace {
@@ -1694,7 +1699,7 @@ impl DsoPlot {
         for i in (0..4).filter(|&i| i != primary).chain(std::iter::once(primary)).filter(|&i| group & (1 << i) != 0) {
             let Some(f) = data.frames[i].as_deref() else { continue; };
             let ink = self.waveform_colors(CHANNELS[i]).0;
-            if uses_live_trace(mode, f, overlay) {
+            if uses_live_trace(mode, overlay) {
                 self.live_trace(cx, plot, f, pixel, ink);
             } else if mode == RenderMode::Phosphor || sampled_trace {
                 self.draw_front(cx, plot, f, pixel, ink, fronts[i]);
@@ -1752,7 +1757,7 @@ impl DsoPlot {
         if !data.overlays_visible {
             let has_real_frame = (0..4).any(|i| {
                 group & (1 << i) != 0
-                    && data.frames[i].as_deref().is_some_and(|f| !is_synthetic_warmup(f))
+                    && data.frames[i].as_deref().is_some_and(|f| !f.synthetic_warmup)
             });
             if !has_real_frame {
                 self.empty_notice(cx, plot, at_origin, if data.status.is_empty() { "Waiting for waveform" } else { &data.status });
@@ -1762,7 +1767,7 @@ impl DsoPlot {
         let label = label(primary);
         let missing = if frame.is_none() && data.status.is_empty() { format!("{label} awaiting waveform") } else { data.status.clone() };
         self.annotations(cx, plot, mode, frame, &missing, &label, at_origin);
-        if (self.appearance.color_grade || self.appearance.sample_dots) && matches!(mode, RenderMode::Trace | RenderMode::Phosphor) && frame.is_some() {
+        if (self.appearance.color_grade || self.appearance.sample_dots) && matches!(mode, RenderMode::Trace | RenderMode::Phosphor) && frame.is_some_and(|f| !f.synthetic_warmup) {
             self.grade_legend(cx, plot, primary);
         }
         if member_count > 1 {
@@ -1814,7 +1819,8 @@ impl Widget for DsoPlot {
         if self.raw_inspection { self.draw_raw_record(cx, rect); return DrawStep::done(); }
         if self.preview_kind != 0 {
             let (lo, hi) = cx.turtle_ancestor_clip();
-            self.preview_slot = Some((rect, Rect { pos: lo, size: hi-lo }));
+            let slot = (rect, Rect { pos: lo, size: hi-lo });
+            self.preview.moved |= self.preview_slot.replace(slot) != Some(slot);
             if !self.detached_preview { self.draw_preview(cx, rect); }
             return DrawStep::done();
         }
@@ -1851,7 +1857,7 @@ impl Widget for DsoPlot {
                 if group & (1 << i) != 0 { visible[i] = (current, preview); }
             }
         }
-        let frames = state.display_frames();
+        let frames = if self.history_record.is_some() { state.display_frames() } else { state.plot_frames() };
         self.panes=panes;
         let now = Instant::now();
         let trends = std::array::from_fn(|i| {
@@ -2090,8 +2096,76 @@ mod pane_tests {
     }
 
     #[test]
+    fn histories_advance_from_the_first_zero_line_through_the_first_hardware_record() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut plot = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            super::script_mod(vm);
+            DsoPlot::script_new_with_default(vm)
+        });
+        plot.appearance.persistence = crate::persistence::Persistence::Infinite;
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        let rect = rectangle(0., 0., 160., 80.);
+        pass.set_size(&mut cx, rect.size);
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(&mut cx, &event);
+        let mut cx = Cx2d::new(&mut draw);
+        cx.begin_pass(&pass, Some(1.0));
+        list.begin_always(&mut cx);
+        cx.begin_root_turtle(rect.size, Layout::flow_down());
+        let origin = Instant::now();
+        let mut data = PlotReadings {
+            meters: Default::default(), meter_driver: None, meter_functions: [None; 4],
+            phase_inputs: [[Channel::Ch1, Channel::Ch2]; 4], frames: Default::default(),
+            spectra: Default::default(), trends: Default::default(), active: 1, multiple: false,
+            overlays_visible: false, cursor: None, depth: 1., status: String::new(), trigger: None,
+        };
+        for mode in [RenderMode::Surface, RenderMode::Waterfall, RenderMode::Phosphor] {
+            plot.clear_channel(1);
+            let mut previous = None;
+            for sequence in 1..=4 {
+                let mut frame = test_waveform(u64::from(sequence >= 3));
+                frame.sequence = sequence;
+                frame.synthetic_warmup = sequence < 3;
+                frame.timed_samples = (!frame.synthetic_warmup).then_some(true);
+                frame.running = true;
+                frame.offset_volts = 0.;
+                frame.samples.fill(if frame.synthetic_warmup { 0. } else { 1. });
+                frame.received_at = origin + crate::capture::WARMUP_INTERVAL * (sequence - 1) as u32;
+                let view = crate::WaveformView::of(&frame, mode);
+                assert_eq!(previous.as_ref() == Some(&view), sequence == 4);
+                previous = Some(view);
+                data.frames[1] = Some(Arc::new(frame));
+                plot.draw_rect.begin_many_instances(&mut cx);
+                plot.waves(&mut cx, rect, 1., 2, 1, mode, &data);
+                plot.draw_rect.end_many_instances(&mut cx);
+                assert!(plot.live_records[1].is_some());
+                let records = sequence.min(3);
+                if mode == RenderMode::Phosphor {
+                    let elapsed = crate::capture::WARMUP_INTERVAL * (records - 1) as u32;
+                    assert_eq!(plot.draw_phosphor.clock.z, 1. + elapsed.as_secs_f32());
+                } else {
+                    let history = plot.waterfall_history[1].as_ref().unwrap();
+                    assert_eq!(history.len, 1 + records as usize);
+                    assert!(history.stamps[history.slot(0)] > history.stamps[history.slot(1)]);
+                    let stride = history.stored_rows.len() / history.stamps.len();
+                    let y = |age| history.stored_rows[history.slot(age) * stride + 1];
+                    assert_eq!(y(0), if sequence < 3 { 0.5 } else { 0.375 });
+                    assert_eq!(y(1), 0.5);
+                    if mode == RenderMode::Surface && !cfg!(target_os = "macos") { assert!(history.panel.is_some()); }
+                }
+            }
+        }
+        cx.end_pass_sized_turtle();
+        list.end(&mut cx);
+        cx.end_pass(&pass);
+    }
+
+    #[test]
     fn synthetic_warmup_frame_draws_flat_trace_and_displays_status_without_nan() {
         let mut warmup = test_waveform(0);
+        warmup.synthetic_warmup = true;
         warmup.timed_samples = None;
         warmup.samples = vec![0.0; 1000];
         warmup.dc_volts = f64::NAN;
@@ -2105,10 +2179,15 @@ mod pane_tests {
         let frames = [Some(Arc::new(warmup)), None, None, None];
         let warmup = frames[0].as_deref().unwrap();
         assert_eq!(plot_status_for_frames(&frames, None, "Initializing FPGA..."), "Initializing FPGA...");
+        assert_eq!(plot_status_for_frames(&frames, None, "MakepadOS Direct FPGA"), "Initializing FPGA...");
         assert_eq!(readout_dc_or_status(warmup, "Initializing FPGA..."), "Initializing FPGA...");
         assert_eq!(readout_dc_or_status(warmup, ""), "DC —");
-        assert!(uses_live_trace(RenderMode::Phosphor, warmup, false));
-        assert!(uses_live_trace(RenderMode::Waterfall, warmup, false));
+        assert!(uses_live_trace(RenderMode::Trace, false));
+        assert!(!uses_live_trace(RenderMode::Phosphor, false));
+        for mode in [RenderMode::Waterfall, RenderMode::Surface] {
+            assert!(!uses_live_trace(mode, false));
+            assert!(uses_live_trace(mode, true));
+        }
 
         let rect = rectangle(0.0, 0.0, 500.0, 200.0);
         let cal = PlotCalibration::new(rect, 1.0, warmup, false);
@@ -2119,12 +2198,14 @@ mod pane_tests {
         });
         assert!(cols > 0);
 
-        // Real AC frames (even at hardware_frames == 0) have finite extrema and keep real coupling readout.
+        // Even a zero-counter AC frame without valid readings is a real acquisition.
         let mut ac_real = test_waveform(0);
         ac_real.coupling = Coupling::AC;
         ac_real.dc_volts = f64::NAN;
         ac_real.timed_samples = None;
-        assert!(!is_synthetic_warmup(&ac_real));
+        ac_real.min_volts = f64::NAN;
+        ac_real.max_volts = f64::NAN;
+        assert!(!ac_real.synthetic_warmup);
         assert_eq!(readout_dc_or_status(&ac_real, "Initializing FPGA..."), "AC coupled");
 
         let mut real = test_waveform(1);

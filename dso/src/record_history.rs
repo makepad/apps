@@ -32,7 +32,7 @@ impl RecordHistory {
             *self = Self { session, ..Default::default() };
             return;
         };
-        let Some(first) = s.frames.iter().flatten().next() else { return; };
+        let Some(first) = s.acquired_frames().iter().flatten().next() else { return; };
         if session.is_some_and(|start| first.received_at < start) { return; }
         if !s.frames.iter().zip(mask).all(|(f, enabled)| match f {
             Some(f) => enabled && !f.samples.is_empty() && f.hardware_frames == first.hardware_frames,
@@ -106,7 +106,7 @@ mod tests {
 
     fn sample(id: u64) -> Snapshot {
         let mask = [true, true, false, false];
-        let frame = |channel| Arc::new(Frame { timing_cache: Default::default(), phase_raw: None, timed_samples: None, sequence: id, hardware_frames:id, channel, channel_enabled:mask,
+        let frame = |channel| Arc::new(Frame { timing_cache: Default::default(), synthetic_warmup: false, phase_raw: None, timed_samples: None, sequence: id, hardware_frames:id, channel, channel_enabled:mask,
             samples: vec![id as f32;32], dc_volts: 1., mean_volts: 1., rms_volts: 1., min_volts: 1., max_volts: 1.,
             clipped:false, x_increment:0.001, adc_sample_rate_hz:1000., x_origin:0.,
             volts_per_div:1., offset_volts:0., seconds_per_div:0.01, delay_seconds:0., coupling:Coupling::DC,

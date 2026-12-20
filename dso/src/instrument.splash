@@ -15,31 +15,39 @@ let glass_lens = fn(uv: vec2, size: vec2, radius: float, active: float, hover: f
     let corner = max(q, vec2(0.0))
     let corner_len = length(corner)
     let sd = corner_len + min(max(q.x, q.y), 0.0) - r
-    let normal = sign(p) * corner / max(corner_len, 0.001)
     let inside = max(0.0, -sd)
-    let bevel = 1.0 - smoothstep(0.0, mix(6.8, 4.2, down), inside)
-    let lit = max(0.0, dot(normal, vec2(-0.46, -0.88)))
-    let far = max(0.0, dot(normal, vec2(0.33, 0.94)))
-    let across = 2.0 * uv.x - 1.0
-    let sky = 1.0 - smoothstep(0.03, 0.43, uv.y + 0.19 * across * across)
-    let rim = 1.0 - smoothstep(0.12, 1.55, inside)
-    let caustic = far * (1.0 - smoothstep(0.25, 2.25, abs(inside - 2.7)))
-    let edge = rim * (0.16 + 0.61 * lit + 0.20 * active)
-    let base = mix(glass.rgb * 0.64, glass.rgb * 0.65 + accent.rgb * 0.29, active)
-    let rainbow = mix(mix(vec3(0.53, 0.89, 0.98), vec3(0.80, 0.65, 1.0), smoothstep(0.0, 0.54, uv.x)),
-        vec3(1.0, 0.65, 0.78), smoothstep(0.45, 1.0, uv.x))
-    let violet = mix(vec3(0.165, 0.106, 0.23), rainbow * 0.52, 0.12 + 0.63 * active)
-    let body = mix(base, violet, accent.a)
-    let highlight = mix(mix(accent.rgb, vec3(1.0), 0.58), rainbow, accent.a)
-    let crown = (sky * 0.17 + bevel * lit * 0.20) * (1.0 - 0.58 * down)
-    let reflected = mix(body * (1.0 + 0.16 * hover - 0.32 * down), highlight, crown)
-    let shine = mix(reflected, mix(highlight, vec3(1.0), 0.45), edge)
-    let tint = mix(shine, mix(accent.rgb, highlight, 0.30 + 0.45 * active),
-        caustic * (0.28 + 0.47 * active) * (1.0 - 0.35 * down))
-    let center = mix(0.78 + 0.09 * active, 0.055 + 0.53 * smoothstep(0.60, 0.84, uv.y), clear_center)
-    let alpha = mix(center, 0.96, max(bevel * 0.87, rim)) * (1.0 - smoothstep(-0.48, 0.48, sd))
-    let shadow = 0.34 * far * (1.0 - smoothstep(0.0, 1.5, sd)) * (1.0 - alpha)
-    return vec4(tint * alpha, alpha + shadow)
+    let signal = vec3h(f16(accent.x), f16(accent.y), f16(accent.z))
+    let lens = vec3h(f16(glass.x), f16(glass.y), f16(glass.z))
+    let base = mix(lens * 0.64h, lens * 0.65h + signal * 0.29h, f16(active))
+    let rainbow = mix(mix(vec3h(0.53h, 0.89h, 0.98h), vec3h(0.80h, 0.65h, 1.0h), f16(smoothstep(0.0, 0.54, uv.x))),
+        vec3h(1.0h, 0.65h, 0.78h), f16(smoothstep(0.45, 1.0, uv.x)))
+    let violet = mix(vec3h(0.165h, 0.106h, 0.23h), rainbow * 0.52h, f16(0.12 + 0.63 * active))
+    let body = mix(base, violet, f16(accent.a)) * f16(1.0 + 0.16 * hover - 0.32 * down)
+    let highlight = mix(mix(signal, vec3h(1.0h), 0.58h), rainbow, f16(accent.a))
+    let across = 2.0h * f16(uv.x) - 1.0h
+    let sky = 1.0h - smoothstep(0.03h, 0.43h, f16(uv.y) + 0.19h * across * across)
+    let center = mix(0.78h + 0.09h * f16(active), 0.055h + 0.53h * smoothstep(0.60h, 0.84h, f16(uv.y)), f16(clear_center))
+    let gloss = 1.0h - 0.58h * f16(down)
+    if inside > 7.0 {
+        let color = mix(body, highlight, sky * 0.17h * gloss) * center
+        return vec4(f32(color.x), f32(color.y), f32(color.z), f32(center))
+    }
+    let n = sign(p) * corner / max(corner_len, 0.001)
+    let normal = vec2h(f16(n.x), f16(n.y))
+    let bevel = 1.0h - smoothstep(0.0h, mix(6.8h, 4.2h, f16(down)), f16(inside))
+    let lit = max(0.0h, dot(normal, vec2h(-0.46h, -0.88h)))
+    let far = max(0.0h, dot(normal, vec2h(0.33h, 0.94h)))
+    let rim = 1.0h - smoothstep(0.12h, 1.55h, f16(inside))
+    let caustic = far * (1.0h - smoothstep(0.25h, 2.25h, abs(f16(inside) - 2.7h)))
+    let crown = (sky * 0.17h + bevel * lit * 0.20h) * gloss
+    let edge = rim * (0.16h + 0.61h * lit + 0.20h * f16(active))
+    let shine = mix(mix(body, highlight, crown), mix(highlight, vec3h(1.0h), 0.45h), edge)
+    let tint = mix(shine, mix(signal, highlight, f16(0.30 + 0.45 * active)),
+        caustic * (0.28h + 0.47h * f16(active)) * (1.0h - 0.35h * f16(down)))
+    let alpha = f32(mix(center, 0.96h, max(bevel * 0.87h, rim))) * (1.0 - smoothstep(-0.48, 0.48, sd))
+    let shadow = 0.34 * f32(far) * (1.0 - smoothstep(0.0, 1.5, sd)) * (1.0 - alpha)
+    let color = tint * f16(alpha)
+    return vec4(f32(color.x), f32(color.y), f32(color.z), alpha + shadow)
 }
 let Key = ButtonFlat{
     width: Fit height: 44 margin: 0 padding: Inset{left: 14 right: 14}

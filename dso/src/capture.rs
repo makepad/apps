@@ -30,6 +30,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub(crate) const WARMUP_INTERVAL: Duration = Duration::from_millis(16);
+pub(crate) const WARMUP_STATUS: &str = "Initializing FPGA...";
 const TIMEOUT: Duration = Duration::from_secs(3);
 // The service limits a complete SCPI reply to 64 MiB, including its header.
 const RESPONSE_LIMIT: usize = 64 << 20;
@@ -737,7 +739,9 @@ pub struct Frame {
     /// True for time-aligned screen samples, false for independent min/max pairs.
     /// None means the acquisition source did not certify the representation.
     pub timed_samples: Option<bool>,
-    /// Monotonic count of successful waveform transfers in this client.
+    /// A display-only baseline while waiting for the first FPGA acquisition.
+    pub synthetic_warmup: bool,
+    /// Monotonic count of published waveforms, including warm-up frames.
     pub sequence: u64,
     pub channel: Channel,
     pub channel_enabled: [bool; 4],
@@ -811,6 +815,18 @@ pub struct Snapshot {
     pub channel_enabled: Option<[bool; 4]>,
 }
 
+impl Snapshot {
+    /// All enabled channels in a publication come from the same source.
+    pub(crate) fn acquired_frames(&self) -> &[Option<Arc<Frame>>; 4] {
+        static EMPTY: [Option<Arc<Frame>>; 4] = [None, None, None, None];
+        if self.frames.iter().flatten().any(|f| f.synthetic_warmup) {
+            &EMPTY
+        } else {
+            &self.frames
+        }
+    }
+}
+
 struct Mailbox {
     latest: Arc<Snapshot>,
     online: bool,
@@ -855,7 +871,7 @@ impl Shared {
         let frames = frames.map(|entry| entry.map(Arc::new));
         let frame = active_channel.and_then(|ch| frames[ch.index()].clone());
         for (slot, frame) in self.spectra.iter().zip(&frames) {
-            if let Some(f) = frame {
+            if let Some(f) = frame.as_ref().filter(|f| !f.synthetic_warmup) {
                 slot.get_or_init(Default::default).offer(Arc::clone(f));
             } else if let Some(worker) = slot.get() {
                 worker.clear();
@@ -1546,7 +1562,7 @@ fn read_acquisition(
         let trace = decode(&cal, payload)?;
         let dc_volts = if dc.abs() < 9e37 && matches!(coupling, Coupling::DC | Coupling::DC50) { dc } else { f64::NAN };
         frames[i] = Some(Frame {
-            timing_cache: Default::default(), phase_raw: None, timed_samples, sequence, channel, channel_enabled: enabled, samples: trace.samples, dc_volts,
+            timing_cache: Default::default(), synthetic_warmup: false, phase_raw: None, timed_samples, sequence, channel, channel_enabled: enabled, samples: trace.samples, dc_volts,
             mean_volts: trace.mean, rms_volts: trace.rms, min_volts: trace.min, max_volts: trace.max,
             clipped: trace.clipped, x_increment: cal.time_step, x_origin: cal.first_time, adc_sample_rate_hz,
             volts_per_div, offset_volts, seconds_per_div, delay_seconds, coupling, trigger_status,

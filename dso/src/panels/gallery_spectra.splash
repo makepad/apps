@@ -1,0 +1,9 @@
+use mod.prelude.widgets.*
+use mod.widgets.*
+use mod.dso.tiles.*
+
+mod.dso.panels.gallery_spectra = GalleryRow{
+    Tile{PreviewBox{preview_surface := DsoPreview{width: Fill height: Fill preview_kind: 4}} mode_surface := PresetKey{text: "Surface"}}
+    Tile{PreviewBox{preview_spectrum := DsoPreview{width: Fill height: Fill preview_kind: 5}} mode_spectrum := PresetKey{text: "Spectrum"}}
+    Tile{PreviewBox{preview_scroll := DsoPreview{width: Fill height: Fill preview_kind: 6}} mode_spectrum_scroll := PresetKey{text: "Spectrogram"}}
+}

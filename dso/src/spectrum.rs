@@ -439,7 +439,7 @@ mod tests {
 
     fn frame(samples: Vec<f32>, hardware_frames: u64) -> Frame {
         Frame {
-            timing_cache: Default::default(), phase_raw: None, timed_samples: None,
+            timing_cache: Default::default(), synthetic_warmup: false, phase_raw: None, timed_samples: None,
             sequence: hardware_frames, channel: Channel::Ch1, channel_enabled: [true, false, false, false],
             samples, dc_volts: 0.0, mean_volts: 0.0, rms_volts: 0.0, min_volts: 0.0, max_volts: 0.0,
             clipped: false, x_increment: 1.0 / 4096.0, adc_sample_rate_hz: 1e9, x_origin: -0.125,

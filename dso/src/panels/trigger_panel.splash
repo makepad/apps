@@ -1,0 +1,82 @@
+use mod.prelude.widgets.*
+use mod.widgets.*
+use mod.dso.instrument_styles.*
+use mod.dso.panel_styles.*
+
+mod.dso.panels.trigger_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 5
+    Row{height: 44 spacing: 12
+        trigger_page_back := Key{visible: false text: "‹  Trigger"}
+        trigger_page_title := SectionTitle{width: Fill text: "Trigger"}
+        trig_state := Caption{text: "NO READBACK"}
+    }
+    trigger_links := Choices{spacing: 6
+        family_open := SettingsLink{text: "Trigger family" height: 44}
+        qualifiers_open := SettingsLink{visible: false text: "Conditions" height: 44}
+        path_open := SettingsLink{text: "Signal path" height: 44}
+    }
+    path_controls := Section{visible: false spacing: 4
+        path_status := Ink{text: ""}
+        path_couplings := Choices{path_dc := Choice{text: "DC"} path_ac := Choice{text: "AC"} path_lfr := Choice{text: "LF reject"} path_hfr := Choice{text: "HF reject"}}
+        path_noise := Choice{text: "Noise rejection    —"}
+        ControlGroup{StatName{text: "Holdoff"} path_holdoff := Value{text: "—"}
+            path_off := Key{height: 44 text: "Off"} path_less := StepKey{text: "−"} path_more := StepKey{text: "+"}}
+    }
+    family_main := Section{spacing: 4
+    family_grid := Section{visible: false
+        Choices{family_edge := Choice{text: "Edge"} family_pulse := Choice{text: "Pulse width"} family_runt := Choice{text: "Runt"} family_timeout := Choice{text: "Timeout"}}
+        Choices{family_slope := Choice{text: "Slope"} family_window := Choice{text: "Window"} family_video := Choice{text: "Video"} family_nth := Choice{text: "Nth edge"}}
+        Choices{family_pattern := Choice{text: "Pattern"} family_duration := Choice{text: "Duration"} family_delay := Choice{text: "Delay"} family_setup_hold := Choice{text: "Setup/hold"}}
+    }
+    trigger_conditions := Section{visible: false spacing: 4
+    secondary_open := Choice{visible: false text: "Second input"}
+    secondary_editor := Section{visible: false spacing: 3
+        Choices{secondary_source := Choice{text: "Source"} secondary_slope := Choice{text: "Edge"}}
+        ControlGroup{StatName{text: "Threshold"} secondary_level := Value{text: "—"} secondary_less := StepKey{text: "−"} secondary_more := StepKey{text: "+"}}
+    }
+    setup_times := Section{visible: false spacing: 3
+        ControlGroup{StatName{text: "Setup"} setup_t := Value{text: "—"} setup_less := StepKey{text: "−"} setup_more := StepKey{text: "+"}}
+        ControlGroup{StatName{text: "Hold"} hold_t := Value{text: "—"} hold_less := StepKey{text: "−"} hold_more := StepKey{text: "+"}}
+    }
+    pattern_editor := Section{visible: false spacing: 3
+        Choices{pat_ch1 := Choice{text: "CH1"} pat_ch2 := Choice{text: "CH2"} pat_ch3 := Choice{text: "CH3"} pat_ch4 := Choice{text: "CH4"}}
+        pat_bit := Choice{text: "Logic state"}
+        ControlGroup{StatName{text: "Threshold"} pat_level := Value{text: "—"} pat_less := StepKey{text: "−"} pat_more := StepKey{text: "+"}}
+    }
+    window_choices := Choices{visible: false window_qualifier := Choice{text: "Window"} window_rails := Choice{text: "Voltage thresholds   ›"}}
+    nth_qualifier := Section{visible: false spacing: 3
+        ControlGroup{StatName{text: "Edge number"} nth_count := Value{text: "—"} nth_less := StepKey{text: "−"} nth_more := StepKey{text: "+"}}
+        ControlGroup{StatName{text: "Idle before counting"} nth_idle := Value{text: "—"} nth_idle_less := StepKey{text: "−"} nth_idle_more := StepKey{text: "+"}}
+    }
+    video_qualifier := Section{visible: false spacing: 3
+        Choices{video_standard := Choice{text: "Standard"} video_sync := Choice{text: "Sync"}}
+        video_line_row := ControlGroup{StatName{text: "Line"} video_line := Value{text: "—"} video_less := StepKey{text: "−"} video_more := StepKey{text: "+"}}
+    }
+    family_condition_row := Choices{visible: false family_polarity := Choice{text: "Positive pulse"} family_condition := Choice{text: "Shorter than"}}
+    family_time_row := ControlGroup{visible: false StatName{text: "Time"} family_time := Value{text: "—"}
+        family_time_less := StepKey{text: "−"} family_time_more := StepKey{text: "+"}}
+    family_upper_row := ControlGroup{visible: false StatName{text: "Upper time"} family_upper := Value{text: "—"}
+        family_upper_less := StepKey{text: "−"} family_upper_more := StepKey{text: "+"}}
+    family_thresholds := Section{visible: false
+        ControlGroup{StatName{text: "Lower threshold"} family_low := Value{text: "—"} family_low_less := StepKey{text: "−"} family_low_more := StepKey{text: "+"}}
+        ControlGroup{StatName{text: "Upper threshold"} family_high := Value{text: "—"} family_high_less := StepKey{text: "−"} family_high_more := StepKey{text: "+"}}
+    }
+    }
+    trigger_sweep_page := Section{spacing: 4
+    Choices{align: Align{y: 0.5} Caption{width: 84 text: "Sweep"}
+        trig_free := Choice{text: "Free run"} trig_auto := Choice{text: "Auto"}
+        trig_normal := Choice{text: "Normal"} trig_single := Choice{text: "Single"}
+    }
+    trig_source_choices := Choices{align: Align{y: 0.5} trig_source_label := Caption{width: 84 text: "Source"}
+        trig_ch1 := Choice{text: "CH1"} trig_ch2 := Choice{text: "CH2"}
+        trig_ch3 := Choice{text: "CH3"} trig_ch4 := Choice{text: "CH4"}
+    }
+    trig_slope_choices := Choices{align: Align{y: 0.5} trig_slope_label := Caption{width: 84 text: "Edge slope"}
+        trig_rise := Choice{text: "Rising"} trig_fall := Choice{text: "Falling"}
+        trig_either := Choice{text: "Either"}
+    }
+    trig_base_level := ControlGroup{trig_level_caption := Caption{text: "LEVEL"} trig_level := Value{width: Fill text: "— V"}
+        trigger_mid := Key{text: "50%"} trig_lower := StepKey{text: "−"} trig_higher := StepKey{text: "+"}}
+    Choices{trig_arm := Choice{text: "Arm single"} trig_force := Choice{text: "Force"}}
+    }
+    }
+}

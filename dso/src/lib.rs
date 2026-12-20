@@ -332,7 +332,9 @@ pub struct App {
     #[rust] next: NextFrame,
     #[rust] display_service_timer: Timer,
     #[rust] panel_has_scanout: bool,
-    #[rust] panels_loaded: bool,
+    #[rust] custom_layout: bool,
+    #[rust] panel_prewarm: panels::PanelPrewarmStep,
+    #[rust] last_panel_frame: Option<f64>,
     #[rust] has_controls_drawer: bool,
     #[rust] has_settings_modal: bool,
     #[rust] has_channel_tabs: bool,
@@ -388,7 +390,6 @@ pub struct App {
 #[derive(Default)]
 struct SettingsMotion {
     open: bool,
-    caching_controls: bool,
     amount: f64,
     from: f64,
     started: Option<Instant>,
@@ -397,6 +398,10 @@ struct SettingsMotion {
 }
 
 impl SettingsMotion {
+    fn caches_controls(&self) -> bool {
+        self.open || self.amount > 0.0
+    }
+
     fn advance(&mut self, open: bool, now: Instant) -> bool {
         if self.open != open {
             self.open = open;
@@ -413,7 +418,7 @@ impl SettingsMotion {
     }
 }
 
-/// Drop the temporary controls texture when the sheet fade finishes.
+/// Release the cached controls once the closing fade has finished.
 fn discard_settings_cache(cx: &mut Cx, view: &mut View) {
     if let Some((pass, _)) = view.texture_cache_ids() {
         cx.passes[pass].paint_dirty = false;
@@ -422,10 +427,26 @@ fn discard_settings_cache(cx: &mut Cx, view: &mut View) {
     }
 }
 
+// The first hardware counter always follows a synthetic sequence in the plot
+// histories, even if the counter starts below the last warm-up sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum WaveformRecord {
+    Sequence(u64),
+    Hardware(u64),
+    Spectrum,
+}
+
+impl Frame {
+    fn waveform_record(&self) -> WaveformRecord {
+        if self.synthetic_warmup { WaveformRecord::Sequence(self.sequence) }
+        else { WaveformRecord::Hardware(self.hardware_frames) }
+    }
+}
+
 #[derive(PartialEq)]
 struct WaveformView {
     phase: (Option<bool>, Option<(usize, f64, f64)>),
-    record: u64,
+    record: WaveformRecord,
     channel: Channel,
     coupling: Coupling,
     scales: [f64; 6],
@@ -439,10 +460,10 @@ impl WaveformView {
         Self {
             phase: (frame.timed_samples, frame.phase_raw.as_ref().map(|r| (r.samples.len(),r.x_origin,r.x_increment))),
             record: match mode {
-                RenderMode::Trace => frame.sequence,
+                RenderMode::Trace => WaveformRecord::Sequence(frame.sequence),
                 // The FFT's result ID drives its redraw after the worker finishes.
-                mode if mode.is_spectrum() => 0,
-                _ => frame.hardware_frames,
+                mode if mode.is_spectrum() => WaveformRecord::Spectrum,
+                _ => frame.waveform_record(),
             },
             channel: frame.channel,
             coupling: frame.coupling,
@@ -627,6 +648,7 @@ fn step_125(value: f64, up: bool) -> f64 {
 }
 
 mod app_display;
+mod panels;
 mod app_actions;
 
 impl AppMain for App {
@@ -650,7 +672,7 @@ impl AppMain for App {
             self.sync_display_lease(cx);
             if self.display_service_timer.is_event(event).is_some() {
                 self.service_held_display(cx);
-                control::handle_event(cx, self);
+                control::handle_event(cx);
                 return;
             }
             if self.display_service_timer.is_empty() { self.swap_layout(cx); }
@@ -737,9 +759,11 @@ impl AppMain for App {
             }
             }
             if self.display_service_timer.is_empty() {
-                if self.next.is_event(event).is_some() {
+                if let Some(frame) = self.next.is_event(event) {
+                    let tick_start = Instant::now();
                     self.next = cx.new_next_frame();
                     self.tick(cx, false);
+                    self.prewarm_settings(cx, frame.frame, frame.time, tick_start);
                 } else if cx.get_global::<Instrument>().dirty {
                     self.tick(cx, true);
                 }
@@ -756,10 +780,10 @@ impl AppMain for App {
         }
         self.match_event(cx, event);
         // Settings and plot double-taps can open a menu between ticks.
-        if !self.panels_loaded && matches!(event, Event::Actions(_)) {
+        if matches!(event, Event::Actions(_)) && cx.get_global::<Instrument>().dirty {
             self.load_visible_panels(cx);
         }
         self.ui.handle_event(cx, event, &mut Scope::empty());
-        control::handle_event(cx, self);
+        control::handle_event(cx);
     }
 }

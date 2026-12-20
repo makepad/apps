@@ -1,0 +1,94 @@
+use mod.prelude.widgets.*
+use mod.widgets.*
+use mod.dso.instrument_styles.*
+use mod.dso.panel_styles.*
+
+// The outlined tile identifies the editor independently of its input switch.
+let ChannelUnit = SolidView{width: Fill height: 52 flow: Right
+    draw_bg +: {
+        signal: instance(#x98ddcc) selected: instance(0.0) theme_glass: instance(#x253a36)
+        pixel: fn(){
+            let size = self.rect_size
+            let p = self.pos * size
+            let sdf = Sdf2d.viewport(p)
+            let ink = mix(vec3(0.48, 0.56, 0.58), self.signal.rgb, self.selected)
+            let body = mix(self.theme_glass.rgb * 0.74, self.signal.rgb * 0.25, self.selected)
+            let crown = 0.09 * (1.0 - smoothstep(0.0, 0.55, self.pos.y))
+            sdf.box(1.1, 1.1, size.x - 2.2, size.y - 2.2, 6.0)
+            sdf.fill_keep(vec4(mix(body, ink, crown), 0.95))
+            sdf.stroke(vec4(ink, 0.81 + 0.19 * self.selected), 1.2 + 0.8 * self.selected)
+            sdf.box(10.0, size.y - 5.0, max(2.0, size.x - 20.0), 2.0, 0.5)
+            sdf.fill(vec4(self.signal.rgb, self.selected))
+            return sdf.result
+        }
+    }
+}
+let TabPair = View{width: Fill height: 52 flow: Right spacing: 5}
+let InputTab = Choice{
+    height: Fill padding: 0
+    draw_text.text_style: theme.font_bold{font_size: 15}
+    draw_bg +: {
+        pixel: fn(){
+            let size = self.rect_size
+            let sdf = Sdf2d.viewport(self.pos * size)
+            sdf.box(3.5, 4.0, size.x - 7.0, size.y - 8.0, 4.0)
+            sdf.fill_keep(vec4(1.0, 1.0, 1.0, 0.055 * self.hover + 0.10 * self.down))
+            sdf.stroke(vec4(1.0, 1.0, 1.0, 0.72 * self.focus), 1.0)
+            return sdf.result
+        }
+    }
+}
+let CloseKey = Choice{
+    width: 44 text: "Close settings"
+    draw_text +: {color: #x00000000 color_hover: #x00000000 color_down: #x00000000 color_focus: #x00000000}
+    draw_bg +: {pixel: fn(){
+        let size = self.rect_size
+        let sdf = Sdf2d.viewport(self.pos * size)
+        let face = glass_lens(self.pos, size, 22.0, 0.0, self.hover, self.down, 0.0, self.theme_glass, self.theme_accent)
+        let mid = size * 0.5 + vec2(0.0, self.down * 0.7)
+        sdf.move_to(mid.x - 6.0, mid.y - 6.0)
+        sdf.line_to(mid.x + 6.0, mid.y + 6.0)
+        sdf.stroke(#xe7f4ef, 2.0)
+        sdf.move_to(mid.x + 6.0, mid.y - 6.0)
+        sdf.line_to(mid.x - 6.0, mid.y + 6.0)
+        sdf.stroke(#xe7f4ef, 2.0)
+        return sdf.result + face * (1.0 - sdf.result.a)
+    }}
+}
+
+mod.dso.panels.settings_tabs = View{width: Fill height: Fit flow: Right spacing: 8
+    channel_tabs := View{width: Fill height: Fit flow: Right spacing: 5
+        TabPair{
+            channel_tile1 := ChannelUnit{draw_bg.signal: #xe4eb7d
+                tab_ch1 := InputTab{text: "CH1" a11y_name: "Edit channel 1" draw_text.color: #xe4eb7d}
+                enable_ch1 := InputSwitch{text: "Channel 1 input switch" draw_bg.signal: #xe4eb7d}
+            }
+            channel_tile2 := ChannelUnit{draw_bg.signal: #x65dcff
+                tab_ch2 := InputTab{text: "CH2" a11y_name: "Edit channel 2" draw_text.color: #x65dcff}
+                enable_ch2 := InputSwitch{text: "Channel 2 input switch" draw_bg.signal: #x65dcff}
+            }
+        }
+        TabPair{
+            channel_tile3 := ChannelUnit{draw_bg.signal: #xff83bd
+                tab_ch3 := InputTab{text: "CH3" a11y_name: "Edit channel 3" draw_text.color: #xff83bd}
+                enable_ch3 := InputSwitch{text: "Channel 3 input switch" draw_bg.signal: #xff83bd}
+            }
+            channel_tile4 := ChannelUnit{draw_bg.signal: #x83bbff
+                tab_ch4 := InputTab{text: "CH4" a11y_name: "Edit channel 4" draw_text.color: #x83bbff}
+                enable_ch4 := InputSwitch{text: "Channel 4 input switch" draw_bg.signal: #x83bbff}
+            }
+        }
+    }
+    global_tabs := View{width: 306 height: 52 flow: Right spacing: 5 align: Align{y: 0.5}
+        logic_tile := ChannelUnit{width: 112
+            tab_logic := InputTab{text: "LA" a11y_name: "Edit logic analyzer" draw_text.color: #x98ddcc}
+            enable_logic := InputSwitch{text: "Logic analyzer input switch"}
+        }
+        global_tab_spacer := View{visible: false width: Fill height: 1}
+        global_actions := View{width: 184 height: 44 flow: Right spacing: 4
+            trigger_tab := Choice{text: "Trigger"}
+            system_tab := Choice{text: "System"}
+            settings_close := CloseKey{}
+        }
+    }
+}

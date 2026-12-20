@@ -8307,8 +8307,7 @@ pub fn spline_segment_insert_at(
                     ]
                 }
             };
-            let mut prev_pt = eval(0.0);
-            let mut prev_sc = screen_on(state, rect, pane, s.plane, prev_pt, s.z);
+            let mut prev_sc = screen_on(state, rect, pane, s.plane, eval(0.0), s.z);
             for k in 1..=steps {
                 let t1 = k as f64 / steps as f64;
                 let cur_pt = eval(t1);
@@ -8340,7 +8339,6 @@ pub fn spline_segment_insert_at(
                         ));
                     }
                 }
-                prev_pt = cur_pt;
                 prev_sc = cur_sc;
             }
         }

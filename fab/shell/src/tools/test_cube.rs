@@ -89,7 +89,7 @@ fn normal(turn: [f64; 3], axis: usize, sign: f64) -> [f64; 3] {
     crate::model::state::turn_matrix(turn).map(|row| sign * row[axis])
 }
 
-fn face_dragged(center: [f64; 3], mut size: [f64; 3], turn: [f64; 3], axis: usize, sign: f64, along: f64) -> ([f64; 3], [f64; 3]) {
+pub fn face_dragged(center: [f64; 3], mut size: [f64; 3], turn: [f64; 3], axis: usize, sign: f64, along: f64) -> ([f64; 3], [f64; 3]) {
     let side = (size[axis] + along).max(1.0);
     let delta = side - size[axis];
     size[axis] = side;
@@ -424,6 +424,31 @@ impl Widget for FabTestCube {
                 if fe.cancelled || !changed {
                     state.ui.test_drag = None;
                 } else {
+                    let op = match d.handle {
+                        Handle::MoveX | Handle::MoveY | Handle::MoveZ | Handle::MoveFree => {
+                            let axis_focus = match d.handle {
+                                Handle::MoveY => 1,
+                                Handle::MoveZ => 2,
+                                _ => 0,
+                            };
+                            super::post_op::TestCubeOp::Move {
+                                delta: [p.center[0] - d.start.center[0], p.center[1] - d.start.center[1], p.center[2] - d.start.center[2]],
+                                axis_focus,
+                            }
+                        }
+                        Handle::Turn => super::post_op::TestCubeOp::RotateZ { deg: p.turn[2] - d.start.turn[2] },
+                        Handle::Size(axis, sign) => super::post_op::TestCubeOp::FaceResize { axis, sign, size_mm: p.size[axis] },
+                    };
+                    super::post_op::stage_gesture(super::post_op::GestureHint::TestCube {
+                        name: p.name.clone(),
+                        start_center: d.start.center,
+                        start_size: d.start.size,
+                        start_turn: d.start.turn,
+                        pose: p.pose,
+                        op,
+                        anchor_mm: p.center,
+                        pane: self.pane,
+                    });
                     state.ui.test_drag = Some(p.clone());
                     cx.action(TestPrintAction::Place { name: p.name, center: p.center, size: p.size, turn: p.turn, pose: p.pose });
                 }

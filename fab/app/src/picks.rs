@@ -14,7 +14,7 @@
 //! once, on the click's answer.
 
 use super::*;
-use fab::tools::picks::{OtherList, OtherRow, PickAction, PickView, Under};
+use fab::tools::picks::{OtherList, OtherRow, PickAction, PickSurface, PickView, Under};
 use makepad_model::json::{self, Value};
 
 /// A draft that lost selectors, shown and marked: the next pick names the first again.
@@ -75,9 +75,23 @@ fn step_hit(part: &PlatePart, on: &str, hit: fab::model::RayHit, dir: [f64; 3], 
     Some(fab_ai::picks::ViewHit { object: part.object.clone(), on: on.into(), at, normal: normal.map(|x| x / norm), dir, depth, pixel: (pixel[0] + depth * pixel[1]) * length(dir) })
 }
 
+fn pick_surface(s: &Arc<fab_ai::picks::FaceSurface>) -> Arc<PickSurface> {
+    Arc::new(PickSurface { positions: s.positions.clone(), indices: s.indices.clone() })
+}
+
 /// A pick as the view draws it.
 fn view(p: &fab_ai::picks::Pick) -> PickView {
-    PickView { id: p.id.clone(), kind: p.kind.name().to_string(), label: p.label.clone(), object: p.object.clone(), at: p.at, bounds: p.bounds, outline: Arc::new(p.outline.clone()), tint: p.tint.clone() }
+    PickView {
+        id: p.id.clone(),
+        kind: p.kind.name().to_string(),
+        label: p.label.clone(),
+        object: p.object.clone(),
+        at: p.at,
+        bounds: p.bounds,
+        outline: Arc::new(p.outline.clone()),
+        surface: p.surface.as_ref().map(pick_surface),
+        tint: p.tint.clone(),
+    }
 }
 
 /// The chat's chips: one per pick, its detail what the model is told.
@@ -142,7 +156,7 @@ impl App {
         }
     }
 
-    fn view_request(&self, scene: fab::tools::picks::SceneHit, from: [f64; 3], dir: [f64; 3], pixel: [f64; 2], kind: &str, gesture: fab_ai::picks::Gesture) -> Option<fab_ai::picks::ViewPick> {
+    fn view_request(&self, scene: fab::tools::picks::SceneHit, from: [f64; 3], dir: [f64; 3], pixel: [f64; 2], kind: &str, gesture: fab_ai::picks::Gesture, edge_loop: bool) -> Option<fab_ai::picks::ViewPick> {
         use fab_ai::picks::{Gesture, ViewPick};
         if scene.revision != self.state.scene_revision || self.step_view.leaving == Some(scene.revision) { return None; }
         if let Some(on) = &self.step_view.target {
@@ -150,10 +164,13 @@ impl App {
             if steps.shown != steps.marker || steps.busy.is_some() || steps.installed != Some(scene.revision) || self.previewing { return None; }
             let part = self.state.plate.parts.iter().find(|p| Some(&p.object) == steps.part.as_ref())?;
             let hit = scene.hit.and_then(|hit| step_hit(part, on, hit, dir, pixel));
-            return Some(ViewPick::Point { hit, kind: kind.into(), gesture });
+            return Some(ViewPick::Point { hit, kind: kind.into(), gesture, edge_loop });
         }
         let mut args = ray(from, dir, pixel);
         args.push(("kind", json::s(kind)));
+        if edge_loop {
+            args.push(("loop", Value::Bool(true)));
+        }
         args.push(match gesture {
             Gesture::Click { add } => ("add", Value::Bool(add)),
             Gesture::Along => ("along", Value::Bool(true)),
@@ -163,13 +180,29 @@ impl App {
     }
 
     pub(super) fn pick_action(&mut self, cx: &mut Cx, action: &PickAction) {
-        let filter = self.state.picks.filter.name();
+        let filter = self.state.picks.filter.worker_name();
         match action {
-            PickAction::At { scene, from, dir, pixel, add, body } => {
-                let request = self.view_request(*scene, *from, *dir, *pixel, if *body { "body" } else { filter }, fab_ai::picks::Gesture::Click { add: *add });
+            PickAction::At { scene, from, dir, pixel, add, body, edge_loop } => {
+                let request = self.view_request(*scene, *from, *dir, *pixel, if *body { "body" } else { filter }, fab_ai::picks::Gesture::Click { add: *add }, *edge_loop && !*body);
                 if let (Some(host), Some(req)) = (&mut self.host, request) {
                     self.pick_calls.push(host.view_pick(req));
                 }
+            }
+            PickAction::SequentialEnter { scene, from, dir, pixel, edge_loop } => {
+                self.state.picks.sequential = true;
+                self.state.picks.filter = fab::tools::picks::PickFilter::ANY;
+                if self.state.params.focus.is_some() {
+                    self.state.params.focus = None;
+                }
+                if self.state.ui.gizmo != GizmoMode::Shape {
+                    fab::ui::stage::apply(&mut self.state, &StageAction::Gizmo(GizmoMode::Shape));
+                }
+                let request = self.view_request(*scene, *from, *dir, *pixel, "any", fab_ai::picks::Gesture::Click { add: false }, *edge_loop);
+                if let (Some(host), Some(req)) = (&mut self.host, request) {
+                    self.pick_calls.push(host.view_pick(req));
+                }
+                fab::ui::redraw(cx, &[ids!(tool_overlay), ids!(viewport)]);
+                cx.redraw_all();
             }
             PickAction::Hover(None) => {
                 self.pick_hover_stale = true;
@@ -183,7 +216,7 @@ impl App {
                 self.send_pick_hover();
             }
             PickAction::Other { scene, from, dir, pixel, at, add } => {
-                let request = self.view_request(*scene, *from, *dir, *pixel, filter, fab_ai::picks::Gesture::Along);
+                let request = self.view_request(*scene, *from, *dir, *pixel, filter, fab_ai::picks::Gesture::Along, false);
                 if let (Some(host), Some(req)) = (&mut self.host, request) {
                     self.pick_other = Some((host.view_pick(req), *at, *add));
                     self.state.picks.under = None;
@@ -199,10 +232,99 @@ impl App {
                 fab::ui::redraw(cx, &[ids!(tool_overlay)]);
             }
             PickAction::Filter(kind) => {
-                self.state.picks.filter = *kind;
+                let next = fab::tools::picks::PickFilter::from_kind(*kind);
+                self.apply_pick_filter(cx, next);
+            }
+            PickAction::ToggleFilter(kind) => {
+                let next = self.state.picks.filter.toggle_kind(*kind);
+                self.apply_pick_filter(cx, next);
+            }
+            PickAction::Clear => {
+                self.round_end(cx);
+                self.state.picks.sequential = false;
+                self.state.picks.under = None;
+                self.state.picks.other = None;
+                self.state.picks.menu = None;
+                if let Some(host) = &mut self.host {
+                    self.pick_calls.push(host.view_pick(fab_ai::picks::ViewPick::Select(json::obj(vec![("clear", Value::Bool(true))]))));
+                }
+                fab::ui::redraw(cx, &[ids!(tool_overlay), ids!(viewport)]);
                 cx.redraw_all();
             }
         }
+    }
+
+    fn apply_pick_filter(&mut self, cx: &mut Cx, next: fab::tools::picks::PickFilter) {
+        use fab_ai::picks::Kind;
+        self.state.picks.sequential = false;
+        let changed = self.state.picks.filter != next;
+        if changed {
+            self.state.picks.filter = next;
+            self.pick_hover_stale = true;
+            self.pick_hover_next = None;
+            self.state.picks.under = None;
+            // Prune active picks that are incompatible with the newly chosen selection filter
+            // (preserving compatible ones when combining or narrowing modes via Shift-click).
+            let compatible = |p: &fab_ai::picks::Pick| match p.kind {
+                Kind::Vertex => next.has_vertex(),
+                Kind::Edge | Kind::Chain | Kind::Crease | Kind::Edges => next.has_edge(),
+                Kind::Face | Kind::Edit | Kind::Feature => next.has_face(),
+                Kind::Body => next.has_body(),
+                Kind::Spot => next.is_any_preset(),
+            };
+            let removed: Vec<String> = self
+                .picks
+                .iter()
+                .filter(|p| !compatible(p))
+                .map(|p| p.id.clone())
+                .collect();
+            if !removed.is_empty() {
+                if removed.len() == self.picks.len() {
+                    self.round_end(cx);
+                    self.picks = Default::default();
+                    self.state.picks.list = Default::default();
+                    self.state.picks.rev = self.state.picks.rev.wrapping_add(1);
+                    if let Some(host) = &mut self.host {
+                        self.pick_calls.push(host.view_pick(fab_ai::picks::ViewPick::Select(json::obj(vec![("clear", Value::Bool(true))]))));
+                    }
+                } else {
+                    let kept: Vec<_> = self.picks.iter().filter(|p| compatible(p)).cloned().collect();
+                    let kept_views: Vec<_> = self
+                        .state
+                        .picks
+                        .list
+                        .iter()
+                        .filter(|v| !removed.iter().any(|id| id == &v.id))
+                        .cloned()
+                        .collect();
+                    self.picks = std::sync::Arc::new(kept);
+                    self.state.picks.list = std::sync::Arc::new(kept_views);
+                    self.state.picks.rev = self.state.picks.rev.wrapping_add(1);
+                    if let Some(host) = &mut self.host {
+                        let ids = Value::Arr(removed.into_iter().map(Value::Str).collect());
+                        self.pick_calls.push(host.view_pick(fab_ai::picks::ViewPick::Select(json::obj(vec![("remove", ids)]))));
+                    }
+                    if self.round.as_ref().is_some_and(round::RoundCmd::is_passive)
+                        && self.edge_bevel_picks_ready().is_none()
+                    {
+                        self.round_end(cx);
+                    }
+                }
+            } else if !next.has_edge()
+                && !next.has_vertex()
+                && self.round.as_ref().is_some_and(round::RoundCmd::is_passive)
+            {
+                self.round_end(cx);
+            }
+        }
+        if !next.is_any_preset() && self.state.params.focus.is_some() {
+            self.state.params.focus = None;
+        }
+        if next.has_edge() || next.has_vertex() {
+            self.edge_bevel_auto_start(cx);
+        }
+        fab::ui::redraw(cx, &[ids!(tool_overlay), ids!(viewport), ids!(shape_handles)]);
+        cx.redraw_all();
     }
 
     /// The newest hover ray to the worker, unless one is out already (its answer sends the next).
@@ -211,7 +333,12 @@ impl App {
             return;
         }
         let Some(hover) = self.pick_hover_next.take() else { return };
-        let req = self.view_request(hover.scene, hover.from, hover.dir, hover.pixel, self.state.picks.filter.name(), fab_ai::picks::Gesture::Hover);
+        let filter = if fab::tools::picks::active(&self.state) {
+            self.state.picks.filter.worker_name()
+        } else {
+            "any"
+        };
+        let req = self.view_request(hover.scene, hover.from, hover.dir, hover.pixel, filter, fab_ai::picks::Gesture::Hover, hover.edge_loop);
         if let (Some(host), Some(req)) = (&mut self.host, req) {
             self.pick_hover_stale = false;
             self.pick_hover = Some((host.view_pick(req), hover));
@@ -223,8 +350,12 @@ impl App {
         let parsed = || makepad_script::syntax::parse_value(&done.text).ok();
         if self.pick_hover.is_some_and(|h| h.0 == done.id) {
             let (_, hover) = self.pick_hover.take().unwrap();
-            // still in Edit shape mode and still hovering: what a click would take
-            let under = parsed().filter(|_| done.ok && !self.pick_hover_stale && hover.scene.revision == self.state.scene_revision && fab::tools::picks::active(&self.state)).and_then(|v| {
+            // Still in Edit shape mode or hovering an already-selected model in sequential Select mode.
+            let hover_ok = done.ok
+                && !self.pick_hover_stale
+                && hover.scene.revision == self.state.scene_revision
+                && fab::tools::picks::hover_active(&self.state);
+            let under = parsed().filter(|_| hover_ok).and_then(|v| {
                 let pick = &v.field("hover")?.value;
                 let point = |p: &makepad_script::syntax::Node| -> Option<[f64; 3]> {
                     let xs = p.items()?;
@@ -234,15 +365,30 @@ impl App {
                     lines.iter().filter_map(|l| l.items().map(|ps| ps.iter().filter_map(point).collect::<Vec<_>>())).collect::<Vec<_>>()
                 });
                 let object = words(pick, "object")?;
+                // Outside explicit Edit shape mode (sequential preview or sequential sub-element mode),
+                // only display sub-element hover feedback on a currently selected model.
+                if !fab::tools::picks::active(&self.state) || self.state.picks.sequential {
+                    let on_selected = self.state.plate.parts.iter().any(|p| {
+                        p.object == object && p.element.is_some_and(|e| self.state.scene_state.selection.contains(e))
+                    });
+                    if !on_selected {
+                        return None;
+                    }
+                }
                 let outline = outline.map(|lines| (object.clone(), lines));
+                let kind_word = words(pick, "kind")?;
+                let surface = matches!(kind_word.as_str(), "face" | "feature")
+                    .then(|| done.hover_surface.as_ref().map(pick_surface))
+                    .flatten();
                 // a part drawn from its field: the features to tint, a crease's tick
                 let tint = v.field("tint").and_then(|f| f.value.items()).map(|rows| rows.iter().filter_map(|r| Some((r.items()?.first()?.number()? as u32, r.items()?.get(1)?.number()? as f32))).collect()).unwrap_or_default();
                 let tick = v.field("tick").and_then(|f| f.value.items()).and_then(|t| Some((point(t.first()?)?, point(t.get(1)?)?)));
-                Some(Under { at: hover.at, words: format!("{} {}", words(pick, "kind")?, words(pick, "label")?), view: hover.view, outline, object, tint, tick })
+                let vertex_point = v.field("vertex_at").and_then(|f| point(&f.value));
+                Some(Under { at: hover.at, words: format!("{kind_word} {}", words(pick, "label")?), view: hover.view, outline, surface, object, tint, tick, point: vertex_point })
             });
             if under.is_some() || self.state.picks.under.is_some() {
-                // the view draws its tint and outline: it records again only when they change
-                let shown = |u: &Option<Under>| u.as_ref().map(|u| (u.object.clone(), u.tint.clone(), u.outline.clone()));
+                // the view draws its tint, face surface and outline: it records again only when they change
+                let shown = |u: &Option<Under>| u.as_ref().map(|u| (u.object.clone(), u.words.clone(), u.tint.clone(), u.outline.clone(), u.surface.clone()));
                 let view = shown(&under) != shown(&self.state.picks.under);
                 self.state.picks.under = under;
                 if view {
@@ -270,7 +416,11 @@ impl App {
             fab::ui::redraw(cx, &[ids!(tool_overlay)]);
         }
         let mut clicked = false;
-        if let Some(at) = self.pick_calls.iter().position(|&c| c == done.id) {
+        let mut cap_selected = false;
+        if self.cap_select_pick_id == Some(done.id) {
+            self.cap_select_pick_id = None;
+            cap_selected = done.ok && !done.status.picks.1.is_empty();
+        } else if let Some(at) = self.pick_calls.iter().position(|&c| c == done.id) {
             self.pick_calls.remove(at);
             clicked = done.ok;
             // a pick refused says why where the tools say things
@@ -279,6 +429,14 @@ impl App {
             fab::ui::redraw(cx, &[ids!(tool_overlay)]);
         }
         let (rev, picks) = &done.status.picks;
+        if clicked && picks.is_empty() {
+            if let Some(r) = &mut self.round {
+                if r.is_passive() && !r.is_committing() {
+                    r.release_without_picks();
+                }
+            }
+            self.round_picks(cx);
+        }
         if *rev != self.state.picks.rev {
             self.state.picks.rev = *rev;
             if self.state.picks.lit.as_ref().is_some_and(|id| !picks.iter().any(|p| &p.id == id)) {
@@ -288,13 +446,24 @@ impl App {
             self.filter_view_picks();
             self.round_picks(cx);
             self.chat.refresh();
-            fab::ui::redraw(cx, &[ids!(tool_overlay), ids!(viewport)]);
+            fab::ui::redraw(cx, &[ids!(tool_overlay), ids!(viewport), ids!(ai_prompt)]);
             // a click on a draft that lost a selector names it again
             if clicked {
                 if let Some(pick) = picks.last().cloned() {
                     self.repick(cx, &pick);
                 }
             }
+        }
+        if cap_selected {
+            self.state.picks.sequential = true;
+            if !self.state.picks.filter.has_face() {
+                self.state.picks.filter = fab::tools::picks::PickFilter::ANY;
+            }
+            self.state.params.focus = None;
+            if self.state.ui.gizmo != GizmoMode::Shape {
+                fab::ui::stage::apply(&mut self.state, &StageAction::Gizmo(GizmoMode::Shape));
+            }
+            fab::ui::redraw(cx, &[ids!(tool_overlay), ids!(part_gizmo), ids!(viewport), ids!(tab_viewport)]);
         }
         // An armed Modify tool (Fillet, Chamfer, Hole, Shell, Pull) launches its live 3D drag
         // handle immediately as soon as the user clicks a compatible edge or face.
@@ -375,7 +544,11 @@ impl App {
             return false;
         }
         let Some(lost) = self.repick.as_ref().and_then(|r| r.lost.first()) else { return false };
-        self.state.picks.filter = if lost.kind == "face" { fab::tools::picks::PickKind::Face } else { fab::tools::picks::PickKind::Edge };
+        self.state.picks.filter = match lost.kind {
+            "face" => fab::tools::picks::PickFilter::FACE_ONLY,
+            "vertex" => fab::tools::picks::PickFilter::VERTEX_ONLY,
+            _ => fab::tools::picks::PickFilter::EDGE_ONLY,
+        };
         cx.action(ShellAction::SetTool(Tool::Select));
         cx.action(StageAction::Gizmo(GizmoMode::Shape));
         cx.redraw_all();
@@ -397,10 +570,16 @@ impl App {
         let fits = match pick.kind {
             Kind::Edge | Kind::Chain => lost.kind == "edge",
             Kind::Face => lost.kind == "face",
+            Kind::Vertex => lost.kind == "vertex",
             _ => false,
         };
         if !fits {
-            return say(cx, format!("{}: pick an {} (the strip's {})", lost.hint, lost.kind, if lost.kind == "edge" { "Edge" } else { "Face" }));
+            let filter_label = match lost.kind {
+                "edge" => "Edge",
+                "vertex" => "Vertex",
+                _ => "Face",
+            };
+            return say(cx, format!("{}: pick a {} (the strip's {filter_label})", lost.hint, lost.kind));
         }
         let Some(selector) = pick.selector.clone() else {
             return say(cx, format!("{}: this {} has no name a script can write; pick another", lost.hint, lost.kind));

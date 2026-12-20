@@ -60,22 +60,30 @@ keymap! {
     Top => ("Numpad 7", "Top", "Navigation", Viewport),
     Bottom => ("Ctrl+Numpad 7", "Bottom", "Navigation", Viewport),
     Isometric => ("Numpad 9", "Isometric", "Navigation", Viewport),
-    Ortho => ("Numpad 5 / 5", "Orthographic / Perspective", "Navigation", Viewport),
+    Ortho => ("Numpad 5", "Orthographic / Perspective", "Navigation", Viewport),
     OrbitStep => ("Numpad 2 / Numpad 4 / Numpad 6 / Numpad 8", "Orbit 15°", "Navigation", Viewport),
     FrameAll => ("Home", "Frame all", "Navigation", Viewport),
     FrameSelected => (".", "Frame selected", "Navigation", Viewport),
-    OrbitSelection => ("O", "Orbit Around Selection", "Navigation", Viewport),
+    OrbitSelection => ("Shift+O", "Orbit Around Selection", "Navigation", Viewport),
     ViewPie => ("Q", "View pie: the views around the pointer (release Q on one, or click it)", "Navigation", Viewport),
     Select => ("W", "Select", "Design / Monitor", Global),
     Move => ("G", "Move on the plate", "Design / Monitor", Global),
     Rotate => ("R", "Turn about Z", "Design / Monitor (outside Sculpt)", Global),
     Scale => ("S", "Scale", "Design / Monitor", Global),
     Shape => ("E", "Edit shape: drag the part's handles", "Design / Monitor", Global),
-    Paint => ("B", "Paint", "Design / Monitor", Global),
+    PickVertex => ("1", "Select vertices", "Design / Monitor", Global),
+    PickEdge => ("2", "Select edges", "Design / Monitor", Global),
+    PickFace => ("3", "Select faces / features", "Design / Monitor", Global),
+    PickBody => ("4", "Select bodies / objects", "Design / Monitor", Global),
+    PickAny => ("5", "Select any (vertex, edge, face, or feature)", "Design / Monitor", Global),
+    FaceInset => ("I", "Inset selected face (draw curve on surface)", "Design / Monitor", Global),
+    Bool => ("B", "Boolean (cycle Add, Subtract, Intersect; or Cut with selected line)", "Design / Monitor", Global),
+    Paint => ("Shift+B", "Paint", "Design / Monitor", Global),
     Cut => ("Cmd/Ctrl+X", "Cut", "Parts list / viewport (Design / Monitor)", ContextFocus),
     Copy => ("Cmd/Ctrl+C", "Copy", "Parts list / viewport (Design / Monitor)", ContextFocus),
     Paste => ("Cmd/Ctrl+V", "Paste", "Parts list / viewport (Design / Monitor)", ContextFocus),
-    DuplicateLinked => ("Cmd/Ctrl+D", "Duplicate (linked)", "Parts list / viewport (Design / Monitor)", ContextFocus),
+    SelectAll => ("Cmd/Ctrl+A", "Select all objects", "Parts list / viewport (Design / Monitor)", ContextFocus),
+    DuplicateLinked => ("Cmd/Ctrl+D / Shift+D", "Duplicate (linked)", "Parts list / viewport (Design / Monitor)", ContextFocus),
     DuplicateCopy => ("Cmd/Ctrl+Shift+D", "Duplicate as copy", "Parts list / viewport (Design / Monitor)", ContextFocus),
     Hide => ("H", "Hide selected", "Design / Monitor", Global),
     Isolate => ("Shift+H", "Isolate selected", "Design / Monitor", Global),
@@ -86,10 +94,28 @@ keymap! {
     Section => ("C", "Clip: a cross-section through the parts", "Design / Monitor (outside Sculpt)", Global),
     SectionBox => ("Shift+C", "Section box", "Design / Monitor", Global),
     SectionClear => ("Alt+C", "Clear section", "Design / Monitor", Global),
-    SliceView => ("L", "Slice render mode on / off", "Design / Monitor (outside Sculpt)", Global),
+    SliceView => ("Shift+L", "Slice render mode on / off", "Design / Monitor (outside Sculpt)", Global),
     Delete => ("Delete / Backspace", "Delete the selected measurement or parts", "Parts list / viewport", ContextFocus),
     Rename => ("F2", "Rename a part, script node or measurement", "Parts list", ContextFocus),
     RenameClick => ("Double-click", "Rename a part, script node or measurement", "Parts list", Global),
+    SketchSpline => ("Ctrl+P", "Draw spline", "Drawing", Global),
+    SketchPolyline => ("Ctrl+L", "Draw line / polyline (press again to cycle Polyline / Spline)", "Drawing", Global),
+    SketchArc => ("Ctrl+A", "Draw arc (press again to cycle 3-Point / Center / Tangent)", "Drawing", Global),
+    SketchRect => ("Ctrl+Q", "Draw rectangle (press again to cycle Corner / Center / 3-Point)", "Drawing", Global),
+    SketchCircle => ("Ctrl+O", "Draw circle (press again to cycle Center / 2-Point / 3-Point / Tangent)", "Drawing", Global),
+    SketchPolygon => ("Ctrl+G", "Draw polygon (press again to cycle Inscribed / Circumscribed / Edge)", "Drawing", Global),
+    SketchSpiral => ("Ctrl+S", "Draw spiral (press again to toggle CCW / CW)", "Drawing", Global),
+    SketchText => ("Ctrl+T", "Place sketch text", "Drawing", Global),
+    OffsetCurve => ("Shift+F", "Offset selected curve(s)", "Drawing", Global),
+    BridgeSplines => ("Shift+J", "Bridge selected open spline(s)", "Drawing", Global),
+    EdgeLoopCut => ("Ctrl+R", "Edge loop cut (Scroll: cuts, MMB / LMB: execute)", "Design / Monitor", Global),
+    CycleCreationMode => ("Space", "Cycle creation mode (Corner / Center / 2-Point / 3-Point)", "Drawing", Global),
+    SplineInsertVertex => ("Ctrl+LMB click", "Insert vertex on a spline segment", "Drawing", Viewport),
+    PrimBox => ("Ctrl+1", "Create Box (press again to cycle Corner / Center / 3-Point)", "3D Primitives", Global),
+    PrimCylinder => ("Ctrl+2", "Create Cylinder (press again to cycle Center / 2-Point / 3-Point)", "3D Primitives", Global),
+    PrimSphere => ("Ctrl+3", "Create Sphere (press again to cycle Center / 2-Point / 3-Point)", "3D Primitives", Global),
+    PrimCone => ("Ctrl+4", "Create Cone (press again to cycle Center / 2-Point / 3-Point)", "3D Primitives", Global),
+    PrimTorus => ("Ctrl+5", "Create Torus (press again to cycle Center / 2-Point / 3-Point)", "3D Primitives", Global),
     SectionFlip => ("F", "Flip the section", "Section tool", Global),
     SectionPlace => ("LMB click", "Face to cut", "Section tool", Viewport),
     SectionOffset => ("Drag handle", "Offset section", "Section tool", Viewport),
@@ -103,7 +129,7 @@ keymap! {
     SettingsHereBox => ("LMB drag", "Print settings here: a box across the model (Sliced: on the shown layer)", "Settings-here tool", Viewport),
     SettingsHereSphere => ("Alt+LMB drag", "Print settings here: a sphere", "Settings-here tool", Viewport),
     Cancel => ("Esc", "Cancel / back to Select", "Tools", Viewport),
-    PaintBrush => ("B", "Paint", "Paint tool", Global),
+    PaintBrush => ("Shift+B", "Paint", "Paint tool", Global),
     PaintErase => ("X", "Erase", "Paint tool", Global),
     PaintFeature => ("F", "Fill feature", "Paint tool", Global),
     PaintPart => ("P", "Fill part", "Paint tool", Global),
@@ -137,6 +163,13 @@ keymap! {
     ForceTorque => ("T", "Torque: click the hole or face it turns (N mm)", "Force tool", Global),
     ForceRemove => ("Delete / Backspace", "Remove the selected load", "Force tool", Global),
     ForceFlip => ("Alt", "The other reading: a hole's wall as a face, a face as a hole", "Force tool", Viewport),
+    Pose => ("J", "Pose (FK/IK): move jointed parts with inverse or forward kinematics", "Design / Product", Global),
+    PoseIk => ("I", "Inverse Kinematics (IK): drag links to pose the whole chain", "Pose tool", Global),
+    PoseFk => ("F", "Forward Kinematics (FK): rotate or slide individual joints", "Pose tool", Global),
+    PoseLock => ("L", "Lock / unlock the selected joint during IK", "Pose tool", Global),
+    PoseReset => ("R", "Reset all joints to their rest pose", "Pose tool", Global),
+    PosePin => ("RMB click", "Pin / unpin a link during IK dragging", "Pose tool", Viewport),
+    PoseDepth => ("Wheel", "Move the IK drag plane nearer or farther while dragging", "Pose tool", Viewport),
     PrintPlay => ("Space", "Play / pause the print", "Slice", Global),
     SupportsDeleteBranch => ("Delete / Backspace", "Take the picked branch out of the supports", "Slice", ContextFocus),
     ShowSupports => ("U", "Show supports", "Slice", Global),
@@ -156,13 +189,12 @@ keymap! {
     ValueSnap => ("Ctrl", "Snap to increment while dragging", "Panels", Global),
     ValueFine => ("Shift", "Fine adjust while dragging", "Panels", Global),
     CodeScrub => ("Alt+LMB drag", "Scrub a number", "Code panel", Global),
-    Code => ("`", "Show or hide the code", "Design", Global),
     Workspaces => ("Cmd/Ctrl+1 … 9", "The caption's first nine workspaces, in its order", "App", Global),
     PrevWorkspace => ("Ctrl+PageUp", "The workspace left of the shown one", "App", Global),
     NextWorkspace => ("Ctrl+PageDown", "The workspace right of the shown one", "App", Global),
     Undo => ("Cmd/Ctrl+Z", "Undo", "App", Global),
     Redo => ("Cmd/Ctrl+Shift+Z", "Redo", "App", Global),
-    New => ("Cmd/Ctrl+N", "New plate", "App", Global),
+    New => ("Cmd/Ctrl+N", "New project", "App", Global),
     Save => ("Cmd/Ctrl+S", "Save the plate", "App", Global),
     SaveAs => ("Cmd/Ctrl+Shift+S", "Save the plate as a new file", "App", Global),
     Export3mf => ("Cmd/Ctrl+E", "Export 3MF", "App", Global),
@@ -707,7 +739,7 @@ mod tests {
 
     #[test]
     fn duplicate_bindings_are_distinct_plate_actions() {
-        assert_eq!(entry(ShortcutId::DuplicateLinked).chord, "Cmd/Ctrl+D");
+        assert_eq!(entry(ShortcutId::DuplicateLinked).chord, "Cmd/Ctrl+D / Shift+D");
         assert_eq!(entry(ShortcutId::DuplicateLinked).action, "Duplicate (linked)");
         assert_eq!(entry(ShortcutId::DuplicateCopy).chord, "Cmd/Ctrl+Shift+D");
         assert_eq!(entry(ShortcutId::DuplicateCopy).action, "Duplicate as copy");
@@ -750,7 +782,7 @@ mod tests {
     fn hints_match_routed_mouse_bindings() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         for tool in [
-            Tool::Select, Tool::Section,
+            Tool::Select, Tool::Section, Tool::Pose,
             Tool::Measure(MeasureKind::Distance), Tool::Measure(MeasureKind::Area),
             Tool::Measure(MeasureKind::Angle), Tool::Measure(MeasureKind::EdgeLength),
             Tool::Measure(MeasureKind::Radius), Tool::Measure(MeasureKind::FaceDistance), Tool::MeasureFit,
@@ -801,5 +833,40 @@ mod tests {
         assert!(keys.iter().any(|k| k.contains("RMB drag")), "{keys:?}");
         assert!(keys.iter().any(|k| *k == "Wheel"), "{keys:?}");
         assert!(!keys.iter().any(|k| k.contains("MMB drag")), "{keys:?}");
+    }
+
+    #[test]
+    fn default_drawing_and_primitive_shortcuts_use_ctrl_and_r_rotates_without_conflicts() {
+        use ShortcutId as Key;
+        assert_eq!(entry(Key::Rotate).chord, "R");
+        assert_eq!(entry(Key::EdgeLoopCut).chord, "Ctrl+R");
+        assert_eq!(entry(Key::SketchPolyline).chord, "Ctrl+L");
+        assert_eq!(entry(Key::SketchSpline).chord, "Ctrl+P");
+        assert_eq!(entry(Key::SketchArc).chord, "Ctrl+A");
+        assert_eq!(entry(Key::SketchRect).chord, "Ctrl+Q");
+        assert_eq!(entry(Key::SketchCircle).chord, "Ctrl+O");
+        assert_eq!(entry(Key::SketchPolygon).chord, "Ctrl+G");
+        assert_eq!(entry(Key::SketchSpiral).chord, "Ctrl+S");
+        assert_eq!(entry(Key::SketchText).chord, "Ctrl+T");
+        assert_eq!(entry(Key::PrimBox).chord, "Ctrl+1");
+        assert_eq!(entry(Key::PrimCylinder).chord, "Ctrl+2");
+        assert_eq!(entry(Key::PrimSphere).chord, "Ctrl+3");
+        assert_eq!(entry(Key::PrimCone).chord, "Ctrl+4");
+        assert_eq!(entry(Key::PrimTorus).chord, "Ctrl+5");
+        assert_eq!(entry(Key::OrbitSelection).chord, "Shift+O");
+        assert_eq!(entry(Key::SliceView).chord, "Shift+L");
+        assert_eq!(entry(Key::Bool).chord, "B");
+        assert_eq!(entry(Key::Paint).chord, "Shift+B");
+        assert_eq!(entry(Key::PaintBrush).chord, "Shift+B");
+        // Every shape, primitive, edge-loop, and bare transform key must be collision-free across shared contexts.
+        let shared = ["Navigation", "Design / Monitor", "Design / Monitor (outside Sculpt)", "Drawing", "3D Primitives"];
+        let mut seen: HashSet<&str> = HashSet::new();
+        for e in KEYMAP.iter().filter(|e| shared.contains(&e.context)) {
+            for alt in e.chord.split(" / ") {
+                if alt.starts_with("Ctrl+") || matches!(alt, "G" | "R" | "S" | "B" | "Shift+O" | "Shift+L" | "Shift+B") {
+                    assert!(seen.insert(alt), "shortcut {alt} collides across shared contexts ({})", e.name);
+                }
+            }
+        }
     }
 }

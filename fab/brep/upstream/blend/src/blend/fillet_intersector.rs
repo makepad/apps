@@ -2955,6 +2955,59 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         // set the stored fillet-surface OffsetDistances to 0.0
         solver.set_surfaces_to_zero_offset()?;
 
+        // When a traced blend loop closes on itself (for example around a periodic wall),
+        // the start and end trace stations are solved independently and can differ by up
+        // to `approx_tol_3d`. Equalising the end station's 3D centre position (and tangent
+        // direction when G1 across the seam) keeps the resulting centre line and procedural
+        // blend leader closed to machine precision so `Surface::is_closed` recognises the seam.
+        if count >= 3 {
+            let close_tol = self.base.base.this_approx_tol_3d;
+            if close_tol.is_finite() && close_tol > 0.0 {
+                let first_pos = pnts[0].crv_pos();
+                let last_pos = pnts[count - 1].crv_pos();
+                let closes_center = first_pos.closer_than(close_tol, last_pos)
+                    && pnts[1..count - 1]
+                        .iter()
+                        .any(|p| !first_pos.closer_than(2.0 * close_tol, p.crv_pos()));
+                if closes_center {
+                    let mut rails_close = true;
+                    for (rail, s) in SRFS.into_iter().enumerate() {
+                        let (p0, _, _) = solver.rail_surface_evaluate_1st_derivatives(
+                            k,
+                            rail,
+                            pnts[0].uv_pos(s),
+                        )?;
+                        let (p1, _, _) = solver.rail_surface_evaluate_1st_derivatives(
+                            k,
+                            rail,
+                            pnts[count - 1].uv_pos(s),
+                        )?;
+                        if !p0.closer_than(close_tol, p1) {
+                            rails_close = false;
+                            break;
+                        }
+                    }
+                    if rails_close {
+                        let d0 = pnts[0].crv_deriv();
+                        let d1 = pnts[count - 1].crv_deriv();
+                        let (l0, l1) = (d0.length(), d1.length());
+                        let max_turn = det::sin(crate::geom::tol::ANG_TOL_RAD);
+                        let aligned_deriv = (l0 > EFF_ZERO
+                            && l1 > EFF_ZERO
+                            && d0.dot(d1) > 0.0
+                            && d0.cross(d1).length() <= max_turn * l0 * l1)
+                            .then(|| d0 * (l1 / l0));
+                        if let Some(last_mut) = pnts.last_mut() {
+                            last_mut.curve_pv[0] = first_pos;
+                            if let Some(d) = aligned_deriv {
+                                last_mut.curve_pv[1] = d;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 6. for every offset-surface xsect curve sample point span
         // build center-line, rail UVCurves, and rail 3DCurves control-point arrays
         // all with the same parameterization

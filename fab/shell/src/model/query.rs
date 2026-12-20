@@ -196,8 +196,13 @@ impl Frustum {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SnapKind {
     Vertex,
+    MeasurePoint,
+    CircleCenter,
+    FaceCenter,
     EdgeMidpoint,
+    MeasureMidpoint,
     Edge,
+    MeasureLine,
     Face,
     /// Intersection with the ground plane (Z = 0) when nothing else is hit.
     Ground,
@@ -205,23 +210,29 @@ pub enum SnapKind {
 
 impl SnapKind {
     /// Lower wins when two candidates are both inside the snap radius: a
-    /// corner beats an edge beats the face it lies on, which is what a
-    /// draughtsman expects.
+    /// corner/measurement point beats centers and midpoints, which beat edges
+    /// and lines, which beat the face they lie on.
     pub fn priority(self) -> u8 {
         match self {
-            SnapKind::Vertex => 0,
-            SnapKind::EdgeMidpoint => 1,
-            SnapKind::Edge => 2,
-            SnapKind::Face => 3,
-            SnapKind::Ground => 4,
+            SnapKind::MeasurePoint | SnapKind::Vertex => 0,
+            SnapKind::CircleCenter | SnapKind::FaceCenter => 1,
+            SnapKind::EdgeMidpoint | SnapKind::MeasureMidpoint => 2,
+            SnapKind::Edge | SnapKind::MeasureLine => 3,
+            SnapKind::Face => 4,
+            SnapKind::Ground => 5,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             SnapKind::Vertex => "Vertex",
-            SnapKind::EdgeMidpoint => "Midpoint",
+            SnapKind::MeasurePoint => "Measure point",
+            SnapKind::CircleCenter => "Circle center",
+            SnapKind::FaceCenter => "Face center",
+            SnapKind::EdgeMidpoint => "Edge midpoint",
+            SnapKind::MeasureMidpoint => "Measure midpoint",
             SnapKind::Edge => "Edge",
+            SnapKind::MeasureLine => "Measure line",
             SnapKind::Face => "Face",
             SnapKind::Ground => "Ground",
         }

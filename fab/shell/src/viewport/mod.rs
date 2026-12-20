@@ -56,6 +56,7 @@ pub mod solder;
 mod pool;
 pub mod board_scene;
 pub mod glass;
+pub mod xray;
 pub mod board_geom;
 mod casters;
 mod dsl;
@@ -185,6 +186,7 @@ pub fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
     board::script_mod(vm);
     casters::script_mod(vm);
     glass::script_mod(vm);
+    xray::script_mod(vm);
     picture::script_mod(vm);
     dsl::script_mod(vm)
 }
@@ -356,6 +358,18 @@ pub struct DrawFabPickLines {
     halo: Vec4f,
 }
 
+/// The picks' highlighted faces in the composite (see `dsl.rs`).
+#[derive(Script, ScriptHook, Debug)]
+#[repr(C)]
+pub struct DrawFabPickFaces {
+    #[deref]
+    draw_vars: DrawVars,
+    #[live]
+    color: Vec4f,
+    #[live(0.36)]
+    alpha: f32,
+}
+
 /// A resin printer's layer image on the parts' cut (see `dsl.rs`).
 #[derive(Script, ScriptHook, Debug)]
 #[repr(C)]
@@ -500,6 +514,11 @@ impl DrawGeometry for DrawFabPickLines {
         &mut self.draw_vars
     }
 }
+impl DrawGeometry for DrawFabPickFaces {
+    fn vars(&mut self) -> &mut DrawVars {
+        &mut self.draw_vars
+    }
+}
 impl DrawGeometry for DrawFabResinLayer {
     fn vars(&mut self) -> &mut DrawVars {
         &mut self.draw_vars
@@ -575,11 +594,12 @@ struct Volume {
 }
 
 impl Volume {
-    /// None in Mechanics (the piece moves free of the printer), in Design (modelling: no
-    /// printer shows) or without a printer height.
+    /// None in Mechanics (the piece moves free of the printer), in Product (assembled studio
+    /// view), in Design (modelling: no printer shows) or without a printer height.
     fn of(state: &AppState) -> Option<Volume> {
         let p = &state.plate;
-        (!state.ui.in_mode(PlateMode::Mechanics) && !state.modeling() && p.max_height > 0.0).then_some(Volume { min: p.bed_min, max: p.bed_max, height: p.max_height })
+        ((state.print_mode() || state.analysis_mode()) && !state.ui.in_mode(PlateMode::Mechanics) && p.max_height > 0.0)
+            .then_some(Volume { min: p.bed_min, max: p.bed_max, height: p.max_height })
     }
 
     /// Its four uprights and its top's four sides, a quad each: two vertices at each end
@@ -639,9 +659,68 @@ fn pick_line_buffers(lines: &[Vec<Vec3f>]) -> (Vec<u32>, Vec<f32>) {
     (index, v)
 }
 
-/// The picks' outlines in the world, by group: what a click would take (in the pane it was
-/// asked in), the picks, the one whose chat chip is under the pointer. O(their points) a frame.
-fn pick_lines(state: &AppState, pane: PaneId) -> [Vec<Vec<Vec3f>>; 3] {
+/// Compact fingerprint of the exact-part pick overlays drawn in `draw_comp_overlays`.
+/// Included in `comp_key` so hover highlights, picked edges/faces, chat-chip lighting, Select Other,
+/// and marking-menu visibility trigger a composite redraw immediately even while the camera is still.
+fn pick_overlay_key(state: &AppState, pane: PaneId) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    let picks = &state.picks;
+    let active = crate::tools::picks::active(state);
+    active.hash(&mut h);
+    picks.filter.hash(&mut h);
+    if active {
+        state.plate.revision.hash(&mut h);
+        state.scene_state.selection.set.len().hash(&mut h);
+        for el in &state.scene_state.selection.set {
+            el.0.hash(&mut h);
+        }
+    }
+    picks.rev.hash(&mut h);
+    picks.lit.hash(&mut h);
+    picks.other.is_some().hash(&mut h);
+    picks.menu.is_some().hash(&mut h);
+    if let (Some(under), None, None) = (&picks.under, &picks.other, &picks.menu) {
+        let same_cam = under.view.0 == *state.view.camera(pane);
+        same_cam.hash(&mut h);
+        if same_cam {
+            under.object.hash(&mut h);
+            under.words.hash(&mut h);
+            if let Some(surface) = &under.surface {
+                true.hash(&mut h);
+                surface.positions.len().hash(&mut h);
+                surface.indices.len().hash(&mut h);
+                for p in surface.positions.iter().take(8) {
+                    p[0].to_bits().hash(&mut h);
+                    p[1].to_bits().hash(&mut h);
+                    p[2].to_bits().hash(&mut h);
+                }
+            } else {
+                false.hash(&mut h);
+            }
+            if let Some((obj, lines)) = &under.outline {
+                obj.hash(&mut h);
+                lines.len().hash(&mut h);
+                for line in lines {
+                    line.len().hash(&mut h);
+                    for p in line {
+                        p[0].to_bits().hash(&mut h);
+                        p[1].to_bits().hash(&mut h);
+                        p[2].to_bits().hash(&mut h);
+                    }
+                }
+            }
+        }
+    }
+    h.finish()
+}
+
+/// The picks' outlines in the world, by group:
+/// 0 = mode sub-element sharp-edge cues (in Any / Face / Edge / Vertex modes),
+/// 1 = what a click would take (in the pane it was asked in),
+/// 2 = the picks,
+/// 3 = the one whose chat chip is under the pointer.
+fn pick_lines(state: &AppState, pane: PaneId) -> [Vec<Vec<Vec3f>>; 4] {
     use crate::tools::picks::on_plate_for;
     let picks = &state.picks;
     let world = |object: &str, label: Option<&str>, lines: &[Vec<[f64; 3]>], out: &mut Vec<Vec<Vec3f>>| {
@@ -655,15 +734,112 @@ fn pick_lines(state: &AppState, pane: PaneId) -> [Vec<Vec<Vec3f>>; 3] {
             }
         }
     };
-    let mut out: [Vec<Vec<Vec3f>>; 3] = Default::default();
+    let mut out: [Vec<Vec<Vec3f>>; 4] = Default::default();
+    if crate::tools::picks::active(state)
+        && picks.filter.has_edge()
+        && !picks.filter.is_any_preset()
+        && state.params.command.is_none()
+    {
+        let has_sel = !state.scene_state.selection.set.is_empty();
+        for part in &state.plate.parts {
+            if part.hidden || part.insert { continue; }
+            if has_sel && !part.element.is_some_and(|el| state.scene_state.selection.contains(el)) {
+                continue;
+            }
+            if let Some(topo) = &part.sub_topology {
+                world(&part.object, None, &topo.edges, &mut out[0]);
+            }
+        }
+    }
     if let (Some(under), None, None) = (&picks.under, &picks.other, &picks.menu) {
-        if let Some((object, lines)) = under.outline.as_ref().filter(|_| under.view.0 == *state.view.camera(pane)) {
-            world(object, None, lines, &mut out[0]);
+        if under.surface.is_none() {
+            if let Some((object, lines)) = under.outline.as_ref().filter(|_| under.view.0 == *state.view.camera(pane)) {
+                world(object, None, lines, &mut out[1]);
+            }
         }
     }
     for pick in picks.list.iter() {
+        // Exact face/feature picks highlight their surface triangles (`pick_faces`) instead of boundary edges.
+        if matches!(pick.kind.as_str(), "face" | "feature") && pick.surface.is_some() {
+            continue;
+        }
         let lit = picks.lit.as_deref() == Some(pick.id.as_str());
-        world(&pick.object, Some(pick.label.as_str()), &pick.outline, &mut out[if lit { 2 } else { 1 }]);
+        world(&pick.object, Some(pick.label.as_str()), &pick.outline, &mut out[if lit { 3 } else { 2 }]);
+    }
+    out
+}
+
+/// Exact face surface highlights in world space, by group:
+/// 0 = hovered face under the pointer (skipped if already selected),
+/// 1 = selected faces,
+/// 2 = selected face whose chat chip is hovered (`lit`).
+fn pick_faces(state: &AppState, pane: PaneId) -> [(Vec<u32>, Vec<f32>); 3] {
+    use crate::tools::picks::{on_plate_for, PickSurface};
+    let picks = &state.picks;
+    let mut out: [(Vec<u32>, Vec<f32>); 3] = Default::default();
+    let append = |object: &str, label: Option<&str>, surface: &PickSurface, dst: &mut (Vec<u32>, Vec<f32>)| {
+        if surface.positions.is_empty() || surface.indices.len() < 3 {
+            return;
+        }
+        if state.plate.parts.iter().any(|p| p.object == object && p.hidden) {
+            return;
+        }
+        let Some(world_pos): Option<Vec<Vec3f>> = surface
+            .positions
+            .iter()
+            .map(|p| on_plate_for(state, object, label, *p).map(crate::tools::transform::mm_to_world))
+            .collect()
+        else {
+            return;
+        };
+        let mut normals = vec![Vec3f::default(); world_pos.len()];
+        let base = (dst.1.len() / VERTEX_STRIDE) as u32;
+        for tri in surface.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            let (Some(&a), Some(&b), Some(&c)) = (world_pos.get(i0), world_pos.get(i1), world_pos.get(i2)) else {
+                continue;
+            };
+            let e1 = b - a;
+            let e2 = c - a;
+            let n = vec3(
+                e1.y * e2.z - e1.z * e2.y,
+                e1.z * e2.x - e1.x * e2.z,
+                e1.x * e2.y - e1.y * e2.x,
+            );
+            normals[i0] += n;
+            normals[i1] += n;
+            normals[i2] += n;
+            dst.0.extend_from_slice(&[base + tri[0], base + tri[1], base + tri[2]]);
+        }
+        dst.1.reserve(world_pos.len() * VERTEX_STRIDE);
+        for (p, n) in world_pos.iter().zip(normals.iter()) {
+            let len = n.length();
+            let nu = if len > 1e-12 { *n * (1.0 / len) } else { vec3(0.0, 0.0, 1.0) };
+            dst.1.extend_from_slice(&[p.x, p.y, p.z, 0.0, nu.x, nu.y, nu.z, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        }
+    };
+    if let (Some(under), None, None) = (&picks.under, &picks.other, &picks.menu) {
+        if under.view.0 == *state.view.camera(pane) {
+            if let Some(surface) = &under.surface {
+                let already_selected = picks.list.iter().any(|pick| {
+                    matches!(pick.kind.as_str(), "face" | "feature")
+                        && pick.object == under.object
+                        && under.words == format!("{} {}", pick.kind, pick.label)
+                });
+                if !already_selected {
+                    append(&under.object, None, surface, &mut out[0]);
+                }
+            }
+        }
+    }
+    for pick in picks.list.iter() {
+        if !matches!(pick.kind.as_str(), "face" | "feature") {
+            continue;
+        }
+        if let Some(surface) = &pick.surface {
+            let lit = picks.lit.as_deref() == Some(pick.id.as_str());
+            append(&pick.object, Some(pick.label.as_str()), surface, &mut out[if lit { 2 } else { 1 }]);
+        }
     }
     out
 }
@@ -840,7 +1016,7 @@ pub fn tile_light(renderer: &Renderer, world: &makepad_scene::World, hdr: bool) 
 /// Whether the screen AO runs: in Realtime, as the renderer's lit scenes have it. Solid stays
 /// clean clay with its own cavity.
 fn wants_ssao(vs: &ViewportState) -> bool {
-    vs.shading == Shading::Realtime
+    vs.shading == Shading::Realtime && !vs.xray
 }
 
 /// Combine the section state into at most six world half-spaces to KEEP,
@@ -1015,13 +1191,22 @@ pub struct FabViewport {
     /// The ring round the printing nozzle's tip (`print::HEAD_RING_MM`).
     #[live]
     draw_head_ring: DrawFabLines,
-    /// The picks' outlines: what a click would take, the picks, the one whose chat chip is lit.
+    /// The picks' outlines: mode topology, what a click would take, the picks, the one whose chat chip is lit.
+    #[live]
+    draw_pick_topo: DrawFabPickLines,
     #[live]
     draw_pick_under: DrawFabPickLines,
     #[live]
     draw_pick_lines: DrawFabPickLines,
     #[live]
     draw_pick_lit: DrawFabPickLines,
+    /// The picks' highlighted faces: what a click would take, the picks, the one whose chat chip is lit.
+    #[live]
+    draw_pick_face_under: DrawFabPickFaces,
+    #[live]
+    draw_pick_face: DrawFabPickFaces,
+    #[live]
+    draw_pick_face_lit: DrawFabPickFaces,
     #[live]
     draw_resin_layer: DrawFabResinLayer,
     #[live]
@@ -1075,6 +1260,8 @@ pub struct FabViewport {
     draw_board_aux: board::DrawFabBoardAux,
     #[live]
     draw_glass: glass::DrawFabGlass,
+    #[live]
+    draw_xray: xray::DrawFabXray,
     /// The component bodies on the boards (`bodies.rs`), lit and aux.
     #[live]
     draw_body: bodies::DrawFabBody,
@@ -1299,7 +1486,10 @@ pub struct FabViewport {
     head_ring: Option<([f32; 3], Geometry)>,
     /// The picks' outlines as lines, by [`PickLines`] group: the vertices they were made of.
     #[rust]
-    pick_geometry: [Option<(Vec<f32>, Geometry)>; 3],
+    pick_geometry: [Option<(Vec<f32>, Geometry)>; 4],
+    /// The picks' highlighted faces as triangle meshes, by group: hover, selected, lit.
+    #[rust]
+    pick_face_geometry: [Option<(Vec<u32>, Vec<f32>, Geometry)>; 3],
     /// The quad a resin layer's image lies on: the stack's footprint on the bed (its pixels and
     /// their pitch), lifted to each layer's top as it draws.
     #[rust]
@@ -1450,9 +1640,9 @@ pub struct FabViewport {
     pipe_glow_key: Option<u64>,
     #[rust]
     print_frame: Option<print::PrintFrame>,
-    /// What the composite was last recorded from: the hovered part and the shown resin layer.
+    /// What the composite was last recorded from: hovered part, resin layer, matcap, and pick overlays.
     #[rust]
-    comp_key: Option<(Option<ElementId>, Option<u64>, Matcap, Option<u64>)>,
+    comp_key: Option<(Option<ElementId>, Option<u64>, Matcap, Option<u64>, u64)>,
     /// Record the scene passes on the next draw whatever the key says (first draw, GPU reset,
     /// a script reapply, a renderer still settling).
     #[rust(true)]
@@ -1555,6 +1745,10 @@ struct SceneKey {
     sdf: u64,
     look: PartLook,
     lighting: Lighting,
+    studio_set: Option<stage::StudioSet>,
+    cast_shadows: bool,
+    /// Product mode lighting rig, rotation bits, and exposure trim bits (when active on this pane).
+    product_light: Option<(LightRig, u32, u32)>,
     volume: Option<Volume>,
     /// See-Through: its opacity, its glow and what its grids hold (`SeeThroughLayer::revision`).
     see: Option<(u32, u32, u64)>,
@@ -1674,7 +1868,7 @@ impl SceneKey {
         else if self.poses != o.poses { "poses" }
         else if self.ghost_copy != o.ghost_copy { "ghost copy" }
         else if self.camera != o.camera { "camera" }
-        else if self.shading != o.shading || self.overlays != o.overlays || self.xray != o.xray || self.look != o.look || self.lighting != o.lighting || self.volume != o.volume || self.see != o.see || self.glass != o.glass { "view" }
+        else if self.shading != o.shading || self.overlays != o.overlays || self.xray != o.xray || self.look != o.look || self.lighting != o.lighting || self.studio_set != o.studio_set || self.cast_shadows != o.cast_shadows || self.product_light != o.product_light || self.volume != o.volume || self.see != o.see || self.glass != o.glass { "view" }
         else if self.clip != o.clip || self.cut != o.cut || self.caps != o.caps { "section" }
         else if self.sun != o.sun { "sun" }
         else if self.print != o.print || self.markers != o.markers || self.hovered_marker != o.hovered_marker { "print" }
@@ -1729,6 +1923,12 @@ impl SceneKey {
             sdf,
             look: vs.look,
             lighting: vs.lighting_for(&state.ui),
+            studio_set: stage::StudioSet::active(state, pane),
+            cast_shadows: stage::StudioSet::casts_shadows(state, pane),
+            product_light: vs.uses_product_rig(&state.ui, pane).then(|| {
+                let ps = vs.product_shot;
+                (ps.rig, ps.rig_rotation_deg.to_bits(), ps.exposure_ev.to_bits())
+            }),
             volume: Volume::of(state),
             see: vs.see.on.then(|| (vs.see.opacity.to_bits(), vs.see.glow.to_bits(), see)),
             glass: vs.glass,
@@ -2353,7 +2553,8 @@ impl FabViewport {
         let renderer = Self::pane_renderer(scene.host == Some(self.pane), &mut scene.renderer, &mut self.review, &scene.model_id);
         let realtime = state.view.shading == Shading::Realtime;
         renderer.set_pbr_materials_enabled(realtime);
-        let shadows = if self.debug_off as u32 & 64 != 0 { GpuLightmapMode::Off } else { GpuLightmapMode::Realtime };
+        let cast_shadows = stage::StudioSet::casts_shadows(state, self.pane);
+        let shadows = if !cast_shadows || self.debug_off as u32 & 64 != 0 { GpuLightmapMode::Off } else { GpuLightmapMode::Realtime };
         renderer.set_output_dither(self.debug_off as u32 & 512 == 0);
         if renderer.gpu_lightmap_mode() != shadows {
             renderer.set_gpu_lightmap_mode(shadows);
@@ -2386,8 +2587,8 @@ impl FabViewport {
             sky: &mut self.draw_sky,
             sky_analytic: Some(&mut self.draw_sky_analytic),
             terrain: None,
-            // the shadows the renderer lays on the ground: none from under the bed
-            shadow: if state.floor_shown_in(self.pane) { Some(&mut self.draw_shadow) } else { None },
+            // the shadows the renderer lays on the ground: none from under the bed or in shadowless diffuse views
+            shadow: if cast_shadows && state.floor_shown_in(self.pane) { Some(&mut self.draw_shadow) } else { None },
             shadow_sdf: None,
             firework: None,
             flare: None,
@@ -2497,7 +2698,7 @@ impl FabViewport {
         let section_on = caps_shown(state, planes);
         // the part the composite's key tints (`hover_tint`)
         let hover = self.comp_key
-            .and_then(|(element, _, _, _)| element)
+            .and_then(|(element, _, _, _, _)| element)
             .map(|element| element.0 as f32 + 1.0)
             .unwrap_or(0.0);
         let (lw, lh) = self.elem_lut.size();
@@ -2526,10 +2727,11 @@ impl FabViewport {
                 realtime,
                 if vs.xray { 1.0 } else { 0.0 },
                 if section_on { 1.0 } else { 0.0 },
-                if vs.lighting_for(&state.ui).is_studio() { 1.0 } else { 0.0 },
+                if stage::StudioSet::active(state, self.pane).is_some() { 1.0 } else { 0.0 },
             ],
         );
-        comp.set_uniform(cx.cx, live_id!(u_flags), &[flags[0], if self.debug_off as u32 & 128 == 0 { flags[1] } else { 0.0 }, if self.debug_off as u32 & 8 != 0 { 1.0 } else { 0.0 }, realtime_edge_light(vs)]);
+        let cast_shadows = stage::StudioSet::casts_shadows(state, self.pane);
+        comp.set_uniform(cx.cx, live_id!(u_flags), &[flags[0], if self.debug_off as u32 & 128 == 0 { flags[1] } else { 0.0 }, if !cast_shadows || self.debug_off as u32 & 8 != 0 { 1.0 } else { 0.0 }, realtime_edge_light(vs)]);
         comp.set_uniform(cx.cx, live_id!(u_hover), &[hover, 0.0, 0.0, 0.0]);
         // about 2 px at the display's scale; searched for only while something can be selected
         let can_select = !state.scene_state.selection.is_empty() || state.print.play.active || !state.elec_selected.is_empty();
@@ -2577,13 +2779,24 @@ impl FabViewport {
         let matcap = state.view.matcap.index();
         let has_custom = if custom_matcap_tex.is_some() { 1.0 } else { 0.0 };
         comp.set_uniform(cx.cx, live_id!(u_matcap), &[matcap, has_custom, 0.0, 0.0]);
-        // Design's ground, crossing at the bed's middle
+        // Design's ground grid: XY floor normally (0), switching to axis-locked XY (3), XZ (1),
+        // or YZ (2) whenever the view is aligned/locked to a cardinal world axis.
         let modeling = state.modeling();
+        let fwd = state.view.camera(self.pane).forward();
+        let grid_plane = if fwd.z.abs() >= crate::tools::sketch::SCREEN_AXIS_ALIGN {
+            3.0
+        } else if fwd.y.abs() >= crate::tools::sketch::SCREEN_AXIS_ALIGN {
+            1.0
+        } else if fwd.x.abs() >= crate::tools::sketch::SCREEN_AXIS_ALIGN {
+            2.0
+        } else {
+            0.0
+        };
         comp.set_uniform(cx.cx, live_id!(u_ground), &[
             if modeling { 1.0 } else { 0.0 },
             ((state.plate.bed_min[0] + state.plate.bed_max[0]) * 0.0005) as f32,
             ((state.plate.bed_min[1] + state.plate.bed_max[1]) * 0.0005) as f32,
-            0.0,
+            grid_plane,
         ]);
         comp.set_uniform(cx.cx, live_id!(u_plate_rect), &[
             (state.plate.bed_min[0] * 0.001) as f32,
@@ -2618,12 +2831,17 @@ impl FabViewport {
         // rig: `nooutline` draws no layer outline (the skins' statistics of the 9x reference)
         let outline = print::outline_at(state, print_frame).filter(|_| !rig_mode().split_whitespace().any(|w| w == "nooutline"));
         let resin = state.resin_shown().and_then(|r| Some((r, r.image.as_ref().filter(|im| !im.is_empty())?, r.texture.as_ref()?)));
+        let face_picks = pick_faces(state, self.pane);
+        let no_face_picks = face_picks.iter().all(|(idx, _)| idx.is_empty());
+        if no_face_picks {
+            self.pick_face_geometry = Default::default();
+        }
         let picks = pick_lines(state, self.pane);
         let no_picks = picks.iter().all(|g| g.is_empty());
         if no_picks {
             self.pick_geometry = Default::default();
         }
-        if !show_grid && !show_axes && volume.is_none() && outline.is_none() && resin.is_none() && ring.is_none() && no_picks {
+        if !show_grid && !show_axes && volume.is_none() && outline.is_none() && resin.is_none() && ring.is_none() && no_picks && no_face_picks {
             return;
         }
         let radius = if aabb_is_empty(&state.scene.bounds) {
@@ -2650,9 +2868,36 @@ impl FabViewport {
                     0.0,
                 ],
             );
-            self.draw_grid.transform = Mat4f::identity();
-            self.draw_grid.fade_far = (radius * 14.0).max(120.0);
             let c = state.view.camera(self.pane);
+            let fwd = c.forward();
+            let ox = ((state.plate.bed_min[0] + state.plate.bed_max[0]) * 0.0005) as f32;
+            let oy = ((state.plate.bed_min[1] + state.plate.bed_max[1]) * 0.0005) as f32;
+            let (transform, ax_col, ay_col) = if fwd.z.abs() < crate::tools::sketch::SCREEN_AXIS_ALIGN && fwd.y.abs() >= crate::tools::sketch::SCREEN_AXIS_ALIGN {
+                // Front / Back (XZ plane at y = oy): local x -> world +X, local y -> world +Z.
+                (
+                    Mat4f { v: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, ox, oy, 0.0, 1.0] },
+                    [1.0_f32, 0.2, 0.32, 1.0],
+                    [0.25_f32, 0.55, 0.98, 1.0],
+                )
+            } else if fwd.z.abs() < crate::tools::sketch::SCREEN_AXIS_ALIGN && fwd.x.abs() >= crate::tools::sketch::SCREEN_AXIS_ALIGN {
+                // Left / Right (YZ plane at x = ox): local x -> world +Y, local y -> world +Z.
+                (
+                    Mat4f { v: [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, ox, oy, 0.0, 1.0] },
+                    [0.545_f32, 0.863, 0.0, 1.0],
+                    [0.25_f32, 0.55, 0.98, 1.0],
+                )
+            } else {
+                (
+                    Mat4f::identity(),
+                    [1.0_f32, 0.2, 0.32, 1.0],
+                    [0.545_f32, 0.863, 0.0, 1.0],
+                )
+            };
+            self.draw_grid.draw_vars.set_uniform(cx.cx, live_id!(u_axis_x), &ax_col);
+            self.draw_grid.draw_vars.set_uniform(cx.cx, live_id!(u_axis_y), &ay_col);
+            self.draw_grid.transform = transform;
+            let base_fade = (radius * 14.0).max(120.0);
+            self.draw_grid.fade_far = if c.ortho { base_fade } else { base_fade.min((c.far * 0.90).max(1.0)) };
             self.draw_grid.ortho_reach = if c.ortho { crate::nav::orbit::seen_from(c) } else { 0.0 };
             self.draw_grid.draw_geometry(cx.cx, gid);
             self.draw_calls += 1;
@@ -2732,6 +2977,32 @@ impl FabViewport {
             self.draw_head_ring.draw_geometry(cx.cx, gid);
             self.draw_calls += 1;
         }
+        // Highlighted faces, drawn before pick lines so edges/gizmo lines stay crisp on top.
+        for (group, (index, vertices)) in face_picks.into_iter().enumerate() {
+            if index.is_empty() {
+                self.pick_face_geometry[group] = None;
+                continue;
+            }
+            if self.pick_face_geometry[group]
+                .as_ref()
+                .is_none_or(|(idx, v, _)| *idx != index || *v != vertices)
+            {
+                let g = self.pick_face_geometry[group]
+                    .take()
+                    .map_or_else(|| Geometry::new(cx.cx), |(_, _, g)| g);
+                g.update(cx.cx, index.clone(), vertices.clone());
+                self.pick_face_geometry[group] = Some((index, vertices, g));
+            }
+            let gid = self.pick_face_geometry[group].as_ref().unwrap().2.geometry_id();
+            let draw = match group {
+                0 => &mut self.draw_pick_face_under,
+                1 => &mut self.draw_pick_face,
+                _ => &mut self.draw_pick_face_lit,
+            };
+            draw.draw_vars.set_texture(0, &self.aux_texture);
+            draw.draw_geometry(cx.cx, gid);
+            self.draw_calls += 1;
+        }
         // The picks' outlines, over the parts: a run behind something dimmed and dashed. Their
         // geometry is made again only when a pick, the pointer's answer or a placement moves it.
         for (group, lines) in picks.iter().enumerate() {
@@ -2746,15 +3017,28 @@ impl FabViewport {
                 self.pick_geometry[group] = Some((vertices, g));
             }
             let gid = self.pick_geometry[group].as_ref().unwrap().1.geometry_id();
-            // points wide: what a click would take, a pick, the pick whose chip is lit
-            let (draw, width) = match group {
-                0 => (&mut self.draw_pick_under, 1.4),
-                1 => (&mut self.draw_pick_lines, 2.0),
-                _ => (&mut self.draw_pick_lit, 2.6),
+            // points wide: mode topology cues, what a click would take, a pick, the pick whose chip is lit
+            let (draw, width, hidden_alpha) = match group {
+                0 => {
+                    let f = state.picks.filter;
+                    let (w, a) = if f.is_any_preset() {
+                        (1.05, 0.16)
+                    } else if f.has_edge() {
+                        (1.55, 0.28)
+                    } else if f.has_face() {
+                        (0.95, 0.12)
+                    } else {
+                        (0.85, 0.12)
+                    };
+                    (&mut self.draw_pick_topo, w, a)
+                }
+                1 => (&mut self.draw_pick_under, 2.2, 0.5),
+                2 => (&mut self.draw_pick_lines, 2.6, 0.5),
+                _ => (&mut self.draw_pick_lit, 3.2, 0.5),
             };
             draw.draw_vars.set_texture(0, &self.aux_texture);
             draw.draw_vars.set_uniform(cx.cx, live_id!(u_px), &[px[0], px[1], 0.5 * width * px[2], px[2]]);
-            draw.draw_vars.set_uniform(cx.cx, live_id!(u_hidden), &[7.0 * px[2], 0.5, 0.0, 0.0]);
+            draw.draw_vars.set_uniform(cx.cx, live_id!(u_hidden), &[7.0 * px[2], hidden_alpha, 0.0, 0.0]);
             draw.draw_geometry(cx.cx, gid);
             self.draw_calls += 1;
         }
@@ -2845,12 +3129,15 @@ impl FabViewport {
     /// The display curve's values (`FabDisplay`: the exposure, the HDR lane, the contrast, the
     /// dither switch; the white balance) on every draw that takes it, before the aux pass draws:
     /// the far aux puts its beads' taps on the display with them, the composite the scene's light.
-    fn bind_display(&mut self, cx: &mut Cx, vs: &ViewportState, lighting: Lighting) {
+    fn bind_display(&mut self, cx: &mut Cx, state: &AppState) {
         let scene = self.scene().clone();
         let mut scene = scene.borrow_mut();
         let scene = &mut *scene;
+        let studio_set = stage::StudioSet::active(state, self.pane);
+        let studio_sun = scene.studio_keys(studio_set).and_then(|k| k.sun);
+        let exposure_ev = if state.view.uses_product_rig(&state.ui, self.pane) { state.view.product_shot.exposure_ev } else { 0.0 };
         let renderer = Self::pane_renderer(scene.host == Some(self.pane), &mut scene.renderer, &mut self.review, &scene.model_id);
-        let (exposure, balance, contrast) = display_transform(renderer, vs, lighting, self.hdr);
+        let (exposure, balance, contrast) = display_transform(renderer, &state.view, studio_set, studio_sun, exposure_ev, self.hdr);
         let exposure = [exposure, if self.hdr { 1.0 } else { 0.0 }, contrast, if self.debug_off as u32 & 512 != 0 { 1.0 } else { 0.0 }];
         for vars in [&mut self.draw_comp.draw_super.draw_vars, &mut self.draw_glow_over.draw_super.draw_vars, &mut self.draw_far_aux.draw_vars, &mut self.draw_glass.draw_vars] {
             vars.set_uniform(cx, live_id!(u_exposure), &exposure);
@@ -2924,6 +3211,7 @@ impl FabViewport {
         self.sdf_tile_lit.draw_vars.set_uniform(cx, live_id!(clip_cut), &render);
         self.draw_board_aux.draw_vars.set_uniform(cx, live_id!(clip_cut), &fab);
         self.draw_glass.draw_vars.set_uniform(cx, live_id!(clip_cut), &fab);
+        self.draw_xray.draw_vars.set_uniform(cx, live_id!(clip_cut), &fab);
         self.draw_board.draw_vars.set_uniform(cx, live_id!(clip_cut), &render);
         self.draw_body_aux.draw_vars.set_uniform(cx, live_id!(clip_cut), &fab);
         self.draw_body.draw_vars.set_uniform(cx, live_id!(clip_cut), &render);
@@ -2948,6 +3236,7 @@ impl FabViewport {
         self.sdf_tile_lit.draw_vars.set_uniform_on_draw_list(cx, list(&self.print_list), live_id!(clip_cut), &render);
         self.draw_board_aux.draw_vars.set_uniform_on_draw_list(cx, list(&self.aux_list), live_id!(clip_cut), &fab);
         self.draw_glass.draw_vars.set_uniform_on_draw_list(cx, list(&self.comp_list), live_id!(clip_cut), &fab);
+        self.draw_xray.draw_vars.set_uniform_on_draw_list(cx, list(&self.comp_list), live_id!(clip_cut), &fab);
         self.draw_board.draw_vars.set_uniform_on_draw_list(cx, list(&self.print_list), live_id!(clip_cut), &render);
         self.draw_body_aux.draw_vars.set_uniform_on_draw_list(cx, list(&self.aux_list), live_id!(clip_cut), &fab);
         self.draw_body.draw_vars.set_uniform_on_draw_list(cx, list(&self.print_list), live_id!(clip_cut), &render);
@@ -2991,14 +3280,26 @@ impl FabViewport {
         scene.sdf.borrow_mut().begin_record();
         drop(scene);
         self.bind_state_uniforms(cx.cx, planes);
-        self.bind_display(cx.cx, &state.view, state.view.lighting_for(&state.ui));
+        self.bind_display(cx.cx, state);
         {
             let mut scene = scene_handle.borrow_mut();
             let scene = &mut *scene;
             Self::pane_renderer(scene.host == Some(self.pane), &mut scene.renderer, &mut self.review, &scene.model_id).set_host_box(lit_box(state));
         }
         self.bind_cut(cx.cx, cut);
-        let model_markers = if self.role == PaneRole::Plate && print_frame.is_none() && state.plate.whole.is_none() { state.print.markers().cloned() } else { None };
+        // Print mode draws 3D cross markers; Analysis mode draws filtered 2D-projected severity pins
+        // and callout pills in `FabToolOverlay` so markers stay readable across all lenses.
+        let model_markers = if self.role == PaneRole::Plate
+            && !state.product_mode()
+            && !state.modeling()
+            && !state.analysis_mode()
+            && print_frame.is_none()
+            && state.plate.whole.is_none()
+        {
+            state.print.markers().cloned()
+        } else {
+            None
+        };
 
         // Aux supplies depth and normals before the screen AO and lit, then composite and the
         // window. CORTAO parents prepass → main → filter → resolve → lit (no resolve in StillAa);
@@ -3289,7 +3590,7 @@ impl FabViewport {
         let scene = scene_handle.borrow();
         let calls = scene.sdf.borrow_mut().draw(cx, self.pane, sdf::SdfPass::TileLit { draw: &mut self.sdf_tile_lit, light: &light, accent: self.color_pick }, &render_state.view, &fab_state.projection, rect.size, render_from_fab(), &planes, state, &scene.clay_layer);
         self.draw_calls += calls;
-        self.parts_drawn = calls as usize + scene.glass_layer.shown_under(state, poses) + state.plate.parts.iter().filter_map(|p| p.element).filter(|e| !sdf_drawn.contains(e) && state.is_drawn_in(*e, self.pane)).count();
+        self.parts_drawn = calls as usize + scene.glass_layer.shown_under(state, poses) + scene.xray_layer.shown_under(state, poses) + state.plate.parts.iter().filter_map(|p| p.element).filter(|e| !sdf_drawn.contains(e) && state.is_drawn_in(*e, self.pane)).count();
         self.sdf_gpu_prof(cx);
         cx.end_pass_sized_turtle();
         self.print_list.end(cx);
@@ -3362,6 +3663,19 @@ impl FabViewport {
                 cx3d.begin_scene_3d(fab_state);
                 let previous = cx3d.set_scene_world_transform_3d(Mat4f::identity());
                 self.draw_calls += scene.glass_layer.draw(cx3d, &mut self.draw_glass, &self.aux_texture, light, renderer, planes);
+                if let Some(previous) = previous { let _ = cx3d.set_scene_world_transform_3d(previous); }
+                cx3d.end_scene_3d();
+            }
+            if scene.xray_layer.shown_under(state, poses) > 0 {
+                let (cut, _) = cut_planes(layer_cut(state));
+                self.draw_xray.draw_vars.set_uniform(cx.cx, live_id!(clip_cut), &cut);
+                let camera = state.view.camera(self.pane);
+                let hovered = self.comp_key.and_then(|(element, _, _, _, _)| element);
+                scene.xray_layer.order(camera.eye, camera.forward(), state, poses, self.pane, hovered);
+                let cx3d = &mut Cx3d::new(cx.cx);
+                cx3d.begin_scene_3d(fab_state);
+                let previous = cx3d.set_scene_world_transform_3d(Mat4f::identity());
+                self.draw_calls += scene.xray_layer.draw(cx3d, &mut self.draw_xray, &self.aux_texture, planes);
                 if let Some(previous) = previous { let _ = cx3d.set_scene_world_transform_3d(previous); }
                 cx3d.end_scene_3d();
             }
@@ -3598,14 +3912,37 @@ impl FabViewport {
 
     fn pick_marker(&self, state: &AppState, rect: Rect, pos: DVec2) -> Option<usize> {
         if crate::tools::paint::active(state) || crate::tools::sculpt::active(state) { return None; }
+        if state.modeling() || state.product_mode() { return None; }
+        if state.print.hide_markers { return None; }
+        let analysis = state.analysis_mode();
         let preview = state.slice_shown().is_some_and(|p| p.has_beads());
         if preview && state.print.stale { return None; }
+        let report = state.print.report();
+        if report.issues.is_empty() { return None; }
+        let proj = ViewProjector::new(*state.view.camera(self.pane), rect);
+        if analysis {
+            // In Analysis mode, pick directly against the 2D-projected severity pins for the active lens.
+            let mut best: Option<(f64, usize)> = None;
+            for (i, issue) in report.issues.iter().enumerate() {
+                if !state.ui.analysis_lens.matches_kind(issue.kind) {
+                    continue;
+                }
+                let w = vec3(issue.at_mm[0] as f32 * 0.001, issue.at_mm[1] as f32 * 0.001, issue.at_mm[2] as f32 * 0.001);
+                if let Some(sc) = proj.project(w) {
+                    let d = (sc - pos).length();
+                    if d <= 14.0 && best.map_or(true, |b| d < b.0) {
+                        best = Some((d, i));
+                    }
+                }
+            }
+            return best.map(|b| b.1);
+        }
         let markers = state.print.markers()?;
         if markers.count() == 0 { return None; }
-        let ray = ViewProjector::new(*state.view.camera(self.pane), rect).ray(pos);
+        let ray = proj.ray(pos);
         let mut nearest = self.pick(state, rect, pos).map(|h| h.t).unwrap_or(f32::INFINITY);
         let mut picked = None;
-        for (i, issue) in state.print.report().issues.iter().enumerate() {
+        for (i, issue) in report.issues.iter().enumerate() {
             if preview && issue.layer.is_some_and(|l| l < state.print.play.layer_lo || l > state.print.play.layer_hi) { continue; }
             let [x, y, z] = issue.at_mm.map(|v| v as f32 * 0.001);
             // The two retained cross bars, in metre-space. Picking stays out
@@ -3765,11 +4102,26 @@ impl FabViewport {
                 self.navigator.stop_motion();
             }
         }
-        let hit = pick_at.filter(|_| self.role != PaneRole::Plate || !crate::tools::annotate::drawing()).filter(|p| !(crate::tools::paint::active(state) || crate::tools::sculpt::active(state)) || rect.contains(*p)).and_then(|p| self.pick(state, rect, p));
+        let hit = if let Some(p) = pick_at {
+            if (self.role != PaneRole::Plate || !crate::tools::annotate::drawing())
+                && (!(crate::tools::paint::active(state) || crate::tools::sculpt::active(state)) || rect.contains(p))
+            {
+                self.pick(state, rect, p)
+            } else {
+                None
+            }
+        } else if self.role == PaneRole::Plate
+            && matches!(kind, ViewportInputKind::PointerMove { buttons: 0, .. })
+            && !crate::tools::annotate::drawing()
+        {
+            state.view.hover
+        } else {
+            None
+        };
         let input = ViewportInput { rect, kind, hit };
-        if self.role != PaneRole::Plate {
-            // Tools live on Plate panes. Suppress their priority while this pane's
-            // navigator handles input, then restore the UI choices before dispatch continues.
+        if self.role != PaneRole::Plate || state.product_mode() {
+            // Tools live on Plate panes outside Product mode. Suppress their priority while this
+            // pane's navigator handles input, then restore the UI choices before dispatch continues.
             let (tool, gizmo, marker) = (state.tool, state.ui.gizmo, state.ui.marker);
             state.tool = Tool::Select;
             state.ui.gizmo = GizmoMode::Off;
@@ -3788,9 +4140,7 @@ impl FabViewport {
             return resp.consumed;
         }
         if matches!(kind, ViewportInputKind::PointerDown { .. } | ViewportInputKind::PointerMove { .. } | ViewportInputKind::PointerUp { .. } | ViewportInputKind::HoverOut) {
-            self.pointer_input = Some(if matches!(kind, ViewportInputKind::PointerMove { buttons: 0, .. }) && crate::tools::picks::active(state) {
-                ViewportInput { hit: state.view.hover, ..input }
-            } else { input });
+            self.pointer_input = Some(input);
         }
         let brush_controls = (state.ui.paint_radius, crate::tools::paint::erasing(state), state.ui.sculpt_radius, crate::tools::sculpt::operation(state));
         let mut resp = self.navigator.handle(cx, &input, state);
@@ -4016,33 +4366,64 @@ const GLARE_FRACTION: f32 = 0.4;
 /// reads the map's mean, which every such edit moves. Before the studio's key is prepared,
 /// elsewhere, and on the legacy lane (whose lanes carry the map's own exposure): the renderer's
 /// meter times the display bias, as before.
-fn display_exposure(renderer: &Renderer, vs: &ViewportState, lighting: Lighting, hdr: bool) -> f32 {
-    let metered = renderer.exposure() * display_tone(vs, lighting).0;
-    let studio = lighting.is_studio() && vs.shading == Shading::Realtime;
-    let Some(key) = renderer.ibl_sun().filter(|_| studio && hdr) else { return metered };
-    let light = makepad_render::sky::luminance(key.radiance * makepad_render::sun::env_sun_scale(&key));
-    if !(light.is_finite() && light > 0.0) { return metered }
-    STUDIO_KEY_EXPOSURE / light
+fn display_exposure(
+    renderer: &Renderer,
+    vs: &ViewportState,
+    studio_set: Option<stage::StudioSet>,
+    studio_sun: Option<makepad_scene::EnvSun>,
+    product_exposure_ev: f32,
+    hdr: bool,
+) -> f32 {
+    let is_studio = studio_set.is_some();
+    let metered = renderer.exposure() * display_tone_studio(vs, is_studio).0;
+    let studio = is_studio && vs.shading == Shading::Realtime;
+    let base = match studio_sun.or_else(|| renderer.ibl_sun()).filter(|_| studio && hdr) {
+        Some(key) => {
+            let light = makepad_render::sky::luminance(key.radiance * makepad_render::sun::env_sun_scale(&key));
+            if light.is_finite() && light > 0.0 {
+                (STUDIO_KEY_EXPOSURE / light) * studio_set.map_or(1.0, stage::StudioSet::exposure_scale)
+            } else {
+                metered
+            }
+        }
+        None => metered,
+    };
+    base * 2.0_f32.powf(product_exposure_ev)
 }
 
 /// The composite's display transform for `vs` (`FabDisplay`): the exposure, the white balance
 /// and the tone curve's contrast. A traced pane shows through the same (`TracedPane::set_display`).
-fn display_transform(renderer: &Renderer, vs: &ViewportState, lighting: Lighting, hdr: bool) -> (f32, [f32; 3], f32) {
+fn display_transform(
+    renderer: &Renderer,
+    vs: &ViewportState,
+    studio_set: Option<stage::StudioSet>,
+    studio_sun: Option<makepad_scene::EnvSun>,
+    product_exposure_ev: f32,
+    hdr: bool,
+) -> (f32, [f32; 3], f32) {
     // A studio is exposed for its key (`display_exposure`). The renderer meters an environment
     // on its mean: a studio's dark stage reads as a dim scene and the key would burn a bright
     // filament's faces into one colour.
-    let exposure = display_exposure(renderer, vs, lighting, hdr);
+    let exposure = display_exposure(renderer, vs, studio_set, studio_sun, product_exposure_ev, hdr);
     // A studio is balanced to its key, as a camera is set to the light it shoots under: a white
     // part reads white, its shadows neutral.
-    let studio = lighting.is_studio() && vs.shading == Shading::Realtime;
-    let balance = renderer.ibl_sun().filter(|_| studio).map_or([1.0; 3], |key| white_balance(key.radiance));
-    (exposure, balance, display_tone(vs, lighting).1)
+    let is_studio = studio_set.is_some();
+    let studio = is_studio && vs.shading == Shading::Realtime;
+    let balance = studio_sun
+        .or_else(|| renderer.ibl_sun())
+        .filter(|_| studio)
+        .map_or([1.0; 3], |key| white_balance(key.radiance));
+    (exposure, balance, display_tone_studio(vs, is_studio).1)
+}
+
+fn display_tone_studio(vs: &ViewportState, is_studio: bool) -> (f32, f32) {
+    if is_studio && vs.shading == Shading::Realtime { (STUDIO_EXPOSURE_BIAS, STUDIO_CONTRAST) } else { (1.0, 1.0) }
 }
 
 /// The composite's bias on the renderer's exposure and its tone curve's contrast for `vs`: a
 /// studio's in Realtime, else the renderer's own.
 fn display_tone(vs: &ViewportState, lighting: Lighting) -> (f32, f32) {
-    if lighting.is_studio() && vs.shading == Shading::Realtime { (STUDIO_EXPOSURE_BIAS, STUDIO_CONTRAST) } else { (1.0, 1.0) }
+    display_tone_studio(vs, lighting.is_studio())
 }
 
 
@@ -4174,6 +4555,8 @@ impl Widget for FabViewport {
         // Pool completion signals the UI; polling never waits or drives extra frames.
         if scene.host == Some(self.pane) {
             scene.poll_star_map(cx, &mut self.force_record, self.area);
+        }
+        if scene.host == Some(self.pane) || state.view.pane(self.pane).mode == PaneMode::Traced {
             scene.poll_studio(cx, &mut self.force_record, self.area);
         }
         let raster = state.view.pane(self.pane).mode == PaneMode::Raster;
@@ -4300,10 +4683,11 @@ impl Widget for FabViewport {
                         self.area.redraw(cx);
                     }
                     ShellAction::FrameSelected => {
-                        if let Some(b) = state.selection_bounds() {
-                            self.navigator.frame(cx, state, b, true);
-                            self.area.redraw(cx);
-                        }
+                        let b = state
+                            .selection_bounds()
+                            .unwrap_or_else(|| state.frame_all_bounds_in(self.pane));
+                        self.navigator.frame(cx, state, b, true);
+                        self.area.redraw(cx);
                     }
                     ShellAction::FrameBox(b) => {
                         self.navigator.frame(cx, state, *b, true);
@@ -4340,6 +4724,10 @@ impl Widget for FabViewport {
                     | ShellAction::SetCustomMatcap { .. }
                     | ShellAction::SetOverlays(_)
                     | ShellAction::SetLighting(_)
+                    | ShellAction::SetProductShot(_)
+                    | ShellAction::ExportRenderToPath { .. }
+                    | ShellAction::SetCustomEnvironmentExr { .. }
+                    | ShellAction::ClearCustomEnvironmentExr
                     | ShellAction::ToggleXray
                     | ShellAction::ToggleSeeThrough
                     | ShellAction::ToggleGlass
@@ -4576,7 +4964,7 @@ impl Widget for FabViewport {
                         return;
                     }
                 }
-                if self.role == PaneRole::Plate && button == PointerButton::Primary && !crate::tools::areas::active(state) {
+                if self.role == PaneRole::Plate && !state.product_mode() && button == PointerButton::Primary && !crate::tools::areas::active(state) {
                     // A press on a marker, a branch or a marked area is claimed (`press_claimed`).
                     let marker = self.pick_marker(state, rect, pos);
                     let branch = if marker.is_none() { self.pick_branch(state, rect, pos).and_then(|b| Self::branch_named(state, b)) } else { None };
@@ -4732,12 +5120,33 @@ impl Widget for FabViewport {
                 if fe.cancelled || !fe.is_over || fe.is_sweep {
                     self.pointer_input = Some(ViewportInput { rect: self.area.rect(cx), kind: ViewportInputKind::HoverOut, hit: None });
                 }
-                if self.selects_parts && button == PointerButton::Primary && fe.is_over && !fe.cancelled && !fe.is_sweep
+                if state.view.product_shot.dof.picking_focus
+                    && state.view.uses_product_rig(&state.ui, self.pane)
+                    && button == PointerButton::Primary && fe.is_over && !fe.cancelled && !fe.is_sweep
+                    && (pos - pos_start).length() < crate::nav::DRAG_THRESHOLD_PT
+                {
+                    let u = ((pos.x - rect.pos.x) / rect.size.x.max(1.0)) as f32;
+                    let v = ((pos.y - rect.pos.y) / rect.size.y.max(1.0)) as f32;
+                    let dist = self.traced.as_ref().and_then(|trace| trace.focus_distance_at_uv(u, v)).or_else(|| {
+                        self.pick(state, rect, pos).map(|hit| {
+                            let cam = state.view.camera(self.pane);
+                            let fwd = (cam.target - cam.eye).normalize();
+                            (hit.point - cam.eye).dot(fwd).max(0.01)
+                        })
+                    });
+                    let mut next = state.view.product_shot;
+                    next.dof.picking_focus = false;
+                    if let Some(d) = dist {
+                        next.dof.focus_override = Some(d.clamp(0.01, 100.0));
+                        next.dof.enabled = true;
+                    }
+                    cx.action(ShellAction::SetProductShot(next));
+                } else if (self.selects_parts || state.product_mode()) && button == PointerButton::Primary && fe.is_over && !fe.cancelled && !fe.is_sweep
                     && (pos - pos_start).length() < crate::nav::DRAG_THRESHOLD_PT
                 {
                     self.select_part_at(cx, state, rect, pos);
                 }
-                if self.role == PaneRole::Plate && button == PointerButton::Secondary && std::mem::take(&mut self.context_click)
+                if self.role == PaneRole::Plate && !state.product_mode() && button == PointerButton::Secondary && std::mem::take(&mut self.context_click)
                     && !consumed && fe.is_over && !fe.cancelled && !fe.is_sweep
                     && (pos - pos_start).length() < crate::nav::DRAG_THRESHOLD_PT
                 {
@@ -4765,10 +5174,14 @@ impl Widget for FabViewport {
                 let pos = self.pane_point(fh.abs, rect);
                 let delta = self.last_pointer.map(|p| pos - p).unwrap_or_default();
                 self.last_pointer = Some(pos);
-                let marker = (self.role == PaneRole::Plate).then(|| self.pick_marker(state, rect, pos)).flatten();
+                let marker = (self.role == PaneRole::Plate && !state.product_mode()).then(|| self.pick_marker(state, rect, pos)).flatten();
                 let marker_changed = marker != self.hovered_marker;
                 self.hovered_marker = marker;
-                let branch = if self.role == PaneRole::Plate && marker.is_none() { self.pick_branch(state, rect, pos) } else { None };
+                if marker_changed && state.analysis_mode() {
+                    crate::ui::analysis_side::set_hovered_viewport_issue(marker);
+                    crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(model_ui.analysis_side)]);
+                }
+                let branch = if self.role == PaneRole::Plate && !state.product_mode() && marker.is_none() { self.pick_branch(state, rect, pos) } else { None };
                 let branch = branch.and_then(|b| Self::branch_named(state, b));
                 let branch_changed = branch != self.hovered_branch;
                 let on_branch = branch.is_some();
@@ -4782,7 +5195,7 @@ impl Widget for FabViewport {
                 state.view.hover = hit;
                 self.hover_seen = hit.map(|h| h.element);
                 self.pointer_seen = Some(fh.abs);
-                let tints = !self.selects_parts;
+                let tints = !(self.selects_parts || state.product_mode());
                 {
                     let mut scene = state.scene_gpu.borrow_mut();
                     scene.hovered_pane = Some(self.pane);
@@ -4804,7 +5217,9 @@ impl Widget for FabViewport {
                     self.live_control(cx, state, rect, pos).map(|(comp, _)| comp)
                 };
                 self.show_control_tip(cx, control, fh.abs);
-                if marker.is_some() || on_branch || control.is_some() || self.pick_screen(cx, state, rect, pos).is_some() {
+                if state.view.product_shot.dof.picking_focus && state.view.uses_product_rig(&state.ui, self.pane) {
+                    cx.set_cursor(MouseCursor::Crosshair);
+                } else if marker.is_some() || on_branch || control.is_some() || self.pick_screen(cx, state, rect, pos).is_some() {
                     cx.set_cursor(MouseCursor::Hand);
                 }
                 if self.role == PaneRole::Plate && (state.force_shown() || self.force_tip.is_some()) {
@@ -4834,7 +5249,13 @@ impl Widget for FabViewport {
                     self.force_hover(cx, state, None, false);
                 }
                 // Marker hover is drawn only in this viewport.
-                if self.hovered_marker.take().is_some() | self.hovered_branch.take().is_some() { self.area.redraw(cx); }
+                if self.hovered_marker.take().is_some() | self.hovered_branch.take().is_some() {
+                    if state.analysis_mode() {
+                        crate::ui::analysis_side::set_hovered_viewport_issue(None);
+                        crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(model_ui.analysis_side)]);
+                    }
+                    self.area.redraw(cx);
+                }
                 let owns_hover = state.scene_gpu.borrow().hovered_pane == Some(self.pane);
                 if owns_hover { state.scene_gpu.borrow_mut().hovered_pane = None; }
                 if owns_hover && state.view.hover.is_some() {
@@ -4937,25 +5358,27 @@ impl Widget for FabViewport {
         pane.interacting = pane.pointer_held || self.trace_interacting();
         let mut scene = scene_handle.borrow_mut();
         let is_traced = state.view.pane(self.pane).mode == PaneMode::Traced;
-        let lighting = state.view.lighting_for(&state.ui);
+        let studio_set = stage::StudioSet::active(state, self.pane);
+        let extra_turn = stage::StudioSet::extra_turn_deg(state, self.pane);
+        let product_exposure_ev = if state.view.uses_product_rig(&state.ui, self.pane) { state.view.product_shot.exposure_ev } else { 0.0 };
         if scene.take_host(self.pane) {
             self.drop_fork();
             // Configure the host before a second camera can fork it, including a Traced first draw.
             let casters = scene.casters.clone();
             scene.renderer.set_cascade_casters(Some(casters));
-            scene.renderer.set_gpu_lightmap_mode(GpuLightmapMode::Realtime);
+            scene.renderer.set_gpu_lightmap_mode(if stage::StudioSet::casts_shadows(state, self.pane) { GpuLightmapMode::Realtime } else { GpuLightmapMode::Off });
             scene.renderer.set_shadow_budget(DEFAULT_SHADOW_BUDGET);
             scene.renderer.set_hdr_output(cx.gpu_info().float16_blend_targets);
             scene.renderer.set_display_transform(true);
             self.force_record = true;
             self.ssao_reset = true;
         }
-        if scene.host == Some(self.pane) {
-            scene.start_studio(cx.cx, lighting);
+        if scene.host == Some(self.pane) || is_traced {
+            scene.start_studio(cx.cx, studio_set);
         }
         let sdf_sync = if is_traced { None } else {
             // Any raster view can request the shared sky asset. The host installs it on completion.
-            scene.start_star_map(cx.cx, lighting);
+            scene.start_star_map(cx.cx, studio_set.is_some());
             Some(scene.sync_fields(cx.cx, state))
         };
         // SDF publication is shared with the eyes, so keep it above this gate. Everything
@@ -5030,12 +5453,15 @@ impl Widget for FabViewport {
         if let Some(board) = scene.board_layer.bounds(&self.board_moves) {
             bounds = aabb_union(&bounds, &Aabb { min: board.min * 0.001, max: board.max * 0.001 });
         }
-        // the sketch's splines too: the overlay draws them through this camera (a sketch of
-        // nothing but splines, seen square from above, else falls outside its planes)
-        for sp in &state.plate.sketches {
-            for p in &sp.points {
-                let q = vec3((p[0] * 1e-3) as f32, (p[1] * 1e-3) as f32, (sp.z * 1e-3) as f32);
-                bounds = if aabb_is_empty(&bounds) { Aabb { min: q, max: q } } else { aabb_union(&bounds, &Aabb { min: q, max: q }) };
+        // the sketch's splines too (in Design modeling view, where sketches are drawn): the
+        // overlay draws them through this camera (a sketch of nothing but splines, seen square
+        // from above, else falls outside its planes)
+        if state.modeling() {
+            for sp in &state.plate.sketches {
+                for p in &sp.points {
+                    let q = vec3((p[0] * 1e-3) as f32, (p[1] * 1e-3) as f32, (sp.z * 1e-3) as f32);
+                    bounds = if aabb_is_empty(&bounds) { Aabb { min: q, max: q } } else { aabb_union(&bounds, &Aabb { min: q, max: q }) };
+                }
             }
         }
         state.view.camera_mut(self.pane).fit_clip_planes(&bounds, (rect.size.x / rect.size.y.max(1.0)) as f32);
@@ -5060,7 +5486,11 @@ impl Widget for FabViewport {
                 &self.shared_board_moves
             };
             let board_poses = scene.board_layer.board_poses(moves, &mut self.traced_board_poses);
-            let white_to_trace = if self.hdr { 1.0 / display_exposure(&scene.renderer, &state.view, lighting, true) } else { 1.0 };
+            let traced_set = stage::StudioSet::from_rig(state.view.product_shot.rig);
+            let traced_sun = scene.studio_keys(traced_set).and_then(|k| k.sun);
+            let white_to_trace = if self.hdr {
+                1.0 / display_exposure(&scene.renderer, &state.view, traced_set, traced_sun, state.view.product_shot.exposure_ev, true)
+            } else { 1.0 };
             scene.product_scene.get_or_insert_with(Default::default).sync(cx.cx, state, board_poses, white_to_trace, &scene.part_glow);
         } else {
             scene.product_scene = None;
@@ -5087,13 +5517,38 @@ impl Widget for FabViewport {
                 self.force_record = false;
             }
             if let Some(trace) = &mut self.traced {
-                // Traced light is linear: it takes the HDR lane's display transform.
-                let (exposure, balance, contrast) = display_transform(&scene.renderer, &state.view, lighting, true);
-                trace.set_display(exposure, balance, contrast);
+                // Traced light is linear: it takes the HDR lane's display transform, except when a
+                // user-loaded custom EXR HDRI replaces the built-in studio map (in which case EV-0
+                // exposure is 1.0 with neutral white balance so the EXR's native radiance drives it).
+                let studio_sun = scene.studio_keys(studio_set).and_then(|keys| keys.sun);
+                let (exposure, base_exposure, balance, contrast) = if state.view.custom_hdri.is_some() {
+                    let ev_gain = 2.0_f32.powf(product_exposure_ev);
+                    (ev_gain, 1.0, [1.0; 3], 1.05)
+                } else {
+                    let (base_exp, balance, contrast) = display_transform(&scene.renderer, &state.view, studio_set, studio_sun, 0.0, true);
+                    (base_exp * 2.0_f32.powf(product_exposure_ev), base_exp, balance, contrast)
+                };
+                trace.set_display(exposure, base_exposure, balance, contrast);
                 let product = scene.product_scene.as_ref().unwrap();
-                // Studio lighting traces under the baked studio map, hung as the realtime studio hangs it.
-                let environment = scene.studio_light(lighting)
-                    .map(|light| (light, stage::studio_trace_frame(state.view.camera(self.pane), scene.studio_keys(lighting).and_then(|keys| keys.sun))));
+                // Custom EXR HDRI overrides the built-in studio map when loaded; otherwise
+                // trace under the baked studio map, hung and rotated as the realtime studio hangs it.
+                let environment = if let Some(custom_light) = state.view.custom_hdri.clone() {
+                    let to_map = |d: Vec3f| makepad_render::env_map::rotate_y(pack::to_render(d), -extra_turn);
+                    let (x, y, z) = (to_map(vec3(1.0, 0.0, 0.0)), to_map(vec3(0.0, 1.0, 0.0)), to_map(vec3(0.0, 0.0, 1.0)));
+                    Some((
+                        custom_light,
+                        makepad_raytrace::EnvironmentFrame {
+                            world_to_map: [vec3(x.x, y.x, z.x), vec3(x.y, y.y, z.y), vec3(x.z, y.z, z.z)],
+                            strength: 1.0,
+                        },
+                    ))
+                } else {
+                    studio_set.and_then(|set| {
+                        scene.studio_light(Some(set)).map(|light| {
+                            (light, stage::studio_trace_frame_for(state.view.camera(self.pane), set, studio_sun, extra_turn))
+                        })
+                    })
+                };
                 if trace.draw(cx, state, self.pane, rect, product, environment) {
                     self.next_frame = cx.new_next_frame();
                 }
@@ -5200,8 +5655,9 @@ impl Widget for FabViewport {
             state.resin_shown().and_then(|r| r.image.as_ref()).map(|im| im.id),
             state.view.matcap,
             state.view.custom_matcap.as_ref().map(|m| m.rev),
+            pick_overlay_key(state, self.pane),
         );
-        let spot = state.print.issue_spot.as_ref().filter(|s| self.role == PaneRole::Plate && !state.print.monitor_holds() && s.opacity(Cx::time_now()) > 0.0);
+        let spot = state.print.issue_spot.as_ref().filter(|s| self.role == PaneRole::Plate && !state.product_mode() && !state.print.monitor_holds() && s.opacity(Cx::time_now()) > 0.0);
         let spot_changed = spot.is_some() || self.issue_spot_drawn.is_some();
         let comp_changed = self.comp_key != Some(comp_key) || spot_changed;
         // Attached every draw, recorded or not: a pass whose attaching list is recorded again
@@ -5252,7 +5708,9 @@ impl Widget for FabViewport {
             // The fork's cascades have their own fit and borrow the shared field and electronics casters.
             review.set_cascade_casters(Some(scene.casters.clone()));
         }
-        let world = (record_comp || sample.is_some()).then(|| stage::stage_world(state, &camera, scene.studio_keys(lighting), scene.studio_map_key()));
+        let studio_keys = scene.studio_keys(studio_set);
+        let studio_map_key = studio_keys.and_then(|k| k.sun).or_else(|| scene.studio_map_key());
+        let world = (record_comp || sample.is_some()).then(|| stage::stage_world_for(state, self.pane, &camera, studio_keys, studio_map_key));
         let light = world.as_ref().map(|world| {
             if scene.host == Some(self.pane) {
                 scene.sdf_light(world, self.hdr)
@@ -5300,11 +5758,11 @@ impl Widget for FabViewport {
             }
             // Check after the selected world was drawn: an old sky may still be bound
             // while the first requested studio prepares in the background.
-            if scene.host == Some(self.pane) && !scene.studio_lit && scene.studio_keys(lighting).is_some()
+            if scene.host == Some(self.pane) && !scene.studio_lit && scene.studio_keys(studio_set).is_some()
                 && scene.renderer.environment_ready() && !scene.renderer.environment_pending()
             {
                 scene.studio_lit = true;
-                log!("fab studio: the view is lit ({})", lighting.label());
+                log!("fab studio: the view is lit ({})", studio_set.map_or("Daylight", stage::StudioSet::label));
             }
         } else {
             self.spare_scene_key = Some(scene_key);
@@ -5385,9 +5843,10 @@ impl Widget for FabViewport {
             {
                 let mut scene = scene_handle.borrow_mut();
                 let scene = &mut *scene;
+                let studio_sun = scene.studio_keys(studio_set).and_then(|k| k.sun);
                 let renderer = Self::pane_renderer(scene.host == Some(self.pane), &mut scene.renderer, &mut self.review, &scene.model_id);
                 // Emission is in display whites; the layer stores lit-texel units.
-                let glow_gain = if self.hdr { 1.0 / display_exposure(renderer, &state.view, lighting, true) } else { 1.0 };
+                let glow_gain = if self.hdr { 1.0 / display_exposure(renderer, &state.view, studio_set, studio_sun, product_exposure_ev, true) } else { 1.0 };
                 self.glow_white = glow_gain;
                 let cx3d = &mut Cx3d::new(cx.cx);
                 cx3d.begin_scene_3d(aux_state);
@@ -5736,7 +6195,7 @@ mod tests {
         let lighting = state.view.lighting_for(&state.ui);
         assert_eq!(lighting, Lighting::Studio);
         let mut scene = state.scene_gpu.borrow_mut();
-        scene.start_star_map(&mut cx, lighting);
+        scene.start_star_map(&mut cx, lighting.is_studio());
         assert!(!scene.star_map_asked, "Studio must leave the first sky request pending");
         assert!(scene.star_map_task.is_none(), "Studio must not submit star-map work");
     }
@@ -5899,7 +6358,10 @@ fn pick_ray_where(state: &AppState, pane: PaneId, ray: &crate::model::query::Ray
     let ray = *ray;
     let field = state.sdf.as_ref().map(|l| l.borrow());
     let poses = state.pane_poses(pane);
-    let shown = |id| state.is_visible(id) && !state.plate.is_context(id) && !state.is_ghost_under(poses, id) && !state.case_hidden_in(pane, id);
+    let shown = |id| state.is_visible(id)
+        && !state.plate.is_context(id)
+        && (!state.is_ghost_under(poses, id) || state.is_pickable_sheet(id))
+        && !state.case_hidden_in(pane, id);
     // A marked part is drawn from its installed step mesh, including when the
     // final part also has a field registered with the viewport.
     let step = state.steps.shown.and(state.steps.part.as_ref()).and_then(|id| state.plate.parts.iter().find(|p| &p.object == id)?.element);
@@ -5994,4 +6456,278 @@ fn camera_jump(action: &ShellAction) -> bool {
         | ShellAction::FrameSelected | ShellAction::FrameBox(_) | ShellAction::FrameFrom { .. }
         | ShellAction::PresetView(_) | ShellAction::ToggleOrtho
     )
+}
+
+#[cfg(test)]
+mod pick_overlay_key_tests {
+    use super::*;
+
+    #[test]
+    fn pick_overlay_key_tracks_exact_hover_and_selection_changes() {
+        let mut state = AppState::default();
+        let pane = PaneId::PLATE_ZERO;
+        let cam = *state.view.camera(pane);
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(800.0, 600.0) };
+
+        let k_empty = pick_overlay_key(&state, pane);
+
+        // Hovering an exact edge updates pick_overlay_key even when camera & scene_revision are unchanged.
+        state.picks.under = Some(crate::tools::picks::Under {
+            at: dvec2(400.0, 300.0),
+            words: "edge op2.bottom, op2.side(0)".into(),
+            view: (cam, rect),
+            outline: Some(("merge1/merged_done".into(), vec![vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]])),
+            surface: None,
+            object: "merge1/merged_done".into(),
+            tint: Vec::new(),
+            tick: None,
+            point: None,
+        });
+        let k_hover1 = pick_overlay_key(&state, pane);
+        assert_ne!(k_hover1, k_empty, "hover outline invalidates composite cache");
+
+        // Moving hover onto a different edge updates the key again.
+        state.picks.under.as_mut().unwrap().outline =
+            Some(("merge1/merged_done".into(), vec![vec![[0.0, 10.0, 0.0], [10.0, 10.0, 0.0]]]));
+        let k_hover2 = pick_overlay_key(&state, pane);
+        assert_ne!(k_hover2, k_hover1, "switching hovered edge invalidates composite cache");
+
+        // Clicking (bumping picks.rev) and hovering a chat chip (`lit`) each invalidate the composite cache.
+        state.picks.under = None;
+        state.picks.rev += 1;
+        let k_picked = pick_overlay_key(&state, pane);
+        assert_ne!(k_picked, k_empty, "selecting a pick invalidates composite cache");
+
+        state.picks.lit = Some("p1".into());
+        let k_lit = pick_overlay_key(&state, pane);
+        assert_ne!(k_lit, k_picked, "highlighting a pick chip invalidates composite cache");
+    }
+
+    #[test]
+    fn selected_and_hovered_faces_highlight_surface_instead_of_boundary_edges() {
+        use crate::tools::picks::{PickSurface, PickView, Under};
+        let mut state = AppState::default();
+        let pane = PaneId::PLATE_ZERO;
+        let cam = *state.view.camera(pane);
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(800.0, 600.0) };
+        state.plate.parts.push(PlatePart {
+            object: "box1/box1".into(),
+            script: "box1".into(),
+            name: "box1".into(),
+            model_from_printer: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            ..Default::default()
+        });
+
+        let right_surface = Arc::new(PickSurface {
+            positions: vec![
+                [10.0, -10.0, -10.0],
+                [10.0, 10.0, -10.0],
+                [10.0, 10.0, 10.0],
+                [10.0, -10.0, 10.0],
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        });
+        let top_surface = Arc::new(PickSurface {
+            positions: vec![
+                [-10.0, -10.0, 10.0],
+                [10.0, -10.0, 10.0],
+                [10.0, 10.0, 10.0],
+                [-10.0, 10.0, 10.0],
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        });
+        let outline = Arc::new(vec![
+            vec![[10.0, -10.0, -10.0], [10.0, 10.0, -10.0]],
+            vec![[10.0, 10.0, -10.0], [10.0, 10.0, 10.0]],
+        ]);
+
+        // 1. Selected face with surface mesh highlights its triangles (group 1) and emits NO pick_lines.
+        state.picks.list = Arc::new(vec![PickView {
+            id: "p1".into(),
+            kind: "face".into(),
+            label: "box1.right".into(),
+            object: "box1/box1".into(),
+            at: Some(([10.0, 0.0, 0.0], [1.0, 0.0, 0.0])),
+            bounds: None,
+            outline: outline.clone(),
+            surface: Some(right_surface.clone()),
+            tint: Vec::new(),
+        }]);
+        let lines = pick_lines(&state, pane);
+        assert!(lines[2].is_empty() && lines[3].is_empty(), "selected face with surface must not draw boundary edges");
+        let faces = pick_faces(&state, pane);
+        assert!(faces[0].0.is_empty());
+        assert_eq!(faces[1].0.len(), 6, "selected face emits 2 triangles (6 indices)");
+        assert_eq!(faces[1].1.len(), 4 * VERTEX_STRIDE, "selected face emits 4 world vertices");
+        assert!(faces[2].0.is_empty());
+
+        // 2. Chat-chip hover moves the face highlight to group 2 (lit) without re-enabling edges.
+        state.picks.lit = Some("p1".into());
+        assert!(pick_lines(&state, pane)[3].is_empty());
+        let faces_lit = pick_faces(&state, pane);
+        assert!(faces_lit[1].0.is_empty());
+        assert_eq!(faces_lit[2].0.len(), 6);
+        state.picks.lit = None;
+
+        // 3. Hovering a different face highlights group 0 and suppresses hover boundary edges.
+        state.picks.under = Some(Under {
+            at: dvec2(400.0, 200.0),
+            words: "face box1.top".into(),
+            view: (cam, rect),
+            outline: Some(("box1/box1".into(), (*outline).clone())),
+            surface: Some(top_surface.clone()),
+            object: "box1/box1".into(),
+            tint: Vec::new(),
+            tick: None,
+            point: None,
+        });
+        let k_top = pick_overlay_key(&state, pane);
+        assert!(pick_lines(&state, pane)[1].is_empty(), "hovered face with surface must not draw boundary edges");
+        let faces_hover = pick_faces(&state, pane);
+        assert_eq!(faces_hover[0].0.len(), 6, "hovered face highlights in group 0");
+        assert_eq!(faces_hover[1].0.len(), 6, "selected face stays highlighted in group 1");
+
+        // 4. Hovering the SAME already-selected face suppresses duplicate hover tint to avoid muddy blending.
+        state.picks.under.as_mut().unwrap().words = "face box1.right".into();
+        state.picks.under.as_mut().unwrap().surface = Some(right_surface);
+        let k_right = pick_overlay_key(&state, pane);
+        assert_ne!(k_top, k_right, "switching hovered face surface invalidates composite cache");
+        let faces_same = pick_faces(&state, pane);
+        assert!(faces_same[0].0.is_empty(), "hovering already-selected face must not double-tint");
+        assert_eq!(faces_same[1].0.len(), 6);
+
+        // 5. Edge picks still draw via pick_lines and emit nothing in pick_faces.
+        state.picks.under = None;
+        state.picks.list = Arc::new(vec![PickView {
+            id: "p2".into(),
+            kind: "edge".into(),
+            label: "box1.right, box1.top".into(),
+            object: "box1/box1".into(),
+            at: None,
+            bounds: None,
+            outline: outline.clone(),
+            surface: None,
+            tint: Vec::new(),
+        }]);
+        assert_eq!(pick_lines(&state, pane)[2].len(), 2, "edge pick keeps outline lines");
+        assert!(pick_faces(&state, pane).iter().all(|(idx, _)| idx.is_empty()));
+
+        // 6. Face pick without surface mesh gracefully falls back to outline lines.
+        state.picks.list = Arc::new(vec![PickView {
+            id: "p3".into(),
+            kind: "face".into(),
+            label: "box1.right".into(),
+            object: "box1/box1".into(),
+            at: None,
+            bounds: None,
+            outline,
+            surface: None,
+            tint: Vec::new(),
+        }]);
+        assert_eq!(pick_lines(&state, pane)[2].len(), 2, "face without surface falls back to outline");
+
+        // 7. Feature picks with surface mesh highlight their triangles (group 1) and suppress boundary edges.
+        state.picks.list = Arc::new(vec![PickView {
+            id: "p4".into(),
+            kind: "feature".into(),
+            label: "extrude1".into(),
+            object: "box1/box1".into(),
+            at: None,
+            bounds: None,
+            outline: Arc::new(vec![vec![[10.0, -10.0, -10.0], [10.0, 10.0, -10.0]]]),
+            surface: Some(top_surface.clone()),
+            tint: Vec::new(),
+        }]);
+        let feat_lines = pick_lines(&state, pane);
+        assert!(feat_lines[2].is_empty() && feat_lines[3].is_empty(), "selected feature with surface must not draw boundary edges");
+        assert_eq!(pick_faces(&state, pane)[1].0.len(), 6, "selected feature highlights its surface triangles");
+
+        // 8. Topology edge wireframe (out[0]) is suppressed in Face-only and Any modes, shown in Edge mode.
+        state.plate.parts[0].sub_topology = Some(Arc::new(crate::api::PartSubTopology {
+            edges: vec![vec![[10.0, -10.0, -10.0], [10.0, 10.0, -10.0]]],
+            vertices: Vec::new(),
+        }));
+        state.ui.gizmo = crate::api::GizmoMode::Shape;
+        state.picks.filter = crate::tools::picks::PickFilter::FACE_ONLY;
+        assert!(pick_lines(&state, pane)[0].is_empty(), "face-only mode must not draw sharp-edge wireframe");
+        state.picks.filter = crate::tools::picks::PickFilter::ANY;
+        assert!(pick_lines(&state, pane)[0].is_empty(), "any mode must not draw all-edges blue wireframe");
+        state.picks.filter = crate::tools::picks::PickFilter::EDGE_ONLY;
+        assert_eq!(pick_lines(&state, pane)[0].len(), 1, "edge-only mode still draws selectable edge guides");
+    }
+
+    #[test]
+    fn pick_ray_in_hits_flat_sheet_but_ignores_ordinary_ghost_parts() {
+        let mut state = AppState::default();
+        let pane = PaneId::PLATE_ZERO;
+        state.scene = Arc::new(Scene::from_model(crate::model::fixture::parts(), &mut |_| {}));
+        assert!(state.scene.elements.len() >= 2);
+        let sheet_el = ElementId::from_index(0);
+        let ghost_el = ElementId::from_index(1);
+        state.plate.parts = vec![
+            PlatePart {
+                object: "sketch1/sheet1".into(),
+                script: "sketch1".into(),
+                name: "sheet1".into(),
+                element: Some(sheet_el),
+                printed: false,
+                ..Default::default()
+            },
+            PlatePart {
+                object: "box1/box1".into(),
+                script: "box1".into(),
+                name: "box1".into(),
+                element: Some(ghost_el),
+                printed: false,
+                ..Default::default()
+            },
+        ];
+        state.plate.sketch_solids.push((
+            "sketch1".into(),
+            "sheet1".into(),
+            SketchMake::Wall {
+                of: "open1".into(),
+                rim: "rim1".into(),
+                height: 20.0,
+                thickness: 2.0,
+                outward: true,
+                sheet: true,
+                taper: [1.0, 1.0],
+            },
+        ));
+        let poses = state.pane_poses(pane);
+        assert!(state.is_ghost_under(poses, sheet_el), "flat sheet draws in ghost pass");
+        assert!(state.is_pickable_sheet(sheet_el), "flat sheet stays directly pickable");
+        assert!(state.is_ghost_under(poses, ghost_el), "unprinted non-sheet part is a ghost");
+        assert!(!state.is_pickable_sheet(ghost_el), "ordinary unprinted ghost is not a sheet");
+
+        let ray_toward = |el: ElementId| {
+            let b = state.scene.element(el).unwrap().bounds;
+            let c = crate::model::bounds::aabb_center(&b);
+            let origin = vec3(c.x, c.y, b.max.z + 1.0);
+            crate::model::query::Ray::new(origin, vec3(0.0, 0.0, -1.0))
+        };
+
+        let sheet_hit = pick_ray_in(&state, pane, &ray_toward(sheet_el));
+        assert_eq!(sheet_hit.map(|h| h.element), Some(sheet_el), "clicking a flat sheet selects it");
+
+        let ghost_hit = pick_ray_in(&state, pane, &ray_toward(ghost_el));
+        assert_ne!(ghost_hit.map(|h| h.element), Some(ghost_el), "ordinary unprinted ghost stays unpickable");
+
+        // Arriving sheets are excluded from picking.
+        state.plate.parts[0].arriving = true;
+        assert!(!state.is_pickable_sheet(sheet_el));
+        assert_ne!(pick_ray_in(&state, pane, &ray_toward(sheet_el)).map(|h| h.element), Some(sheet_el));
+        state.plate.parts[0].arriving = false;
+
+        // Thickened walls (`sheet: false`) are no longer classified as flat sheets.
+        if let SketchMake::Wall { sheet, .. } = &mut state.plate.sketch_solids[0].2 {
+            *sheet = false;
+        }
+        assert!(!state.plate.is_sheet_part(&state.plate.parts[0]));
+    }
 }

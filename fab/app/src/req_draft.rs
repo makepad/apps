@@ -3,7 +3,7 @@ use fab_elec_design::By;
 use fab_elec_view::req_list::{DraftView, NO_AI_MODEL};
 use fab_elec_view::snapshot::{ProposalAuthor, ProposalId, ProposalState, ProposalView};
 use makepad_ai_services::state::{EngineState, Status};
-use makepad_app_shell::chat::ChatSaid;
+use crate::chat_dock::ChatSaid;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 

@@ -1,7 +1,7 @@
 //! Picks: what the person points at in the Edit shape mode (E), for the AI. A click picks what is
 //! under the pointer, Shift adds or takes off, a double click picks the whole body; holding the
 //! press still opens Select Other, everything along the pointer's ray. The kind filter (Any,
-//! Face, Edge, Feature, Body) says what a click takes; on a part drawn from its field a face is
+//! Face, Edge, Vertex, Body) says what a click takes; on a part drawn from its field a face is
 //! the edit there and an edge a crease or an edit's own edges. The model worker resolves and
 //! describes each pick (`fab.select`); the view keeps what it draws: a marker at each pick's spot
 //! (a box for a pick named without one), an exact part's face or edge outlined, what a click
@@ -32,6 +32,13 @@ use std::sync::Arc;
 
 type V3 = [f64; 3];
 
+/// Compact triangle surface of a picked or hovered exact face, in the solid's model frame (mm).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PickSurface {
+    pub positions: Vec<V3>,
+    pub indices: Vec<u32>,
+}
+
 /// One pick as the view draws it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PickView {
@@ -48,6 +55,9 @@ pub struct PickView {
     pub bounds: Option<(V3, V3)>,
     /// An exact part's face outline or edge curves, in that frame.
     pub outline: Arc<Vec<Vec<V3>>>,
+    /// On an exact face pick, the face's triangle mesh in that frame so the viewport highlights
+    /// the face surface itself rather than its boundary edges.
+    pub surface: Option<Arc<PickSurface>>,
     /// On a part drawn from its field, the features it lights up and how strongly
     /// (`csg_sdf::SdfNode::Id` ids): an edit's, a crease's two at half.
     pub tint: Vec<(u32, f32)>,
@@ -61,16 +71,17 @@ pub enum PickKind {
     /// the edit; on any other the feature.
     #[default]
     Any,
-    /// An exact part's face; the edit on a part drawn from its field.
+    /// An exact part's face (falling back to its feature); the feature/edit on a field or mesh part.
     Face,
     /// An exact part's edge; a crease or an edit's own edges on a part drawn from its field.
     Edge,
-    Feature,
+    /// An exact part's corner vertex (where three or more sharp edges meet).
+    Vertex,
     Body,
 }
 
 impl PickKind {
-    pub const ALL: [PickKind; 5] = [PickKind::Any, PickKind::Face, PickKind::Edge, PickKind::Feature, PickKind::Body];
+    pub const ALL: [PickKind; 5] = [PickKind::Vertex, PickKind::Edge, PickKind::Face, PickKind::Body, PickKind::Any];
 
     /// As the worker takes it.
     pub fn name(self) -> &'static str {
@@ -78,7 +89,7 @@ impl PickKind {
             PickKind::Any => "any",
             PickKind::Face => "face",
             PickKind::Edge => "edge",
-            PickKind::Feature => "feature",
+            PickKind::Vertex => "vertex",
             PickKind::Body => "body",
         }
     }
@@ -88,8 +99,137 @@ impl PickKind {
             PickKind::Any => "Any",
             PickKind::Face => "Face",
             PickKind::Edge => "Edge",
-            PickKind::Feature => "Feature",
+            PickKind::Vertex => "Vertex",
             PickKind::Body => "Body",
+        }
+    }
+}
+
+/// Active set of selectable element kinds (combinable via Shift-click).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PickFilter {
+    /// Bitmask of concrete element kinds (`VERTEX | EDGE | FACE | BODY`). Always non-zero.
+    bits: u8,
+    /// True when activated via the single `Any` preset (`VERTEX | EDGE | FACE` lit as `k_any`).
+    any_preset: bool,
+}
+
+impl Default for PickFilter {
+    fn default() -> Self {
+        Self::ANY
+    }
+}
+
+impl PickFilter {
+    pub const VERTEX: u8 = 1 << 0;
+    pub const EDGE: u8 = 1 << 1;
+    pub const FACE: u8 = 1 << 2;
+    pub const BODY: u8 = 1 << 3;
+    const SUB_ALL: u8 = Self::VERTEX | Self::EDGE | Self::FACE;
+
+    pub const ANY: Self = Self { bits: Self::SUB_ALL, any_preset: true };
+    pub const VERTEX_ONLY: Self = Self { bits: Self::VERTEX, any_preset: false };
+    pub const EDGE_ONLY: Self = Self { bits: Self::EDGE, any_preset: false };
+    pub const FACE_ONLY: Self = Self { bits: Self::FACE, any_preset: false };
+    pub const BODY_ONLY: Self = Self { bits: Self::BODY, any_preset: false };
+
+    pub const fn from_kind(kind: PickKind) -> Self {
+        match kind {
+            PickKind::Any => Self::ANY,
+            PickKind::Vertex => Self::VERTEX_ONLY,
+            PickKind::Edge => Self::EDGE_ONLY,
+            PickKind::Face => Self::FACE_ONLY,
+            PickKind::Body => Self::BODY_ONLY,
+        }
+    }
+
+    pub const fn has_vertex(self) -> bool { (self.bits & Self::VERTEX) != 0 }
+    pub const fn has_edge(self) -> bool { (self.bits & Self::EDGE) != 0 }
+    pub const fn has_face(self) -> bool { (self.bits & Self::FACE) != 0 }
+    pub const fn has_body(self) -> bool { (self.bits & Self::BODY) != 0 }
+
+    /// True when at least one sub-element kind (Vertex, Edge, or Face) is enabled.
+    pub const fn has_subelement(self) -> bool {
+        (self.bits & Self::SUB_ALL) != 0
+    }
+
+    /// True when this filter is the single `Any` preset (`k_any` lights up instead of 3 buttons).
+    pub const fn is_any_preset(self) -> bool {
+        self.any_preset && self.bits == Self::SUB_ALL
+    }
+
+    /// True when the given toolbar button should render as active (lit blue).
+    pub const fn button_active(self, kind: PickKind) -> bool {
+        match kind {
+            PickKind::Any => self.is_any_preset(),
+            PickKind::Vertex => !self.is_any_preset() && self.has_vertex(),
+            PickKind::Edge => !self.is_any_preset() && self.has_edge(),
+            PickKind::Face => !self.is_any_preset() && self.has_face(),
+            PickKind::Body => self.has_body(),
+        }
+    }
+
+    /// True when a plain click (without Shift) on `kind` should toggle Shape picking off.
+    pub const fn is_sole_kind(self, kind: PickKind) -> bool {
+        match kind {
+            PickKind::Any => self.is_any_preset(),
+            PickKind::Vertex => self.bits == Self::VERTEX,
+            PickKind::Edge => self.bits == Self::EDGE,
+            PickKind::Face => self.bits == Self::FACE,
+            PickKind::Body => self.bits == Self::BODY,
+        }
+    }
+
+    /// Shift-click toggle: adds or removes `kind` from the active selection set while always
+    /// keeping at least one mode active.
+    pub const fn toggle_kind(self, kind: PickKind) -> Self {
+        let bit = match kind {
+            PickKind::Vertex => Self::VERTEX,
+            PickKind::Edge => Self::EDGE,
+            PickKind::Face => Self::FACE,
+            PickKind::Body => Self::BODY,
+            PickKind::Any => {
+                let next = self.bits | Self::SUB_ALL;
+                return Self {
+                    bits: next,
+                    any_preset: next == Self::SUB_ALL,
+                };
+            }
+        };
+        let next = if (self.bits & bit) != 0 {
+            let cleared = self.bits & !bit;
+            if cleared == 0 { self.bits } else { cleared }
+        } else {
+            self.bits | bit
+        };
+        Self { bits: next, any_preset: false }
+    }
+
+    /// True when the user explicitly narrowed to sub-elements (Vertex/Edge/Face, without Body or
+    /// generic Any), so picking inside subtracted holes takes priority over floating overlays.
+    pub const fn is_explicit_subpick(self) -> bool {
+        !self.is_any_preset() && !self.has_body() && self.has_subelement()
+    }
+
+    /// Canonical wire token passed as `kind` to the model worker (`fab.select`).
+    pub const fn worker_name(self) -> &'static str {
+        match self.bits {
+            Self::VERTEX => "vertex",
+            Self::EDGE => "edge",
+            Self::FACE => "face",
+            Self::BODY => "body",
+            0b0011 => "vertex+edge",
+            0b0101 => "vertex+face",
+            0b0110 => "edge+face",
+            0b0111 => "any",
+            0b1001 => "vertex+body",
+            0b1010 => "edge+body",
+            0b1100 => "face+body",
+            0b1011 => "vertex+edge+body",
+            0b1101 => "vertex+face+body",
+            0b1110 => "edge+face+body",
+            0b1111 => "vertex+edge+face+body",
+            _ => "any",
         }
     }
 }
@@ -135,10 +275,9 @@ impl PickCommand {
 
 /// The pick commands in the order the strip offers them.
 pub const PICK_COMMANDS: &[PickCommand] = &[
-    PickCommand { command: "round", label: "Round", slot: 2, kinds: &["edge", "chain", "crease", "edges"], strip: true },
-    PickCommand { command: "chamfer", label: "Chamfer", slot: 3, kinds: &["edge", "chain"], strip: true },
+    PickCommand { command: "round", label: "Round", slot: 2, kinds: &["edge", "chain", "vertex", "crease", "edges"], strip: true },
+    PickCommand { command: "chamfer", label: "Chamfer", slot: 3, kinds: &["edge", "chain", "vertex"], strip: true },
     PickCommand { command: "pull", label: "Pull", slot: 1, kinds: &["face"], strip: true },
-    PickCommand { command: "hole", label: "Hole", slot: 6, kinds: &["face"], strip: true },
     PickCommand { command: "shell", label: "Shell", slot: 5, kinds: &["face"], strip: true },
     PickCommand { command: "insert selector", label: "Insert Selector", slot: 4, kinds: &[], strip: false },
 ];
@@ -222,7 +361,7 @@ pub struct PickState {
     pub list: Arc<Vec<PickView>>,
     /// The worker's revision of `list`.
     pub rev: u64,
-    pub filter: PickKind,
+    pub filter: PickFilter,
     /// The pick lit up: its chat chip under the pointer.
     pub lit: Option<String>,
     /// What a click under the pointer would pick, in words, at the pointer.
@@ -233,10 +372,14 @@ pub struct PickState {
     pub menu: Option<MarkingMenu>,
     /// The last command the person committed on a pick.
     pub repeat: Option<Repeat>,
+    /// True when `GizmoMode::Shape` was entered via a sequential second click on a selected model
+    /// (rather than explicitly choosing a pick filter in the toolbar / pressing E / arming Modify).
+    pub sequential: bool,
 }
 
 /// Where the pointer rests: its ray (plate mm), plate mm per pixel at the eye and per mm of
-/// depth, the window point, and the view it rests on (camera and rect).
+/// depth, the window point, the view it rests on (camera and rect), and whether Alt is held for
+/// live edge-loop preview.
 #[derive(Clone, Copy, Debug)]
 pub struct Hover {
     pub scene: SceneHit,
@@ -245,6 +388,7 @@ pub struct Hover {
     pub pixel: [f64; 2],
     pub at: DVec2,
     pub view: (Camera, Rect),
+    pub edge_loop: bool,
 }
 
 /// What a click at the pointer would pick, in words. It speaks for the view it was asked in:
@@ -258,12 +402,16 @@ pub struct Under {
     /// On an exact part: the printed object, and the outline of what a click would take there
     /// (model frame).
     pub outline: Option<(String, Vec<Vec<V3>>)>,
+    /// On an exact face hover: the face's triangle mesh in `object`'s model frame (mm).
+    pub surface: Option<Arc<PickSurface>>,
     /// The printed object it is on.
     pub object: String,
     /// On a part drawn from its field: as [`PickView::tint`]; on a crease, its point and way
     /// along it (model frame).
     pub tint: Vec<(u32, f32)>,
     pub tick: Option<(V3, V3)>,
+    /// Snapped 3D corner point in `object`'s model frame when hovering a vertex.
+    pub point: Option<V3>,
 }
 
 /// A hit (or miss) on the scene installed when the pointer event arrived.
@@ -277,16 +425,24 @@ pub struct SceneHit {
 #[derive(Clone, Debug)]
 pub enum PickAction {
     /// A click: the pointer's ray (plate mm), plate mm per pixel at the eye and per mm of depth,
-    /// Shift (adds, or takes off what is picked), a double click (the body).
-    At { scene: SceneHit, from: V3, dir: V3, pixel: [f64; 2], add: bool, body: bool },
+    /// Shift (adds, or takes off what is picked), a double click (the body), and Alt (edge loop).
+    At { scene: SceneHit, from: V3, dir: V3, pixel: [f64; 2], add: bool, body: bool, edge_loop: bool },
+    /// A sequential second click on an already-selected model in Select mode: enters sub-element
+    /// selection (`GizmoMode::Shape`, `PickKind::Any`, `sequential: true`) and picks the sub-element
+    /// (face, edge, edge loop when Alt is held, or vertex) under the pointer.
+    SequentialEnter { scene: SceneHit, from: V3, dir: V3, pixel: [f64; 2], edge_loop: bool },
     /// The pointer rests; None: it left.
     Hover(Option<Hover>),
     /// Press and hold: Select Other at `at`.
     Other { scene: SceneHit, from: V3, dir: V3, pixel: [f64; 2], at: DVec2, add: bool },
     /// Select Other's row `n` was chosen; None: it closed.
     Row(Option<usize>),
-    /// A kind for the filter.
+    /// Set the pick filter exclusively to `PickKind`.
     Filter(PickKind),
+    /// Shift-click toggle: add or remove `PickKind` in the active filter combination.
+    ToggleFilter(PickKind),
+    /// Clear all active picks (and end any running pick command).
+    Clear,
 }
 
 /// Plate mm per pixel of a view: at the eye, and per mm of depth.
@@ -556,6 +712,31 @@ pub fn active(state: &AppState) -> bool {
     state.ui.gizmo == GizmoMode::Shape && state.tool == Tool::Select && state.ui.in_mode(PlateMode::Design)
 }
 
+/// True when one model is selected in Design Select mode (`GizmoMode::Off`), so hovering over
+/// that selected model previews its sub-elements (face, edge, vertex) and a second click drills
+/// straight into sub-element selection.
+pub fn sequential_ready(state: &AppState) -> bool {
+    state.ui.gizmo == GizmoMode::Off
+        && state.tool == Tool::Select
+        && state.ui.in_mode(PlateMode::Design)
+        && !state.ui.lay_flat
+        && !state.parts_under_slice()
+        && state.scene_state.selection.len() == 1
+}
+
+/// True when sub-element hover feedback should be queried and shown: either in Edit shape mode
+/// (`active`) or while hovering an already-selected model in `sequential_ready`.
+pub fn hover_active(state: &AppState) -> bool {
+    active(state) || sequential_ready(state)
+}
+
+/// True when the user explicitly chose Face, Edge or Vertex selection mode (or a combination of
+/// them) in Edit shape, so picking sub-elements (including inside subtracted holes) takes priority
+/// over floating overlays.
+pub fn explicit_subpick(state: &AppState) -> bool {
+    active(state) && state.picks.filter.is_explicit_subpick()
+}
+
 /// A point in `object`'s model frame mapped onto the plate (mm), including any live whole-part
 /// pose (`SceneState::pose`) or focused subobject transform nudge so pick markers & outlines
 /// follow drags in realtime.
@@ -593,6 +774,110 @@ pub fn on_plate(state: &AppState, object: &str, p: V3) -> Option<V3> {
     on_plate_for(state, object, None, p)
 }
 
+/// Returns whether a projected corner vertex `plate_m` (meters) at screen point `sp` is visible
+/// (not occluded behind another front-facing surface of the scene).
+pub fn vertex_visible(state: &AppState, pane: PaneId, proj: &ViewProjector, plate_m: Vec3f, sp: DVec2) -> bool {
+    let vis_ray = proj.ray(sp);
+    let t_v = (plate_m - vis_ray.origin).dot(vis_ray.dir);
+    if t_v <= 0.0 {
+        return false;
+    }
+    if state.scene.is_empty() {
+        return true;
+    }
+    let visible = |id: ElementId| state.is_visible(id) && !state.plate.is_context(id) && !state.case_hidden_in(pane, id);
+    !state
+        .scene
+        .bvh
+        .raycast(&state.scene.batches, &vis_ray, &visible)
+        .is_some_and(|h| h.t < t_v - 0.0015)
+}
+
+/// If `pos` is within `radius_px` of a visible, unoccluded exact-part corner vertex dot, returns
+/// the owning part's `ElementId`. Used so clicking the outer silhouette half of a vertex dot does
+/// not clear selection before the worker resolves the off-mesh vertex ray pick.
+pub fn vertex_dot_at(state: &AppState, pane: PaneId, proj: &ViewProjector, pos: DVec2, radius_px: f64) -> Option<ElementId> {
+    let has_sel = !state.scene_state.selection.set.is_empty();
+    let mut best: Option<(f64, ElementId)> = None;
+    for part in &state.plate.parts {
+        if part.hidden || part.insert || part.engine != PartEngine::Exact {
+            continue;
+        }
+        let Some(el) = part.element else { continue };
+        if has_sel && !state.scene_state.selection.contains(el) {
+            continue;
+        }
+        let Some(topo) = &part.sub_topology else { continue };
+        for &v in &topo.vertices {
+            let Some(plate_mm) = on_plate(state, &part.object, v) else { continue };
+            let plate_m = vec3(plate_mm[0] as f32 * 0.001, plate_mm[1] as f32 * 0.001, plate_mm[2] as f32 * 0.001);
+            let Some(sp) = proj.project(plate_m) else { continue };
+            let dist = (sp - pos).length();
+            if dist > radius_px {
+                continue;
+            }
+            if best.is_some_and(|(d, _)| dist >= d) {
+                continue;
+            }
+            if !vertex_visible(state, pane, proj, plate_m, sp) {
+                continue;
+            }
+            best = Some((dist, el));
+        }
+    }
+    best.map(|(_, el)| el)
+}
+
+/// If `pos` is within `radius_px` of a visible, unoccluded sharp edge of an exact part, returns
+/// the owning part's `ElementId`. Used so hovering/clicking the outer silhouette half of an outer
+/// edge does not drop hover or clear selection before the worker resolves the off-mesh edge ray.
+pub fn edge_near_at(state: &AppState, pane: PaneId, proj: &ViewProjector, pos: DVec2, radius_px: f64) -> Option<ElementId> {
+    let has_sel = !state.scene_state.selection.set.is_empty();
+    let mut best: Option<(f64, ElementId)> = None;
+    for part in &state.plate.parts {
+        if part.hidden || part.insert || part.engine != PartEngine::Exact {
+            continue;
+        }
+        let Some(el) = part.element else { continue };
+        if has_sel && !state.scene_state.selection.contains(el) {
+            continue;
+        }
+        let Some(topo) = &part.sub_topology else { continue };
+        for poly in &topo.edges {
+            if poly.len() < 2 {
+                continue;
+            }
+            let mut prev: Option<(DVec2, Vec3f)> = None;
+            for &pt in poly {
+                let Some(plate_mm) = on_plate(state, &part.object, pt) else {
+                    prev = None;
+                    continue;
+                };
+                let plate_m = vec3(plate_mm[0] as f32 * 0.001, plate_mm[1] as f32 * 0.001, plate_mm[2] as f32 * 0.001);
+                let Some(sp) = proj.project(plate_m) else {
+                    prev = None;
+                    continue;
+                };
+                if let Some((a2, a3)) = prev {
+                    let ab = sp - a2;
+                    let len2 = ab.x * ab.x + ab.y * ab.y;
+                    let t = if len2 > 1e-9 { (((pos.x - a2.x) * ab.x + (pos.y - a2.y) * ab.y) / len2).clamp(0.0, 1.0) } else { 0.0 };
+                    let q2 = dvec2(a2.x + ab.x * t, a2.y + ab.y * t);
+                    let dist = (q2 - pos).length();
+                    if dist <= radius_px && best.is_none_or(|(d, _)| dist < d) {
+                        let q3 = a3 + (plate_m - a3) * (t as f32);
+                        if vertex_visible(state, pane, proj, q3, q2) {
+                            best = Some((dist, el));
+                        }
+                    }
+                }
+                prev = Some((sp, plate_m));
+            }
+        }
+    }
+    best.map(|(_, el)| el)
+}
+
 fn xf(m: &[[f64; 4]; 3], p: V3) -> V3 {
     std::array::from_fn(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3])
 }
@@ -621,7 +906,7 @@ mod tests {
     fn marking_menu_lays_out_and_strokes() {
         let pick = |kind: &str| PickView {
             id: String::new(), kind: kind.into(), label: String::new(), object: String::new(),
-            at: None, bounds: None, outline: Arc::default(), tint: Vec::new(),
+            at: None, bounds: None, outline: Arc::default(), surface: None, tint: Vec::new(),
         };
         let slots = |items: &[MenuItem]| {
             let mut slots: Vec<_> = items.iter().map(|item| (item.slot, item.command)).collect();
@@ -633,20 +918,20 @@ mod tests {
         assert_eq!(slots(&edge), [(2, "round"), (3, "chamfer"), (4, "insert selector")],
             "an exact edge offers both edge commands and Insert Selector in their fixed slots");
         let face = menu_items(&[pick("face")], Some(&repeat));
-        assert_eq!(slots(&face), [(1, "pull"), (4, "insert selector"), (5, "shell"), (6, "hole")],
-            "a face offers the three face commands and Insert Selector, excluding an edge repeat");
+        assert_eq!(slots(&face), [(1, "pull"), (4, "insert selector"), (5, "shell")],
+            "a face offers Pull, Shell and Insert Selector, excluding an edge repeat");
         let repeated = menu_items(&[pick("edge")], Some(&repeat));
         let north = repeated.iter().find(|item| item.slot == 0).expect("a compatible repeat occupies north");
         assert_eq!((north.command, north.label.as_str(), north.words.as_str()),
             ("repeat last", "Repeat Round 2 mm", "Repeat Round 2 mm on the picks"),
             "Repeat names the last operation and value on the pill and chip");
-        assert_eq!(face.iter().find(|item| item.slot == 6).unwrap().words, "Drill a Hole at the Picked Face", "the Hole chip uses its full palette label");
+        assert_eq!(face.iter().find(|item| item.slot == 5).unwrap().words, "Shell, Open at the Picked Faces", "the Shell chip uses its full palette label");
         assert!(menu_items(&[], Some(&repeat)).is_empty(), "even Insert Selector needs a pick");
 
         let mixed = [pick("edge"), pick("face")];
         let view = Rect { pos: dvec2(20.0, 35.0), size: dvec2(1200.0, 800.0) };
         let strip: Vec<_> = commands(view, &mixed).into_iter().map(|(_, _, command)| command).collect();
-        assert_eq!(strip, ["round", "chamfer", "pull", "hole", "shell"], "mixed picks keep the five strip commands in their original order");
+        assert_eq!(strip, ["round", "chamfer", "pull", "shell"], "mixed picks keep the four strip commands in their order");
         let items = menu_items(&mixed, Some(&repeat));
         let at = view.center();
         let layout = menu_layout(view, at, &items);
@@ -707,11 +992,45 @@ mod tests {
         assert_eq!(menu_hot(&menu, &layout, at + dvec2(10.0, 0.0)), None, "the dead radius leaves the ring idle");
         assert_eq!(menu_hot(&menu, &layout, at + dvec2(40.0, 0.0)), Some(2), "a 40 pt east stroke selects Round");
         assert_eq!(menu_hot(&menu, &layout, at + dvec2(-DIAGONAL, -DIAGONAL) * 40.0), None, "a 40 pt north-west stroke leaves the empty slot idle");
-        let hole = layout.pills.iter().find(|p| p.0 == 6).unwrap().1;
-        assert_eq!(menu_hot(&menu, &layout, hole.center()), Some(6), "pointing at the Hole pill selects Hole");
+        let shell = layout.pills.iter().find(|p| p.0 == 5).unwrap().1;
+        assert_eq!(menu_hot(&menu, &layout, shell.center()), Some(5), "pointing at the Shell pill selects Shell");
         menu.at = right_press;
         let chamfer = right.pills.iter().find(|p| p.0 == 3).unwrap().1;
         assert_eq!(menu_hot(&menu, &right, chamfer.center()), Some(3), "a shifted pill takes precedence over the sector from the press");
         assert_eq!(menu_hot(&menu, &right, right_press - dvec2(0.0, 20.0)), Some(0), "an inward shift keeps the stroke origin at the press");
+    }
+
+    #[test]
+    fn pick_filter_combinations_and_wire_names() {
+        let f = PickFilter::EDGE_ONLY;
+        assert_eq!(f.worker_name(), "edge");
+        assert!(f.button_active(PickKind::Edge) && !f.button_active(PickKind::Vertex) && !f.button_active(PickKind::Any));
+
+        // Shift-click Vertex adds it alongside Edge.
+        let ve = f.toggle_kind(PickKind::Vertex);
+        assert_eq!(ve.worker_name(), "vertex+edge");
+        assert!(ve.button_active(PickKind::Vertex) && ve.button_active(PickKind::Edge) && !ve.button_active(PickKind::Face));
+        assert!(ve.is_explicit_subpick());
+
+        // Shift-click Face adds all three sub-elements while keeping individual buttons lit.
+        let vef = ve.toggle_kind(PickKind::Face);
+        assert_eq!(vef.worker_name(), "any");
+        assert!(!vef.is_any_preset());
+        assert!(vef.button_active(PickKind::Vertex) && vef.button_active(PickKind::Edge) && vef.button_active(PickKind::Face));
+        assert!(!vef.button_active(PickKind::Any));
+
+        // Shift-clicking Edge off from ANY leaves Vertex + Face.
+        let vf = PickFilter::ANY.toggle_kind(PickKind::Edge);
+        assert_eq!(vf.worker_name(), "vertex+face");
+        assert!(vf.button_active(PickKind::Vertex) && vf.button_active(PickKind::Face) && !vf.button_active(PickKind::Edge));
+
+        // Shift-clicking the sole active kind keeps it active (never empty).
+        assert_eq!(PickFilter::VERTEX_ONLY.toggle_kind(PickKind::Vertex), PickFilter::VERTEX_ONLY);
+
+        // Body combines with sub-elements cleanly.
+        let eb = PickFilter::EDGE_ONLY.toggle_kind(PickKind::Body);
+        assert_eq!(eb.worker_name(), "edge+body");
+        assert!(eb.button_active(PickKind::Edge) && eb.button_active(PickKind::Body));
+        assert!(!eb.is_explicit_subpick());
     }
 }

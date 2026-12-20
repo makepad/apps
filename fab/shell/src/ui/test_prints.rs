@@ -80,7 +80,7 @@ script_mod! {
                 }
             }}
             body +: {
-                flow: Down spacing: theme.prop_row_gap padding: Inset{top: 4 bottom: 8}
+                flow: Down spacing: theme.prop_row_gap padding: Inset{left: theme.prop_pad right: theme.prop_pad top: 4 bottom: 8}
                 whose := mod.widgets.FabLabelSmall{width: Fill text: ""}
                     name_row := NamedRow{
                         label +: {text: "Name"}
@@ -144,7 +144,7 @@ script_mod! {
                     pose_note := mod.widgets.FabLabelSmall{
                         visible: false
                         width: Fill text: "Laid flat: its own layers. Tests this orientation, not the print's."
-                        margin: Inset{left: 10 right: 6 top: 2 bottom: 2}
+                        margin: Inset{top: 2 bottom: 2}
                     }
                     adhesion := NamedRow{
                         label +: {text: "Adhesion"}
@@ -162,7 +162,7 @@ script_mod! {
         }
         Empty := mod.widgets.FabLabelDim{
             width: Fill text: "No test prints: add a cube on a part to print just that piece of the plate."
-            margin: Inset{left: 6 right: 6 top: 4 bottom: 4}
+            margin: Inset{left: theme.prop_pad right: theme.prop_pad top: 4 bottom: 4}
         }
     }
 }

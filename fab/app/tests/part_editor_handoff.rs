@@ -14,8 +14,13 @@ mod render_mode;
 mod parts_tab;
 
 use makepad_strict_json::Value;
-use makepad_test::{run_with_config, KeyCode, Rect, Role, Selector, TestApp, TestConfig};
+use makepad_test::{run_with_config, Rect, Role, Selector, TestApp, TestConfig};
 use std::time::Duration;
+
+fn toggle_code(app: &TestApp) {
+    app.locator(Selector::role(Role::Button).name("View")).wait_visible().press();
+    app.locator(Selector::role(Role::MenuItem).name("Code")).wait_visible().press();
+}
 
 fn tab(name: &str) -> Selector {
     Selector::role(Role::Tab).name(name)
@@ -83,7 +88,7 @@ fn the_picked_parts_editor_follows_the_plate_width() {
         app.locator(tab("Part")).wait_visible().press();
         editor(&app, false);
 
-        app.press_key(KeyCode::Backtick);
+        toggle_code(&app);
         editor(&app, true);
         viewport(&app, 1021.0);
         app.locator(tab("Parts").state("selected")).wait_visible();
@@ -100,7 +105,7 @@ fn the_picked_parts_editor_follows_the_plate_width() {
         assert!(pad.x + pad.w <= panel.x, "the slice pad {pad:?} must clear the editor {panel:?}");
         render_mode::pick(&app, "Normal");
         editor(&app, true);
-        app.press_key(KeyCode::Backtick);
+        toggle_code(&app);
         editor(&app, false);
         let view = viewport(&app, 581.0);
         let workspaces = prefs.with_extension("workspaces.ron");
@@ -130,7 +135,7 @@ fn the_picked_parts_editor_follows_the_plate_width() {
             None
         });
 
-        app.press_key(KeyCode::Backtick);
+        toggle_code(&app);
         editor(&app, true);
         // Test prints is one of Print's modes, in the 3D editor's toolbar
         app.locator(Selector::id("plate_mode")).wait_visible().press();

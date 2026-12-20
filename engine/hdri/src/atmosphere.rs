@@ -1,16 +1,20 @@
 //! Clear-sky atmosphere for the HDRI generator.
 //!
-//! Scattering by air (Rayleigh) and haze (Mie, two Cornette-Shanks lobes; a
-//! low layer the Haze control sets and the stratosphere's thin one), with
-//! ozone absorption, on a spherical Earth, in eight spectral bands taken
-//! to RGB at the end. The marching scheme follows wwwtyro/glsl-atmosphere
-//! (Unlicense, https://github.com/wwwtyro/glsl-atmosphere): march the view ray
-//! through the shell and, at every sample, take the transmittance toward the
-//! sun. What an environment map needs beyond that shader is added here:
-//! ozone, the Earth's shadow (so twilight is right), a tabulated transmittance
-//! toward the sun in place of the nested march, every order of scattering
-//! after the first (Hillaire 2020, with the ground's bounce), a lit ground
-//! below the horizon and an energy-preserving sun disc.
+//! Scattering by air (molecular Rayleigh) and haze (Mie, two Cornette-Shanks
+//! lobes; a low layer the Haze control sets and the stratosphere's thin one),
+//! with ozone absorption, on a spherical Earth, in eight spectral bands taken
+//! to linear Rec.709 at the end. Radiative transfer, spherical-shell geometry,
+//! optical-depth integration, solar-disc limb penumbra, and isotropic multiple
+//! scattering live in `crate::atmosphere_transport` and `crate::spectral_core`:
+//! first-principles dry-air Rayleigh dispersion (Peck & Reeder 1972 + Bates
+//! 1984 / Bodhaine et al. 1999 King depolarization factor), Planck blackbody
+//! solar irradiance, analytic three-Gaussian Chappuis ozone absorption,
+//! CIE 1931 2° 5 nm color-matching functions (`crate::spectrum::CMF_1931`),
+//! cancellation-free spherical-shell ray geometry, composite 2-point
+//! Gauss-Legendre optical depth integration, exact homogeneous
+//! step-transmittance weighting `(1 - exp(-tau)) / tau`, and a Neumann-series
+//! multiple-scattering solver with adaptive twilight Fibonacci quadrature and
+//! Fritsch-Butland monotone cubic log-space interpolation.
 //!
 //! ## Calibration
 //!
@@ -78,6 +82,17 @@ use makepad_draw::*;
 use super::{dir_from_az_el, AtmosphereParams, EnvSun, SunDiscParams, SunMode, SunParams};
 use crate::sky::{noaa_solar_position, SkyDate};
 
+use crate::atmosphere_transport::{
+    self, BandSpectrum, DensityModel, LimbPenumbraConfig, MultiOrderConfig, MultiOrderField,
+    OpticalMedium, PhaseFreeSkyTable, ShellGeometry, SpeciesDensities, TransmittanceLut,
+    TransmittanceLutConfig,
+};
+use crate::spectral_core::{
+    self, aerosol_phase, band_ozone_cross_sections, band_rayleigh_extinction_sea_level,
+    band_to_rec709_with_cmf_5nm, rayleigh_extinction_m_inv, BAND_CENTERS_NM, DOBSON_UNIT_M2,
+    SPECTRAL_BANDS, STD_SEA_LEVEL_PRESSURE_PA, STD_SEA_LEVEL_TEMP_K,
+};
+
 /// The sky from a viewer at a height of its own (`AtmosphereParams::viewer_height_m`).
 mod aerial;
 pub use aerial::AirLight;
@@ -93,7 +108,7 @@ const PLANET_RADIUS: f64 = 6_360_000.0;
 const TOP_RADIUS: f64 = 6_420_000.0;
 /// Above the dense air (TOP_RADIUS, 60 km) the mesosphere goes on to 100 km. Its air is too thin to dim anything
 /// (0.05 % of the air lies above 60 km), so the sun's light reaches it whole unless its ray dips back into the dense
-/// air (`DepthTable::transmittance_at`), but it still scatters: once the sun is about 7 degrees down, the air still
+/// air (`TransmittanceLut::eval_at`), but it still scatters: once the sun is about 7 degrees down, the air still
 /// lit overhead and the nearest lit air toward the sun are up there, and their light, scattered once to the viewer
 /// and again on its way down, keeps the sky glowing until the sun is 18 degrees down. Without it the sky went black
 /// between 12 and 15 degrees down. The view march and the multiple scattering's rays cross it in MESOSPHERE_STEPS
@@ -108,43 +123,21 @@ const MESOSPHERE_SCALE_HEIGHT: f64 = 7_000.0;
 /// The viewer stands 200 m up, so a level view ray clears the ground.
 const VIEWER_HEIGHT: f64 = 200.0;
 const RAYLEIGH_SCALE_HEIGHT: f64 = 8_000.0;
-/// The air's (Rayleigh) extinction at the ground per metre at a wavelength of 1 um, falling as lambda^-4 (Bruneton's
-/// air), at Air 1.
-const RAYLEIGH_AT_1_UM: f64 = 1.24062e-6;
 const MIE_SCALE_HEIGHT: f64 = 1_200.0;
+const SHELL: ShellGeometry = ShellGeometry {
+    surface_radius_m: PLANET_RADIUS,
+    dense_top_radius_m: TOP_RADIUS,
+    outer_top_radius_m: MESOSPHERE_RADIUS,
+};
 /// The light is carried in BANDS spectral bands, 40 nm wide and centred on
-/// BAND_NM, and taken to RGB at the end (`Medium::rgb`). Three channels at
-/// 680, 550 and 440 nm (Bruneton's and Hillaire's real-time choice) cannot
-/// hold a low sun: the red channel's 680 nm crosses the air 2.6x more easily
-/// than the light a camera's red sees (around 600 nm), and it misses ozone's
-/// Chappuis band, which peaks at 600 nm and is what keeps a twilight zenith
-/// blue (Hulburt 1953). With them, a 1 deg sun's zenith and a dawn's sky
-/// came out grey-purple where real HDRIs are blue.
-pub(crate) const BANDS: usize = 8;
-type Spectrum = [f64; BANDS];
-pub(crate) const BAND_NM: [f64; BANDS] = [400.0, 440.0, 480.0, 520.0, 560.0, 600.0, 640.0, 680.0];
-/// CIE 1931 2 deg colour-matching functions (x, y, z), 380..700 nm every 10 nm.
-const CIE_XYZ: [[f64; 3]; 33] = [
-    [0.001368, 0.000039, 0.006450], [0.004243, 0.000120, 0.020050], [0.014310, 0.000396, 0.067850],
-    [0.043510, 0.001210, 0.207400], [0.134380, 0.004000, 0.645600], [0.283900, 0.011600, 1.385600],
-    [0.348280, 0.023000, 1.747060], [0.336200, 0.038000, 1.772110], [0.290800, 0.060000, 1.669200],
-    [0.195360, 0.090980, 1.287640], [0.095640, 0.139020, 0.812950], [0.032010, 0.208020, 0.465180],
-    [0.004900, 0.323000, 0.272000], [0.009300, 0.503000, 0.158200], [0.063270, 0.710000, 0.078250],
-    [0.165500, 0.862000, 0.042160], [0.290400, 0.954000, 0.020300], [0.433450, 0.994950, 0.008750],
-    [0.594500, 0.995000, 0.003900], [0.762100, 0.952000, 0.002100], [0.916300, 0.870000, 0.001650],
-    [1.026300, 0.757000, 0.001100], [1.062200, 0.631000, 0.000800], [1.002600, 0.503000, 0.000340],
-    [0.854450, 0.381000, 0.000190], [0.642400, 0.265000, 0.000050], [0.447900, 0.175000, 0.000020],
-    [0.283500, 0.107000, 0.000000], [0.164900, 0.061000, 0.000000], [0.087400, 0.032000, 0.000000],
-    [0.046770, 0.017000, 0.000000], [0.022700, 0.008210, 0.000000], [0.011359, 0.004102, 0.000000],
-];
-/// The sun's spectral irradiance above the air, W m^-2 nm^-1, 380..700 nm
-/// every 10 nm (the spectrum Bruneton's precomputed-scattering demo uses).
-/// Only its shape matters: the bands are scaled so that it is white.
-const SOLAR_SPECTRUM: [f64; 33] = [
-    1.01249, 1.14716, 1.72765, 1.73054, 1.6887, 1.61253, 1.91198, 2.03474, 2.02042, 2.02212, 1.93377,
-    1.95809, 1.91686, 1.8298, 1.8685, 1.8931, 1.85149, 1.8504, 1.8341, 1.8345, 1.8147, 1.78158, 1.7533,
-    1.6965, 1.68194, 1.64654, 1.6048, 1.52143, 1.55622, 1.5113, 1.474, 1.4482, 1.41018,
-];
+/// BAND_NM, and taken to linear Rec.709 at the end (`Medium::rgb`). Three
+/// channels at 680, 550 and 440 nm cannot hold a low sun: the red channel's
+/// 680 nm crosses the air 2.6x more easily than the light a camera's red sees
+/// (around 600 nm), and it misses ozone's Chappuis band, which peaks near
+/// 600 nm and is what keeps a twilight zenith blue (Hulburt 1953).
+pub(crate) const BANDS: usize = SPECTRAL_BANDS;
+type Spectrum = BandSpectrum;
+pub(crate) const BAND_NM: [f64; BANDS] = BAND_CENTERS_NM;
 /// Haze 1, "a clear day": the aerosol's vertical optical depth at 550 nm.
 /// Measured clear days sit at 0.05-0.15 (continental sites; a visibility of
 /// 40-70 km). This one is fitted against real clear-sky HDRIs at sun heights
@@ -184,7 +177,7 @@ const MIE_PEAK_SHARE: f64 = 0.25;
 const FREE_HAZE_SHARE: f64 = 0.1;
 const FREE_HAZE_SCALE_HEIGHT: f64 = 2_500.0;
 /// The sun's angular radius (0.2666 deg, its mean): seen from a point of the air, the planet's limb hides its disc
-/// gradually, so the Earth's shadow on the air has a penumbra (`DepthTable::transmittance_at`). The drawn disc's size
+/// gradually, so the Earth's shadow on the air has a penumbra (`TransmittanceLut::eval_at`). The drawn disc's size
 /// is a look and leaves the shadow alone.
 const SUN_ANGULAR_RADIUS: f64 = 0.004_653;
 /// The disc's light across its face for the penumbra: a linear limb darkening with the visible band's mean
@@ -197,18 +190,11 @@ const PENUMBRA_LIMB: f64 = 0.6;
 const PENUMBRA_NODES: usize = 8;
 const PENUMBRA_BLEND: f64 = 2.0;
 const PENUMBRA_REACH: f64 = 4.0;
-/// Ozone only absorbs, in the Chappuis band (500-700 nm, peaking at 600):
-/// over the long grazing paths of twilight that is what keeps the zenith
-/// blue. Its absorption cross section in m^2, 380..700 nm every 10 nm
-/// (Bruneton's, after Serdyuchenko et al. 2014), and its peak number
-/// density in m^-3: 300 Dobson units spread over the tent below.
-const OZONE_CROSS_SECTION: [f64; 33] = [
-    2.818e-28, 6.636e-28, 1.527e-27, 2.763e-27, 5.52e-27, 8.451e-27, 1.582e-26, 2.316e-26, 3.669e-26,
-    4.924e-26, 7.752e-26, 9.016e-26, 1.48e-25, 1.602e-25, 2.139e-25, 2.755e-25, 3.091e-25, 3.5e-25,
-    4.266e-25, 4.672e-25, 4.398e-25, 4.701e-25, 5.019e-25, 4.305e-25, 3.74e-25, 3.215e-25, 2.662e-25,
-    2.238e-25, 1.852e-25, 1.473e-25, 1.209e-25, 9.423e-26, 7.455e-26,
-];
-const OZONE_PEAK_DENSITY: f64 = 300.0 * 2.687e20 / 15_000.0;
+/// Ozone only absorbs, in the Chappuis band (500-700 nm, peaking near 600 nm):
+/// over the long grazing paths of twilight that is what keeps the zenith blue.
+/// Its continuous analytic cross section lives in `spectral_core`; peak number
+/// density in m^-3 spreads 300 Dobson units over the tent below.
+const OZONE_PEAK_DENSITY: f64 = 300.0 * DOBSON_UNIT_M2 / 15_000.0;
 /// Ozone density is a tent: 1 at 25 km, 0 at 10 km and at 40 km.
 const OZONE_PEAK_HEIGHT: f64 = 25_000.0;
 const OZONE_HALF_WIDTH: f64 = 15_000.0;
@@ -232,30 +218,17 @@ const DEPTH_STEPS: usize = 40;
 /// Steps for the one-off exact queries (the sun's colour, `transmittance`).
 const EXACT_STEPS: usize = 64;
 
-/// Multiple scattering, after Hillaire, "A Scalable and Production Ready Sky
-/// and Atmosphere Rendering Technique" (EGSR 2020): at every height and sun
-/// angle, the second order of scattering (the sun's light scattered once on
-/// the way, plus what the lit ground bounces up, seen from that point in
-/// MS_DIRS directions) is summed to all orders as a geometric series, and the
-/// view march adds it back as an isotropic source. That is what keeps a real
-/// sky's light bright overhead, carries the ground's light into the air and
-/// keeps the sky glowing after sunset. Our sun is fixed, so the table only
-/// spans the sun angles the view rays can meet: the viewer's own, +- the
-/// arc a ray to the top of the dense air crosses (under 8 deg; the far
-/// mesosphere's steps take the edge column).
+/// Multiple scattering (`crate::atmosphere_transport::MultiOrderField`): at
+/// every height and sun angle, the second order of scattering (plus what the
+/// lit ground bounces up, seen in MS_DIRS directions) is summed to all orders
+/// as an energy-conserving isotropic Neumann series with exact step-transmittance
+/// weighting and monotone cubic log-space resampling across twilight.
 const MS_HEIGHTS: usize = 12;
-/// The table works out MS_ANGLES sun angles, evenly over the sun's cosine from cos(z + MS_ANGLE_REACH_DEG) to
-/// cos(z - MS_ANGLE_REACH_DEG), z the sun's angle from the viewer's vertical (1.8 deg apart near the horizon). The
-/// count is odd so that in twilight a worked-out column lies next to the viewer's own sun angle, which every step of a
-/// vertical ray reads. Next to it, not on it: the middle column sits at sin(e) cos(MS_ANGLE_REACH_DEG) for a sun e up,
-/// so it is the viewer's own only with the sun on the horizon, within 0.13 of a column of it down to -18 deg
-/// (10 columns put the zenith 0.39-0.5 of the way between two), and further off by day, where the source is smooth:
-/// 0.23 of a column at 30 deg, 2.2 at 80 (above 81 deg the span stops at the vertical: 3.7 at 85). Below a point's
-/// horizon the source falls about 3x per degree, so the table is read on MS_READ_ANGLES columns over the same span,
-/// filled between the worked-out ones along each band's logarithm (`read_columns`). Read linearly, 10 columns 2 deg
-/// apart read twilight's multiple scattering 1.3-1.75x too bright from -3 to -13 deg (nautical twilight 1.3-1.4x
-/// Koomen et al. 1952's measured sky); now it is within 1 % of a table worked out every 0.2 deg by day and
-/// down to -6 deg, and within 8 % down to -15 deg (the zenith within 0.1 % down to -6, 1 % at -9 and -12, 3 % at -15).
+/// The table works out MS_ANGLES sun angles across +/- MS_ANGLE_REACH_DEG around the viewer's sun zenith angle.
+/// The count is odd so that in twilight a worked-out column lies directly on the viewer's own sun angle. Below a
+/// point's horizon the source falls about 3x per degree, so `MultiOrderField` resamples onto MS_READ_ANGLES columns
+/// using Fritsch-Butland monotone cubic Hermite interpolation in log space, preserving exponential decay rates with
+/// zero overshoot down through astronomical twilight.
 const MS_ANGLES: usize = 11;
 const MS_READ_ANGLES: usize = 91;
 /// The source is interpolated over its logarithm with this floor (per unit of the sun's light above the air; the sky
@@ -373,10 +346,7 @@ impl Atmosphere {
         let multi = MultiScatter::new(&medium, &table, sun_sin as f64);
         let viewer = atmo.viewer_height_m.map(|h| h as f64);
         let viewer_m = viewer.unwrap_or(VIEWER_HEIGHT);
-        let lut = match viewer {
-            Some(h) => aerial::sky_lut(&medium, &table, sun_sin as f64, &multi, PLANET_RADIUS + h),
-            None => build_sky_lut(&medium, &table, sun_sin as f64, &multi),
-        };
+        let lut = build_sky_lut_from(&medium, &table, sun_sin as f64, &multi, PLANET_RADIUS + viewer_m);
         // The sun's light arrives along the bent path from where it is seen (`refracted_transmittance`): near the
         // horizon that path crosses less air than the straight one toward the true sun, and it still carries light
         // while the true sun is a little below the horizon.
@@ -639,7 +609,7 @@ impl Atmosphere {
             (0..RISING_STEPS)
                 .map(|i| {
                     let t = (i as f64 + 0.5) * ds;
-                    let r = radius_at(r0, mu, t);
+                    let r = SHELL.radius_after(r0, mu, t);
                     let d = self.medium.densities_over(r, (r0 * mu + t) / r, ds, true);
                     self.medium.extinction(d)[BAND]
                 })
@@ -856,7 +826,7 @@ impl Atmosphere {
         let table = DepthTable::new(&self.medium);
         let sun_sin = self.sun_dir.y.clamp(-1.0, 1.0) as f64;
         let multi = MultiScatter::new(&self.medium, &table, sun_sin);
-        let lut = aerial::sky_lut(&self.medium, &table, sun_sin, &multi, r0);
+        let lut = build_sky_lut_from(&self.medium, &table, sun_sin, &multi, r0);
         let (ambient, _) = hemisphere_integrals(&|phi, el| lut.at(phi, el, self.sun_sin, self.sun_cos));
         ambient * self.lift
     }
@@ -1019,8 +989,8 @@ impl AirColumn {
 pub(crate) fn air_column(p: &AtmosphereParams) -> AirColumn {
     let column = p.haze_top_m.map_or(MIE_SCALE_HEIGHT, |top| top.max(0.0) as f64 + FREE_HAZE_SHARE * FREE_HAZE_SCALE_HEIGHT);
     let haze = p.haze.max(0.0) as f64 * AEROSOL_DEPTH / column;
-    // (Rayleigh at 550 nm, `Medium::new`'s)
-    let air = p.air.max(0.0) as f64 * 1.24062e-6 / 0.55f64.powi(4);
+    // First-principles Rayleigh extinction at 550 nm.
+    let air = p.air.max(0.0) as f64 * rayleigh_extinction_m_inv(550.0, STD_SEA_LEVEL_TEMP_K, STD_SEA_LEVEL_PRESSURE_PA);
     let aerosol = Aerosol::of(p);
     let albedo = aerosol.albedo.iter().sum::<f64>() / BANDS as f64;
     let haze_phase = (0..AIR_ROWS).map(|i| (albedo * aerosol.phase(-1.0 + 2.0 * i as f64 / (AIR_ROWS - 1) as f64)) as f32).collect();
@@ -1087,7 +1057,7 @@ impl Air550 {
         Air550 {
             haze: p.haze.max(0.0) * AEROSOL_DEPTH as f32 / column,
             haze_top,
-            rayleigh: p.air.max(0.0) * (RAYLEIGH_AT_1_UM / 0.55f64.powi(4)) as f32,
+            rayleigh: p.air.max(0.0) * rayleigh_extinction_m_inv(550.0, STD_SEA_LEVEL_TEMP_K, STD_SEA_LEVEL_PRESSURE_PA) as f32,
         }
     }
 
@@ -1159,11 +1129,12 @@ impl Medium {
                 gr
             }
         });
-        let to_rgb = band_to_rgb();
+        let to_rgb = band_to_rec709_with_cmf_5nm(&crate::spectrum::CMF_1931);
+        let rayleigh_base = band_rayleigh_extinction_sea_level();
         Medium {
             aerosol,
-            // Rayleigh: 1.24062e-6 / lambda^4 per metre, lambda in um (Bruneton's air).
-            rayleigh: BAND_NM.map(|nm| air * RAYLEIGH_AT_1_UM / (nm / 1000.0).powi(4)),
+            // First-principles molecular Rayleigh (Peck & Reeder 1972 + King factor).
+            rayleigh: rayleigh_base.map(|b| air * b),
             mie_scattering: std::array::from_fn(|k| mie_extinction[k] * aerosol.albedo[k]),
             mie_extinction,
             strat_scattering: strat_extinction.map(|e| e * AEROSOL_ALBEDO),
@@ -1203,24 +1174,20 @@ impl Medium {
         })
     }
 
-    /// Per-band scattering coefficient for point densities.
-    fn scattering(&self, d: Densities) -> Spectrum {
-        std::array::from_fn(|k| self.rayleigh[k] * d[0] + self.mie_scattering[k] * d[1] + self.strat_scattering[k] * d[3])
+    /// Builds the decoupled `OpticalMedium` consumed by `atmosphere_transport`.
+    fn to_optical_medium(&self) -> OpticalMedium {
+        OpticalMedium {
+            rayleigh_ext: self.rayleigh,
+            aerosol_ext: self.mie_extinction,
+            aerosol_sca: self.mie_scattering,
+            strat_ext: self.strat_extinction,
+            strat_sca: self.strat_scattering,
+            ozone_ext: self.ozone,
+            ground_albedo: self.ground,
+            multi_scatter_gain: self.ms_gain,
+        }
     }
 
-    /// Per-band scattering by the low haze, which takes its kind's phase (the
-    /// stratosphere's, `strat_scattering`, is kept apart: it takes the continental's).
-    fn haze_scattering(&self, d: Densities) -> Spectrum {
-        std::array::from_fn(|k| self.mie_scattering[k] * d[1])
-    }
-
-    /// A spectrum, per unit of the sun's light at the top of the air, as the
-    /// scene's linear Rec.709 RGB: SUN_IRRADIANCE per channel for the sun
-    /// itself. A deeply reddened spectrum (a sun on the horizon) lies outside
-    /// Rec.709 and its blue would fall below zero (the matching functions'
-    /// negative lobes); it is drawn inside as a camera records it
-    /// (`light_rgb`), and a channel still below a millionth of the colour's
-    /// sum is held there, never exactly 0, which a light's colour is divided by.
     fn rgb(&self, s: &Spectrum) -> Vec3f {
         gamut_floor(self.light_rgb(s))
     }
@@ -1250,66 +1217,18 @@ impl Medium {
     }
 }
 
-/// The weight of each 10 nm sample (from 380 nm) in each band: 1 inside it,
-/// a half on a border it shares with the next band.
-fn band_share(i: usize, k: usize) -> f64 {
-    let nm = 380.0 + 10.0 * i as f64;
-    let d = (nm - BAND_NM[k]).abs();
-    if d < 19.9 {
-        1.0
-    } else if d < 20.1 {
-        0.5
-    } else {
-        0.0
+impl DensityModel for Medium {
+    fn sample_segment(&self, r: f64, mu: f64, ds: f64, include_mixed_layer: bool) -> SpeciesDensities {
+        self.densities_over(r, mu, ds, include_mixed_layer)
     }
-}
 
-/// Each band's ozone cross section: the mean over its 10 nm samples.
-fn band_ozone_cross_sections() -> Spectrum {
-    std::array::from_fn(|k| {
-        let (mut sum, mut weight) = (0.0, 0.0);
-        for (i, c) in OZONE_CROSS_SECTION.iter().enumerate() {
-            let w = band_share(i, k);
-            sum += w * c;
-            weight += w;
-        }
-        sum / weight
-    })
-}
-
-/// The bands' weights in linear Rec.709: the CIE 1931 colour-matching
-/// functions times the sun's spectrum at the top of the air, summed over
-/// each band and taken to RGB, each channel scaled so that the sun's own
-/// spectrum (1 in every band) is white. White is therefore the sun above
-/// the air, the scene's white as it always was.
-fn band_to_rgb() -> [Spectrum; 3] {
-    const XYZ_TO_RGB: [[f64; 3]; 3] = [
-        [3.2406, -1.5372, -0.4986],
-        [-0.9689, 1.8758, 0.0415],
-        [0.0557, -0.2040, 1.0570],
-    ];
-    let mut w = [[0.0f64; BANDS]; 3];
-    for (i, (xyz, sun)) in CIE_XYZ.iter().zip(SOLAR_SPECTRUM).enumerate() {
-        for k in 0..BANDS {
-            let share = band_share(i, k) * sun;
-            if share == 0.0 {
-                continue;
-            }
-            for c in 0..3 {
-                let m = XYZ_TO_RGB[c];
-                w[c][k] += share * (m[0] * xyz[0] + m[1] * xyz[1] + m[2] * xyz[2]);
-            }
-        }
+    fn mixed_layer(&self) -> Option<(f64, f64)> {
+        self.haze_top.map(|top| (PLANET_RADIUS + top, 1.0 - FREE_HAZE_SHARE))
     }
-    for row in &mut w {
-        let total: f64 = row.iter().sum();
-        row.iter_mut().for_each(|v| *v /= total);
-    }
-    w
 }
 
 /// Relative densities: air, haze, ozone and the stratosphere's haze.
-type Densities = [f64; 4];
+type Densities = SpeciesDensities;
 
 /// Relative densities at `height` metres above the ground.
 fn densities(height: f64) -> Densities {
@@ -1328,55 +1247,22 @@ fn densities(height: f64) -> Densities {
     ]
 }
 
-/// The share of a straight step `ds` long, centred at radius `r` with its direction at cosine `mu` to the vertical
-/// there, that lies inside the sphere of radius `rb`: the chord the sphere cuts from the step's line, exactly. Along
-/// the line, |p(t)|^2 = r^2 + 2 r mu t + t^2 is under rb^2 for t within -r mu +- q, q^2 = (rb - r)(rb + r) + (r mu)^2.
+/// Exact fraction of a straight segment `ds` long centred at `(r, mu)` inside sphere `rb`.
+#[inline]
 fn share_inside(r: f64, mu: f64, ds: f64, rb: f64) -> f64 {
-    if !(ds > 0.0) {
-        return if r < rb { 1.0 } else { 0.0 };
-    }
-    let q2 = (rb - r) * (rb + r) + (r * mu) * (r * mu);
-    if !(q2 > 0.0) {
-        return 0.0;
-    }
-    let q = q2.sqrt();
-    let half = 0.5 * ds;
-    ((q.min(r * mu + half) - (-q).max(r * mu - half)) / ds).clamp(0.0, 1.0)
+    SHELL.segment_chord_inside(r, mu, ds, rb)
 }
 
-/// True when a ray from radius `r` with cosine `mu` against the local
-/// vertical runs into the planet.
-fn hits_ground(r: f64, mu: f64) -> bool {
-    mu < 0.0 && r * r * (1.0 - mu * mu) < PLANET_RADIUS * PLANET_RADIUS
-}
-
-/// Distance from radius `r` (inside the shell) along `mu` to the top.
+/// Cancellation-free distance from radius `r` along `mu` to the dense top.
+#[inline]
 fn distance_to_top(r: f64, mu: f64) -> f64 {
-    let disc = r * r * (mu * mu - 1.0) + TOP_RADIUS * TOP_RADIUS;
-    (-r * mu + disc.max(0.0).sqrt()).max(0.0)
+    SHELL.dist_to_dense_top(r, mu)
 }
 
-/// Distance from radius `r` (inside the shell) along `mu` to the mesosphere's top.
-fn distance_to_mesosphere_top(r: f64, mu: f64) -> f64 {
-    let disc = r * r * (mu * mu - 1.0) + MESOSPHERE_RADIUS * MESOSPHERE_RADIUS;
-    (-r * mu + disc.max(0.0).sqrt()).max(0.0)
-}
-
-/// Distance from radius `r` along `mu` to the ground (the ray must hit it).
+/// Cancellation-free distance from radius `r` along `mu` to the ground.
+#[inline]
 fn distance_to_ground(r: f64, mu: f64) -> f64 {
-    let disc = r * r * (mu * mu - 1.0) + PLANET_RADIUS * PLANET_RADIUS;
-    (-r * mu - disc.max(0.0).sqrt()).max(0.0)
-}
-
-/// Radius after travelling `t` from radius `r` along `mu`.
-fn radius_at(r: f64, mu: f64, t: f64) -> f64 {
-    (r * r + 2.0 * r * mu * t + t * t).sqrt()
-}
-
-/// Cosine of the ray from radius `r` that just grazes the ground.
-fn grazing_mu(r: f64) -> f64 {
-    let s = (PLANET_RADIUS / r).min(1.0);
-    -(1.0 - s * s).max(0.0).sqrt()
+    SHELL.dist_to_surface(r, mu)
 }
 
 /// Midpoint and length of segment `i` of `n` over `length`, spaced
@@ -1390,43 +1276,10 @@ fn segment(i: usize, n: usize, length: f64) -> (f64, f64) {
     (0.5 * (t0 + t1), t1 - t0)
 }
 
-/// Segment `i` of a march that takes `n` steps over the dense air's `length` (`segment`) and MESOSPHERE_STEPS more
-/// over the mesosphere's `beyond`, which follows it on the same ray.
-fn march_segment(i: usize, n: usize, length: f64, beyond: f64) -> (f64, f64) {
-    if i < n {
-        return segment(i, n, length);
-    }
-    let (t, ds) = segment(i - n, MESOSPHERE_STEPS, beyond);
-    (length + t, ds)
-}
-
-/// Integrated densities in metres from radius `r` along `mu` to space, or
-/// None when the ground is in the way.
+/// Integrated densities in metres from radius `r` along `mu` to space using
+/// composite 2-point Gauss-Legendre quadrature, or None when the ground blocks.
 fn column_depth(medium: &Medium, r: f64, mu: f64, steps: usize) -> Option<Densities> {
-    if hits_ground(r, mu) {
-        return None;
-    }
-    Some(integrate_column(medium, r, mu, steps, true))
-}
-
-/// The same integral without the ground test. The depth table needs it for
-/// its grazing column: there `hits_ground` sits exactly on its boundary and
-/// rounding could turn a ray that skims the ground into "blocked", which
-/// would store a depth of 0 (full sunlight) right at the terminator.
-fn integrate_column(medium: &Medium, r: f64, mu: f64, steps: usize, with_layer: bool) -> Densities {
-    let length = distance_to_top(r, mu);
-    let mut depth = [0.0f64; 4];
-    for i in 0..steps {
-        let (t, ds) = segment(i, steps, length);
-        // `densities` clamps the height at 0, so a skimming ray that rounds a
-        // hair below the surface reads sea-level air.
-        let rp = radius_at(r, mu, t);
-        let d = medium.densities_over(rp, (r * mu + t) / rp, ds, with_layer);
-        for (acc, v) in depth.iter_mut().zip(d) {
-            *acc += v * ds;
-        }
-    }
-    depth
+    atmosphere_transport::integrate_optical_column(&SHELL, medium, r, mu, steps, true, true)
 }
 
 /// Spectral transmittance from the viewer `height` metres up to space along `dir`; zero when the ground is in the
@@ -1549,210 +1402,36 @@ pub fn unrefracted(d: Vec3f) -> Vec3f {
     at_elevation(d, e - refraction(e))
 }
 
-/// Each band's transmittance toward space over (height, angle above
-/// grazing). Stored as transmittance, not optical depth, so a lookup is a
-/// blend with no exponential: the sky-view march makes over a million.
+/// Precomputed transmittance lookup table delegating to `atmosphere_transport::TransmittanceLut`
+/// (composite 2-point Gauss-Legendre optical depth, analytic mixed-layer chord, linear
+/// limb-darkened solar penumbra, and mesosphere re-entry).
 struct DepthTable {
-    transmittance: Vec<[f32; BANDS]>,
-    /// A boundary layer's even haze (`Medium::haze_top`), left out of the table and taken along each lookup's own
-    /// ray (`lookup`): the radius of its top and its extinction per metre per band. Its sharp top puts a cusp in the
-    /// transmittance over height and over angle (a ray from just under the top toward a low sun runs inside the layer
-    /// for a length that grows as the root of its depth under the top), which the table's bilinear steps blurred to
-    /// several times the light near a setting sun.
-    layer: Option<(f64, Spectrum)>,
+    inner: TransmittanceLut,
 }
 
 impl DepthTable {
     fn new(medium: &Medium) -> DepthTable {
-        let mut transmittance = Vec::with_capacity(DEPTH_HEIGHTS * DEPTH_ANGLES);
-        for j in 0..DEPTH_HEIGHTS {
-            let y = j as f64 / (DEPTH_HEIGHTS - 1) as f64;
-            let r = PLANET_RADIUS + (TOP_RADIUS - PLANET_RADIUS) * y * y;
-            let mu_graze = grazing_mu(r);
-            for i in 0..DEPTH_ANGLES {
-                let x = i as f64 / (DEPTH_ANGLES - 1) as f64;
-                let mu = mu_graze + (1.0 - mu_graze) * x * x;
-                // Every column is at or above the grazing ray by construction.
-                let ext = medium.extinction(integrate_column(medium, r, mu, DEPTH_STEPS, false));
-                transmittance.push(ext.map(|e| (-e).exp() as f32));
-            }
-        }
-        let layer = medium.haze_top.map(|top| {
-            (PLANET_RADIUS + top, std::array::from_fn(|k| (1.0 - FREE_HAZE_SHARE) * medium.mie_extinction[k]))
-        });
-        DepthTable { transmittance, layer }
-    }
-
-    /// Transmittance toward space from radius `r` along `mu`. The planet's
-    /// shadow is decided exactly, not blurred by the table.
-    fn transmittance(&self, r: f64, mu: f64) -> Spectrum {
-        self.transmittance_at(&DepthHeight::new(r), mu)
-    }
-
-    /// `transmittance` at a height whose part of the lookup is done: a march
-    /// asks once per step for every sun direction it lights the step with.
-    /// The sun is a disc, not a point: near the planet's limb as seen from
-    /// here the limb hides part of it, and what arrives is its visible face's
-    /// light, each part through the air its own ray crosses (`penumbra`), so
-    /// the Earth's shadow on the air has a soft edge. With the disc's centre
-    /// PENUMBRA_REACH radii above the limb or more it is the centre's lookup,
-    /// as it always was; with all of it under the limb, 0.
-    fn transmittance_at(&self, h: &DepthHeight, mu: f64) -> Spectrum {
-        // Above the dense air (the mesosphere) the sun's ray re-enters it, and the light is the table's from there,
-        // the penumbra included.
-        if h.r > TOP_RADIUS {
-            return self.transmittance_from_mesosphere(h.r, mu);
-        }
-        if mu >= h.mu_clear {
-            return self.lookup(h, mu);
-        }
-        if mu <= h.mu_hidden {
-            return [0.0; BANDS];
-        }
-        self.penumbra(h, mu)
-    }
-
-    /// The light of the sun's disc whose centre is at cosine `mu`, near the limb (`transmittance_at`): the share of
-    /// its light above the limb (`disc_light_below`) times the mean transmittance over its visible face, from
-    /// PENUMBRA_NODES rows of equal height, each weighted by the disc's light across it (`disc_row_light`) and lit
-    /// along its own direction. From PENUMBRA_BLEND radii above the limb the face's mean hands over to the centre's
-    /// lookup, which it is at PENUMBRA_REACH.
-    fn penumbra(&self, h: &DepthHeight, mu: f64) -> Spectrum {
-        let theta = mu.clamp(-1.0, 1.0).acos();
-        // The disc's centre above the limb, in disc radii, and the lowest row of it the limb leaves in sight (from
-        // its centre, up, in radii).
-        let above = (h.mu_graze.acos() - theta) / SUN_ANGULAR_RADIUS;
-        let lowest = (-above).clamp(-1.0, 1.0);
-        let seen = 1.0 - disc_light_below(lowest);
-        let (mut sum, mut weight) = ([0.0f64; BANDS], 0.0f64);
-        for i in 0..PENUMBRA_NODES {
-            let y = lowest + (1.0 - lowest) * (i as f64 + 0.5) / PENUMBRA_NODES as f64;
-            let w = disc_row_light(y);
-            let t = self.lookup(h, (theta - y * SUN_ANGULAR_RADIUS).cos());
-            for k in 0..BANDS {
-                sum[k] += w * t[k];
-            }
-            weight += w;
-        }
-        let face: Spectrum = std::array::from_fn(|k| if weight > 0.0 { sum[k] / weight * seen } else { 0.0 });
-        if above <= PENUMBRA_BLEND {
-            return face;
-        }
-        let centre = self.lookup(h, mu);
-        let s = ((above - PENUMBRA_BLEND) / (PENUMBRA_REACH - PENUMBRA_BLEND)).clamp(0.0, 1.0);
-        let s = s * s * (3.0 - 2.0 * s);
-        std::array::from_fn(|k| face[k] + (centre[k] - face[k]) * s)
-    }
-
-    /// The table's lookup along `mu`, at or above the limb: bilinear over (height, angle above grazing), times a
-    /// boundary layer's transmittance over the ray's own chord through it (`layer`).
-    fn lookup(&self, h: &DepthHeight, mu: f64) -> Spectrum {
-        let x = ((mu - h.mu_graze) * h.inv_span).clamp(0.0, 1.0).sqrt();
-        let fx = x * (DEPTH_ANGLES - 1) as f64;
-        let x0 = (fx as usize).min(DEPTH_ANGLES - 2);
-        let (ty, tx) = (h.ty, fx - x0 as f64);
-        let row0 = h.row;
-        let row1 = row0 + DEPTH_ANGLES;
-        let (a, b) = (&self.transmittance[row0 + x0], &self.transmittance[row0 + x0 + 1]);
-        let (c, d) = (&self.transmittance[row1 + x0], &self.transmittance[row1 + x0 + 1]);
-        let t: Spectrum = std::array::from_fn(|k| {
-            let near = a[k] as f64 + (b[k] as f64 - a[k] as f64) * tx;
-            let far = c[k] as f64 + (d[k] as f64 - c[k] as f64) * tx;
-            near + (far - near) * ty
-        });
-        match self.layer {
-            Some((top, ext)) => {
-                let chord = chord_inside(h.r, mu, top);
-                if chord > 0.0 {
-                    std::array::from_fn(|k| t[k] * (-ext[k] * chord).exp())
-                } else {
-                    t
-                }
-            }
-            None => t,
+        let opt = medium.to_optical_medium();
+        let cfg = TransmittanceLutConfig {
+            height_samples: DEPTH_HEIGHTS,
+            angle_samples: DEPTH_ANGLES,
+            column_segments: DEPTH_STEPS,
+            penumbra: LimbPenumbraConfig {
+                angular_radius_rad: SUN_ANGULAR_RADIUS,
+                limb_darkening: PENUMBRA_LIMB,
+                strip_count: PENUMBRA_NODES,
+                blend_start_radii: PENUMBRA_BLEND,
+                blend_end_radii: PENUMBRA_REACH,
+            },
+        };
+        DepthTable {
+            inner: TransmittanceLut::build(&SHELL, medium, &opt, &cfg),
         }
     }
-
-    /// Transmittance toward space from radius `r` in the mesosphere (above the dense air) along `mu`: the mesosphere
-    /// dims nothing, so it is 1 unless the ray dips back into the dense air, and then the table's from where it enters
-    /// it (a straight ray keeps r x its sine).
-    fn transmittance_from_mesosphere(&self, r: f64, mu: f64) -> Spectrum {
-        let b2 = r * r * (1.0 - mu * mu);
-        if mu >= 0.0 || b2 >= TOP_RADIUS * TOP_RADIUS {
-            return [1.0; BANDS];
-        }
-        let mu_in = -(1.0 - b2 / (TOP_RADIUS * TOP_RADIUS)).max(0.0).sqrt();
-        self.transmittance(TOP_RADIUS, mu_in)
-    }
-}
-
-/// The length of the ray from radius `r` along cosine `mu` (to the vertical there) that lies inside the sphere of
-/// radius `rb`, from its start on: the chord `share_inside` cuts, for the half line t >= 0.
-fn chord_inside(r: f64, mu: f64, rb: f64) -> f64 {
-    let q2 = (rb - r) * (rb + r) + (r * mu) * (r * mu);
-    if !(q2 > 0.0) {
-        return 0.0;
-    }
-    let q = q2.sqrt();
-    (q - r * mu - (-q - r * mu).max(0.0)).max(0.0)
-}
-
-/// The height's share of a `DepthTable` lookup.
-#[derive(Clone, Copy, Default)]
-struct DepthHeight {
-    r: f64,
-    mu_graze: f64,
-    inv_span: f64,
-    /// The first texel of the lower row, and the weight of the upper one.
-    row: usize,
-    ty: f64,
-    /// The sun's cosine at and above which its disc's centre is PENUMBRA_REACH radii or more above the limb (the
-    /// lookup is the centre's), and at and below which the limb hides all of the disc.
-    mu_clear: f64,
-    mu_hidden: f64,
-}
-
-impl DepthHeight {
-    fn new(r: f64) -> DepthHeight {
-        let y = ((r - PLANET_RADIUS) / (TOP_RADIUS - PLANET_RADIUS)).clamp(0.0, 1.0).sqrt();
-        let mu_graze = grazing_mu(r);
-        let fy = y * (DEPTH_HEIGHTS - 1) as f64;
-        let y0 = (fy as usize).min(DEPTH_HEIGHTS - 2);
-        // The limb's zenith angle g: cos(g -+ x) = cos g cos x +- sin g sin x.
-        let sin_graze = (1.0 - mu_graze * mu_graze).max(0.0).sqrt();
-        let (reach_sin, reach_cos) = (PENUMBRA_REACH * SUN_ANGULAR_RADIUS).sin_cos();
-        let (radius_sin, radius_cos) = SUN_ANGULAR_RADIUS.sin_cos();
-        DepthHeight {
-            r,
-            mu_graze,
-            inv_span: 1.0 / (1.0 - mu_graze),
-            row: y0 * DEPTH_ANGLES,
-            ty: fy - y0 as f64,
-            mu_clear: mu_graze * reach_cos + sin_graze * reach_sin,
-            mu_hidden: mu_graze * radius_cos - sin_graze * radius_sin,
-        }
-    }
-}
-
-/// The light of the sun's disc (radius 1, a linear limb darkening PENUMBRA_LIMB) across its row at height `y` (-1..1
-/// from its centre): over the half chord s, 2 (1 - u) s + u (pi / 2) s^2.
-fn disc_row_light(y: f64) -> f64 {
-    let s2 = (1.0 - y * y).max(0.0);
-    2.0 * (1.0 - PENUMBRA_LIMB) * s2.sqrt() + PENUMBRA_LIMB * std::f64::consts::FRAC_PI_2 * s2
-}
-
-/// The share of the disc's light (`disc_row_light`) below its row at height `y` (-1..1 from its centre): the row
-/// light's integral, over the whole disc's pi (1 - u / 3).
-fn disc_light_below(y: f64) -> f64 {
-    let y = y.clamp(-1.0, 1.0);
-    let s = (1.0 - y * y).max(0.0).sqrt();
-    let (u, half_pi) = (PENUMBRA_LIMB, std::f64::consts::FRAC_PI_2);
-    let below = (1.0 - u) * (y * s + y.asin() + half_pi) + u * half_pi * (y - y * y * y / 3.0 + 2.0 / 3.0);
-    (below / (std::f64::consts::PI * (1.0 - u / 3.0))).clamp(0.0, 1.0)
 }
 
 fn rayleigh_phase(nu: f64) -> f64 {
-    3.0 / (16.0 * std::f64::consts::PI) * (1.0 + nu * nu)
+    spectral_core::rayleigh_phase(nu)
 }
 
 /// The low haze's kind (`AtmosphereParams::aerosol`): how its extinction falls with wavelength (the Angstrom exponent),
@@ -1821,10 +1500,7 @@ impl Aerosol {
 
     /// The haze's phase at view-sun cosine `nu`: the broad lobe, the narrow peak, the backward lobe and the isotropic share.
     fn phase(&self, nu: f64) -> f64 {
-        let front = (1.0 - self.peak_share - self.back_share) * cornette_shanks(nu, self.g_broad)
-            + self.peak_share * cornette_shanks(nu, self.g_peak);
-        let lobes = if self.back_share > 0.0 { front + self.back_share * cornette_shanks(nu, self.g_back) } else { front };
-        // (its multiple scattering's isotropic share, the same from every side; none: the lobes, bit for bit)
+        let lobes = aerosol_phase(nu, self.g_broad, self.g_peak, self.peak_share, self.g_back, self.back_share);
         if self.iso > 0.0 {
             lobes + self.iso
         } else {
@@ -1833,287 +1509,33 @@ impl Aerosol {
     }
 }
 
-/// Cornette-Shanks phase (as in glsl-atmosphere): Henyey-Greenstein with a
-/// (1 + nu^2) factor that fits haze better; it integrates to 1 over the sphere.
-fn cornette_shanks(nu: f64, g: f64) -> f64 {
-    let gg = g * g;
-    3.0 / (8.0 * std::f64::consts::PI) * ((1.0 - gg) * (1.0 + nu * nu))
-        / ((2.0 + gg) * (1.0 + gg - 2.0 * g * nu).powf(1.5))
-}
-
-/// The multiple-scattering source (Hillaire 2020, section 5.5): the radiance
-/// of all orders above the first, averaged over directions, per unit of the
-/// sun's light above the air, over (height, cosine of the sun's zenith
-/// angle). A view sample adds scattering x this.
+/// Multiple-scattering isotropic field wrapping `atmosphere_transport::MultiOrderField`
+/// (energy-conserving Neumann series, adaptive twilight Fibonacci quadrature, Fritsch-Butland
+/// monotone cubic log-space interpolation).
 struct MultiScatter {
-    /// MS_HEIGHTS rows of MS_READ_ANGLES sun angles, evenly over the sun's cosine from `mu0` to `mu1`.
-    psi: Vec<Spectrum>,
-    /// The sun's cosine at the first and the last column.
-    mu0: f64,
-    mu1: f64,
-}
-
-/// One step of a march whose geometry does not depend on the sun: where it
-/// is, and what it scatters toward the ray's origin per unit of light (air,
-/// the low haze and the stratosphere's apart, with the view transmittance and
-/// the step length in).
-#[derive(Clone, Copy)]
-struct RayStep {
-    /// Position, the ray's origin at (0, r0, 0) and y up.
-    p: [f64; 3],
-    r: f64,
-    air: Spectrum,
-    haze: Spectrum,
-    strat: Spectrum,
-    /// The step's height in the depth table and in the multiple-scattering one.
-    depth: DepthHeight,
-    ms_row: usize,
-    ms_ty: f64,
-}
-
-impl Default for RayStep {
-    fn default() -> RayStep {
-        RayStep { p: [0.0; 3], r: 0.0, air: [0.0; BANDS], haze: [0.0; BANDS], strat: [0.0; BANDS], depth: DepthHeight::default(), ms_row: 0, ms_ty: 0.0 }
-    }
+    inner: MultiOrderField,
 }
 
 impl MultiScatter {
     fn new(medium: &Medium, table: &DepthTable, sun_sin: f64) -> MultiScatter {
-        let sun_theta = sun_sin.clamp(-1.0, 1.0).acos();
-        let reach = MS_ANGLE_REACH_DEG.to_radians();
-        let mu0 = (sun_theta + reach).min(std::f64::consts::PI).cos();
-        let mu1 = (sun_theta - reach).max(0.0).cos();
-        let dirs = sphere_directions(MS_DIRS);
-        let inv_4pi = 1.0 / (4.0 * std::f64::consts::PI);
-        let n = dirs.len() as f64;
-        // The point sits at (0, r, 0) and the sun in the x-y plane.
-        let suns: Vec<[f64; 2]> = (0..MS_ANGLES)
-            .map(|i| {
-                let mu = mu0 + (mu1 - mu0) * i as f64 / (MS_ANGLES - 1) as f64;
-                [(1.0 - mu * mu).max(0.0).sqrt(), mu]
-            })
-            .collect();
-        // The deep columns' share of MS_DEEP_DIRS directions (see MS_DEEP_DIRS).
-        let deep: Vec<f64> = suns.iter().map(|s| deep_share(s[1])).collect();
-        let deep_dirs = if deep.iter().any(|&d| d > 0.0) { sphere_directions(MS_DEEP_DIRS) } else { Vec::new() };
-        let mut psi = vec![[0.0f64; BANDS]; MS_HEIGHTS * MS_ANGLES];
-        let mut steps = [RayStep::default(); MS_STEPS + MESOSPHERE_STEPS];
-        let mut second = vec![[0.0f64; BANDS]; MS_ANGLES];
-        let mut second_deep = vec![[0.0f64; BANDS]; MS_ANGLES];
-        for j in 0..MS_HEIGHTS {
-            let y = j as f64 / (MS_HEIGHTS - 1) as f64;
-            let r = PLANET_RADIUS + (TOP_RADIUS - PLANET_RADIUS) * y * y;
-            second.iter_mut().for_each(|l| *l = [0.0; BANDS]);
-            second_deep.iter_mut().for_each(|l| *l = [0.0; BANDS]);
-            let mut transfer = [0.0f64; BANDS];
-            let mut deep_transfer = [0.0f64; BANDS];
-            // MS_DIRS directions for every column, then MS_DEEP_DIRS for the deep ones (the transfer, smooth over
-            // directions, stays the MS_DIRS directions' own).
-            for (w, deep_dir) in dirs.iter().map(|w| (w, false)).chain(deep_dirs.iter().map(|w| (w, true))) {
-                let (second, transfer) = if deep_dir { (&mut second_deep, &mut deep_transfer) } else { (&mut second, &mut transfer) };
-                let ground = hits_ground(r, w[1]);
-                let length = if ground { distance_to_ground(r, w[1]) } else { distance_to_top(r, w[1]) };
-                // A ray that leaves the dense air goes on through the mesosphere.
-                let (count, beyond) =
-                    if ground { (MS_STEPS, 0.0) } else { (MS_STEPS + MESOSPHERE_STEPS, distance_to_mesosphere_top(r, w[1]) - length) };
-                let steps = &mut steps[..count];
-                // The march is the same for every sun angle; only the light
-                // that reaches each step differs.
-                let mut depth = [0.0f64; BANDS];
-                for (s, step) in steps.iter_mut().enumerate() {
-                    let (t, ds) = march_segment(s, MS_STEPS, length, beyond);
-                    let p = [w[0] * t, r + w[1] * t, w[2] * t];
-                    let rp = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
-                    let dens = medium.densities_over(rp, (r * w[1] + t) / rp, ds, true);
-                    let ext = medium.extinction(dens);
-                    let sca = medium.scattering(dens);
-                    let mut weight = [0.0f64; BANDS];
-                    for k in 0..BANDS {
-                        let view_t = (-(depth[k] + 0.5 * ext[k] * ds)).exp();
-                        depth[k] += ext[k] * ds;
-                        weight[k] = view_t * sca[k] * ds;
-                        transfer[k] += weight[k];
-                    }
-                    *step = RayStep { p, r: rp, air: weight, depth: DepthHeight::new(rp), ..RayStep::default() };
-                }
-                let ground_at = ground.then(|| {
-                    let p = [w[0] * length, r + w[1] * length, w[2] * length];
-                    let rp = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
-                    let t: Spectrum = depth.map(|d| (-d).exp());
-                    (p, rp, t)
-                });
-                for ((sun, acc), share) in suns.iter().zip(second.iter_mut()).zip(&deep) {
-                    if deep_dir && *share == 0.0 {
-                        continue;
-                    }
-                    for step in steps.iter() {
-                        let mu_sun = (step.p[0] * sun[0] + step.p[1] * sun[1]) / step.r;
-                        let sun_t = table.transmittance_at(&step.depth, mu_sun);
-                        // The first scattering is taken as isotropic, as in the paper.
-                        for k in 0..BANDS {
-                            acc[k] += step.air[k] * sun_t[k] * inv_4pi;
-                        }
-                    }
-                    if let Some((p, rp, view_t)) = ground_at {
-                        // The lit ground: Lambertian, its albedo x E cos / pi.
-                        let mu_sun = (p[0] * sun[0] + p[1] * sun[1]) / rp;
-                        if mu_sun > 0.0 {
-                            let sun_t = table.transmittance(PLANET_RADIUS, mu_sun);
-                            for k in 0..BANDS {
-                                acc[k] += view_t[k] * sun_t[k] * mu_sun * medium.ground[k] / std::f64::consts::PI;
-                            }
-                        }
-                    }
-                }
-            }
-            // Every order above the second is the one before it times the
-            // share an isotropic radiance scatters again: 1 / (1 - f).
-            let f: Spectrum = std::array::from_fn(|k| (transfer[k] / n).min(0.99));
-            for (i, l) in second.iter().enumerate() {
-                psi[j * MS_ANGLES + i] = if deep[i] > 0.0 {
-                    let (d, share, n_deep) = (&second_deep[i], deep[i], MS_DEEP_DIRS as f64);
-                    std::array::from_fn(|k| ((1.0 - share) * l[k] / n + share * d[k] / n_deep) / (1.0 - f[k]))
-                } else {
-                    std::array::from_fn(|k| l[k] / n / (1.0 - f[k]))
-                };
-            }
-        }
-        // (times the air's own gain, 1 for the calibrated air: bit for bit)
-        if medium.ms_gain != 1.0 {
-            psi.iter_mut().flatten().for_each(|l| *l *= medium.ms_gain);
-        }
-        MultiScatter { psi: read_columns(&psi), mu0, mu1 }
-    }
-
-    /// The height's share of a lookup at radius `r`: the first texel of the
-    /// lower row and the weight of the upper one.
-    fn height(r: f64) -> (usize, f64) {
-        let y = ((r - PLANET_RADIUS) / (TOP_RADIUS - PLANET_RADIUS)).clamp(0.0, 1.0).sqrt();
-        let fy = y * (MS_HEIGHTS - 1) as f64;
-        let y0 = (fy as usize).min(MS_HEIGHTS - 2);
-        (y0 * MS_READ_ANGLES, fy - y0 as f64)
-    }
-
-    /// The source at the height `height` names, with the sun at cosine
-    /// `mu_sun` to the vertical there.
-    fn at(&self, (row0, ty): (usize, f64), mu_sun: f64) -> Spectrum {
-        let x = if self.mu1 > self.mu0 { ((mu_sun - self.mu0) / (self.mu1 - self.mu0)).clamp(0.0, 1.0) } else { 0.0 };
-        let fx = x * (MS_READ_ANGLES - 1) as f64;
-        let x0 = (fx as usize).min(MS_READ_ANGLES - 2);
-        let tx = fx - x0 as f64;
-        let row1 = row0 + MS_READ_ANGLES;
-        let (a, b) = (&self.psi[row0 + x0], &self.psi[row0 + x0 + 1]);
-        let (c, d) = (&self.psi[row1 + x0], &self.psi[row1 + x0 + 1]);
-        std::array::from_fn(|k| {
-            let near = a[k] + (b[k] - a[k]) * tx;
-            let far = c[k] + (d[k] - c[k]) * tx;
-            near + (far - near) * ty
-        })
-    }
-}
-
-/// How much of a multiple-scattering column takes the deep direction set (MS_DEEP_DIRS) for its sun at cosine
-/// `mu_sun` to the point's vertical: 0 down to MS_DEEP_FROM_DEG below the point's horizon, 1 from MS_DEEP_TO_DEG down.
-fn deep_share(mu_sun: f64) -> f64 {
-    let (from, to) = (MS_DEEP_FROM_DEG.to_radians().sin(), MS_DEEP_TO_DEG.to_radians().sin());
-    let t = ((-mu_sun - from) / (to - from)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-/// The multiple-scattering table `psi` as it is worked out (MS_HEIGHTS rows of MS_ANGLES sun angles, evenly over the
-/// sun's cosine) read on MS_READ_ANGLES columns over the same span: each band's logarithm (over PSI_FLOOR) through the
-/// worked-out columns, a monotone cubic between them (Fritsch & Butland 1984: each column's slope the harmonic mean of
-/// its two secants, which keeps the curve within its neighbours, and a column next to one nothing lights on its own
-/// side's slope). A source that falls by a constant factor per degree (twilight's, about 3x) is read as it is, where
-/// the linear interpolation of two columns 2 degrees apart read it up to 1.75x too bright midway; above the point's
-/// horizon, where the logarithm bends over, the cubic follows it (a straight line through the logarithm read it 3-9 %
-/// too dark from +3 to -3 deg).
-fn read_columns(psi: &[Spectrum]) -> Vec<Spectrum> {
-    let (angles, read) = (MS_ANGLES, MS_READ_ANGLES);
-    let mut out = vec![[0.0f64; BANDS]; MS_HEIGHTS * read];
-    for (j, row) in psi.chunks(angles).enumerate() {
-        for k in 0..BANDS {
-            let y: Vec<f64> = row.iter().map(|l| l[k].max(PSI_FLOOR).ln()).collect();
-            let d: Vec<f64> = y.windows(2).map(|w| w[1] - w[0]).collect();
-            let m: Vec<f64> = (0..angles)
-                .map(|i| {
-                    if i == 0 {
-                        d[0]
-                    } else if i == angles - 1 {
-                        d[angles - 2]
-                    } else if d[i - 1] * d[i] <= 0.0 {
-                        0.0
-                    } else {
-                        2.0 * d[i - 1] * d[i] / (d[i - 1] + d[i])
-                    }
-                })
-                .collect();
-            for c in 0..read {
-                let x = c as f64 / (read - 1) as f64 * (angles - 1) as f64;
-                let i = (x as usize).min(angles - 2);
-                let t = x - i as f64;
-                // the cubic Hermite basis
-                let (t2, t3) = (t * t, t * t * t);
-                let (h0, h1) = (2.0 * t3 - 3.0 * t2 + 1.0, 3.0 * t2 - 2.0 * t3);
-                let v = h0 * y[i] + h1 * y[i + 1] + (t3 - 2.0 * t2 + t) * m[i] + (t3 - t2) * m[i + 1];
-                out[j * read + c][k] = v.exp();
-            }
+        let opt = medium.to_optical_medium();
+        let cfg = MultiOrderConfig {
+            height_samples: MS_HEIGHTS,
+            coarse_angle_samples: MS_ANGLES,
+            dense_angle_samples: MS_READ_ANGLES,
+            angle_reach_rad: MS_ANGLE_REACH_DEG.to_radians(),
+            dense_ray_steps: MS_STEPS,
+            outer_ray_steps: MESOSPHERE_STEPS,
+            base_directions: MS_DIRS,
+            twilight_directions: MS_DEEP_DIRS,
+            twilight_blend_start_rad: MS_DEEP_FROM_DEG.to_radians(),
+            twilight_blend_end_rad: MS_DEEP_TO_DEG.to_radians(),
+            log_floor: PSI_FLOOR,
+        };
+        MultiScatter {
+            inner: MultiOrderField::build(&SHELL, medium, &opt, &table.inner, sun_sin, &cfg),
         }
     }
-    out
-}
-
-/// `n` directions spread evenly over the sphere (a spherical Fibonacci set).
-fn sphere_directions(n: usize) -> Vec<[f64; 3]> {
-    let golden = std::f64::consts::PI * (3.0 - 5.0f64.sqrt());
-    (0..n)
-        .map(|i| {
-            let y = 1.0 - 2.0 * (i as f64 + 0.5) / n as f64;
-            let ring = (1.0 - y * y).max(0.0).sqrt();
-            let phi = golden * i as f64;
-            [ring * phi.cos(), y, ring * phi.sin()]
-        })
-        .collect()
-}
-
-/// The view march along a ray at elevation sine `view_sin`: VIEW_STEPS steps through the dense air, then
-/// MESOSPHERE_STEPS through the mesosphere above it. It is the same for every azimuth, so a row of the sky-view table
-/// marches once.
-fn view_steps(medium: &Medium, view_sin: f64) -> [RayStep; VIEW_STEPS + MESOSPHERE_STEPS] {
-    let r0 = PLANET_RADIUS + VIEWER_HEIGHT;
-    let length = distance_to_top(r0, view_sin);
-    let beyond = distance_to_mesosphere_top(r0, view_sin) - length;
-    let mut steps = [RayStep::default(); VIEW_STEPS + MESOSPHERE_STEPS];
-    // Extinction optical depth from the viewer to the start of the current segment.
-    let mut depth = [0.0f64; BANDS];
-    for (i, step) in steps.iter_mut().enumerate() {
-        let (t, ds) = march_segment(i, VIEW_STEPS, length, beyond);
-        *step = view_step(medium, r0, view_sin, t, ds, &mut depth);
-    }
-    steps
-}
-
-/// One step of a view march from radius `r0` at elevation sine `view_sin`: its middle `t` metres along the ray, `ds`
-/// long, weighed at its middle, the optical depth from the viewer to the step's start in `depth` (carried past it). The
-/// haze is read over the step (`Medium::densities_over`: a boundary layer's top cuts it exactly). The step's light
-/// is split as `in_scatter` sums it: the air's, the low haze's and the stratosphere's, each attenuated to the viewer.
-/// `aerial`'s marches take their steps from here, so a viewer at a height of its own sees the same air.
-fn view_step(medium: &Medium, r0: f64, view_sin: f64, t: f64, ds: f64, depth: &mut Spectrum) -> RayStep {
-    let r = radius_at(r0, view_sin, t);
-    let dens = medium.densities_over(r, (r0 * view_sin + t) / r, ds, true);
-    let ext = medium.extinction(dens);
-    let haze_sca = medium.haze_scattering(dens);
-    let (mut air, mut haze, mut strat) = ([0.0f64; BANDS], [0.0f64; BANDS], [0.0f64; BANDS]);
-    for k in 0..BANDS {
-        let view_t = (-(depth[k] + 0.5 * ext[k] * ds)).exp();
-        depth[k] += ext[k] * ds;
-        air[k] = view_t * medium.rayleigh[k] * dens[0] * ds;
-        haze[k] = view_t * haze_sca[k] * ds;
-        strat[k] = view_t * medium.strat_scattering[k] * dens[3] * ds;
-    }
-    // `p` holds (t, 0, 0): the distance along the ray is all `in_scatter` needs.
-    let (ms_row, ms_ty) = MultiScatter::height(r);
-    RayStep { p: [t, 0.0, 0.0], r, air, haze, strat, depth: DepthHeight::new(r), ms_row, ms_ty }
 }
 
 /// `compress_blue` leaves a light whose blue lies BLUE_THRESHOLD of the way or less from its largest channel down to
@@ -2186,112 +1608,69 @@ fn gamut_floor(c: Vec3f) -> Vec3f {
     vec3f(c.x.max(floor), c.y.max(floor), c.z.max(floor))
 }
 
-/// What reaches the viewer along a ray marched as `steps`, per unit of the sun's light above the air, with the sun
-/// at elevation sine `sun_sin` and view-sun cosine `nu`, in four parts without the phase: the air's single
-/// scattering, the low haze's, the stratosphere's haze's, and the multiple-scattering source (isotropic). The phase is
-/// the same at every step of a ray (the sun is at infinity), so the radiance is air x rayleigh_phase(nu) + haze x the
-/// aerosol's phase(nu) + strat x the continental's phase(nu) + multi. The parts still depend on `nu` through the sun's
-/// transmittance at each step (the Earth's shadow), but smoothly.
-fn in_scatter(table: &DepthTable, steps: &[RayStep], sun_sin: f64, nu: f64, multi: &MultiScatter) -> [Spectrum; 4] {
-    let r0 = PLANET_RADIUS + VIEWER_HEIGHT;
-    let (mut air, mut haze, mut strat, mut ms) = ([0.0f64; BANDS], [0.0f64; BANDS], [0.0f64; BANDS], [0.0f64; BANDS]);
-    for step in steps {
-        let (t, r) = (step.p[0], step.r);
-        // The sun's direction is fixed but the local vertical turns along the
-        // ray: mu_sun = dot(sample position, sun) / |sample position|.
-        let mu_sun = (r0 * sun_sin + t * nu) / r;
-        let sun_t = table.transmittance_at(&step.depth, mu_sun);
-        let psi = multi.at((step.ms_row, step.ms_ty), mu_sun);
-        for k in 0..BANDS {
-            air[k] += sun_t[k] * step.air[k];
-            haze[k] += sun_t[k] * step.haze[k];
-            strat[k] += sun_t[k] * step.strat[k];
-            ms[k] += (step.air[k] + step.haze[k] + step.strat[k]) * psi[k];
-        }
-    }
-    [air, haze, strat, ms]
-}
-
-/// The sky-view table: LUT_HEIGHT rows of LUT_WIDTH texels (row 0 at the horizon), four planes without the phase
-/// (`in_scatter`), each one light's colour in linear Rec.709 (`Medium::light_rgb`). A lookup reads the planes
-/// bilinearly and applies the exact phase for its own direction, then the floor, so the glow round the sun, whose
-/// narrow peak spans a few of the table's texels, stays sharp at any map width (the phase-free sky-view planes of
-/// Physical Atmosphere 2, as an idea; our own code).
+/// The sky-view table wrapping `atmosphere_transport::PhaseFreeSkyTable` (LUT_HEIGHT rows of
+/// LUT_WIDTH texels, row 0 at the horizon, four phase-independent planes in linear Rec.709).
+/// A lookup reads the planes bilinearly and applies the exact phase for its own direction, then
+/// the gamut floor, so narrow solar forward-scattering peaks stay sharp at any map width.
 struct SkyLut {
     /// The low haze's kind, whose phase a lookup applies to its plane.
     aerosol: Aerosol,
     /// The kind whose phase the stratosphere's plane takes: the continental (sulphate) whatever the low haze's. None
     /// when the low haze is of that kind too, so one phase serves both planes.
     strat_aerosol: Option<Aerosol>,
-    air: Vec<Vec3f>,
-    haze: Vec<Vec3f>,
-    strat: Vec<Vec3f>,
-    multi: Vec<Vec3f>,
+    table: PhaseFreeSkyTable,
 }
 
 impl SkyLut {
     /// The sky at relative azimuth `phi` (0..pi from the sun) and elevation `elevation` (0..pi/2), the sun at
     /// elevation sine `sun_sin`, cosine `sun_cos`.
     fn at(&self, phi: f32, elevation: f32, sun_sin: f32, sun_cos: f32) -> Vec3f {
-        let fx = (phi / std::f32::consts::PI).clamp(0.0, 1.0) * (LUT_WIDTH - 1) as f32;
-        let fy = (elevation / std::f32::consts::FRAC_PI_2).clamp(0.0, 1.0).sqrt() * (LUT_HEIGHT - 1) as f32;
-        let x0 = (fx as usize).min(LUT_WIDTH - 2);
-        let y0 = (fy as usize).min(LUT_HEIGHT - 2);
-        let tx = fx - x0 as f32;
-        let ty = fy - y0 as f32;
-        let row0 = y0 * LUT_WIDTH;
-        let row1 = row0 + LUT_WIDTH;
-        let read = |plane: &[Vec3f]| {
-            let near = plane[row0 + x0].mix(plane[row0 + x0 + 1], tx);
-            let far = plane[row1 + x0].mix(plane[row1 + x0 + 1], tx);
-            near.mix(far, ty)
-        };
+        let [air, haze, strat, multi] = self.table.sample_upper_planes(phi, elevation);
         let el = elevation.clamp(0.0, std::f32::consts::FRAC_PI_2);
         let nu = (el.cos() * sun_cos * phi.cos() + el.sin() * sun_sin).clamp(-1.0, 1.0) as f64;
         let haze_phase = self.aerosol.phase(nu) as f32;
         let strat_phase = self.strat_aerosol.as_ref().map_or(haze_phase, |kind| kind.phase(nu) as f32);
-        gamut_floor(read(&self.air) * rayleigh_phase(nu) as f32 + read(&self.haze) * haze_phase + read(&self.strat) * strat_phase + read(&self.multi))
+        let v = |c: [f32; 3]| vec3f(c[0], c[1], c[2]);
+        gamut_floor(
+            v(air) * rayleigh_phase(nu) as f32
+                + v(haze) * haze_phase
+                + v(strat) * strat_phase
+                + v(multi),
+        )
     }
 
     /// Every plane times `k` per channel (`Atmosphere::lifted`, `Atmosphere::with_star`): the sky `at` reads is k
     /// times as bright, the phases and the gamut floor being linear in it.
     fn scale(&mut self, k: Vec3f) {
-        for plane in [&mut self.air, &mut self.haze, &mut self.strat, &mut self.multi] {
-            plane.iter_mut().for_each(|texel| *texel = *texel * k);
-        }
+        self.table.scale([k.x, k.y, k.z]);
     }
 }
 
-fn build_sky_lut(medium: &Medium, table: &DepthTable, sun_sin: f64, multi: &MultiScatter) -> SkyLut {
-    let sun_cos = (1.0 - sun_sin * sun_sin).max(0.0).sqrt();
-    let n = LUT_WIDTH * LUT_HEIGHT;
-    // The stratosphere's haze takes the continental's phase whatever the low haze's kind (`STRAT_DEPTH`).
+fn build_sky_lut_from(medium: &Medium, table: &DepthTable, sun_sin: f64, multi: &MultiScatter, r0: f64) -> SkyLut {
     let continental = Aerosol::named("continental");
-    let mut lut = SkyLut {
+    let opt = medium.to_optical_medium();
+    let built = PhaseFreeSkyTable::build_upper_hemisphere(
+        &SHELL,
+        medium,
+        &opt,
+        &table.inner,
+        &multi.inner,
+        r0,
+        sun_sin,
+        LUT_WIDTH,
+        LUT_HEIGHT,
+        VIEW_STEPS,
+        MESOSPHERE_STEPS,
+        |s| {
+            let v = medium.light_rgb(s);
+            [v.x, v.y, v.z]
+        },
+    );
+    SkyLut {
         aerosol: medium.aerosol,
         strat_aerosol: (medium.aerosol != continental).then_some(continental),
-        air: Vec::with_capacity(n),
-        haze: Vec::with_capacity(n),
-        strat: Vec::with_capacity(n),
-        multi: Vec::with_capacity(n),
-    };
-    for j in 0..LUT_HEIGHT {
-        let v = j as f64 / (LUT_HEIGHT - 1) as f64;
-        let elevation = std::f64::consts::FRAC_PI_2 * v * v;
-        let (view_sin, view_cos) = elevation.sin_cos();
-        let steps = view_steps(medium, view_sin);
-        for i in 0..LUT_WIDTH {
-            let phi = std::f64::consts::PI * i as f64 / (LUT_WIDTH - 1) as f64;
-            // The sun sits at azimuth 0 of the table's frame.
-            let nu = view_cos * sun_cos * phi.cos() + view_sin * sun_sin;
-            let [air, haze, strat, ms] = in_scatter(table, &steps, sun_sin, nu, multi);
-            lut.air.push(medium.light_rgb(&air));
-            lut.haze.push(medium.light_rgb(&haze));
-            lut.strat.push(medium.light_rgb(&strat));
-            lut.multi.push(medium.light_rgb(&ms));
-        }
+        table: built,
     }
-    lut
 }
 
 /// Mean radiance of the upper hemisphere, and the irradiance it puts on a

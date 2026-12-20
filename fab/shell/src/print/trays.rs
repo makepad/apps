@@ -79,8 +79,8 @@ script_mod! {
         text_style: theme.font_regular{ font_size: 9 }
     }
 
-    mod.widgets.FabTrayGridBase = #(FabTrayGrid::register_widget(vm))
-    mod.widgets.FabTrayGrid = set_type_default() do mod.widgets.FabTrayGridBase{
+    mod.widgets.FabTrayCellsBase = #(FabTrayCells::register_widget(vm))
+    mod.widgets.FabTrayCells = set_type_default() do mod.widgets.FabTrayCellsBase{
         width: Fill
         height: Fit
         draw_chip: mod.draw.DrawFabChip{}
@@ -91,6 +91,30 @@ script_mod! {
         draw_small: mod.draw.DrawText{
             color: fab.color_text_dim
             text_style: theme.font_regular{ font_size: fab.font_size_small }
+        }
+    }
+
+    // Each AMS unit and external spool group as a nested folding accordion section (as the
+    // Calibration steps and Part parameter groups); single-spool toolchangers show one flat grid.
+    mod.widgets.FabTrayGridBase = #(FabTrayGrid::register_widget(vm))
+    mod.widgets.FabTrayGrid = set_type_default() do mod.widgets.FabTrayGridBase{
+        width: Fill
+        height: Fit
+        flow: Down
+        spacing: theme.prop_section_gap * 2.0
+        flat: mod.widgets.FabTrayCells{ visible: false margin: Inset{top: 2} }
+        Group := PropSection{
+            margin: Inset{}
+            header +: {hdr +: {
+                margin: Inset{left: 10}
+                padding: Inset{left: theme.prop_label_gap right: theme.prop_pad}
+                title +: {text: ""}
+            }}
+            body +: {
+                flow: Down
+                padding: Inset{left: 10 top: 4 bottom: 6}
+                cells := mod.widgets.FabTrayCells{}
+            }
         }
     }
 }
@@ -143,12 +167,28 @@ struct TrayCell {
     edit_id: Option<TrayId>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum TraySource {
+    #[default]
+    None,
+    Ams(usize),
+    External,
+    Head(fab_printer_link::model::CloudNozzleId),
+    AllSingle,
+}
+
+/// One group's grid of spools (either inside a folding `Group` section, or the flat grid for a
+/// single-spool toolchanger). Draws the spools, exposes each bay to accessibility, and opens the
+/// edit menu on virtual spools.
 #[derive(Script, ScriptHook, Widget)]
-pub struct FabTrayGrid {
+pub struct FabTrayCells {
     #[uid]
     uid: WidgetUid,
     #[walk]
     walk: Walk,
+    #[live(true)]
+    #[visible]
+    visible: bool,
     #[redraw]
     #[live]
     draw_chip: DrawFabChip,
@@ -156,6 +196,10 @@ pub struct FabTrayGrid {
     draw_name: DrawText,
     #[live]
     draw_small: DrawText,
+    #[rust]
+    source: TraySource,
+    #[rust]
+    group_name: String,
     /// A reported bay keeps its key even when this printer cannot edit it.
     #[rust]
     items: Vec<TrayCell>,
@@ -167,6 +211,37 @@ pub struct FabTrayGrid {
     /// A menu pick applies to the cell that opened it.
     #[rust] editing: Option<(EditOwner, colours::Position)>,
     #[rust] owner: EditOwner,
+}
+
+/// The printer's tray groups as nested folding `PropSection`s (one per AMS unit and one for the
+/// external spool(s)), or one flat `FabTrayCells` grid when every group holds a single spool.
+#[derive(Script, Widget)]
+pub struct FabTrayGrid {
+    #[uid]
+    uid: WidgetUid,
+    #[source]
+    source: ScriptObjectRef,
+    #[walk]
+    walk: Walk,
+    #[layout]
+    layout: Layout,
+    #[find]
+    #[redraw]
+    #[live]
+    flat: WidgetRef,
+    #[rust]
+    templates: std::collections::HashMap<LiveId, ScriptObjectRef>,
+    #[rust]
+    items: ComponentMap<LiveId, WidgetRef>,
+    /// The folding groups drawn last, in display order.
+    #[rust]
+    shown: Vec<LiveId>,
+    /// Whether the last draw used the flat single-spool grid instead of folding groups.
+    #[rust]
+    single: bool,
+    #[redraw]
+    #[rust]
+    area: Area,
 }
 
 /// The virtual report contains every head and its tray assignments from the link's own profile.
@@ -186,12 +261,41 @@ pub(super) fn editable_layout(p: &PrintState) -> Option<colours::Layout> {
 const SPOOL: f64 = 34.0;
 const CELL_W: f64 = 64.0;
 const CELL_H: f64 = 74.0;
+const CELL_H_COMPACT: f64 = 62.0;
 
 fn tray_key(id: TrayId) -> u64 {
     1 + u64::from(u16::from_be_bytes([id.ams, id.slot]))
 }
 
-impl FabTrayGrid {
+fn ams_group_title(s: &fab_printer_link::model::PrinterState, unit: &fab_printer_link::model::AmsUnit) -> String {
+    let side = unit.extruder.and_then(|id| s.head_name(id)).map(|name| format!(" · {}", name.to_lowercase())).unwrap_or_default();
+    let humidity = unit.humidity_percent.map(|h| format!(" · {h:.0}% RH")).unwrap_or_default();
+    format!("AMS {}{side}{humidity}", super::colours::unit_label(unit.id.unwrap_or(0)))
+}
+
+fn tray_groups(s: &fab_printer_link::model::PrinterState) -> Vec<(LiveId, String, TraySource, usize)> {
+    let mut out = Vec::new();
+    if s.numbered_heads {
+        for head in s.heads() {
+            let Some(id) = head.id else { continue };
+            let Some(name) = s.head_name(id) else { continue };
+            let count = usize::from(s.tray(TrayId { ams: id.0, slot: 0 }).is_some());
+            out.push((LiveId::from_str(&format!("head:{}", id.0)), name, TraySource::Head(id), count));
+        }
+    } else {
+        for (idx, unit) in s.ams.iter().enumerate() {
+            let key = LiveId::from_str(&format!("ams:{}:{idx}", unit.id.unwrap_or(idx as u8)));
+            out.push((key, ams_group_title(s, unit), TraySource::Ams(idx), unit.trays.len()));
+        }
+        if !s.external.is_empty() {
+            let name = if s.external.len() > 1 { "External spools".to_string() } else { "External spool".to_string() };
+            out.push((live_id!(external), name, TraySource::External, s.external.len()));
+        }
+    }
+    out
+}
+
+impl FabTrayCells {
     fn menu_id(&self) -> LiveId {
         LiveId::from_str(&format!("fab_grid_tray:{:?}", self.uid))
     }
@@ -207,10 +311,11 @@ impl FabTrayGrid {
     }
 }
 
-impl Widget for FabTrayGrid {
+impl Widget for FabTrayCells {
     fn semantics(&self, _cx: &Cx, node: &mut a11y_tree::Node) {
         node.role = a11y_tree::Role::List;
-        makepad_platform::a11y::set_string(&mut node.name, "Printer trays");
+        let name = if self.group_name.is_empty() { "Printer trays" } else { self.group_name.as_str() };
+        makepad_platform::a11y::set_string(&mut node.name, name);
         node.set_size = self.items.len() as u32;
     }
 
@@ -235,7 +340,7 @@ impl Widget for FabTrayGrid {
                 if self.open_tray(cx, &state.print, *id, *rect) { return ActionResult::Handled; }
             }
         }
-        log!("FabTrayGrid: no current editable tray for {:?}", request.node);
+        log!("FabTrayCells: no current editable tray for {:?}", request.node);
         ActionResult::Unsupported
     }
 
@@ -275,116 +380,251 @@ impl Widget for FabTrayGrid {
         let editable: std::collections::HashSet<_> = editable_layout(p).into_iter()
             .flat_map(|layout| layout.trays.into_iter().map(|tray| tray_key(tray.pos.tray))).collect();
         let s = &printer.state;
-        // Rows: each AMS unit, then the external spool(s).
-        let mut rows: Vec<(String, Vec<&fab_printer_link::model::Tray>)> = Vec::new();
-        if s.numbered_heads {
-            for head in s.heads() {
-                let Some(id) = head.id else { continue };
-                let Some(name) = s.head_name(id) else { continue };
-                let trays = s.tray(fab_printer_link::model::TrayId { ams: id.0, slot: 0 }).into_iter().collect();
-                rows.push((name, trays));
+        if s.ams.iter().flat_map(|u| &u.trays).chain(&s.external).any(|t| t.id.is_none()) {
+            self.anonymous_report.get_or_insert_with(|| Arc::downgrade(s));
+        }
+        let mut trays: Vec<&fab_printer_link::model::Tray> = Vec::new();
+        let mut tags: Vec<String> = Vec::new();
+        match self.source {
+            TraySource::None => {}
+            TraySource::Ams(idx) => {
+                if let Some(unit) = s.ams.get(idx) {
+                    trays.extend(unit.trays.iter());
+                }
             }
-        } else {
-            for unit in &s.ams {
-                let side = unit.extruder.and_then(|id| s.head_name(id)).map(|name| format!(" · {}", name.to_lowercase())).unwrap_or_default();
-                let humidity = unit.humidity_percent.map(|h| format!(" · {h:.0}% RH")).unwrap_or_default();
-                let name = format!("AMS {}{side}{humidity}", super::colours::unit_label(unit.id.unwrap_or(0)));
-                rows.push((name, unit.trays.iter().collect()));
+            TraySource::External => {
+                trays.extend(s.external.iter());
             }
-            if !s.external.is_empty() {
-                rows.push((if s.external.len() > 1 { "External spools".to_string() } else { "External spool".to_string() }, s.external.iter().collect()));
+            TraySource::Head(id) => {
+                if let Some(t) = s.tray(TrayId { ams: id.0, slot: 0 }) {
+                    trays.push(t);
+                }
             }
+            TraySource::AllSingle => {
+                for (_, name, src, _) in tray_groups(s) {
+                    let group_trays: Vec<&fab_printer_link::model::Tray> = match src {
+                        TraySource::Ams(idx) => s.ams.get(idx).map(|u| u.trays.iter().collect()).unwrap_or_default(),
+                        TraySource::External => s.external.iter().collect(),
+                        TraySource::Head(id) => s.tray(TrayId { ams: id.0, slot: 0 }).into_iter().collect(),
+                        TraySource::None | TraySource::AllSingle => Vec::new(),
+                    };
+                    for t in group_trays {
+                        tags.push(name.clone());
+                        trays.push(t);
+                    }
+                }
+            }
+        }
+        if trays.is_empty() {
+            cx.walk_turtle(Walk { height: Size::Fixed(0.0), ..walk });
+            return DrawStep::done();
         }
         // The tray feeding the nozzle that prints stands out.
         let feeding = s.active_extruder.filter(|_| s.busy()).and_then(|id| s.extruders.iter().find(|e| e.id == Some(id))).and_then(|e| e.loaded).and_then(|slot| match slot {
             fab_printer_link::model::LoadedSlot::Tray(id) => Some(id),
             fab_printer_link::model::LoadedSlot::NoneOrExternal => None,
         });
-        // One spool per group (each tool of a toolchanger, each head): one grid of them all, each
-        // cell named by its group. Otherwise each unit's trays under its name.
-        let single = rows.len() > 1 && rows.iter().all(|(_, trays)| trays.len() <= 1);
-        let tags: Vec<String> = if single { rows.iter().filter(|(_, t)| !t.is_empty()).map(|(name, _)| name.clone()).collect() } else { Vec::new() };
-        if single {
-            let all = rows.iter().flat_map(|(_, trays)| trays.iter().copied()).collect();
-            rows = vec![(String::new(), all)];
-        }
+        let has_subline = !tags.is_empty() || trays.iter().any(|tray| {
+            let empty = tray.present == Some(false) || (tray.material.is_none() && tray.colour.is_none());
+            let external = tray.id.is_some_and(|i| matches!(i.ams, 254 | 255));
+            tray.remain.is_some_and(|r| r >= 0.0 && !empty && !external && !s.numbered_heads)
+        });
+        let cell_h = if has_subline { CELL_H } else { CELL_H_COMPACT };
         // a grid: as many trays to a row as the width takes, wrapping onto more rows
-        let header_h = if single { 0.0 } else { 18.0 };
         let width = cx.peek_walk_turtle(walk).size.x;
         let columns = ((width + 6.0) / CELL_W).floor().max(1.0) as usize;
-        let lines = |n: usize| n.div_ceil(columns).max(1) as f64;
-        let h = rows.iter().map(|(_, trays)| header_h + lines(trays.len()) * CELL_H + 6.0).sum::<f64>();
+        let lines = trays.len().div_ceil(columns).max(1) as f64;
+        let h = lines * cell_h;
         let rect = cx.walk_turtle(Walk { height: Size::Fixed(h.max(0.0)), ..walk });
         cx.add_aligned_rect_area(&mut self.area, rect);
-        let mut y = rect.pos.y;
-        for (name, trays) in &rows {
-            if !name.is_empty() {
-                self.draw_small.draw_abs(cx, dvec2(rect.pos.x, y + 2.0), name);
-            }
-            y += header_h;
-            for (i, tray) in trays.iter().enumerate() {
-                let x = rect.pos.x + (i % columns) as f64 * CELL_W;
-                let y = y + (i / columns) as f64 * CELL_H;
-                // no plate behind a tray; the one feeding the nozzle that prints is ringed
-                let printing = feeding.is_some() && tray.id == feeding;
-                if printing {
-                    self.draw_chip.spool = 0.0;
-                    self.draw_chip.fill = vec4(0.0, 0.0, 0.0, 0.0);
-                    self.draw_chip.ring = vec4(1.0, 1.0, 1.0, 0.75);
-                    self.draw_chip.radius = 3.0;
-                    self.draw_chip.draw_abs(cx, Rect { pos: dvec2(x, y), size: dvec2(CELL_W - 6.0, CELL_H - 6.0) });
-                }
-                let empty = tray.present == Some(false) || (tray.material.is_none() && tray.colour.is_none());
-                self.draw_chip.spool = 1.0;
-                self.draw_chip.empty = if empty { 1.0 } else { 0.0 };
-                self.draw_chip.fill = rgba(tray.colour.map(|c| c.0).unwrap_or([0.4, 0.4, 0.4, 1.0]));
-                let cx0 = x + (CELL_W - 6.0 - SPOOL) * 0.5;
-                self.draw_chip.draw_abs(cx, Rect { pos: dvec2(cx0, y + 5.0), size: dvec2(SPOOL, SPOOL) });
+        for (i, tray) in trays.iter().enumerate() {
+            let x = rect.pos.x + (i % columns) as f64 * CELL_W;
+            let y = rect.pos.y + (i / columns) as f64 * cell_h;
+            // no plate behind a tray; the one feeding the nozzle that prints is ringed
+            let printing = feeding.is_some() && tray.id == feeding;
+            if printing {
                 self.draw_chip.spool = 0.0;
-                self.draw_chip.empty = 0.0;
-                let material = if empty { "Empty".to_string() } else { tray.material.clone().unwrap_or_else(|| "?".into()) };
-                // in one grid of single spools: the group's name, the material under it
-                let tag = tags.get(i).cloned();
-                let label = match &tag {
-                    Some(tag) => tag.clone(),
-                    None if s.numbered_heads => material.clone(),
-                    None => format!("{} {}", tray_label(tray.id), material),
-                };
-                let tw = self.draw_name.prepare_single_line_run(cx, &label).map(|r| r.width_in_lpxs as f64).unwrap_or(40.0);
-                self.draw_name.draw_abs(cx, dvec2(x + ((CELL_W - 6.0 - tw) * 0.5).max(2.0), y + SPOOL + 9.0), &label);
-                let colour = tray.colour.map(|c| { let [r, g, b, _] = c.0; format!(" colour #{:02x}{:02x}{:02x}", (r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8) }).unwrap_or_default();
-                let left = tray.remain.filter(|r| *r >= 0.0 && !empty && !s.numbered_heads && !tray.id.is_some_and(|i| matches!(i.ams, 254 | 255))).map(|r| format!(", {r:.0}% left")).unwrap_or_default();
-                let printing = if printing { " feeding the nozzle that prints" } else { "" };
-                // Spoken as drawn, group first: "Tool 1 PLA", or the unit's name then its tray (a single
-                // grid has no row name, so its cells carry their group).
-                let said = match &tag {
-                    Some(tag) => format!("{tag} {material}"),
-                    None if name.is_empty() => label.clone(),
-                    None => format!("{name} {label}"),
-                };
-                let key = match tray.id {
-                    Some(id) => tray_key(id),
-                    None => {
-                        self.anonymous_report.get_or_insert_with(|| Arc::downgrade(s));
-                        (1 << 63) | self.items.len() as u64
+                self.draw_chip.fill = vec4(0.0, 0.0, 0.0, 0.0);
+                self.draw_chip.ring = vec4(1.0, 1.0, 1.0, 0.75);
+                self.draw_chip.radius = 3.0;
+                self.draw_chip.draw_abs(cx, Rect { pos: dvec2(x, y), size: dvec2(CELL_W - 6.0, cell_h - 6.0) });
+            }
+            let empty = tray.present == Some(false) || (tray.material.is_none() && tray.colour.is_none());
+            self.draw_chip.spool = 1.0;
+            self.draw_chip.empty = if empty { 1.0 } else { 0.0 };
+            self.draw_chip.fill = rgba(tray.colour.map(|c| c.0).unwrap_or([0.4, 0.4, 0.4, 1.0]));
+            let cx0 = x + (CELL_W - 6.0 - SPOOL) * 0.5;
+            self.draw_chip.draw_abs(cx, Rect { pos: dvec2(cx0, y + 5.0), size: dvec2(SPOOL, SPOOL) });
+            self.draw_chip.spool = 0.0;
+            self.draw_chip.empty = 0.0;
+            let material = if empty { "Empty".to_string() } else { tray.material.clone().unwrap_or_else(|| "?".into()) };
+            // in one grid of single spools: the group's name, the material under it
+            let tag = tags.get(i).cloned();
+            let label = match &tag {
+                Some(tag) => tag.clone(),
+                None if s.numbered_heads => material.clone(),
+                None => format!("{} {}", tray_label(tray.id), material),
+            };
+            let tw = self.draw_name.prepare_single_line_run(cx, &label).map(|r| r.width_in_lpxs as f64).unwrap_or(40.0);
+            self.draw_name.draw_abs(cx, dvec2(x + ((CELL_W - 6.0 - tw) * 0.5).max(2.0), y + SPOOL + 9.0), &label);
+            let colour = tray.colour.map(|c| { let [r, g, b, _] = c.0; format!(" colour #{:02x}{:02x}{:02x}", (r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8) }).unwrap_or_default();
+            let left = tray.remain.filter(|r| *r >= 0.0 && !empty && !s.numbered_heads && !tray.id.is_some_and(|i| matches!(i.ams, 254 | 255))).map(|r| format!(", {r:.0}% left")).unwrap_or_default();
+            let printing = if printing { " feeding the nozzle that prints" } else { "" };
+            // Spoken as drawn, group first: "Tool 1 PLA", or the unit's name then its tray (a single
+            // grid has no row name, so its cells carry their group).
+            let said = match &tag {
+                Some(tag) => format!("{tag} {material}"),
+                None if self.group_name.is_empty() => label.clone(),
+                None => format!("{} {label}", self.group_name),
+            };
+            let key = match tray.id {
+                Some(id) => tray_key(id),
+                None => {
+                    self.anonymous_report.get_or_insert_with(|| Arc::downgrade(s));
+                    (1 << 63) | self.items.len() as u64
+                }
+            };
+            self.items.push(TrayCell { key, label: format!("{said}{colour}{left}{printing}"),
+                rect: Rect { pos: dvec2(x, y), size: dvec2(CELL_W - 6.0, cell_h) },
+                edit_id: tray.id.filter(|_| editable.contains(&key)) });
+            // An external spool has no tag to read what is left from (it reports 0).
+            let external = tray.id.is_some_and(|i| matches!(i.ams, 254 | 255));
+            if tag.is_some() {
+                let tw = self.draw_small.prepare_single_line_run(cx, &material).map(|r| r.width_in_lpxs as f64).unwrap_or(20.0);
+                self.draw_small.draw_abs(cx, dvec2(x + ((CELL_W - 6.0 - tw) * 0.5).max(2.0), y + SPOOL + 24.0), &material);
+            } else if let Some(r) = tray.remain.filter(|r| *r >= 0.0 && !empty && !external && !s.numbered_heads) {
+                let t = format!("{r:.0}%");
+                let tw = self.draw_small.prepare_single_line_run(cx, &t).map(|r| r.width_in_lpxs as f64).unwrap_or(20.0);
+                self.draw_small.draw_abs(cx, dvec2(x + (CELL_W - 6.0 - tw) * 0.5, y + SPOOL + 24.0), &t);
+            }
+        }
+        DrawStep::done()
+    }
+}
+
+impl ScriptHook for FabTrayGrid {
+    fn on_before_apply(&mut self, _vm: &mut ScriptVm, apply: &Apply, _scope: &mut Scope, _value: ScriptValue) {
+        if apply.is_reload() {
+            self.templates.clear();
+        }
+    }
+
+    fn on_after_apply(&mut self, vm: &mut ScriptVm, apply: &Apply, scope: &mut Scope, value: ScriptValue) {
+        if !apply.is_eval() {
+            if let Some(obj) = value.as_object() {
+                vm.vec_with(obj, |vm, vec| {
+                    for kv in vec {
+                        if let (Some(id), Some(t)) = (kv.key.as_id(), kv.value.as_object()) {
+                            if id == live_id!(Group) {
+                                self.templates.insert(id, vm.new_object_ref(t));
+                            }
+                        }
                     }
-                };
-                self.items.push(TrayCell { key, label: format!("{said}{colour}{left}{printing}"),
-                    rect: Rect { pos: dvec2(x, y), size: dvec2(CELL_W - 6.0, CELL_H) },
-                    edit_id: tray.id.filter(|_| editable.contains(&key)) });
-                // An external spool has no tag to read what is left from (it reports 0).
-                let external = tray.id.is_some_and(|i| matches!(i.ams, 254 | 255));
-                if tag.is_some() {
-                    let tw = self.draw_small.prepare_single_line_run(cx, &material).map(|r| r.width_in_lpxs as f64).unwrap_or(20.0);
-                    self.draw_small.draw_abs(cx, dvec2(x + ((CELL_W - 6.0 - tw) * 0.5).max(2.0), y + SPOOL + 24.0), &material);
-                } else if let Some(r) = tray.remain.filter(|r| *r >= 0.0 && !empty && !external && !s.numbered_heads) {
-                    let t = format!("{r:.0}%");
-                    let tw = self.draw_small.prepare_single_line_run(cx, &t).map(|r| r.width_in_lpxs as f64).unwrap_or(20.0);
-                    self.draw_small.draw_abs(cx, dvec2(x + (CELL_W - 6.0 - tw) * 0.5, y + SPOOL + 24.0), &t);
+                });
+            }
+        }
+        if apply.is_reload() {
+            if let Some(template) = self.templates.get(&live_id!(Group)) {
+                let v: ScriptValue = template.as_object().into();
+                for (_, w) in self.items.iter_mut() {
+                    w.script_apply(vm, apply, scope, v);
                 }
             }
-            y += lines(trays.len()) * CELL_H + 6.0;
         }
+    }
+}
+
+impl FabTrayGrid {
+    /// The folding tray group sections shown last, in order: their headers for swipe-fold.
+    pub fn headers(&self) -> Vec<WidgetRef> {
+        if self.single {
+            return Vec::new();
+        }
+        self.shown.iter().filter_map(|id| self.items.get(id).cloned()).collect()
+    }
+
+    fn group(&mut self, cx: &mut Cx, id: LiveId) -> Option<WidgetRef> {
+        if let Some(w) = self.items.get(&id) {
+            return Some(w.clone());
+        }
+        let value: ScriptValue = self.templates.get(&live_id!(Group))?.as_object().into();
+        let w = cx.with_vm(|vm| WidgetRef::script_from_value(vm, value));
+        cx.widget_tree_insert_child(self.uid, id, w.clone());
+        w.as_prop_section().set_is_open(cx, true, Animate::No);
+        self.items.insert(id, w.clone());
+        Some(w)
+    }
+}
+
+impl Widget for FabTrayGrid {
+    fn semantics(&self, _cx: &Cx, node: &mut a11y_tree::Node) {
+        node.role = a11y_tree::Role::Group;
+        makepad_platform::a11y::set_string(&mut node.name, "Printer trays");
+    }
+
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if matches!(event, Event::Draw(_)) { return; }
+        if self.single {
+            self.flat.handle_event(cx, event, scope);
+            return;
+        }
+        for id in &self.shown {
+            if let Some(w) = self.items.get(id) {
+                w.handle_event(cx, event, scope);
+            }
+        }
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let info = scope.data.get::<AppState>()
+            .and_then(|s| s.print.shown_printer())
+            .map(|printer| (printer.state.numbered_heads, tray_groups(&printer.state)));
+        let Some((numbered_heads, groups)) = info else {
+            self.shown.clear();
+            self.single = false;
+            self.flat.set_visible(cx, false);
+            for (_, w) in self.items.iter() {
+                w.set_visible(cx, false);
+            }
+            cx.walk_turtle(Walk { height: Size::Fixed(0.0), ..walk });
+            return DrawStep::done();
+        };
+        let single = numbered_heads && groups.len() > 1 && groups.iter().all(|(_, _, _, len)| *len <= 1);
+        self.single = single;
+        cx.begin_turtle(walk, self.layout);
+        if single {
+            self.shown.clear();
+            for (_, w) in self.items.iter() {
+                w.set_visible(cx, false);
+            }
+            self.flat.set_visible(cx, true);
+            if let Some(mut cells) = self.flat.borrow_mut::<FabTrayCells>() {
+                cells.source = TraySource::AllSingle;
+                cells.group_name.clear();
+            }
+            self.flat.draw_all(cx, scope);
+        } else {
+            self.flat.set_visible(cx, false);
+            self.shown.clear();
+            let active_ids: std::collections::HashSet<LiveId> = groups.iter().map(|(id, ..)| *id).collect();
+            for (id, w) in self.items.iter() {
+                if !active_ids.contains(id) {
+                    w.set_visible(cx, false);
+                }
+            }
+            for (id, title, source, _) in groups {
+                let Some(w) = self.group(cx, id) else { continue };
+                w.set_visible(cx, true);
+                w.label(cx, ids!(hdr.title)).set_text(cx, &title);
+                if let Some(mut cells) = w.widget(cx, ids!(cells)).borrow_mut::<FabTrayCells>() {
+                    cells.source = source;
+                    cells.group_name = title;
+                }
+                w.draw_all(cx, scope);
+                self.shown.push(id);
+            }
+        }
+        cx.end_turtle_with_area(&mut self.area);
         DrawStep::done()
     }
 }
@@ -421,7 +661,26 @@ mod tests {
         set_report(&mut test.state.borrow_mut(), &printer, true);
         test.draw();
         let owner = NodeId::widget(test.root.widget_uid().0);
-        let cells: Vec<_> = test.tree.children(owner).cloned().collect();
+        let list_items = |tree: &a11y_tree::mirror::Tree| -> Vec<a11y_tree::Node> {
+            let mut out = Vec::new();
+            let mut stack = vec![owner];
+            while let Some(id) = stack.pop() {
+                if let Some(node) = tree.nodes.get(&id) {
+                    if node.role == a11y_tree::Role::ListItem {
+                        out.push(node.clone());
+                        continue;
+                    }
+                }
+                let kids: Vec<_> = tree.children(id).map(|k| k.id).collect();
+                for kid in kids.into_iter().rev() {
+                    stack.push(kid);
+                }
+            }
+            out
+        };
+        let disclosures: Vec<_> = test.tree.children(owner).filter(|n| n.role == a11y_tree::Role::DisclosureButton).map(|n| n.name.clone()).collect();
+        assert_eq!(disclosures, ["AMS A · left nozzle", "AMS B"], "each tray unit is a folding accordion subsection");
+        let cells = list_items(&test.tree);
         assert_eq!(cells.iter().map(|n| n.actions).collect::<Vec<_>>(), [A::PRESS, A::PRESS, A::empty(), A::empty()],
             "only the two mapped virtual cells offer PRESS");
         let node = cells[1].id;
@@ -451,11 +710,11 @@ mod tests {
         for cell in &cells {
             test.assert_refused(cell.id, A::PRESS, ActionResult::NoSuchNode, "the old printer incarnation is retired");
         }
-        let physical = test.tree.children(owner).next().expect("physical cell");
+        let physical = list_items(&test.tree).into_iter().next().expect("physical cell");
         assert!(physical.actions.is_empty(), "physical cells have no actions");
         let (result, actions) = test.act(physical.id, A::PRESS);
         assert!(result == ActionResult::Unsupported && actions.is_empty(), "physical tray PRESS must have no effect");
-        let ids = |test: &PartTest| test.tree.children(owner).map(|n| n.id).collect::<Vec<_>>();
+        let ids = |test: &PartTest| list_items(&test.tree).into_iter().map(|n| n.id).collect::<Vec<_>>();
         let before = ids(&test);
         assert_ne!(before[2], before[3], "two anonymous bays in one report have distinct IDs");
         test.draw();
@@ -473,7 +732,7 @@ mod tests {
         for id in before {
             test.assert_refused(id, A::PRESS, ActionResult::NoSuchNode, "removing the anonymous bays retires their report's IDs");
         }
-        let bays: Vec<_> = test.tree.children(owner).cloned().collect();
+        let bays = list_items(&test.tree);
         printer.ams[0].trays.swap(0, 1);
         set_report(&mut test.state.borrow_mut(), &printer, false);
         test.draw();

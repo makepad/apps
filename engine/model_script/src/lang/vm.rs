@@ -145,9 +145,9 @@ fn brep_faces(proto: &str) -> (&'static [&'static str], &'static [&'static str])
         "BrepBox" => (&["top", "bottom", "left", "right", "front", "back"], &[]),
         "BrepCylinder" => (&["wall", "top", "bottom"], &[]),
         "BrepSphere" | "BrepTorus" => (&["wall"], &[]),
-        "BrepExtrude" => (&["top", "bottom"], &["side"]),
+        "BrepExtrude" | "BrepText" => (&["top", "bottom"], &["side"]),
         "BrepRevolve" | "BrepSweep" => (&["start", "end"], &["side"]),
-        "BrepLoft" => (&["start", "end"], &[]),
+        "BrepLoft" => (&["start", "end"], &["side"]),
         "BrepFillet" | "BrepChamfer" => (&[], &["face", "corner"]),
         "BrepShell" => (&[], &["inner"]),
         "BrepHole" => (&["wall", "floor"], &[]),
@@ -157,20 +157,66 @@ fn brep_faces(proto: &str) -> (&'static [&'static str], &'static [&'static str])
     }
 }
 
-/// The faces of part handle `source` named again on `copy` ([`new_face`]), with the methods that
-/// name the faces its step makes: a copy's faces go by its source's names, each the copy's own
-/// (`img.top` with `let img = m.brep.mirror(b, {keep: false})`).
-fn copy_faces(heap: &mut ScriptHeap, source: ScriptValue, copy: ScriptObject) {
-    let Some(src) = source.as_object().filter(|_| is_a(heap, source, id_lut!(Part))) else { return };
-    let fields: Vec<(ScriptValue, ScriptValue)> = heap.map_entries(src).iter().map(|e| (e.key, e.value)).collect();
-    for (k, v) in fields {
-        if is_a(heap, v, id_lut!(Face)) {
-            if let Some(role) = v.as_object().and_then(|o| heap.value(o, id_lut!(role).into(), NoTrap).as_id()) {
-                let face = new_face(heap, copy.into(), role, &[]);
-                heap.set_value_def(copy, k, face);
+/// The faces of part handle `source` (and its upstream exact builders) named again on `copy`
+/// ([`new_face`]), with the methods that name the faces its steps make: a placed or mirrored
+/// copy's faces go by its source's names, each the copy's own (`img.top` with
+/// `let img = m.brep.mirror(b, {keep: false})`, `op2.bottom` / `op2.side(0)` with
+/// `let op2 = m.brep.place(merge_op_2(), {})`).
+fn copy_faces(
+    heap: &mut ScriptHeap,
+    parts: &[PartCall],
+    source: ScriptValue,
+    copy: ScriptObject,
+    numbered_side: ScriptValue,
+) {
+    let mut stack = vec![source];
+    let mut seen = Vec::new();
+    while let Some(cur) = stack.pop() {
+        let Some(src) = cur.as_object().filter(|_| is_a(heap, cur, id_lut!(Part))) else { continue };
+        let part_idx = heap.value(src, id_lut!(part).into(), NoTrap).as_number().map(|n| n as usize);
+        if let Some(idx) = part_idx {
+            if seen.contains(&idx) {
+                continue;
             }
-        } else if ["face", "corner", "side", "inner"].iter().any(|m| k.as_id() == Some(lut_id(m))) {
-            heap.set_value_def(copy, k, v);
+            seen.push(idx);
+        }
+        let fields: Vec<(ScriptValue, ScriptValue)> = heap.map_entries(src).iter().map(|e| (e.key, e.value)).collect();
+        for (k, v) in fields {
+            if is_a(heap, v, id_lut!(Face)) {
+                if heap.value(copy, k, NoTrap).as_object().is_none() {
+                    if let Some(role) = v.as_object().and_then(|o| heap.value(o, id_lut!(role).into(), NoTrap).as_id()) {
+                        let face = new_face(heap, copy.into(), role, &[]);
+                        heap.set_value_def(copy, k, face);
+                    }
+                }
+            } else if k.as_id() == Some(id_lut!(side)) {
+                if v == numbered_side {
+                    heap.set_value_def(copy, k, v);
+                }
+            } else if ["face", "corner", "inner"].iter().any(|m| k.as_id() == Some(lut_id(m))) {
+                if heap.value(copy, k, NoTrap).as_object().is_none() {
+                    heap.set_value_def(copy, k, v);
+                }
+            }
+        }
+        if let Some(obj) = part_idx.and_then(|idx| parts.get(idx)).map(|p| p.object) {
+            for field in ["source", "a", "b"] {
+                let child = heap.value(obj, lut_id(field).into(), NoTrap);
+                if child.is_nil() {
+                    continue;
+                }
+                if is_a(heap, child, id_lut!(Part)) {
+                    stack.push(child);
+                } else if let Some(arr) = child.as_object() {
+                    let len = heap.vec_len(arr);
+                    for i in 0..len {
+                        let item = heap.vec_key_value(arr, i, NoTrap).value;
+                        if is_a(heap, item, id_lut!(Part)) {
+                            stack.push(item);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -490,6 +536,75 @@ fn install(vm: &mut ScriptVm, module: ScriptObject, ext: ScriptObject, ctx: Shar
         }
         made_here(vm, edge.into())
     });
+    // `m.vertex(b.top, b.front, b.right, {near: [..]})` or `m.vertex([f1 f2 f3 f4], {near: [..]})`:
+    // an exact corner vertex by the faces meeting at it.
+    vm.add_method(module, id_lut!(vertex), script_args!(a = NIL, b = NIL, c = NIL, d = NIL, opts = NIL), |vm, args| {
+        let raw = [
+            arg(vm, args, id_lut!(a)),
+            arg(vm, args, id_lut!(b)),
+            arg(vm, args, id_lut!(c)),
+            arg(vm, args, id_lut!(d)),
+            arg(vm, args, id_lut!(opts)),
+        ];
+        let heap = vm.bx.heap_ref();
+        let mut faces: Vec<ScriptValue> = Vec::new();
+        let mut opt_val: Option<ScriptValue> = None;
+        if let Some(arr) = raw[0].as_array() {
+            for i in 0..heap.array_len(arr) {
+                let v = heap.array_index(arr, i, NoTrap);
+                if !is_a(heap, v, id_lut!(Face)) {
+                    return script_err_invalid_args!(vm.trap(), "m.vertex takes faces meeting at a corner: m.vertex(b.top, b.front, b.right)");
+                }
+                faces.push(v);
+            }
+            if !raw[1].is_nil() {
+                opt_val = Some(raw[1]);
+            }
+        } else {
+            for v in raw {
+                if v.is_nil() {
+                    continue;
+                }
+                if is_a(heap, v, id_lut!(Face)) {
+                    faces.push(v);
+                } else if opt_val.is_none() && v.as_object().is_some() {
+                    opt_val = Some(v);
+                } else {
+                    return script_err_invalid_args!(vm.trap(), "m.vertex takes the faces meeting at a corner: m.vertex(b.top, b.front, b.right), or with {{near: [x y z]}}");
+                }
+            }
+        }
+        if faces.len() < 3 {
+            return script_err_invalid_args!(vm.trap(), "m.vertex takes at least three faces meeting at a corner: m.vertex(b.top, b.front, b.right)");
+        }
+        let mut extra = Vec::new();
+        if let Some(o) = opt_val.and_then(|v| v.as_object()) {
+            let mut entries: Vec<(ScriptValue, ScriptValue)> = heap.map_entries(o).iter().map(|e| (e.key, e.value)).collect();
+            for i in 0..heap.vec_len(o) {
+                let e = heap.vec_key_value(o, i, NoTrap);
+                entries.push((e.key, e.value));
+            }
+            for (key, value) in entries {
+                match key.as_id() {
+                    Some(k) if k == id_lut!(near) => extra.push((k, value)),
+                    Some(k) if k == id_lut!(__proto) => {}
+                    _ => return script_err_invalid_args!(vm.trap(), "m.vertex's option is near: [x y z] (disambiguates when those faces meet at more than one corner)"),
+                }
+            }
+        }
+        let heap = vm.bx.heap_mut();
+        let list = heap.new_array();
+        for f in faces {
+            heap.array_push_unchecked(list, f);
+        }
+        let vertex = heap.new_object();
+        heap.set_value_def(vertex, id_lut!(__proto).into(), ScriptValue::from_id(id_lut!(Vertex)));
+        heap.set_value_def(vertex, id_lut!(faces).into(), list.into());
+        for (k, v) in extra {
+            heap.set_value_def(vertex, k.into(), v);
+        }
+        made_here(vm, vertex.into())
+    });
     // `m.constrained_sketch({points: {..} constraints: [..]})`: the record as a ConstrainedSketch,
     // its fields and where it was written kept.
     vm.add_method(module, id_lut!(constrained_sketch), script_args!(spec = NIL), |vm, args| {
@@ -502,6 +617,7 @@ fn install(vm: &mut ScriptVm, module: ScriptObject, ext: ScriptObject, ctx: Shar
     });
     let methods = face_methods(vm);
     let segment_side = vm.bx.heap_ref().value(methods, id_lut!(segment_side).into(), NoTrap);
+    let numbered_side = vm.bx.heap_ref().value(methods, id_lut!(side).into(), NoTrap);
     let method_fns: Vec<(LiveId, ScriptValue)> = ["face", "corner", "side", "inner"].iter().map(|m| (lut_id(m), vm.bx.heap_ref().value(methods, lut_id(m).into(), NoTrap))).collect();
     ctx.borrow_mut().keep.push(vm.bx.heap_mut().new_object_ref(methods));
     // `m.brep.box(..)`: the exact engine's builders under their own name, like the others.
@@ -512,6 +628,7 @@ fn install(vm: &mut ScriptVm, module: ScriptObject, ext: ScriptObject, ctx: Shar
         let tag = lut_id(p.name);
         let (roles, made) = brep_faces(p.name);
         let mirror = p.name == "BrepMirror";
+        let place = p.name == "BrepPlace";
         let mut made: Vec<(LiveId, ScriptValue)> = method_fns.iter().filter(|(m, _)| made.iter().any(|n| lut_id(n) == *m)).cloned().collect();
         if !made.iter().any(|(m, _)| *m == id_lut!(side)) {
             made.push((id_lut!(side), segment_side));
@@ -622,9 +739,9 @@ fn install(vm: &mut ScriptVm, module: ScriptObject, ext: ScriptObject, ctx: Shar
                 for (m, f) in &made {
                     heap.set_value_def(handle, (*m).into(), *f);
                 }
-                // a mirror that keeps only the image is a copy of its source
-                if mirror && heap.value(object, lut_id("keep").into(), NoTrap).as_bool() == Some(false) {
-                    copy_faces(heap, heap.value(object, lut_id("source").into(), NoTrap), handle);
+                // a placed copy or a mirror keeping only the image inherits its source's face names
+                if place || (mirror && heap.value(object, lut_id("keep").into(), NoTrap).as_bool() == Some(false)) {
+                    copy_faces(heap, &ctx.parts, heap.value(object, lut_id("source").into(), NoTrap), handle, numbered_side);
                 }
                 ctx.keep.push(heap.new_object_ref(object));
                 ctx.parts.push(PartCall { call, object, loc, stack: stack.clone(), loops: loops.clone(), piece });

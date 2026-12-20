@@ -117,7 +117,7 @@ script_mod! {
         draw_eye_off: mod.draw.DrawSvg{ svg: crate_resource("self://resources/icons/eye_off.svg") color: fab.color_text_dim }
         draw_link: mod.draw.DrawSvg{ svg: crate_resource("self://resources/icons/link.svg") color: fab.color_text_dim }
         draw_settings: mod.draw.DrawSvg{ svg: crate_resource("self://resources/icons/settings_here.svg") color: fab.color_text_dim }
-        rename_input: mod.widgets.FabInput{ height: 22 a11y: {label: "Feature name"} }
+        rename_input: mod.widgets.FabInput{ height: theme.prop_row_height a11y: {label: "Feature name"} }
         draw_op: mod.draw.DrawText{
             color: fab.color_text_dim
             text_style: theme.font_regular{ font_size: fab.font_size_small }
@@ -493,6 +493,40 @@ impl SourceState {
         if !entry.0.remove(id) {
             entry.0.insert(id.to_string());
         }
+    }
+
+    /// Unfold every collapsed ancestor of `feature_id` in `instance`'s feature tree so the row is visible.
+    pub fn unfold_to(&mut self, instance: &str, feature_id: &str) -> bool {
+        let to_unfold: Vec<String> = {
+            let (features, _) = self.projection(instance);
+            let mut stack: Vec<(usize, String, bool)> = Vec::new();
+            let mut found = None;
+            for f in features {
+                while stack.last().is_some_and(|(d, _, _)| *d >= f.depth) {
+                    stack.pop();
+                }
+                if f.id == feature_id {
+                    found = Some(
+                        stack
+                            .iter()
+                            .filter(|(_, _, folded)| *folded)
+                            .map(|(_, id, _)| id.clone())
+                            .collect::<Vec<_>>(),
+                    );
+                    break;
+                }
+                let folded = f.children > 0 && self.is_feature_folded(instance, f);
+                stack.push((f.depth, f.id.clone(), folded));
+            }
+            found.unwrap_or_default()
+        };
+        if to_unfold.is_empty() {
+            return false;
+        }
+        for id in to_unfold {
+            self.toggle_fold(Some(instance), &id);
+        }
+        true
     }
 
     /// Preserve the current instance's sub-level fold state before switching `self.instance` to
@@ -1170,6 +1204,30 @@ pub(crate) fn feature_tree_height(state: &AppState, instance: &str, reveal: f64)
     ((visible as f64 * ROW + 8.0) * fold_ease(reveal)).round()
 }
 
+/// Position `(top_y, depth_indent, row_height)` of `feature_id` inside `instance`'s open feature
+/// tree (`FabFeatureTree`), matching `draw_walk`'s layout when settled at `reveal == 1.0`.
+pub(crate) fn feature_row_layout(state: &AppState, instance: &str, feature_id: &str) -> Option<(f64, f64, f64)> {
+    let s = &state.source;
+    let (features, _) = s.projection(instance);
+    let mut visible = 0usize;
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    for f in features {
+        while stack.last().is_some_and(|(d, _)| *d >= f.depth) {
+            stack.pop();
+        }
+        let open_above = stack.last().is_none_or(|(_, open)| *open);
+        if open_above {
+            if f.id == feature_id {
+                return Some((4.0 + visible as f64 * ROW, f.depth as f64 * STEP, ROW));
+            }
+            visible += 1;
+        }
+        let open = if f.children > 0 { !s.is_feature_folded(instance, f) } else { true };
+        stack.push((f.depth, open_above && open));
+    }
+    None
+}
+
 /// A loop's row: its copies (`holes[0]`..) start folded under it (its kind says what each is, how
 /// many there are is in its tooltip); unfolded they show, each to hover (its ghost in the view)
 /// or pick. In `SourceState::collapsed` a loop's id means unfolded, the other way round from every
@@ -1372,6 +1430,12 @@ pub struct FabFeatureTree {
     /// nested feature items align under their parent part's name.
     #[rust]
     base_indent: f64,
+    /// Shared horizontal scroll offset (pt) driven by the Parts outliner's horizontal scroller.
+    #[rust]
+    scroll_x: f64,
+    /// Widest unscrolled row extent (pt) measured on the last draw, including right-side icons.
+    #[rust]
+    max_content_width: f64,
     #[area]
     #[rust]
     area: Area,
@@ -1394,6 +1458,22 @@ impl FabFeatureTree {
         self.base_indent = indent;
         self.walk.margin.left = 0.0;
         self.reveal = Some(reveal);
+    }
+
+    /// Set the horizontal scroll offset (pt) applied to this tree's indented content.
+    pub fn set_scroll_x(&mut self, scroll_x: f64) {
+        self.scroll_x = scroll_x;
+    }
+
+    /// Widest unscrolled row width (pt) measured on the most recent draw (including right icons).
+    pub fn max_content_width(&self) -> f64 {
+        self.max_content_width
+    }
+
+    /// Snap any in-progress sub-level fold animations to their settled state (used when Frame Selected
+    /// unfolds a feature ancestor so list heights match the revealed row immediately).
+    pub(crate) fn snap_folds(&mut self) {
+        self.folds.clear();
     }
 
     /// Live animated height (matching `draw_walk`) so the Parts sidebar card scales smoothly
@@ -1896,6 +1976,12 @@ impl Widget for FabFeatureTree {
         let name_color = self.draw_name.color;
         let dim_color = self.draw_op.color;
         let mut rename_rect = None;
+        self.max_content_width = 0.0;
+        let clip_rect_x = |rc: Rect, min_x: f64, max_x: f64| -> Option<Rect> {
+            let x0 = rc.pos.x.max(min_x);
+            let x1 = (rc.pos.x + rc.size.x).min(max_x);
+            (x1 > x0 + 0.5).then_some(Rect { pos: dvec2(x0, rc.pos.y), size: dvec2(x1 - x0, rc.size.y) })
+        };
         for (n, (f, k)) in visible.into_iter().enumerate() {
             let r = Rect { pos: dvec2(rect.pos.x + 4.0, top), size: dvec2(rect.size.x - 8.0, ROW - 2.0) };
             // a row of a fold that is moving: its share of a row's height, the rest cut off
@@ -1936,17 +2022,14 @@ impl Widget for FabFeatureTree {
                 self.draw_link.draw_abs(cx, Rect { pos: link.pos + dvec2(3.0, 4.0), size: dvec2(14.0, 14.0) });
             }
             let text_end = link.map_or(eye.map_or(r.pos.x + r.size.x - 4.0, |eye| eye.pos.x - 2.0), |link| link.pos.x - 2.0);
+            let content_left = r.pos.x + 4.0;
+            let content_clip = Rect { pos: dvec2(content_left, r.pos.y), size: dvec2((text_end - content_left).max(0.0), r.size.y) };
             // The Parts outliner's grid: a level is 18 wide, a fold's slot is the level's first 18
             // (its 8-wide disclosure triangle aligned with the row's text line) and the name starts
-            // 6 after it, while the row backdrop `r` spans full width matching top-level part rows.
-            let x = r.pos.x + 6.0 + self.base_indent + f.depth as f64 * STEP;
-            let fold = (f.children > 0).then_some(Rect { pos: dvec2(x, r.pos.y), size: dvec2(INDENT, r.size.y) });
-            if let Some(fold) = fold {
-                let cur = self.folds.get(&f.id).map_or(if is_folded(f) { 0.0 } else { 1.0 }, |(now, _)| *now);
-                self.draw_fold.opened = fold_ease(cur) as f32;
-                let icon = Rect { pos: fold.pos + dvec2((INDENT - 8.0) * 0.5, 6.5), size: dvec2(8.0, 8.0) };
-                self.draw_fold.draw_abs(cx, icon);
-            }
+            // 6 after it, shifted by `scroll_x` and clipped cleanly before the pinned right icons.
+            let x = r.pos.x + 6.0 + self.base_indent + f.depth as f64 * STEP - self.scroll_x;
+            let fold_raw = (f.children > 0).then_some(Rect { pos: dvec2(x, r.pos.y), size: dvec2(INDENT, r.size.y) });
+            let fold = fold_raw.and_then(|fr| clip_rect_x(fr, content_left, text_end));
             let (glyph, role) = match f.role {
                 "-" => ("−", "cut"),
                 "+" => ("+", "joined"),
@@ -1955,43 +2038,55 @@ impl Widget for FabFeatureTree {
             };
             // after the fold's column: a print settings box's icon, then the kind
             let mut kx = x + INDENT + 6.0;
+            let settings_x = kx;
             if settings {
-                self.draw_settings.draw_abs(cx, Rect { pos: dvec2(kx, r.pos.y + 4.0), size: dvec2(14.0, 14.0) });
                 kx += 18.0;
             }
-            // The name first, then its kind (quieter), its role disc and its detail; all of it cut
-            // off where the row's icons start.
+            // The name first, then its kind (quieter), its role disc and its detail; all of it
+            // clipped cleanly between the left edge and the pinned right-side icons.
             let name = f.study.as_ref().map_or_else(|| f.name().to_string(), |s| s.on.clone());
             let mut mark_rect = None;
             let at = dvec2(kx, r.pos.y + 5.0);
-            let name_rect = Rect { pos: dvec2(at.x, r.pos.y), size: dvec2((text_end - at.x).max(0.0), r.size.y) };
+            let name_x0 = at.x.max(content_left);
+            let name_rect = Rect { pos: dvec2(name_x0, r.pos.y), size: dvec2((text_end - name_x0).max(0.0), r.size.y) };
             let editable = f.editable || f.detail == TEST_PRINT;
             self.draw_name.color = if !editable { self.color_readonly } else if self.hover == Some(n) { self.color_hover } else { name_color };
             if f.off { self.draw_name.color.w *= 0.4; }
             let mut kind_rect = None;
+            let mut row_end_x;
+            cx.begin_turtle(Walk::abs_rect(content_clip), Layout::default().with_clip(true, true));
+            if let Some(fold_r) = fold_raw {
+                let cur = self.folds.get(&f.id).map_or(if is_folded(f) { 0.0 } else { 1.0 }, |(now, _)| *now);
+                self.draw_fold.opened = fold_ease(cur) as f32;
+                let icon = Rect { pos: fold_r.pos + dvec2((INDENT - 8.0) * 0.5, 6.5), size: dvec2(8.0, 8.0) };
+                self.draw_fold.draw_abs(cx, icon);
+            }
+            if settings {
+                self.draw_settings.draw_abs(cx, Rect { pos: dvec2(settings_x, r.pos.y + 4.0), size: dvec2(14.0, 14.0) });
+            }
             if self.rename.as_ref() == Some(&f.id) {
                 rename_rect = Some(name_rect);
+                row_end_x = at.x + self.draw_name.prepare_single_line_run(cx, &name).map_or(0.0, |run| run.width_in_lpxs as f64);
             } else {
-                cx.begin_turtle(Walk::abs_rect(name_rect), Layout::default().with_clip(true, true));
                 self.draw_name.draw_abs(cx, at, &name);
-                let mut after = at.x + self.draw_name.prepare_single_line_run(cx, &name).map_or(0.0, |run| run.width_in_lpxs as f64) + 6.0;
-                // its kind ("cylinder"), in the quietest ink
+                let name_w = self.draw_name.prepare_single_line_run(cx, &name).map_or(0.0, |run| run.width_in_lpxs as f64);
+                row_end_x = at.x + name_w;
+                let mut after = row_end_x + 6.0;
+                // its kind ("cylinder", "box", "place", "loft", ...), clearly dimmed behind the name
                 if !f.verb.is_empty() {
                     self.draw_op.color = self.color_kind;
-                    if f.off { self.draw_op.color.w *= 0.4; }
+                    self.draw_op.color.w *= if f.off { 0.4 * 0.58 } else { 0.58 };
                     self.draw_op.draw_abs(cx, dvec2(after, r.pos.y + 6.0), &f.verb);
                     self.draw_op.color = dim_color;
                     let kind_w = self.draw_op.prepare_single_line_run(cx, &f.verb).map_or(0.0, |run| run.width_in_lpxs as f64);
-                    let kx1 = (after + kind_w).min(text_end);
-                    if kx1 > after {
-                        kind_rect = Some(Rect { pos: dvec2(after, r.pos.y), size: dvec2(kx1 - after, r.size.y) });
-                    }
-                    after += kind_w + 6.0;
+                    kind_rect = clip_rect_x(Rect { pos: dvec2(after, r.pos.y), size: dvec2(kind_w, r.size.y) }, content_left, text_end);
+                    row_end_x = after + kind_w;
+                    after = row_end_x + 6.0;
                 }
                 // How it takes part in its parent, in a disc after the kind: − cut away, + joined,
                 // ∩ intersected; the base has none.
                 if !glyph.is_empty() {
-                    mark_rect = Some(Rect { pos: dvec2(after - 2.0, r.pos.y), size: dvec2(17.0, r.size.y) });
+                    mark_rect = clip_rect_x(Rect { pos: dvec2(after - 2.0, r.pos.y), size: dvec2(17.0, r.size.y) }, content_left, text_end);
                     // a solid disc: yellow for a cut, blue for a join, grey for an intersection
                     let mut disc = match f.role { "-" => self.color_cut, "+" => self.color_join, _ => dim_color };
                     let mut ink = self.color_mark_ink;
@@ -2023,7 +2118,8 @@ impl Widget for FabFeatureTree {
                         self.draw_op.color = dim_color;
                     }
                     self.draw_row.radius = 3.0;
-                    after = ring.pos.x + d + 6.0;
+                    row_end_x = ring.pos.x + d;
+                    after = row_end_x + 6.0;
                 }
                 // a box's kind says what it is; a lost or drifted selection what it needs
                 // (a group's count is in its tooltip)
@@ -2032,13 +2128,19 @@ impl Widget for FabFeatureTree {
                     self.draw_name.color = if mark.is_some() { mark_color } else { dim_color };
                     if f.off { self.draw_name.color.w *= 0.4; }
                     self.draw_name.draw_abs(cx, dvec2(after, at.y), detail);
+                    let detail_w = self.draw_name.prepare_single_line_run(cx, detail).map_or(0.0, |run| run.width_in_lpxs as f64);
+                    row_end_x = after + detail_w;
                 }
-                cx.end_turtle();
             }
+            cx.end_turtle();
+            let raw_end = (row_end_x + self.scroll_x) - rect.pos.x;
+            let right_reserved = ((rect.pos.x + rect.size.x) - text_end).max(0.0);
+            self.max_content_width = self.max_content_width.max(raw_end + right_reserved + 8.0);
             if let Some((_, after)) = self.drag.as_ref().filter(|d| d.moved).and_then(|d| d.to.as_ref()).filter(|(to, _)| *to == f.id) {
+                let line_x = x.clamp(content_left, text_end);
                 self.draw_row.fill = name_color;
                 self.draw_row.ring = vec4(0.0, 0.0, 0.0, 0.0);
-                self.draw_row.draw_abs(cx, Rect { pos: dvec2(x, if *after { r.pos.y + ROW - 2.0 } else { r.pos.y - 2.0 }), size: dvec2((r.pos.x + r.size.x - x).max(0.0), 2.0) });
+                self.draw_row.draw_abs(cx, Rect { pos: dvec2(line_x, if *after { r.pos.y + ROW - 2.0 } else { r.pos.y - 2.0 }), size: dvec2((r.pos.x + r.size.x - line_x).max(0.0), 2.0) });
             }
             if partial { cx.end_turtle(); }
             self.rows.push(FeatureHit { part_key: f.part_key(instance), occurrence: f.occurrence, rect: r, name: name_rect, verb: f.verb.clone(), kind: kind_rect, fold, folded: is_folded(f), eye, link, key: f.link.clone(), label: format!("{role} {} {} level {}{}{}{}", f.verb, f.name(), f.depth + 1, if f.off { " bypassed" } else { "" }, if f.link.is_empty() { "" } else { " linked" }, mark.as_ref().map(|what| format!(", {what}")).unwrap_or_default()), id: f.id.clone(), parent: f.parent.clone(), editable: f.editable, bypass: can_bypass, off: f.off, mark: mark_rect, role: f.role, can_role: f.can_role });

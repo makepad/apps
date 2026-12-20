@@ -10,6 +10,8 @@
 //! atomically in one undo step (`PartAction::SketchArray` for 2D, `PartAction::ObjectArray` for 3D).
 
 use crate::api::*;
+use crate::tools::dim_input::{DimField, DimInput};
+use crate::tools::post_op::{ArrayTargets, GestureHint, PostOpSpec};
 use crate::tools::{session, sketch};
 use makepad_widgets_core::*;
 
@@ -665,7 +667,7 @@ pub fn cancel(cx: &mut Cx) {
 }
 
 /// Commit the active array in one undoable batch.
-pub fn apply(cx: &mut Cx, _state: &AppState) -> bool {
+pub fn apply(cx: &mut Cx, state: &AppState) -> bool {
     let d = draft();
     if !d.active {
         return false;
@@ -673,8 +675,9 @@ pub fn apply(cx: &mut Cx, _state: &AppState) -> bool {
     let Some(target) = d.target.clone() else {
         return false;
     };
+    let pane = state.view.active_plate();
     match target {
-        ArrayTarget::Splines { keys, .. } => {
+        ArrayTarget::Splines { keys, plane, z } => {
             let (pivot, copies) = spline_copies(&d);
             if keys.is_empty() || copies.is_empty() {
                 cancel(cx);
@@ -688,7 +691,24 @@ pub fn apply(cx: &mut Cx, _state: &AppState) -> bool {
                     groups.push((inst, vec![name]));
                 }
             }
+            let single_group = groups.len() == 1;
             for (instance, splines) in groups {
+                if single_group {
+                    crate::tools::post_op::stage_gesture(GestureHint::Array {
+                        kind: d.kind,
+                        params: d.params(),
+                        targets: ArrayTargets::Splines {
+                            instance: instance.clone(),
+                            splines: splines.clone(),
+                            plane,
+                            z,
+                        },
+                        pivot: [d.anchor_2d[0], d.anchor_2d[1], z],
+                        full_copy: d.full_copy,
+                        anchor_mm: d.anchor_3d,
+                        pane,
+                    });
+                }
                 cx.action(PartAction::SketchArray { instance, splines, pivot, copies: copies.clone() });
             }
         }
@@ -698,11 +718,197 @@ pub fn apply(cx: &mut Cx, _state: &AppState) -> bool {
                 cancel(cx);
                 return false;
             }
+            crate::tools::post_op::stage_gesture(GestureHint::Array {
+                kind: d.kind,
+                params: d.params(),
+                targets: ArrayTargets::Objects(objects.clone()),
+                pivot: d.anchor_3d,
+                full_copy: d.full_copy,
+                anchor_mm: d.anchor_3d,
+                pane,
+            });
             cx.action(PartAction::ObjectArray { objects, pivot, copies, full_copy: d.full_copy });
         }
     }
     cancel(cx);
     true
+}
+
+/// Build floating `Tab` dimension fields for an `ArrayParams` configuration (shared by live Array
+/// mode and post-commit Array `Tab` adjustment).
+pub fn params_fields(params: &ArrayParams, is_2d_target: bool) -> Vec<DimField> {
+    match params.kind {
+        ArrayKind::Line => {
+            let mut fields = vec![
+                DimField::count("Count", params.count, 2, 64),
+                DimField::mm("ΔX", params.line_step[0], -500.0, 500.0),
+                DimField::mm("ΔY", params.line_step[1], -500.0, 500.0),
+            ];
+            if !is_2d_target || params.line_step[2].abs() > 1e-4 {
+                fields.push(DimField::mm("ΔZ", params.line_step[2], -500.0, 500.0));
+            }
+            fields
+        }
+        ArrayKind::Grid => {
+            let mut fields = vec![
+                DimField::count("Cols", params.cols, 1, 20),
+                DimField::count("Rows", params.rows, 1, 20),
+                DimField::mm("Step X", params.step_x, -500.0, 500.0),
+                DimField::mm("Step Y", params.step_y, -500.0, 500.0),
+            ];
+            if !is_2d_target || params.layers > 1 {
+                fields.push(DimField::count("Layers", params.layers, 1, 20));
+                fields.push(DimField::mm("Step Z", params.step_z, -500.0, 500.0));
+            }
+            fields
+        }
+        ArrayKind::Circular => vec![
+            DimField::count("Count", params.circ_count, 2, 64),
+            DimField::mm("Radius", params.circ_radius, 1.0, 500.0),
+            DimField::deg("Angle", params.circ_angle, -360.0, 360.0),
+        ],
+    }
+}
+
+/// Apply edited field values back into `ArrayParams`, keeping circular pivot consistent with radius.
+pub fn apply_field_values(
+    params: &mut ArrayParams,
+    is_2d_target: bool,
+    anchor_2d: [f64; 2],
+    anchor_3d: [f64; 3],
+    values: &[f64],
+) {
+    match params.kind {
+        ArrayKind::Line => {
+            if let Some(&v) = values.first() {
+                params.count = (v.round() as i64).clamp(2, 64) as u32;
+            }
+            if let Some(&v) = values.get(1) {
+                params.line_step[0] = round1(v.clamp(-500.0, 500.0));
+            }
+            if let Some(&v) = values.get(2) {
+                params.line_step[1] = round1(v.clamp(-500.0, 500.0));
+            }
+            if let Some(&v) = values.get(3) {
+                params.line_step[2] = round1(v.clamp(-500.0, 500.0));
+            }
+        }
+        ArrayKind::Grid => {
+            if let Some(&v) = values.first() {
+                params.cols = (v.round() as i64).clamp(1, 20) as u32;
+            }
+            if let Some(&v) = values.get(1) {
+                params.rows = (v.round() as i64).clamp(1, 20) as u32;
+            }
+            if let Some(&v) = values.get(2) {
+                params.step_x = round1(v.clamp(-500.0, 500.0));
+            }
+            if let Some(&v) = values.get(3) {
+                params.step_y = round1(v.clamp(-500.0, 500.0));
+            }
+            if let Some(&v) = values.get(4) {
+                params.layers = (v.round() as i64).clamp(1, 20) as u32;
+            }
+            if let Some(&v) = values.get(5) {
+                params.step_z = round1(v.clamp(-500.0, 500.0));
+            }
+            if params.cols * params.rows * params.layers < 2 {
+                params.cols = params.cols.max(2);
+            }
+        }
+        ArrayKind::Circular => {
+            if let Some(&v) = values.first() {
+                params.circ_count = (v.round() as i64).clamp(2, 64) as u32;
+            }
+            if let Some(&v) = values.get(1) {
+                let mut tmp = ArrayDraft {
+                    anchor_2d,
+                    anchor_3d,
+                    target: if is_2d_target {
+                        Some(ArrayTarget::Splines { keys: Vec::new(), plane: None, z: 0.0 })
+                    } else {
+                        Some(ArrayTarget::Objects(Vec::new()))
+                    },
+                    ..ArrayDraft::default()
+                };
+                tmp.apply_params(params);
+                apply_circ_radius(&mut tmp, v);
+                *params = tmp.params();
+            }
+            if let Some(&v) = values.get(2) {
+                params.circ_angle = round1(v.clamp(-360.0, 360.0));
+            }
+        }
+    }
+}
+
+/// Recompute `(pivot_2d, copies)` from saved `ArrayParams` and source `anchor_2d`.
+pub fn copies_for_params_2d(params: &ArrayParams, anchor_2d: [f64; 2]) -> ([f64; 2], Vec<([f64; 2], f64, f64)>) {
+    let mut d = ArrayDraft { anchor_2d, ..ArrayDraft::default() };
+    d.apply_params(params);
+    spline_copies(&d)
+}
+
+/// Recompute `(pivot_3d, copies)` from saved `ArrayParams` and source `anchor_3d`.
+pub fn copies_for_params_3d(params: &ArrayParams, anchor_3d: [f64; 3]) -> ([f64; 3], Vec<([f64; 3], [f64; 3])>) {
+    let mut d = ArrayDraft { anchor_3d, ..ArrayDraft::default() };
+    d.apply_params(params);
+    object_copies(&d)
+}
+
+/// Build a floating `PostOpSpec` for pressing `Tab` while the interactive Array tool is active.
+pub fn active_post_op_spec(pane: PaneId) -> Option<(PostOpSpec, ArrayParams)> {
+    let d = draft();
+    if !d.active || d.target.is_none() {
+        return None;
+    }
+    let params = d.params();
+    let title = match d.kind {
+        ArrayKind::Line => "Line Array",
+        ArrayKind::Grid => "Grid Array",
+        ArrayKind::Circular => "Circular Array",
+    };
+    let fields = params_fields(&params, is_2d(&d));
+    Some((
+        PostOpSpec {
+            title: title.to_string(),
+            anchor_mm: d.anchor_3d,
+            input: DimInput::new(fields),
+            pane,
+        },
+        params,
+    ))
+}
+
+/// Live preview update of active Array mode from `Tab` floating numeric fields.
+pub fn preview_post_op(cx: &mut Cx, values: &[f64]) {
+    preview_value_edit(cx, true, |d| {
+        let is_2d_target = is_2d(d);
+        let (a2, a3) = (d.anchor_2d, d.anchor_3d);
+        let mut p = d.params();
+        apply_field_values(&mut p, is_2d_target, a2, a3, values);
+        d.apply_params(&p);
+    });
+}
+
+/// Commit edited `Tab` floating numeric fields to active Array mode as one in-flow undo step.
+pub fn commit_post_op(cx: &mut Cx, values: &[f64]) {
+    commit_value_edit(cx, true, |d| {
+        let is_2d_target = is_2d(d);
+        let (a2, a3) = (d.anchor_2d, d.anchor_3d);
+        let mut p = d.params();
+        apply_field_values(&mut p, is_2d_target, a2, a3, values);
+        d.apply_params(&p);
+    });
+}
+
+/// Restore pre-Tab Array parameters if the user cancels floating `Tab` input during Array mode.
+pub fn cancel_post_op(cx: &mut Cx, saved: &ArrayParams) {
+    session::with(|s| {
+        s.array.pending_undo = None;
+        s.array.apply_params(saved);
+    });
+    crate::ui::redraw(cx, &[ids!(tool_overlay), ids!(tab_viewport)]);
 }
 
 /// Compute `(pivot_2d, copies)` where each copy is `(delta_uv, delta_z, rot_deg)` for 2D splines.

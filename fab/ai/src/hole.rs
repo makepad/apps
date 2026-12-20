@@ -49,12 +49,12 @@ impl Session {
         let picks = self.chosen_picks(ids)?;
         let faces: Vec<_> = picks.iter().filter(|p| p.kind == Kind::Face).collect();
         if let Some(&p) = faces.last() {
-            if let (Some(Named::Face(name)), Some(b)) = (&p.named, self.exact_body(&p.on)?) {
+            if let (Some(Named::Face(name)), Some(b)) = (&p.named, self.exact_topology(&p.on)?) {
                 return self.hole_exact(&faces, p, name, b, depth);
             }
         }
         if let Some(p) = picks.last() {
-            if self.exact_body(&p.on)?.is_none() {
+            if self.exact_topology(&p.on)?.is_none() {
                 return self.hole_non_exact(p, depth);
             }
         }

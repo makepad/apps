@@ -2,7 +2,9 @@
 //! Mesh analysis is linear in triangles; slice analysis uses the slicer's
 //! integer polygon operations and the same timed records as the preview.
 
+mod clearance;
 mod contours;
+mod flimsy;
 mod inside;
 pub mod insert;
 mod limb;
@@ -19,11 +21,13 @@ mod tests;
 #[cfg(test)]
 mod floating_tests;
 
+pub use clearance::{analyze_clearance, render_clearance, ClearanceAnalysis};
 pub use contours::{contour_checks, vase_checks};
+pub use flimsy::{analyze_flimsy_and_stability, render_flimsy, FlimsyAnalysis, PartStability};
 pub use inside::{printed_inside, Printed};
 pub use limb::*;
 pub use orient::*;
-pub use mesh::{above_its_group, analyse_part, analyse_part_with, analyse_plate, analyse_plate_known, analyse_plate_with, combine_plate, overhang_degree, overhang_patches, render_overhang, OverhangPatch, PartAnalysis, PartField};
+pub use mesh::{above_its_group, analyse_part, analyse_part_with, analyse_plate, analyse_plate_known, analyse_plate_with, combine_plate, overhang_degree, overhang_patches, render_all_risk, render_flimsy_for_display, render_overhang, OverhangPatch, PartAnalysis, PartField};
 pub use overhang_list::{OverhangLine, OverhangList, Unheld};
 pub use overlap::{overlaps, Judged, Overlaps};
 pub use sliced::{analyse_slice, analyse_slice_memo, analyse_slice_with, KeptOut, SliceMemo};
@@ -373,6 +377,8 @@ pub struct ObjectStats {
     pub min_wall_at: Option<[f64; 3]>,
     /// The area (mm²) of its thin patches.
     pub thin_area_mm2: f64,
+    /// Bed contact footprint, Center-of-Mass stability, and sharp warping corners.
+    pub stability: PartStability,
 }
 
 impl Default for ObjectStats {
@@ -381,6 +387,7 @@ impl Default for ObjectStats {
             object: String::new(), overhang_area_mm2: [0.0; 6], max_height_per_nozzle: Vec::new(), reaching_nozzles: Vec::new(), mass_g: 0.0, first_layer_area_mm2: 0.0,
             open_edges: 0, nonmanifold_edges: 0, volume_mm3: 0.0, surface_area_mm2: 0.0, bounds: fab_plate::Bounds::EMPTY, euler: 0, genus: None,
             non_manifold_vertices: 0, flipped_edges: 0, is_watertight: false, is_outward: false, min_wall_mm: None, min_wall_at: None, thin_area_mm2: 0.0,
+            stability: PartStability::default(),
         }
     }
 }
@@ -428,6 +435,17 @@ pub struct Report {
     pub thin_patches: Vec<ThinPatch>,
     /// The limits the thickness degrees are of.
     pub thickness_config: ThicknessConfig,
+    /// One flimsy/stability degree (0..5) per triangle, in plate part order.
+    pub flimsy: Vec<Vec<u8>>,
+    /// One clearance/narrow-gap/mesh-defect degree (0..5) per triangle, in plate part order.
+    pub clearance: Vec<Vec<u8>>,
+    /// Combined worst-case printability risk degree (0..5) per triangle across all checks.
+    pub all_risk: Vec<Vec<u8>>,
+    /// Active nozzle line width (mm), first layer height (mm), and primary filament label used
+    /// when computing this report (retained for display-mesh shading and UI legends).
+    pub line_width: f64,
+    pub first_layer_height: f64,
+    pub filament_kind: String,
 }
 
 impl Report {
@@ -565,9 +583,42 @@ impl Materials {
 /// How far (°C) a filament's own bed temperature may sit below the plate's.
 pub const BED_SPREAD: f64 = 15.0;
 
-/// Per-degree heat map colours for the Thin Walls overlay (0 = neutral grey, 1..5 = yellow to magenta).
+/// High-level printability issue category for Analysis mode filtering and grouping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IssueCategory {
+    Overhangs,
+    ThinWalls,
+    Flimsy,
+    Clearance,
+    Setup,
+}
+
+impl IssueCategory {
+    pub fn of_kind(kind: &str) -> Self {
+        match kind {
+            "overhang" | "bridge" | "floating_island" | "hanging_tip" | "mid_air"
+            | "floor_in_air" | "uncovered_overhang" | "cantilever"
+            | "support_low_hold" | "support_blocked" | "support_unreached"
+            | "support_inside" | "support_locked" | "support_footprint"
+            | "support_no_trees" | "support_unremovable" | "support_rule"
+            | "unconnected_island" | "loose_support" | "weak_support"
+            | "support_through_part" => Self::Overhangs,
+            "thin_feature" | "thin_wall" | "texture_fine" | "lost_detail" => Self::ThinWalls,
+            "flimsy_detail" | "layer_shear" | "thin_neck" | "weak_joint"
+            | "tipping_risk" | "tall_slender" | "small_bed_contact" | "plate_contact"
+            | "warp_corner" | "plate_bond" | "peel_area" | "peel_jump" => Self::Flimsy,
+            "narrow_gap" | "small_hole" | "overlap" | "bodies_apart"
+            | "insert_hit" | "embed_uncovered"
+            | "open_edges" | "nonmanifold_edges" | "nonmanifold_vertices"
+            | "flipped_normals" | "suction_cup" => Self::Clearance,
+            _ => Self::Setup,
+        }
+    }
+}
+
+/// Per-degree heat map colours for the Thin Walls overlay (0 = neutral matte slate, 1..5 = yellow to magenta).
 pub const THICKNESS_COLORS: [[f32; 4]; 6] = [
-    [0.72, 0.72, 0.74, 1.0], // 0: safe (>= warn_mm)
+    [0.66, 0.69, 0.73, 1.0], // 0: safe (>= warn_mm)
     [0.95, 0.90, 0.35, 1.0], // 1: marginal (0.85..1.0 * warn_mm)
     [0.98, 0.72, 0.20, 1.0], // 2: thin (0.70..0.85 * warn_mm)
     [0.96, 0.45, 0.15, 1.0], // 3: very thin (0.55..0.70 * warn_mm)
@@ -575,20 +626,65 @@ pub const THICKNESS_COLORS: [[f32; 4]; 6] = [
     [0.82, 0.08, 0.48, 1.0], // 5: critical (< critical_mm, will drop out in slicer)
 ];
 
-/// What the plate view shades its parts by: one at a time.
+/// Per-degree heat map colours for the combined All Printability Risk overlay.
+pub const ANALYSIS_ALL_COLORS: [[f32; 4]; 6] = [
+    [0.66, 0.69, 0.73, 1.0], // 0: safe
+    [0.42, 0.72, 0.88, 1.0], // 1: advisory / info
+    [0.95, 0.86, 0.28, 1.0], // 2: marginal
+    [0.98, 0.62, 0.14, 1.0], // 3: warning
+    [0.95, 0.32, 0.12, 1.0], // 4: high risk
+    [0.84, 0.08, 0.22, 1.0], // 5: critical failure risk
+];
+
+/// Per-degree heat map colours for the Flimsy & Stability overlay.
+pub const FLIMSY_COLORS: [[f32; 4]; 6] = [
+    [0.66, 0.69, 0.73, 1.0], // 0: sturdy & stable
+    [0.52, 0.76, 0.90, 1.0], // 1: info
+    [0.96, 0.85, 0.30, 1.0], // 2: mild warp / marginal
+    [0.98, 0.60, 0.16, 1.0], // 3: slender / tall aspect
+    [0.94, 0.32, 0.14, 1.0], // 4: flimsy Z-shear / thin neck / warp
+    [0.84, 0.08, 0.28, 1.0], // 5: critical snap / tipping risk
+];
+
+/// Per-degree heat map colours for the Gaps, Clearance & Mesh Health overlay.
+pub const CLEARANCE_COLORS: [[f32; 4]; 6] = [
+    [0.66, 0.69, 0.73, 1.0], // 0: clear & manifold
+    [0.42, 0.74, 0.92, 1.0], // 1: small vertical hole advisory
+    [0.32, 0.60, 0.96, 1.0], // 2: small horizontal hole advisory
+    [0.98, 0.66, 0.18, 1.0], // 3: tight clearance gap
+    [0.95, 0.34, 0.14, 1.0], // 4: near-fusing gap
+    [0.85, 0.08, 0.36, 1.0], // 5: fusing gap (< nozzle) or mesh defect
+];
+
+/// What the 3D view shades its parts by: one surface heatmap at a time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SurfaceOverlay {
     #[default]
     None,
+    All,
     Overhangs,
     ThinWalls,
+    Flimsy,
+    Clearance,
 }
 
 pub const OVERHANG_COLORS: [[f32; 4]; 6] = [
-    [0.42, 0.62, 0.48, 1.0], [0.68, 0.80, 0.20, 1.0],
-    [0.90, 0.78, 0.08, 1.0], [1.0, 0.48, 0.04, 1.0],
-    [0.95, 0.20, 0.04, 1.0], [0.70, 0.02, 0.12, 1.0],
+    [0.66, 0.69, 0.73, 1.0], [0.95, 0.88, 0.26, 1.0],
+    [0.98, 0.72, 0.12, 1.0], [1.0, 0.48, 0.06, 1.0],
+    [0.95, 0.22, 0.08, 1.0], [0.76, 0.04, 0.16, 1.0],
 ];
+
+impl SurfaceOverlay {
+    pub fn colors(self) -> &'static [[f32; 4]; 6] {
+        match self {
+            Self::None | Self::All => &ANALYSIS_ALL_COLORS,
+            Self::Overhangs => &OVERHANG_COLORS,
+            Self::ThinWalls => &THICKNESS_COLORS,
+            Self::Flimsy => &FLIMSY_COLORS,
+            Self::Clearance => &CLEARANCE_COLORS,
+        }
+    }
+}
 
 #[cfg(test)]
 mod bed_tests {

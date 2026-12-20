@@ -112,6 +112,12 @@ pub(super) enum PanelPrewarmStep {
 
 const IDLE_SLICE: Duration = Duration::from_millis(6);
 
+/// The boot prewarm's steps up to its glyphs, the preview layer's shaders counted as one. They
+/// fill the first half of the boot screen's app band (`boot_progress`); the first draw's shader
+/// probes and glyph runs fill the second.
+const BOOT_STEPS: u32 = (1 + 3 * SHELL.len() + 1 + SHADERS.len() + FONT_FACES.len() + 1
+    + 3 * PAGES.len() + PAGE_SHADERS.len() + 1) as u32;
+
 fn has_idle_slice(interval: f64, elapsed: Duration, prelink_ready: bool) -> bool {
     prelink_ready && interval > 0.0 && interval <= 0.018 && elapsed + IDLE_SLICE <= Duration::from_micros(16_600)
 }
@@ -244,9 +250,15 @@ impl App {
         if self.custom_layout || self.panel.is_empty() || matches!(self.panel_prewarm, FirstDraw(_) | Done) { return; }
         let start = Instant::now();
         let first = cx.draw_shaders.shaders.len();
+        makepad_platform::boot_progress::reset();
+        let mut done = 0;
         while !matches!(self.panel_prewarm, Glyphs { .. } | Done) {
             self.prewarm_step(cx);
+            // the last step is reported once the loop is over
+            done += 1;
+            makepad_platform::boot_progress::report(done.min(BOOT_STEPS - 1), 2 * BOOT_STEPS);
         }
+        makepad_platform::boot_progress::report(BOOT_STEPS, 2 * BOOT_STEPS);
         let shaders = first..cx.draw_shaders.shaders.len();
         let pages = PAGES.iter().filter(|p| !self.panel.widget(cx, &[p.name]).is_empty()).count();
         eprintln!("DSO boot prewarm pages={pages}/{} shaders={} elapsed_ms={}", PAGES.len(), shaders.len(), start.elapsed().as_millis());
@@ -256,10 +268,14 @@ impl App {
     pub(super) fn finish_boot_prewarm(&mut self, cx: &mut Cx, event: &DrawEvent) {
         use PanelPrewarmStep::*;
         let FirstDraw(shaders) = &self.panel_prewarm else { return; };
+        let probes = (shaders.len() + FONT_FACES.len()) as u32;
+        let mut done = probes;
         // Probing after Startup submission includes hidden pipelines in the
         // HAL's first-frame resource gate. It pumps events while they finish.
         for index in shaders.clone() {
             cx.draw_shader_ready(makepad_platform::DrawShaderId { index }, false);
+            done += 1;
+            makepad_platform::boot_progress::report(done, 2 * probes);
         }
         self.panel_prewarm = Done;
 
@@ -287,6 +303,8 @@ impl App {
                 }
                 text.text_style.font_size = size;
             };
+            done += 1;
+            makepad_platform::boot_progress::report(done, 2 * probes);
         }
         cx.end_pass(&pass);
     }
@@ -677,10 +695,12 @@ fn deferred_panels_follow_the_current_layout() {
     let glyph_steps = FONT_FACES.len() * FONT_SIZES.len() * GLYPH_CHUNKS.len();
     let mut glyphs = 0;
     let page_steps = 3 * PAGES.len() + PAGE_SHADERS.len() + 1;
+    let mut boot_steps = 0;
     for frame in 12..100 + (glyph_steps + page_steps) as u64 {
         let before = app.panel_prewarm.clone();
         app.prewarm_settings(&mut cx, frame, 0.316 + (frame - 11) as f64 / 60., Instant::now());
         use PanelPrewarmStep::*;
+        if !matches!(before, Preview(1..) | Glyphs { .. } | Done) { boot_steps += 1; }
         match before {
             Styles => assert_eq!(app.panel_prewarm, Evaluate(0)),
             Evaluate(i) => assert_eq!(app.panel_prewarm, Mount(i)),
@@ -718,6 +738,7 @@ fn deferred_panels_follow_the_current_layout() {
         }
     }
     assert_eq!(glyphs, glyph_steps);
+    assert_eq!(boot_steps, BOOT_STEPS, "the boot bar counts each step up to the glyphs, the preview as one");
     assert_eq!(app.panel_prewarm, PanelPrewarmStep::Done);
     assert_eq!(makepad_platform::shader_error::take(), None, "settings prewarm failed");
     let pages = assert_hidden_settings(&mut cx, &app);

@@ -508,7 +508,8 @@ impl DrawGeometry for DrawFabResinLayer {
 
 /// `texture` in the slot of the shader's texture `name` (the slots are the shader's order, not
 /// the declaration's).
-fn set_texture_named(vars: &mut DrawVars, cx: &Cx, name: LiveId, texture: &Texture) {
+fn set_texture_named(vars: &mut DrawVars, cx: &mut Cx, name: LiveId, texture: &Texture) {
+    vars.ensure_compiled(cx);
     let slot = vars.draw_shader_id.and_then(|shader| cx.draw_shaders[shader.index].mapping.textures.iter().position(|t| t.id == name));
     if let Some(slot) = slot {
         vars.set_texture(slot, texture);
@@ -2549,6 +2550,7 @@ impl FabViewport {
             None
         };
         let ssao = self.ssao_texture.as_ref().filter(|_| self.ssao_on);
+        comp.ensure_compiled(cx);
         if let Some(shader) = comp.draw_shader_id {
             let slot_of = |id: LiveId| cx.cx.draw_shaders[shader.index].mapping.textures.iter().position(|t| t.id == id);
             if let Some(slot) = slot_of(live_id!(ghost_aux)) {

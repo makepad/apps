@@ -730,7 +730,8 @@ pub fn highlight_texture(cx: &mut Cx, weights: &[f32]) -> Texture {
     Texture::new_with_format(cx, TextureFormat::VecRGBAf32 { width: w, height: h, data: Some(data), updated: TextureUpdated::Full })
 }
 
-fn bind(cx: &Cx, dv: &mut DrawVars, name: LiveId, texture: &Texture) {
+fn bind(cx: &mut Cx, dv: &mut DrawVars, name: LiveId, texture: &Texture) {
+    dv.ensure_compiled(cx);
     if let Some(slot) = dv.draw_shader_id.and_then(|s| cx.draw_shaders[s.index].mapping.textures.iter().position(|t| t.id == name)) {
         dv.set_texture(slot, texture);
     }
@@ -740,7 +741,7 @@ fn bind(cx: &Cx, dv: &mut DrawVars, name: LiveId, texture: &Texture) {
 /// paint's atlas, the atlas's controls and the part's volume in it.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_tiles_lit(cx: &mut Cx2d, draw: &mut DrawSdfTileLit, tiles: &[Option<Chunk>], view: Option<&Cam>, one_sided: bool, proj: &Mat4f, height: f32, world_from_obj: &Mat4f, planes: &[[f32; 4]], look: TileLook, paint: Option<(&Texture, [f32; 4], f32)>, light: &TileLight) {
-    let c = &*cx.cx;
+    let c = &mut *cx.cx;
     let dv = &mut draw.draw_vars;
     set_frame(c, dv, proj, height, world_from_obj, planes);
     if let Some(table) = look.table {

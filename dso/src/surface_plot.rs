@@ -198,7 +198,7 @@ mod tests {
         use makepad_widgets::makepad_script::script_eval;
 
         let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.with_vm(|vm| {
+        let mut plot = cx.with_vm(|vm| {
             makepad_widgets::script_mod(vm);
             super::super::script_mod(vm);
             let value = script_eval!(vm, {
@@ -209,16 +209,17 @@ mod tests {
             assert!(!source.starts_with("ERRORS:"), "{source}");
             assert!(source.contains("normal") && source.contains("facet"), "{source}");
             assert!(source.contains("mvp"), "draw_panel_surface must use pre-multiplied mvp: {source}");
-            let plot = DsoPlot::script_new_with_default(vm);
-            let shader = plot.draw_panel_surface.draw_vars.draw_shader_id
-                .expect("the live Surface draw object has a compiled shader");
-            let mapping = &vm.cx_mut().draw_shaders[shader.index].mapping;
-            assert_eq!(mapping.geometries.total_slots, 8,
-                "the renderer must fetch a vec4 position and vec4 normal for each vertex");
-            let mvp = mapping.dyn_uniforms.find(id!(mvp))
-                .expect("draw_panel_surface must expose mat4x4f dyn uniform `mvp`");
-            assert_eq!(mvp.slots, 16, "mvp uniform must occupy 16 float slots");
+            DsoPlot::script_new_with_default(vm)
         });
+        plot.draw_panel_surface.draw_vars.ensure_compiled(&mut cx);
+        let shader = plot.draw_panel_surface.draw_vars.draw_shader_id
+            .expect("the live Surface draw object has a compiled shader");
+        let mapping = &cx.draw_shaders[shader.index].mapping;
+        assert_eq!(mapping.geometries.total_slots, 8,
+            "the renderer must fetch a vec4 position and vec4 normal for each vertex");
+        let mvp = mapping.dyn_uniforms.find(id!(mvp))
+            .expect("draw_panel_surface must expose mat4x4f dyn uniform `mvp`");
+        assert_eq!(mvp.slots, 16, "mvp uniform must occupy 16 float slots");
     }
 
     #[test]

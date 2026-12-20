@@ -227,7 +227,7 @@ mod tests {
     #[test]
     fn phase_record_shader_compiles_for_gles_and_metal() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.with_vm(|vm| {
+        let mut plot = cx.with_vm(|vm| {
             makepad_widgets::script_mod(vm);
             super::super::script_mod(vm);
             for code in ["glsl", "metal"] {
@@ -238,10 +238,11 @@ mod tests {
                 assert!(!source.starts_with("ERRORS:"), "{source}");
                 assert!(source.contains("endpoints") && source.contains("stroke_length"), "{source}");
             }
-            let plot = DsoPlot::script_new_with_default(vm);
-            let shader = plot.draw_phase_stroke.draw_vars.draw_shader_id.expect("live XY shader");
-            assert_eq!(vm.cx_mut().draw_shaders[shader.index].mapping.geometries.total_slots, 2);
+            DsoPlot::script_new_with_default(vm)
         });
+        plot.draw_phase_stroke.draw_vars.ensure_compiled(&mut cx);
+        let shader = plot.draw_phase_stroke.draw_vars.draw_shader_id.expect("live XY shader");
+        assert_eq!(cx.draw_shaders[shader.index].mapping.geometries.total_slots, 2);
     }
 
     #[test]

@@ -499,9 +499,9 @@ impl Widget for ProofPane {
         if !self.capture_attempted {
             self.capture_attempted = true;
             self.templates = match (
-                LineTemplate::capture(cx, &self.draw_line),
-                BoxTemplate::capture(cx, &self.draw_box),
-                ArcTemplate::capture(cx, &self.draw_arc),
+                LineTemplate::capture(cx, &mut self.draw_line),
+                BoxTemplate::capture(cx, &mut self.draw_box),
+                ArcTemplate::capture(cx, &mut self.draw_arc),
             ) {
                 (Some(line), Some(boxes), Some(arc)) => Some(Templates { line, boxes, arc }),
                 _ => None,
@@ -509,9 +509,9 @@ impl Widget for ProofPane {
         }
         if self.board_templates.is_none() {
             self.board_templates = match (
-                StrokeTemplate::capture(cx, &self.draw_stroke.draw_vars),
-                PadTemplate::capture(cx, &self.draw_pad.draw_vars),
-                TriTemplate::capture(cx, &self.draw_tri.draw_vars),
+                StrokeTemplate::capture(cx, &mut self.draw_stroke.draw_vars),
+                PadTemplate::capture(cx, &mut self.draw_pad.draw_vars),
+                TriTemplate::capture(cx, &mut self.draw_tri.draw_vars),
             ) {
                 (Some(stroke), Some(pad), Some(tri)) => Some(BoardTemplates { stroke, pad, tri }),
                 _ => None,

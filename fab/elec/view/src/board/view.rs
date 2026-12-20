@@ -4311,9 +4311,9 @@ impl Widget for BoardPane {
         self.draw_bg.draw_abs(cx, rect);
         if !BoardDraws::has_templates(cx) {
             if let (Some(stroke), Some(pad), Some(tri)) = (
-                StrokeTemplate::capture(cx, &self.draw_stroke.draw_vars),
-                PadTemplate::capture(cx, &self.draw_pad.draw_vars),
-                TriTemplate::capture(cx, &self.draw_tri.draw_vars),
+                StrokeTemplate::capture(cx, &mut self.draw_stroke.draw_vars),
+                PadTemplate::capture(cx, &mut self.draw_pad.draw_vars),
+                TriTemplate::capture(cx, &mut self.draw_tri.draw_vars),
             ) {
                 BoardDraws::set_templates(cx, Templates { stroke, pad, tri });
             }

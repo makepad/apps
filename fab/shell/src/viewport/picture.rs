@@ -128,6 +128,7 @@ impl Picture {
             self.wait = DrawWait::Frame;
             return Ok(None);
         };
+        draw.draw_super.draw_vars.ensure_compiled(cx);
         let shader = draw.draw_super.draw_vars.draw_shader_id;
         if !shader.is_some_and(|shader| cx.cx.draw_shader_ready(shader, true)) {
             self.wait = DrawWait::Pipeline;
@@ -255,6 +256,7 @@ impl ViewGrab {
             self.wait = DrawWait::Frame;
             return Ok(false);
         };
+        draw.draw_super.draw_vars.ensure_compiled(cx);
         let shader = draw.draw_super.draw_vars.draw_shader_id;
         if !shader.is_some_and(|shader| cx.cx.draw_shader_ready(shader, true)) {
             self.wait = DrawWait::Pipeline;

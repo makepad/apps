@@ -784,6 +784,7 @@ impl PhosphorView {
         let Some(ring) = &mut self.waterfall else { return };
         if !ring.clear && unpainted(cx, &ring.pass, ring.recorded).is_some() { attach_unpainted(cx, &ring.pass); return; }
         if !ring.clear && !self.waterfall_pending { return; }
+        self.draw_waterfall_row.draw_vars.ensure_compiled(cx);
         let ready = self.draw_waterfall_row.draw_vars.draw_shader_id.is_some_and(|id| cx.draw_shader_ready(id, false));
         let clearing = ring.clear;
         let size = dvec2(ring.pixels.0 as f64, ring.pixels.1 as f64);
@@ -1092,6 +1093,7 @@ impl PhosphorView {
 
     /// One accumulation pass: `blend` for every column, or each column's from `blends` (None).
     fn accumulate(&mut self, cx: &mut Cx2d, blend: Option<Blend>, dirty: Dirty) -> bool {
+        self.draw_accumulate.draw_vars.ensure_compiled(cx);
         let ready = self.draw_accumulate.draw_vars.draw_shader_id.is_some_and(|id| cx.draw_shader_ready(id, false));
         let pictures = self.pictures.as_mut().unwrap();
         let next = 1 - pictures.current;
@@ -1138,6 +1140,7 @@ impl PhosphorView {
 
     /// Draws the downsample from the current picture and closes its pass, then each blur from the one before.
     fn end_glow(&mut self, cx: &mut Cx2d) {
+        self.draw_glow.draw_vars.ensure_compiled(cx);
         let ready = self.draw_glow.draw_vars.draw_shader_id.is_some_and(|id| cx.draw_shader_ready(id, false));
         let glow = self.glow.as_mut().unwrap();
         let pictures = self.pictures.as_ref().unwrap();
@@ -1224,6 +1227,7 @@ impl PhosphorView {
     }
 
     fn copy_ghost(&mut self, cx: &mut Cx2d) -> bool {
+        self.draw_accumulate.draw_vars.ensure_compiled(cx);
         let ready = self.draw_accumulate.draw_vars.draw_shader_id.is_some_and(|id| cx.draw_shader_ready(id, false));
         let pixels = self.pixels.unwrap();
         if self.ghost.as_ref().map(|ghost| ghost.pixels) != Some(pixels) {

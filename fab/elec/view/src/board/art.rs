@@ -73,14 +73,14 @@ impl ArtRaster {
     /// Hands the board instance layouts to `BoardDraws` when no board pane has yet (a consumer
     /// that draws art with no pane on screen, such as the 3D view): board drawings wait for them.
     /// Call it each draw until it returns true; afterwards it is one global lookup.
-    pub fn ensure_templates(&self, cx: &mut Cx) -> bool {
+    pub fn ensure_templates(&mut self, cx: &mut Cx) -> bool {
         if BoardDraws::has_templates(cx) {
             return true;
         }
         match (
-            StrokeTemplate::capture(cx, &self.draw_stroke.draw_vars),
-            PadTemplate::capture(cx, &self.draw_pad.draw_vars),
-            TriTemplate::capture(cx, &self.draw_tri.draw_vars),
+            StrokeTemplate::capture(cx, &mut self.draw_stroke.draw_vars),
+            PadTemplate::capture(cx, &mut self.draw_pad.draw_vars),
+            TriTemplate::capture(cx, &mut self.draw_tri.draw_vars),
         ) {
             (Some(stroke), Some(pad), Some(tri)) => {
                 BoardDraws::set_templates(cx, Templates { stroke, pad, tri });
@@ -231,4 +231,23 @@ impl ArtRaster {
         pass.draw(cx, &mut self.draw_stroke.draw_vars, &layer.strokes, u);
         pass.draw(cx, &mut self.draw_pad.draw_vars, &layer.pads, u);
     }
+}
+
+#[test]
+fn board_and_canvas_templates_are_available_before_the_first_draw() {
+    use crate::canvas::draw::{DrawCanvasLine, LineTemplate};
+
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    let (mut raster, mut line) = cx.with_vm(|vm| {
+        makepad_widgets_core::script_mod_with(vm, Default::default(), &[]);
+        crate::live::script_mod(vm);
+        crate::canvas::draw::script_mod(vm);
+        super::draw::script_mod(vm);
+        script_mod(vm);
+        (ArtRaster::script_new_with_default(vm), DrawCanvasLine::script_new_with_default(vm))
+    });
+    assert!(raster.ensure_templates(&mut cx));
+    let board = BoardDraws::templates(&mut cx).unwrap();
+    assert!(board.stroke.slots() > 0 && board.pad.slots() > 0 && board.tri.slots() > 0);
+    assert!(LineTemplate::capture(&mut cx, &mut line).unwrap().slots() > 0);
 }

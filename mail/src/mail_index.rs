@@ -15,6 +15,9 @@ use std::{
 
 #[derive(Clone, Debug, Default)]
 pub struct MessageSummary {
+    /// SQLite row ids are local to one cache. The address comes from its
+    /// source, never the message headers or a second copy in metadata.
+    pub account: Option<Arc<str>>,
     pub id: u64,
     pub message_id: String,
     pub subject: String,
@@ -44,6 +47,12 @@ pub struct MessageSummary {
     /// One per attachment, for a source that fetches them by reference.
     pub attachment_refs: Vec<AttachmentRef>,
     pub list_headers: Option<Box<MailListHeaders>>,
+}
+
+impl MessageSummary {
+    fn unread_inbox(&self) -> bool {
+        self.unread && self.label_ids.iter().any(|label| label == "INBOX")
+    }
 }
 
 /// The role of a mailbox by its name, for the smart folders and icons. Gmail
@@ -79,6 +88,9 @@ pub struct SearchPage {
     /// page of every match in a large mailbox copies pointers, not strings.
     pub hits: Vec<Arc<MessageSummary>>,
     pub total: usize,
+    pub unread: usize,
+    pub inbox_unread: usize,
+    pub active_indexed: usize,
     pub indexed: usize,
     pub elapsed_ms: f64,
     pub mailboxes: std::sync::Arc<Vec<MailboxSummary>>,
@@ -151,6 +163,7 @@ impl PreparedMessage {
             .collect::<String>();
         let summary = MessageSummary {
             id: 0,
+            account: None,
             message_id: message.message_id,
             subject: message.subject,
             from: message.from,
@@ -280,9 +293,14 @@ pub(crate) fn attachment_refs(meta: &Value) -> Vec<AttachmentRef> {
         remote_id: text(att, "remote_id"),
     }).collect()
 }
+fn source_account(source: &str) -> Option<Arc<str>> {
+    source.strip_prefix("gmail:").or_else(|| source.strip_prefix("gmail-imap:")).map(Arc::from)
+}
+
 pub struct MailIndex {
     db: Connection,
     source: String,
+    account: Option<Arc<str>>,
     next_id: u64,
     pub records: BTreeMap<u64, Arc<MessageSummary>>,
     pub keys: HashMap<String, (u64, String)>,
@@ -290,6 +308,7 @@ pub struct MailIndex {
     missing_bodies: BTreeSet<(i64, u64)>,
     terms: Vec<TextIndex>,
     term_limits: Vec<u64>,
+    inbox_unread: usize,
     mailbox_counts: BTreeMap<Vec<String>, usize>,
     mailbox_snapshot: std::sync::Arc<Vec<MailboxSummary>>,
     mailboxes_dirty: bool,
@@ -299,6 +318,7 @@ pub struct CachePartition {
     records: BTreeMap<u64, Arc<MessageSummary>>,
     keys: HashMap<String, (u64, String)>,
     terms: TextIndex,
+    inbox_unread: usize,
     mailbox_counts: BTreeMap<Vec<String>, usize>,
     pub read_time: Duration,
     pub build_time: Duration,
@@ -312,6 +332,7 @@ impl CachePartition {
         stopped: impl Fn() -> bool,
     ) -> Result<Self, String> {
         let mut loaded = Self::default();
+        let account = source_account(source);
         if after >= end || stopped() { return Ok(loaded); }
         let began = Instant::now();
         let mut db = Connection::open_read_only(path, Duration::from_millis(500)).map_err(err)?;
@@ -341,6 +362,7 @@ impl CachePartition {
                 let meta = parse(metadata.as_bytes()).map_err(err)?;
                 let summary = MessageSummary {
                     id,
+                    account: account.clone(),
                     subject: text(&meta, "subject"),
                     message_id: text(&meta, "message_id"),
                     from: text(&meta, "from"),
@@ -375,6 +397,7 @@ impl CachePartition {
                         *loaded.mailbox_counts.entry(path[..n].to_vec()).or_default() += 1;
                     }
                 }
+                loaded.inbox_unread += usize::from(summary.unread_inbox());
                 loaded.records.insert(id, Arc::new(summary));
                 after = id;
             }
@@ -464,12 +487,14 @@ impl MailIndex {
         Ok(Self {
             db,
             source: source.into(),
+            account: source_account(source),
             next_id: max as u64 + 1,
             missing_bodies: BTreeSet::new(),
             records: BTreeMap::new(),
             keys: HashMap::new(),
             terms: vec![TextIndex::default()],
             term_limits: vec![u64::MAX],
+            inbox_unread: 0,
             mailbox_counts: BTreeMap::new(),
             mailbox_snapshot: Default::default(),
             mailboxes_dirty: true,
@@ -493,6 +518,7 @@ impl MailIndex {
         self.term_limits.partition_point(|&end| end < id).min(self.terms.len() - 1)
     }
     pub fn install_partition(&mut self, partition: usize, loaded: CachePartition) {
+        self.inbox_unread += loaded.inbox_unread;
         self.terms[partition] = loaded.terms;
         self.missing_bodies.extend(loaded.records.values().filter(|row| !row.body_fetched).map(|row| (row.date, row.id)));
         self.records.extend(loaded.records);
@@ -520,6 +546,7 @@ impl MailIndex {
     ) -> Result<(MessageSummary, Vec<String>), String> {
         let PreparedMessage { mut summary, body, presentation, rich, terms, json, terms_text } = prepared;
         summary.id = id;
+        summary.account = self.account.clone();
         self.db.execute("INSERT OR REPLACE INTO mail_documents_v1(id,source,item_key,revision,metadata,body,terms) VALUES(?,?,?,?,?,?,?)", &[
             Sql::Integer(id as i64), Sql::text(&self.source), Sql::text(key), Sql::text(revision), Sql::text(json), Sql::text(body), Sql::text(terms_text),
         ]).map_err(err)?;
@@ -725,8 +752,10 @@ impl MailIndex {
     }
     /// Count a message under its own mailbox and under every label.
     fn count_summary(&mut self, summary: &MessageSummary, add: bool) {
-        let mailboxes = summary.mailboxes.clone();
-        self.count_mailbox(&mailboxes, add);
+        if summary.unread_inbox() {
+            if add { self.inbox_unread += 1; } else { self.inbox_unread -= 1; }
+        }
+        self.count_mailbox(&summary.mailboxes, add);
         for label in &summary.labels {
             let path: Vec<String> = label.split(" / ").map(str::to_owned).collect();
             self.count_mailbox(&path, add);
@@ -803,10 +832,61 @@ impl MailIndex {
         limit: usize,
         cancelled: impl Fn() -> bool,
     ) -> Result<SearchPage, String> {
+        self.search_accounts(&mut [], raw, limit, cancelled)
+    }
+
+    /// Keep the active folder catalogue and drafts local. Rank all matches
+    /// together so subject relevance, date and the result limit apply once.
+    pub(crate) fn search_accounts(
+        &mut self, others: &mut [MailIndex], raw: &str, limit: usize, cancelled: impl Fn() -> bool,
+    ) -> Result<SearchPage, String> {
         let start = std::time::Instant::now();
-        let query = parse_query(raw)?;
+        let (accounts, query): (Vec<_>, Vec<_>) = parse_query(raw)?.into_iter().partition(|part| part.field == "account");
+        let mut matches = Vec::new();
+        let (mut indexed, mut unread, mut inbox_unread) = (0, 0, 0);
+        for index in std::iter::once(&mut *self).chain(others.iter_mut()) {
+            if cancelled() { return Err("Search superseded".into()); }
+            indexed += index.records.len();
+            inbox_unread += index.inbox_unread;
+            if accounts.iter().all(|part| {
+                index.account.as_deref().is_some_and(|email| email.eq_ignore_ascii_case(&part.value)) != part.negative
+            }) {
+                unread += index.collect_matches(&query, &mut matches, &cancelled)?;
+            }
+        }
+        matches.sort_unstable_by(|(sa, a), (sb, b)| {
+            sb.cmp(sa).then(b.date.cmp(&a.date)).then_with(|| a.account.cmp(&b.account)).then(a.id.cmp(&b.id))
+        });
+        let total = matches.len();
+        let hits = matches.into_iter().take(limit).map(|(_, row)| row).collect();
+        if self.mailboxes_dirty {
+            self.mailbox_snapshot = std::sync::Arc::new(
+                self.mailbox_counts
+                    .iter()
+                    .map(|(path, count)| MailboxSummary {
+                        path: path.clone(),
+                        count: *count,
+                    })
+                    .collect(),
+            );
+            self.mailboxes_dirty = false;
+        }
+        Ok(SearchPage {
+            hits,
+            total,
+            unread,
+            inbox_unread,
+            active_indexed: self.records.len(),
+            indexed,
+            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+            mailboxes: self.mailbox_snapshot.clone(),
+        })
+    }
+    fn collect_matches(
+        &mut self, query: &[QueryPart], matches: &mut Vec<(usize, Arc<MessageSummary>)>, cancelled: &impl Fn() -> bool,
+    ) -> Result<usize, String> {
         let mut candidates: Option<BTreeSet<u64>> = None;
-        for part in &query {
+        for part in query {
             if part.negative
                 || ["before", "after", "has", "is", "mailbox", "folder", "kind"].contains(&part.field.as_str())
             {
@@ -827,7 +907,7 @@ impl MailIndex {
             || self.records.keys().copied().collect(),
             |s| s.into_iter().collect(),
         );
-        let mut matches = Vec::new();
+        let mut unread = 0;
         let mut seen = BTreeSet::new();
         for id in ids {
             if cancelled() {
@@ -838,7 +918,7 @@ impl MailIndex {
             };
             let mut body = None;
             let mut yes = true;
-            for part in &query {
+            for part in query {
                 let matched = match part.field.as_str() {
                     "mailbox" => row
                         .mailboxes
@@ -925,39 +1005,15 @@ impl MailIndex {
                 }
             }
             if yes && (row.message_id.is_empty() || seen.insert(row.message_id.clone())) {
+                unread += usize::from(row.unread);
                 let score = query
                     .iter()
                     .filter(|q| !q.negative && search_text(&row.subject).contains(&q.value))
                     .count();
-                matches.push((score, row.date, id));
+                matches.push((score, row.clone()));
             }
         }
-        matches.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
-        let total = matches.len();
-        let hits = matches
-            .into_iter()
-            .take(limit)
-            .filter_map(|(_, _, id)| self.records.get(&id).cloned())
-            .collect();
-        if self.mailboxes_dirty {
-            self.mailbox_snapshot = std::sync::Arc::new(
-                self.mailbox_counts
-                    .iter()
-                    .map(|(path, count)| MailboxSummary {
-                        path: path.clone(),
-                        count: *count,
-                    })
-                    .collect(),
-            );
-            self.mailboxes_dirty = false;
-        }
-        Ok(SearchPage {
-            hits,
-            total,
-            indexed: self.records.len(),
-            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-            mailboxes: self.mailbox_snapshot.clone(),
-        })
+        Ok(unread)
     }
 }
 // MIME line wrapping is presentation, not a break in an exact phrase.
@@ -1013,7 +1069,7 @@ fn parse_query(raw: &str) -> Result<Vec<QueryPart>, String> {
         let (field, value) = if let Some((field, value)) = piece.split_once(':') {
             if ![
                 "from", "to", "subject", "body", "filename", "before", "after", "has", "is",
-                "mailbox", "folder", "kind",
+                "mailbox", "folder", "kind", "account",
             ]
             .contains(&field)
             {
@@ -1053,6 +1109,41 @@ fn parse_query(raw: &str) -> Result<Vec<QueryPart>, String> {
 mod tests {
     use super::*;
     use crate::gmail::testutil::TempDir;
+
+    #[test]
+    fn merged_search_keeps_account_local_ids_distinct() {
+        let dir = TempDir::new("unified");
+        let index = |name: &str, date| {
+            let mut index = MailIndex::open(&dir.path().join(name), &format!("gmail:{name}@example.test")).unwrap();
+            index.upsert("m1", "r", PreparedMessage::new(MailMessage {
+                subject: "Spring".into(), mailboxes: vec!["Inbox".into()], date, unread: true,
+                label_ids: vec!["INBOX".into()], ..Default::default()
+            })).unwrap();
+            index
+        };
+        let mut first = index("first", 1);
+        let mut others = [index("second", 2)];
+        let page = first.search_accounts(&mut others, "kind:inbox subject:spring", 10, || false).unwrap();
+        assert_eq!((page.total, page.unread, page.inbox_unread, page.active_indexed), (2, 2, 2, 1));
+        assert_eq!(page.hits[0].id, page.hits[1].id);
+        assert_eq!(page.hits[0].account.as_deref(), Some("second@example.test"));
+        for query in ["account:FIRST@example.test is:unread", "-account:second@example.test"] {
+            let hit = first.search_accounts(&mut others, query, 10, || false).unwrap();
+            assert_eq!(hit.total, 1);
+            assert_eq!(hit.hits[0].account.as_deref(), Some("first@example.test"));
+            assert_eq!(hit.inbox_unread, 2);
+        }
+        others[0].upsert("m2", "r", PreparedMessage::new(MailMessage {
+            subject: "Summer".into(), body: "Spring".into(), date: 3, ..Default::default()
+        })).unwrap();
+        let ranked = first.search_accounts(&mut others, "spring", 1, || false).unwrap();
+        assert_eq!(ranked.total, 3);
+        assert_eq!(ranked.hits.len(), 1);
+        assert_eq!(ranked.hits[0].date, 2);
+        first.remove("m1").unwrap();
+        let page = first.search_accounts(&mut others, "account:first@example.test", 10, || false).unwrap();
+        assert_eq!((page.total, page.inbox_unread), (0, 1));
+    }
 
     #[test]
     fn rich_bodies_are_kept_with_the_whole_message_and_go_with_it() {

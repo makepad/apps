@@ -20,8 +20,12 @@ pub mod source;
 pub mod apple_mail;
 pub mod mime;
 pub mod presentation;
+mod inbox_demo;
 pub mod mail_index;
 pub mod mail_worker;
+pub mod caption_bar;
+pub mod preferences;
+pub mod settings_view;
 pub mod mailbox_view;
 pub mod oauth_sheet;
 pub mod engine;
@@ -53,5 +57,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
     // it a window; a host that seats Mail as a module never mints it.
     bookkeeping_window::script_mod(vm);
     oauth_sheet::script_mod(vm);
+    caption_bar::script_mod(vm);
+    settings_view::script_mod(vm);
     mailbox_view::script_mod(vm);
 }

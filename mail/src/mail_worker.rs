@@ -22,12 +22,15 @@ use std::{
 };
 
 pub enum Request {
+    /// Saved Gmail accounts other than the one with the live sync cursor.
+    IncludeCaches(Vec<(std::path::PathBuf, String)>),
     Search {
         generation: u64,
         text: String,
         limit: usize,
     },
     Read(u64),
+    FindMessage(String),
     /// Extract one attachment of a message to a file the system can open.
     Attachment {
         id: u64,
@@ -51,6 +54,7 @@ pub enum Request {
     StopLoadOlder,
 }
 pub enum Reply {
+    FoundMessage(Arc<MessageSummary>),
     Status(String),
     ScanDone(String),
     Error(String),
@@ -544,6 +548,7 @@ fn run(
         return Ok(());
     }
     eprintln!("mail-index: cache ready · {} messages · {:.3}s load · {:.3}s total", index.records.len(), opened.elapsed().as_secs_f64(), began.elapsed().as_secs_f64());
+    let mut others = Vec::new();
     let mut scan_began = Instant::now();
     let mut timing = ScanTiming::default();
     let mut benchmark_at = Instant::now();
@@ -624,6 +629,21 @@ fn run(
                 pass.next = pass.next.max(Instant::now() + BODY_INTERVAL);
             }
             match request {
+                Request::IncludeCaches(caches) => {
+                    others.clear();
+                    for (path, id) in caches {
+                        if !path.is_file() || path == cache { continue; }
+                        let opened = MailIndex::open(&path, &id).and_then(|mut saved| {
+                            load_cache(&mut saved, &path, &id, &pool, out, stop).map(|ok| ok.then_some(saved))
+                        });
+                        match opened {
+                            Ok(Some(saved)) => others.push(saved),
+                            Ok(None) => return Ok(()),
+                            Err(error) => reply!(Reply::ActionError(format!("An account cache could not be searched. {error}"))),
+                        }
+                    }
+                    query_dirty = true;
+                }
                 Request::Search {
                     generation,
                     text,
@@ -632,6 +652,12 @@ fn run(
                     query = (generation, text, limit);
                     query_dirty = true;
                     query_at = Instant::now();
+                }
+                Request::FindMessage(key) => {
+                    match index.keys.get(&key).and_then(|(id, _)| index.records.get(id)) {
+                        Some(row) => reply!(Reply::FoundMessage(row.clone())),
+                        None => reply!(Reply::ActionError("Message is not in the local index".into())),
+                    }
                 }
                 Request::Read(id) => selected = Some(id),
                 Request::Attachment { id, index: which } => {
@@ -1120,7 +1146,7 @@ fn run(
         if due {
             let expected = query.0;
             let phase = Instant::now();
-            let result = index.search(&query.1, query.2, || {
+            let result = index.search_accounts(&mut others, &query.1, query.2, || {
                 stop.load(Ordering::Relaxed) || generation.load(Ordering::Relaxed) != expected
             });
             timing.search += phase.elapsed();

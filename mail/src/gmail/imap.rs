@@ -516,6 +516,7 @@ impl Imap {
             MailMutation::SetStarred(true) => "+FLAGS.SILENT (\\Flagged)",
             MailMutation::SetStarred(false) => "-FLAGS.SILENT (\\Flagged)",
             MailMutation::Archive => "-X-GM-LABELS.SILENT (\\Inbox)",
+            MailMutation::Junk => "+X-GM-LABELS.SILENT (\\Spam)",
             MailMutation::Trash => "+X-GM-LABELS.SILENT (\\Trash)",
         };
         self.command(&format!("UID STORE {uid} {operation}"))?;

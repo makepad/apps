@@ -24,6 +24,9 @@ use crate::{
     },
     attachment_cache::{is_pdf_attachment, AttachmentCache},
     bookkeeping_window::BookkeepingContext,
+    caption_bar::{MailCaptionAction, MailCaptionBar, MailCaptionState},
+    preferences::{MailPreferences, TextScale},
+    settings_view::{account_color, account_label, MailSettingsAction, MailSettingsState, MailSettingsView},
     pdf_preview_ui::{PdfLoadEvent, PdfPreview},
     compose_ai::{self, AiPhase, ApplyMode, ComposeAiAction, ComposeAiBackend, ComposeAiInput, ComposeAiRun, HubComposeAi, UndoSnapshot},
     contacts::{self, ContactObservation, ContactSeedMsg, ContactSuggestion, ContactTier, SentContactSeeder},
@@ -62,6 +65,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "mailbox_controls.rs"]
+mod controls;
+use controls::{AfterSwitch, SwitchAccount};
+
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
@@ -70,7 +77,7 @@ script_mod! {
     // follow the system appearance: a slightly shaded sidebar, content on
     // the app background, hairline rules, and selection as an accent tint
     // that keeps the normal text colour readable.
-    let secondary = #(crate::view::secondary_text_color(vm))
+    let secondary = mix(#(crate::view::secondary_text_color(vm)), theme.color_text, 0.24)
     let sidebar_bg = mix(theme.color_bg_app, theme.color_text, 0.035)
     let selection = mix(theme.color_bg_app, theme.color_focus, 0.26)
     let field_bg = mix(theme.color_bg_app, theme.color_text, 0.07)
@@ -92,6 +99,9 @@ script_mod! {
         icon_walk: Walk{width: 14 height: 14}
         draw_bg +: {border_size: 0 border_radius: 5 color: #0000 color_hover: field_bg color_down: selection color_focus: #0000}
     }
+    let PaperMode = RoundedView{width: 76 height: 22 align: Align{x: 0.5 y: 0.5} draw_bg +: {color: selection border_radius: 11}
+        name := Strong{width: Fit draw_text.text_style: theme.font_bold{font_size: 9.5}}
+    }
     let AttachmentRow = QuietButton{
         visible: false width: Fill height: 26 align: Align{x: 0.0 y: 0.5}
         draw_text +: {color: theme.color_text}
@@ -111,44 +121,46 @@ script_mod! {
     // depth), an accent glyph at one optical size, the name, and a quiet
     // count on the right edge.
     let FolderRow = View{
-        width: Fill height: 24 flow: Overlay
-        selected_bg := RoundedView{visible: false width: Fill height: Fill draw_bg +: {color: selection border_radius: 5}}
+        width: Fill height: 25 margin: Inset{bottom: 2} flow: Overlay
+        selected_bg := RoundedView{visible: false width: Fill height: Fill draw_bg +: {color: selection border_radius: 7}}
         hit := Hit{}
-        contents := View{width: Fill height: Fill flow: Right spacing: 5 align: Align{y: 0.5} padding: Inset{left: 4 right: 8}
-            disclosure := View{width: 12 height: 24 flow: Overlay align: Align{x: 0.5 y: 0.5}
+        contents := View{width: Fill height: Fill flow: Right spacing: 5 align: Align{y: 0.5} padding: Inset{left: 6 right: 8 top: 1 bottom: 1}
+            disclosure := View{width: 12 height: 22 flow: Overlay align: Align{x: 0.5 y: 0.5}
                 toggle_closed := QuietButton{visible: false width: 12 height: 20 padding: 0 text: "" icon_walk: Walk{width: 9 height: 9} draw_icon +: {svg: crate_resource("self:resources/icons/chevron.svg")} draw_bg +: {color_hover: #0000 color_down: #0000}}
                 toggle_open := QuietButton{visible: false width: 12 height: 20 padding: 0 text: "" icon_walk: Walk{width: 9 height: 9} draw_icon +: {svg: crate_resource("self:resources/icons/chevron_down.svg")} draw_bg +: {color_hover: #0000 color_down: #0000}}
             }
             glyph := Glyph{draw_icon +: {color: theme.color_focus svg: crate_resource("self:resources/icons/outline_inbox.svg")}}
-            name := Text{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 10.5}}
+            color_slot := View{visible: false width: 15 height: 15 align: Align{x: 0.5 y: 0.5}
+                swatch := RoundedView{width: 7 height: 7 draw_bg +: {color: theme.color_focus border_radius: 3.5}}
+            }
+            name := Text{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 11}}
             count := Muted{width: Fit height: Fit draw_text.text_style: theme.font_regular{font_size: 9}}
+            unread_badge := RoundedView{visible: false width: Fit height: 17 align: Align{y: 0.5} padding: Inset{left: 6 right: 6} draw_bg +: {color: #x2478ed border_radius: 8.5}
+                unread_number := Strong{width: Fit draw_text +: {color: #fff text_style: theme.font_bold{font_size: 9}}}
+            }
         }
     }
-    let FolderHeading = View{width: Fill height: 26 flow: Down align: Align{y: 1.0} padding: Inset{left: 8 bottom: 4}
+    let FolderHeading = View{width: Fill height: 23 flow: Down align: Align{y: 1.0} padding: Inset{left: 8 bottom: 2}
         name := Muted{draw_text.text_style: theme.font_bold{font_size: 8.5}}
     }
-    // Message rows: sender and a compact date on one line, subject, two
-    // lines of preview; a hairline between rows, inset like Mail's. The
-    // lines size to their text (about 17 px each at these sizes), so the
-    // preview's second line ends in an ellipsis instead of being cut; the
-    // row height holds exactly the four lines. The unread dot sits in the
-    // left gutter, level with the sender, so read and unread rows keep one
-    // text edge.
+    // One text edge for read and unread mail. The row grows with the reading scale.
     let MessageRow = View{
-        width: Fill height: 88 flow: Overlay
-        sel := RoundedView{visible: false width: Fill height: Fill margin: Inset{left: 6 right: 6 top: 1 bottom: 1} draw_bg +: {color: selection border_radius: 6}}
+        width: Fill height: 82 flow: Overlay
+        sel := RoundedView{visible: false width: Fill height: Fill margin: Inset{left: 6 right: 6 top: 1 bottom: 1} draw_bg +: {color: selection border_radius: 9}}
         hit := Hit{}
-        View{width: Fill height: Fill flow: Right padding: Inset{left: 7 top: 14.5}
+        View{width: Fill height: Fill flow: Right padding: Inset{left: 11 top: 13}
             dot := RoundedView{visible: false width: 6 height: 6 draw_bg +: {color: theme.color_focus border_radius: 3}}
         }
-        contents := View{width: Fill height: Fill flow: Down padding: Inset{left: 18 right: 14 top: 9 bottom: 7} spacing: 1
+        contents := View{width: Fill height: Fill flow: Down margin: Inset{left: 6 right: 6 top: 1 bottom: 1} padding: Inset{left: 16 right: 10 top: 6 bottom: 6} spacing: 1
             top := View{width: Fill height: Fit flow: Right spacing: 6 align: Align{y: 0.5}
                 sender := Strong{max_lines: 1 text_overflow: Ellipsis}
-                star := View{visible: false width: 11 height: 11 Glyph{width: 11 height: 11 icon_walk: Walk{width: 11 height: 11} draw_icon +: {color: theme.color_warning svg: crate_resource("self:resources/icons/vip.svg")}}}
+                star := View{visible: false width: 13 height: 13 Glyph{width: 13 height: 13 icon_walk: Walk{width: 13 height: 13} draw_icon +: {color: #xffa523 svg: crate_resource("self:resources/icons/flag.svg")}}}
+                account_dot := RoundedView{visible: false width: 6 height: 6 draw_bg +: {color: theme.color_focus border_radius: 3}}
+                account_tag := Muted{visible: false width: Fit{max: FitBound.Rel{base: Base.Parent factor: 0.35}} max_lines: 1 text_overflow: Ellipsis}
                 date := Muted{width: Fit max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 9}}
             }
             subject := Text{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 10}}
-            View{width: Fill height: Fit flow: Right spacing: 4
+            View{width: Fill height: Fit flow: Right spacing: 4 align: Align{y: 0.5}
                 preview := Muted{height: Fit max_lines: 2 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 9.5}}
                 clip := View{visible: false width: 13 height: 13 Glyph{width: 13 height: 13 icon_walk: Walk{width: 13 height: 13} draw_icon.svg: crate_resource("self:resources/icons/outline_attachment.svg")}}
             }
@@ -160,10 +172,10 @@ script_mod! {
     // A local draft in the list, in the message rows' measure: who it goes
     // to, its subject, and the start of what was written.
     let DraftRow = View{
-        width: Fill height: 88 flow: Overlay
-        sel := RoundedView{visible: false width: Fill height: Fill margin: Inset{left: 6 right: 6 top: 1 bottom: 1} draw_bg +: {color: selection border_radius: 6}}
+        width: Fill height: 82 flow: Overlay
+        sel := RoundedView{visible: false width: Fill height: Fill margin: Inset{left: 6 right: 6 top: 1 bottom: 1} draw_bg +: {color: selection border_radius: 9}}
         hit := Hit{}
-        contents := View{width: Fill height: Fill flow: Down padding: Inset{left: 18 right: 14 top: 9 bottom: 7} spacing: 1
+        contents := View{width: Fill height: Fill flow: Down margin: Inset{left: 6 right: 6 top: 1 bottom: 1} padding: Inset{left: 16 right: 10 top: 6 bottom: 6} spacing: 1
             top := View{width: Fill height: Fit flow: Right spacing: 6 align: Align{y: 0.5}
                 recipient := Strong{max_lines: 1 text_overflow: Ellipsis}
                 recipient_none := Muted{visible: false max_lines: 1 text: "(No recipient)"}
@@ -233,53 +245,13 @@ script_mod! {
     let FormChoices = View{width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 4}
     mod.widgets.MailboxView = set_type_default() do mod.widgets.MailboxViewBase{
         width: Fill height: Fill flow: Overlay show_bg: true draw_bg.color: theme.color_bg_app
+        reading_sans: theme.font_regular{}
+        mail_settings := MailSettingsView{visible: false}
         chrome := View{visible: false width: Fill height: Fill flow: Down
-            // One toolbar band whose parts sit over their columns (the widths
-            // follow the columns, see `layout_columns`): search over the
-            // sidebar, the mailbox title over the list, the mailbox path and
-            // message actions over the reader.
-            toolbar := View{width: Fill height: 44 flow: Right align: Align{y: 0.5} spacing: 0
-                search_area := View{width: 220 height: Fill flow: Right spacing: 4 align: Align{y: 0.5} padding: Inset{left: 10 right: 6} show_bg: true draw_bg.color: sidebar_bg
-                    search_shell := RoundedView{width: Fill height: 26 flow: Right spacing: 5 align: Align{y: 0.5} padding: Inset{left: 8 right: 3} draw_bg +: {color: field_bg border_radius: 6}
-                        Glyph{width: 13 height: 13 icon_walk: Walk{width: 13 height: 13} draw_icon.svg: crate_resource("self:resources/icons/search.svg")}
-                        search := BareInput{height: 26 padding: Inset{left: 0 top: 5 right: 0 bottom: 5} empty_text: "Search" draw_text +: {text_style: theme.font_regular{font_size: 10}}}
-                        clear_search := QuietButton{visible: false width: 20 height: 20 padding: 0 text: "×"}
-                    }
-                    // A new message, written in the reader's place.
-                    write_btn := QuietButton{visible: false text: "Write" draw_text +: {color: theme.color_text} draw_icon +: {color: theme.color_focus color_hover: theme.color_focus svg: crate_resource("self:resources/icons/compose.svg")}}
-                }
-                VRule{}
-                list_header := View{width: 330 height: Fill flow: Down align: Align{y: 0.5} spacing: 1 padding: Inset{left: 18 right: 12}
-                    title := Strong{text: "All Mail" max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_bold{font_size: 12}}
-                    counts := Muted{text: "" max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 9}}
-                }
-                header_rule := VRule{}
-                reader_header := View{width: Fill height: Fill flow: Right align: Align{y: 0.5} spacing: 2 padding: Inset{left: 16 right: 10}
-                    mailbox := Muted{text: "" max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 9}}
-                    // While writing: where the draft is kept, and what to do with it.
-                    draft_state := Muted{visible: false text: "" max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 9}}
-                    send_btn := QuietButton{visible: false text: "Send" draw_text +: {color: theme.color_text color_hover: theme.color_text text_style: theme.font_bold{font_size: 9.5}} draw_icon +: {color: theme.color_focus color_hover: theme.color_focus svg: crate_resource("self:resources/icons/outline_sent.svg")} draw_bg +: {color: selection color_hover: mix(theme.color_bg_app, theme.color_focus, 0.38) color_down: mix(theme.color_bg_app, theme.color_focus, 0.5)}}
-                    keep_draft := QuietButton{visible: false text: "Keep in Drafts" draw_icon.svg: crate_resource("self:resources/icons/outline_drafts.svg")}
-                    discard_draft := QuietButton{visible: false text: "Discard" draw_icon.svg: crate_resource("self:resources/icons/outline_trash.svg")}
-                    reply := QuietButton{visible: false text: "Reply" draw_icon.svg: crate_resource("self:resources/icons/outline_reply.svg")}
-                    reply_all := QuietButton{visible: false text: "Reply All" draw_icon.svg: crate_resource("self:resources/icons/reply.svg")}
-                    forward := QuietButton{visible: false text: "Forward" draw_icon.svg: crate_resource("self:resources/icons/forward.svg")}
-                    archive := QuietButton{visible: false text: "Archive" draw_icon.svg: crate_resource("self:resources/icons/outline_archive.svg")}
-                    trash := QuietButton{visible: false text: "Trash" draw_icon.svg: crate_resource("self:resources/icons/outline_trash.svg")}
-                    toggle_read := QuietButton{visible: false text: "Mark Unread"}
-                    toggle_star := QuietButton{visible: false text: "Star" draw_icon.svg: crate_resource("self:resources/icons/vip.svg")}
-                    open_mail := QuietButton{visible: false text: "Open in Mail" draw_icon.svg: crate_resource("self:resources/icons/outline_open.svg")}
-                    // Beside a spreadsheet: put the email or the PDF away again.
-                    inspector_close := QuietButton{visible: false text: "Close"}
-                    View{width: 10 height: 16 align: Align{x: 0.5} VRule{height: 16}}
-                    refresh := QuietButton{text: "" width: 28 padding: Inset{left: 7 right: 7} draw_icon.svg: crate_resource("self:resources/icons/refresh.svg")}
-                    help_button := QuietButton{text: "Tips"}
-                }
-            }
-            Rule{}
-            help := SolidView{visible: false width: Fill height: Fit flow: Down spacing: 3 padding: Inset{left: 16 right: 16 top: 10 bottom: 10} show_bg: true draw_bg.color: field_bg
-                Strong{text: "Search tips"}
-                Muted{text: "Try from:alex, to:sam, subject:invoice, has:attachment, is:unread, is:starred, after:2026-01-01, or an \"exact phrase\". Put - before a word to exclude it. Search applies within the selected mailbox."}
+            account_notice := SolidView{visible: false width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                padding: Inset{left: 16 right: 12 top: 6 bottom: 6} draw_bg.color: notice_bg
+                account_notice_text := Text{}
+                dismiss_notice := QuietButton{text: "Dismiss"}
             }
             // Shown when Google no longer accepts the saved sign-in. The
             // cached mail below stays readable.
@@ -298,43 +270,36 @@ script_mod! {
                 }
             }
             content := View{width: Fill height: Fill flow: Right
-                sidebar := View{width: 220 height: Fill flow: Down show_bg: true draw_bg.color: sidebar_bg
+                sidebar := View{width: 216 height: Fill flow: Down show_bg: true draw_bg.color: sidebar_bg
                     folders := PortalList{scroll_bar: MailScrollBar{} width: Fill height: Fill margin: Inset{left: 6 right: 6 top: 2} Folder := FolderRow{contents +: {glyph +: {draw_icon +: {svg: crate_resource("self:resources/icons/outline_projects.svg")}}}}
                         Inbox := FolderRow{}
+                        AllMail := FolderRow{contents +: {glyph +: {draw_icon +: {svg: crate_resource("self:resources/icons/outline_mail.svg")}}}}
                         Sent := FolderRow{contents +: {glyph +: {draw_icon +: {svg: crate_resource("self:resources/icons/outline_sent.svg")}}}}
                         Drafts := FolderRow{contents +: {glyph +: {draw_icon +: {svg: crate_resource("self:resources/icons/outline_drafts.svg")}}}}
                         Archive := FolderRow{contents +: {glyph +: {draw_icon +: {svg: crate_resource("self:resources/icons/outline_archive.svg")}}}}
                         Trash := FolderRow{contents +: {glyph +: {draw_icon +: {svg: crate_resource("self:resources/icons/outline_trash.svg")}}}}
-                        Spam := FolderRow{contents +: {glyph +: {draw_icon +: {svg: crate_resource("self:resources/icons/junk.svg")}}}}
-                        Starred := FolderRow{contents +: {glyph +: {draw_icon +: {svg: crate_resource("self:resources/icons/vip.svg")}}}}
-                        Unread := FolderRow{contents +: {glyph +: {draw_icon +: {svg: crate_resource("self:resources/icons/flag.svg")}}}}
+                        Spam := FolderRow{contents +: {glyph +: {draw_icon +: {svg: crate_resource("self:resources/icons/outline_junk.svg")}}}}
+                        Starred := FolderRow{contents +: {glyph +: {draw_icon +: {svg: crate_resource("self:resources/icons/outline_star.svg")}}}}
+                        Unread := FolderRow{contents +: {glyph +: {draw_icon +: {svg: crate_resource("self:resources/icons/outline_unread.svg")}}}}
                         Attachment := FolderRow{contents +: {glyph +: {draw_icon +: {svg: crate_resource("self:resources/icons/outline_attachment.svg")}}}}
-                        Sheet := FolderRow{contents +: {glyph +: {draw_icon +: {svg: crate_resource("self:resources/icons/projects.svg")}}}}
+                        Sheet := FolderRow{contents +: {glyph +: {draw_icon +: {svg: crate_resource("self:resources/icons/outline_projects.svg")}}}}
                         SheetNew := FolderRow{contents +: {glyph +: {draw_icon +: {svg: crate_resource("self:resources/icons/compose.svg")}}}}
                         SheetHeading := SheetHeading{}
                         Heading := FolderHeading{}}
                     Rule{}
-                    sidebar_footer := View{width: Fill height: Fit flow: Down padding: Inset{left: 14 right: 12 top: 7 bottom: 8} spacing: 2
-                        View{width: Fill height: Fit flow: Right spacing: 5 align: Align{y: 0.5}
-                            RoundedView{width: 5 height: 5 draw_bg +: {color: theme.color_success border_radius: 2.5}}
-                            account_status := Muted{text: "On this Mac" max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 8.5}}
+                    sidebar_footer := View{width: Fill height: 40 flow: Overlay
+                        View{width: Fill height: Fill flow: Right align: Align{y: 0.5} padding: Inset{left: 14 right: 14} spacing: 8
+                            connection := RoundedView{width: 6 height: 6 draw_bg +: {color: #x31b678 border_radius: 3}}
+                            View{width: Fill height: Fit flow: Down spacing: 1
+                                account_status := Strong{text: "On this Mac" max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_bold{font_size: 10}}
+                                sync_summary := Muted{max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 9}}
+                            }
+                            Glyph{draw_icon.svg: crate_resource("self:resources/icons/outline_settings.svg")}
                         }
-                        status := Muted{text: "Opening mail…" max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 8.5}}
-                        // The buttons' own padding is taken back so their
-                        // text starts on the footer's text edge.
-                        footer_actions := View{visible: false width: Fill height: Fit flow: Right spacing: 2 align: Align{y: 0.5} margin: Inset{left: -7 top: 2}
-                            load_older := QuietButton{visible: false text: "Load all older"}
-                            sign_out := QuietButton{text: "Sign out"}
-                        }
-                        switch_transport := QuietButton{visible: false text: "Switch to SMTP and IMAP"}
-                        // The books of the account, in a window of their own
-                        // where the app has one (see `enable_bookkeeping`).
-                        bookkeeping_row := View{visible: false width: Fill height: Fit flow: Right align: Align{y: 0.5} margin: Inset{left: -7}
-                            open_bookkeeping := QuietButton{text: "Bookkeeping & VAT" draw_text +: {color: theme.color_text} draw_icon +: {color: theme.color_focus color_hover: theme.color_focus svg: crate_resource("self:resources/icons/projects.svg")}}
-                        }
+                        footer_settings := Hit{}
                     }
                 }
-                VRule{}
+                sidebar_rule := VRule{}
                 list_column := View{width: 330 height: Fill flow: Down
                     messages := PortalList{scroll_bar: MailScrollBar{} width: Fill height: Fill
                         Message := MessageRow{}
@@ -408,39 +373,46 @@ script_mod! {
                         Strong{width: Fit text: "No Message Selected" draw_text.text_style: theme.font_bold{font_size: 12}}
                     }
                     reader := ScrollYView{scroll_bars +: {scroll_bar_y: MailScrollBar{}} visible: false width: Fill height: Fill flow: Down
-                        reader_content := View{width: Fill height: Fit flow: Down spacing: 12 padding: Inset{left: 24 right: 24 top: 16 bottom: 32}
-                            View{width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.0}
+                        reader_content := View{width: Fill height: Fit flow: Down spacing: 6 padding: Inset{left: 18 right: 18 top: 8 bottom: 16}
+                            View{width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
                                 avatar := RoundedView{width: 32 height: 32 align: Align{x: 0.5 y: 0.5} draw_bg +: {color: selection border_radius: 16}
                                     initials := Strong{width: Fit draw_text +: {color: theme.color_focus text_style: theme.font_bold{font_size: 11}}}
                                 }
                                 View{width: Fill height: Fit flow: Down spacing: 3
-                                    View{width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.0}
+                                    View{width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
                                         from := Selectable{}
                                         reader_date := Muted{width: Fit max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 9}}
                                     }
-                                    to := Selectable{font_size: 9.5 font_color: secondary}
+                                    View{width: Fill height: Fit flow: Right align: Align{y: 0.5} spacing: 6
+                                        to := Selectable{font_size: 9.75 font_color: secondary}
+                                        mailbox := Muted{width: Fit{max: FitBound.Abs(130)} max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 9}}
+                                    }
                                     // A narrow reader puts the date on its own line (see
                                     // `layout_columns`), leaving the sender the row.
                                     reader_date_below := Muted{visible: false width: Fill max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 9}}
                                 }
                             }
-                            subject := Selectable{font_size: 14}
+                            subject := Selectable{font_size: 16.5}
                             Rule{}
                             rich_tools := View{visible: false width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 6 align: Align{y: 0.5}
-                                paper_toggle := Chip{width: 84 text: "Original" align: Align{x: 0.5 y: 0.5} draw_text +: {color: theme.color_text}}
-                                blocked_pill := RoundedView{visible: false width: Fit height: 24 flow: Right align: Align{y: 0.5} padding: Inset{left: 9 right: 9} draw_bg +: {color: field_bg border_radius: 12}
+                                RoundedView{width: Fit height: 22 flow: Right align: Align{y: 0.5} draw_bg +: {color: field_bg border_radius: 11}
+                                    dark_active := PaperMode{name.text: "Auto Dark"}
+                                    paper_toggle := Chip{width: 76 height: 22 text: "Original" align: Align{x: 0.5 y: 0.5} draw_text +: {color: theme.color_text}}
+                                    original_active := PaperMode{visible: false name.text: "Original"}
+                                }
+                                blocked_pill := RoundedView{visible: false width: Fit height: 22 flow: Right align: Align{y: 0.5} padding: Inset{left: 9 right: 9} draw_bg +: {color: field_bg border_radius: 12}
                                     blocked_text := Muted{width: Fit draw_text.text_style: theme.font_regular{font_size: 9}}
                                 }
                             }
                             // Plain-text mail (and HTML mail cached before it was kept as sent)
                             // in the theme's own colours.
                             plain_body := View{width: Fill height: Fit
-                                body := Html{selectable: true width: Fill height: Fit padding: 0 font_size: 11 font_color: theme.color_text paragraph_margin: Inset{top: 0.3 bottom: 0.5} draw_text.color: theme.color_text
+                                body := Html{text_style_serif: TextFlow.text_style_serif selectable: true width: Fill height: Fit padding: 0 font_size: 11 font_color: theme.color_text paragraph_margin: Inset{top: 0.3 bottom: 0.5} draw_text.color: theme.color_text
                                     a := HtmlLink{color: theme.color_focus hover_color: theme.color_text pressed_color: theme.color_focus}
                                 }
                             }
                             // Measure the HTML at its final width before showing its paper.
-                            html_paper := RoundedView{visible: false show_bg: false width: Fill height: Fit padding: 16 draw_bg +: {border_radius: 8 border_size: 1}
+                            html_paper := RoundedView{visible: false show_bg: false width: Fill height: Fit padding: 10 draw_bg +: {border_radius: 8 border_size: 1}
                                 rich_body := StaticHtmlView{width: Fill height: Fit}
                             }
                             attachments := View{visible: false width: Fill height: Fit flow: Down spacing: 6
@@ -476,7 +448,9 @@ script_mod! {
                         writer_error := RoundedView{visible: false width: Fill height: Fit padding: Inset{left: 10 right: 10 top: 7 bottom: 7} margin: Inset{bottom: 6} draw_bg +: {color: notice_bg border_radius: 6}
                             writer_error_text := Text{}
                         }
-                        WriterLine{WriterName{text: "From"} compose_from := Muted{height: Fit max_lines: 1 text_overflow: Ellipsis}}
+                        WriterLine{WriterName{text: "From"} compose_from := Muted{height: Fit max_lines: 1 text_overflow: Ellipsis}
+                            next_sender := QuietButton{visible: false text: "Change account"}
+                        }
                         Rule{}
                         WriterLine{WriterName{text: "To"} compose_to := WriterField{}}
                         ac_popup_to := AcPopup{}
@@ -547,6 +521,22 @@ script_mod! {
                 }
             }
         }
+        help := View{visible: false width: Fill height: Fill flow: Overlay
+            dismiss_tips := Hit{a11y_name: "Dismiss Search Tips"}
+            tips_card := RoundedView{width: 350 height: Fit margin: Inset{top: 4 left: 216} padding: 12 flow: Down spacing: 6
+                draw_bg +: {color: sidebar_bg border_radius: 12 border_size: 1 border_color: hairline}
+                View{width: Fill height: 22 flow: Right align: Align{y: 0.5}
+                    Strong{text: "Search tips"}
+                    close_tips := QuietButton{width: 22 height: 22 padding: 0 spacing: 0 text: "" a11y_name: "Close Search Tips" draw_icon.svg: crate_resource("self:resources/icons/outline_clear.svg")}
+                }
+                Text{text: "Search the selected mailbox. Combine filters to narrow the results."}
+                Muted{text: "account:alex@example.com   from:alex   to:sam"}
+                Muted{text: "subject:invoice   has:attachment   is:unread"}
+                Muted{text: "is:starred   after:2026-01-01"}
+                Rule{}
+                Text{text: "Use quotes for an exact phrase or put a minus sign before a word to exclude it."}
+            }
+        }
         // Connect Gmail: shown until an account is signed in. The card hangs
         // from a fixed top edge and its messages come last, so a message
         // appearing moves nothing the pointer is on.
@@ -593,7 +583,7 @@ script_mod! {
         sign_out_modal := Modal{
             content +: {
                 RoundedView{width: 330 height: Fit flow: Down padding: 18 spacing: 12 draw_bg +: {color: theme.color_bg_app border_radius: 10}
-                    Strong{text: "Delete local drafts and sign out?"}
+                    confirm_account := Strong{text: "Delete local drafts and sign out?"}
                     Text{text: "Signing out deletes all unsent drafts on this device. These drafts are not backed up in Gmail."}
                     View{width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 6 align: Align{y: 0.5}
                         keep_account := Button{text: "Cancel"}
@@ -784,6 +774,12 @@ pub fn open_account(env: &GmailEnv, account: &SavedAccount, cancel: CancelToken)
     Ok(Some(Arc::new(GmailClient::new(env.api.clone(), Arc::new(manager), cancel))))
 }
 
+enum SignInTarget {
+    Connect,
+    Add,
+    Reconnect(String),
+}
+
 /// Verify the address before saving. Keep the token manager alive across
 /// the identity request, which may itself rotate the refresh token.
 fn sign_in(
@@ -791,7 +787,7 @@ fn sign_in(
     client_id: &str,
     transport: Transport,
     typed_secret: Option<SecretString>,
-    login_hint: Option<&str>,
+    target: SignInTarget,
     cancel: &CancelToken,
     on_url: &mut dyn FnMut(&PendingAuthFlow),
 ) -> Result<SavedAccount, String> {
@@ -806,6 +802,10 @@ fn sign_in(
     if cancel.is_cancelled() {
         return Err("Sign-in cancelled".into());
     }
+    let login_hint = match &target {
+        SignInTarget::Reconnect(email) => Some(email.as_str()),
+        _ => None,
+    };
     let flow = PendingAuthFlow::start(&config, login_hint).map_err(|error| error.to_string())?;
     on_url(&flow);
     let (redirect_uri, verifier) = (flow.redirect_uri.clone(), flow.pkce.verifier.clone());
@@ -821,6 +821,9 @@ fn sign_in(
     let email = contacts::validate_email_addr(&email).ok_or("Google returned an invalid account address.")?;
     if login_hint.is_some_and(|expected| !expected.eq_ignore_ascii_case(&email)) {
         return Err("Google returned a different account. Reconnect with the original account.".into());
+    }
+    if matches!(target, SignInTarget::Add) && env.accounts.load()?.accounts.iter().any(|a| a.email.eq_ignore_ascii_case(&email)) {
+        return Err("This account is already saved. Use Re-authorize in Mail Settings.".into());
     }
     let account = SavedAccount { email, client_id: client_id.to_owned(), transport, ..Default::default() };
     env.accounts.commit_sign_in(&*env.credentials, attempt, account, &probe.current_tokens(), saved.as_ref(), cancel)
@@ -855,25 +858,47 @@ pub fn sign_out(env: &GmailEnv, account: &SavedAccount, cancel: &CancelToken) ->
     Ok(revoked)
 }
 
+struct OpenAccount {
+    email: String,
+    make_primary: bool,
+}
+
 /// What the start of Gmail mode finds, read off the UI thread: the
 /// credential store may ask the person before it answers.
 struct Startup {
+    accounts: AccountsConfig,
     opened: Option<(SavedAccount, Arc<GmailClient>)>,
     prefill: Prefill,
     error: Option<String>,
 }
 
-fn startup(env: &GmailEnv) -> Startup {
+fn startup(env: &GmailEnv, requested: Option<&OpenAccount>, demo: bool) -> Startup {
+    if demo {
+        let dir = env.accounts.mail_dir();
+        let error = if dir.join("accounts.json").is_file() { None } else { crate::inbox_demo::populate(dir).err() };
+        return Startup { accounts: crate::inbox_demo::accounts(), opened: None, prefill: Prefill::default(), error };
+    }
     let (env_id, env_secret) = env_client_credentials();
-    let (accounts, mut error) = match env.accounts.recover(&*env.credentials).and_then(|_| env.accounts.load()) {
+    let (mut accounts, mut error) = match env.accounts.recover(&*env.credentials).and_then(|_| env.accounts.load()) {
         Ok(accounts) => (accounts, None),
         Err(error) => (AccountsConfig::default(), Some(error)),
     };
-    let saved = accounts.active().cloned();
+    let saved = match requested {
+        Some(target) => accounts.accounts.iter().find(|saved| saved.email.eq_ignore_ascii_case(&target.email)),
+        None => accounts.active(),
+    }.cloned();
     let mut opened = None;
     if let Some(account) = &saved {
         match open_account(env, account, CancelToken::new()) {
-            Ok(Some(client)) => opened = Some((account.clone(), client)),
+            Ok(Some(client)) => {
+                if requested.is_some_and(|target| target.make_primary) {
+                    match env.accounts.set_primary(account) {
+                        Ok(config) => accounts = config,
+                        Err(message) => error = Some(message),
+                    }
+                }
+                opened = Some((account.clone(), client));
+            }
             Ok(None) => {}
             Err(message) => error = Some(message),
         }
@@ -886,7 +911,7 @@ fn startup(env: &GmailEnv) -> Startup {
             false
         }
     });
-    Startup { opened, prefill: prefill(env_id.as_deref(), env_secret.is_some(), saved.as_ref(), stored), error }
+    Startup { accounts, opened, prefill: prefill(env_id.as_deref(), env_secret.is_some(), saved.as_ref(), stored), error }
 }
 
 /// Only the opaque one-use loopback link may pass through the WM or
@@ -928,11 +953,6 @@ fn open_in_browser(cx: &mut Cx, url: &str) -> (Browser, bool) {
     }
     (Browser::System, open_with_system(cx, url))
 }
-
-/// The paper HTML mail is drawn on, under the message's own styles: what a mail client shows
-/// for a message that sets no colours or type of its own.
-const PAPER_CSS: &str = "html{background:#ffffff;color:#1a1a1a;font-family:sans-serif;font-size:14px;line-height:1.45}\
-    body{margin:0}a{color:#0b57d0}img{max-width:100%;height:auto}";
 
 const AUTO_DARK: ColorSchemeMode = ColorSchemeMode::AutoDark {
     surface: [0x1b, 0x1f, 0x26], text: [0xe6, 0xed, 0xf3], accent: [0x58, 0xa6, 0xff],
@@ -1111,7 +1131,6 @@ const SHEET_MIN_H: f64 = 424.0;
 const INSPECTOR_W: (f64, f64) = (360.0, 440.0);
 /// The heights the layout counts with: the toolbar with its rule, the
 /// banner, a notice in it, and the skip rules drawer.
-const TOOLBAR_H: f64 = 45.0;
 const BANNER_H: f64 = 93.0;
 const NOTICE_H: f64 = 32.0;
 const DRAWER_H: f64 = 210.0;
@@ -1228,6 +1247,36 @@ pub enum MailboxViewAction {
 pub struct MailboxView {
     #[deref]
     view: View,
+    #[live]
+    reading_sans: TextStyle,
+    #[rust]
+    caption: WidgetRef,
+    #[rust]
+    caption_title: String,
+    #[rust]
+    caption_counts: String,
+    #[rust]
+    sidebar_closed: bool,
+    #[rust]
+    unread_filter: bool,
+    #[rust]
+    syncing: bool,
+    #[rust]
+    settings_open: bool,
+    #[rust]
+    preferences: MailPreferences,
+    #[rust]
+    accounts: AccountsConfig,
+    #[rust]
+    switching: Option<SwitchAccount>,
+    #[rust]
+    disconnecting: Option<SavedAccount>,
+    #[rust]
+    inbox_demo: Option<PathBuf>,
+    #[rust]
+    preference_write: Option<TaskHandle<Result<(), String>>>,
+    #[rust]
+    preference_dirty: bool,
     /// Gmail mode's stores and servers. `None` in Apple Mail mode.
     #[rust]
     gmail: Option<Arc<GmailEnv>>,
@@ -1325,9 +1374,8 @@ pub struct MailboxView {
     /// The text the reader shows for the selected message, for quoting.
     #[rust]
     shown_body: Option<(u64, Arc<String>)>,
-    /// The requested paper, which may still be laying out. None for plain text.
     #[rust]
-    rich_scheme: Option<ColorSchemeMode>,
+    shown_rich: Option<Arc<RichBody>>,
     #[rust]
     worker: Option<MailWorker>,
     /// Finished flag of the last retired worker; a restart waits on it.
@@ -1442,7 +1490,8 @@ impl MailboxView {
     /// send it [`MailboxViewAction::OpenBookkeeping`] when it is asked for.
     pub fn enable_bookkeeping(&mut self, cx: &mut Cx) {
         self.bookkeeping = true;
-        self.view.widget(cx, ids!(bookkeeping_row)).set_visible(cx, true);
+        self.rebuild_folders();
+        self.view.redraw(cx);
     }
     /// Where the open mailbox keeps what the books read: its mail on this
     /// computer, its attachments and the spreadsheets of its AI mailboxes.
@@ -1503,6 +1552,7 @@ impl MailboxView {
             email_subject: String::new(),
             reason: String::new(),
         };
+        self.set_settings(cx, false);
         self.inspect_email(cx, &link, None);
         true
     }
@@ -1541,6 +1591,7 @@ impl MailboxView {
             }
         }
         self.pdf.close();
+        self.finish_preferences();
         self.gmail_client = None;
         if let Some(dir) = self.ai_demo.take() {
             // This run's own scratch folder, by the name `main` gave it.
@@ -1557,6 +1608,11 @@ impl MailboxView {
         self.contact_work.clear();
         self.local = None;
         self.worker = None;
+        if let Some(dir) = self.inbox_demo.take() {
+            if dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with("makepad-mail-inbox-demo-")) {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
     }
     fn is_gmail(&self) -> bool {
         self.apple.is_none()
@@ -1610,7 +1666,10 @@ impl MailboxView {
         self.started = true;
         self.timer = cx.start_interval(0.05);
         let gmail = self.is_gmail();
-        self.view.widget(cx, ids!(footer_actions)).set_visible(cx, gmail);
+        if let Some(dir) = self.preference_dir() {
+            self.preferences = MailPreferences::load(dir);
+        }
+        self.apply_typography(cx);
         self.view.widget(cx, ids!(chrome)).set_visible(cx, !gmail);
         self.reset_mailbox(cx);
         self.open_source(cx);
@@ -1638,13 +1697,19 @@ impl MailboxView {
             self.show_sign_in(cx, error.as_deref());
             return;
         };
-        match cx.task_pool().submit_named(Class::Interactive, "mail-open-account", move || startup(&env)) {
+        let requested = self.switching.as_ref().map(|switch| OpenAccount {
+            email: switch.email.clone(),
+            make_primary: matches!(switch.after, AfterSwitch::SetPrimary),
+        });
+        let demo = self.inbox_demo.is_some();
+        match cx.task_pool().submit_named(Class::Interactive, "mail-open-account", move || startup(&env, requested.as_ref(), demo)) {
             Ok(task) => self.opening = Some(task),
             Err(error) => self.show_sign_in(cx, Some(&error.to_string())),
         }
     }
     fn install_worker(&mut self, cx: &mut Cx, spawn: impl FnOnce(&mut Cx) -> Result<MailWorker, String>) {
-        self.reset_list = true;
+        // Reading another account keeps the merged list and scroll position.
+        self.reset_list = self.switching.is_none();
         self.rebuild_folders();
         match spawn(cx) {
             Ok(worker) => {
@@ -1672,13 +1737,11 @@ impl MailboxView {
         self.filter = filter.into();
         self.filter_title = title.into();
         self.rebuild_folders();
-        self.view.text_input(cx, ids!(search)).set_text(cx, "");
-        self.view.widget(cx, ids!(clear_search)).set_visible(cx, false);
-        self.view.label(cx, ids!(title)).set_text(cx, title);
-        self.view.label(cx, ids!(counts)).set_text(cx, "");
+        self.unread_filter = false;
+        self.caption_title = title.into();
+        self.caption_counts.clear();
         self.view.label(cx, ids!(mailbox)).set_text(cx, "");
         self.view.widget(cx, ids!(auth_banner)).set_visible(cx, false);
-        self.view.widget(cx, ids!(write_btn)).set_visible(cx, false);
         // No draft is open and none is listed until an account's store is.
         self.active_draft = None;
         self.draft_dirty = false;
@@ -1694,8 +1757,9 @@ impl MailboxView {
         self.close_smart(cx);
     }
     fn show_sign_in(&mut self, cx: &mut Cx, error: Option<&str>) {
-        self.view.widget(cx, ids!(switch_transport)).set_visible(cx, false);
+        self.set_settings(cx, false);
         self.screen = Screen::SignIn;
+        self.caption.set_visible(cx, false);
         self.account = None;
         self.view.widget(cx, ids!(chrome)).set_visible(cx, false);
         self.view.widget(cx, ids!(sign_in)).set_visible(cx, true);
@@ -1713,7 +1777,7 @@ impl MailboxView {
         self.view.widget(cx, ids!(sign_in)).set_visible(cx, false);
         self.view.widget(cx, ids!(chrome)).set_visible(cx, true);
         self.view.widget(cx, ids!(auth_banner)).set_visible(cx, false);
-        self.view.label(cx, ids!(account_status)).set_text(cx, &account.email);
+        self.account = Some(account.clone());
         let transport = account.transport;
         self.transport = transport;
         self.gmail_client = Some(client.clone());
@@ -1723,14 +1787,9 @@ impl MailboxView {
             Ok(worker) => self.install_scanner(cx, worker, env.accounts.attachment_cache_dir_for(&account.email), env.accounts.mailboxes_dir()),
             Err(error) => log!("mail: the AI mailboxes could not be opened ({error})"),
         }
-        self.account = Some(account);
-        self.view.widget(cx, ids!(switch_transport)).set_visible(cx, true);
-        let switch = self.view.button(cx, ids!(switch_transport));
-        switch.set_text(cx, match transport {
-            Transport::GmailRest => "Switch to SMTP and IMAP",
-            Transport::GmailSmtpImap => "Switch to Gmail API",
-        });
+        self.include_saved_caches(&env.accounts, &account.email);
         self.install_worker(cx, |cx| MailWorker::spawn_gmail(cx, client, &env.accounts, transport));
+        self.finish_switch(cx);
         if let Some(context) = self.bookkeeping_context() {
             cx.widget_action(self.widget_uid(), MailboxViewAction::MailboxReopened(context));
         }
@@ -1747,7 +1806,6 @@ impl MailboxView {
         self.view.button(cx, ids!(sign_in_google)).set_enabled(cx, !waiting);
         let choice = self.view.button(cx, ids!(transport_choice));
         choice.set_enabled(cx, !waiting);
-        self.view.button(cx, ids!(switch_transport)).set_enabled(cx, !waiting);
         match self.transport {
             Transport::GmailRest => {
                 choice.set_text(cx, "Gmail API (REST)");
@@ -1777,6 +1835,10 @@ impl MailboxView {
     /// Start a sign-in: from the form, or (`reconnect`) for the account
     /// whose session expired, with the client it was set up with.
     fn begin_sign_in(&mut self, cx: &mut Cx, reconnect: bool) {
+        self.authorize(cx, self.account.clone().filter(|_| reconnect), false);
+    }
+
+    fn authorize(&mut self, cx: &mut Cx, saved: Option<SavedAccount>, adding: bool) {
         if self.auth.is_some() {
             return;
         }
@@ -1793,8 +1855,9 @@ impl MailboxView {
             return;
         }
         let transport = self.transport;
-        let (client_id, secret, hint) = match self.account.clone().filter(|_| reconnect) {
-            Some(account) => (account.client_id, None, Some(account.email)),
+        let (client_id, secret, target) = match saved {
+            Some(account) if adding => (account.client_id, None, SignInTarget::Add),
+            Some(account) => (account.client_id, None, SignInTarget::Reconnect(account.email)),
             None => {
                 // Checked before a socket is bound or a browser opened.
                 let client_id = match validate_client_id(&self.view.text_input(cx, ids!(oauth_client_id)).text()) {
@@ -1806,7 +1869,7 @@ impl MailboxView {
                 };
                 let field = self.view.text_input(cx, ids!(oauth_client_secret));
                 let secret = SecretString::new(field.text().trim().to_owned());
-                (client_id, Some(secret), None)
+                (client_id, Some(secret), SignInTarget::Connect)
             }
         };
         let cancel = CancelToken::new();
@@ -1816,7 +1879,7 @@ impl MailboxView {
             ThreadOptions { name: Some("mail-sign-in".into()), ..Default::default() },
             move || {
                 let url_tx = tx.clone();
-                let result = sign_in(&env, &client_id, transport, secret, hint.as_deref(), &thread_cancel, &mut |flow| {
+                let result = sign_in(&env, &client_id, transport, secret, target, &thread_cancel, &mut |flow| {
                     let event = AuthEvent::Url {
                         link: flow.launch_url.clone(), authorize: flow.authorize_url.clone(), launched: flow.launched.clone(),
                     };
@@ -1865,9 +1928,22 @@ impl MailboxView {
             match result {
                 Ok(startup) => {
                     self.prefill = startup.prefill;
-                    match startup.opened {
-                        Some((account, client)) => self.show_mailbox(cx, account, client),
-                        None => self.show_sign_in(cx, startup.error.as_deref()),
+                    self.accounts = startup.accounts;
+                    if self.inbox_demo.is_some() && startup.error.is_none() {
+                        self.open_demo(cx);
+                    } else if startup.opened.is_none() && self.switching.take().is_some() {
+                        self.show_notice(cx, startup.error.as_deref().unwrap_or("Re-authorize this account in Mail Settings."));
+                        self.open_source(cx);
+                    } else {
+                        match startup.opened {
+                            Some((account, client)) => {
+                                self.show_mailbox(cx, account, client);
+                                if let Some(message) = startup.error {
+                                    self.show_notice(cx, &message);
+                                }
+                            }
+                            None => self.show_sign_in(cx, startup.error.as_deref()),
+                        }
                     }
                 }
                 Err(_) => self.show_sign_in(cx, Some("The saved account could not be opened.")),
@@ -1923,7 +1999,7 @@ impl MailboxView {
                     match result {
                         Ok(account) => {
                             log!("mail: Gmail account connected");
-                            if self.account.as_ref().is_some_and(|old| !old.email.eq_ignore_ascii_case(&account.email)) {
+                            if self.account.as_ref().is_some_and(|old| old.transport != account.transport || !old.email.eq_ignore_ascii_case(&account.email)) {
                                 self.sync_form(cx);
                                 if !self.close_writer(cx, false) {
                                     return;
@@ -1952,7 +2028,7 @@ impl MailboxView {
             Some(None) => {
                 self.retired = None;
                 self.smart.retired = None;
-                let (Some(env), Some(account)) = (self.gmail.clone(), self.account.clone()) else { return };
+                let (Some(env), Some(account)) = (self.gmail.clone(), self.disconnecting.clone()) else { return };
                 // The sign-out's own thread waits for the scanner's end: its store and
                 // its attachments are deleted only once it has let go of them.
                 let scanner = self.leaving_scanner.take();
@@ -1979,7 +2055,16 @@ impl MailboxView {
                         Ok(Err(error)) => Some(format!("Sign-out could not complete. {error}")),
                         Err(_) => Some("The sign-out did not finish.".to_owned()),
                     };
-                    self.show_sign_in(cx, error.as_deref());
+                    if let Some(target) = self.disconnecting.take() {
+                        self.accounts.remove(&target.email);
+                    }
+                    if self.accounts.accounts.is_empty() {
+                        self.show_sign_in(cx, error.as_deref());
+                    } else {
+                        self.account = None;
+                        if let Some(message) = error { self.show_notice(cx, &message); }
+                        self.open_source(cx);
+                    }
                 }
             },
         }
@@ -1997,10 +2082,17 @@ impl MailboxView {
         if !self.flush_draft(cx) {
             return;
         }
-        if !confirmed && !matches!(self.local.as_mut().map(LocalComposeStore::draft_count), Some(Ok(0))) {
+        if self.disconnecting.is_none() {
+            self.disconnecting = self.account.clone();
+        }
+        if !confirmed && (self.disconnecting != self.account || !matches!(self.local.as_mut().map(LocalComposeStore::draft_count), Some(Ok(0)))) {
+            if let Some(target) = &self.disconnecting {
+                self.view.label(cx, ids!(confirm_account)).set_text(cx, &format!("Sign out of {} and delete its local drafts?", target.email));
+            }
             self.view.modal(cx, ids!(sign_out_modal)).open(cx);
             return;
         }
+        self.set_settings(cx, false);
         // Said first: the account's caches and attachments are deleted a few
         // ticks from here, once the worker and the scanner have let go.
         self.gmail_client = None;
@@ -2021,7 +2113,6 @@ impl MailboxView {
         self.local = None;
         self.draft_rows.clear();
         self.drafts_changed(cx);
-        self.view.widget(cx, ids!(write_btn)).set_visible(cx, false);
         self.retire_worker(cx);
         // The scanner is told to end now: it saves the edits it was sent and
         // drops its mail request. The sign-out's thread waits for its end.
@@ -2034,6 +2125,10 @@ impl MailboxView {
         self.signing_out = Some(None);
         self.status = "Signing out…".into();
         self.show_status(cx);
+    }
+    fn show_notice(&mut self, cx: &mut Cx, message: &str) {
+        self.view.label(cx, ids!(account_notice_text)).set_text(cx, message);
+        self.view.widget(cx, ids!(account_notice)).set_visible(cx, true);
     }
     fn show_error(&mut self, cx: &mut Cx, error: &str) {
         log!("mail: displaying source access error");
@@ -2054,23 +2149,26 @@ impl MailboxView {
             // A response to an earlier stop must not end a newer load.
             self.loading_older = None;
         }
-        let button = self.view.button(cx, ids!(load_older));
-        button.set_text(cx, if self.loading_older.is_some() { "Stop loading" } else { "Load all older" });
-        button.set_visible(cx, available);
+        self.refresh_settings(cx);
         self.view.redraw(cx);
     }
-    /// The footer line: sync progress, a count once that is settled, or
-    /// the last thing worth saying (a notice, a refused change).
     fn show_status(&mut self, cx: &mut Cx) {
-        let gmail = self.is_gmail();
-        let text = if self.status.starts_with("Indexing") || self.status.starts_with("Opening search") {
-            if gmail { "Syncing with Gmail…".to_owned() } else { self.status.clone() }
-        } else if self.status.is_empty() || self.status.contains(" indexed · ") {
-            format!("{} messages{}", grouped(self.page.indexed), if gmail { "" } else { " indexed" })
+        let summary = if self.status.is_empty() || self.status.contains(" indexed · ") {
+            if self.inbox_demo.is_some() { "Offline sample" }
+            else if self.is_gmail() { "Gmail · synced" } else { "Local cache · indexed" }
+        } else if self.status.starts_with("Indexing") || self.status.starts_with("Opening search") {
+            if self.is_gmail() { "Syncing with Gmail…" } else { "Indexing mail…" }
         } else {
-            self.status.clone()
+            &self.status
         };
-        self.view.label(cx, ids!(status)).set_text(cx, &text);
+        self.view.label(cx, ids!(sync_summary)).set_text(cx, summary);
+        self.view.label(cx, ids!(account_status)).set_text(cx, &self.account_summary());
+        if let Some(mut dot) = self.view.view(cx, ids!(connection)).borrow_mut() {
+            let color = if self.needs_reauth || self.syncing { [0.98, 0.66, 0.16, 1.0] } else { [0.19, 0.73, 0.46, 1.0] };
+            dot.draw_bg.set_dyn_instance(cx, live_id!(color), &color);
+        }
+        self.refresh_settings(cx);
+        self.update_actions(cx);
     }
     fn queue_search(&mut self) {
         self.generation += 1;
@@ -2080,7 +2178,7 @@ impl MailboxView {
         self.pending.retain(|r| !matches!(r, Request::Search { .. }));
         self.pending.push_back(Request::Search {
             generation: self.generation,
-            text: format!("{} {}", self.filter, self.query).trim().to_owned(),
+            text: format!("{} {}{}", self.filter, self.query, if self.unread_filter { " is:unread" } else { "" }).trim().to_owned(),
             // Every match: the list holds the whole result and draws only the
             // rows on screen. The page shares the index's summaries, so this
             // costs a pointer per message, not a copy.
@@ -2106,6 +2204,9 @@ impl MailboxView {
     }
     /// One answer of the worker.
     fn on_reply(&mut self, cx: &mut Cx, reply: Reply) {
+        if matches!(&reply, Reply::Status(_) | Reply::ScanDone(_) | Reply::AuthRequired(_) | Reply::Error(_)) {
+            self.syncing = matches!(&reply, Reply::Status(_));
+        }
         match reply {
             Reply::Status(status) | Reply::ScanDone(status) if !self.needs_reauth => {
                 self.status = status;
@@ -2116,12 +2217,19 @@ impl MailboxView {
                 self.drop_send(cx, "The mailbox stopped while sending.");
                 self.show_error(cx, &error);
             }
+            Reply::FoundMessage(row) if self.rhs == RhsMode::Empty => self.select(cx, row),
             Reply::QueryError { generation, message } if generation == self.generation => {
-                self.view.label(cx, ids!(counts)).set_text(cx, &message);
+                self.caption_counts = message;
+                self.update_actions(cx);
             }
             Reply::Results { generation, page } if generation == self.generation => {
-                let mut folder_change = !Arc::ptr_eq(&self.mailbox_catalog, &page.mailboxes);
+                let mut folder_change = !Arc::ptr_eq(&self.mailbox_catalog, &page.mailboxes) || self.page.inbox_unread != page.inbox_unread;
                 self.page = page;
+                if self.inbox_demo.is_some() && self.selected.is_none() && self.rhs == RhsMode::Empty && self.center == CenterMode::MessageList {
+                    if let Some(row) = self.page.hits.first().cloned().filter(|row| self.owns(row)) {
+                        self.select(cx, row);
+                    }
+                }
                 if self.filter.is_empty() && self.query.is_empty() && self.all_mail_total != Some(self.page.total) {
                     self.all_mail_total = Some(self.page.total);
                     folder_change = true;
@@ -2149,7 +2257,7 @@ impl MailboxView {
                 self.shown_body = Some((id, text));
                 self.view.redraw(cx);
             }
-            Reply::RichBody { id, rich } if self.selected == Some(id) => self.show_rich_body(cx, &rich),
+            Reply::RichBody { id, rich } if self.selected == Some(id) => self.show_rich_body(cx, rich),
             Reply::Attachment { id, index, path } if self.selected == Some(id) => {
                 let saved = format!("Saved as {}", path.display());
                 if self.pdf_wanted.take() == Some((id, index)) {
@@ -2171,7 +2279,7 @@ impl MailboxView {
                 // The list shows the change now; the next results
                 // confirm it. The page is this view's own copy.
                 let page = Arc::make_mut(&mut self.page);
-                if let Some(hit) = page.hits.iter_mut().find(|hit| hit.id == row.id) {
+                if let Some(hit) = page.hits.iter_mut().find(|hit| hit.id == row.id && hit.account == row.account) {
                     *hit = row.clone();
                 }
                 if self.selected == Some(row.id) {
@@ -2213,54 +2321,15 @@ impl MailboxView {
             if self.page.total == 1 { "message" } else { "messages" },
             if self.query.is_empty() { "" } else { " found" }
         );
-        self.view.label(cx, ids!(counts)).set_text(cx, &counts);
-        let title = if self.query.is_empty() { self.filter_title.as_str() } else { "Search Results" };
-        self.view.label(cx, ids!(title)).set_text(cx, title);
+        self.caption_counts = format!("{counts} · {} unread", grouped(self.page.unread));
+        self.caption_title = if !self.query.is_empty() { "Search Results".into() }
+            else if self.selected_folder == "inbox" && self.accounts.accounts.len() > 1 { "All Inboxes".into() }
+            else { self.filter_title.clone() };
+        self.update_actions(cx);
         self.view.label(cx, ids!(list_empty_title)).set_text(cx, "No messages found");
         self.view.label(cx, ids!(list_empty_hint)).set_text(cx, "Try a different search or choose another mailbox.");
         self.view.widget(cx, ids!(list_empty)).set_visible(cx, self.page.hits.is_empty());
         self.view.widget(cx, ids!(messages)).set_visible(cx, !self.page.hits.is_empty());
-    }
-    /// Which message actions show, and what the two toggles would do.
-    fn update_actions(&mut self, cx: &mut Cx) {
-        let gmail = self.is_gmail();
-        let narrow = self.columns.2;
-        // The reader's actions make way for the writer's. The email of a
-        // spreadsheet row is read only: it is not a row of the mail index.
-        let message = self.selected_message.clone().filter(|_| self.rhs == RhsMode::Reader && self.smart.inspected.is_none());
-        let shown = message.is_some();
-        for path in [ids!(reply_all), ids!(forward), ids!(archive), ids!(trash), ids!(toggle_read), ids!(toggle_star)] {
-            self.view.widget(cx, path).set_visible(cx, gmail && shown);
-        }
-        self.view.widget(cx, ids!(reply)).set_visible(cx, shown);
-        let in_mail = !gmail && message.as_ref().is_some_and(|message| !message.message_id.is_empty());
-        self.view.widget(cx, ids!(open_mail)).set_visible(cx, in_mail);
-        // A narrow reader keeps the icons and drops their words.
-        let word = |text: &'static str| if narrow { "" } else { text };
-        let (unread, starred) = message.map_or((false, false), |message| (message.unread, message.starred));
-        self.view.button(cx, ids!(reply)).set_text(cx, word("Reply"));
-        // Reply All shares Reply's arrow, so it keeps a word.
-        self.view.button(cx, ids!(reply_all)).set_text(cx, if narrow { "All" } else { "Reply All" });
-        self.view.button(cx, ids!(forward)).set_text(cx, word("Forward"));
-        // The writer's actions keep Send in words; Discard asks in words too.
-        self.view.button(cx, ids!(keep_draft)).set_text(cx, word("Keep in Drafts"));
-        let discard = match (self.discard_armed, narrow) {
-            (true, false) => "Confirm Discard",
-            (true, true) => "Confirm",
-            (false, _) => word("Discard"),
-        };
-        self.view.button(cx, ids!(discard_draft)).set_text(cx, discard);
-        self.view.button(cx, ids!(archive)).set_text(cx, word("Archive"));
-        self.view.button(cx, ids!(trash)).set_text(cx, word("Trash"));
-        self.view.button(cx, ids!(open_mail)).set_text(cx, word("Open in Mail"));
-        self.view.button(cx, ids!(toggle_star)).set_text(cx, word(if starred { "Unstar" } else { "Star" }));
-        let read = match (unread, narrow) {
-            (true, false) => "Mark Read",
-            (false, false) => "Mark Unread",
-            (true, true) => "Read",
-            (false, true) => "Unread",
-        };
-        self.view.button(cx, ids!(toggle_read)).set_text(cx, read);
     }
     /// The reader's header, attachments and actions for `message`. The
     /// body is left alone: `select` asks for it.
@@ -2307,21 +2376,22 @@ impl MailboxView {
         self.update_actions(cx);
     }
     /// The text view keeps the sanitized text for quoting. Only the HTML is drawn.
-    fn show_rich_body(&mut self, cx: &mut Cx, rich: &RichBody) {
+    fn show_rich_body(&mut self, cx: &mut Cx, rich: Arc<RichBody>) {
         let mut inline = InlineResources::new();
         for part in &rich.inline_parts {
             inline.insert_cid(&part.content_id, part.bytes.as_slice());
         }
-        let color_scheme = *self.rich_scheme.get_or_insert(AUTO_DARK);
+        let color_scheme = self.paper_scheme();
         let policy = StaticHtmlPolicy { color_scheme, ..StaticHtmlPolicy::strict() };
-        self.view.widget(cx, ids!(rich_body)).as_static_html_view().set_document(cx, &rich.html, PAPER_CSS, &inline, &policy);
+        self.view.widget(cx, ids!(rich_body)).as_static_html_view().set_document(cx, &rich.html, &self.preferences.base_css(), &inline, &policy);
+        self.shown_rich = Some(rich);
         self.view.widget(cx, ids!(plain_body)).set_visible(cx, false);
         self.view.widget(cx, ids!(html_paper)).set_visible(cx, true);
         self.update_paper(cx);
     }
     /// The theme's text view again: no paper, no link bar, no notice of blocked content.
     fn clear_rich_body(&mut self, cx: &mut Cx) {
-        if self.rich_scheme.take().is_some() {
+        if self.shown_rich.take().is_some() {
             self.view.widget(cx, ids!(rich_body)).as_static_html_view().clear(cx);
             self.update_paper(cx);
         }
@@ -2352,6 +2422,9 @@ impl MailboxView {
             };
             self.view.label(cx, ids!(blocked_text)).set_text(cx, &text);
         }
+        let original = matches!(mode, Some(ColorSchemeMode::Original));
+        self.view.widget(cx, ids!(dark_active)).set_visible(cx, !original);
+        self.view.widget(cx, ids!(original_active)).set_visible(cx, original);
         let toggle = self.view.button(cx, ids!(paper_toggle));
         if let Some(mut paper) = self.view.view(cx, ids!(html_paper)).borrow_mut() {
             paper.show_bg = mode.is_some();
@@ -2405,6 +2478,12 @@ impl MailboxView {
         }
     }
     fn select(&mut self, cx: &mut Cx, message: Arc<MessageSummary>) {
+        if !self.owns(&message) {
+            if let Some(email) = message.account.as_deref() {
+                self.switch_account(cx, SwitchAccount { email: email.into(), after: AfterSwitch::Read(message) });
+            }
+            return;
+        }
         self.selected = Some(message.id);
         let parts: [&[LiveId]; 4] = [ids!(subject), ids!(from), ids!(to), ids!(reader.body)];
         for path in parts {
@@ -2426,7 +2505,7 @@ impl MailboxView {
         self.pending.retain(|r| !matches!(r, Request::Read(_)));
         self.pending.push_back(Request::Read(message.id));
         // Opening a message reads it, here and at Gmail.
-        if self.is_gmail() && message.unread && !self.needs_reauth {
+        if self.is_gmail() && message.unread && !self.needs_reauth && self.inbox_demo.is_none() {
             self.pending.push_back(Request::Modify { id: message.id, op: MailMutation::SetUnread(false) });
         }
         self.view.redraw(cx);
@@ -2475,7 +2554,7 @@ impl MailboxView {
                 self.status = format!("Drafts cannot be kept on this computer. {error}");
             }
         }
-        self.view.widget(cx, ids!(write_btn)).set_visible(cx, self.local.is_some());
+        self.update_actions(cx);
         self.reload_drafts(cx);
     }
     /// Read the list of drafts from the store.
@@ -2500,8 +2579,9 @@ impl MailboxView {
             let (shown, all) = (self.draft_shown.len(), self.draft_rows.len());
             let noun = if all == 1 { "draft" } else { "drafts" };
             let counts = if query.is_empty() { format!("{} {noun}", grouped(all)) } else { format!("{} of {} {noun}", grouped(shown), grouped(all)) };
-            self.view.label(cx, ids!(title)).set_text(cx, LOCAL_DRAFTS_TITLE);
-            self.view.label(cx, ids!(counts)).set_text(cx, &counts);
+            self.caption_title = LOCAL_DRAFTS_TITLE.into();
+            self.caption_counts = counts;
+            self.update_actions(cx);
             let (title, hint) = if all == 0 {
                 ("No drafts", "Messages you write are kept here, on this computer only.")
             } else {
@@ -2546,17 +2626,12 @@ impl MailboxView {
         }
         self.view.widget(cx, ids!(pdf_pane)).set_visible(cx, pdf);
         let sheet = self.center == CenterMode::VirtualSheet;
-        self.view.widget(cx, ids!(inspector_close)).set_visible(cx, sheet && !writer && self.rhs != RhsMode::Empty);
         self.view.widget(cx, ids!(reader_placeholder)).set_visible(cx, self.rhs == RhsMode::Empty);
         self.view.widget(cx, ids!(reader)).set_visible(cx, self.rhs == RhsMode::Reader);
         if self.rhs != RhsMode::Reader {
             self.view.widget(cx, ids!(link_bar)).set_visible(cx, false);
         }
         self.view.widget(cx, ids!(writer)).set_visible(cx, writer);
-        self.view.widget(cx, ids!(mailbox)).set_visible(cx, !writer);
-        for path in [ids!(draft_state), ids!(send_btn), ids!(keep_draft), ids!(discard_draft)] {
-            self.view.widget(cx, path).set_visible(cx, writer);
-        }
         self.update_actions(cx);
         // Beside a spreadsheet the column comes and goes with what it shows.
         if sheet {
@@ -2566,24 +2641,14 @@ impl MailboxView {
     }
     /// Where the draft is kept and whether it is saved, in the toolbar.
     fn show_draft_state(&mut self, cx: &mut Cx) {
-        // A narrow column keeps the promise and drops the words before it.
-        let narrow = self.columns.2;
-        let state = match (self.sending_active(), self.draft_dirty, narrow) {
-            (true, ..) => "Sending…",
-            (false, true, false) => "Local draft · Saving…",
-            (false, true, true) => "Saving…",
-            (false, false, false) => "Local draft · Saved",
-            (false, false, true) => "Saved",
-        };
-        self.view.label(cx, ids!(draft_state)).set_text(cx, &format!("{state} · {NEVER_SYNCED}"));
+        self.update_actions(cx);
         // A draft on its way out is not changed under the send.
         let locked = self.sending_active() || self.delivery_locked;
         for path in [ids!(compose_to), ids!(compose_cc), ids!(compose_subject), ids!(compose_body)] {
             self.view.text_input(cx, path).set_is_read_only(cx, locked);
         }
-        self.view.button(cx, ids!(send_btn)).set_enabled(cx, self.sending.is_none() && self.checking_sent.is_none());
+        self.view.widget(cx, ids!(next_sender)).set_visible(cx, self.accounts.accounts.len() > 1 && !locked);
         self.view.widget(cx, ids!(compose_ai_bar)).set_visible(cx, !self.delivery_locked);
-        self.view.button(cx, ids!(discard_draft)).set_enabled(cx, !self.sending_active());
         self.view.redraw(cx);
     }
     fn show_writer_error(&mut self, cx: &mut Cx, error: Option<&str>) {
@@ -2850,7 +2915,7 @@ impl MailboxView {
     /// accepted the message.
     fn send_draft(&mut self, cx: &mut Cx) {
         // One message at a time: Send stays off until Gmail answers.
-        if self.sending.is_some() || self.checking_sent.is_some() || self.auth.is_some() {
+        if self.sending.is_some() || self.checking_sent.is_some() || self.auth.is_some() || self.inbox_demo.is_some() {
             return;
         }
         self.sync_form(cx);
@@ -3340,13 +3405,15 @@ impl MailboxView {
     /// and in its place where they would not.
     fn layout_columns(&mut self, cx: &mut Cx) {
         let (width, height) = if self.window.0 > 0.0 { self.window } else { START_WINDOW };
-        let sidebar = (width * 0.16).clamp(170.0, 230.0).round();
-        let avail = width - sidebar - 1.0;
+        let sidebar = if self.sidebar_closed { 0.0 } else { (width * 0.2).clamp(170.0, 216.0).round() };
+        let avail = width - sidebar - if self.sidebar_closed { 0.0 } else { 1.0 };
         let sheet_mode = self.center == CenterMode::VirtualSheet;
         let mut frame = Frame { sheet_mode, card: ((width - 40.0).clamp(320.0, 600.0), (height - 40.0).clamp(280.0, 660.0)), ..Default::default() };
         let list = if !sheet_mode {
-            let list = (width * 0.25).clamp(240.0, 350.0).round();
-            frame.reader = width - sidebar - list - 2.0;
+            // With the sidebar folded, the caption shares this column with
+            // the two window controls. Leave room for the mailbox name.
+            let list = (width * 0.25).clamp(240.0, 350.0).round() + if self.sidebar_closed { 88.0 } else { 0.0 };
+            frame.reader = avail - list - 1.0;
             list
         } else if self.rhs == RhsMode::Empty {
             frame.sheet_column = true;
@@ -3360,7 +3427,7 @@ impl MailboxView {
             0.0
         };
         if frame.sheet_column {
-            let above = TOOLBAR_H + BANNER_H + if self.smart_notice().is_empty() { 0.0 } else { NOTICE_H } + if self.help_open { 64.0 } else { 0.0 } + if self.needs_reauth { 40.0 } else { 0.0 };
+            let above = BANNER_H + if self.smart_notice().is_empty() { 0.0 } else { NOTICE_H } + if self.needs_reauth { 40.0 } else { 0.0 };
             frame.drawer = self.smart.rules_open.then_some(height - above - DRAWER_H >= SHEET_MIN_H);
             frame.grid = frame.drawer != Some(false);
         }
@@ -3374,16 +3441,19 @@ impl MailboxView {
             return;
         }
         self.columns = (sidebar, list, narrow);
+        if let Some(mut tips) = self.view.view(cx, ids!(tips_card)).borrow_mut() {
+            tips.walk.margin.left = (sidebar + list - 350.0).clamp(6.0, (width - 356.0).max(6.0));
+        }
         self.frame = Some(frame);
-        for (path, w) in [(ids!(search_area), sidebar), (ids!(sidebar), sidebar), (ids!(list_header), list), (ids!(list_column), list)] {
+        for (path, w) in [(ids!(sidebar), sidebar), (ids!(list_column), list)] {
             if let Some(mut view) = self.view.view(cx, path).borrow_mut() {
                 view.walk.width = Size::Fixed(w);
             }
         }
         let reader_shown = !sheet_mode || frame.reader > 0.0;
         for (path, visible) in [
-            (ids!(list_header), !sheet_mode || frame.sheet_column),
-            (ids!(header_rule), !sheet_mode || frame.sheet_column),
+            (ids!(sidebar), !self.sidebar_closed),
+            (ids!(sidebar_rule), !self.sidebar_closed),
             (ids!(list_column), !sheet_mode),
             (ids!(virtual_sheet_column), frame.sheet_column),
             (ids!(rhs_rule), !sheet_mode || (frame.sheet_column && reader_shown)),
@@ -3408,9 +3478,6 @@ impl MailboxView {
         }
         self.view.widget(cx, ids!(reader_date)).set_visible(cx, !narrow);
         self.view.widget(cx, ids!(reader_date_below)).set_visible(cx, narrow);
-        // A narrow sidebar keeps the search box its room.
-        self.view.button(cx, ids!(write_btn)).set_text(cx, if sidebar >= 200.0 { "Write" } else { "" });
-        self.update_actions(cx);
         self.show_draft_state(cx);
         // A PDF shown to the pane's width follows it.
         self.show_pdf(cx);
@@ -3425,26 +3492,42 @@ impl MailboxView {
                 .sum()
         };
         let gmail = self.is_gmail();
-        let mut rows = vec![FolderItem::heading("Favorites")];
+        let mut rows = vec![FolderItem::heading("MAILBOXES")];
         if gmail {
             // Gmail's own places, in its order; the drafts are the ones
             // kept on this computer. Trash and Spam show only under their
             // own names, as at Gmail.
             for (key, name, filter, template) in [
-                ("inbox", "Inbox", "kind:inbox", live_id!(Inbox)),
+                ("inbox", if self.accounts.accounts.len() > 1 { "All Inboxes" } else { "Inbox" }, "kind:inbox", live_id!(Inbox)),
                 ("starred", "Starred", "is:starred", live_id!(Starred)),
                 ("sent", "Sent", "kind:sent", live_id!(Sent)),
-                (LOCAL_DRAFTS_KEY, LOCAL_DRAFTS_TITLE, "", live_id!(Drafts)),
-                ("all", "All Mail", "-kind:trash -kind:spam", live_id!(Archive)),
+                (LOCAL_DRAFTS_KEY, "Drafts", "", live_id!(Drafts)),
+                ("archive", "Archive", "-kind:inbox -kind:trash -kind:spam -kind:sent -kind:draft", live_id!(Archive)),
                 ("spam", "Spam", "kind:spam", live_id!(Spam)),
                 ("trash", "Trash", "kind:trash", live_id!(Trash)),
             ] {
-                let count = if key == LOCAL_DRAFTS_KEY { self.draft_rows.len() } else { kind_count(key) };
-                rows.push(FolderItem::smart(key, name, filter, template, count));
+                let count = match key {
+                    LOCAL_DRAFTS_KEY => self.draft_rows.len(),
+                    "inbox" => self.page.inbox_unread,
+                    "archive" => 0,
+                    _ => kind_count(key),
+                };
+                let multi = key == "inbox" && self.accounts.accounts.len() > 1;
+                let mut row = FolderItem::smart(key, name, filter, template, count);
+                row.expandable = multi;
+                rows.push(row);
+                if multi && !self.collapsed.contains(key) {
+                    for account in &self.accounts.accounts {
+                        let key = format!("account:{}", account.email);
+                        let mut row = FolderItem::smart(&key, &account.email, &format!("kind:inbox {key}"), live_id!(Folder), 0);
+                        row.depth = 1;
+                        rows.push(row);
+                    }
+                }
             }
-            rows.push(FolderItem::heading("Smart Mailboxes"));
             rows.push(FolderItem::smart("unread", "Unread", "is:unread -kind:trash -kind:spam", live_id!(Unread), 0));
             rows.push(FolderItem::smart("attachments", "Attachments", "has:attachment", live_id!(Attachment), 0));
+            rows.push(FolderItem::smart("all", "All Mail", "-kind:trash -kind:spam", live_id!(AllMail), 0));
         } else {
             rows.push(FolderItem::smart("", "All Mail", "", live_id!(Inbox), self.all_mail_total.unwrap_or(self.page.indexed)));
             for (key, name, filter, template) in [
@@ -3454,22 +3537,11 @@ impl MailboxView {
             ] {
                 rows.push(FolderItem::smart(key, name, filter, template, kind_count(key)));
             }
-            rows.push(FolderItem::heading("Smart Mailboxes"));
             rows.push(FolderItem::smart("attachments", "Attachments", "has:attachment", live_id!(Attachment), 0));
-        }
-        // The AI virtual mailboxes, where an account's scanner is open.
-        if self.smart.worker.is_some() {
-            rows.push(FolderItem { template: live_id!(SheetHeading), ..FolderItem::heading(SMART_HEADING) });
-            for mailbox in &self.smart.mailboxes {
-                rows.push(FolderItem::smart(&key_of(&mailbox.config.id), &mailbox.config.name, "", live_id!(Sheet), mailbox.progress.extracted_rows as usize));
-            }
-            if self.smart.mailboxes.is_empty() {
-                rows.push(FolderItem::smart(SMART_NEW_KEY, "New AI Mailbox…", "", live_id!(SheetNew), 0));
-            }
         }
         let parents: BTreeSet<&[String]> =
             self.mailbox_catalog.iter().filter(|m| m.path.len() > 1).map(|m| &m.path[..m.path.len() - 1]).collect();
-        let mut heading = Some(FolderItem::heading(if gmail { "Labels" } else { "On My Mac" }));
+        let mut heading = Some(FolderItem::heading(if gmail { "LABELS" } else { "ON MY MAC" }));
         for mailbox in self.mailbox_catalog.iter() {
             let path = &mailbox.path;
             // Gmail's own places are the favorites above.
@@ -3507,9 +3579,47 @@ impl MailboxView {
         if !gmail {
             rows.extend(heading.take());
         }
+        // The AI virtual mailboxes, where an account's scanner is open.
+        if self.smart.worker.is_some() {
+            rows.push(FolderItem { template: live_id!(SheetHeading), ..FolderItem::heading(SMART_HEADING) });
+            for mailbox in &self.smart.mailboxes {
+                rows.push(FolderItem::smart(&key_of(&mailbox.config.id), &mailbox.config.name, "", live_id!(Sheet), mailbox.progress.extracted_rows as usize));
+            }
+            if self.smart.mailboxes.is_empty() {
+                rows.push(FolderItem::smart(SMART_NEW_KEY, "New AI Mailbox…", "", live_id!(SheetNew), 0));
+            }
+        }
+        if self.bookkeeping {
+            rows.push(FolderItem::heading("TOOLS"));
+            rows.push(FolderItem::smart("tool:books", "Bookkeeping & VAT", "", live_id!(Folder), 0));
+        }
         self.folder_rows = rows;
     }
+    fn toggle_older(&mut self, cx: &mut Cx) {
+        if self.older_available {
+            self.pending.retain(|r| !matches!(r, Request::LoadAllOlder(_) | Request::StopLoadOlder));
+            if let Some(cancel) = self.loading_older.take() {
+                cancel.cancel();
+                self.pending.push_front(Request::StopLoadOlder);
+                self.status = "Loading paused".into();
+            } else {
+                let cancel = CancelToken::new();
+                self.pending.push_front(Request::LoadAllOlder(cancel.clone()));
+                self.loading_older = Some(cancel);
+                self.status = "Loading older messages…".into();
+            }
+            self.set_older(cx, true);
+            self.show_status(cx);
+        }
+    }
     fn actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        if self.view.button(cx, ids!(dismiss_notice)).clicked(actions) {
+            self.view.widget(cx, ids!(account_notice)).set_visible(cx, false);
+        }
+        if self.help_open && (self.view.button(cx, ids!(dismiss_tips)).clicked(actions) || self.view.button(cx, ids!(close_tips)).clicked(actions)) {
+            self.caption_action(cx, MailCaptionAction::ToggleTips);
+            return;
+        }
         for action in actions {
             if let Some(action) = action.as_widget_action() {
                 if let HtmlLinkAction::Clicked { url, .. } = action.cast() {
@@ -3525,9 +3635,7 @@ impl MailboxView {
             self.update_paper(cx);
         }
         if self.view.button(cx, ids!(paper_toggle)).clicked(actions) && rich.color_scheme().is_some() {
-            let mode = if self.rich_scheme == Some(ColorSchemeMode::Original) { AUTO_DARK } else { ColorSchemeMode::Original };
-            self.rich_scheme = Some(mode);
-            rich.set_color_scheme(cx, mode);
+            self.settings_action(cx, MailSettingsAction::AutoDark(!self.preferences.auto_dark));
         }
         if let Some(url) = rich.link_clicked(actions) {
             self.follow_link(cx, &url);
@@ -3540,15 +3648,6 @@ impl MailboxView {
                 Transport::GmailSmtpImap => Transport::GmailRest,
             };
             self.show_auth_state(cx, None);
-        }
-        if self.auth.is_none() && self.view.button(cx, ids!(switch_transport)).clicked(actions) {
-            if let Some(account) = &self.account {
-                self.transport = match account.transport {
-                    Transport::GmailRest => Transport::GmailSmtpImap,
-                    Transport::GmailSmtpImap => Transport::GmailRest,
-                };
-                self.begin_sign_in(cx, true);
-            }
         }
         // Connect Gmail, and the reconnect banner.
         if self.view.button(cx, ids!(sign_in_google)).clicked(actions)
@@ -3585,52 +3684,23 @@ impl MailboxView {
         let confirm = self.view.modal(cx, ids!(sign_out_modal));
         if self.view.button(cx, ids!(keep_account)).clicked(actions) || confirm.dismissed(actions) {
             confirm.close(cx);
+            self.disconnecting = None;
         } else if confirm.is_open() && self.view.button(cx, ids!(delete_and_sign_out)).clicked(actions) {
             confirm.close(cx);
             self.begin_sign_out(cx, true);
-        } else if self.view.button(cx, ids!(sign_out)).clicked(actions) {
-            self.begin_sign_out(cx, false);
         }
-        if self.view.button(cx, ids!(open_bookkeeping)).clicked(actions) {
-            if let Some(context) = self.bookkeeping_context() {
-                cx.widget_action(self.widget_uid(), MailboxViewAction::OpenBookkeeping(context));
-            }
+        if self.switching.is_some() || self.opening.is_some() || self.restart.is_some() || self.signing_out.is_some() {
+            return;
         }
-        if self.older_available && self.view.button(cx, ids!(load_older)).clicked(actions) {
-            self.pending.retain(|r| !matches!(r, Request::LoadAllOlder(_) | Request::StopLoadOlder));
-            if let Some(cancel) = self.loading_older.take() {
-                cancel.cancel();
-                self.pending.push_front(Request::StopLoadOlder);
-                self.status = "Loading paused".into();
-            } else {
-                let cancel = CancelToken::new();
-                self.pending.push_front(Request::LoadAllOlder(cancel.clone()));
-                self.loading_older = Some(cancel);
-                self.status = "Loading older messages…".into();
-            }
-            self.set_older(cx, true);
-            self.show_status(cx);
+        if self.view.button(cx, ids!(footer_settings)).clicked(actions) {
+            self.set_settings(cx, true);
         }
+        let settings = self.view.widget(cx, ids!(mail_settings));
+        for action in actions.filter_widget_actions_cast::<MailSettingsAction>(settings.widget_uid()) {
+            self.settings_action(cx, action);
+        }
+        if self.settings_open { return; }
         self.writer_actions(cx, actions);
-        let cleared = self.view.button(cx, ids!(clear_search)).clicked(actions);
-        if cleared {
-            self.view.text_input(cx, ids!(search)).set_text(cx, "");
-        }
-        if let Some(text) = self.view.text_input(cx, ids!(search)).changed(actions).or(cleared.then(String::new)) {
-            self.query = text;
-            self.view.widget(cx, ids!(clear_search)).set_visible(cx, !self.query.is_empty());
-            self.reset_list = true;
-            // The drafts are searched here, in memory; mail by the worker.
-            if self.drafts_selected() {
-                self.drafts_changed(cx);
-            } else {
-                self.queue_search();
-            }
-        }
-        if self.view.button(cx, ids!(help_button)).clicked(actions) {
-            self.help_open = !self.help_open;
-            self.view.widget(cx, ids!(help)).set_visible(cx, self.help_open);
-        }
         for (index, item) in self.view.portal_list(cx, ids!(folders)).items_with_actions(actions) {
             let Some(row) = self.folder_rows.get(index).cloned() else {
                 continue;
@@ -3651,7 +3721,9 @@ impl MailboxView {
                 break;
             }
             if item.button(cx, ids!(hit)).clicked(actions) {
-                if row.key == SMART_NEW_KEY {
+                if row.key == "tool:books" {
+                    self.open_books(cx);
+                } else if row.key == SMART_NEW_KEY {
                     self.open_form(cx, None);
                 } else if let Some(id) = row.key.strip_prefix(SMART_KEY_PREFIX) {
                     self.select_smart(cx, id);
@@ -3662,32 +3734,6 @@ impl MailboxView {
             }
         }
         self.smart_actions(cx, actions);
-        if let Some(message) = self.selected_message.clone() {
-            if self.view.button(cx, ids!(open_mail)).clicked(actions) {
-                cx.open_url(&format!("message:{}", uri_component(&message.message_id)), OpenUrlInPlace::Yes);
-            }
-            for (path, kind) in [(ids!(reply), DraftKind::Reply), (ids!(reply_all), DraftKind::ReplyAll), (ids!(forward), DraftKind::Forward)] {
-                if self.view.button(cx, path).clicked(actions) {
-                    self.answer_selected(cx, kind);
-                }
-            }
-            if self.view.button(cx, ids!(archive)).clicked(actions) {
-                self.modify_selected(MailMutation::Archive);
-            }
-            if self.view.button(cx, ids!(trash)).clicked(actions) {
-                self.modify_selected(MailMutation::Trash);
-            }
-            if self.view.button(cx, ids!(toggle_read)).clicked(actions) {
-                self.modify_selected(MailMutation::SetUnread(!message.unread));
-            }
-            if self.view.button(cx, ids!(toggle_star)).clicked(actions) {
-                self.modify_selected(MailMutation::SetStarred(!message.starred));
-            }
-        }
-        if self.view.button(cx, ids!(refresh)).clicked(actions) {
-            self.pending.retain(|r| !matches!(r, Request::Refresh));
-            self.pending.push_back(Request::Refresh);
-        }
         if let Some(id) = self.selected {
             for (i, row) in attachment_rows().iter().enumerate() {
                 if !self.view.button(cx, row).clicked(actions) {
@@ -3731,8 +3777,8 @@ impl MailboxView {
     /// What happens in the writer: its fields, its suggestions, its
     /// toolbar and the assistant's bar.
     fn writer_actions(&mut self, cx: &mut Cx, actions: &Actions) {
-        if self.view.button(cx, ids!(write_btn)).clicked(actions) {
-            self.write_new(cx);
+        if self.view.button(cx, ids!(next_sender)).clicked(actions) {
+            self.cycle_sender(cx);
         }
         // A press on a suggestion comes before the fields' focus changes,
         // so it is never lost to the blur it may cause.
@@ -3780,15 +3826,6 @@ impl MailboxView {
             }
             self.touch_draft(cx);
         }
-        if self.view.button(cx, ids!(send_btn)).clicked(actions) {
-            self.send_draft(cx);
-        }
-        if self.view.button(cx, ids!(keep_draft)).clicked(actions) {
-            self.keep_draft(cx);
-        }
-        if self.view.button(cx, ids!(discard_draft)).clicked(actions) {
-            self.discard_draft(cx);
-        }
         // The assistant.
         if self.view.button(cx, ids!(ai_toggle)).clicked(actions) {
             self.ai_open = !self.ai_open;
@@ -3835,6 +3872,7 @@ impl MailboxView {
     }
     /// Everything that arrives from other threads: taken without waiting.
     fn poll(&mut self, cx: &mut Cx) {
+        self.poll_preferences(cx);
         self.poll_restart(cx);
         self.poll_gmail(cx);
         self.drain(cx);
@@ -3973,9 +4011,10 @@ impl MailboxView {
         self.view.widget(cx, ids!(smart_notice)).set_visible(cx, !notice.is_empty());
         self.view.label(cx, ids!(smart_notice)).set_text(cx, &notice);
         // The toolbar names the mailbox where it named the list.
-        self.view.label(cx, ids!(title)).set_text(cx, &config.name);
+        self.caption_title.clone_from(&config.name);
         let rows = progress.extracted_rows;
-        self.view.label(cx, ids!(counts)).set_text(cx, &format!("AI virtual mailbox · {} {}", grouped(rows as usize), if rows == 1 { "row" } else { "rows" }));
+        self.caption_counts = format!("AI virtual mailbox · {} {}", grouped(rows as usize), if rows == 1 { "row" } else { "rows" });
+        self.update_actions(cx);
         if self.smart.loaded && self.smart.read_only != Some(scanning) {
             self.smart.read_only = Some(scanning);
             self.sheets(cx).set_read_only(cx, scanning);
@@ -4186,6 +4225,7 @@ impl MailboxView {
             _ => String::new(),
         };
         self.view.label(cx, ids!(mailbox)).set_text(cx, &place);
+        self.update_actions(cx);
     }
     /// Read the email of a spreadsheet row in the right-hand column.
     /// `want_pdf` names an attachment to show in its place once it is here.
@@ -4251,7 +4291,8 @@ impl MailboxView {
                 let avail = self.columns.0.max(1.0);
                 let width = if self.window.0 > 0.0 { self.window.0 } else { START_WINDOW.0 };
                 if width - avail - 1.0 >= SHEET_MIN_W + 1.0 + INSPECTOR_W.0 {
-                    self.inspect_email(cx, &link, None);
+                    self.set_settings(cx, false);
+        self.inspect_email(cx, &link, None);
                 }
             }
             RowClick::Email(link) => self.inspect_email(cx, &link, None),
@@ -4335,7 +4376,8 @@ impl MailboxView {
     /// Back to Email: the message the PDF came with, in the reader.
     fn pdf_back(&mut self, cx: &mut Cx) {
         if let Some(link) = self.smart.inspected.as_ref().map(|open| open.link.clone()) {
-            self.inspect_email(cx, &link, None);
+            self.set_settings(cx, false);
+        self.inspect_email(cx, &link, None);
         } else {
             self.rhs = if self.selected_message.is_some() { RhsMode::Reader } else { RhsMode::Empty };
             self.show_rhs(cx);
@@ -4570,9 +4612,6 @@ impl MailboxView {
                 cx.copy_to_clipboard(&path.to_string_lossy());
             }
         }
-        if clicked(self, cx, ids!(inspector_close)) {
-            self.close_inspector(cx);
-        }
         // The attachments of a row's email come from the scanner's own cache.
         if let Some(msg_key) = self.smart.inspected.as_ref().map(|open| open.link.msg_key.clone()) {
             for (index, row) in attachment_rows().iter().enumerate() {
@@ -4727,20 +4766,48 @@ impl Widget for MailboxView {
         self.poll(cx);
         self.apply_focus(cx);
         if let Event::KeyDown(key) = event {
-            if key.key_code == KeyCode::KeyF && (key.modifiers.logo || key.modifiers.control) && self.screen == Screen::Mailbox {
-                if let Some(mut input) = self.view.text_input(cx, ids!(search)).borrow_mut() {
-                    input.take_key_focus(cx);
-                    input.select_all(cx);
+            let primary = key.modifiers.is_edit_primary();
+            if self.screen == Screen::Mailbox && self.auth.is_none() && !self.view.modal(cx, ids!(sign_out_modal)).is_open()
+                && !self.view.modal(cx, ids!(smart_modal)).is_open() && !self.view.modal(cx, ids!(ai_lan_modal)).is_open()
+            {
+                if key.key_code == KeyCode::Escape && self.help_open {
+                    self.caption_action(cx, MailCaptionAction::ToggleTips);
+                    return;
+                }
+                if key.key_code == KeyCode::Escape && self.settings_open {
+                    self.set_settings(cx, false);
+                    return;
+                }
+                if primary && !key.modifiers.alt {
+                    let scale = self.preferences.text_scale;
+                    let next = match key.key_code {
+                        KeyCode::Equals | KeyCode::NumpadAdd => Some(scale.larger()),
+                        KeyCode::Minus | KeyCode::NumpadSubtract => Some(scale.smaller()),
+                        KeyCode::Key0 => Some(TextScale::Default),
+                        _ => None,
+                    };
+                    if let Some(next) = next {
+                        self.settings_action(cx, MailSettingsAction::TextScale(next));
+                        return;
+                    }
+                }
+                if !self.settings_open && ((key.key_code == KeyCode::KeyF && primary)
+                    || (key.key_code == KeyCode::Slash && !cx.text_input_has_focus() && !key.modifiers.shift && !primary))
+                {
+                    if let Some(mut bar) = self.caption.borrow_mut::<MailCaptionBar>() {
+                        bar.focus_search(cx);
+                    }
+                    return;
                 }
             }
             // A new message, with the platform's own command key: Control+N
             // moves the caret in a text field on a Mac.
-            if key.key_code == KeyCode::KeyN && key.modifiers.is_edit_primary() && !key.modifiers.shift && !key.modifiers.alt && self.can_write() {
+            if !self.settings_open && key.key_code == KeyCode::KeyN && key.modifiers.is_edit_primary() && !key.modifiers.shift && !key.modifiers.alt && self.can_write() {
                 self.write_new(cx);
                 return;
             }
             // The suggestions take their keys before the field under them does.
-            if self.writer_key(cx, key.key_code, &key.modifiers) {
+            if !self.settings_open && self.writer_key(cx, key.key_code, &key.modifiers) {
                 return;
             }
         }
@@ -4801,17 +4868,32 @@ impl Widget for MailboxView {
                         let item = list.item(cx, index, row.template);
                         // A narrow sidebar keeps the heading and its button apart.
                         let (roomy, wide) = (self.columns.0 >= 190.0, self.columns.0 >= 216.0);
-                        let name = if row.template == live_id!(SheetHeading) && !wide { "AI Mailboxes (.xlsx)" } else { row.name.as_str() };
+                        let name = if row.template == live_id!(SheetHeading) {
+                            if wide { "AI MAILBOXES" } else { "AI MAIL" }
+                        } else { row.name.as_str() };
                         item.label(cx, ids!(name)).set_text(cx, name);
                         if row.template == live_id!(SheetHeading) {
                             item.button(cx, ids!(smart_new)).set_text(cx, if roomy { "+ New" } else { "+" });
                         }
                         if !row.heading {
                             let count = if row.count == 0 { String::new() } else { grouped(row.count) };
-                            item.label(cx, ids!(count)).set_text(cx, &count);
+                            let badge = row.key == "inbox" && self.is_gmail();
+                            item.label(cx, ids!(count)).set_text(cx, if badge { "" } else { &count });
+                            item.widget(cx, ids!(unread_badge)).set_visible(cx, badge && row.count > 0);
+                            if badge { item.label(cx, ids!(unread_number)).set_text(cx, &count); }
+                            let color = row.key.strip_prefix("account:").and_then(|email| self.accounts.accounts.iter().position(|a| a.email == email))
+                                .or_else(|| (self.is_gmail() && row.filter.starts_with("folder:")).then_some(index));
+                            item.widget(cx, ids!(glyph)).set_visible(cx, color.is_none());
+                            item.widget(cx, ids!(color_slot)).set_visible(cx, color.is_some());
+                            if let Some(index) = color { tint_dot(cx, &item, ids!(swatch), index); }
                             item.widget(cx, ids!(selected_bg)).set_visible(cx, row.key == self.selected_folder);
                             if let Some(mut view) = item.view(cx, ids!(contents)).borrow_mut() {
                                 view.layout.padding.left = 6.0 + row.depth as f64 * 14.0;
+                            }
+                            let sub_inbox = row.key.starts_with("account:");
+                            item.widget(cx, ids!(disclosure)).set_visible(cx, !sub_inbox);
+                            if let Some(mut name) = item.label(cx, ids!(name)).borrow_mut() {
+                                name.draw_text.text_style.font_size = if sub_inbox { 9.5 } else { 11.0 };
                             }
                             let collapsed = self.collapsed.contains(&row.key);
                             item.widget(cx, ids!(toggle_closed)).set_visible(cx, row.expandable && collapsed);
@@ -4829,6 +4911,7 @@ impl Widget for MailboxView {
                             continue;
                         };
                         let item = list.item(cx, index, live_id!(Draft));
+                        style_row(cx, &item, self.preferences.text_scale, true);
                         let (no_recipient, no_subject) = (row.to_raw.trim().is_empty(), row.subject_display == "(No subject)");
                         item.label(cx, ids!(recipient)).set_text(cx, &row.recipient_display);
                         item.widget(cx, ids!(recipient)).set_visible(cx, !no_recipient);
@@ -4862,11 +4945,28 @@ impl Widget for MailboxView {
                         (true, false) => live_id!(MessageRead),
                     };
                     let item = list.item(cx, index, template);
+                    style_row(cx, &item, self.preferences.text_scale, false);
+                    let multi = self.accounts.accounts.len() > 1;
+                    item.widget(cx, ids!(account_dot)).set_visible(cx, multi);
+                    let tag = multi && self.selected_folder == "inbox" && self.columns.1 >= 320.0;
+                    item.widget(cx, ids!(account_tag)).set_visible(cx, tag);
+                    if multi {
+                        if let Some(email) = message.account.as_deref() {
+                            if let Some(i) = self.accounts.accounts.iter().position(|a| a.email.eq_ignore_ascii_case(email)) {
+                                tint_dot(cx, &item, ids!(account_dot), i);
+                            }
+                            if tag {
+                                let name = email.split('@').next().unwrap_or(email);
+                                let account = if self.preferences.text_scale.ui_scale() > 1.0 { name.into() } else { format!("Inbox · {name}") };
+                                item.label(cx, ids!(account_tag)).set_text(cx, &account);
+                            }
+                        }
+                    }
                     item.label(cx, ids!(sender)).set_text(cx, &display_sender(&message.from));
                     item.label(cx, ids!(subject)).set_text(cx, &message.subject);
                     item.label(cx, ids!(preview)).set_text(cx, &message.preview);
                     item.label(cx, ids!(date)).set_text(cx, &list_date(message.date, now));
-                    item.widget(cx, ids!(sel)).set_visible(cx, self.selected == Some(message.id));
+                    item.widget(cx, ids!(sel)).set_visible(cx, self.selected == Some(message.id) && self.owns(message));
                     item.widget(cx, ids!(dot)).set_visible(cx, message.unread);
                     item.widget(cx, ids!(star)).set_visible(cx, message.starred);
                     item.widget(cx, ids!(clip)).set_visible(cx, message.has_attachment || !message.attachments.is_empty());
@@ -4875,6 +4975,32 @@ impl Widget for MailboxView {
             }
         }
         DrawStep::done()
+    }
+}
+
+fn tint_dot(cx: &mut Cx, item: &WidgetRef, path: &[LiveId], index: usize) {
+    if let Some(mut dot) = item.view(cx, path).borrow_mut() {
+        let c = account_color(index);
+        dot.draw_bg.set_dyn_instance(cx, live_id!(color), &[c.x, c.y, c.z, c.w]);
+    }
+}
+
+fn style_row(cx: &mut Cx, item: &WidgetRef, scale: TextScale, draft: bool) {
+    let factor = scale.ui_scale();
+    if let Some(mut row) = item.borrow_mut::<View>() {
+        row.walk.height = Size::Fixed((73.0 * f64::from(factor)).ceil() + 14.0);
+    }
+    for (path, size) in [
+        (if draft { ids!(recipient) } else { ids!(sender) }, 12.5),
+        (ids!(subject), 11.5),
+        (if draft { ids!(snippet) } else { ids!(preview) }, 11.0),
+        (ids!(date), 10.0),
+        (if draft { ids!(kind) } else { ids!(account_tag) }, 10.0),
+    ] {
+        if let Some(mut label) = item.label(cx, path).borrow_mut() {
+            label.draw_text.text_style.font_size = size * factor;
+            label.draw_text.text_style.line_spacing = 1.0;
+        }
     }
 }
 
@@ -5070,7 +5196,7 @@ mod tests {
     fn root_with(env: GmailEnv, dark: Option<bool>) -> (Cx, WidgetRef) {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.init_cx_os();
-        let root = cx.with_vm(|vm| {
+        let (root, caption) = cx.with_vm(|vm| {
             if let Some(dark) = dark {
                 desktop_style::install(vm, desktop_style::StyleSheet::load(desktop_style::DesktopStyle::Macos.sheet(dark)));
             }
@@ -5078,12 +5204,15 @@ mod tests {
             crate::script_mod(vm);
             let value = script_eval!(vm, {use mod.widgets.* MailboxView{}});
             let root = WidgetRef::script_from_value(vm, value);
+            let value = script_eval!(vm, {use mod.widgets.* MailCaptionBar{}});
+            let caption = WidgetRef::script_from_value(vm, value);
             let errors = vm.take_errors();
             assert!(errors.is_empty(), "dark {dark:?}: {errors:?}");
-            root
+            (root, caption)
         });
         {
             let mut view = root.borrow_mut::<MailboxView>().unwrap();
+            view.attach_caption(&mut cx, caption);
             view.configure_gmail_with(env);
             view.start(&mut cx);
             // The account lookup runs on the pool; the view takes its answer.
@@ -5097,10 +5226,30 @@ mod tests {
         (cx, root)
     }
 
+    fn control(view: &MailboxView, cx: &Cx, id: &[LiveId]) -> WidgetRef {
+        // Both the OAuth sheet and the window have a title.
+        if id == ids!(title) { return view.caption.widget(cx, id); }
+        let local = view.view.widget(cx, id);
+        if local.is_empty() { view.caption.widget(cx, id) } else { local }
+    }
+
+    fn dispatch(view: &mut MailboxView, cx: &mut Cx, actions: &Actions) {
+        let typed = cx.capture_actions(|cx| {
+            view.caption.borrow_mut::<MailCaptionBar>().unwrap().actions(cx, actions);
+            view.view.widget(cx, ids!(mail_settings)).borrow_mut::<MailSettingsView>().unwrap().actions(cx, actions);
+        });
+        for action in typed.filter_widget_actions_cast::<MailCaptionAction>(view.caption.widget_uid()) {
+            view.caption_action(cx, action);
+        }
+        view.actions(cx, &typed);
+        view.actions(cx, actions);
+    }
+
     fn click(view: &mut MailboxView, cx: &mut Cx, id: &[LiveId]) {
-        let button = view.view.button(cx, id);
+        let button = control(view, cx, id);
+        assert!(!button.is_empty(), "missing {id:?}");
         let actions = cx.capture_actions(|cx| cx.widget_action(button.widget_uid(), ButtonAction::Clicked(KeyModifiers::default())));
-        view.actions(cx, &actions);
+        dispatch(view, cx, &actions);
     }
 
     /// A message as the worker observed it, for the contact index.
@@ -5118,16 +5267,17 @@ mod tests {
         view.local = Some(store);
         view.view.widget(cx, ids!(sign_in)).set_visible(cx, false);
         view.view.widget(cx, ids!(chrome)).set_visible(cx, true);
-        view.view.widget(cx, ids!(write_btn)).set_visible(cx, true);
+        view.accounts.upsert_active(view.account.clone().unwrap());
+        view.update_actions(cx);
         view.reload_drafts(cx);
     }
 
     /// Type `text` into a field: what it holds, then the change it reports.
     fn type_into(view: &mut MailboxView, cx: &mut Cx, id: &[LiveId], text: &str) {
-        let input = view.view.text_input(cx, id);
+        let input = control(view, cx, id).as_text_input();
         input.set_text(cx, text);
         let actions = cx.capture_actions(|cx| cx.widget_action(input.widget_uid(), TextInputAction::Changed(text.to_owned())));
-        view.actions(cx, &actions);
+        dispatch(view, cx, &actions);
     }
 
     /// Give a field the keyboard, as a press on it does.
@@ -5213,11 +5363,11 @@ mod tests {
     const NARROW: Vec2d = Vec2d { x: 900.0, y: 640.0 };
 
     fn text(view: &mut MailboxView, cx: &mut Cx, id: &[LiveId]) -> String {
-        view.view.widget(cx, id).text()
+        control(view, cx, id).text()
     }
 
     fn shown(view: &mut MailboxView, cx: &mut Cx, id: &[LiveId]) -> bool {
-        view.view.widget(cx, id).visible()
+        control(view, cx, id).visible()
     }
 
     fn enabled(view: &mut MailboxView, cx: &mut Cx, id: &[LiveId]) -> bool {
@@ -5284,6 +5434,47 @@ mod tests {
     }
 
     #[test]
+    fn unified_reader_switches_cache_and_preserves_preferences_and_sender_text() {
+        use crate::preferences::ReadingFont;
+        let dir = TempDir::new("unified-reader");
+        let (mut cx, root) = root(&dir, Some(true));
+        let mut view = root.borrow_mut::<MailboxView>().unwrap();
+        let demo = dir.path().join("sample");
+        view.configure_inbox_demo(demo.clone());
+        view.reset_mailbox(&mut cx);
+        view.open_source(&mut cx);
+        pump(&mut view, &mut cx, "both caches", |v| v.page.total == 16 && v.shown_rich.is_some());
+        assert_eq!((view.page.inbox_unread, view.page.active_indexed), (5, 8));
+        let id = view.selected;
+        view.caption_action(&mut cx, MailCaptionAction::FilterUnread);
+        view.caption_action(&mut cx, MailCaptionAction::Search("account:personal@example.test".into()));
+        pump(&mut view, &mut cx, "account filter", |v| v.page.total == 2);
+        let row = view.page.hits[0].clone();
+        assert_eq!(Some(row.id), id);
+        assert!(!view.owns(&row));
+        MailboxView::select(&mut view, &mut cx, row);
+        assert_eq!(view.page.hits.len(), 2);
+        pump(&mut view, &mut cx, "other reader", |v| v.shown_body.as_ref().is_some_and(|(_, text)| text.contains("flower stall")));
+        assert_eq!(view.account_email(), "personal@example.test");
+        assert_eq!(view.accounts.active().unwrap().email, "work@example.test");
+        view.settings_action(&mut cx, MailSettingsAction::TextScale(TextScale::Large));
+        view.settings_action(&mut cx, MailSettingsAction::ReadingFont(ReadingFont::Serif));
+        view.settings_action(&mut cx, MailSettingsAction::BlockRemoteImages(false));
+        assert_eq!(view.view.html(&cx, ids!(reader.body)).borrow().unwrap().text_flow.font_size, 15.0);
+        view.caption_action(&mut cx, MailCaptionAction::Compose);
+        let original = writer_id(&view);
+        view.view.text_input(&cx, ids!(compose_subject)).set_text(&mut cx, "Market");
+        view.cycle_sender(&mut cx);
+        pump(&mut view, &mut cx, "sender change", |v| v.active_draft.is_some() && v.switching.is_none());
+        assert_eq!(view.account_email(), "work@example.test");
+        assert_ne!(writer_id(&view), original);
+        assert_eq!(view.active_draft.as_ref().unwrap().subject, "Market");
+        let prefs = view.preferences;
+        view.shutdown(&mut cx);
+        assert_eq!(MailPreferences::load(&demo), prefs);
+    }
+
+    #[test]
     fn reconnect_requires_the_original_identity_before_saving() {
         use std::{io::Write, net::{SocketAddrV4, TcpStream}};
         let dir = TempDir::new("identity");
@@ -5294,17 +5485,22 @@ mod tests {
         });
         let (env, _) = env(&dir, Some(&server.url));
         let mut browser = None;
-        let result = sign_in(&env, "fixture.apps.googleusercontent.com", Transport::GmailSmtpImap,
-            Some(SecretString::new("sample-secret".into())), Some("expected@example.test"), &CancelToken::new(), &mut |flow| {
+        let mut attempt = |target| sign_in(&env, "fixture.apps.googleusercontent.com", Transport::GmailSmtpImap,
+            Some(SecretString::new("sample-secret".into())), target, &CancelToken::new(), &mut |flow| {
                 let address: SocketAddrV4 = flow.redirect_uri.trim_start_matches("http://").trim_end_matches("/callback").parse().unwrap();
                 assert!(address.ip().is_loopback() && address.port() != 0);
                 let mut stream = TcpStream::connect(address).unwrap();
                 write!(stream, "GET /callback?code=example&state={} HTTP/1.1\r\nHost: {address}\r\n\r\n", flow.pkce.state.as_str()).unwrap();
                 browser = Some(stream);
             });
+        let result = attempt(SignInTarget::Reconnect("expected@example.test".into()));
         assert!(result.unwrap_err().contains("different account"));
         assert_eq!(server.requests().len(), 2);
         assert!(!dir.path().join("accounts.json").exists());
+        let connected = attempt(SignInTarget::Connect).unwrap();
+        assert!(attempt(SignInTarget::Add).unwrap_err().contains("already saved"));
+        assert_eq!(env.accounts.load().unwrap().accounts, vec![connected.clone()]);
+        assert!(env.accounts.load_tokens(&*env.credentials, &connected).unwrap().is_some());
     }
 
     #[test]
@@ -5392,7 +5588,7 @@ mod tests {
         let account = std::thread::scope(|scope| {
             let _stop = StopOnExit(cancel.clone());
             let job = scope.spawn(|| sign_in(&env, "fixture.apps.googleusercontent.com", Transport::GmailSmtpImap,
-                Some(SecretString::new("client-value".into())), Some("sample@example.test"), &cancel, &mut |flow| {
+                Some(SecretString::new("client-value".into())), SignInTarget::Reconnect("sample@example.test".into()), &cancel, &mut |flow| {
                     let request = browser_request(&flow.launch_url).to_json();
                     let callback = format!("{}?code=a%2Bb%26c&state={}", flow.redirect_uri, flow.pkce.state.as_str());
                     tx.send((request, flow.authorize_url.clone(), callback)).unwrap();
@@ -5433,7 +5629,7 @@ mod tests {
         assert_eq!(requests[0].field("client_secret").as_deref(), Some("client-value"));
         assert_eq!(server.count("GET", "/v1/userinfo"), 2);
         assert!(requests.iter().all(|req| matches!(req.path(), "/token" | "/v1/userinfo")));
-        let restored = startup(&env).opened.unwrap();
+        let restored = startup(&env, None, false).opened.unwrap();
         assert_eq!(restored.0, account);
         assert_eq!(restored.0.transport, Transport::GmailSmtpImap);
         assert_eq!(restored.1.tokens().current_tokens().refresh_token.as_str(), "rotated");
@@ -5618,6 +5814,9 @@ mod tests {
         let (mut cx, root) = root(&dir, Some(false));
         let mut view = root.borrow_mut::<MailboxView>().unwrap();
         writing(&mut view, &mut cx, &[]);
+        click(&mut view, &mut cx, ids!(footer_settings));
+        assert!(view.settings_open && !shown(&mut view, &mut cx, ids!(chrome)));
+        view.view.widget(&cx, ids!(mail_settings)).borrow_mut::<MailSettingsView>().unwrap().show_tab(&mut cx, crate::settings_view::SettingsTab::Sync);
         assert!(!shown(&mut view, &mut cx, ids!(load_older)));
         view.on_reply(&mut cx, Reply::OlderAvailable(true));
         for label in ["Load all older", "Stop loading"] {
@@ -5625,9 +5824,10 @@ mod tests {
             assert!(shown(&mut view, &mut cx, ids!(load_older)));
             assert_eq!(text(&mut view, &mut cx, ids!(load_older)), label);
             let load = view.view.widget(&cx, ids!(load_older)).area().rect(&cx);
-            let sign_out = view.view.widget(&cx, ids!(sign_out)).area().rect(&cx);
-            assert!(load.size.x > 0.0 && load.pos.x + load.size.x <= sign_out.pos.x);
-            assert_eq!(load.pos.y + load.size.y * 0.5, sign_out.pos.y + sign_out.size.y * 0.5);
+            let page = view.view.widget(&cx, ids!(sync_page)).area().rect(&cx);
+            assert!(load.size.x > 0.0 && load.pos.x >= page.pos.x && load.pos.x + load.size.x <= page.pos.x + page.size.x);
+            assert!(load.size.y > 0.0 && load.pos.y >= page.pos.y && load.pos.y + load.size.y <= page.pos.y + page.size.y);
+            assert!(view.view.widget(&cx, ids!(sidebar_footer.load_older)).is_empty());
             click(&mut view, &mut cx, ids!(load_older));
         }
         assert!(view.loading_older.is_none() && view.older_available);
@@ -5679,7 +5879,7 @@ mod tests {
         assert!(cache.exists(), "the cache is this account's own");
         // Its drafts and contacts open beside it, and the synced mail names
         // the people who wrote.
-        assert!(local.exists() && view.view.widget(&mut cx, ids!(write_btn)).visible(), "the account can write");
+        assert!(local.exists() && view.caption.widget(&cx, ids!(write_btn)).visible(), "the account can write");
         pump(&mut view, &mut cx, "the correspondents", |view| tier_of(view, "an").is_some());
         assert_eq!(tier_of(&view, "an"), Some(ContactTier::IncomingHuman), "Ann wrote, and was never written to");
         // Its AI mailboxes have their scanner, idle, and their place in the sidebar.
@@ -5710,12 +5910,17 @@ mod tests {
         assert_eq!(stored(&mut view, &id).unwrap().subject, "Re: Subject m001", "the draft is on this computer at once");
         draw(&mut cx, &mut view);
 
-        click(&mut view, &mut cx, ids!(sign_out));
+        view.set_settings(&mut cx, true);
+        let card = view.view.flat_list(&cx, ids!(account_cards)).item(&mut cx, LiveId::from_str(&view.account_email()), live_id!(Account)).unwrap();
+        let sign_out = card.button(&cx, ids!(sign_out));
+        assert!(!sign_out.is_empty());
+        let actions = cx.capture_actions(|cx| cx.widget_action(sign_out.widget_uid(), ButtonAction::Clicked(KeyModifiers::default())));
+        dispatch(&mut view, &mut cx, &actions);
         assert!(view.view.modal(&mut cx, ids!(sign_out_modal)).is_open());
         click(&mut view, &mut cx, ids!(keep_account));
         assert!(view.signing_out.is_none() && stored(&mut view, &id).is_some());
         assert_eq!(server.count("POST", "/revoke"), 0);
-        click(&mut view, &mut cx, ids!(sign_out));
+        dispatch(&mut view, &mut cx, &actions);
         click(&mut view, &mut cx, ids!(delete_and_sign_out));
         pump(&mut view, &mut cx, "the sign-out", |view| view.screen == Screen::SignIn);
         assert!(view.worker.is_none(), "nothing syncs after sign-out");
@@ -5759,14 +5964,14 @@ mod tests {
                 ids!(oauth_client_id), ids!(oauth_client_secret), ids!(sign_in_google), ids!(sign_in_cancel), ids!(sign_in_copy),
                 ids!(reconnect), ids!(reconnect_cancel), ids!(reconnect_copy), ids!(auth_banner_text), ids!(write_btn), ids!(reply),
                 ids!(reply_all), ids!(forward), ids!(archive), ids!(trash), ids!(toggle_read), ids!(toggle_star), ids!(refresh),
-                ids!(load_older), ids!(sign_out), ids!(search), ids!(folders), ids!(messages), ids!(subject), ids!(list_empty_title),
+                ids!(load_older), ids!(account_cards), ids!(search), ids!(folders), ids!(messages), ids!(subject), ids!(list_empty_title),
                 ids!(list_empty_hint), ids!(draft_state), ids!(send_btn), ids!(keep_draft), ids!(discard_draft), ids!(writer_error),
                 ids!(writer_error_text), ids!(compose_from), ids!(compose_to), ids!(compose_cc), ids!(compose_subject), ids!(compose_body),
                 ids!(ai_toggle), ids!(ai_draft_reply), ids!(ai_polish), ids!(ai_shorter), ids!(ai_formal), ids!(ai_friendlier), ids!(ai_undo),
                 ids!(ai_prompt_row), ids!(compose_ai_prompt), ids!(ai_generate), ids!(ai_cancel), ids!(ai_status), ids!(ai_subject),
                 ids!(ai_preview_scroll), ids!(compose_ai_preview_text), ids!(ai_replace), ids!(ai_insert), ids!(ai_discard),
             ] {
-                assert!(!view.view.widget(&mut cx, path).is_empty(), "dark {dark}: {path:?} is missing");
+                assert!(!control(&view, &cx, path).is_empty(), "dark {dark}: {path:?} is missing");
             }
             assert!(!view.view.html(&mut cx, ids!(reader.body)).is_empty(), "dark {dark}: the reader's body is missing");
             for field in [AcField::To, AcField::Cc] {
@@ -5792,7 +5997,7 @@ mod tests {
             let names: Vec<&str> = view.folder_rows.iter().map(|row| row.name.as_str()).collect();
             assert_eq!(
                 names,
-                ["Favorites", "Inbox", "Starred", "Sent", "Drafts (Local)", "All Mail", "Spam", "Trash", "Smart Mailboxes", "Unread", "Attachments"]
+                ["MAILBOXES", "Inbox", "Starred", "Sent", "Drafts", "Archive", "Spam", "Trash", "Unread", "Attachments", "All Mail"]
             );
             assert_eq!((view.filter.as_str(), view.filter_title.as_str()), ("kind:inbox", "Inbox"));
 
@@ -5926,6 +6131,9 @@ mod tests {
         view.on_reply(&mut cx, Reply::RichBody { id: 9, rich: Arc::new(RichBody { html: "<p>Third</p>".into(), inline_parts: vec![] }) });
         assert_eq!(paper_color(&mut cx), None);
         draw(&mut cx, &mut view);
+        wait_for(&mut cx, &mut view, ColorSchemeMode::Original);
+        assert_eq!(paper_color(&mut cx), Some([255; 4]), "the last choice carries to the next message");
+        view.settings_action(&mut cx, MailSettingsAction::AutoDark(true));
         wait_for(&mut cx, &mut view, AUTO_DARK);
         assert_eq!(paper_color(&mut cx), dark);
         assert!(!shown(&mut view, &mut cx, ids!(blocked_pill)));
@@ -6200,8 +6408,8 @@ mod tests {
             ],
         );
         let text = |view: &mut MailboxView, cx: &mut Cx, id: &[LiveId]| view.view.text_input(cx, id).text();
-        let label = |view: &mut MailboxView, cx: &mut Cx, id: &[LiveId]| view.view.label(cx, id).text();
-        let shows = |view: &mut MailboxView, cx: &mut Cx, id: &[LiveId]| view.view.widget(cx, id).visible();
+        let label = |view: &mut MailboxView, cx: &mut Cx, id: &[LiveId]| control(view, cx, id).text();
+        let shows = |view: &mut MailboxView, cx: &mut Cx, id: &[LiveId]| control(view, cx, id).visible();
         let sends = |view: &MailboxView| view.pending.iter().filter(|request| matches!(request, Request::Send { .. })).count();
 
         // Write: a draft in the store at once, and the writer where the
@@ -6395,7 +6603,7 @@ mod tests {
         let forwarded = text(&mut view, &mut cx, ids!(compose_body));
         type_into(&mut view, &mut cx, ids!(compose_body), &format!("See below.{forwarded}"));
         click(&mut view, &mut cx, ids!(discard_draft));
-        assert!(view.discard_armed && view.active_draft.is_some() && view.view.button(&mut cx, ids!(discard_draft)).text() == "Confirm Discard");
+        assert!(view.discard_armed && view.active_draft.is_some() && view.caption.button(&mut cx, ids!(discard_draft)).text() == "Confirm Discard");
         view.shutdown(&mut cx);
         cx.with_vm(|vm| {
             let errors = vm.take_errors();
@@ -6409,8 +6617,8 @@ mod tests {
         let (mut cx, root) = root(&dir, None);
         let mut view = root.borrow_mut::<MailboxView>().unwrap();
         writing(&mut view, &mut cx, &[]);
-        let label = |view: &mut MailboxView, cx: &mut Cx, id: &[LiveId]| view.view.label(cx, id).text();
-        let shows = |view: &mut MailboxView, cx: &mut Cx, id: &[LiveId]| view.view.widget(cx, id).visible();
+        let label = |view: &mut MailboxView, cx: &mut Cx, id: &[LiveId]| control(view, cx, id).text();
+        let shows = |view: &mut MailboxView, cx: &mut Cx, id: &[LiveId]| control(view, cx, id).visible();
 
         // Keep in Drafts saves what the writer holds and closes it.
         let mut ids = Vec::new();
@@ -6478,12 +6686,12 @@ mod tests {
         // The window drawn above leaves the reader's column narrow: its
         // toolbar keeps icons, the question, and where the draft is kept.
         assert!(view.columns.2, "a 1100 px window has a narrow reader");
-        assert_eq!(view.view.button(&mut cx, ids!(discard_draft)).text(), "Confirm");
-        assert_eq!(view.view.button(&mut cx, ids!(keep_draft)).text(), "");
+        assert_eq!(view.caption.button(&mut cx, ids!(discard_draft)).text(), "Confirm");
+        assert_eq!(view.caption.button(&mut cx, ids!(keep_draft)).text(), "");
         assert_eq!(label(&mut view, &mut cx, ids!(draft_state)), "Saved · Never synced to Gmail");
         // Typing on takes the question back.
         type_into(&mut view, &mut cx, ids!(compose_subject), "Lunch?");
-        assert!(!view.discard_armed && view.view.button(&mut cx, ids!(discard_draft)).text().is_empty());
+        assert!(!view.discard_armed && view.caption.button(&mut cx, ids!(discard_draft)).text().is_empty());
         assert_eq!(label(&mut view, &mut cx, ids!(draft_state)), "Saving… · Never synced to Gmail");
         click(&mut view, &mut cx, ids!(discard_draft));
         click(&mut view, &mut cx, ids!(discard_draft));
@@ -6621,7 +6829,7 @@ mod tests {
                 ids!(smart_state), ids!(smart_run), ids!(smart_scan_new), ids!(smart_rules_btn), ids!(smart_copy_path), ids!(smart_reveal),
                 ids!(smart_edit), ids!(smart_delete), ids!(smart_progress), ids!(smart_stats), ids!(smart_notice), ids!(smart_rules_drawer),
                 ids!(smart_rule_rescan), ids!(smart_rules_close), ids!(smart_rules_empty), ids!(smart_rules), ids!(smart_rule_field),
-                ids!(smart_rule_pattern), ids!(smart_rule_shared), ids!(smart_rule_add), ids!(smart_rule_error), ids!(header_rule), ids!(rhs_rule),
+                ids!(smart_rule_pattern), ids!(smart_rule_shared), ids!(smart_rule_add), ids!(smart_rule_error), ids!(sidebar_rule), ids!(rhs_rule),
                 ids!(inspector_close), ids!(pdf_pane), ids!(pdf_viewer), ids!(pdf_back), ids!(pdf_name), ids!(pdf_pages), ids!(pdf_zoom_out),
                 ids!(pdf_zoom_reset), ids!(pdf_zoom_fit), ids!(pdf_zoom_in), ids!(pdf_open), ids!(pdf_copy), ids!(pdf_status), ids!(smart_modal),
                 ids!(smart_card), ids!(smart_modal_title), ids!(smart_cancel_x), ids!(smart_form), ids!(smart_columns), ids!(smart_name),
@@ -6630,7 +6838,7 @@ mod tests {
                 ids!(smart_scope_all), ids!(smart_shared_rules), ids!(smart_reset_prompt), ids!(smart_system_prompt), ids!(smart_parallel),
                 ids!(smart_form_error), ids!(smart_cancel), ids!(smart_create),
             ] {
-                assert!(!view.view.widget(&mut cx, path).is_empty(), "dark {dark}: {path:?} is missing");
+                assert!(!control(&view, &cx, path).is_empty(), "dark {dark}: {path:?} is missing");
             }
             for path in template_choices().into_iter().chain(year_choices()) {
                 let choice = view.view.widget(&mut cx, path);
@@ -6738,7 +6946,7 @@ mod tests {
         assert!(shown(&mut view, &mut cx, ids!(virtual_sheet_column)) && shown(&mut view, &mut cx, ids!(reader_column)) && shown(&mut view, &mut cx, ids!(inspector_close)));
         // The sheet keeps its desktop width and the reader fills the rest:
         // the last column is never one placed after its draw.
-        assert_eq!(view.frame.map(|frame| (frame.sheet_fixed, frame.reader, view.columns.1)), Some((true, 373.0, SHEET_MIN_W)));
+        assert_eq!(view.frame.map(|frame| (frame.sheet_fixed, frame.reader, view.columns.1)), Some((true, DESKTOP.x - 216.0 - 2.0 - SHEET_MIN_W, SHEET_MIN_W)));
         let width_of = |view: &mut MailboxView, cx: &mut Cx, path: &[LiveId]| view.view.view(cx, path).borrow().map(|column| column.walk.width);
         assert!(width_of(&mut view, &mut cx, ids!(virtual_sheet_column)) == Some(Size::Fixed(SHEET_MIN_W)) && width_of(&mut view, &mut cx, ids!(reader_column)) == Some(Size::fill()));
         for path in [ids!(reply), ids!(reply_all), ids!(forward), ids!(archive), ids!(trash), ids!(toggle_read), ids!(toggle_star)] {

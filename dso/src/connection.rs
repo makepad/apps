@@ -37,8 +37,24 @@ pub struct Connection {
     screen: Option<PathBuf>,
 }
 
+/// The source of an instance whose command line and environment name none. `lane`: a devhub
+/// lane's test instance (`MAKEPAD_TEST_LANE`). A scope's FPGA has one owner, its resident app; a
+/// lane's instance on the scope (a live session) views that app's stream on the scope itself,
+/// its controls included, and never touches the acquisition hardware.
+fn platform_default(lane: bool) -> Source {
+    if lane && cfg!(makepad_os) {
+        return Source::TcpStream(format!("127.0.0.1:{}", crate::stream::TCP_STREAM_PORT));
+    }
+    #[cfg(makepad_os)]
+    { Source::DirectDho900 }
+    #[cfg(all(not(makepad_os), target_os = "macos"))]
+    { Source::Bonjour }
+    #[cfg(all(not(makepad_os), not(target_os = "macos")))]
+    { Source::Instrument("127.0.0.1:5555".into()) }
+}
+
 impl Connection {
-    pub fn parse(args: impl Iterator<Item = String>, default_address: Option<String>) -> Result<Self, String> {
+    pub fn parse(args: impl Iterator<Item = String>, default_address: Option<String>, lane: bool) -> Result<Self, String> {
         let mut args = args.peekable();
         let mut source = None;
         let mut control = None;
@@ -72,14 +88,7 @@ impl Connection {
             }
         }
         let source = source.or_else(|| default_address.filter(|s| !s.trim().is_empty()).map(Source::Instrument))
-            .unwrap_or_else(|| {
-                #[cfg(makepad_os)]
-                { Source::DirectDho900 }
-                #[cfg(all(not(makepad_os), target_os = "macos"))]
-                { Source::Bonjour }
-                #[cfg(all(not(makepad_os), not(target_os = "macos")))]
-                { Source::Instrument("127.0.0.1:5555".into()) }
-            });
+            .unwrap_or_else(|| platform_default(lane));
         if matches!(source, Source::TcpStream(_)) && control.is_some() {
             return Err("--stream-tcp carries its own controls; omit --control-socket".into());
         }
@@ -126,7 +135,7 @@ mod tests {
     use super::*;
     #[test]
     fn explicit_sources_and_environment_precede_the_platform_default() {
-        let parse = |args: &[&str], env: Option<&str>| Connection::parse(args.iter().map(|s| s.to_string()), env.map(String::from));
+        let parse = |args: &[&str], env: Option<&str>| Connection::parse(args.iter().map(|s| s.to_string()), env.map(String::from), false);
         assert!(matches!(parse(&["--connect", "one:5555"], Some("two:5555")).unwrap().source, Source::Instrument(a) if a=="one:5555"));
         assert!(parse(&["--stream-stdin"], Some("two:5555")).unwrap().is_viewer());
         assert!(matches!(parse(&[], Some("two:5555")).unwrap().source, Source::Instrument(a) if a=="two:5555"));
@@ -142,8 +151,24 @@ mod tests {
     }
 
     #[test]
+    fn a_lane_instance_on_a_scope_views_the_resident_apps_stream() {
+        let parse = |args: &[&str], env: Option<&str>| Connection::parse(args.iter().map(|s| s.to_string()), env.map(String::from), true).unwrap();
+        let lane = parse(&[], None);
+        if cfg!(makepad_os) {
+            assert!(matches!(&lane.source, Source::TcpStream(a) if a == "127.0.0.1:5558"));
+            assert!(lane.is_viewer() && lane.control.is_none() && lane.screen.is_none());
+        } else {
+            assert!(!lane.is_viewer(), "off a scope a lane's instance keeps the platform's default");
+        }
+        // what the lane names comes first
+        assert!(matches!(parse(&["--connect", "192.0.2.10:5555"], None).source, Source::Instrument(a) if a == "192.0.2.10:5555"));
+        assert!(matches!(parse(&[], Some("192.0.2.11:5555")).source, Source::Instrument(a) if a == "192.0.2.11:5555"));
+        assert!(matches!(parse(&["--stream-tcp", "192.0.2.12"], None).source, Source::TcpStream(a) if a == "192.0.2.12:5558"));
+    }
+
+    #[test]
     fn lan_stream_addresses_default_their_port_and_carry_their_own_controls() {
-        let parse = |args: &[&str]| Connection::parse(args.iter().map(|s| s.to_string()), None);
+        let parse = |args: &[&str]| Connection::parse(args.iter().map(|s| s.to_string()), None, false);
         let address = |args: &[&str]| match parse(args) {
             Ok(Connection { source: Source::TcpStream(address), .. }) => address,
             _ => panic!("expected a LAN stream for {args:?}"),

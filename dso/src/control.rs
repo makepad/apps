@@ -76,10 +76,10 @@ pub(super) fn network(op: NetworkOp) -> Result<String, (u16, String)> {
 static NETWORK_SEND: OnceLock<SyncSender<Request>> = OnceLock::new();
 static INBOX: OnceLock<Mutex<Receiver<Request>>> = OnceLock::new();
 
-fn start() -> Mutex<Receiver<Request>> {
+fn start(panel: bool) -> Mutex<Receiver<Request>> {
     let (send, inbox) = mpsc::sync_channel(64);
     let _ = NETWORK_SEND.set(send.clone());
-    panel::start(send.clone());
+    if panel { panel::start(send.clone()); }
     #[cfg(not(makepad_os))]
     std::thread::spawn(move || {
         if let Err(error) = listen(send) {
@@ -118,9 +118,12 @@ fn listen(send: SyncSender<Request>) -> io::Result<()> {
 }
 
 pub fn handle_event(cx: &mut Cx) {
+    // On a scope the front panel belongs to the instance that acquires; a viewer of its stream
+    // (a devhub lease's) leaves the keys and lamps to it.
+    let panel = !cfg!(makepad_os) || !cx.get_global_ref::<crate::Instrument>().is_some_and(|state| state.viewer);
     #[cfg(target_os = "linux")]
-    panel::update_lights(cx);
-    let inbox = INBOX.get_or_init(start);
+    if panel { panel::update_lights(cx); }
+    let inbox = INBOX.get_or_init(|| start(panel));
     // Bound control work per UI turn so a busy encoder cannot starve waveform presentation.
     for _ in 0..16 {
         let Ok(req) = inbox.lock().unwrap().try_recv() else { break };

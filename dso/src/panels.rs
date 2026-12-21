@@ -306,6 +306,10 @@ impl App {
             done += 1;
             makepad_platform::boot_progress::report(done, 2 * probes);
         }
+        // Readout digits are large and sized by their pane: warm them as the plot laid them out.
+        if let Some(mut plot) = self.panel.widget(&cx, ids!(plot)).borrow_mut::<plot::DsoPlot>() {
+            plot.prewarm_readouts(&mut cx);
+        }
         cx.end_pass(&pass);
     }
 

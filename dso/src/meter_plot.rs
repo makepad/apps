@@ -121,10 +121,118 @@ fn multimeter_layout(pane: Rect) -> MultimeterLayout {
     MultimeterLayout { display, keys }
 }
 
+/// Where a multimeter in `pane` draws: `voltage` readings have a trend chart beside or below
+/// their digits, and a `note` takes a band under them.
+struct MultimeterGeometry {
+    layout: MultimeterLayout,
+    whole_pane_key: bool,
+    compact_action_w: f64,
+    body: Rect,
+    header_h: f64,
+    reading: Rect,
+    chart: Option<Rect>,
+    status_h: f64,
+}
+
+fn multimeter_geometry(pane: Rect, voltage: bool, note: bool) -> MultimeterGeometry {
+    let layout = multimeter_layout(pane);
+    let whole_pane_key = layout.keys[6] == Some(pane);
+    let mut body = layout.display;
+    // When the whole pane is one hit target, put the action beside the
+    // reading, or let its label occupy the entire narrowest band.
+    let compact_action_w = if pane.size.x < 126.0 { pane.size.x } else { 90.0 };
+    if whole_pane_key {
+        body.size.x = (pane.pos.x + pane.size.x - compact_action_w - body.pos.x - 4.0).max(0.0);
+    }
+    let header_h = if body.size.y >= 46.0 { 22.0 } else { 0.0 };
+    let mut reading = rectangle(body.pos.x, body.pos.y + header_h, body.size.x, body.size.y - header_h);
+    let chart = if voltage && reading.size.x >= 402.0 && reading.size.y >= 82.0 {
+        reading.size.x = (body.size.x * 0.48).floor();
+        Some(rectangle(reading.pos.x + reading.size.x + 10.0, reading.pos.y,
+            body.size.x - reading.size.x - 10.0, reading.size.y))
+    } else if voltage && reading.size.y >= 190.0 && reading.size.x >= 160.0 {
+        let chart_h = (reading.size.y * 0.46).floor();
+        reading.size.y -= chart_h + 8.0;
+        Some(rectangle(reading.pos.x, reading.pos.y + reading.size.y + 8.0, reading.size.x, chart_h))
+    } else { None };
+    let status_h = if note && reading.size.y >= 34.0 {
+        (reading.size.y * 0.36).clamp(14.0, 40.0)
+    } else { 0.0 };
+    MultimeterGeometry { layout, whole_pane_key, compact_action_w, body, header_h, reading, chart, status_h }
+}
+
+/// Readout digits shrink to fit their box, then step down to this ladder of six sizes an
+/// octave, so a reading whose digits change width draws from one or two font sizes. Every
+/// size is its own strike of each glyph: on a device that draws large text from distance
+/// fields, new atlas slots the frame waits for and that push other views' glyphs out.
+fn readout_font_size(size: f64) -> f64 {
+    const STEPS_PER_OCTAVE: f64 = 6.0;
+    ((size.max(1.0).log2() * STEPS_PER_OCTAVE + 1e-9).floor() / STEPS_PER_OCTAVE).exp2()
+}
+
+/// What readout values are made of: digits, signs, SI prefixes, units and the no-reading dash.
+const READOUT_GLYPHS: &str = "0123456789.-+ VmkMµnpΩF—";
+/// A wide and a common reading: the sizes a readout box fits.
+const READOUT_SAMPLES: [&str; 2] = ["-12.34 mV", "1.234 V"];
+
 const FUNCTIONS: [&str; 6] = ["DC voltage", "Resistance", "Continuity", "Diode", "Capacitance", "Impedance"];
 const SHORT_FUNCTIONS: [&str; 6] = ["DC V", "Ω", "Cont.", "Diode", "Cap.", "Z"];
 
 impl DsoPlot {
+    /// `size` shrunk until `text` fits `width` in the readout face, on the readout ladder.
+    fn fit_readout(&mut self, cx: &mut Cx2d, size: f64, width: f64, text: &str) -> f64 {
+        let old = self.draw_readout.text_style.font_size;
+        self.draw_readout.text_style.font_size = size as f32;
+        let measured = Self::text_width(&self.draw_readout, cx, text);
+        self.draw_readout.text_style.font_size = old;
+        readout_font_size(if measured > width { size * width / measured } else { size })
+    }
+
+    fn multimeter_digits_size(&mut self, cx: &mut Cx2d, geometry: &MultimeterGeometry, value: &str) -> f64 {
+        let reading = geometry.reading;
+        self.fit_readout(cx, ((reading.size.y - geometry.status_h) * 0.66).clamp(8.0, 88.0), reading.size.x, value)
+    }
+
+    fn meter_digits_size(&mut self, cx: &mut Cx2d, reading: Rect, fullscreen: bool, value: &str) -> f64 {
+        let size = (reading.size.x * 0.135).min(reading.size.y * 0.43).clamp(14.0, if fullscreen { 58.0 } else { 42.0 });
+        self.fit_readout(cx, size, reading.size.x, value)
+    }
+
+    /// Prepares the readout glyphs at the sizes the multimeter and the DC meter draw them in
+    /// this plot's panes, as last drawn, so the first visit of either view finds them ready.
+    pub(crate) fn prewarm_readouts(&mut self, cx: &mut Cx2d) {
+        let Some(overlays_visible) = cx.get_global_ref::<Instrument>().map(|s| s.overlays_visible) else { return };
+        let pixel = 1. / cx.current_dpi_factor().max(1.);
+        let mut panes: Vec<(Rect, u8)> = self.panes.iter().flatten().map(|&(plot, group, _)| (plot, group)).collect();
+        // Before the first acquisition nothing is laid out: the whole plot is one channel's pane.
+        if panes.is_empty() { panes.push((self.area.rect(cx), 1)); }
+        let fullscreen = panes.iter().map(|&(_, group)| group.count_ones()).sum::<u32>() <= 1;
+        let mut sizes = Vec::new();
+        for (plot, group) in panes {
+            if plot.size.x < 100. || plot.size.y < 55. { continue; }
+            let members = group.count_ones() as usize;
+            for row in 0..members {
+                let band = pane_rect(plot, ChannelLayout::Rows, row, members, pixel);
+                let geometry = multimeter_geometry(band, true, true);
+                let meter = meter_regions(band, fullscreen, overlays_visible).0;
+                for sample in READOUT_SAMPLES {
+                    if geometry.reading.size.x > 1.0 && geometry.reading.size.y > 1.0 {
+                        sizes.push(self.multimeter_digits_size(cx, &geometry, sample));
+                    }
+                    if let Some(reading) = meter { sizes.push(self.meter_digits_size(cx, reading, fullscreen, sample)); }
+                }
+            }
+        }
+        sizes.sort_by(f64::total_cmp);
+        sizes.dedup();
+        let old = self.draw_readout.text_style.font_size;
+        for size in sizes {
+            self.draw_readout.text_style.font_size = size as f32;
+            self.draw_readout.prepare_single_line_run(cx, READOUT_GLYPHS);
+        }
+        self.draw_readout.text_style.font_size = old;
+    }
+
     pub(super) fn multimeter_hit(pane: Rect, at: Vec2d) -> Option<usize> {
         if !pane.contains(at) { return None; }
         multimeter_layout(pane).keys.iter().position(|key| key.is_some_and(|rect| rect.contains(at)))
@@ -138,15 +246,8 @@ impl DsoPlot {
             None => 0, Some(Mode::Resistance) => 1, Some(Mode::Continuity) => 2,
             Some(Mode::Diode) => 3, Some(Mode::Capacitance) => 4, Some(Mode::Impedance) => 5,
         };
-        let layout = multimeter_layout(pane);
-        let whole_pane_key = layout.keys[6] == Some(pane);
-        let mut body = layout.display;
-        // When the whole pane is one hit target, put the action beside the
-        // reading, or let its label occupy the entire narrowest band.
-        let compact_action_w = if pane.size.x < 126.0 { pane.size.x } else { 90.0 };
-        if whole_pane_key {
-            body.size.x = (pane.pos.x + pane.size.x - compact_action_w - body.pos.x - 4.0).max(0.0);
-        }
+        let geometry = multimeter_geometry(pane, function.is_none(), !note.is_empty());
+        let MultimeterGeometry { ref layout, whole_pane_key, compact_action_w, body, header_h, reading, chart, status_h } = geometry;
         let readout_color = self.draw_readout.color;
         let readout_size = self.draw_readout.text_style.font_size;
         let label_color = self.draw_text.color;
@@ -156,7 +257,6 @@ impl DsoPlot {
         self.draw_rect.draw_abs(cx, pane);
 
         if body.size.x > 1.0 && body.size.y > 1.0 {
-            let header_h = if body.size.y >= 46.0 { 22.0 } else { 0.0 };
             if header_h > 0.0 {
                 let source = if function.is_some() && body.size.x >= 340.0 { "   ·   CH1/CH2 fixture" } else { "" };
                 let title = format!("CH{}   ·   {}{source}", ch.number(), FUNCTIONS[selected]);
@@ -168,24 +268,7 @@ impl DsoPlot {
                 self.draw_readout.draw_abs(cx, body.pos + dvec2(9.0, 0.0), &title);
                 cx.pop_clip_rect();
             }
-            let mut reading = rectangle(body.pos.x, body.pos.y + header_h, body.size.x, body.size.y - header_h);
-            let chart = if function.is_none() && reading.size.x >= 402.0 && reading.size.y >= 82.0 {
-                reading.size.x = (body.size.x * 0.48).floor();
-                Some(rectangle(reading.pos.x + reading.size.x + 10.0, reading.pos.y,
-                    body.size.x - reading.size.x - 10.0, reading.size.y))
-            } else if function.is_none() && reading.size.y >= 190.0 && reading.size.x >= 160.0 {
-                let chart_h = (reading.size.y * 0.46).floor();
-                reading.size.y -= chart_h + 8.0;
-                Some(rectangle(reading.pos.x, reading.pos.y + reading.size.y + 8.0, reading.size.x, chart_h))
-            } else { None };
-            let status_h = if !note.is_empty() && reading.size.y >= 34.0 {
-                (reading.size.y * 0.36).clamp(14.0, 40.0)
-            } else { 0.0 };
-            let digits_space = reading.size.y - status_h;
-            let mut size = (digits_space * 0.66).clamp(8.0, 88.0);
-            self.draw_readout.text_style.font_size = size as f32;
-            let measured = Self::text_width(&self.draw_readout, cx, value);
-            if measured > reading.size.x { size *= reading.size.x / measured; }
+            let size = self.multimeter_digits_size(cx, &geometry, value);
             let digits_h = size * 1.42;
             let y = reading.pos.y + ((reading.size.y - digits_h - status_h) * 0.5).max(0.0);
             self.draw_readout.text_style.font_size = size as f32;
@@ -275,11 +358,7 @@ impl DsoPlot {
         let (value, note) = crate::dc_readout(frame);
         let old_size = self.draw_readout.text_style.font_size;
         let old_color = self.draw_readout.color;
-        let mut size = (reading.size.x * 0.135).min(reading.size.y * 0.43).clamp(14.0, if fullscreen { 58.0 } else { 42.0 });
-        self.draw_readout.text_style.font_size = size as f32;
-        let text_width = Self::text_width(&self.draw_readout, cx, &value);
-        if text_width > reading.size.x { size *= reading.size.x / text_width; }
-        self.draw_readout.text_style.font_size = old_size;
+        let size = self.meter_digits_size(cx, reading, fullscreen, &value);
         let has_note = reading.size.y >= size * 1.45 + 35.0;
         let block_height = 19.0 + size * 1.45 + if has_note { 16.0 } else { 0.0 };
         let mut top = reading.pos.y + ((reading.size.y - block_height) * 0.5).max(0.0);
@@ -390,6 +469,46 @@ mod tests {
                 assert!((sixth.pos.x + sixth.size.x - action.pos.x - action.size.x).abs() < 1e-6);
             }
         }
+    }
+
+    #[test]
+    fn readout_digits_keep_to_a_few_ladder_sizes_while_the_reading_changes() {
+        for size in [8.0, 16.0, 32.0, 64.0] { assert_eq!(readout_font_size(size), size); }
+        let steps: std::collections::BTreeSet<u64> = (80..=880).map(|tenth| {
+            let size = f64::from(tenth) / 10.0;
+            let step = readout_font_size(size);
+            assert!(step <= size && step * 2f64.powf(1.0 / 6.0) > size, "{size} -> {step}");
+            step.to_bits()
+        }).collect();
+        assert_eq!(steps.len(), 21);
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut plot = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::plot::script_mod(vm);
+            DsoPlot::script_new_with_default(vm)
+        });
+        let pass = DrawPass::new(&mut cx);
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(&mut cx, &event);
+        let mut cx = Cx2d::new(&mut draw);
+        cx.begin_pass(&pass, Some(1.0));
+        for pane in [rectangle(0., 0., 1024., 560.), rectangle(0., 0., 512., 280.), rectangle(0., 0., 256., 300.)] {
+            let geometry = multimeter_geometry(pane, true, true);
+            let meter = meter_regions(pane, true, true).0.unwrap();
+            // A DC level wandering in its last digits, in both of the views that read it.
+            let (mut multimeter, mut dc_meter) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+            for k in 0..120 {
+                let value = volts(1.2 + f64::from(k) * 1.7e-4, 4);
+                for (sizes, size) in [(&mut multimeter, plot.multimeter_digits_size(&mut cx, &geometry, &value)),
+                    (&mut dc_meter, plot.meter_digits_size(&mut cx, meter, true, &value))] {
+                    assert_eq!(readout_font_size(size), size, "{value} in {pane:?}");
+                    sizes.insert(size.to_bits());
+                }
+            }
+            assert!(multimeter.len() <= 2 && dc_meter.len() <= 2, "{pane:?}: {} and {} sizes", multimeter.len(), dc_meter.len());
+        }
+        cx.end_pass(&pass);
     }
 
     #[test]

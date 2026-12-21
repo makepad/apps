@@ -28,8 +28,7 @@ pub fn v_character_new(vm: &mut ScriptVm, host: &dyn ModelHost, args: ScriptObje
     for w in &spec.warnings { host.log(format!("game.character_new: {w}")); }
     let slug = slug(&spec.name);
     let alias = format!("{}char-{}", crate::model_verbs::SCRIPT_MODEL_PREFIX, if slug.is_empty() { "character".into() } else { slug });
-    let ao = ProgramOp::Weathering { ao: 0.55, distance: 0.08, edges: 0.25, samples: 12, objects: None };
-    let program = vec![ProgramOp::Character(Box::new(spec)), ao];
+    let program = vec![ProgramOp::Character(Box::new(spec))];
     crate::model_verbs::request_model_for(host, &alias, "character", program);
     if let crate::model_verbs::ScriptModelState::Failed(e) = crate::model_verbs::script_model_state(&alias) {
         host.log(format!("game.character_new('{alias}'): build failed: {e}"));

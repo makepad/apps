@@ -169,12 +169,12 @@ pub const PRINT_SETTINGS: &[PrintSetting] = &[
     mode(Walls, "Arc overhangs", "fab_arc_overhangs", "fab_arc_overhang_speed", "Arc speed", "Speed of the arcs", num(1.0, 15.0, 0.5, "mm/s"), "5"),
     // ---- Infill ----
     row(Infill, "sparse_infill_density", "Density", "How full the inside is: more is stronger, slower and heavier", num(0.0, 100.0, 1.0, "%"), "20%"),
+    row(Infill, "infill_direction", "Direction", "Angle of the fill lines", num(0.0, 360.0, 1.0, "°"), "45"),
     PrintSetting { common: COMMON_SPARSE, ..row(Infill, "sparse_infill_pattern", "Pattern", "The shape of the fill inside", SettingKind::Choice(SPARSE), "gyroid") },
     // Adaptive density: under the pattern while it is one the grading draws ([`GRADED_PATTERNS`]).
     PrintSetting { needs: SPARSE_PATTERN, advanced: false, ..mode(Infill, "Adaptive density", "", "adaptive_infill_mode", "Adaptive density", "Fills the core more thinly than near the surfaces: less plastic, the walls keep their support. Distance grades each body to its deepest point; Lobes grades each lobe, joined by a narrower neck, to its own", SettingKind::Choice(&[("disabled", "Off"), ("distance_warp", "Distance"), ("lobes", "Lobes")]), "disabled") },
     PrintSetting { advanced: false, ..mode(Infill, "Adaptive density", "adaptive_infill_mode", "adaptive_infill_interior_density", "Core density", "How full the deepest part is; the density above is the one near the surfaces", num(1.0, 100.0, 1.0, "%"), "10%") },
     PrintSetting { advanced: false, ..mode(Infill, "Adaptive density", "adaptive_infill_mode", "adaptive_infill_gradient", "Gradient", "How the density changes from the surfaces to the core: quadratic keeps it full deeper, exponential thins it sooner", SettingKind::Choice(&[("linear", "Linear"), ("quadratic", "Quadratic"), ("exponential", "Exponential")]), "linear") },
-    row(Infill, "infill_direction", "Direction", "Angle of the fill lines", num(0.0, 360.0, 1.0, "°"), "45"),
     adv(Infill, "infill_wall_overlap", "Wall overlap", "How far the fill reaches into the walls", num(0.0, 100.0, 1.0, "%"), "15%"),
     adv(Infill, "sparse_infill_line_width", "Line width (0 = default)", "Width of the infill lines", num(0.0, 2.0, 0.01, "mm"), "0.4"),
     adv(Infill, "internal_solid_infill_pattern", "Solid fill pattern", "The pattern of solid fill inside the part", SettingKind::Choice(SURFACE), "zig-zag"),

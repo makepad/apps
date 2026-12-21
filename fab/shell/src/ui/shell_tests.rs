@@ -1805,7 +1805,7 @@
 
         let plate = Instance::first(Editor::Viewport);
 
-        // 1. Area editor flyout lists Design, Print, Analysis, Product under "3D views" with Design active.
+        // 1. Area editor flyout lists Design, Analysis, Print, Product under "3D views" with Design active.
         let open = cx.capture_actions(|cx| shell.open_area_menu(cx, plate.tab(), Rect::default(), Some(&state)));
         let rows = ui_actions(&open).find_map(|a| match a {
             FabUiAction::OpenMenu { owner, items, .. } if *owner == AREA_MENU => Some(items.clone()),
@@ -1813,8 +1813,8 @@
         }).expect("area menu opens");
         let v3d_idx = rows.iter().position(|r| r.label == "3D views").expect("3D views section");
         assert_eq!(rows[v3d_idx + 1].label, "Design");
-        assert_eq!(rows[v3d_idx + 2].label, "Print");
-        assert_eq!(rows[v3d_idx + 3].label, "Analysis");
+        assert_eq!(rows[v3d_idx + 2].label, "Analysis");
+        assert_eq!(rows[v3d_idx + 3].label, "Print");
         assert_eq!(rows[v3d_idx + 4].label, "Product");
         assert!(rows[v3d_idx + 1].current && !rows[v3d_idx + 2].current && !rows[v3d_idx + 3].current && !rows[v3d_idx + 4].current);
 
@@ -1826,8 +1826,8 @@
         }).expect("add menu opens");
         let add_idx = add_rows.iter().position(|r| r.label == "3D views").expect("3D views in add menu");
         assert_eq!(add_rows[add_idx + 1].label, "Design");
-        assert_eq!(add_rows[add_idx + 2].label, "Print");
-        assert_eq!(add_rows[add_idx + 3].label, "Analysis");
+        assert_eq!(add_rows[add_idx + 2].label, "Analysis");
+        assert_eq!(add_rows[add_idx + 3].label, "Print");
         assert_eq!(add_rows[add_idx + 4].label, "Product");
         assert!(add_rows[add_idx + 1].current && !add_rows[add_idx + 4].current);
 
@@ -2113,6 +2113,47 @@
         let reopened = &state.ui.workspaces.current().tree;
         assert!(reopened.showing(Editor::Viewport).is_some(), "3D view present");
         assert!(reopened.showing(Editor::Plates).is_some(), "Project browser docked on the right");
+    }
+
+    #[test]
+    fn new_print_project_opens_3d_left_and_slicer_printers_dock_right() {
+        let mut test = PartTest::new(|vm| {
+            register_families(vm);
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabShell{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        {
+            let mut s = test.state.borrow_mut();
+            s.open_startup_view();
+            s.open_print_project_view();
+        }
+        test.draw_sized(dvec2(1600.0, 900.0));
+
+        let s = test.state.borrow();
+        assert_eq!(s.ui.kind(), Workspace::Design);
+        assert!(s.print_mode(), "new Print project starts in Print workflow");
+        assert!(!s.modeling(), "new Print project is not in Design modeling mode");
+        assert_eq!(s.render_mode(), RenderMode::Slice, "new Print project starts in Sliced workflow");
+        assert!(s.ui.parts_sidebar && s.ui.part_sidebar, "floating Parts card is shown in 3D view");
+        let tree = &s.ui.workspaces.current().tree;
+        match tree {
+            AreaTree::Split { axis, align, a, b, .. } => {
+                assert_eq!(*axis, SplitterAxis::Horizontal, "Print project splits horizontally");
+                assert!(
+                    matches!(*align, SplitterAlign::FromB(w) if (w - crate::workspaces::PLATES_START_W).abs() < 1e-6),
+                    "right dock sits at PLATES_START_W: {align:?}"
+                );
+                assert_eq!(a.showing(Editor::Viewport), Some(a.id()), "left area holds 3D view");
+                let (tabs, selected) = b.stack_of(b.id()).expect("right area tab stack");
+                let editors: Vec<Editor> = tabs.iter().map(|i| i.editor).collect();
+                assert_eq!(editors, vec![Editor::Slicer, Editor::Printer], "right dock holds Slicer and Printers tabs");
+                assert_eq!(selected, 1, "Printers tab is active in front");
+            }
+            other => panic!("expected horizontal split [Viewport | [Slicer, Printer]], got {other:?}"),
+        }
+        assert!(tree.showing(Editor::Plates).is_none(), "Project browser closed");
+        assert!(tree.showing(Editor::Parts).is_none(), "Parts stays floating rather than docked");
     }
 
     #[test]
@@ -2671,4 +2712,176 @@
             assert!(pills[0].size.x < 320.0, "Analysis left pill hugs just chip + mode switcher: {:?}", pills[0]);
             assert!(pills[1].size.x > 420.0, "Analysis right pill hugs view filters + Pins + View options: {:?}", pills[1]);
         }
+    }
+
+    #[test]
+    fn save_changes_prompt_modal_handles_save_discard_cancel_and_shortcuts() {
+        let mut test = PartTest::new(|vm| {
+            register_families(vm);
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabShell{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        test.state.borrow_mut().open_startup_view();
+        test.draw_sized(dvec2(1400.0, 900.0));
+
+        // 1. Opening for an untitled project shows "Save…" and names the project.
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::AskSaveChanges(Some(SavePrompt {
+            name: "Untitled 47".into(),
+            has_file: false,
+        }))));
+        test.draw_sized(dvec2(1400.0, 900.0));
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let ask = shell.view.widget(&test.cx, ids!(save_ask));
+            assert_eq!(
+                ask.label(&test.cx, ids!(modal.title)).text(),
+                "Save changes to \u{201c}Untitled 47\u{201d} before creating a new project?"
+            );
+            assert_eq!(ask.button(&test.cx, ids!(modal.save)).text(), "Save\u{2026}");
+            assert!(ask.modal(&test.cx, ids!(modal)).is_open());
+
+            // Dialog buttons match the header Print button style: transparent resting fill with
+            // 1px border (accent border/ink for Save, neutral border/ink for Don't Save & Cancel),
+            // never a solid active-state blue fill.
+            let read_vec4 = |cx: &mut Cx, dv: &DrawVars, name: LiveId| -> [f32; 4] {
+                let mut v = [f32::NAN; 4];
+                dv.get_uniform(cx, name, &mut v);
+                v
+            };
+            let read_f32 = |cx: &mut Cx, dv: &DrawVars, name: LiveId| -> f32 {
+                let mut v = [f32::NAN; 1];
+                dv.get_uniform(cx, name, &mut v);
+                v[0]
+            };
+            let save_btn = ask.button(&test.cx, ids!(modal.save));
+            let discard_btn = ask.button(&test.cx, ids!(modal.discard));
+            let cancel_btn = ask.button(&test.cx, ids!(modal.cancel));
+            drop(shell);
+
+            {
+                let sb = save_btn.borrow().unwrap();
+                let bg = read_vec4(&mut test.cx, &sb.draw_bg.draw_vars, live_id!(color));
+                let border_sz = read_f32(&mut test.cx, &sb.draw_bg.draw_vars, live_id!(border_size));
+                let border = read_vec4(&mut test.cx, &sb.draw_bg.draw_vars, live_id!(border_color));
+                assert_eq!(bg[3], 0.0, "Save button must have transparent fill at rest (no solid active fill): {bg:?}");
+                assert_eq!(border_sz, 1.0, "Save button has 1px outline like header Print button");
+                assert!(border[3] > 0.5 && border[2] > border[0], "Save button uses accent border like Print button: {border:?}");
+                assert!(sb.draw_text.color.z > sb.draw_text.color.x, "Save button uses accent text like Print button: {:?}", sb.draw_text.color);
+            }
+            for btn in [discard_btn, cancel_btn] {
+                let b = btn.borrow().unwrap();
+                assert_eq!(read_vec4(&mut test.cx, &b.draw_bg.draw_vars, live_id!(color))[3], 0.0, "secondary dialog button has transparent fill at rest");
+                assert_eq!(read_f32(&mut test.cx, &b.draw_bg.draw_vars, live_id!(border_size)), 1.0, "secondary dialog button has 1px outline");
+                assert!(read_vec4(&mut test.cx, &b.draw_bg.draw_vars, live_id!(border_color))[3] > 0.0, "secondary dialog button border is visible");
+            }
+        }
+
+        // Clicking Save… emits ResolveSaveChanges(Save).
+        let save_pt = {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            shell.view.widget(&test.cx, ids!(save_ask)).button(&test.cx, ids!(modal.save)).area().rect(&test.cx).center()
+        };
+        let mut choices: Vec<SavePromptChoice> = Vec::new();
+        for ev in [
+            Event::MouseDown(MouseDownEvent { abs: save_pt, button: MouseButton::PRIMARY, window_id: test.window.window_id(), modifiers: Default::default(), time: 0.1, handled: Default::default() }),
+            Event::MouseUp(MouseUpEvent { abs: save_pt, button: MouseButton::PRIMARY, window_id: test.window.window_id(), modifiers: Default::default(), time: 0.15 }),
+        ] {
+            let actions = test.cx.capture_actions(|cx| {
+                let mut s = test.state.borrow_mut();
+                test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *s));
+            });
+            for a in &actions {
+                if let Some(ShellAction::ResolveSaveChanges(c)) = a.downcast_ref::<ShellAction>() {
+                    choices.push(*c);
+                }
+            }
+            if !actions.is_empty() {
+                let actions_ev = Event::Actions(actions);
+                let more = test.cx.capture_actions(|cx| {
+                    let mut s = test.state.borrow_mut();
+                    test.root.handle_event(cx, &actions_ev, &mut Scope::with_data(&mut *s));
+                });
+                for a in &more {
+                    if let Some(ShellAction::ResolveSaveChanges(c)) = a.downcast_ref::<ShellAction>() {
+                        choices.push(*c);
+                    }
+                }
+            }
+        }
+        test.cx.fingers = Default::default();
+        assert_eq!(choices, vec![SavePromptChoice::Save]);
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::ResolveSaveChanges(SavePromptChoice::Save)));
+        assert!(test.state.borrow().ui.save_ask.is_none());
+        test.draw_sized(dvec2(1400.0, 900.0));
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            assert!(!shell.view.widget(&test.cx, ids!(save_ask)).modal(&test.cx, ids!(modal)).is_open());
+        }
+
+        // 2. Opening for a saved project shows "Save" (without ellipsis), and Enter / Cmd+D / Cancel work.
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::AskSaveChanges(Some(SavePrompt {
+            name: "Bracket".into(),
+            has_file: true,
+        }))));
+        test.draw_sized(dvec2(1400.0, 900.0));
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let ask = shell.view.widget(&test.cx, ids!(save_ask));
+            assert_eq!(ask.button(&test.cx, ids!(modal.save)).text(), "Save");
+        }
+
+        // Enter resolves as Save; Cmd+D resolves as Discard.
+        let key_choice = |test: &mut PartTest, key_code: KeyCode, modifiers: KeyModifiers| -> Vec<SavePromptChoice> {
+            let ev = Event::KeyDown(KeyEvent { key_code, is_repeat: false, modifiers, time: 0.2 });
+            let actions = test.cx.capture_actions(|cx| {
+                let mut s = test.state.borrow_mut();
+                test.root.widget(cx, ids!(save_ask)).handle_event(cx, &ev, &mut Scope::with_data(&mut *s));
+            });
+            actions.iter().filter_map(|a| match a.downcast_ref::<ShellAction>() {
+                Some(ShellAction::ResolveSaveChanges(c)) => Some(*c),
+                _ => None,
+            }).collect()
+        };
+        assert_eq!(key_choice(&mut test, KeyCode::ReturnKey, KeyModifiers::default()), vec![SavePromptChoice::Save]);
+        assert_eq!(
+            key_choice(&mut test, KeyCode::KeyD, KeyModifiers { logo: true, ..Default::default() }),
+            vec![SavePromptChoice::Discard]
+        );
+        assert_eq!(
+            key_choice(&mut test, KeyCode::KeyS, KeyModifiers { logo: true, ..Default::default() }),
+            vec![SavePromptChoice::Save]
+        );
+
+        // Clicking Don't Save emits Discard; clicking Cancel emits Cancel.
+        let click_modal_btn = |test: &mut PartTest, btn: &[LiveId]| -> Vec<SavePromptChoice> {
+            let pt = {
+                let shell = test.root.borrow::<FabShell>().unwrap();
+                shell.view.widget(&test.cx, ids!(save_ask)).button(&test.cx, btn).area().rect(&test.cx).center()
+            };
+            let mut out = Vec::new();
+            for ev in [
+                Event::MouseDown(MouseDownEvent { abs: pt, button: MouseButton::PRIMARY, window_id: test.window.window_id(), modifiers: Default::default(), time: 0.3, handled: Default::default() }),
+                Event::MouseUp(MouseUpEvent { abs: pt, button: MouseButton::PRIMARY, window_id: test.window.window_id(), modifiers: Default::default(), time: 0.35 }),
+            ] {
+                let actions = test.cx.capture_actions(|cx| {
+                    let mut s = test.state.borrow_mut();
+                    test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *s));
+                });
+                let actions_ev = Event::Actions(actions);
+                let more = test.cx.capture_actions(|cx| {
+                    let mut s = test.state.borrow_mut();
+                    test.root.handle_event(cx, &actions_ev, &mut Scope::with_data(&mut *s));
+                });
+                for a in &more {
+                    if let Some(ShellAction::ResolveSaveChanges(c)) = a.downcast_ref::<ShellAction>() {
+                        out.push(*c);
+                    }
+                }
+            }
+            test.cx.fingers = Default::default();
+            out
+        };
+        assert_eq!(click_modal_btn(&mut test, ids!(modal.discard)), vec![SavePromptChoice::Discard]);
+        assert_eq!(click_modal_btn(&mut test, ids!(modal.cancel)), vec![SavePromptChoice::Cancel]);
     }

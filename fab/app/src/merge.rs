@@ -2934,4 +2934,106 @@ let merged_seam = param(0mm, min: -30mm, max: 30mm, label: "Intersection bevel",
             "oversized 15mm seam chamfer probe must refuse cleanly"
         );
     }
+
+    #[test]
+    fn merged_boss_with_base_seam_and_top_fillet_allows_vertical_corner_fillets() {
+        let mut session = fab_ai::Session::new(
+            Machine::dual_nozzle_350(),
+            std::env::temp_dir(),
+            fab_model::Modelling::Fast,
+        );
+        session.rebuild().expect("empty plate");
+        let base_src = format!(
+            "{}let base = m.brep.box({{size: [200mm 30mm 140mm] at: [0mm 15mm 0mm]}})\nobject(base)\n",
+            fab_model::program::EMPTY
+        );
+        let boss_src = format!(
+            "{}let boss = m.brep.box({{size: [80mm 35mm 50mm] at: [0mm 47.5mm 0mm]}})\nobject(boss)\n",
+            fab_model::program::EMPTY
+        );
+        assert!(session.commit("add base", vec![
+            Change::AddInstance { file: "base.cad.splash".into(), source: Some(base_src), name: Some("base".into()), at: Some([150.0, 150.0]) },
+            Change::Place { instance: "base".into(), object: "base".into(), arg: PlaceArg::Drop(false) },
+            Change::Place { instance: "base".into(), object: "base".into(), arg: PlaceArg::At(Some([150.0, 150.0])) },
+            Change::Place { instance: "base".into(), object: "base".into(), arg: PlaceArg::Z(0.0) },
+        ]).ok);
+        assert!(session.commit("add boss", vec![
+            Change::AddInstance { file: "boss.cad.splash".into(), source: Some(boss_src), name: Some("boss".into()), at: Some([150.0, 150.0]) },
+            Change::Place { instance: "boss".into(), object: "boss".into(), arg: PlaceArg::Drop(false) },
+            Change::Place { instance: "boss".into(), object: "boss".into(), arg: PlaceArg::At(Some([150.0, 150.0])) },
+            Change::Place { instance: "boss".into(), object: "boss".into(), arg: PlaceArg::Z(0.0) },
+        ]).ok);
+
+        // 1. Merge base + boss and apply 8 mm concave base seam fillet.
+        let c = session.compiled.clone().unwrap();
+        let ev = session.last.clone().unwrap();
+        let m = compose_plan(&c, &ev, fab::api::ComposeOp::Combine, &["base/base".into(), "boss/boss".into()]).expect("compose_plan");
+        assert!(session.commit("merge boss", m.changes).ok);
+        let c = session.compiled.clone().unwrap();
+        let seam8 = seam_bevel_edits(&c, &m.instance, 8.0, false).expect("8mm seam fillet");
+        assert!(session.commit("seam 8mm", seam8).ok);
+
+        // 2. Fillet all 4 top edges of the boss with 5 mm.
+        use makepad_model::json::{self, Value};
+        let pick_edge = |session: &mut fab_ai::Session, pt_plate: [f64; 3]| -> String {
+            let ev_cur = session.last.clone().unwrap();
+            let obj = ev_cur.plate.placed_parts().find(|p| p.object.starts_with(&format!("{}/", m.instance))).unwrap().object.clone();
+            let idx = ev_cur.plate.placed_parts().position(|p| p.object == obj).unwrap();
+            let inv = crate::paint_edit::inverse(ev_cur.placed_frame(idx).unwrap()).unwrap();
+            let pt_m = fab_model::params::xf_point(&inv, pt_plate);
+            let r = session.view_pick(fab_ai::picks::ViewPick::Select(json::obj(vec![(
+                "set",
+                Value::Arr(vec![json::obj(vec![
+                    ("solid", json::s(&obj)),
+                    ("kind", json::s("edge")),
+                    ("at", Value::Arr(vec![Value::F64(pt_m[0]), Value::F64(pt_m[1]), Value::F64(pt_m[2])])),
+                ])]),
+            )])));
+            assert!(r.ok && !session.picks.list.is_empty(), "pick failed at {pt_plate:?}: {}", r.text);
+            session.picks.list[0].id.clone()
+        };
+        let top_pts = [
+            [150.0, 125.0, 65.0],
+            [150.0, 175.0, 65.0],
+            [110.0, 150.0, 65.0],
+            [190.0, 150.0, 65.0],
+        ];
+        let mut top_ids = Vec::new();
+        {
+            let ev_cur = session.last.clone().unwrap();
+            let obj = ev_cur.plate.placed_parts().find(|p| p.object.starts_with(&format!("{}/", m.instance))).unwrap().object.clone();
+            let idx = ev_cur.plate.placed_parts().position(|p| p.object == obj).unwrap();
+            let inv = crate::paint_edit::inverse(ev_cur.placed_frame(idx).unwrap()).unwrap();
+            let items: Vec<Value> = top_pts.into_iter().map(|pt_plate| {
+                let pt_m = fab_model::params::xf_point(&inv, pt_plate);
+                json::obj(vec![
+                    ("solid", json::s(&obj)),
+                    ("kind", json::s("edge")),
+                    ("at", Value::Arr(vec![Value::F64(pt_m[0]), Value::F64(pt_m[1]), Value::F64(pt_m[2])])),
+                ])
+            }).collect();
+            let r = session.view_pick(fab_ai::picks::ViewPick::Select(json::obj(vec![("set", Value::Arr(items))])));
+            assert!(r.ok && session.picks.list.len() == 4, "pick top 4 edges failed: {}", r.text);
+            top_ids.extend(session.picks.list.iter().map(|p| p.id.clone()));
+        }
+        let top_plan = session.round_plan(&top_ids, false).expect("top round_plan");
+        let r_top = session.commit("top fillet 5mm", top_plan.template.changes(5.0));
+        assert!(r_top.ok, "top fillet 5mm failed: {}", r_top.text);
+
+        // 3. Pick and fillet two vertical boss corner edge chains (vertical edge + top mitre arc).
+        for (idx, corner_pt) in [[110.0, 125.0, 49.0], [190.0, 125.0, 49.0]].into_iter().enumerate() {
+            let pid = pick_edge(&mut session, corner_pt);
+            let plan = session.round_plan(&[pid], false).expect("vertical corner round_plan");
+            let pv = session.preview_changes(&plan.template.changes(3.0), None);
+            assert!(pv.is_ok(), "vertical corner {idx} preview failed: {:?}", pv.err());
+            let cr = session.commit(&format!("vertical corner {idx}"), plan.template.changes(3.0));
+            assert!(cr.ok, "vertical corner {idx} commit failed: {}", cr.text);
+        }
+
+        // 4. Re-adjusting the base seam fillet radius (8 mm -> 5 mm) still rebuilds cleanly.
+        let c = session.compiled.clone().unwrap();
+        let seam5 = seam_bevel_edits(&c, &m.instance, 5.0, false).expect("5mm seam fillet");
+        let r5 = session.commit("seam 5mm", seam5);
+        assert!(r5.ok, "resizing base seam with stacked vertical corner fillets failed: {}", r5.text);
+    }
 }

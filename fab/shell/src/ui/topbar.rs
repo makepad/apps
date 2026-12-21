@@ -288,20 +288,20 @@ pub fn handle_actions(cx: &mut Cx, bar: &WidgetRef, actions: &Actions, state: &A
         cx.action(ShowPanel(Editor::Requirements));
     }
     if bar.button(cx, ids!(right.print)).clicked(actions) {
-        cx.action(ShowPanel(Editor::Printer));
-        // The slice to print is the one the view shows; a plate not sliced yet slices now, and
-        // the confirm card says how far it is and what still stands in the way.
-        // printing is Print's: the 3D editor leaves Design (modelling) or Product for it
-        if state.modeling() {
-            cx.action(ShellAction::SetModeling(false));
+        // Printing lives in the 3D Print workflow (never Design): switch to a Plate workspace if
+        // needed, enter Print > Plate in Sliced view, show Printers for the confirm card, and ask
+        // to print.
+        if !state.ui.shows(Family::Plate) {
+            cx.action(ShellAction::SetWorkspace(Workspace::Design));
+            cx.action(crate::ui::shell::ShowPanelIn(Workspace::Design, Editor::Printer));
+        } else {
+            cx.action(ShowPanel(Editor::Printer));
         }
-        if state.product_mode() {
-            cx.action(ShellAction::SetModeling(false));
+        cx.action(ShellAction::SetModeling(false));
+        if !state.ui.in_mode(PlateMode::Design) {
             cx.action(ShellAction::SetPlateMode(PlateMode::Design));
         }
-        if !state.print.can_send() {
-            cx.action(ShellAction::SetRenderMode(RenderMode::Slice));
-        }
+        cx.action(ShellAction::SetRenderMode(RenderMode::Slice));
         cx.action(PrintAction::AskPrint(true));
     }
     if bar.button(cx, ids!(right.chat)).clicked(actions) {
@@ -641,5 +641,86 @@ mod tests {
         let modified = Caption::of(&state);
         assert_ne!(modified, caption, "plate modified changes the caption");
         assert_eq!(modified.title, "Bracket *", "plate modified appends the modified mark");
+    }
+
+    #[test]
+    fn top_right_print_button_enters_print_3d_workflow_not_design() {
+        use crate::ui::shell::tests::PartTest;
+        use crate::ui::shell::ShowPanelIn;
+
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabTopBar{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        test.draw_sized(dvec2(1400.0, 48.0));
+
+        let click_print = |test: &mut PartTest| -> (Vec<Box<dyn ActionTrait>>, Vec<PrintAction>, Vec<Editor>, Vec<(Workspace, Editor)>) {
+            let btn = test.root.button(&test.cx, ids!(right.print));
+            let uid = btn.widget_uid();
+            let raw = test.cx.capture_actions(|cx| {
+                cx.widget_action(uid, ButtonAction::Clicked(KeyModifiers::default()));
+            });
+            let emitted = test.cx.capture_actions(|cx| {
+                handle_actions(cx, &test.root, &raw, &test.state.borrow());
+            });
+            let prints: Vec<PrintAction> = emitted.iter().filter_map(|a| a.downcast_ref::<PrintAction>().cloned()).collect();
+            let panels: Vec<Editor> = emitted.iter().filter_map(|a| a.downcast_ref::<ShowPanel>().map(|s| s.0)).collect();
+            let panels_in: Vec<(Workspace, Editor)> = emitted.iter().filter_map(|a| a.downcast_ref::<ShowPanelIn>().map(|s| (s.0, s.1))).collect();
+            (emitted, prints, panels, panels_in)
+        };
+
+        // 1. From Design, Analysis, and Product, clicking top-right Print enters Print 3D workflow
+        //    (never Design) in Sliced mode and opens Printers + AskPrint(true).
+        for setup in ["design", "analysis", "product"] {
+            {
+                let mut s = test.state.borrow_mut();
+                *s = AppState::default();
+                s.open_startup_view();
+                match setup {
+                    "design" => {}
+                    "analysis" => { s.apply_core(&ShellAction::SetPlateMode(PlateMode::Analysis)); }
+                    "product" => { s.apply_core(&ShellAction::SetPlateMode(PlateMode::Product)); }
+                    _ => unreachable!(),
+                }
+            }
+            let (emitted, prints, panels, _) = click_print(&mut test);
+            {
+                let mut s = test.state.borrow_mut();
+                for a in &emitted {
+                    if let Some(sa) = a.downcast_ref::<ShellAction>() {
+                        s.apply_core(sa);
+                    }
+                }
+            }
+            let s = test.state.borrow();
+            assert!(s.print_mode(), "{setup}: top-right Print enters Print 3D workflow");
+            assert!(!s.modeling(), "{setup}: top-right Print must NOT stay in Design");
+            assert!(s.ui.in_mode(PlateMode::Design), "{setup}: lands on Print > Plate");
+            assert_eq!(s.render_mode(), RenderMode::Slice, "{setup}: activates Sliced view");
+            assert!(panels.contains(&Editor::Printer), "{setup}: reveals Printers panel");
+            assert!(prints.iter().any(|p| matches!(p, PrintAction::AskPrint(true))), "{setup}: asks to print");
+        }
+
+        // 2. From Electronics, clicking top-right Print switches to the 3D Print workflow + Printers.
+        {
+            let mut s = test.state.borrow_mut();
+            *s = AppState::default();
+            s.apply_core(&ShellAction::SetWorkspace(Workspace::Electronics));
+        }
+        let (emitted, prints, _, panels_in) = click_print(&mut test);
+        {
+            let mut s = test.state.borrow_mut();
+            for a in &emitted {
+                if let Some(sa) = a.downcast_ref::<ShellAction>() {
+                    s.apply_core(sa);
+                }
+            }
+        }
+        let s = test.state.borrow();
+        assert!(s.print_mode() && !s.modeling(), "Electronics: top-right Print enters Print 3D workflow");
+        assert_eq!(s.render_mode(), RenderMode::Slice, "Electronics: enters Sliced view");
+        assert!(panels_in.contains(&(Workspace::Design, Editor::Printer)), "Electronics: reveals Printers in 3D workspace");
+        assert!(prints.iter().any(|p| matches!(p, PrintAction::AskPrint(true))), "Electronics: asks to print");
     }
 }

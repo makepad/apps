@@ -740,6 +740,7 @@ script_mod! {
         keymap_help := FabKeymapHelp{}
         about := FabAbout{}
         trash_ask := FabTrashAsk{}
+        save_ask := FabSaveAsk{}
         command_palette := FabCommandPalette{}
         // Menus sit under the tooltip layer and over everything else:
         // children handle events in reverse order, so only a top-of-shell
@@ -773,7 +774,7 @@ enum ViewportMenuMode {
 }
 
 impl ViewportMenuMode {
-    const ALL: [Self; 4] = [Self::Design, Self::Print, Self::Analysis, Self::Product];
+    const ALL: [Self; 4] = [Self::Design, Self::Analysis, Self::Print, Self::Product];
 
     fn id(self) -> LiveId {
         match self {
@@ -828,6 +829,10 @@ impl ViewportMenuMode {
                 cx.action(ShellAction::SetPlateMode(PlateMode::Design));
                 if state.is_some_and(|s| s.print.test_mode) {
                     cx.action(crate::print::PrintAction::TestMode(false));
+                }
+                cx.action(ShellAction::SetRenderMode(RenderMode::Slice));
+                if state.is_none_or(|s| !s.ui.on_screen(Editor::Slicer)) {
+                    cx.action(ShowPanel(Editor::Slicer));
                 }
             }
             Self::Analysis => {
@@ -3831,6 +3836,7 @@ impl Widget for FabShell {
                 s.ui.keymap_help_open
                     || s.ui.about_open
                     || !s.ui.trash_ask.is_empty()
+                    || s.ui.save_ask.is_some()
                     || s.ui.command_palette_open
             });
             if !keymap::capturing()
@@ -4008,7 +4014,7 @@ impl Widget for FabShell {
             // When no area holds Analysis, it comes and goes beside the lists (`slice_beside`)
             // or Slicer; when an area already holds it, entering Slice or Force brings it forward
             // and opens its section.
-            let slice = state.print.play.active;
+            let slice = state.print.play.active && !state.modeling();
             if self.slice_shown != slice {
                 self.slice_shown = slice;
                 if slice {
@@ -4063,7 +4069,7 @@ impl Widget for FabShell {
             let cur_vp_mode = ViewportMenuMode::from_state(state);
             if self.last_viewport_mode != Some(cur_vp_mode) {
                 self.last_viewport_mode = Some(cur_vp_mode);
-                if want_ws.is_none() && self.pending_viewport_mode.is_none() {
+                if self.pending_viewport_mode.is_none() {
                     if let Some(inst) = self.active_viewport_instance() {
                         self.viewport_modes.insert(inst, cur_vp_mode);
                     }

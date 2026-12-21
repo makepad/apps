@@ -87,6 +87,7 @@ pub struct ViewPrefs {
     pub arm: bool,
     pub scan: bool,
     pub workspaces: crate::workspaces::Workspaces,
+    pub slicer_presets: Vec<crate::print::presets::SlicerPreset>,
     pub scan_colour: bool,
     pub scan_cameras: bool,
     pub ortho: bool,
@@ -118,18 +119,21 @@ impl ViewPrefs {
             arm: v("arm") == Some("1"),
             scan: v("scan") == Some("1"),
             workspaces,
+            slicer_presets: Vec::new(),
             scan_colour: v("scan_colour") != Some("0"),
             scan_cameras: v("scan_cameras") != Some("0"),
             ortho: v("ortho") == Some("1"),
         }
     }
 
-    /// Reads `view.prefs` (at most once) and `view.workspaces.ron` (at most once).
+    /// Reads `view.prefs` (at most once), `view.workspaces.ron`, and `view.slicer_presets.json`.
     pub fn load() -> Self {
         let text = read_prefs().unwrap_or_default();
         let code = parse_code(&text);
         let workspaces = crate::workspaces::Workspaces::load_with_code(code);
-        Self::from_text(&text, workspaces)
+        let mut prefs = Self::from_text(&text, workspaces);
+        prefs.slicer_presets = crate::print::presets::load_presets();
+        prefs
     }
 }
 
@@ -320,6 +324,19 @@ pub fn workspaces_path() -> Option<PathBuf> {
     path().map(|p| p.with_extension("workspaces.ron"))
 }
 
+/// Where user-saved slicer presets live beside `view.prefs` (`~/.makepad/fab/view.slicer_presets.json`).
+pub fn slicer_presets_path() -> Option<PathBuf> {
+    if cfg!(target_arch = "wasm32") {
+        return None;
+    }
+    path().map(|p| p.with_extension("slicer_presets.json"))
+}
+
+#[cfg(test)]
+pub(crate) fn test_fresh_prefs() -> tests::FreshPrefs {
+    tests::FreshPrefs::new()
+}
+
 /// The Scan view draws the scan in the cameras' colours; it starts on.
 pub fn load_scan_colour() -> bool {
     load("scan_colour").as_deref() != Some("0")
@@ -443,10 +460,10 @@ mod tests {
     }
 
     /// A file no run has used, this thread's until the guard drops (which removes it).
-    struct FreshPrefs(PathBuf);
+    pub(crate) struct FreshPrefs(PathBuf);
 
     impl FreshPrefs {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
             let p = std::env::temp_dir().join(format!("fab-view-prefs-{}-{nanos}", std::process::id()));
             assert!(!p.exists(), "a fresh prefs file: {} is new", p.display());
@@ -460,6 +477,7 @@ mod tests {
             PREFS.with(|cell| *cell.borrow_mut() = None);
             let _ = std::fs::remove_file(&self.0);
             let _ = std::fs::remove_file(self.0.with_extension("workspaces.ron"));
+            let _ = std::fs::remove_file(self.0.with_extension("slicer_presets.json"));
         }
     }
 

@@ -1006,11 +1006,11 @@ script_mod! {
             FabTip{ text: "Design: model parts and sketches free of the printer plate"
                 m_design := mod.widgets.FabModeTab{ text: "Design" a11y: {label: "Design"} }
             }
-            FabTip{ text: "Print: arrange on the plate, slice, test prints, monitor and mechanics"
-                m_print := mod.widgets.FabModeTab{ text: "Print" a11y: {label: "Print"} }
-            }
             FabTip{ text: "Analysis: inspect printability — overhangs, thin walls, flimsy details, bed stability, narrow gaps and mesh health"
                 m_analysis := mod.widgets.FabModeTab{ text: "Analysis" a11y: {label: "Analysis"} }
+            }
+            FabTip{ text: "Print: arrange on the plate, slice, test prints, monitor and mechanics"
+                m_print := mod.widgets.FabModeTab{ text: "Print" a11y: {label: "Print"} }
             }
             FabTip{ text: "Product: assembled device, kit layout, build steps and product shot"
                 m_product := mod.widgets.FabModeTab{ text: "Product" a11y: {label: "Product"} }

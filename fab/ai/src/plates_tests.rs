@@ -784,3 +784,73 @@ fn delete_moves_the_id_folder_first_and_a_refused_one_moves_nothing_else() {
     assert!(file.exists(), "the project's file is still there to open");
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn has_unsaved_changes_tracks_demos_untitled_and_saved_plates() {
+    let root = root("unsaved-changes");
+    let mut s = session(&root);
+    assert!(!s.has_unsaved_changes(), "fresh empty session has no unsaved changes");
+
+    // An unedited built-in demo is clean (even though it contains solids and has no saved file).
+    s.open_demo(block("demo"), "demo").unwrap();
+    assert!(!s.has_unsaved_changes(), "unedited demo should not prompt to save");
+
+    // Editing the demo marks it dirty (and forks it on autosave).
+    edit_saved(&mut s, "25%");
+    assert!(s.has_unsaved_changes(), "edited demo has unsaved changes");
+
+    // Saving clears the unsaved-changes flag.
+    let saved_path = root.join("SavedDemo.fab.splash");
+    s.save(Some(saved_path)).unwrap();
+    assert!(!s.has_unsaved_changes(), "saved plate is clean immediately after save");
+
+    // Further edits mark the saved plate dirty again; undoing back to saved makes it clean.
+    edit_saved(&mut s, "40%");
+    assert!(s.has_unsaved_changes(), "editing a saved plate marks it unsaved");
+    assert!(s.undo_redo(fab_model::HistoryAction::Undo).ok);
+    assert!(!s.has_unsaved_changes(), "undoing back to the saved state clears unsaved changes");
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn discard_and_new_discards_unsaved_plate_and_reverts_saved_plate() {
+    let root = root("discard-and-new");
+    let mut s = session(&root);
+
+    // 1. Unsaved plate with geometry: Don't Save removes the discarded plate and starts a clean empty scene.
+    s.replace_model(block("Scratch"), None).unwrap();
+    s.autosave().unwrap();
+    let scratch_id = s.plate.clone().expect("unsaved plate has an id");
+    assert!(s.has_unsaved_changes());
+    assert!(store(&root).read(&scratch_id).is_some());
+
+    s.discard_and_new(None).unwrap();
+    assert!(!s.has_unsaved_changes(), "new empty plate is clean");
+    assert!(s.model.is_empty(), "new plate starts with an empty scene");
+    assert!(store(&root).read(&scratch_id).is_none(), "discarded unsaved plate is removed from the store");
+
+    // 2. Previously saved plate with unsaved edits: Don't Save clears its dirty working copy,
+    // starts a clean empty scene, and reopening the saved plate loads the saved file as-is.
+    s.replace_model(block("Bracket"), None).unwrap();
+    let saved_path = root.join("Bracket.fab.splash");
+    s.save(Some(saved_path.clone())).unwrap();
+    let bracket_id = s.plate.clone().expect("saved plate id");
+    edit_saved(&mut s, "45%");
+    assert_eq!(infill(&s).as_deref(), Some("45%"));
+    assert!(s.has_unsaved_changes());
+    assert!(store(&root).read(&bracket_id).unwrap().modified);
+
+    s.discard_and_new(None).unwrap();
+    assert!(s.model.is_empty(), "scene is cleared to a brand-new empty plate");
+    assert!(!s.has_unsaved_changes());
+    let rec = store(&root).read(&bracket_id).expect("saved plate stays in the store");
+    assert!(!rec.modified, "discarding unsaved edits clears the saved plate's dirty marker");
+
+    // Switching back to the saved plate loads the saved file without the discarded 45% infill edit.
+    s.switch(&bracket_id).unwrap();
+    assert_eq!(infill(&s), None, "reopening saved plate restores its saved state without discarded edits");
+    assert!(!s.has_unsaved_changes());
+
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -2143,7 +2143,6 @@ pub(crate) fn is_blend_geometric_refusal(msg: &str) -> bool {
         || msg.contains("edges lie in one plane: there is no corner to cut")
 }
 
-#[cfg(test)]
 pub(crate) fn is_blend_no_room_msg(msg: &str) -> bool {
     msg.contains("does not fit") && msg.contains("a face it runs onto is narrower than that")
 }

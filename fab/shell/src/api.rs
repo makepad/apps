@@ -2177,6 +2177,28 @@ impl NavScheme {
     }
 }
 
+/// Prompt shown over the shell when an action (such as `Cmd+N` / File › New…) would leave a
+/// project with unsaved changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavePrompt {
+    /// Human-readable project name (without the `*` dirty suffix).
+    pub name: String,
+    /// True when the project already has a file on disk (`Save` writes in place); false when it
+    /// has never been saved to a file yet (`Save…` opens the Save As dialog).
+    pub has_file: bool,
+}
+
+/// The person's response to [`SavePrompt`] (`FabSaveAsk`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavePromptChoice {
+    /// Save changes first (in place or via Save As), then continue with the pending action.
+    Save,
+    /// Continue with the pending action without saving changes.
+    Discard,
+    /// Dismiss the prompt and stay on the current project.
+    Cancel,
+}
+
 /// UI chrome state. Everything a panel needs to draw itself.
 #[derive(Clone, Debug)]
 pub struct UiState {
@@ -2243,6 +2265,8 @@ pub struct UiState {
     pub about_tab: AboutTab,
     /// The plates the Trash question is open for (`FabTrashAsk`); none: it is closed.
     pub trash_ask: Vec<String>,
+    /// Unsaved-changes confirmation dialog (`FabSaveAsk`); `None` when closed.
+    pub save_ask: Option<SavePrompt>,
     /// The page the Model sources editor shows.
     pub sources_page: SourcesPage,
     /// An editor shown alone over the workspace (Edit › 3D Model Sources…), until Back or
@@ -2501,6 +2525,7 @@ impl Default for UiState {
             about_open: false,
             about_tab: AboutTab::About,
             trash_ask: Vec::new(),
+            save_ask: None,
             sources_page: SourcesPage::Settings,
             page: None,
             document_name: String::new(),
@@ -3253,12 +3278,16 @@ pub enum PartAction {
     Study { object: String, edit: StudyEdit },
     /// These objects' override of a slicer setting; `None` puts them back on the global one.
     SetPrintSetting { objects: Vec<String>, key: String, value: Option<String> },
+    /// Replace these objects' slicer overrides with `settings` in one undoable step.
+    ApplyPrintSettings { objects: Vec<String>, settings: Vec<(String, String)> },
     /// These objects follow the global settings again.
     ClearPrintSettings { objects: Vec<String> },
     /// The others take this object's overrides.
     CopyPrintSettings { from: String, to: Vec<String> },
     /// The plate's global slicer setting; `None` puts it back on the profile.
     SetPlateSetting { key: String, value: Option<String> },
+    /// Replace the plate's global slicer overrides with `settings` in one undoable step.
+    ApplyPlateSettings { settings: Vec<(String, String)> },
     /// The plate's global set back to the profile.
     ClearPlateSettings,
     /// Its origin to `at` on the bed (mm), turned about it to `rotate` about Z (degrees).
@@ -6363,7 +6392,11 @@ impl AppState {
             self.view.overlays = overlays;
         }
         self.print.play.active = prefs.slice;
+        if self.print.play.active {
+            self.ui.modeling = false;
+        }
         self.print.finish = prefs.surface;
+        self.print.slicer_presets = prefs.slicer_presets;
         self.ui.nav = prefs.nav;
         self.ui.modelling = prefs.modelling;
         self.ui.invert_wheel = prefs.invert_wheel;
@@ -6464,7 +6497,7 @@ impl AppState {
     pub fn render_mode(&self) -> RenderMode {
         if self.force_shown() {
             RenderMode::Force
-        } else if self.print.play.active {
+        } else if self.print.play.active && !self.modeling() {
             RenderMode::Slice
         } else {
             match self.view.look {
@@ -6545,6 +6578,29 @@ impl AppState {
         self.ui.modeling = true;
         self.ui.lay_flat = false;
         self.ui.page = None;
+        self.print.play.active = false;
+        self.print.play.playing = false;
+    }
+
+    /// Prepares the layout for a new Print project: `3D modeling` workspace in the Print workflow
+    /// with the 3D view on the left (floating Parts card visible) and a right-hand dock holding
+    /// `Slicer` and `Printers` tabs (with `Printers` active), with the slicer view active.
+    pub fn open_print_project_view(&mut self) {
+        self.switch_workspace(|ui| {
+            ui.workspaces.open_print_project_view();
+            ui.plate_mode = PlateMode::Design;
+        });
+        self.ui.modeling = false;
+        self.ui.lay_flat = false;
+        self.ui.page = None;
+        self.ui.parts_sidebar = true;
+        self.ui.part_sidebar = true;
+        self.ui.part_side_tab = PartSideTab::Parts;
+        self.ui.tests_sidebar = false;
+        self.force.active = false;
+        self.print.play.active = true;
+        self.print.play.playing = false;
+        self.print.overlay = fab_printability::SurfaceOverlay::None;
     }
 
     /// Close the Project browser (`Editor::Plates`) tab/dock in the current workspace. When
@@ -7703,6 +7759,14 @@ impl AppState {
                 self.ui.trash_ask = plates.clone();
                 true
             }
+            AskSaveChanges(prompt) => {
+                self.ui.save_ask = prompt.clone();
+                true
+            }
+            ResolveSaveChanges(_) => {
+                self.ui.save_ask = None;
+                true
+            }
             // External Resources and Licences and 3D Model Sources live as tabs of the About dialog.
             ShowModelSources(Some(SourcesPage::Licences)) | ModelSourcesPage(SourcesPage::Licences) => {
                 self.ui.about_open = true;
@@ -7735,9 +7799,14 @@ impl AppState {
                 true
             }
             SetModeling(on) => {
-                let changed = std::mem::replace(&mut self.ui.modeling, *on) != *on;
+                let mut changed = std::mem::replace(&mut self.ui.modeling, *on) != *on;
                 if *on {
                     self.ui.lay_flat = false;
+                    if self.print.play.active {
+                        self.print.play.active = false;
+                        self.print.play.playing = false;
+                        changed = true;
+                    }
                 }
                 changed
             }
@@ -8155,6 +8224,10 @@ pub enum ShellAction {
     /// Ask whether to move plates' files to the Trash (a dialog at the window's centre), or
     /// close the question (none).
     AskTrashPlates(Vec<String>),
+    /// Open or close the unsaved-changes confirmation dialog (`FabSaveAsk`).
+    AskSaveChanges(Option<SavePrompt>),
+    /// The person answered the unsaved-changes confirmation dialog (`Save`, `Don't Save`, or `Cancel`).
+    ResolveSaveChanges(SavePromptChoice),
     /// The progress card of a job that failed was closed.
     CloseProgressCard,
     LoadStarted(PathBuf),

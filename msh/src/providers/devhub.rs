@@ -4,6 +4,7 @@
 use super::{literal_words, Reply};
 use makepad_devhub_client::{ask, proto};
 use makepad_msh_core::{Block, CancelToken, MshValue, SplashFrontEnd};
+use makepad_remote::app as remote;
 use makepad_strict_json::{self as json, obj, s, Value};
 use std::{sync::Arc, time::Duration};
 
@@ -13,6 +14,8 @@ devhub test <lane> <pkg> [--live] [test flags]
 devhub check <lane> <pkg> [--cost small|medium|large] [--needs k=v,...]
 devhub live start <app> --lane <lane> [--cost size] [--needs k=v,...] [-- args...]
 devhub live list [--all] | get <id> | look|act|wait|sync|stop <id> ... --lane <lane>
+devhub live act <id> click|move|mouse|drag|scroll|key|type|text|ui|resize|close|quit|tweak|status|windows|tools|log|stacks|grab|gseq|gq ... --lane <lane>
+Use devhub live look <id> --lane <lane> for an inline frame. The master saves grab, gseq and gq captures.
 devhub job list [--all] | wait <id...> [--any] | result <id> [--tail] | cancel|release <id...>
 devhub job submit --lane <lane> [--cost size] -- makepad check|test <pkg> [flags]
 devhub land rc-<lane> [apps=rc-<lane>] | status [all|branch] | wait <id|branch> | rule | paused
@@ -303,18 +306,13 @@ impl Hub<'_> {
             ("look", [secs]) if seconds(secs) => {}
             ("wait", ["patched" | "verdict" | "settled" | "frame", tail @ ..])
                 if tail.is_empty() || tail.len() == 1 && seconds(tail[0]) => {}
-            ("act", ["state" | "status" | "windows" | "tools" | "log" | "stacks" | "grab" | "gseq" | "gq" | "click" | "move" |
-                "drag" | "scroll" | "key" | "type" | "resize" | "close" | "quit" | "tweak", ..]) => {}
+            ("act", args) => return self.act(&lane, id, args),
             _ => return Err("unsupported live operation or invalid arguments".into()),
         }
         if verb == "look" { rest.push("--image"); }
         let line = format!("live --as {lane} {verb} {id} {}", rest.join(" "));
         let v = self.one("live", line.trim_end())?;
         match verb {
-            "act" => {
-                if v.get("lines").and_then(Value::as_arr).is_none() { return Err("live act: missing output".into()); }
-                Ok(output(lines(&v, "lines")))
-            }
             "look" => {
                 if let Some(data) = v.get("png") {
                     let encoded = data.as_str().ok_or("live look: missing image data")?;
@@ -342,6 +340,54 @@ impl Hub<'_> {
                 live_status(&v, verdict)
             }
         }
+    }
+
+    fn act(&mut self, lane: &str, id: &str, args: &[&str]) -> Result<Reply, String> {
+        let mut argv: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        match args {
+            ["state", ..] => argv[0] = "status".into(),
+            ["type", text] if !text.contains('=') => argv = vec!["text".into(), format!("t={text}")],
+            ["type", ..] => argv[0] = "text".into(),
+            ["scroll", ..] => {
+                argv[0] = "mouse".into();
+                argv.push("k=scroll".into());
+            }
+            ["status" | "windows" | "tools" | "log" | "stacks" | "click" |
+                "move" | "mouse" | "drag" | "key" | "text" | "ui" | "resize" | "close" | "quit" | "tweak" |
+                "grab" | "gseq" | "gq", ..] => {}
+            [verb, ..] => return Err(format!("live act: unsupported action {verb}")),
+            [] => return Err("live act needs an action".into()),
+        }
+        // A JSON request reserves 'cmd' for its verb. The remote encoder
+        // gives the Command-key modifier its alternative spelling, 'logo'.
+        let capture = remote::client_side(&argv);
+        let body = if capture {
+            if argv.iter().any(|a| a.contains(char::is_whitespace)) {
+                return Err("live act: capture options must be single words".into());
+            }
+            argv.join(" ")
+        } else if matches!(argv[0].as_str(), "key" | "mouse" | "click" | "drag" | "move" | "ui" | "text")
+            && argv.iter().any(|a| a.trim_start_matches("--").starts_with("cmd=")) {
+            let (words, kv) = remote::split_args(&argv);
+            remote::request_line(&words, &kv)
+        } else {
+            remote::typed_line(&argv)
+        };
+        let reply = self.one("live", &format!("live --as {lane} act {id} {body}"))?;
+        let rows = reply.get("lines").and_then(Value::as_arr).ok_or("live act: missing output")?;
+        let mut text = String::new();
+        if capture { text.push_str("Capture on the master\n"); }
+        for row in rows {
+            let line = row.as_str().ok_or("live act: invalid output")?;
+            // The master relays the cmd service's error records in its lines.
+            if line.starts_with("{\"err\":") {
+                let record = json::parse(line.as_bytes()).map_err(|_| "live act: invalid error record")?;
+                return Err(record.get("err").and_then(Value::as_str).unwrap_or("live act: invalid error record").into());
+            }
+            text.push_str(line);
+            text.push('\n');
+        }
+        Ok(output(text))
     }
 
     fn job(&mut self, args: &[&str]) -> Result<Reply, String> {
@@ -682,6 +728,9 @@ mod tests {
     fn owner_and_live_action_go_together() {
         for (command, expected, reply, shown) in [
             ("act W8 click x=3 y=9", "act W8 click x=3 y=9", r#"{"lines":["clicked"]}"#, "clicked"),
+            ("act W8 scroll dy=4", "act W8 mouse dy=4 k=scroll", r#"{"lines":["ok"]}"#, "ok"),
+            ("act W8 mouse k=scroll dx=2", "act W8 mouse k=scroll dx=2", r#"{"lines":["ok"]}"#, "ok"),
+            ("act W8 state", "act W8 status", r#"{"lines":["ready"]}"#, "ready"),
             ("look W8 30", "look W8 30 --image", r#"{"path":"frame.png","lines":["unverified: old"]}"#, "unverified: old"),
             ("sync W8", "sync W8", r#"{"id":"W8","queued":3}"#, "3 file(s)"),
             ("stop W8", "release W8", r#"{"id":"W8","state":"released"}"#, "released"),
@@ -694,6 +743,52 @@ mod tests {
             assert_eq!(block.status, 0, "{}", block.err);
             assert!(text(&block).contains(shown));
         }
+    }
+
+    #[test]
+    fn live_act_preserves_quoted_remote_inputs() {
+        for (command, verb) in [
+            ("key 't=two words' cmd=1", "key"),
+            ("type 'two words'", "text"),
+            ("text 't=two words'", "text"),
+            ("ui type 'q=Save as' 't=two words'", "ui"),
+        ] {
+            let block = invoke(&format!("devhub live act W8 {command} --lane lane"), &mut |target, service, line| {
+                assert_eq!((target, service), (None, "live"));
+                let req = makepad_remote::Req::parse(line.strip_prefix("live --as lane act W8 ").unwrap());
+                assert_eq!(req.cmd, verb);
+                assert_eq!(req.get("t"), Some("two words"));
+                if verb == "ui" {
+                    assert_eq!(req.pos, ["type"]);
+                    assert_eq!(req.get("q"), Some("Save as"));
+                } else {
+                    assert!(req.pos.is_empty());
+                }
+                if verb == "key" { assert_eq!(req.get("logo"), Some("1")); }
+                Ok(vec![r#"{"lines":["ok"]}"#.into()])
+            });
+            assert!(block.succeeded(), "{}", block.err);
+        }
+    }
+
+    #[test]
+    fn live_act_keeps_finite_captures_and_surfaces_remote_errors() {
+        for action in ["grab", "gseq n=2", "gq", "tweak grab", "tweak final"] {
+            let command = format!("devhub live act W8 {action} --lane lane");
+            let block = invoke(&command, &mut |_, service, line| {
+                assert_eq!(service, "live");
+                assert_eq!(line, format!("live --as lane act W8 {action}"));
+                Ok(vec![obj(vec![("lines", strings(&["frame.png"]))]).to_json()])
+            });
+            assert!(block.succeeded(), "{}", block.err);
+            assert!(text(&block).contains("Capture on the master"));
+            assert!(text(&block).contains("frame.png"));
+        }
+        let block = invoke("devhub live act W8 ui type q=prompt t=hello --lane lane", &mut |_, _, _| {
+            Ok(vec![obj(vec![("lines", strings(&[r#"{"err":"no matching node"}"#]))]).to_json()])
+        });
+        assert_ne!(block.status, 0);
+        assert!(block.err.contains("no matching node"));
     }
 
     #[test]

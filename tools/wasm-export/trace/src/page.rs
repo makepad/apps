@@ -348,6 +348,9 @@ impl Page {
             safe_right: 0.0,
             safe_bottom: 0.0,
             safe_left: 0.0,
+            posture_folded: false,
+            posture_api_available: false,
+            viewport_segments: Vec::new(),
         }
     }
 

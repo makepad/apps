@@ -106,6 +106,9 @@ mod tests {
             let rest = crate::rig_rest::rig_rest(&ops).unwrap();
             let built = build(&ops);
             let skeleton = built.document.skeleton().unwrap();
+            for clip in ["idle", "walk", "walk_back", "run", "sprint", "sit", "drive", "wave", "lean", "chat"] {
+                assert!(built.document.clips().contains_key(clip), "{name} lacks {clip}");
+            }
             for ((p, name), joint) in rest.pos.iter().zip(&rest.names).zip(&skeleton.joints) {
                 assert_eq!(joint.name, *name);
                 assert_eq!(joint.translation.map(|v| v as f32), *p);

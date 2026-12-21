@@ -3,6 +3,7 @@
 //! a UI signal wakes the drain.
 
 use crate::providers::{
+    devhub,
     guest::{
         command::unknown_head,
         pipe::PipeFs,
@@ -175,7 +176,9 @@ fn run(
             }
         };
         let ticket = request.ticket;
-        if let Some(block) = mpfs.run(&request.source, &request.cancel, Some(splash.as_ref()), session.cwd(), &home) {
+        let provider = devhub::run(&request.source, &request.cancel, Some(splash.as_ref()))
+            .or_else(|| mpfs.run(&request.source, &request.cancel, Some(splash.as_ref()), session.cwd(), &home));
+        if let Some(block) = provider {
             let content = Content::prepare(&block);
             let outputs = vec![Output { block, source: request.source, content, place: None }];
             let context = context(&session, &fs, &home, &fields, &bindings, guest.fallback);

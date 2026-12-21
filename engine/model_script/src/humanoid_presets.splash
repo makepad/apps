@@ -165,7 +165,7 @@
         skin: {melanin: 0.34 warmth: 0.29 freckles: 0.11}
         hair: {style: "swept" part: -0.46 color: "#422a20" tip_color: "#68412d" facial_hair: "stubble"}
         outfit: [
-            {kind: "shirt" color: "#e7d8ba" sleeve: 0.38}
+            {kind: "shirt" color: "#e7d8ba" material: "linen" open: true sleeve: 0.38}
             {kind: "trousers" color: "#a48d70"}
             {kind: "loafers" color: "#482d27"}
             {kind: "sunglasses" color: "#392827" accent_color: "#263033"}

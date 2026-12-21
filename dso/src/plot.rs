@@ -1871,15 +1871,17 @@ impl Widget for DsoPlot {
             let (current, preview) = visible[i];
             let visible = |p| current == Preset::Wave(p) || preview == Preset::Wave(p);
             let live = enabled[i] && frames[i].is_some();
-            if !live { self.live_records[i] = None; }
-            // Infinite preserves compatible deposits while the pane shows a different view.
-            if !live || !visible(RenderMode::Phosphor) && !(visible(RenderMode::Trace) && state.appearance.sample_dots) && !state.appearance.color_grade && state.appearance.persistence != crate::persistence::Persistence::Infinite {
+            // A view swiped away keeps its histories: swiping back reuses their textures, whose
+            // deposits age out by their own stamps (Infinite keeps compatible ones). Only a
+            // channel that stops drawing lets them go.
+            if !live {
+                self.live_records[i] = None;
                 self.phosphor[i] = None;
-            }
-            if !live || !(visible(RenderMode::Waterfall) || visible(RenderMode::Surface)) { self.waterfall_history[i] = None; }
-            if !live || !(visible(RenderMode::Spectrum) || visible(RenderMode::SpectrumScroll) || visible(RenderMode::SpectrumFlyout)) {
+                self.waterfall_history[i] = None;
                 self.spectrum_history[i] = None;
-            } else if let Some(frame) = frames[i].as_ref() { spectra[i] = state.spectrum_for(frame); }
+            } else if visible(RenderMode::Spectrum) || visible(RenderMode::SpectrumScroll) || visible(RenderMode::SpectrumFlyout) {
+                spectra[i] = frames[i].as_ref().and_then(|frame| state.spectrum_for(frame));
+            }
 
         }
         let status = plot_status_for_frames(&frames, self.history_record, state.status());
@@ -2160,6 +2162,49 @@ mod pane_tests {
         cx.end_pass_sized_turtle();
         list.end(&mut cx);
         cx.end_pass(&pass);
+    }
+
+    #[test]
+    fn swiped_away_views_keep_their_history_textures() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.set_global(Instrument::default());
+        let mut plot = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            super::script_mod(vm);
+            DsoPlot::script_new_with_default(vm)
+        });
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        let size = dvec2(400., 240.);
+        pass.set_size(&mut cx, size);
+        let mut draw_as = |cx: &mut Cx, mode| {
+            // the same record each time, received now: plots skip frames older than 3 s
+            let mut frames: crate::record_history::Frames = Default::default();
+            frames[1] = Some(Arc::new(test_waveform(7)));
+            let state = cx.get_global::<Instrument>();
+            state.snapshot = Some(Arc::new(crate::capture::Snapshot {
+                setup: Default::default(), ethernet_ip: None, trigger: None, status: String::new(),
+                frame: None, frames, active_channel: None, channel_enabled: Some([false, true, false, false]),
+            }));
+            state.set_channel_render_mode(Channel::Ch2, mode);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx = Cx2d::new(&mut draw);
+            cx.begin_pass(&pass, Some(1.0));
+            list.begin_always(&mut cx);
+            cx.begin_root_turtle(size, Layout::flow_down());
+            let _ = plot.draw_walk(&mut cx, &mut Scope::empty(), Walk::fill());
+            cx.end_pass_sized_turtle();
+            list.end(&mut cx);
+            cx.end_pass(&pass);
+            (plot.phosphor[1].is_some(), plot.waterfall_history[1].as_ref().map(|h| h.atlas.texture_id()))
+        };
+        assert!(draw_as(&mut cx, RenderMode::Phosphor).0);
+        let (_, waterfall) = draw_as(&mut cx, RenderMode::Waterfall);
+        assert!(waterfall.is_some());
+        // Neither view draws in Trace; swiping back finds both as they were.
+        assert_eq!(draw_as(&mut cx, RenderMode::Trace), (true, waterfall));
+        assert_eq!(draw_as(&mut cx, RenderMode::Waterfall), (true, waterfall));
     }
 
     #[test]

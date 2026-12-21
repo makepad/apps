@@ -102,7 +102,18 @@ mod tests {
             let spec = preset_spec(name).unwrap();
             assert!(spec.warnings.is_empty(), "{name}: {:?}", spec.warnings);
             let t = std::time::Instant::now();
-            let built = build(&[ProgramOp::Character(Box::new(spec))]);
+            let ops = [ProgramOp::Character(Box::new(spec))];
+            let rest = crate::rig_rest::rig_rest(&ops).unwrap();
+            let built = build(&ops);
+            let skeleton = built.document.skeleton().unwrap();
+            for clip in ["idle", "walk", "walk_back", "run", "sprint", "sit", "drive", "wave", "lean", "chat"] {
+                assert!(built.document.clips().contains_key(clip), "{name} lacks {clip}");
+            }
+            for ((p, name), joint) in rest.pos.iter().zip(&rest.names).zip(&skeleton.joints) {
+                assert_eq!(joint.name, *name);
+                assert_eq!(joint.translation.map(|v| v as f32), *p);
+            }
+            assert_eq!(rest.names.len(), skeleton.joints.len());
             eprintln!("character {name}: {} ms, {} B", t.elapsed().as_millis(), built.compiled.glb.len());
         }
         // A preset on a preset takes its base's fields it does not set.

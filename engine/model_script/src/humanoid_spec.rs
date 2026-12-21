@@ -50,7 +50,8 @@ mod tests {
         let glb = &built.compiled.glb;
         let skin = SkinnedModel::parse_glb_validated(glb).unwrap();
         assert!(skin.gait_clips().is_some() && skin.joint_node("hand_r").is_some(), "{name}");
-        for clip in ["idle", "walk", "run", "jump", "stance_reach", "stance_stride"] {
+        for clip in ["idle", "walk", "walk_back", "run", "sprint", "jump", "stance_reach", "stance_stride",
+            "sit", "drive", "wave", "lean", "chat"] {
             assert!(skin.clip_index_exact(clip).is_some(), "{name} lacks {clip}");
         }
         let morph = AssetMorph::parse(glb, true).unwrap().expect("facial expressions");
@@ -79,7 +80,7 @@ mod tests {
     }
     designs!(studio_porcelain, athletic_runner, petite_bob, urban_jacket, tall_sculptor,
         heavy_brawler, cyber_ops, classic_blazer, amsterdam_cyclist, studio_painter,
-        gallery_curator, neutral);
+        gallery_curator, neutral, coastal_driver, record_collector, skatepark, bass_player);
 
     #[test]
     fn studio_portrait_fits_the_skin_and_morph_loaders() {

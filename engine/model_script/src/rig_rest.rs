@@ -1,7 +1,6 @@
 use makepad_model::{
-    character::{rest_joints, CHARACTER_JOINTS},
     templates::humanoid_skeleton,
-    transform::{add, quat_axis_angle, quat_mul, quat_normalize, quat_rotate, sub},
+    transform::{add, quat_axis_angle, quat_mul, quat_normalize, quat_rotate},
     Joint, Operation, ProgramOp, RigOperation, RigState, Skeleton,
 };
 
@@ -110,13 +109,7 @@ pub fn rig_rest(program: &[ProgramOp]) -> Option<RigRest> {
                 if !height.is_finite() || *height <= 0. { return None; }
                 skeleton = humanoid_skeleton(*height);
             }
-            ProgramOp::Character(spec) => {
-                let world = rest_joints(spec);
-                skeleton.joints = CHARACTER_JOINTS.iter().enumerate().map(|(i, &(name, parent))| {
-                    let base = parent.map_or([0.; 3], |p| world[p].1);
-                    Joint { name: name.into(), parent: parent.map(|p| p as u32), translation: sub(world[i].1, base) }
-                }).collect();
-            }
+            ProgramOp::Character(spec) => skeleton = makepad_model::character::rest_skeleton(spec),
             ProgramOp::Humanoid(spec) => {
                 if needs_fitted_rig(spec) { return None; }
                 skeleton = makepad_model::humanoid::rest_skeleton(spec);

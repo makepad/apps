@@ -79,7 +79,7 @@ mod tests {
     }
     designs!(studio_porcelain, athletic_runner, petite_bob, urban_jacket, tall_sculptor,
         heavy_brawler, cyber_ops, classic_blazer, amsterdam_cyclist, studio_painter,
-        gallery_curator, neutral);
+        gallery_curator, neutral, coastal_driver, record_collector, skatepark, bass_player);
 
     #[test]
     fn studio_portrait_fits_the_skin_and_morph_loaders() {

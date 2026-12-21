@@ -157,5 +157,55 @@
             {kind: "jeans" color: "#395269" material: "denim"}
             {kind: "sneakers" color: "#eee9df" accent_color: "#546d7f"}
         ]
+    }],
+    ["coastal_driver", {
+        name: "coastal_driver"
+        body: {height: 183 frame: 24 shoulders: 17 chest: 9 muscle: 24 waist: -11}
+        face: {jaw_width: 13 cheekbones: 8 nose_bridge: 25 brow_thickness: 23 smile: 0.24}
+        skin: {melanin: 0.34 warmth: 0.29 freckles: 0.11}
+        hair: {style: "swept" part: -0.46 color: "#422a20" tip_color: "#68412d" facial_hair: "stubble"}
+        outfit: [
+            {kind: "shirt" color: "#e7d8ba" sleeve: 0.38}
+            {kind: "trousers" color: "#a48d70"}
+            {kind: "loafers" color: "#482d27"}
+            {kind: "sunglasses" color: "#392827" accent_color: "#263033"}
+        ]
+    }],
+    ["record_collector", {
+        name: "record_collector"
+        body: {height: 168 frame: -29 hips: 25 seat: 13 waist: -15 shoulders: -19 bust: 13}
+        face: {nose_width: 34 nose_bridge: -21 eye_spacing: 13 lip_fullness: 27 brow_height: -11 smile: 0.47}
+        skin: {melanin: 0.72 warmth: 0.14}
+        hair: {style: "afro" volume: 0.56 color: "#241a1d" tip_color: "#392523"}
+        outfit: [
+            {kind: "tank" color: "#b5482b"}
+            {kind: "jeans" color: "#395877"}
+            {kind: "sneakers" color: "#f7eaca"}
+            {kind: "glasses" color: "#4b342e"}
+        ]
+    }],
+    ["skatepark", {
+        name: "skatepark"
+        body: {height: 177 frame: 14 fullness: -23 muscle: 21 calves: 11}
+        face: {chin_length: 6 cheekbones: 14 eye_tilt: 15}
+        skin: {melanin: 0.28 warmth: 0.18}
+        hair: {style: "spiky" length: 0.32 color: "#66462c" tip_color: "#b7935c"}
+        outfit: [
+            {kind: "tshirt" color: "#24494c" sleeve: 0.44 ease: 0.24}
+            {kind: "shorts" color: "#867763"}
+            {kind: "sneakers" color: "#282422" accent_color: "#ece4cc"}
+        ]
+    }],
+    ["bass_player", {
+        name: "bass_player"
+        body: {height: 181 shoulders: 18 chest: 22 frame: 26 fullness: 13}
+        face: {jaw_width: 18 chin_length: 13 brow_thickness: 9}
+        skin: {melanin: 0.41 redness: 0.16}
+        hair: {style: "mohawk" color: "#251e27" tip_color: "#96353a" facial_hair: "goatee"}
+        outfit: [
+            {kind: "jacket" material: "leather" color: "#302c2e"}
+            {kind: "cargo" color: "#53544b"}
+            {kind: "boots" color: "#332921"}
+        ]
     }]
 ]

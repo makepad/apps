@@ -37,6 +37,10 @@ makepad-app-module = { path = "../../../libs/app_module" }
 makepad-ai-services = { path = "../../../libs/ai/services" }
 makepad-msh-core = { path = "../../../libs/msh_core" }
 makepad-msh-splash = { path = "../../../libs/msh_splash" }
+makepad-base64 = { path = "../../../libs/base64" }
+makepad-devhub-client = { path = "../../../libs/devhub/client" }
+makepad-remote = { path = "../../../libs/remote" }
+makepad-strict-json = { path = "../../../libs/strict_json" }
 makepad-image-decode = { path = "../../../libs/image_decode" }
 # The Linux VM splice: its host session, its terminal and, for the shell's
 # filesystem wrapper, the Trash types its provider trait names.

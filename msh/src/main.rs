@@ -54,6 +54,9 @@ impl AppMain for App {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
         if let Event::Custom(json) = event {
             if let Some(makepad_wm_api::WmEvent::CloseRequested) = makepad_wm_api::WmEvent::parse(json) {
+                if let Some(mut view) = self.ui.widget(cx, ids!(msh)).borrow_mut::<MshView>() {
+                    view.shutdown(cx);
+                }
                 cx.quit();
                 return;
             }

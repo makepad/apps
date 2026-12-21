@@ -878,6 +878,10 @@ fn diagnostic(source: &str, at: usize, message: &str) -> String {
 
 impl Widget for MshView {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if matches!(event, Event::Shutdown) {
+            self.shutdown(cx);
+            return;
+        }
         if matches!(event, Event::Startup) {
             self.ensure_started(cx);
         }
@@ -1021,5 +1025,29 @@ impl Widget for MshView {
             cx.cx.show_text_ime(self.draw_focus.area(), rect.size * 0.5);
         }
         DrawStep::done()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_cancels_active_and_queued_requests() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let mut shell = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::script_mod(vm);
+            MshView::script_new(vm)
+        });
+        let active = CancelToken::new();
+        let queued = CancelToken::new();
+        shell.cancels.insert(1, active.clone());
+        shell.cancels.insert(2, queued.clone());
+        shell.handle_event(&mut cx, &Event::Shutdown, &mut Scope::empty());
+        assert!(active.cancelled() && queued.cancelled());
+        assert!(shell.cancels.is_empty());
+        shell.shutdown(&mut cx);
     }
 }

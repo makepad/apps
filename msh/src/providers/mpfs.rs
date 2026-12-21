@@ -9,14 +9,13 @@
 //! Paths inside a volume are listed as text, never as msh paths: those name
 //! host files, which a row would open.
 
+use super::{literal_words, Reply};
 use fs_mpfs::{
     accessor::{open_target, ExecOutcome, MpfsSession, OpenOpts},
     fsck, Error, FileType, Inode, Mpfs, MpfsBlockDevice, ROOT,
 };
 use makepad_msh_core::{
-    lexer::{self, Kind},
-    Block, BlockId, CancelToken, MshValue, PartKind, Row, RowId, RunId, SplashFrontEnd, StreamStats, TableBatch,
-    View,
+    Block, BlockId, CancelToken, MshValue, Row, RowId, RunId, SplashFrontEnd, TableBatch,
 };
 use std::{
     collections::{HashSet, VecDeque},
@@ -42,24 +41,6 @@ struct Attached {
     rw: bool,
 }
 
-/// What a command shows, and its exit status.
-struct Reply {
-    status: i32,
-    value: Option<MshValue>,
-    view: View,
-    note: String,
-}
-
-impl Reply {
-    fn value(value: MshValue) -> Self {
-        Self { status: 0, value: Some(value), view: View::Auto, note: String::new() }
-    }
-
-    fn table(batch: TableBatch) -> Self {
-        Self { view: View::Table, ..Self::value(MshValue::Table(Arc::new(batch))) }
-    }
-}
-
 impl MpfsProvider {
     /// The block for an `mpfs` or `snap` line; `None` leaves the line to others.
     pub fn run(
@@ -77,7 +58,7 @@ impl MpfsProvider {
         let result = if cancel.cancelled() {
             Err("interrupted".into())
         } else {
-            words(source, engine).and_then(|words| {
+            literal_words(source, engine).and_then(|words| {
                 let words: Vec<&str> = words.iter().map(String::as_str).collect();
                 match words.split_first() {
                     Some((&"snap", args)) => self.snap(args),
@@ -86,25 +67,7 @@ impl MpfsProvider {
                 }
             })
         };
-        let reply = result.unwrap_or_else(|error| Reply {
-            status: if cancel.cancelled() { 130 } else { 1 },
-            value: None,
-            view: View::Auto,
-            note: format!("{head}: {error}\n"),
-        });
-        // Serial 0: the session does not know this block, so it has no `$N`.
-        Some(Arc::new(Block {
-            run: RunId { block: BlockId { session: 0, serial: 0 }, gen: 1 },
-            status: reply.status,
-            sealed: true,
-            no_match: false,
-            pages: reply.value.into_iter().collect(),
-            err: reply.note,
-            receipts: Vec::new(),
-            requests: Vec::new(),
-            view: reply.view,
-            stats: StreamStats::default(),
-        }))
+        Some(Reply::block(head, cancel, result))
     }
 
     fn mpfs(&mut self, args: &[&str], cwd: &Path, home: &Path) -> Result<Reply, String> {
@@ -380,20 +343,6 @@ fn walk(fs: &mut Volume, path: &str, follow: bool) -> Result<(String, Inode), St
 /// reads a leading `:` as its host-transfer mark.
 fn inside(path: &str) -> String {
     if path.starts_with('/') { path.into() } else { format!("/{path}") }
-}
-
-/// The literal words of the line: nothing is expanded.
-fn words(source: &str, engine: Option<&dyn SplashFrontEnd>) -> Result<Vec<String>, String> {
-    let tokens = lexer::lex(source.trim(), engine).map_err(|diag| diag.message)?;
-    tokens.into_iter().map(|token| {
-        let Kind::Word(word) = token.kind else {
-            return Err("`mpfs` and `snap` lines cannot be piped, chained or redirected".into());
-        };
-        word.parts.into_iter().map(|part| match part.kind {
-            PartKind::Literal(text) => Ok(text),
-            PartKind::Ref(_) | PartKind::Island(_) => Err("quote `$` with single quotes: it is not expanded here".into()),
-        }).collect()
-    }).collect()
 }
 
 fn detached() -> String {

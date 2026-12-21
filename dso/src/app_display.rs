@@ -127,7 +127,8 @@ impl App {
                 "HDMI-A-1", 1701, "makepad-rigol-hdmi",
             ) { eprintln!("DSO secondary display: {e}"); }
         }
-        let options = connection::Connection::parse(std::env::args().skip(1), std::env::var("MAKEPAD_DSO_ADDR").ok());
+        let lane = std::env::var_os("MAKEPAD_TEST_LANE").is_some_and(|lane| !lane.is_empty());
+        let options = connection::Connection::parse(std::env::args().skip(1), std::env::var("MAKEPAD_DSO_ADDR").ok(), lane);
         match options.and_then(|c| {
             state.viewer = c.is_viewer();
             c.start()

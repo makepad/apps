@@ -351,6 +351,7 @@ impl Page {
             posture_folded: false,
             posture_api_available: false,
             viewport_segments: Vec::new(),
+            display_rotation: 0,
         }
     }
 

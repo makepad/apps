@@ -4,12 +4,17 @@
 //!
 //! The repairs run on a pool worker: the kernel finishes its writes (a cache wipe, a kernel
 //! image check) before it restarts, and the UI thread never waits for that.
+use crate::host::Instant;
 use makepad_widgets::makepad_platform::thread::{Class, TaskHandle};
-use makepad_widgets::*;
+use makepad_widgets::{event::TouchState, makepad_script::*, *};
+use std::time::Duration;
 
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
+    use mod.dso.send.*
+
+    let now = mod.dso.state.safe_mode
 
     let RepairKey = ButtonFlat{
         width: Fit height: 44 margin: 0 padding: Inset{left: 18 right: 18}
@@ -53,6 +58,7 @@ script_mod! {
 
     mod.widgets.DsoSafeModeBanner = SolidView{
         visible: false
+        bind +: {visible: || now.shown}
         width: Fill height: Fill
         new_batch: true
         cursor: MouseCursor.Default grab_key_focus: false
@@ -85,6 +91,8 @@ script_mod! {
                 Filler{}
                 safe_mode_hide := RepairKey{
                     text: "Continue to Scope"
+                    on_click: || safe_mode(SafeModeCmd.Hide)
+                    bind +: {disabled: || now.busy}
                     draw_text +: {color: #xd9c9a6 text_style: theme.font_regular{font_size: 13}}
                     draw_bg +: {fill: #x1d170e edge: #x8a7650}
                 }
@@ -103,6 +111,7 @@ script_mod! {
                     safe_mode_retry_tile := RepairTile{
                         safe_mode_retry := RepairTitle{
                             text: "Retry Normal Boot"
+                            on_click: || safe_mode(SafeModeCmd.RetryNormal) bind +: {disabled: || now.busy}
                             draw_text +: {color: #x1d1404 color_hover: #x000000 color_down: #x000000}
                             draw_bg +: {fill: #xffbf40 edge: #xffd98a}
                         }
@@ -112,7 +121,8 @@ script_mod! {
                         }}
                     }
                     safe_mode_rollback_tile := RepairTile{
-                        safe_mode_rollback := RepairTitle{text: "Roll Back Update"}
+                        bind +: {visible: || now.rollback}
+                        safe_mode_rollback := RepairTitle{text: "Roll Back Update" on_click: || safe_mode(SafeModeCmd.RollBack) bind +: {disabled: || now.busy}}
                         RepairHint{hint +: {text: "Switch back to the previous working system image"}}
                     }
                 }
@@ -120,11 +130,11 @@ script_mod! {
                     width: Fill height: 92
                     flow: Right spacing: 14
                     safe_mode_reset_tile := RepairTile{
-                        safe_mode_reset := RepairTitle{text: "Reset Cache & Edits"}
+                        safe_mode_reset := RepairTitle{text: "Reset Cache & Edits" on_click: || safe_mode(SafeModeCmd.ResetLocal) bind +: {disabled: || now.busy}}
                         RepairHint{hint +: {text: "Clear cached JIT code and local source changes"}}
                     }
                     safe_mode_stock_tile := RepairTile{
-                        safe_mode_stock := RepairTitle{text: "Stock Rigol OS"}
+                        safe_mode_stock := RepairTitle{text: "Stock Rigol OS" on_click: || safe_mode(SafeModeCmd.StockOs) bind +: {disabled: || now.busy}}
                         RepairHint{hint +: {text: "Restore the original Rigol oscilloscope firmware"}}
                     }
                 }
@@ -133,7 +143,7 @@ script_mod! {
                 width: Fill height: 28 margin: Inset{top: 10}
                 align: Align{y: 0.5}
                 safe_mode_status := Label{
-                    text: ""
+                    bind +: {text: || now.status}
                     draw_text +: {color: #xffd98a text_style: theme.font_regular{font_size: 14}}
                 }
             }
@@ -155,6 +165,47 @@ const EBADMSG: i32 = -74;
 const ENOTSUP: i32 = -95;
 const ETIMEDOUT: i32 = -110;
 
+/// `mod.dso.state.safe_mode`.
+#[derive(ScriptState)]
+pub struct SafeState {
+    shown: bool,
+    busy: bool,
+    rollback: bool,
+    status: std::sync::Arc<str>,
+}
+
+/// `mod.dso.send.safe_mode`. Any script can send one, so it counts only with the tap on its key.
+#[derive(Script, ScriptHook, Clone, Copy, Debug, PartialEq)]
+pub enum SafeModeCmd {
+    #[pick] Hide,
+    RollBack,
+    ResetLocal,
+    RetryNormal,
+    StockOs,
+}
+
+impl SafeModeCmd {
+    fn key(self) -> &'static [LiveId] {
+        match self {
+            Self::Hide => ids!(safe_mode_hide),
+            Self::RollBack => ids!(safe_mode_rollback),
+            Self::ResetLocal => ids!(safe_mode_reset),
+            Self::RetryNormal => ids!(safe_mode_retry),
+            Self::StockOs => ids!(safe_mode_stock),
+        }
+    }
+
+    fn repair(self) -> Option<Repair> {
+        Some(match self {
+            Self::Hide => return None,
+            Self::RollBack => Repair::RollBack,
+            Self::ResetLocal => Repair::ResetLocal,
+            Self::RetryNormal => Repair::RetryNormal,
+            Self::StockOs => Repair::StockOs,
+        })
+    }
+}
+
 /// One tap on the popup: each ends in a restart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Repair {
@@ -169,26 +220,8 @@ pub enum Repair {
 }
 
 impl Repair {
+    #[cfg(test)]
     const ALL: [Self; 4] = [Self::RollBack, Self::ResetLocal, Self::RetryNormal, Self::StockOs];
-
-    fn button(self) -> &'static [LiveId] {
-        match self {
-            Self::RollBack => ids!(safe_mode_rollback),
-            Self::ResetLocal => ids!(safe_mode_reset),
-            Self::RetryNormal => ids!(safe_mode_retry),
-            Self::StockOs => ids!(safe_mode_stock),
-        }
-    }
-
-    /// Its tile: the button and the line that says what it does.
-    fn tile(self) -> &'static [LiveId] {
-        match self {
-            Self::RollBack => ids!(safe_mode_rollback_tile),
-            Self::ResetLocal => ids!(safe_mode_reset_tile),
-            Self::RetryNormal => ids!(safe_mode_retry_tile),
-            Self::StockOs => ids!(safe_mode_stock_tile),
-        }
-    }
 
     /// The `reboot_mode` it asks for: `REBOOT_ROLLBACK_KERNEL`, `REBOOT_RESET_LOCAL`,
     /// `REBOOT_RETRY_NORMAL`; the stock switch has a call of its own.
@@ -354,15 +387,17 @@ pub struct SafeModeBanner {
     state: SafeModeState,
     job: Option<TaskHandle<i32>>,
     poll: NextFrame,
+    /// The last press let go of, while a command of its key may still come.
+    released: Option<(Instant, Vec2d)>,
 }
 
 impl SafeModeBanner {
     /// Reads the boot flags once. On a normal boot the popup stays hidden for good.
-    pub fn start(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+    pub fn start(&mut self, cx: &mut Cx) {
         self.state = SafeModeState::new(system::boot_flags());
         if self.state.safe_mode() {
             eprintln!("DSO: Safe Mode (boot flags {:#x})", self.state.boot_flags);
-            self.show(cx, ui);
+            self.show(cx);
         }
     }
 
@@ -371,28 +406,23 @@ impl SafeModeBanner {
         self.state.visible()
     }
 
-    fn show(&self, cx: &mut Cx, ui: &WidgetRef) {
-        ui.widget(cx, ids!(safe_mode_banner)).set_visible(cx, self.state.visible());
-        if !self.state.visible() {
-            return;
-        }
-        for repair in Repair::ALL {
-            ui.widget(cx, repair.tile()).set_visible(cx, self.state.offers(repair));
-            ui.button(cx, repair.button()).set_enabled(cx, !self.state.busy());
-        }
-        ui.label(cx, ids!(safe_mode_status)).set_text(cx, self.state.status());
+    fn show(&self, cx: &mut Cx) {
+        cx.publish_state(SafeState {
+            shown: self.state.visible(),
+            busy: self.state.busy(),
+            rollback: self.state.offers(Repair::RollBack),
+            status: self.state.status().into(),
+        });
     }
 
-    pub fn handle_actions(&mut self, cx: &mut Cx, ui: &WidgetRef, actions: &Actions) {
-        if !self.state.visible() {
-            return;
-        }
-        if ui.button(cx, ids!(safe_mode_hide)).clicked(actions) {
+    pub fn command(&mut self, cx: &mut Cx, ui: &WidgetRef, cmd: &SafeModeCmd) {
+        let tapped = self.released.take().is_some_and(|(at, pos)| at.elapsed() <= Duration::from_millis(400)
+            && ui.widget(cx, cmd.key()).area().clipped_rect(cx).contains(pos));
+        if !tapped || !self.state.visible() { return; }
+        let Some(repair) = cmd.repair() else {
             self.state.hide();
-            self.show(cx, ui);
-            return;
-        }
-        let Some(repair) = Repair::ALL.into_iter().find(|r| ui.button(cx, r.button()).clicked(actions)) else { return };
+            return self.show(cx);
+        };
         let Some(repair) = self.state.tap(repair) else { return };
         let mode = repair.reboot_mode();
         match cx.task_pool().submit(Class::Background, move || system::request(mode)) {
@@ -405,11 +435,19 @@ impl SafeModeBanner {
                 self.state.answered(EBUSY);
             }
         }
-        self.show(cx, ui);
+        self.show(cx);
     }
 
-    /// Takes the answer of a refused repair.
-    pub fn handle_event(&mut self, cx: &mut Cx, ui: &WidgetRef, event: &Event) {
+    /// Notes where a press ends, and takes the answer of a refused repair.
+    pub fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
+        if self.visible() {
+            let released = match event {
+                Event::MouseUp(up) => Some(up.abs),
+                Event::TouchUpdate(touch) => touch.touches.iter().find(|p| p.state == TouchState::Stop).map(|p| p.abs),
+                _ => None,
+            };
+            if let Some(pos) = released { self.released = Some((Instant::now(), pos)); }
+        }
         if self.poll.is_event(event).is_none() {
             return;
         }
@@ -421,7 +459,7 @@ impl SafeModeBanner {
                 let rc = answer.unwrap_or(ETIMEDOUT);
                 eprintln!("DSO Safe Mode: repair answered {rc}");
                 self.state.answered(rc);
-                self.show(cx, ui);
+                self.show(cx);
             }
         }
     }
@@ -492,11 +530,17 @@ mod tests {
     #[test]
     fn the_popup_takes_the_taps_meant_for_the_scope() {
         use makepad_widgets::event::{TouchPoint, TouchState, TouchUpdateEvent};
-        use std::cell::Cell;
-        let mut cx = Cx::new(Box::new(|_, _| {}));
+        use std::{cell::{Cell, RefCell}, rc::Rc};
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let commands = sent.clone();
+        let mut cx = Cx::new(Box::new(move |_, event| if let Event::Actions(actions) = event {
+            commands.borrow_mut().extend(actions.iter().filter_map(|action| action.downcast_ref::<SafeModeCmd>()).copied());
+        }));
         cx.init_cx_os();
         let ui = cx.with_vm(|vm| {
             makepad_widgets::script_mod(vm);
+            crate::splash_api::install(vm);
+            crate::panel_state::install(vm);
             script_mod(vm);
             let root = script_eval!(vm, {
                 use mod.prelude.widgets.*
@@ -511,7 +555,7 @@ mod tests {
         let mut frame = crate::panels::test_frame(&mut cx);
         let mut time = 0.0;
         // A press and its release; a click comes with the release's actions.
-        let mut tap = |cx: &mut Cx, abs: DVec2| {
+        let mut tap = |cx: &mut Cx, popup: &mut SafeModeBanner, abs: DVec2| {
             let [_, release] = [TouchState::Start, TouchState::Stop].map(|state| {
                 time += 0.05;
                 let touches = vec![TouchPoint {
@@ -521,6 +565,7 @@ mod tests {
                 let event = Event::TouchUpdate(TouchUpdateEvent {
                     time, window_id: WindowId(1, 1), modifiers: KeyModifiers::default(), touches: touches.clone(),
                 });
+                popup.handle_event(cx, &event);
                 let actions = cx.capture_actions(|cx| ui.handle_event(cx, &event, &mut Scope::empty()));
                 cx.fingers.process_touch_update_end(&touches);
                 actions
@@ -528,19 +573,26 @@ mod tests {
             release
         };
         let mut popup = SafeModeBanner { state: SafeModeState::new(BOOT_FLAG_SAFE_MODE), ..Default::default() };
-        popup.show(&mut cx, &ui);
+        popup.show(&mut cx);
+        crate::panels::end_turn(&mut cx);
         frame(&mut cx, &ui);
         assert!(!ui.widget(&cx, ids!(safe_mode_rollback_tile)).visible(), "no rollback tile without an update to undo");
         let corner = dvec2(12.0, 588.0);
-        let actions = tap(&mut cx, corner);
+        let actions = tap(&mut cx, &mut popup, corner);
         assert!(!ui.button(&cx, ids!(scope_key)).clicked(&actions), "the scrim takes a tap over the scope");
+        for cmd in [SafeModeCmd::Hide, SafeModeCmd::StockOs] { popup.command(&mut cx, &ui, &cmd); }
+        assert!(popup.visible() && !popup.state.busy(), "a command without the tap on its key does nothing");
 
         let continue_key = ui.button(&cx, ids!(safe_mode_hide)).area().rect(&cx).center();
-        let actions = tap(&mut cx, continue_key);
-        popup.handle_actions(&mut cx, &ui, &actions);
+        tap(&mut cx, &mut popup, continue_key);
+        crate::panels::end_turn(&mut cx);
+        cx.handle_actions();
+        assert_eq!(sent.take(), [SafeModeCmd::Hide]);
+        popup.command(&mut cx, &ui, &SafeModeCmd::Hide);
         assert!(!popup.visible());
+        crate::panels::end_turn(&mut cx);
         frame(&mut cx, &ui);
-        let actions = tap(&mut cx, corner);
+        let actions = tap(&mut cx, &mut popup, corner);
         assert!(ui.button(&cx, ids!(scope_key)).clicked(&actions), "the scope takes taps once the popup is put away");
     }
 

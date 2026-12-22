@@ -1,101 +1,106 @@
 #![forbid(unsafe_code)]
 use super::*;
 
-enum Command {
+/// `mod.dso.send.usb`. A `bool` is a step up. `UsbGadgetHold` holds the keys and buttons.
+#[derive(Script, ScriptHook, Clone, Debug, PartialEq)]
+pub enum UsbCmd {
+    #[pick] Open,
+    Close,
     Connect,
     Host,
-    Profile(GadgetProfile),
-    Tab(GadgetProfile),
-    Filter(u8),
-    Clear,
-    Modifier(u8),
-    Key(u8, bool),
+    #[live(Default::default())] Profile(String),
+    #[live(Default::default())] Surface(String),
+    #[live(Default::default())] Filter(String),
+    ClearLog,
+    #[live(0)] Modifier(u32),
     Hello,
     Copy,
     Enter,
-    TabKey,
+    Tab,
     Arrows,
-    Leds,
-    Octave(i8),
-    Velocity(i8),
-    Mod,
-    Cut,
+    HostLeds,
+    #[live(false)] Octave(bool),
+    #[live(false)] Velocity(bool),
+    Modulation,
+    Cutoff,
     Bend,
     Sustain,
-    Chord(bool),
-    HostMidi,
-    Button(u8, bool),
-    Scroll(i8),
-    Send(String),
+    Chord,
+    Arpeggio,
+    HostNote,
+    #[live(false)] Scroll(bool),
+    #[live(Default::default())] Type(String),
+    Send,
+    // Sends a line of its own.
+    #[live(Default::default())] Line(String),
     HostSerial,
 }
 impl Panel {
-    fn command(&mut self, c: Command) -> UsbResult {
-        use Command::*;
-        match c {
-            Connect => self.connect(),
-            Host => self.toggle(),
-            Profile(p) => self.select(p),
-            Tab(p) => {
-                if self.tab != p {
+    fn command(&mut self, c: &UsbCmd) -> UsbResult {
+        match *c {
+            UsbCmd::Open | UsbCmd::Close => Ok(()),
+            UsbCmd::Connect => self.connect(),
+            UsbCmd::Host => self.toggle(),
+            UsbCmd::Profile(ref name) => named_profile(name).map_or(Ok(()), |p| self.select(p)),
+            UsbCmd::Surface(ref name) => {
+                if let Some(p) = named_profile(name).filter(|p| self.tab != *p) {
                     self.release_inputs();
                     self.tab = p;
                 }
                 Ok(())
             }
-            Filter(f) => {
+            UsbCmd::Filter(ref name) => {
                 self.log_dirty = true;
-                self.filter = f;
+                self.filter = FILTERS.iter().position(|known| known == name).unwrap_or(0) as u8;
                 Ok(())
             }
-            Clear => {
+            UsbCmd::ClearLog => {
                 self.log_dirty = true;
                 self.engine.telemetry.clear();
                 Ok(())
             }
-            Modifier(m) => {
-                self.modifiers ^= m;
+            UsbCmd::Modifier(mask) => {
+                self.modifiers ^= mask as u8 & 15;
                 self.report_key()
             }
-            Key(k, down) => self.key(k, down),
-            Hello => {
+            UsbCmd::Hello => {
                 for (k, m) in [(11, 2), (8, 0), (15, 0), (15, 0), (18, 0)] {
                     self.tap(k, m)?
                 }
                 Ok(())
             }
-            Copy => self.tap(6, 1),
-            Enter => self.tap(40, self.modifiers),
-            TabKey => self.tap(43, self.modifiers),
-            Arrows => {
+            UsbCmd::Copy => self.tap(6, 1),
+            UsbCmd::Enter => self.tap(40, self.modifiers),
+            UsbCmd::Tab => self.tap(43, self.modifiers),
+            UsbCmd::Arrows => {
                 for key in [80, 82, 79, 81] {
                     self.tap(key, self.modifiers)?
                 }
                 Ok(())
             }
-            Leds => {
+            UsbCmd::HostLeds => {
                 let v = (self.engine.leds.0 + 1) & 7;
                 self.host.leds(&mut self.engine, v)
             }
-            Octave(d) => {
-                self.octave = (self.octave as i8 + d).clamp(0, 7) as u8;
+            UsbCmd::Octave(up) => {
+                self.octave = (self.octave as i8 + if up { 1 } else { -1 }).clamp(0, 7) as u8;
                 Ok(())
             }
-            Velocity(d) => {
-                self.velocity = (i16::from(self.velocity) + i16::from(d)).clamp(1, 127) as u8;
+            UsbCmd::Velocity(up) => {
+                self.velocity = (i16::from(self.velocity) + if up { 8 } else { -8 }).clamp(1, 127) as u8;
                 Ok(())
             }
-            Mod => {
+            UsbCmd::Modulation => {
                 self.modulation = next_cc(self.modulation);
                 self.engine
                     .midi(MidiEventPacket::control_change(0, 1, self.modulation))
             }
-            Cut => {
+            UsbCmd::Cutoff => {
                 self.cutoff = next_cc(self.cutoff);
                 self.engine
                     .midi(MidiEventPacket::control_change(0, 74, self.cutoff))
             }
-            Bend => {
+            UsbCmd::Bend => {
                 self.bend = match self.bend {
                     8192 => 16383,
                     16383 => 0,
@@ -103,7 +108,7 @@ impl Panel {
                 };
                 self.engine.midi(MidiEventPacket::pitch_bend(0, self.bend))
             }
-            Sustain => {
+            UsbCmd::Sustain => {
                 self.sustain = !self.sustain;
                 self.engine.midi(MidiEventPacket::control_change(
                     0,
@@ -111,35 +116,31 @@ impl Panel {
                     if self.sustain { 127 } else { 0 },
                 ))
             }
-            Chord(arp) => self.sequence(arp),
-            HostMidi => self.host.send_out(
+            UsbCmd::Chord => self.sequence(false),
+            UsbCmd::Arpeggio => self.sequence(true),
+            UsbCmd::HostNote => self.host.send_out(
                 &mut self.engine,
                 MIDI_OUT,
                 &MidiEventPacket::note_on(0, 60, self.velocity).0,
             ),
-            Button(mask, down) => {
-                if down {
-                    self.buttons |= mask
-                } else {
-                    self.buttons &= !mask
-                }
-                self.engine.mouse(MouseReport {
-                    buttons: self.buttons,
-                    ..Default::default()
-                })
-            }
-            Scroll(wheel) => self.engine.mouse(MouseReport {
+            UsbCmd::Scroll(up) => self.engine.mouse(MouseReport {
                 buttons: self.buttons,
-                wheel,
+                wheel: if up { 1 } else { -1 },
                 ..Default::default()
             }),
-            Send(s) => {
-                self.engine.serial(s.as_bytes())?;
-                self.line(format!("TX  {}", s.trim_end()));
-                Ok(())
+            UsbCmd::Type(ref text) => { self.typed = text.as_str().into(); Ok(()) }
+            UsbCmd::Send => {
+                let text = std::mem::replace(&mut self.typed, "".into());
+                self.send(&text)
             }
-            HostSerial => self.host.send_out(&mut self.engine, SERIAL_OUT, b"Host OUT\r\n"),
+            UsbCmd::Line(ref line) => self.send(&format!("{line}\r\n")),
+            UsbCmd::HostSerial => self.host.send_out(&mut self.engine, SERIAL_OUT, b"Host OUT\r\n"),
         }
+    }
+    fn send(&mut self, text: &str) -> UsbResult {
+        self.engine.serial(text.as_bytes())?;
+        self.line(format!("TX  {}", text.trim_end()));
+        Ok(())
     }
 }
 fn next_cc(v: u8) -> u8 {
@@ -150,148 +151,36 @@ fn next_cc(v: u8) -> u8 {
     }
 }
 impl App {
-    pub(crate) fn handle_usb_gadget(&mut self, cx: &mut Cx, actions: &Actions) -> bool {
-        let panel = self.panel.clone();
-        let clicked = |cx: &mut Cx, id: &[LiveId]| panel.button(cx, id).clicked(actions);
-        if clicked(cx, ids!(usb_device_open)) {
-            cx.get_global::<Instrument>().usb_menu(true);
-            return true;
-        }
-        if !cx.get_global::<Instrument>().usb_gadget.open {
-            return false;
-        }
-        if clicked(cx, ids!(usb_back)) {
-            cx.get_global::<Instrument>().usb_menu(false);
-            return true;
-        }
-        let mut commands = Vec::new();
-        for (id, p) in PROFILES {
-            if clicked(cx, id) {
-                commands.push(Command::Profile(p))
-            }
-        }
-        for (id, p) in TABS {
-            if clicked(cx, id) {
-                commands.push(Command::Tab(p))
-            }
-        }
-        for (id, m) in MODS {
-            if clicked(cx, id) {
-                commands.push(Command::Modifier(m))
-            }
-        }
-        let input = panel.text_input(cx, ids!(usb_text));
-        if clicked(cx, ids!(usb_send)) || input.returned(actions).is_some() {
-            commands.push(Command::Send(input.text()));
-            input.set_text(cx, "");
-        }
-        use Command::*;
-        for (id, c) in [
-            (ids!(usb_connect), Connect),
-            (ids!(usb_host), Host),
-            (ids!(usb_all), Filter(0)),
-            (ids!(usb_setup), Filter(1)),
-            (ids!(usb_data), Filter(2)),
-            (ids!(usb_clear), Clear),
-            (ids!(usb_hello), Hello),
-            (ids!(usb_copy), Copy),
-            (ids!(usb_enter), Enter),
-            (ids!(usb_tab), TabKey),
-            (ids!(usb_arrows), Arrows),
-            (ids!(usb_host_led), Leds),
-            (ids!(usb_oct_less), Octave(-1)),
-            (ids!(usb_oct_more), Octave(1)),
-            (ids!(usb_vel_less), Velocity(-8)),
-            (ids!(usb_vel_more), Velocity(8)),
-            (ids!(usb_mod), Mod),
-            (ids!(usb_cut), Cut),
-            (ids!(usb_bend), Bend),
-            (ids!(usb_sustain), Sustain),
-            (ids!(usb_chord), Chord(false)),
-            (ids!(usb_arp), Chord(true)),
-            (ids!(usb_host_midi), HostMidi),
-            (ids!(usb_up), Scroll(1)),
-            (ids!(usb_down), Scroll(-1)),
-            (ids!(usb_host_serial), HostSerial),
-        ] {
-            if clicked(cx, id) {
-                commands.push(c)
-            }
-        }
-        for (id, s) in [
-            (ids!(usb_at), "AT"),
-            (ids!(usb_ping), "PING"),
-            (ids!(usb_idn), "*IDN?"),
-        ] {
-            if clicked(cx, id) {
-                commands.push(Send(format!("{s}\r\n")))
-            }
-        }
-        for (id, mask) in [(ids!(usb_left), 1), (ids!(usb_middle), 4), (ids!(usb_right), 2)] {
-            let b = panel.button(cx, id);
-            if b.pressed(actions) {
-                commands.push(Button(mask, true))
-            }
-            if b.released(actions) || b.clicked(actions) {
-                commands.push(Button(mask, false))
-            }
-        }
-        for &(id, k) in KEY_IDS {
-            let b = panel.button(cx, id);
-            if b.pressed(actions) {
-                commands.push(Key(k, true))
-            }
-            if b.released(actions) || b.clicked(actions) {
-                commands.push(Key(k, false))
-            }
-        }
-        if !commands.is_empty() {
-            let s = cx.get_global::<Instrument>();
-            for c in commands {
-                let r = s.usb_gadget.command(c);
-                s.usb_gadget.feedback(r)
-            }
-            s.dirty = true;
-        }
-        true
+    pub(crate) fn usb_command(&mut self, cx: &mut Cx, cmd: &UsbCmd) {
+        let s = cx.get_global::<Instrument>();
+        if *cmd == UsbCmd::Open { s.usb_menu(true); }
+        if !s.usb_gadget.open { return; }
+        if *cmd == UsbCmd::Close { return s.usb_menu(false); }
+        let result = s.usb_gadget.command(cmd);
+        s.usb_gadget.feedback(result);
+        s.dirty = true;
     }
 }
-const KEY_IDS: &[(&[LiveId], u8)] = &[
-    (ids!(usb_key_1), 30),
-    (ids!(usb_key_2), 31),
-    (ids!(usb_key_3), 32),
-    (ids!(usb_key_4), 33),
-    (ids!(usb_key_5), 34),
-    (ids!(usb_key_6), 35),
-    (ids!(usb_key_7), 36),
-    (ids!(usb_key_8), 37),
-    (ids!(usb_key_9), 38),
-    (ids!(usb_key_0), 39),
-    (ids!(usb_key_q), 20),
-    (ids!(usb_key_w), 26),
-    (ids!(usb_key_e), 8),
-    (ids!(usb_key_r), 21),
-    (ids!(usb_key_t), 23),
-    (ids!(usb_key_y), 28),
-    (ids!(usb_key_u), 24),
-    (ids!(usb_key_i), 12),
-    (ids!(usb_key_o), 18),
-    (ids!(usb_key_p), 19),
-    (ids!(usb_key_a), 4),
-    (ids!(usb_key_s), 22),
-    (ids!(usb_key_d), 7),
-    (ids!(usb_key_f), 9),
-    (ids!(usb_key_g), 10),
-    (ids!(usb_key_h), 11),
-    (ids!(usb_key_j), 13),
-    (ids!(usb_key_k), 14),
-    (ids!(usb_key_l), 15),
-    (ids!(usb_key_z), 29),
-    (ids!(usb_key_x), 27),
-    (ids!(usb_key_c), 6),
-    (ids!(usb_key_v), 25),
-    (ids!(usb_key_b), 5),
-    (ids!(usb_key_n), 17),
-    (ids!(usb_key_m), 16),
-    (ids!(usb_space), 44),
-];
+
+#[test]
+fn a_command_drives_the_device_it_is_connected_as() {
+    use UsbCmd as C;
+    let mut p = Panel::default();
+    p.connect().unwrap();
+    p.command(&C::Profile("composite".into())).unwrap();
+    for (cmd, surface) in [(C::Surface("mouse".into()), HidMouse), (C::Surface("no such surface".into()), HidMouse), (C::Surface("midi".into()), UsbMidi)] {
+        p.command(&cmd).unwrap();
+        assert_eq!(p.surface(), surface, "{cmd:?}");
+    }
+    p.command(&C::Profile("serial".into())).unwrap();
+    p.command(&C::Type("PING".into())).unwrap();
+    p.command(&C::Send).unwrap();
+    assert_eq!((&*p.typed, p.console.back().map(String::as_str)), ("", Some("TX  PING")));
+    p.command(&C::Profile("mouse".into())).unwrap();
+    p.hold_button(1, true);
+    p.hold_button(4, true);
+    p.hold_button(1, false);
+    assert_eq!(p.buttons, 4);
+    p.release_inputs();
+    assert_eq!(p.buttons, 0);
+}

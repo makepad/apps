@@ -82,6 +82,7 @@ let dash = |value| if value == nil {"—"} else {value}
 let Show = |read| Value{text: "—" bind +: {text: read}}
 let Step = |sign, send| StepKey{text: sign on_click: send}
 let Act = |text, send| Choice{text: text on_click: send}
+let Guard = |text, blocked, send| Choice{text: text on_click: send bind +: {disabled: blocked}}
 let Cycle = |read, send| Choice{bind +: {text: read} on_click: send}
 let Pick = |text, on, send| Choice{text: text on_click: send bind +: {draw_bg: {active: on}}}
 
@@ -89,6 +90,6 @@ mod.dso.panel_styles = {
     Value: Value Rule: Rule Face: Face Tab: Tab Choice: Choice
     SettingsLink: SettingsLink InputSwitch: InputSwitch Choices: Choices PlotPercent: PlotPercent TraceWidth: TraceWidth StepKey: StepKey
     ControlGroup: ControlGroup StatName: StatName SectionTitle: SectionTitle Section: Section
-    dash: dash Show: Show Step: Step Act: Act Cycle: Cycle Pick: Pick
+    dash: dash Show: Show Step: Step Act: Act Guard: Guard Cycle: Cycle Pick: Pick
 }
 mod.dso.panels = {}

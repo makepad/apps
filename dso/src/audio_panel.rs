@@ -1,6 +1,30 @@
-use super::*;
-use crate::audio_meter::Worker;
+use super::{panel_state::Text, *};
+use crate::audio_meter::{self, Worker};
 use makepad_widgets::makepad_script::*;
+
+/// `mod.dso.state.audio`.
+#[derive(ScriptState)]
+pub struct AudioState {
+    /// "radar", "rta" or "stereo".
+    view: &'static str,
+    calibrating: bool,
+    source: Arc<str>,
+    aperture: Arc<str>,
+    scale: Text<f64>,
+    typed: Arc<str>,
+    refused: bool,
+}
+
+/// `mod.dso.send.audio`.
+#[derive(Script, ScriptHook, Clone, Debug, PartialEq)]
+pub enum AudioCmd {
+    #[pick] Open,
+    Close,
+    #[live(Default::default())] View(String),
+    Calibration,
+    #[live(Default::default())] TypeReference(String),
+    SetReference,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum View {
@@ -27,6 +51,9 @@ pub(crate) struct Panel {
     pub view: View,
     pub help: bool,
     pub reference: f64,
+    /// The peak voltage being typed, until it is applied, and whether it was refused.
+    typed: Option<Arc<str>>,
+    refused: bool,
     pub worker: Worker,
 }
 impl Default for Panel {
@@ -36,6 +63,8 @@ impl Default for Panel {
             view: View::Radar,
             help: false,
             reference: 1.,
+            typed: None,
+            refused: false,
             worker: Worker::default(),
         }
     }
@@ -50,12 +79,14 @@ impl Panel {
             self.reference = v;
             self.worker.clear();
         }
+        (self.typed, self.refused) = (None, false);
         Ok(())
     }
     pub fn visibility(&mut self, open: bool) {
         if self.open != open {
             self.open = open;
             self.help = false;
+            (self.typed, self.refused) = (None, false);
             self.worker.clear();
         }
     }
@@ -85,29 +116,35 @@ impl Instrument {
     }
 }
 pub(super) type Shown = (View, bool, u32);
+fn aperture_text(r: &audio_meter::Reading) -> String {
+    format!("{}  ·  {} Sa/s  ·  {} samples  ·  {}", if r.source.contains("raw") || r.source.contains("RAW") { "RAW" } else { "Timed display" },
+        quantity(r.sample_rate_hz, 4, "", &[(1e6, "M"), (1e3, "k"), (1., "")]), r.samples, seconds(r.samples.saturating_sub(1) as f64 / r.sample_rate_hz, 3))
+}
 impl App {
+    fn audio_state(&self, a: &Panel) -> AudioState {
+        let waiting = if a.worker.status.is_empty() { "Waiting for matched CH1 and CH2" } else { &a.worker.status };
+        let footer = a.worker.latest.as_ref().map_or_else(|| waiting.to_owned(), |r| format!("{} · {} · {}", r.source,
+            seconds((r.samples - 1) as f64 / r.sample_rate_hz, 3), quantity(r.sample_rate_hz, 3, "Sa/s", &[(1e6, "M"), (1e3, "k"), (1., "")])));
+        AudioState {
+            view: a.view.name(),
+            calibrating: a.help,
+            source: format!("CH1 L  /  CH2 R    ·    {footer}").into(),
+            aperture: a.worker.latest.as_ref().map_or_else(|| waiting.into(), |r| aperture_text(r).into()),
+            scale: Text(a.reference, |volts| format!("{} Vpk = 0 dBFS", volts as f32)),
+            typed: a.typed.clone().unwrap_or_else(|| (a.reference as f32).to_string().into()),
+            refused: a.refused,
+        }
+    }
+
     pub(super) fn tick_audio(&mut self, cx: &mut Cx) -> bool {
         let state = cx.get_global::<Instrument>();
         if !state.audio.open {
-            if self.shown_audio.take().is_some() {
-                state.dirty = true;
-                self.panel
-                    .widget(cx, ids!(audio_workspace))
-                    .set_visible(cx, false);
-                self.panel
-                    .widget(cx, ids!(instrument_workspace))
-                    .set_visible(cx, true);
-                self.panel.redraw(cx);
-            }
+            state.dirty |= self.shown_audio.take().is_some();
             return false;
         }
         let first = self.shown_audio.is_none();
-        let key = (
-            state.audio.view,
-            state.audio.help,
-            (state.audio.reference as f32).to_bits(),
-        );
-        let changed = Some(key) != self.shown_audio;
+        let key = (state.audio.view, state.audio.help, (state.audio.reference as f32).to_bits());
+        let changed = self.shown_audio.replace(key) != Some(key);
         state.update_display_fps();
         if let Some(c) = &state.capture {
             let mask = if stream::phase_requested() { 15 } else { 3 };
@@ -122,156 +159,46 @@ impl App {
         let state = cx.get_global::<Instrument>();
         let a = &mut state.audio;
         let updated = a.worker.poll(&pool, &frames, a.reference);
-        if !updated && !changed {
-            state.dirty = false;
-            return true;
-        }
-        let read = a.worker.latest.clone();
-        let status = a.worker.status.clone();
-        let reference = a.reference;
-        state.dirty = false;
-        self.settings_system = true;
-        self.settings_logic = false;
         if first {
+            self.settings_system = true;
+            self.settings_logic = false;
             self.settings_swipe = None;
-            self.panel.widget(cx, ids!(fixture_workspace)).set_visible(cx, false);
-            self.panel
-                .widget(cx, ids!(instrument_workspace))
-                .set_visible(cx, false);
-            self.panel
-                .widget(cx, ids!(audio_workspace))
-                .set_visible(cx, true);
-            self.panel.redraw(cx);
+            let now = self.panel_state(state, Some("audio"), false, None);
+            cx.publish_state(now);
         }
-        if changed {
-            self.panel
-                .widget(cx, ids!(audio_face))
-                .set_visible(cx, !key.1);
-            self.panel
-                .widget(cx, ids!(audio_help))
-                .set_visible(cx, key.1);
-            self.panel
-                .widget(cx, ids!(audio_error))
-                .set_visible(cx, false);
-            for (id, view) in [
-                (ids!(audio_radar), View::Radar),
-                (ids!(audio_rta), View::Rta),
-                (ids!(audio_phase), View::Stereo),
-            ] {
-                highlight_button(cx, &self.panel, id, !key.1 && view == key.0);
-            }
-            highlight_button(cx, &self.panel, ids!(audio_settings), key.1);
-            if key.1 {
-                self.panel
-                    .text_input(cx, ids!(audio_reference))
-                    .set_text(cx, &(reference as f32).to_string());
-            }
-            self.shown_audio = Some(key);
+        let state = cx.get_global::<Instrument>();
+        if std::mem::take(&mut state.dirty) || updated || changed {
+            let now = self.audio_state(&state.audio);
+            cx.publish_state(now);
         }
-        if updated || changed {
-            let source = read.as_ref().map_or_else(
-                || {
-                    if status.is_empty() {
-                        "Waiting for matched CH1 and CH2".into()
-                    } else {
-                        status
-                    }
-                },
-                |r| {
-                    format!(
-                        "{}  ·  {} Sa/s  ·  {} samples  ·  {}",
-                        if r.source.contains("raw") || r.source.contains("RAW") {
-                            "RAW"
-                        } else {
-                            "Timed display"
-                        },
-                        quantity(r.sample_rate_hz, 4, "", &[(1e6, "M"), (1e3, "k"), (1., "")]),
-                        r.samples,
-                        seconds((r.samples.saturating_sub(1)) as f64 / r.sample_rate_hz, 3)
-                    )
-                },
-            );
-            let footer = read.as_ref().map_or_else(
-                || source.clone(),
-                |r| {
-                    format!(
-                        "{} · {} · {}",
-                        r.source,
-                        seconds((r.samples - 1) as f64 / r.sample_rate_hz, 3),
-                        quantity(
-                            r.sample_rate_hz,
-                            3,
-                            "Sa/s",
-                            &[(1e6, "M"), (1e3, "k"), (1., "")]
-                        )
-                    )
-                },
-            );
-            self.panel
-                .widget(cx, ids!(audio_source))
-                .set_text(cx, &format!("CH1 L  /  CH2 R    ·    {footer}"));
-            self.panel
-                .widget(cx, ids!(audio_scale))
-                .set_text(cx, &format!("{} Vpk = 0 dBFS", reference as f32));
-            if key.1 {
-                self.panel
-                    .widget(cx, ids!(audio_aperture))
-                    .set_text(cx, &source);
-            } else {
-                self.panel.widget(cx, ids!(audio_face)).redraw(cx);
-            }
-        }
+        if (updated || changed) && !key.1 { self.panel.widget(cx, ids!(audio_face)).redraw(cx); }
         true
     }
-    pub(super) fn handle_audio(&mut self, cx: &mut Cx, actions: &Actions) -> bool {
-        let hit = |cx: &mut Cx, id| self.panel.button(cx, id).clicked(actions);
-        if hit(cx, ids!(audio_open)) {
-            let _ = cx.get_global::<Instrument>().audio_menu(true);
-            return true;
-        }
-        if !cx.get_global::<Instrument>().audio.open {
-            return false;
-        }
-        if hit(cx, ids!(audio_back)) {
-            self.settings_logic = false;
-            self.settings_system = true;
-            let _ = cx.get_global::<Instrument>().audio_menu(false);
-            return true;
-        }
-        for (id, view) in [
-            (ids!(audio_radar), View::Radar),
-            (ids!(audio_rta), View::Rta),
-            (ids!(audio_phase), View::Stereo),
-        ] {
-            if hit(cx, id) {
-                let s = cx.get_global::<Instrument>();
-                s.audio.view = view;
-                s.audio.help = false;
-                s.dirty = true;
-                return true;
+
+    pub(super) fn audio_command(&mut self, cx: &mut Cx, cmd: &AudioCmd) {
+        let s = cx.get_global::<Instrument>();
+        if *cmd == AudioCmd::Open { let _ = s.audio_menu(true); }
+        if !s.audio.open { return; }
+        s.dirty = true;
+        match cmd {
+            AudioCmd::Open => {}
+            AudioCmd::Close => {
+                (self.settings_logic, self.settings_system) = (false, true);
+                let _ = s.audio_menu(false);
+            }
+            AudioCmd::View(name) => if let Some(view) = View::parse(name) { (s.audio.view, s.audio.help) = (view, false); },
+            AudioCmd::Calibration => {
+                s.audio.help = !s.audio.help;
+                (s.audio.typed, s.audio.refused) = (None, false);
+            }
+            AudioCmd::TypeReference(text) => s.audio.typed = Some(text.as_str().into()),
+            AudioCmd::SetReference => {
+                let volts = s.audio.typed.as_ref().map_or(s.audio.reference, |text| text.trim().parse().unwrap_or(f64::NAN));
+                let accepted = s.audio.reference(volts).is_ok();
+                s.audio.refused = !accepted;
+                s.audio.help = !accepted;
             }
         }
-        if hit(cx, ids!(audio_settings)) {
-            let s = cx.get_global::<Instrument>();
-            s.audio.help = !s.audio.help;
-            s.dirty = true;
-            return true;
-        }
-        let input = self.panel.text_input(cx, ids!(audio_reference));
-        if hit(cx, ids!(audio_apply)) || input.returned(actions).is_some() {
-            let value = input.text().trim().parse().unwrap_or(f64::NAN);
-            let s = cx.get_global::<Instrument>();
-            let result = s.audio.reference(value);
-            if result.is_ok() {
-                s.audio.help = false;
-                s.dirty = true;
-            } else {
-                let msg = self.panel.widget(cx, ids!(audio_error));
-                msg.set_text(cx, "Enter a positive finite peak voltage");
-                msg.set_visible(cx, true);
-            }
-        }
-        true
     }
 }
 pub(super) fn install(vm: &mut ScriptVm, module: ScriptObject) {

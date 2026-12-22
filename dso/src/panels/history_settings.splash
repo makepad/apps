@@ -6,8 +6,8 @@ use mod.dso.send.*
 
 let live = mod.dso.state.readout
 
-mod.dso.panels.history_settings = Section{visible: false spacing: 8
-    ControlGroup{history_settings_back := Key{text: "‹  System"} SectionTitle{text: "History & cursors"}}
+mod.dso.panels.history_settings = Section{visible: false spacing: 8 bind +: {visible: || mod.dso.state.appearance.page == "history"}
+    ControlGroup{history_settings_back := Key{text: "‹  System" on_click: || appearance(AppearanceCmd.Page("system"))} SectionTitle{text: "History & cursors"}}
     ControlGroup{history_label := Ink{width: Fill bind +: {text: || if live.record == nil {"Live"} else {"Record " + live.record}}} history_prev := Step("‹", || view(ViewCmd.Record(false)))
         history_toggle := Key{text: "History / live" on_click: || view(ViewCmd.History)} history_next := Step("›", || view(ViewCmd.Record(true)))}
     clear_display := Key{text: "Clear history" on_click: || view(ViewCmd.ClearHistory)}

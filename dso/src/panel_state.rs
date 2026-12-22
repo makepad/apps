@@ -37,7 +37,8 @@ macro_rules! commands {
 
 /// Before any panel is evaluated, and again on a reload.
 pub(super) fn install(vm: &mut ScriptVm) {
-    use {generator_panel::*, measurement_panel::*, trigger_panel::*};
+    use {audio_panel::*, bus_panel::*, component_panel::*, display_appearance::*, event_controls::*, fra_panel::*, generator_panel::*, measurement_panel::*,
+        network_panel::*, raw_controls::*, replay_panel::*, safe_mode::*, trigger_panel::*, usb_gadget_panel::*};
     vm.declare_state::<PanelState>(ids!(dso.state.panel));
     vm.declare_state::<ViewState>(ids!(dso.state.view));
     vm.declare_state::<ReadoutState>(ids!(dso.state.readout));
@@ -46,8 +47,28 @@ pub(super) fn install(vm: &mut ScriptVm) {
     vm.declare_state::<GeneratorState>(ids!(dso.state.generator));
     vm.declare_state::<TimingState>(ids!(dso.state.timing));
     vm.declare_state::<StatisticsState>(ids!(dso.state.statistics));
+    vm.declare_state::<AppearanceState>(ids!(dso.state.appearance));
+    vm.declare_state::<BusState>(ids!(dso.state.bus));
+    vm.declare_state::<RawState>(ids!(dso.state.raw));
+    vm.declare_state::<SearchState>(ids!(dso.state.search));
+    vm.declare_state::<ReplayState>(ids!(dso.state.replay));
+    vm.declare_state::<ResponseState>(ids!(dso.state.response));
+    vm.declare_state::<ComponentState>(ids!(dso.state.component));
+    vm.declare_state::<AudioState>(ids!(dso.state.audio));
+    vm.declare_state::<UsbState>(ids!(dso.state.usb));
+    vm.declare_state::<NetworkState>(ids!(dso.state.network));
+    vm.declare_state::<PairingState>(ids!(dso.state.pairing));
+    vm.declare_state::<BrowserState>(ids!(dso.state.browser));
+    vm.declare_state::<SafeState>(ids!(dso.state.safe_mode));
+    #[cfg(target_os = "macos")]
+    {
+        vm.declare_state::<log_window::LogState>(ids!(dso.state.logger));
+        use log_window::LogCmd;
+        commands!(vm, logger: LogCmd);
+    }
     commands!(vm, panel: PanelCmd, view: ViewCmd, instrument: ScopeCmd, trigger: TriggerCmd, path: PathCmd,
-        generator: GeneratorCmd, statistics: StatisticsCmd);
+        generator: GeneratorCmd, statistics: StatisticsCmd, appearance: AppearanceCmd, bus: BusCmd, raw: RawCmd, search: SearchCmd,
+        replay: ReplayCmd, response: ResponseCmd, component: ComponentCmd, audio: AudioCmd, usb: UsbCmd, network: NetworkCmd, safe_mode: SafeModeCmd);
 }
 
 /// `mod.dso.state.panel`: which parts of the panel are up.
@@ -55,6 +76,10 @@ pub(super) fn install(vm: &mut ScriptVm) {
 pub struct PanelState {
     /// Settings are open.
     open: bool,
+    /// "component", "usb" or "audio" has the whole display. Nil: the instrument has.
+    workspace: Option<&'static str>,
+    /// A pairing card has the settings sheet.
+    staged: bool,
     meter: bool,
     scope: bool,
     /// The digital pane is up beside the analog one.
@@ -288,13 +313,13 @@ impl App {
         if s.trigger_menu { ("trigger", "trigger") }
         else if self.has_channel_tabs && self.settings_logic { ("logic", "logic") }
         else if self.has_channel_tabs && self.settings_system {
-            ("system", if s.generator_open { "generator" }
-                else if s.fra.open || s.fixture.open || s.replay.open || s.network.open { "tool" } else { "system" })
+            ("system", if s.fixture.open { "component" } else if s.network.open { "network" } else if s.generator_open { "generator" }
+                else if s.fra.open { "response" } else if s.replay.open { "replay" } else { "system" })
         } else if s.confirm_default && !s.focus && self.has_reset_confirm { ("", channel()) }
         else { ("channel", channel()) }
     }
 
-    pub(super) fn panel_state(&self, s: &Instrument, meter: bool, fps: Option<u32>) -> PanelState {
+    pub(super) fn panel_state(&self, s: &Instrument, workspace: Option<&'static str>, meter: bool, fps: Option<u32>) -> PanelState {
         let logic = s.logic_enabled();
         let inputs = s.inputs();
         let input = |i: usize| inputs.map(|on| on[i]);
@@ -303,6 +328,9 @@ impl App {
         let (tab, page) = self.settings_page(s);
         PanelState {
             open: !s.focus,
+            workspace,
+            // A custom panel without the stage keeps its settings on screen.
+            staged: s.network.staged && (!self.custom_layout || self.has_pair_stage),
             meter,
             scope: !meter && (!digital || inputs.is_some_and(|on| on.contains(&true))),
             digital,
@@ -430,6 +458,9 @@ impl App {
     pub(super) fn panel_command(&mut self, cx: &mut Cx, cmd: &PanelCmd) {
         let s = cx.get_global::<Instrument>();
         s.dirty = true;
+        if matches!(cmd, PanelCmd::Toggle | PanelCmd::Close | PanelCmd::Channel(_) | PanelCmd::Logic | PanelCmd::Trigger | PanelCmd::System) {
+            self.theme_palette_open = false;
+        }
         match cmd {
             PanelCmd::Toggle => s.set_focus(!s.focus),
             PanelCmd::Close => s.set_focus(true),
@@ -698,6 +729,79 @@ mod tests {
     }
 
     #[test]
+    fn every_tool_opens_from_its_link_and_leads_back() {
+        let mut rig = Rig::new();
+        rig.press(id!(themes_open));
+        assert!(rig.widget(id!(theme_controls)).visible());
+        rig.press(id!(theme_paper));
+        assert_eq!(rig.widget(id!(themes_open)).text(), "Theme   ·   Paper");
+        rig.press(id!(system_tab));
+        assert!(!rig.widget(id!(theme_controls)).visible() && rig.widget(id!(system_panel)).visible());
+
+        rig.press(id!(fra_open));
+        assert!(rig.widget(id!(fra_panel)).visible() && !rig.widget(id!(system_panel)).visible());
+        rig.press(id!(fra_back));
+        rig.press(id!(replay_open));
+        assert!(rig.widget(id!(replay_panel)).visible() && !rig.widget(id!(fra_panel)).visible());
+        rig.press(id!(replay_back));
+
+        rig.press(id!(network_open));
+        assert!(rig.widget(id!(network_panel)).visible() && rig.widget(id!(network_main)).visible());
+        assert_eq!(rig.widget(id!(network_login)).text(), "Ethernet address unavailable");
+        assert!(!rig.widget(id!(pair_section)).visible() && !rig.widget(id!(network_ssh_actions)).visible(), "a viewer only reads");
+        rig.press(id!(network_back));
+        assert!(rig.widget(id!(system_panel)).visible());
+
+        rig.press(id!(screen_open));
+        let fps = |rig: &Rig| { let switch = rig.widget(id!(fps_switch)); let switch = switch.borrow::<CheckBox>().unwrap(); (switch.state(&rig.cx), switch.disabled(&rig.cx)) };
+        let before = fps(&rig);
+        assert!(!before.1);
+        rig.press(id!(fps_switch));
+        assert_ne!(fps(&rig).0, before.0);
+        rig.press(id!(fps_switch));
+        assert_eq!(fps(&rig), before);
+        rig.press(id!(screen_back));
+
+        for (open, workspace, back) in [(id!(audio_open), id!(audio_workspace), id!(audio_back)), (id!(usb_device_open), id!(usb_gadget_workspace), id!(usb_back))] {
+            rig.press(open);
+            assert!(rig.widget(workspace).visible() && !rig.widget(id!(instrument_workspace)).visible(), "{workspace:?}");
+            if workspace == id!(usb_gadget_workspace) {
+                assert!(rig.widget(id!(usb_keys)).visible());
+                rig.press(id!(usb_midi));
+                assert!(rig.widget(id!(usb_music)).visible() && !rig.widget(id!(usb_keys)).visible());
+                rig.press(id!(usb_oct_more));
+                assert_eq!(rig.widget(id!(usb_oct)).text(), "4");
+            }
+            rig.press(back);
+            rig.show();
+            assert!(!rig.widget(workspace).visible() && rig.widget(id!(system_panel)).visible(), "{workspace:?}");
+        }
+
+        rig.press(id!(tab_logic));
+        rig.press(id!(bus_open));
+        assert!(rig.widget(id!(bus_panel)).visible() && !rig.widget(id!(logic_inputs)).visible());
+        rig.press(id!(bus_back));
+        rig.press(id!(tab_ch1));
+        rig.press(id!(raw_open));
+        assert!(rig.widget(id!(raw_workspace)).visible());
+        assert_eq!(rig.widget(id!(raw_title)).text(), "CH1   RAW unavailable");
+        rig.press(id!(raw_close));
+        assert!(!rig.widget(id!(raw_workspace)).visible());
+
+        cx_state(&mut rig.cx).set_focus(false);
+        rig.press(id!(system_tab));
+        cx_state(&mut rig.cx).set_fixture_menu(true);
+        rig.show();
+        assert!(rig.widget(id!(fixture_workspace)).visible() && !rig.widget(id!(instrument_workspace)).visible());
+        rig.press(id!(fixture_ohms));
+        rig.press(id!(fixture_ref10k));
+        assert_eq!(cx_state(&mut rig.cx).fixture.reference_ohms, 10_000);
+        rig.press(id!(fixture_back));
+        assert!(rig.widget(id!(instrument_workspace)).visible());
+        assert_eq!(rig.errors(), Vec::<String>::new());
+    }
+
+    #[test]
     fn defaults_take_nothing_but_an_answer() {
         let mut rig = Rig::new();
         cx_state(&mut rig.cx).request_default_setup();
@@ -752,7 +856,7 @@ mod tests {
         let app = rig.app.clone();
         let publish = |cx: &mut Cx| {
             let mut app = app.borrow_mut();
-            let now = app.panel_state(cx_state(cx), false, None); cx.publish_state(now);
+            let now = app.panel_state(cx_state(cx), None, false, None); cx.publish_state(now);
             let now = app.view_state(cx_state(cx)); cx.publish_state(now);
             let now = app.readout_state(cx_state(cx)); cx.publish_state(now);
             let now = app.trigger_state(cx_state(cx)); cx.publish_state(now);
@@ -765,6 +869,16 @@ mod tests {
         for _ in 0..2 { publish(&mut rig.cx); }
         let pump = allocated(&mut || end_turn(&mut rig.cx));
         assert_eq!(allocated(&mut || publish(&mut rig.cx)), pump);
+        // Nor does the whole frame, with settings open or closed.
+        for _ in 0..2 { idle(&mut rig); }
+        assert_eq!(allocated(&mut || idle(&mut rig)), pump, "with settings open");
+        cx_state(&mut rig.cx).set_focus(true);
+        rig.app.borrow_mut().settings_motion.started = None;
+        for _ in 0..2 { rig.show(); }
+        for _ in 0..2 { idle(&mut rig); }
+        assert_eq!(allocated(&mut || idle(&mut rig)), pump, "with settings closed");
+        cx_state(&mut rig.cx).set_focus(false);
+        rig.show();
         rig.press(id!(path_open));
         assert!(EVALUATIONS.get() > evaluations, "and one that changes something does");
     }

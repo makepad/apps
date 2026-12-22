@@ -1,5 +1,8 @@
 use mod.prelude.widgets.*
 use mod.widgets.*
+use mod.dso.send.*
+
+let now = mod.dso.state.usb
 
 let Ink = Label{padding: 0 margin: 0 draw_text.color: #xdce9e5 draw_text.text_style: theme.font_regular{font_size: 13}}
 let Head = Ink{draw_text.text_style.font_size: 21}
@@ -17,64 +20,76 @@ let Key = Button{width: Fill height: 42 padding: 0 margin: 0
 let Row = View{width: Fill height: Fit flow: Right spacing: 6 align: Align{y: 0.5}}
 let Stage = View{width: Fill height: Fill flow: Down spacing: 10}
 let Card = SolidView{draw_bg.color: #x142023 flow: Down spacing: 8 padding: 12}
-mod.widgets.UsbGadgetWorkspace = SolidView{
+let Act = |text, send| Key{text: text on_click: send}
+let Cycle = |read, send| Key{on_click: send bind +: {text: read}}
+let Pick = |text, on, send| Key{text: text on_click: send bind +: {draw_bg: {active: on}}}
+let HostOnly = |text, send| Key{text: text on_click: send bind +: {visible: || now.simulated}}
+let Hold = |text, key| UsbGadgetHold{key: key Key{text: text}}
+let MouseKey = |text, bit| UsbGadgetHold{button: bit Key{text: text bind +: {draw_bg: {active: || now.buttons & bit != 0}}}}
+let Modifier = |text, bit| Pick(text, || now.modifiers & bit != 0, || usb(UsbCmd.Modifier(bit)))
+let Lamp = |width, text, on| Key{width: width height: 30 text: text bind +: {draw_bg: {active: on}}}
+let Profile = |text, name| Pick(text, || now.profile == name, || usb(UsbCmd.Profile(name)))
+let Surface = |text, name| Pick(text, || now.surface == name, || usb(UsbCmd.Surface(name)))
+let Filter = |text, name| Pick(text, || now.filter == name, || usb(UsbCmd.Filter(name)))
+mod.widgets.UsbGadgetWorkspace = SolidView{bind +: {visible: || mod.dso.state.panel.workspace == "usb"}
     width: Fill height: Fill flow: Down spacing: 8 padding: 12 draw_bg.color: #x0c1417
     Row{height: 44
-        usb_back := Key{width: 86 text: "‹  System"}
+        usb_back := Key{width: 86 text: "‹  System" on_click: || usb(UsbCmd.Close)}
         Head{text: "USB Device"}
-        usb_badge := Mono{width: 118 text: "DISCONNECTED" draw_text.color: #x72dab9}
+        usb_badge := Mono{width: 118 draw_text.color: #x72dab9 bind +: {text: || now.badge}}
         View{width: Fill height: 1}
-        usb_counts := Mono{}
-        usb_host := Key{width: 94 text: "Host Sim"}
-        usb_connect := Key{width: 112 text: "Connect"}
+        usb_counts := Mono{bind +: {text: || now.counts}}
+        usb_host := Key{width: 94 on_click: || usb(UsbCmd.Host) bind +: {text: || "Host Sim " + if now.simulated {"●"} else {"○"} draw_bg: {active: || now.simulated}}}
+        usb_connect := Key{width: 112 on_click: || usb(UsbCmd.Connect) bind +: {text: || if now.connected {"Re-Enumerate"} else {"Connect"}}}
     }
     Row{
-        usb_keyboard := Key{text: "Keyboard"} usb_midi := Key{text: "MIDI"}
-        usb_mouse := Key{text: "Mouse"} usb_serial := Key{text: "Serial"}
-        usb_composite := Key{text: "Composite"}
+        usb_keyboard := Profile("Keyboard", "keyboard") usb_midi := Profile("MIDI", "midi")
+        usb_mouse := Profile("Mouse", "mouse") usb_serial := Profile("Serial", "serial")
+        usb_composite := Profile("Composite", "composite")
     }
-    usb_notice := Ink{visible: false width: Fill draw_text.color: #xffcb8b}
+    usb_notice := Ink{visible: false width: Fill draw_text.color: #xffcb8b bind +: {visible: || now.notice != "" text: || now.notice}}
     Row{height: Fill spacing: 10
         Card{width: Fill height: Fill
-            usb_tabs := Row{visible: false usb_tab_k := Key{text: "Kbd"} usb_tab_i := Key{text: "MIDI"} usb_tab_m := Key{text: "Mouse"}}
-            usb_keys := Stage{
+            usb_tabs := Row{visible: false bind +: {visible: || now.profile == "composite"} usb_tab_k := Surface("Kbd", "keyboard") usb_tab_i := Surface("MIDI", "midi") usb_tab_m := Surface("Mouse", "mouse")}
+            usb_keys := Stage{visible: false bind +: {visible: || now.surface == "keyboard"}
                 Row{Head{text: "Keyboard"} View{width: Fill height: 1}
-                    usb_caps := Key{width: 58 height: 30 text: "CAPS"} usb_num := Key{width: 54 height: 30 text: "NUM"} usb_scrl := Key{width: 54 height: 30 text: "SCRL"}
+                    usb_caps := Lamp(58, "CAPS", || now.caps) usb_num := Lamp(54, "NUM", || now.num) usb_scrl := Lamp(54, "SCRL", || now.scroll)
                 }
-                Row{usb_key_1 := Key{text: "1"} usb_key_2 := Key{text: "2"} usb_key_3 := Key{text: "3"} usb_key_4 := Key{text: "4"} usb_key_5 := Key{text: "5"} usb_key_6 := Key{text: "6"} usb_key_7 := Key{text: "7"} usb_key_8 := Key{text: "8"} usb_key_9 := Key{text: "9"} usb_key_0 := Key{text: "0"}}
-                Row{usb_key_q := Key{text: "Q"} usb_key_w := Key{text: "W"} usb_key_e := Key{text: "E"} usb_key_r := Key{text: "R"} usb_key_t := Key{text: "T"} usb_key_y := Key{text: "Y"} usb_key_u := Key{text: "U"} usb_key_i := Key{text: "I"} usb_key_o := Key{text: "O"} usb_key_p := Key{text: "P"}}
-                Row{usb_key_a := Key{text: "A"} usb_key_s := Key{text: "S"} usb_key_d := Key{text: "D"} usb_key_f := Key{text: "F"} usb_key_g := Key{text: "G"} usb_key_h := Key{text: "H"} usb_key_j := Key{text: "J"} usb_key_k := Key{text: "K"} usb_key_l := Key{text: "L"}}
-                Row{usb_key_z := Key{text: "Z"} usb_key_x := Key{text: "X"} usb_key_c := Key{text: "C"} usb_key_v := Key{text: "V"} usb_key_b := Key{text: "B"} usb_key_n := Key{text: "N"} usb_key_m := Key{text: "M"}}
-                Row{usb_ctrl := Key{text: "Ctrl"} usb_shift := Key{text: "Shift"} usb_alt := Key{text: "Alt"} usb_cmd := Key{text: "Cmd"} usb_space := Key{text: "Space"}}
-                Row{usb_hello := Key{text: "Hello"} usb_copy := Key{text: "Ctrl+C"} usb_enter := Key{text: "Enter"} usb_tab := Key{text: "Tab"} usb_arrows := Key{text: "Arrows"}}
-                usb_host_led := Key{width: 142 text: "Test Host LEDs"}
+                Row{usb_key_1 := Hold("1", 30) usb_key_2 := Hold("2", 31) usb_key_3 := Hold("3", 32) usb_key_4 := Hold("4", 33) usb_key_5 := Hold("5", 34) usb_key_6 := Hold("6", 35) usb_key_7 := Hold("7", 36) usb_key_8 := Hold("8", 37) usb_key_9 := Hold("9", 38) usb_key_0 := Hold("0", 39)}
+                Row{usb_key_q := Hold("Q", 20) usb_key_w := Hold("W", 26) usb_key_e := Hold("E", 8) usb_key_r := Hold("R", 21) usb_key_t := Hold("T", 23) usb_key_y := Hold("Y", 28) usb_key_u := Hold("U", 24) usb_key_i := Hold("I", 12) usb_key_o := Hold("O", 18) usb_key_p := Hold("P", 19)}
+                Row{usb_key_a := Hold("A", 4) usb_key_s := Hold("S", 22) usb_key_d := Hold("D", 7) usb_key_f := Hold("F", 9) usb_key_g := Hold("G", 10) usb_key_h := Hold("H", 11) usb_key_j := Hold("J", 13) usb_key_k := Hold("K", 14) usb_key_l := Hold("L", 15)}
+                Row{usb_key_z := Hold("Z", 29) usb_key_x := Hold("X", 27) usb_key_c := Hold("C", 6) usb_key_v := Hold("V", 25) usb_key_b := Hold("B", 5) usb_key_n := Hold("N", 17) usb_key_m := Hold("M", 16)}
+                Row{usb_ctrl := Modifier("Ctrl", 1) usb_shift := Modifier("Shift", 2) usb_alt := Modifier("Alt", 4) usb_cmd := Modifier("Cmd", 8) usb_space := Hold("Space", 44)}
+                Row{usb_hello := Act("Hello", || usb(UsbCmd.Hello)) usb_copy := Act("Ctrl+C", || usb(UsbCmd.Copy)) usb_enter := Act("Enter", || usb(UsbCmd.Enter)) usb_tab := Act("Tab", || usb(UsbCmd.Tab)) usb_arrows := Act("Arrows", || usb(UsbCmd.Arrows))}
+                usb_host_led := Key{width: 142 text: "Test Host LEDs" on_click: || usb(UsbCmd.HostLeds) bind +: {visible: || now.simulated}}
             }
-            usb_music := Stage{visible: false
-                Row{Head{text: "MIDI keyboard"} View{width: Fill height: 1} usb_note := Mono{}}
+            usb_music := Stage{visible: false bind +: {visible: || now.surface == "midi"}
+                Row{Head{text: "MIDI keyboard"} View{width: Fill height: 1} usb_note := Mono{bind +: {text: || now.note}}}
                 usb_piano := UsbGadgetSurface{width: Fill height: Fill}
-                Row{usb_oct_less := Key{text: "Oct −"} usb_oct := Mono{width: 36} usb_oct_more := Key{text: "Oct +"}
-                    usb_vel_less := Key{text: "Vel −"} usb_vel := Mono{width: 36} usb_vel_more := Key{text: "Vel +"}}
-                Row{usb_mod := Key{text: "Mod · 0"} usb_cut := Key{text: "Cutoff · 64"} usb_bend := Key{text: "Bend · 0"} usb_sustain := Key{text: "Sustain"}}
-                Row{usb_chord := Key{text: "Chord"} usb_arp := Key{text: "Arpeggio"} usb_host_midi := Key{text: "Host note"}}
+                Row{usb_oct_less := Act("Oct −", || usb(UsbCmd.Octave(false))) usb_oct := Mono{width: 36 bind +: {text: || now.octave}} usb_oct_more := Act("Oct +", || usb(UsbCmd.Octave(true)))
+                    usb_vel_less := Act("Vel −", || usb(UsbCmd.Velocity(false))) usb_vel := Mono{width: 36 bind +: {text: || now.velocity}} usb_vel_more := Act("Vel +", || usb(UsbCmd.Velocity(true)))}
+                Row{usb_mod := Cycle(|| "Mod · " + now.modulation, || usb(UsbCmd.Modulation)) usb_cut := Cycle(|| "Cutoff · " + now.cutoff, || usb(UsbCmd.Cutoff)) usb_bend := Cycle(|| now.bend, || usb(UsbCmd.Bend)) usb_sustain := Pick("Sustain", || now.sustain, || usb(UsbCmd.Sustain))}
+                Row{usb_chord := Act("Chord", || usb(UsbCmd.Chord)) usb_arp := Act("Arpeggio", || usb(UsbCmd.Arpeggio)) usb_host_midi := HostOnly("Host note", || usb(UsbCmd.HostNote))}
             }
-            usb_pointer := Stage{visible: false
-                Row{Head{text: "Trackpad"} View{width: Fill height: 1} usb_delta := Mono{}}
+            usb_pointer := Stage{visible: false bind +: {visible: || now.surface == "mouse"}
+                Row{Head{text: "Trackpad"} View{width: Fill height: 1} usb_delta := Mono{bind +: {text: || now.delta}}}
                 usb_pad := UsbGadgetSurface{trackpad: true width: Fill height: Fill}
-                Row{usb_left := Key{text: "Left"} usb_middle := Key{text: "Middle"} usb_right := Key{text: "Right"}}
-                Row{usb_up := Key{text: "Scroll up"} usb_down := Key{text: "Scroll down"}}
+                Row{usb_left := MouseKey("Left", 1) usb_middle := MouseKey("Middle", 4) usb_right := MouseKey("Right", 2)}
+                Row{usb_up := Act("Scroll up", || usb(UsbCmd.Scroll(true))) usb_down := Act("Scroll down", || usb(UsbCmd.Scroll(false)))}
             }
-            usb_terminal := Stage{visible: false
-                Row{Head{text: "Serial console"} View{width: Fill height: 1} usb_lines := Mono{}}
-                ScrollYView{width: Fill height: Fill flow: Down usb_console := Mono{width: Fill draw_text.wrap: Words}}
-                Row{usb_at := Key{text: "AT"} usb_ping := Key{text: "PING"} usb_idn := Key{text: "*IDN?"} usb_host_serial := Key{text: "Host OUT"}}
-                Row{usb_text := TextInput{width: Fill height: 44 margin: 0 empty_text: "Serial payload"} usb_send := Key{width: 80 text: "Send"}}
+            usb_terminal := Stage{visible: false bind +: {visible: || now.surface == "serial"}
+                Row{Head{text: "Serial console"} View{width: Fill height: 1} usb_lines := Mono{bind +: {text: || now.lines}}}
+                ScrollYView{width: Fill height: Fill flow: Down usb_console := Mono{width: Fill draw_text.wrap: Words bind +: {text: || now.console}}}
+                Row{usb_at := Act("AT", || usb(UsbCmd.Line("AT"))) usb_ping := Act("PING", || usb(UsbCmd.Line("PING"))) usb_idn := Act("*IDN?", || usb(UsbCmd.Line("*IDN?"))) usb_host_serial := HostOnly("Host OUT", || usb(UsbCmd.HostSerial))}
+                Row{usb_text := TextInput{width: Fill height: 44 margin: 0 empty_text: "Serial payload" on_change: |text| usb(UsbCmd.Type(text)) on_return: |text| usb(UsbCmd.Send) bind +: {text: || now.typed}}
+                    usb_send := Key{width: 80 text: "Send" on_click: || usb(UsbCmd.Send)}}
             }
         }
         Card{width: 330 height: Fill
             Head{text: "Bus debugger"}
-            usb_endpoints := Mono{width: Fill draw_text.wrap: Words}
-            Row{usb_all := Key{text: "All"} usb_setup := Key{text: "SETUP"} usb_data := Key{text: "DATA"} usb_clear := Key{text: "Clear"}}
-            ScrollYView{width: Fill height: Fill flow: Down usb_packets := Mono{width: Fill height: Fit draw_text.wrap: Words}}
+            usb_endpoints := Mono{width: Fill draw_text.wrap: Words bind +: {text: || now.endpoints}}
+            Row{usb_all := Filter("All", "all") usb_setup := Filter("SETUP", "setup") usb_data := Filter("DATA", "data") usb_clear := Act("Clear", || usb(UsbCmd.ClearLog))}
+            ScrollYView{width: Fill height: Fill flow: Down usb_packets := Mono{width: Fill height: Fit draw_text.wrap: Words bind +: {text: || now.packets}}}
         }
     }
 }

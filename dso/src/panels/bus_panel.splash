@@ -2,37 +2,49 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
+use mod.dso.send.*
 
-mod.dso.panels.bus_panel = Section{visible: false spacing: 1
-    ControlGroup{bus_back := Key{text: "‹  Logic"} bus_title := SectionTitle{width: Fill text: "Bus decode"}}
-    bus_commands := Choices{bus_proto := Choice{text: "I2C"} bus_config := Choice{text: "Inputs & format"} bus_capture := Choice{text: "Capture & decode"}}
-    bus_controls := Section{visible: false
-        bus_source := Choice{text: "Digital pod"}
-        Choices{bus_data := Choice{text: "SDA   D0"} bus_clock := Choice{text: "SCL   D1"} bus_cs := Choice{text: "CS   D2"}}
-        bus_threshold_row := ControlGroup{visible: false bus_threshold := Ink{width: Fill} bus_threshold_down := StepKey{text: "−"} bus_threshold_up := StepKey{text: "+"}}
-        bus_spi_settings := Choices{visible: false bus_spi_mode := Choice{text: "Mode 0"} bus_cs_level := Choice{text: "Select low"}}
-        bus_uart_settings := Section{visible: false
-            Choices{bus_baud := Choice{text: "115200 baud"} bus_uart_bits := Choice{text: "8 bits"} bus_uart_stop := Choice{text: "1 stop"}}
-            Choices{bus_uart_parity := Choice{text: "Parity none"} bus_uart_invert := Choice{text: "Idle high"}}
+let now = mod.dso.state.bus
+let Cell = |read, send| Choice{bind +: {visible: || read() != nil text: read} on_click: send}
+let Hex = |text, digit| Act(text, || bus(BusCmd.Digit(digit)))
+let Word = |text, typed| Act(text, || bus(BusCmd.Type(typed)))
+
+mod.dso.panels.bus_panel = Section{visible: false spacing: 1 bind +: {visible: || mod.dso.state.panel.bus}
+    ControlGroup{bus_back := Key{text: "‹  Logic" on_click: || bus(BusCmd.Close)} bus_title := SectionTitle{width: Fill bind +: {text: || now.title}}}
+    bus_commands := Choices{bind +: {visible: || now.page != "keypad" && now.page != "event"}
+        bus_proto := Cycle(|| now.protocol, || bus(BusCmd.Protocol)) bus_config := Act("Inputs & format", || bus(BusCmd.Settings)) bus_capture := Act("Capture & decode", || bus(BusCmd.Capture))}
+    bus_controls := Section{visible: false bind +: {visible: || now.page == "settings"}
+        bus_source := Cycle(|| if now.analog {"Analog inputs"} else {"Digital pod"}, || bus(BusCmd.Source))
+        Choices{bus_data := Cycle(|| now.input1, || bus(BusCmd.Input(1))) bus_clock := Cell(|| now.input2, || bus(BusCmd.Input(2))) bus_cs := Cell(|| now.input3, || bus(BusCmd.Input(3)))}
+        bus_threshold_row := ControlGroup{visible: false bind +: {visible: || now.analog}
+            bus_threshold := Ink{width: Fill bind +: {text: || now.threshold}} bus_threshold_down := Step("−", || bus(BusCmd.Threshold(false))) bus_threshold_up := Step("+", || bus(BusCmd.Threshold(true)))}
+        bus_spi_settings := Choices{visible: false bind +: {visible: || now.protocol == "SPI"}
+            bus_spi_mode := Cycle(|| "Mode " + now.spi_mode + "  ·  8-bit MSB", || bus(BusCmd.SpiMode))
+            bus_cs_level := Cycle(|| if now.select_high {"Select high"} else {"Select low"}, || bus(BusCmd.SelectLevel))}
+        bus_uart_settings := Section{visible: false bind +: {visible: || now.protocol == "UART"}
+            Choices{bus_baud := Cycle(|| now.baud + " baud", || bus(BusCmd.Baud)) bus_uart_bits := Cycle(|| now.bits + " bits", || bus(BusCmd.Bits)) bus_uart_stop := Cycle(|| now.stops + " stop", || bus(BusCmd.Stops))}
+            Choices{bus_uart_parity := Cycle(|| "Parity " + now.parity, || bus(BusCmd.Parity)) bus_uart_invert := Cycle(|| if now.idle_low {"Idle low"} else {"Idle high"}, || bus(BusCmd.Invert))}
         }
     }
-    bus_status := Ink{width: Fill text: ""}
-    bus_events_table := Section{visible: false spacing: 1
-        ControlGroup{bus_query := TextInput{width: Fill height: 44 empty_text: "Byte, event or error"} bus_keyboard := Key{height: 44 text: "Keypad"} bus_find := Key{height: 44 text: "Find next"}}
-        bus_row0 := Choice{text: ""} bus_row1 := Choice{text: ""} bus_row2 := Choice{text: ""} bus_row3 := Choice{text: ""}
+    bus_status := Ink{width: Fill bind +: {visible: || now.message != "" text: || now.message}}
+    bus_events_table := Section{visible: false spacing: 1 bind +: {visible: || now.page == "events"}
+        ControlGroup{bus_query := TextInput{width: Fill height: 44 empty_text: "Byte, event or error" on_change: |text| bus(BusCmd.Type(text)) bind +: {text: || now.typed}}
+            bus_keyboard := Key{height: 44 text: "Keypad" on_click: || bus(BusCmd.Keypad(true))} bus_find := Key{height: 44 text: "Find next" on_click: || bus(BusCmd.Find)}}
+        bus_row0 := Cell(|| now.row1, || bus(BusCmd.Row(1))) bus_row1 := Cell(|| now.row2, || bus(BusCmd.Row(2)))
+        bus_row2 := Cell(|| now.row3, || bus(BusCmd.Row(3))) bus_row3 := Cell(|| now.row4, || bus(BusCmd.Row(4)))
     }
-    bus_keypad := Section{visible: false spacing: 1
-        ControlGroup{bus_keypad_value := Ink{width: Fill} bus_k_cancel := Key{height: 44 text: "Event table"}}
-        Choices{bus_hex_0 := Choice{text: "0"} bus_hex_1 := Choice{text: "1"} bus_hex_2 := Choice{text: "2"} bus_hex_3 := Choice{text: "3"} bus_hex_4 := Choice{text: "4"} bus_hex_5 := Choice{text: "5"} bus_hex_6 := Choice{text: "6"} bus_hex_7 := Choice{text: "7"}}
-        Choices{bus_hex_8 := Choice{text: "8"} bus_hex_9 := Choice{text: "9"} bus_hex_a := Choice{text: "A"} bus_hex_b := Choice{text: "B"} bus_hex_c := Choice{text: "C"} bus_hex_d := Choice{text: "D"} bus_hex_e := Choice{text: "E"} bus_hex_f := Choice{text: "F"}}
-        Choices{bus_k_error := Choice{text: "Error"} bus_k_nack := Choice{text: "NACK"} bus_k_address := Choice{text: "Address"} bus_k_data := Choice{text: "Data"}}
-        Choices{bus_k_clear := Choice{text: "Clear"} bus_k_find := Choice{text: "Find next"}}
+    bus_keypad := Section{visible: false spacing: 1 bind +: {visible: || now.page == "keypad"}
+        ControlGroup{bus_keypad_value := Ink{width: Fill bind +: {text: || "Find   " + now.typed}} bus_k_cancel := Key{height: 44 text: "Event table" on_click: || bus(BusCmd.Keypad(false))}}
+        Choices{bus_hex_0 := Hex("0", 0) bus_hex_1 := Hex("1", 1) bus_hex_2 := Hex("2", 2) bus_hex_3 := Hex("3", 3) bus_hex_4 := Hex("4", 4) bus_hex_5 := Hex("5", 5) bus_hex_6 := Hex("6", 6) bus_hex_7 := Hex("7", 7)}
+        Choices{bus_hex_8 := Hex("8", 8) bus_hex_9 := Hex("9", 9) bus_hex_a := Hex("A", 10) bus_hex_b := Hex("B", 11) bus_hex_c := Hex("C", 12) bus_hex_d := Hex("D", 13) bus_hex_e := Hex("E", 14) bus_hex_f := Hex("F", 15)}
+        Choices{bus_k_error := Word("Error", "error") bus_k_nack := Word("NACK", "NACK") bus_k_address := Word("Address", "Address") bus_k_data := Word("Data", "Data")}
+        Choices{bus_k_clear := Word("Clear", "") bus_k_find := Act("Find next", || bus(BusCmd.Find))}
     }
-    bus_detail := Section{visible: false spacing: 1
-        ControlGroup{bus_event_name := Ink{width: Fill} bus_events := Key{height: 44 text: "Event table"}}
-        bus_event_time := Ink{width: Fill}
+    bus_detail := Section{visible: false spacing: 1 bind +: {visible: || now.page == "event"}
+        ControlGroup{bus_event_name := Ink{width: Fill bind +: {text: || now.event}} bus_events := Key{height: 44 text: "Event table" on_click: || bus(BusCmd.Events)}}
+        bus_event_time := Ink{width: Fill bind +: {text: || now.time}}
         bus_timeline_box := View{width: Fill height: 134 bus_timeline := BusTimeline{height: Fill}}
     }
-    bus_navigation := ControlGroup{visible: false bus_page := Ink{width: Fill}
-        bus_prev := StepKey{text: "‹"} bus_next := StepKey{text: "›"} bus_export := Key{height: 44 text: "Save CSV"}}
+    bus_navigation := ControlGroup{visible: false bind +: {visible: || now.page == "events" || now.page == "event"} bus_page := Ink{width: Fill bind +: {text: || now.position}}
+        bus_prev := Step("‹", || bus(BusCmd.Step(false))) bus_next := Step("›", || bus(BusCmd.Step(true))) bus_export := Key{height: 44 text: "Save CSV" on_click: || bus(BusCmd.Export)}}
 }

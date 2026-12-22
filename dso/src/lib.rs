@@ -349,7 +349,8 @@ pub struct App {
     #[rust] has_reset_confirm: bool,
     #[rust] settings_channel: Option<Channel>,
     #[rust] zone_contact: Option<(event::DigitId, Vec2d)>,
-    #[rust] shown_ref_label: Option<(usize,String)>,
+    /// The name being typed for a stored reference.
+    #[rust] typed_label: Option<(usize, Arc<str>)>,
     #[rust] raw_drag: Option<raw_controls::Pan>,
     #[rust] channel_page: ChannelPage,
     #[rust] trigger_page: TriggerPage,
@@ -363,6 +364,7 @@ pub struct App {
     #[rust] bus_config_open: bool,
     #[rust] bus_keypad_open: bool,
     #[rust] has_logic_pane: bool,
+    #[rust] has_pair_stage: bool,
     #[rust] logic_view_stamp: Option<(Option<bool>, Option<bool>, u16, Option<u64>)>,
     #[rust] pending_picture: Option<(u64, std::path::PathBuf, Instant)> ,
     #[rust] preview_tiles: Vec<WidgetRef>,
@@ -486,25 +488,6 @@ impl WaveformView {
     }
 }
 
-fn highlight_button(cx: &mut Cx, panel: &WidgetRef, id: &[LiveId], active: bool) {
-    if let Some(mut button) = panel.widget(cx, id).borrow_mut::<Button>() {
-        if button.draw_bg.draw_vars.set_dyn_instance(cx, live_id!(active), &[if active { 1.0 } else { 0.0 }]) {
-            button.redraw(cx);
-        }
-    }
-}
-
-fn show_input_switch(cx: &mut Cx, panel: &WidgetRef, id: &[LiveId], state: Option<bool>) {
-    if let Some(mut toggle) = panel.widget(cx, id).borrow_mut::<CheckBox>() {
-        let confirmed = match state {
-            Some(true) => CheckState::On, Some(false) => CheckState::Off, None => CheckState::Mixed,
-        };
-        if toggle.state(cx) != confirmed { toggle.set_state(cx, confirmed, Animate::No); }
-        if toggle.disabled(cx) != state.is_none() { toggle.set_disabled(cx, state.is_none()); }
-    }
-}
-
-const EDIT_TABS: [&[LiveId]; 4] = [ids!(tab_ch1), ids!(tab_ch2), ids!(tab_ch3), ids!(tab_ch4)];
 const PREVIEWS: [&[LiveId]; 10] = [
     ids!(preview_trace), ids!(preview_phosphor), ids!(preview_waterfall), ids!(preview_surface),
     ids!(preview_spectrum), ids!(preview_scroll), ids!(preview_flyout), ids!(preview_meter), ids!(preview_xy),
@@ -596,18 +579,18 @@ impl AppMain for App {
     fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
         makepad_widgets::script_mod(vm);
         plot::script_mod(vm);
-        log_window::script_mod(vm);
-        safe_mode::script_mod(vm);
         splash_api::install(vm);
         panel_state::install(vm);
+        log_window::script_mod(vm);
+        safe_mode::script_mod(vm);
         self::script_mod(vm)
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
-        if matches!(event, Event::Startup) { self.start(cx); self.safe_mode.start(cx, &self.ui); }
+        if matches!(event, Event::Startup) { self.start(cx); self.safe_mode.start(cx); }
         // The panels are evaluated outside `script_mod`.
         if matches!(event, Event::LiveEdit) && !self.custom_layout { Self::stock_layout(cx); }
-        self.safe_mode.handle_event(cx, &self.ui, event);
+        self.safe_mode.handle_event(cx, event);
         #[cfg(not(target_arch = "wasm32"))]
         {
             if matches!(event, Event::Startup) { self.ai.open(cx); }

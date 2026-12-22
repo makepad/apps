@@ -2,28 +2,41 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
+use mod.dso.send.*
+
+let now = mod.dso.state.replay
+let SourceKey = |number| Choice{text: "CH" + number on_click: || replay(ReplayCmd.Channel(number))
+    bind +: {disabled: || !now.editable draw_bg: {active: || now.channel == number}}}
 
 mod.dso.panels.replay_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 4
-    Choices{replay_back := Choice{text: "‹   System"} replay_capture := Choice{text: "Capture record"}}
+    bind +: {visible: || mod.dso.state.panel.page == "replay"}
+    Choices{replay_back := Act("‹   System", || replay(ReplayCmd.Close)) replay_capture := Guard("Capture record", || !now.editable, || replay(ReplayCmd.Capture))}
     replay_columns := View{width: Fill height: Fit flow: Right spacing: 14
     Section{spacing: 5
-    Choices{replay_ch1 := Choice{text: "CH1"} replay_ch2 := Choice{text: "CH2"} replay_ch3 := Choice{text: "CH3"} replay_ch4 := Choice{text: "CH4"}}
-    replay_meta := Caption{width: Fill text: "No recording selected"}
+    Choices{replay_ch1 := SourceKey(1) replay_ch2 := SourceKey(2) replay_ch3 := SourceKey(3) replay_ch4 := SourceKey(4)}
+    replay_meta := Caption{width: Fill bind +: {text: || now.record}}
     replay_plot := ReplayPlot{}
-    ControlGroup{replay_cursor := Caption{width: Fill text: "—"} replay_rewind := Key{text: "Rewind"} replay_play := Key{text: "Play cursor"}}
-    replay_levels := Caption{width: Fill text: ""}
+    ControlGroup{replay_cursor := Caption{width: Fill bind +: {text: || now.cursor}}
+        replay_rewind := Key{text: "Rewind" on_click: || replay(ReplayCmd.Rewind) bind +: {disabled: || !now.recorded}}
+        replay_play := Key{on_click: || replay(ReplayCmd.Play) bind +: {disabled: || !now.recorded text: || if now.playing {"Pause cursor"} else {"Play · 4 s"}}}}
+    replay_levels := Caption{width: Fill bind +: {text: || now.levels}}
     }
     Section{spacing: 5
-    Choices{replay_slot := Choice{text: "Slot 1   ›"} replay_save := Choice{text: "Save slot"} replay_load := Choice{text: "Load slot"} replay_export := Choice{text: "Export CSV"}}
-    replay_message := Caption{width: Fill text: "" draw_text.wrap: Words}
-    replay_slot_confirm := Choices{visible: false replay_cancel_slot := Choice{text: "Cancel"} replay_replace_slot := Choice{text: "Replace saved slot"}}
+    Choices{replay_slot := Choice{on_click: || replay(ReplayCmd.Slot) bind +: {disabled: || now.busy text: || "Slot " + now.slot + "   ›"}}
+        replay_save := Guard("Save slot", || now.busy || !now.recorded, || replay(ReplayCmd.Save))
+        replay_load := Guard("Load slot", || !now.editable, || replay(ReplayCmd.Load))
+        replay_export := Guard("Export CSV", || now.busy || !now.recorded, || replay(ReplayCmd.Export))}
+    replay_message := Caption{width: Fill draw_text.wrap: Words bind +: {text: || now.message}}
+    replay_slot_confirm := Choices{visible: false bind +: {visible: || now.asks == "slot"}
+        replay_cancel_slot := Act("Cancel", || replay(ReplayCmd.Cancel)) replay_replace_slot := Act("Replace saved slot", || replay(ReplayCmd.ReplaceSlot))}
     Rule{}
     Caption{text: "GENERATOR OUTPUT · HIGH IMPEDANCE"}
-    replay_drive_status := Caption{width: Fill text: "" draw_text.wrap: Words}
-    Choices{replay_prepare := Choice{text: "Prepare ARB…"} replay_arm := Choice{text: "Arm output"} replay_stop := Choice{text: "Stop output"}}
-    replay_arb_confirm := View{visible: false width: Fill height: Fit flow: Down spacing: 4
+    replay_drive_status := Caption{width: Fill draw_text.wrap: Words bind +: {text: || now.stage + "   ·   " + now.detail}}
+    Choices{replay_prepare := Guard("Prepare ARB…", || !now.drivable, || replay(ReplayCmd.Prepare))
+        replay_arm := Guard("Arm output", || !now.loaded, || replay(ReplayCmd.Arm)) replay_stop := Guard("Stop output", || !now.stoppable, || replay(ReplayCmd.Stop))}
+    replay_arb_confirm := View{visible: false width: Fill height: Fit flow: Down spacing: 4 bind +: {visible: || now.asks == "output"}
         Ink{width: Fill text: "Replace the volatile ARB waveform? The old samples cannot be restored." draw_text.wrap: Words}
-        Choices{replay_cancel_arb := Choice{text: "Cancel"} replay_replace_arb := Choice{text: "Replace · output off"}}
+        Choices{replay_cancel_arb := Act("Cancel", || replay(ReplayCmd.Cancel)) replay_replace_arb := Act("Replace · output off", || replay(ReplayCmd.ReplaceOutput))}
     }
     }
     }

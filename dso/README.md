@@ -142,7 +142,7 @@ mod.dso.single()
 
 `status().trigger_sweep` and `trigger_slope` use the same lowercase names as their setters. `trigger_source` returns the OOS source identifier as a string. Analog sources are `"CHAN1"` through `"CHAN4"`. A digital or stored-reference trigger selected through OOS appears as `"D0"` through `"D15"` or `"R1"` through `"R10"`. The menu and Splash source setter select the four analog channels. `trigger_status` reports `"Stopped"`, `"Triggered"`, `"Auto"` or `"Waiting"`. `trigger_level` is in volts. These settings are available from live instrument readback even when the selected waveform channel is off. A missing readback is nil. `trigger_menu` reports local menu visibility.
 
-For a custom panel, start with [instrument.splash](src/instrument.splash). The `plot := DsoPlot{}` widget renders the native trace. Named labels such as `dc_digits` receive live text updates. Loading a new tree preserves the acquisition and the current instrument settings.
+For a custom panel, start with [instrument.splash](src/instrument.splash). The `plot := DsoPlot{}` widget renders the native trace. Labels bind live values, as in `Label{bind +: {text: || mod.dso.state.readout.dc}}`; `dc`, `min`, `max`, `rms`, `time_div`, `run` and the other readouts are fields of `mod.dso.state.readout`, and a value the instrument has not reported reads “—”. Loading a new tree preserves the acquisition and the current instrument settings.
 
 ## Remote waveforms
 

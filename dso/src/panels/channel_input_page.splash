@@ -2,17 +2,26 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
+use mod.dso.send.*
 
-mod.dso.panels.channel_input_page = Section{visible: false
-    Row{height: 44 spacing: 12 channel_input_back := Key{text: "‹  Channel"}
-        input_title := SectionTitle{text: "Analog input"}}
-    ControlGroup{StatName{text: "Volts / div"} volts_div := Value{text: "—"}
-        v_less := StepKey{text: "−"} v_more := StepKey{text: "+"}}
-    ControlGroup{StatName{text: "Offset"} offset := Value{text: "—"}
-        zero_offset := Key{text: "Zero"} o_less := StepKey{text: "−"} o_more := StepKey{text: "+"}}
-    coupling_label := Caption{text: "COUPLING"}
-    Choices{coupling_dc := Choice{text: "DC"} coupling_ac := Choice{text: "AC"} coupling_gnd := Choice{text: "Ground"}}
-    Choices{probe_label := Caption{width: 95 text: "PROBE   —"} probe_1 := Choice{text: "1×"} probe_10 := Choice{text: "10×"}}
-    Choices{bandwidth_label := Caption{width: 95 text: "BANDWIDTH   —"} bw_auto := Choice{text: "Auto"} bw_20 := Choice{text: "20 MHz"} bw_full := Choice{text: "Full"}}
+let up = mod.dso.state.panel
+let shown = mod.dso.state.view
+let CouplingKey = |name| Pick(name, || shown.coupling == name, || instrument(ScopeCmd.Coupling(name)))
+let ProbeKey = |ratio| Pick(ratio + "×", || shown.ratio == ratio, || instrument(ScopeCmd.Probe(ratio)))
+let BandKey = |text, token| Pick(text, || shown.bandwidth == "BANDWIDTH   " + text, || instrument(ScopeCmd.Bandwidth(token)))
+
+mod.dso.panels.channel_input_page = Section{visible: false bind +: {visible: || up.page == "input"}
+    Row{height: 44 spacing: 12 channel_input_back := Key{text: "‹  Channel" on_click: || panel(PanelCmd.Page("views"))}
+        input_title := SectionTitle{bind +: {text: || "CH" + up.channel + " analog input"}}}
+    ControlGroup{StatName{text: "Volts / div"} volts_div := Show(|| shown.volts_div)
+        v_less := Step("−", || instrument(ScopeCmd.Volts(false))) v_more := Step("+", || instrument(ScopeCmd.Volts(true)))}
+    ControlGroup{StatName{text: "Offset"} offset := Show(|| shown.offset)
+        zero_offset := Key{text: "Zero" on_click: || instrument(ScopeCmd.ZeroOffset)}
+        o_less := Step("−", || instrument(ScopeCmd.Offset(false))) o_more := Step("+", || instrument(ScopeCmd.Offset(true)))}
+    coupling_label := Caption{bind +: {text: || if shown.coupling == nil {"COUPLING   —"} else if shown.coupling == "DC50" {"COUPLING   DC · 50 Ω"} else {"COUPLING"}}}
+    Choices{coupling_dc := CouplingKey("DC") coupling_ac := CouplingKey("AC") coupling_gnd := CouplingKey("Ground")}
+    Choices{probe_label := Caption{width: 95 bind +: {text: || shown.probe}} probe_1 := ProbeKey(1) probe_10 := ProbeKey(10)}
+    Choices{bandwidth_label := Caption{width: 95 bind +: {text: || shown.bandwidth}}
+        bw_auto := BandKey("Auto", "AUTO") bw_20 := BandKey("20 MHz", "20M") bw_full := BandKey("Full", "OFF")}
     Caption{text: "Match probe switch · V/div at probe tip"}
 }

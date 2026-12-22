@@ -33,6 +33,7 @@ let ThemeKey = Choice{
 }
 
 mod.dso.panels.theme_controls = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 6
+    bind +: {visible: || mod.dso.state.panel.palette}
     ControlGroup{SectionTitle{width: Fill text: "Theme"} themes_back := Key{text: "Done"}}
     Choices{theme_graphite := ThemeKey{text: "Graphite"} theme_matrix := ThemeKey{text: "Matrix"}}
     Choices{theme_unicorn := ThemeKey{text: "Unicorn"} theme_amber := ThemeKey{text: "Amber"}}

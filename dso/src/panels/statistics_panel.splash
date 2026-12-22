@@ -2,34 +2,43 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
+use mod.dso.send.*
+
+let up = mod.dso.state.panel
+let now = mod.dso.state.statistics
 
 let SheetCell = Caption{width: Fill height: Fill padding: 0 margin: 0 align: Align{x: 1.0 y: 0.5}
     draw_text.color: #xdce7e4 draw_text.text_style.font_size: 11}
-let SheetLine = SolidView{width: Fill height: 22 flow: Right spacing: 3 padding: Inset{left: 8 right: 8}
-    draw_bg.color: #x162529
-    cell_name := Ink{width: 106 height: Fill padding: 0 margin: 0 align: Align{y: 0.5} draw_text.text_style.font_size: 12 text: "Metric"}
-    cell_unit := SheetCell{width: 37 align: Align{x: 0.0 y: 0.5} draw_text.color: #x9cb8b0 text: "Unit"}
-    cell_current := SheetCell{draw_text.color: #xa9ecce text: "Current"}
-    cell_min := SheetCell{text: "Min"} cell_max := SheetCell{text: "Max"}
-    cell_mean := SheetCell{text: "Mean"} cell_sd := SheetCell{text: "SD"}
-    cell_count := SheetCell{width: 52 text: "Count"}
-}
+let SheetName = Ink{width: 106 height: Fill padding: 0 margin: 0 align: Align{y: 0.5} draw_text.text_style.font_size: 12}
+let SheetUnit = SheetCell{width: 37 align: Align{x: 0.0 y: 0.5} draw_text.color: #x9cb8b0}
+let SheetLine = SolidView{width: Fill height: 22 flow: Right spacing: 3 padding: Inset{left: 8 right: 8}}
 
-mod.dso.panels.statistics_panel = Section{visible: false spacing: 3
-    ControlGroup{stats_back := Key{text: "‹  Measurements"} stats_title := Ink{width: Fill draw_text.text_style: theme.font_bold{font_size: 17}}
-        stats_copy := Key{height: 44 text: "Copy table"}}
-    SolidView{width: Fill height: Fit flow: Down spacing: 1 draw_bg.color: #x34484b
-        SheetLine{height: 24 draw_bg.color: #x314847}
-        stats_vmean := SheetLine{} stats_vrms := SheetLine{draw_bg.color: #x1c2d31}
-        stats_vmin := SheetLine{} stats_vmax := SheetLine{draw_bg.color: #x1c2d31}
-        stats_vpp := SheetLine{} stats_freq := SheetLine{draw_bg.color: #x1c2d31}
-        stats_period := SheetLine{} stats_duty := SheetLine{draw_bg.color: #x1c2d31}
-    }
-    stats_aperture := Caption{width: Fill text: ""}
-    stats_missing := Caption{width: Fill draw_text.color: #xe5c893 text: ""}
+mod.dso.panels.statistics_panel = Section{visible: false spacing: 3 bind +: {visible: || up.page == "statistics"}
+    ControlGroup{stats_back := Key{text: "‹  Measurements" on_click: || panel(PanelCmd.Page("measurements"))}
+        stats_title := Ink{width: Fill draw_text.text_style: theme.font_bold{font_size: 17} bind +: {text: || "CH" + up.channel + " statistics"}}
+        stats_copy := Key{height: 44 text: "Copy table" on_click: || statistics(StatisticsCmd.Copy)}}
+    stats_table := SolidView{width: Fill height: Fit flow: Down spacing: 1 draw_bg.color: #x34484b on_render: || {
+        SheetLine{height: 24 draw_bg.color: #x314847
+            SheetName{text: "Metric"} SheetUnit{text: "Unit"} SheetCell{draw_text.color: #xa9ecce text: "Current"}
+            SheetCell{text: "Min"} SheetCell{text: "Max"} SheetCell{text: "Mean"} SheetCell{text: "SD"} SheetCell{width: 52 text: "Count"}}
+        for i in 0..now.rows.len() {
+            let row = now.rows.at(i)
+            SheetLine{draw_bg.color: if i % 2 == 0 {#x162529} else {#x1c2d31}
+                SheetName{bind +: {text: || row.name}} SheetUnit{bind +: {text: || row.unit}}
+                SheetCell{draw_text.color: #xa9ecce bind +: {text: || row.current}}
+                SheetCell{bind +: {text: || row.min}} SheetCell{bind +: {text: || row.max}}
+                SheetCell{bind +: {text: || row.mean}} SheetCell{bind +: {text: || row.sd}}
+                SheetCell{width: 52 bind +: {text: || "" + row.count}}}
+        }
+    }}
+    stats_aperture := Caption{width: Fill bind +: {text: || now.aperture visible: || now.aperture != ""}}
+    stats_missing := Caption{width: Fill draw_text.color: #xe5c893 bind +: {text: || now.missing visible: || now.missing != ""}}
     Row{height: 44 spacing: 4
-        stats_gate := Ink{width: Fill text: "Gate   0–100%"}
-        stats_start_less := Key{text: "Start −"} stats_start_more := Key{text: "Start +"}
-        stats_end_less := Key{text: "End −"} stats_end_more := Key{text: "End +"}}
-    Choices{stats_window := Choice{text: "Window   16 acquisitions"} stats_reset := Choice{text: "Reset statistics"}}
+        stats_gate := Ink{width: Fill bind +: {text: || "Gate   " + now.gate_start + "–" + now.gate_end + "%"}}
+        stats_start_less := Key{text: "Start −" on_click: || statistics(StatisticsCmd.GateStart(false))}
+        stats_start_more := Key{text: "Start +" on_click: || statistics(StatisticsCmd.GateStart(true))}
+        stats_end_less := Key{text: "End −" on_click: || statistics(StatisticsCmd.GateEnd(false))}
+        stats_end_more := Key{text: "End +" on_click: || statistics(StatisticsCmd.GateEnd(true))}}
+    Choices{stats_window := Cycle(|| "Window   " + now.window + " acquisitions", || statistics(StatisticsCmd.Window))
+        stats_reset := Act("Reset statistics", || statistics(StatisticsCmd.Reset))}
 }

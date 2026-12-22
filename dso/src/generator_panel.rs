@@ -1,14 +1,50 @@
 use crate::{
     generator::{Change, Settings, WAVES},
+    panel_state::{reading, volts_reading, Reading, Text},
     *,
 };
 use makepad_widgets::makepad_script::*;
 
-// The addresses follow the instrument's canonical waveform order.
-const WAVE_BUTTONS: [&[LiveId]; WAVES.len()] = [
-    ids!(gen_wave_sine), ids!(gen_wave_square), ids!(gen_wave_ramp), ids!(gen_wave_pulse),
-    ids!(gen_wave_noise), ids!(gen_wave_dc), ids!(gen_wave_arbitrary),
-];
+/// `mod.dso.state.generator`. Nil until the generator has been read back.
+#[derive(ScriptState)]
+pub struct GeneratorState {
+    on: Option<bool>,
+    /// The instrument's name for the wave: SIN, SQU, RAMP, PULS, NOIS, DC or ARB.
+    wave: Option<&'static str>,
+    writable: bool,
+    frequency: Reading,
+    amplitude: Reading,
+    offset: Reading,
+    shape: Text<Option<(&'static str, f64)>>,
+}
+
+/// `mod.dso.send.generator`. A `bool` is a step up.
+#[derive(Script, ScriptHook, Clone, Debug, PartialEq)]
+pub enum GeneratorCmd {
+    #[pick] Open,
+    Close,
+    Output,
+    #[live(Default::default())] Wave(String),
+    #[live(false)] Frequency(bool),
+    #[live(false)] Amplitude(bool),
+    #[live(false)] Offset(bool),
+    #[live(false)] Shape(bool),
+}
+
+/// The change `cmd` asks for, from the settings last read back.
+fn generator_change(cmd: &GeneratorCmd, s: &Settings) -> Option<Change> {
+    let signed = |step: f64, up: bool| if up { step } else { -step };
+    Some(match *cmd {
+        GeneratorCmd::Open | GeneratorCmd::Close => return None,
+        GeneratorCmd::Output => Change::Output(!s.on),
+        GeneratorCmd::Wave(ref name) => return Change::parse("wave", name).filter(|wave| *wave != Change::Wave(s.wave)),
+        GeneratorCmd::Frequency(up) => Change::Hz(step_125(s.hz, up)),
+        GeneratorCmd::Amplitude(up) => Change::Vpp(step_125(s.vpp.max(0.001), up)),
+        GeneratorCmd::Offset(up) => Change::Offset(s.offset + signed(0.05, up)),
+        GeneratorCmd::Shape(up) if WAVES[s.wave].0 == "RAMP" => Change::Symmetry((s.symmetry + signed(5., up)).clamp(0., 100.)),
+        GeneratorCmd::Shape(up) => Change::Duty((s.duty + signed(5., up)).clamp(5., 95.)),
+    })
+}
 
 pub fn status(vm: &mut ScriptVm) -> ScriptValue {
     let (open, settings) = vm.with_cx(|cx| {
@@ -42,141 +78,44 @@ pub fn status(vm: &mut ScriptVm) -> ScriptValue {
     obj.into()
 }
 impl App {
-    pub fn show_generator(&self, cx: &mut Cx, s: Option<Settings>) {
-        let panel = &self.panel;
-        let label = |cx: &mut Cx, id: &[LiveId], s: &str| panel.widget(cx, id).set_text(cx, s);
-        let visible = |cx: &mut Cx, id: &[LiveId], v| panel.widget(cx, id).set_visible(cx, v);
-        label(
-            cx,
-            ids!(generator_output),
-            match s.map(|v| v.on) {
-                Some(false) => "Output off   ·   Enable",
-                Some(true) => "Output on   ·   Disable",
-                None => "No output readback",
-            },
-        );
-        highlight_button(cx, panel, ids!(generator_output), s.is_some_and(|v| v.on));
-        let waves = panel.view(cx, ids!(generator_waves));
-        if let Some(mut row) = waves.borrow_mut() {
-            let width = row.area().rect(cx).size.x;
-            if width > 0. {
-                let flow = if width < 490. { Flow::Down } else { Flow::right() };
-                if row.layout.flow != flow { row.layout.flow = flow; row.redraw(cx); }
-            }
-        }
-        let writable = cx.get_global::<Instrument>().capture.as_ref().is_some_and(Capture::can_control);
-        for (wave, id) in WAVE_BUTTONS.iter().enumerate() {
-            panel.button(cx, id).set_enabled(cx, writable && s.is_some());
-            highlight_button(cx, panel, id, s.is_some_and(|v| v.wave == wave));
-        }
-        label(
-            cx,
-            ids!(generator_frequency),
-            &s.map_or_else(
-                || "—".into(),
-                |v| {
-                    quantity(
-                        v.hz,
-                        4,
-                        "Hz",
-                        &[(1e6, "M"), (1e3, "k"), (1., ""), (1e-3, "m")],
-                    )
-                },
-            ),
-        );
-        label(
-            cx,
-            ids!(generator_amplitude),
-            &s.map_or_else(|| "—".into(), |v| volts(v.vpp, 4)),
-        );
-        label(
-            cx,
-            ids!(generator_offset),
-            &s.map_or_else(|| "—".into(), |v| volts(v.offset, 4)),
-        );
-        let wave = s.map(|v| WAVES[v.wave].0);
-        visible(
-            cx,
-            ids!(gen_frequency_row),
-            wave.is_some() && !matches!(wave, Some("DC" | "NOIS")),
-        );
-        visible(
-            cx,
-            ids!(gen_amplitude_row),
-            wave.is_some() && wave != Some("DC"),
-        );
-        visible(
-            cx,
-            ids!(gen_shape_row),
-            matches!(wave, Some("SQU" | "RAMP" | "PULS")),
-        );
-        visible(cx, ids!(gen_offset_row), s.is_some());
-        if let Some(v) = s {
-            let ramp = wave == Some("RAMP");
-            let label_text = if ramp { "Symmetry" } else { "Duty" };
-            label(
-                cx,
-                ids!(generator_shape),
-                &format!(
-                    "{label_text}   {:.1} %",
-                    if ramp { v.symmetry } else { v.duty }
-                ),
-            );
+    pub(super) fn generator_state(&self, state: &Instrument) -> GeneratorState {
+        let s = state.snapshot.as_ref().and_then(|s| s.setup.generator);
+        GeneratorState {
+            on: s.map(|s| s.on),
+            wave: s.map(|s| WAVES[s.wave].0),
+            writable: s.is_some() && state.capture.as_ref().is_some_and(Capture::can_control),
+            frequency: reading!(s.map(|s| s.hz), |hz| quantity(hz, 4, "Hz", &[(1e6, "M"), (1e3, "k"), (1., ""), (1e-3, "m")])),
+            amplitude: volts_reading(s.map(|s| s.vpp)),
+            offset: volts_reading(s.map(|s| s.offset)),
+            shape: Text(s.map(|s| if WAVES[s.wave].0 == "RAMP" { ("Symmetry", s.symmetry) } else { ("Duty", s.duty) }),
+                |shape| shape.map_or_else(|| "—".into(), |(name, percent)| format!("{name}   {percent:.1} %"))),
         }
     }
-    pub fn handle_generator(&mut self, cx: &mut Cx, actions: &Actions) {
-        let panel = self.panel.clone();
-        let clicked = |cx: &mut Cx, id: &[LiveId]| panel.button(cx, id).clicked(actions);
-        if clicked(cx, ids!(generator_open)) {
-            cx.get_global::<Instrument>().set_generator_menu(true);
-            return;
-        }
-        if clicked(cx, ids!(generator_back)) {
-            cx.get_global::<Instrument>().set_generator_menu(false);
-            return;
-        }
+
+    pub(super) fn generator_command(&mut self, cx: &mut Cx, cmd: &GeneratorCmd) {
         let state = cx.get_global::<Instrument>();
-        if !state.generator_open {
-            return;
-        }
-        let Some(s) = state.snapshot.as_ref().and_then(|s| s.setup.generator) else {
-            return;
-        };
-        let step = |cx: &mut Cx, less: &[LiveId], more: &[LiveId]| {
-            if clicked(cx, less) {
-                Some(false)
-            } else if clicked(cx, more) {
-                Some(true)
-            } else {
-                None
+        match cmd {
+            GeneratorCmd::Open => state.set_generator_menu(true),
+            GeneratorCmd::Close => state.set_generator_menu(false),
+            _ => {
+                let settings = state.snapshot.as_ref().and_then(|s| s.setup.generator);
+                let control = settings.and_then(|s| Some(Control::Generator(generator_change(cmd, &s)?, s.on)));
+                self.control(cx, control);
             }
-        };
-        let edit = if clicked(cx, ids!(generator_output)) {
-            Change::Output(!s.on)
-        } else if let Some(wave) = WAVE_BUTTONS.iter().position(|id| clicked(cx, id)) {
-            if wave == s.wave { return; }
-            Change::Wave(wave)
-        } else if let Some(up) = step(cx, ids!(gen_f_less), ids!(gen_f_more)) {
-            Change::Hz(step_125(s.hz, up))
-        } else if let Some(up) = step(cx, ids!(gen_a_less), ids!(gen_a_more)) {
-            Change::Vpp(step_125(s.vpp.max(0.001), up))
-        } else if let Some(up) = step(cx, ids!(gen_o_less), ids!(gen_o_more)) {
-            Change::Offset(s.offset + if up { 0.05 } else { -0.05 })
-        } else if let Some(up) = step(cx, ids!(gen_shape_less), ids!(gen_shape_more)) {
-            let d = if up { 5. } else { -5. };
-            if WAVES[s.wave].0 == "RAMP" {
-                Change::Symmetry((s.symmetry + d).clamp(0., 100.))
-            } else {
-                Change::Duty((s.duty + d).clamp(5., 95.))
-            }
-        } else {
-            return;
-        };
-        if let Err(e) = cx
-            .get_global::<Instrument>()
-            .set(Control::Generator(edit, s.on))
-        {
-            self.last_error = Some((Instant::now(), e));
         }
     }
+}
+
+#[test]
+fn generator_commands_start_from_the_readback() {
+    use GeneratorCmd as C;
+    let sine = Settings { on: false, wave: 0, hz: 1000., vpp: 0., offset: -0.25, duty: 95., symmetry: 98. };
+    let ramp = Settings { wave: 2, ..sine };
+    for (cmd, s, expected) in [
+        (C::Output, sine, Some(Change::Output(true))), (C::Wave("SIN".into()), sine, None), (C::Wave("DC".into()), sine, Some(Change::Wave(5))),
+        (C::Wave("no such wave".into()), sine, None),
+        (C::Frequency(true), sine, Some(Change::Hz(2000.))), (C::Amplitude(true), sine, Some(Change::Vpp(0.002))),
+        (C::Offset(false), sine, Some(Change::Offset(-0.3))), (C::Shape(true), sine, Some(Change::Duty(95.))),
+        (C::Shape(true), ramp, Some(Change::Symmetry(100.))), (C::Open, sine, None),
+    ] { assert_eq!(generator_change(&cmd, &s), expected, "{cmd:?}"); }
 }

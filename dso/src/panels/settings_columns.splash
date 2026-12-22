@@ -32,8 +32,8 @@ mod.dso.panels.settings_columns = View{width: Fill height: Fit flow: Right spaci
     Section{
         channel_input_open := SettingsLink{text: "Analog input" on_click: || panel(PanelCmd.Page("input"))}
         timing_open := SettingsLink{text: "Measurements" on_click: || panel(PanelCmd.Page("measurements"))}
-        raw_open := SettingsLink{text: "Inspect RAW"}
-        channel_trace_width := TraceWidth{visible: false bind +: {value: || shown.width visible: || shown.mode == "trace" || shown.mode == "phosphor"}}
+        raw_open := SettingsLink{text: "Inspect RAW" on_click: || raw(RawCmd.Open)}
+        channel_trace_width := TraceWidth{visible: false on_change: |width| view(ViewCmd.Width(width)) bind +: {value: || shown.width visible: || shown.mode == "trace" || shown.mode == "phosphor"}}
         phase_source_controls := Section{visible: false bind +: {visible: || shown.mode == "xy"}
             Choices{Caption{width: 70 text: "X INPUT"} phase_x1 := PhaseX(1) phase_x2 := PhaseX(2) phase_x3 := PhaseX(3) phase_x4 := PhaseX(4)}
             Choices{Caption{width: 70 text: "Y INPUT"} phase_y1 := PhaseY(1) phase_y2 := PhaseY(2) phase_y3 := PhaseY(3) phase_y4 := PhaseY(4)}

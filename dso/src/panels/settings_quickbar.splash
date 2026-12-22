@@ -31,6 +31,7 @@ mod.dso.panels.settings_quickbar = Row{spacing: 16
             view_columns := LayoutKey(66, "Columns", "Arrange panes in columns", "columns")
             view_grid := LayoutKey(46, "Grid", "Arrange panes in a grid", "grid")
         }
-        themes_open := Tab{width: 134 padding: 0 text: "Theme" a11y_name: "Choose display theme"}
+        themes_open := Tab{width: 160 padding: 0 align: Align{x: 0.5 y: 0.5} a11y_name: "Choose display theme" on_click: || appearance(AppearanceCmd.Palette)
+            bind +: {text: || "Theme   ·   " + mod.dso.state.appearance.theme_title draw_bg: {active: || mod.dso.state.panel.palette}}}
     }
 }

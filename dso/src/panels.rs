@@ -191,22 +191,14 @@ impl App {
         };
         let Some(widget) = widget else { return; };
         self.finish_mount(cx, panel, &widget);
-        if panel.name == PAIR.name {
-            let staged = cx.get_global::<Instrument>().network.staged;
-            widget.set_visible(cx, staged);
-            self.panel.widget(cx, ids!(settings_contents)).set_visible(cx, !staged);
-        }
     }
 
     fn finish_mount(&mut self, cx: &mut Cx, panel: Panel, widget: &WidgetRef) {
         Self::apply_theme(cx, widget);
+        if panel.name == PAIR.name { self.has_pair_stage = true; }
         if panel.name == LOGIC.name {
             self.has_logic_pane = true;
             self.logic_view_stamp = None;
-        }
-        if panel.name == SYSTEM.name {
-            widget.widget(cx, ids!(data_log_open)).set_visible(cx, cfg!(target_os = "macos"));
-            widget.widget(cx, ids!(desktop_navigation_hint)).set_visible(cx, matches!(cx.os_type(), OsType::Macos | OsType::Windows | OsType::LinuxWindow(_)));
         }
         if self.has_settings_modal {
             // A page first visited after resize needs its responsive layout too.
@@ -542,7 +534,7 @@ pub(super) fn panel_app_with(handler: Box<dyn FnMut(&mut Cx, &Event)>) -> (Cx, A
         let mut app = App::script_new(vm);
         let root = script_eval!(vm, {
             use mod.widgets.*
-            View{instrument_host := View{}}
+            View{main_window := View{} instrument_host := View{}}
         });
         app.ui = WidgetRef::script_from_value(vm, root);
         app

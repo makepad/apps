@@ -136,10 +136,9 @@ impl App {
         self.has_controls_drawer = !self.panel.widget(cx, ids!(controls_drawer)).is_empty();
         self.has_settings_modal = !self.panel.widget(cx, ids!(settings_modal)).is_empty();
         self.has_logic_pane = !self.panel.widget(cx, ids!(logic_plot)).is_empty();
-        self.panel.widget(cx, ids!(data_log_open)).set_visible(cx, cfg!(target_os = "macos"));
         self.has_reset_confirm = !self.panel.widget(cx, ids!(reset_confirm)).is_empty();
         self.has_channel_tabs = !self.panel.widget(cx, ids!(tab_ch1)).is_empty();
-        self.panel.widget(cx, ids!(desktop_navigation_hint)).set_visible(cx, matches!(cx.os_type(), OsType::Macos | OsType::Windows | OsType::LinuxWindow(_)));
+        self.has_pair_stage = !self.panel.widget(cx, ids!(pair_stage)).is_empty();
         self.preview_tiles = PREVIEWS.iter().map(|path| self.panel.widget(cx, path)).filter(|w| !w.is_empty()).collect();
         self.preview_layer = self.panel.widget(cx, ids!(preview_layer));
         if let Some(mut layer) = self.preview_layer.borrow_mut::<plot::DsoPreviewLayer>() {
@@ -247,11 +246,14 @@ impl App {
             motion.window_size = size;
             let shortcuts = self.panel.view(cx, ids!(settings_quickbar));
             if let Some(mut bar) = shortcuts.borrow_mut() {
-                (bar.layout.flow, bar.layout.spacing) = if w < 840.0 { (Flow::Down, 4.0) } else { (Flow::right(), 16.0) };
+                (bar.layout.flow, bar.layout.spacing) = if w < 868.0 { (Flow::Down, 4.0) } else { (Flow::right(), 16.0) };
             }
             if let Some(mut row) = self.panel.view(cx, ids!(display_shortcuts)).borrow_mut() {
-                row.layout.flow = if w < 380.0 { Flow::Down } else { Flow::right() };
+                row.layout.flow = if w < 410.0 { Flow::Down } else { Flow::right() };
             }
+            let compact = size.y < 540.;
+            cx.get_global::<Instrument>().bus.set_compact(compact);
+            self.panel.view(cx, ids!(bus_timeline_box)).set_walk(cx, Walk { height: Size::Fixed(if compact { 96. } else { 134. }), ..Walk::fill() });
             let split_header = !self.panel.widget(cx, ids!(global_actions)).is_empty();
             if let Some(mut controls) = self.panel.view(cx, ids!(time_controls)).borrow_mut() {
                 let stack = w < if split_header { 468.0 } else { 640.0 };
@@ -379,7 +381,7 @@ impl App {
         if let Some(capture) = &cx.get_global::<Instrument>().capture { capture.step_spectra(); }
         let state=cx.get_global::<Instrument>(); state.dirty |= state.fra.poll();
         #[cfg(target_os = "macos")]
-        self.logger.tick(cx, &self.ui, &self.panel);
+        if self.logger.tick(cx, &self.ui) { cx.get_global::<Instrument>().dirty = true; }
         self.tick_screenshot(cx);
         if self.tick_usb_gadget(cx) || self.tick_audio(cx) { return; }
         let state = cx.get_global::<Instrument>();
@@ -458,14 +460,12 @@ impl App {
         let meter = state.meter() && !native_plot && enabled.iter().filter(|v| **v).count() <= 1;
         let focus = state.focus;
         let touch_locked = state.touch_locked;
-        let (tab, page) = self.settings_page(state);
-        let system_page = tab == "system";
+        let (_, page) = self.settings_page(state);
         let confirming = state.confirm_default && !focus && self.has_reset_confirm;
-        let fra_open=state.fra.open;let fixture_open=state.fixture.open;
+        let (fixture_open, network_open) = (state.fixture.open, state.network.open);
         let full_meter = has_meter_workspace && fixture_open;
+        let voltage = fixture_open && state.fixture.voltage_input.is_some();
         let fps_visible = state.show_fps && focus && !full_meter && state.raw.source.is_none();
-        let replay_open = state.replay.open;
-        let network_open=state.network.open;
         let options = state.snapshot.as_ref().map_or_else(Default::default, |s| s.setup.options[edit.index()]);
         let options_changed = self.shown_options != Some((edit, options));
         self.shown_options = Some((edit, options));
@@ -474,7 +474,6 @@ impl App {
         if hide_hint { self.controls_hint_until = None; }
         if dirty {
             let trace_colors = state.trace_colors;
-            let voltage = full_meter && state.fixture.voltage_input.is_some();
             if self.last_touch_lock != touch_locked {
                 self.last_touch_lock = touch_locked;
                 self.cancel_raw_contact(cx);
@@ -497,15 +496,17 @@ impl App {
             } else {
                 self.panel.redraw(cx);
             }
-            self.sync_raw_controls(cx);
-            for (id, visible) in [
-                (ids!(fixture_workspace), full_meter), (ids!(instrument_workspace), !full_meter),
-                (ids!(fixture_panel), full_meter || system_page && fixture_open && !confirming), (ids!(fixture_history), voltage),
-                (ids!(bus_panel), self.settings_bus), (ids!(network_panel), system_page && network_open && !confirming),
-                (ids!(replay_panel), system_page && replay_open && !confirming), (ids!(fra_panel), system_page && fra_open && !confirming),
-            ] { self.panel.widget(cx, id).set_visible(cx, visible); }
+            let desktop = matches!(cx.os_type(), OsType::Macos | OsType::Windows | OsType::LinuxWindow(_));
+            let s = cx.get_global::<Instrument>();
+            let now = self.raw_state(s);
+            let search = self.search_state(s);
+            let raw = s.raw.source.is_some();
+            cx.publish_state(now);
+            cx.publish_state(search);
+            if raw { self.panel.widget(cx, ids!(raw_plot)).redraw(cx); }
             if (!focus || self.custom_layout) && !full_meter {
-                self.sync_appearance(cx);
+                let now = self.appearance_state(desktop, cx.get_global::<Instrument>());
+                cx.publish_state(now);
                 let now = self.view_state(cx.get_global::<Instrument>());
                 cx.publish_state(now);
             }
@@ -525,7 +526,7 @@ impl App {
             self.drawn_comparison = comparison_stamp;
         }
         if dirty || hide_hint || self.drawn_fps != shown_fps {
-            let now = self.panel_state(cx.get_global::<Instrument>(), meter, self.drawn_fps);
+            let now = self.panel_state(cx.get_global::<Instrument>(), full_meter.then_some("component"), meter, self.drawn_fps);
             cx.publish_state(now);
         }
         let gallery = !self.theme_palette_open && page == "views" && !confirming
@@ -570,31 +571,25 @@ impl App {
                 self.shown_statistics = record;
             }
         }
-        let panel = &self.panel;
-        let shown = |cx: &Cx, path: &[LiveId]| visible_in_panel(cx, panel, &panel.widget(cx, path));
-        if page == "logic" && self.settings_bus { self.show_bus(cx); }
-        if fixture_open && shown(cx, ids!(fixture_panel)) {
-            self.show_fixture(cx);
-            if shown(cx, ids!(fixture_history)) { panel.widget(cx, ids!(fixture_trend)).redraw(cx); }
+        if shows("logic") && self.settings_bus {
+            let now = self.bus_state(cx.get_global::<Instrument>());
+            cx.publish_state(now);
         }
-        if fra_open && shown(cx, ids!(fra_panel)) { self.show_fra(cx); }
-        if replay_open && shown(cx, ids!(replay_panel)) { self.show_replay(cx); }
-        if network_open && (shown(cx, ids!(network_panel)) || shown(cx, ids!(pair_stage))) { self.show_network(cx); }
+        if fixture_open {
+            let now = self.component_state(cx.get_global::<Instrument>());
+            cx.publish_state(now);
+            if voltage { self.panel.widget(cx, ids!(fixture_trend)).redraw(cx); }
+        }
+        if shows("response") {
+            let now = self.response_state(cx.get_global::<Instrument>());
+            cx.publish_state(now);
+        }
+        if shows("replay") {
+            let now = self.replay_state(cx.get_global::<Instrument>());
+            cx.publish_state(now);
+        }
+        if network_open && shows("network") { self.publish_network(cx); }
     }
-}
-
-// Readouts can live outside their usual pages in a custom Splash layout.
-fn visible_in_panel(cx: &Cx, panel: &WidgetRef, widget: &WidgetRef) -> bool {
-    if widget.is_empty() || !widget.visible() || !panel.visible() { return false; }
-    let tree = cx.widget_tree();
-    let mut uid = widget.widget_uid();
-    let root = panel.widget_uid();
-    while let Some(parent) = tree.parent_of(uid) {
-        if parent == root { break; }
-        if !tree.widget(parent).visible() { return false; }
-        uid = parent;
-    }
-    true
 }
 
 #[test]

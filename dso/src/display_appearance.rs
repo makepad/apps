@@ -1,4 +1,54 @@
-use super::*;
+use super::{panel_state::Text, *};
+use makepad_widgets::makepad_script::*;
+
+/// `mod.dso.state.appearance`: the display's settings and which page of them is up.
+#[derive(ScriptState)]
+pub struct AppearanceState {
+    /// "system", "plot", "phosphor", "screen", "waveform", "acquisition" or "history".
+    page: &'static str,
+    theme: &'static str,
+    theme_title: Text<Theme>,
+    grid: &'static str,
+    grid_brightness: u8,
+    trace_intensity: u8,
+    cursor_brightness: u8,
+    transparency: u8,
+    scale: bool,
+    fps: bool,
+    hdmi: &'static str,
+    numbers: bool,
+    dots: bool,
+    grade: bool,
+    persistence: &'static str,
+    hold: bool,
+    /// The plot takes a mouse.
+    desktop: bool,
+    /// A data log is being recorded. Nil where there is none.
+    recording: Option<bool>,
+}
+
+/// `mod.dso.send.appearance`.
+#[derive(Script, ScriptHook, Clone, Debug, PartialEq)]
+pub enum AppearanceCmd {
+    /// Shows or leaves the theme palette.
+    #[pick] Palette,
+    #[live(Default::default())] Theme(String),
+    #[live(Default::default())] Page(String),
+    #[live(Default::default())] Grid(String),
+    #[live(50.0)] GridBrightness(f64),
+    #[live(50.0)] TraceIntensity(f64),
+    #[live(80.0)] CursorBrightness(f64),
+    #[live(50.0)] Transparency(f64),
+    #[live(true)] Scale(bool),
+    #[live(false)] Fps(bool),
+    #[live(Default::default())] Hdmi(String),
+    #[live(true)] Numbers(bool),
+    #[live(false)] Dots(bool),
+    #[live(false)] Grade(bool),
+    ClearPhosphor,
+    #[live(Default::default())] Persistence(String),
+    #[live(true)] Hold(bool),
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -58,6 +108,11 @@ impl Theme {
 
     fn entry(self) -> &'static ThemeEntry { &THEMES[self as usize] }
     pub fn name(self) -> &'static str { self.entry().name }
+    fn title(self) -> String {
+        let mut title = self.name().to_owned();
+        title[..1].make_ascii_uppercase();
+        title
+    }
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|theme| theme.name().eq_ignore_ascii_case(s.trim()))
     }
@@ -128,8 +183,6 @@ impl Instrument {
     }
 }
 
-const NUMBER_BUTTONS: [(&[LiveId], bool); 2] = [(ids!(numbers_on), true), (ids!(numbers_off), false)];
-
 pub(super) fn load_numbers() -> bool {
     Theme::file().and_then(|path| std::fs::read_to_string(path.with_file_name("numbers")).ok())
         .is_none_or(|value| !value.trim().eq_ignore_ascii_case("off"))
@@ -151,12 +204,6 @@ pub(crate) enum HdmiOutputMode {
     #[default]
     MakepadOsDesktop,
 }
-
-const HDMI_MODE_BUTTONS: [(&[LiveId], HdmiOutputMode); 3] = [
-    (ids!(hdmi_off), HdmiOutputMode::Off),
-    (ids!(hdmi_scope), HdmiOutputMode::Scope1080p),
-    (ids!(hdmi_desktop), HdmiOutputMode::MakepadOsDesktop),
-];
 
 impl HdmiOutputMode {
     pub const ALL: [Self; 3] = [Self::Off, Self::Scope1080p, Self::MakepadOsDesktop];
@@ -266,15 +313,6 @@ impl App {
         // Glass stays dark enough for white control labels, including on Paper.
         let glass = if theme == Theme::Paper { Vec4f::from_u32(0x473e30ff) } else { p.grid };
         theme_controls(cx, root, &rgb(p.surface, 1.), &rgb(p.tail, f32::from(theme == Theme::Unicorn)), &rgb(glass, 1.));
-        let shortcut = root.widget(cx, ids!(themes_open));
-        if !shortcut.is_empty() {
-            let mut name = root.widget(cx, theme.entry().button).text();
-            if name.is_empty() {
-                name = theme.name().to_owned();
-                name[..1].make_ascii_uppercase();
-            }
-            shortcut.set_text(cx, &format!("Theme   ·   {name}"));
-        }
         if root.widget(cx, theme.entry().button).is_empty() { return; }
         for choice in Theme::ALL {
             let swatch = choice.palette();
@@ -297,6 +335,8 @@ pub(crate) enum Grid {
 }
 
 impl Grid {
+    const ALL: [Self; 3] = [Self::Full, Self::Half, Self::None];
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Full => "full",
@@ -393,6 +433,8 @@ pub(super) enum Page {
     Themes,
 }
 
+const PAGES: [Page; 7] = [Page::System, Page::Plot, Page::Phosphor, Page::Screen, Page::Waveform, Page::Acquisition, Page::History];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Percent {
     Grid,
@@ -424,6 +466,19 @@ impl Percent {
 }
 
 impl Page {
+    fn name(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Plot => "plot",
+            Self::Phosphor => "phosphor",
+            Self::Screen => "screen",
+            Self::Waveform => "waveform",
+            Self::Acquisition => "acquisition",
+            Self::History => "history",
+            Self::Themes => "themes",
+        }
+    }
+
     pub(super) fn parent(self) -> Option<Self> {
         (self != Self::System).then_some(Self::System)
     }
@@ -447,220 +502,104 @@ impl Page {
     }
 }
 
+/// Applies what `cmd` changes of the plot's look alone.
+fn restyle(cmd: &AppearanceCmd, a: &mut Appearance) {
+    let mut percent = |setting: Percent, value: f64| {
+        *setting.field(a) = value.round().clamp(f64::from(setting.minimum()), 100.) as u8;
+    };
+    match *cmd {
+        AppearanceCmd::GridBrightness(value) => percent(Percent::Grid, value),
+        AppearanceCmd::TraceIntensity(value) => percent(Percent::Trace, value),
+        AppearanceCmd::CursorBrightness(value) => percent(Percent::Cursor, value),
+        AppearanceCmd::Transparency(value) => percent(Percent::Transparency, value),
+        AppearanceCmd::Grid(ref name) => if let Some(grid) = Grid::ALL.into_iter().find(|grid| grid.name() == name) { a.grid = grid; },
+        AppearanceCmd::Scale(on) => a.show_scale = on,
+        AppearanceCmd::Dots(on) => a.set_sample_dots(on),
+        AppearanceCmd::Grade(on) => a.set_color_grade(on),
+        AppearanceCmd::ClearPhosphor => a.clear_phosphor(),
+        AppearanceCmd::Persistence(ref name) => {
+            if let Some(mode) = crate::persistence::Persistence::ALL.into_iter().find(|mode| mode.name() == name) { a.set_persistence(mode); }
+        }
+        AppearanceCmd::Hold(on) => a.hold_history = on,
+        AppearanceCmd::Palette | AppearanceCmd::Theme(_) | AppearanceCmd::Page(_) | AppearanceCmd::Fps(_)
+            | AppearanceCmd::Hdmi(_) | AppearanceCmd::Numbers(_) => {}
+    }
+}
+
 impl App {
-    pub(super) fn sync_appearance(&self, cx: &mut Cx) {
-        let mut a = cx.get_global::<Instrument>().appearance;
-        for (page, id) in [(Page::System, ids!(system_setup)), (Page::Plot, ids!(appearance_controls)),
-            (Page::Phosphor, ids!(persistence_controls)), (Page::Screen, ids!(screen_controls)), (Page::Waveform, ids!(wave_controls)),
-            (Page::Acquisition, ids!(acquisition_settings)), (Page::History, ids!(history_settings))] {
-            self.panel.widget(cx, id).set_visible(cx, self.appearance_page == page);
-        }
-        match self.appearance_page {
-            Page::Phosphor => {
-                for (id, mode) in persistence_ids().into_iter().zip(crate::persistence::Persistence::ALL) {
-                    highlight_button(cx, &self.panel, id, a.persistence == mode);
-                }
-                highlight_button(cx, &self.panel, ids!(persist_freeze), a.hold_history);
-                highlight_button(cx, &self.panel, ids!(persist_last), !a.hold_history);
-            }
-            Page::Plot | Page::Themes => {
-                for (id, mode) in grid_modes() {
-                    highlight_button(cx, &self.panel, id, a.grid == mode);
-                }
-            }
-            Page::Waveform => {
-                highlight_button(cx, &self.panel, ids!(style_vector), !a.sample_dots);
-                highlight_button(cx, &self.panel, ids!(style_dots), a.sample_dots);
-                highlight_button(cx, &self.panel, ids!(grade_on), a.color_grade);
-                highlight_button(cx, &self.panel, ids!(grade_off), !a.color_grade);
-            }
-            Page::Screen => {
-                let show_fps = cx.get_global::<Instrument>().show_fps;
-                show_input_switch(cx, &self.panel, ids!(fps_switch), Some(show_fps));
-                highlight_button(cx, &self.panel, ids!(scale_on), a.show_scale);
-                highlight_button(cx, &self.panel, ids!(scale_off), !a.show_scale);
-                let hdmi = cx.get_global::<Instrument>().hdmi_mode;
-                for (id, mode) in HDMI_MODE_BUTTONS {
-                    highlight_button(cx, &self.panel, id, hdmi == mode);
-                }
-            }
-            Page::System => {
-                let visible = cx.get_global::<Instrument>().overlays_visible;
-                for (id, on) in NUMBER_BUTTONS {
-                    highlight_button(cx, &self.panel, id, on == visible);
-                }
-            }
-            Page::Acquisition | Page::History => {}
-        }
-        highlight_button(cx, &self.panel, ids!(themes_open), self.theme_palette_open);
-        if self.theme_palette_open {
-            let theme = cx.get_global::<Instrument>().theme;
-            for choice in Theme::ALL {
-                highlight_button(cx, &self.panel, choice.entry().button, theme == choice);
-            }
-        }
-        for setting in self.appearance_page.sliders() {
-            let slider = self.panel.slider(cx, setting.widget());
-            let value = f64::from(*setting.field(&mut a));
-            if slider.value() != Some(value) { slider.set_value(cx, value); }
+    pub(super) fn appearance_state(&self, desktop: bool, s: &Instrument) -> AppearanceState {
+        let a = s.appearance;
+        AppearanceState {
+            page: self.appearance_page.name(),
+            theme: s.theme.name(),
+            theme_title: Text(s.theme, Theme::title),
+            grid: a.grid.name(),
+            grid_brightness: a.grid_brightness,
+            trace_intensity: a.trace_intensity,
+            cursor_brightness: a.cursor_brightness,
+            transparency: a.transparency,
+            scale: a.show_scale,
+            fps: s.show_fps,
+            hdmi: s.hdmi_mode.as_str(),
+            numbers: s.overlays_visible,
+            dots: a.sample_dots,
+            grade: a.color_grade,
+            persistence: a.persistence.name(),
+            hold: a.hold_history,
+            desktop,
+            #[cfg(target_os = "macos")]
+            recording: Some(self.logger.recording()),
+            #[cfg(not(target_os = "macos"))]
+            recording: None,
         }
     }
 
-    pub(super) fn handle_appearance(&mut self, cx: &mut Cx, actions: &Actions) {
+    pub(super) fn appearance_command(&mut self, cx: &mut Cx, cmd: &AppearanceCmd) {
         let s = cx.get_global::<Instrument>();
-        if s.focus || s.confirm_default || s.touch_locked { return; }
-        for id in [ids!(channel_trace_width), ids!(plot_trace_width)] {
-            if let Some(width) = self.panel.slider(cx, id).slided(actions) {
-                cx.get_global::<Instrument>().set_trace_weight(width);
+        if s.focus { return; }
+        s.dirty = true;
+        let saved = match *cmd {
+            AppearanceCmd::Palette => {
+                self.theme_palette_open = !self.theme_palette_open;
+                self.panel.view(cx, ids!(theme_controls)).set_scroll_pos(cx, dvec2(0., 0.));
+                return;
             }
-        }
-        if self.panel.button(cx, ids!(themes_open)).clicked(actions) {
-            self.theme_palette_open = !self.theme_palette_open;
-            self.panel.view(cx, ids!(theme_controls)).set_scroll_pos(cx, dvec2(0., 0.));
-            cx.get_global::<Instrument>().dirty = true;
-            return;
-        }
-        if self.theme_palette_open {
-            let exits: [&[LiveId]; 5] = [ids!(themes_back), ids!(settings_close), ids!(trigger_tab), ids!(system_tab), ids!(tab_logic)];
-            let leave = exits.into_iter().chain(EDIT_TABS).any(|id| self.panel.button(cx, id).clicked(actions));
-            if leave {
-                self.theme_palette_open = false;
-                cx.get_global::<Instrument>().dirty = true;
-            } else {
-                for theme in Theme::ALL {
-                    if self.panel.button(cx, theme.entry().button).clicked(actions) {
-                        if let Err(err) = cx.get_global::<Instrument>().set_theme(theme) {
-                            self.last_error = Some((Instant::now(), format!("Saving theme: {err}")));
-                        }
-                    }
-                }
+            AppearanceCmd::Page(ref name) => {
+                self.appearance_page = PAGES.into_iter().find(|page| page.name() == name).unwrap_or_default();
+                self.panel.view(cx, ids!(system_panel)).set_scroll_pos(cx, dvec2(0., 0.));
+                return;
             }
-            return;
-        }
-        if !self.settings_system { return; }
-        for (page, open, back) in [
-            (Page::Plot, ids!(appearance_toggle), ids!(appearance_done)),
-            (Page::Acquisition, ids!(acquisition_settings_open), ids!(acquisition_settings_back)),
-            (Page::History, ids!(history_settings_open), ids!(history_settings_back)),
-            (Page::Phosphor, ids!(persistence_open), ids!(persistence_back)),
-            (Page::Waveform, ids!(wave_open), ids!(wave_back)),
-            (Page::Screen, ids!(screen_open), ids!(screen_back)),
-        ] {
-            let Some(parent) = page.parent() else { continue };
-            let next = if self.panel.button(cx, open).clicked(actions) { page }
-                else if self.appearance_page == page && self.panel.button(cx, back).clicked(actions) { parent }
-                else { continue };
-            self.appearance_page = next;
-            self.panel.view(cx, ids!(system_panel)).set_scroll_pos(cx, dvec2(0.0, 0.0));
-            cx.get_global::<Instrument>().dirty = true;
-            return;
-        }
-        match self.appearance_page {
-            Page::Plot | Page::Themes => {
-                for (id, mode) in grid_modes() {
-                    if self.panel.button(cx, id).clicked(actions) {
-                        let s = cx.get_global::<Instrument>();
-                        s.appearance.grid = mode;
-                        s.dirty = true;
-                    }
-                }
-            }
-            Page::Waveform => {
-                for (id, dots) in [(ids!(style_vector), false), (ids!(style_dots), true)] {
-                    if self.panel.button(cx, id).clicked(actions) {
-                        let s = cx.get_global::<Instrument>();
-                        s.appearance.set_sample_dots(dots);
-                        s.dirty = true;
-                    }
-                }
-                for (id, on) in [(ids!(grade_on), true), (ids!(grade_off), false)] {
-                    if self.panel.button(cx, id).clicked(actions) {
-                        let s = cx.get_global::<Instrument>();
-                        s.appearance.set_color_grade(on);
-                        s.dirty = true;
-                    }
-                }
-                if self.panel.button(cx, ids!(grade_clear)).clicked(actions) {
-                    let s = cx.get_global::<Instrument>();
-                    s.appearance.clear_phosphor();
-                    s.dirty = true;
-                }
-            }
-            Page::Screen => {
-                if let Some(show) = self.panel.check_box(cx, ids!(fps_switch)).changed(actions) {
-                    if let Err(err) = cx.get_global::<Instrument>().set_show_fps(show) {
-                        self.last_error = Some((Instant::now(), format!("Saving frame rate setting: {err}")));
-                    }
-                }
-                for (id, show) in [(ids!(scale_on), true), (ids!(scale_off), false)] {
-                    if self.panel.button(cx, id).clicked(actions) {
-                        let s = cx.get_global::<Instrument>();
-                        s.appearance.show_scale = show;
-                        s.dirty = true;
-                    }
-                }
-                for (id, mode) in HDMI_MODE_BUTTONS {
-                    if self.panel.button(cx, id).clicked(actions) {
-                        if let Err(err) = cx.get_global::<Instrument>().set_hdmi_mode(mode) {
-                            self.last_error = Some((Instant::now(), format!("Saving HDMI output: {err}")));
-                        }
-                    }
-                }
-            }
-            Page::Phosphor => {
-                for (id, mode) in persistence_ids().into_iter().zip(crate::persistence::Persistence::ALL) {
-                    if self.panel.button(cx, id).clicked(actions) {
-                        let s = cx.get_global::<Instrument>();
-                        s.appearance.set_persistence(mode);
-                        s.dirty = true;
-                    }
-                }
-                for (id, hold) in [(ids!(persist_freeze), true), (ids!(persist_last), false)] {
-                    if self.panel.button(cx, id).clicked(actions) {
-                        let s = cx.get_global::<Instrument>();
-                        s.appearance.hold_history = hold;
-                        s.dirty = true;
-                    }
-                }
-                if self.panel.button(cx, ids!(persist_clear)).clicked(actions) {
-                    let s = cx.get_global::<Instrument>();
-                    s.appearance.clear_phosphor();
-                    s.dirty = true;
-                }
-            }
-            Page::System => {
-                for (id, on) in NUMBER_BUTTONS {
-                    if self.panel.button(cx, id).clicked(actions) {
-                        if let Err(err) = cx.get_global::<Instrument>().set_overlays_visible(on) {
-                            self.last_error = Some((crate::host::Instant::now(), format!("Saving numbers setting: {err}")));
-                        }
-                    }
-                }
-            }
-            Page::Acquisition | Page::History => {}
-        }
-        for setting in self.appearance_page.sliders() {
-            if let Some(v) = self.panel.slider(cx, setting.widget()).slided(actions) {
-                let s = cx.get_global::<Instrument>();
-                *setting.field(&mut s.appearance) = v.round().clamp(f64::from(setting.minimum()), 100.) as u8;
-                s.dirty = true;
-            }
-        }
+            AppearanceCmd::Theme(ref name) => Theme::parse(name).map(|theme| ("theme", s.set_theme(theme))),
+            AppearanceCmd::Fps(on) => Some(("frame rate setting", s.set_show_fps(on))),
+            AppearanceCmd::Hdmi(ref name) => HdmiOutputMode::parse(name).map(|mode| ("HDMI output", s.set_hdmi_mode(mode))),
+            AppearanceCmd::Numbers(on) => Some(("numbers setting", s.set_overlays_visible(on))),
+            _ => { restyle(cmd, &mut s.appearance); None }
+        };
+        if let Some((setting, Err(error))) = saved { self.report(Err(format!("Saving {setting}: {error}"))); }
     }
-}
-
-fn grid_modes() -> [(&'static [LiveId], Grid); 3] {
-    [(ids!(graticule_full), Grid::Full), (ids!(graticule_half), Grid::Half), (ids!(graticule_none), Grid::None)]
-}
-
-fn persistence_ids()->[&'static [LiveId];10] {
-    [ids!(persist_auto),ids!(persist_min),ids!(persist_100),ids!(persist_200),ids!(persist_500),
-     ids!(persist_1s),ids!(persist_2s),ids!(persist_5s),ids!(persist_10s),ids!(persist_infinite)]
 }
 
 #[cfg(test)]
 mod theme_tests {
     use super::*;
+
+    #[test]
+    fn a_command_restyles_the_plot_within_each_settings_range() {
+        use AppearanceCmd as C;
+        let mut a = Appearance::default();
+        for cmd in [C::GridBrightness(-4.), C::TraceIntensity(0.), C::CursorBrightness(140.), C::Transparency(24.6), C::Grid("half".into()), C::Scale(false), C::Hold(false)] {
+            restyle(&cmd, &mut a);
+        }
+        assert_eq!((a.grid_brightness, a.trace_intensity, a.cursor_brightness, a.transparency), (0, 1, 100, 25));
+        assert_eq!((a.grid, a.show_scale, a.hold_history, a.phosphor_epoch), (Grid::Half, false, false, 0));
+        for (cmd, epoch) in [(C::Dots(true), 1), (C::Dots(true), 1), (C::Grade(true), 2), (C::Persistence("2s".into()), 3), (C::Persistence("3s".into()), 3), (C::ClearPhosphor, 4)] {
+            restyle(&cmd, &mut a);
+            assert_eq!(a.phosphor_epoch, epoch, "{cmd:?}");
+        }
+        assert_eq!(a.persistence.name(), "2s");
+        restyle(&C::Grid("no such grid".into()), &mut a);
+        assert_eq!(a.grid, Grid::Half);
+    }
 
     #[test]
     fn spectral_levels_stay_ordered_in_each_theme() {

@@ -62,7 +62,7 @@ pub(crate) struct Criteria {
     pub width: f64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Hit {
     pub time: f64,
     pub width: Option<f64>,

@@ -5,17 +5,21 @@ use crate::{
 };
 use makepad_widgets::{
     makepad_platform::thread::{Class, TaskHandle},
+    makepad_script::*,
     *,
 };
 use std::{
     io,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
+    use mod.dso.send.*
+    let now = mod.dso.state.logger
     mod.widgets.LogGrid = set_type_default() do #(LogGrid::register_widget(vm)){
         width: Fill height: Fill
         grid := DataGrid{
@@ -45,22 +49,52 @@ script_mod! {
             show_bg: true draw_bg.color: #x192421
             flow: Down spacing: 10 padding: 12
             Bar{
-                log_record := Key{text: "Start"}
-                log_counts := Readout{text: "Stopped"}
-                log_clear := Key{text: "Clear…"}
-                log_cancel := Key{visible: false text: "Cancel"}
-                log_save := Key{text: "Save CSV"}
+                log_record := Key{on_click: || logger(LogCmd.Record) bind +: {text: || if now.recording {"Stop"} else {"Start"} disabled: || !now.recordable}}
+                log_counts := Readout{bind +: {text: || now.counts}}
+                log_clear := Key{on_click: || logger(LogCmd.Clear) bind +: {text: || if now.confirm {"Confirm clear"} else {"Clear…"} disabled: || !now.clearable}}
+                log_cancel := Key{visible: false text: "Cancel" on_click: || logger(LogCmd.Cancel) bind +: {visible: || now.confirm}}
+                log_save := Key{on_click: || logger(LogCmd.Save) bind +: {text: || if now.filtered {"Save filtered CSV"} else {"Save CSV"} disabled: || !now.savable}}
             }
             Bar{
-                log_measure := TabKey{text: "Measurements"}
-                log_events := TabKey{text: "Decoded bus events"}
-                log_filter := Key{visible: false text: "All events"}
+                log_measure := TabKey{text: "Measurements" on_click: || logger(LogCmd.Events(false)) bind +: {draw_bg: {active: || !now.events}}}
+                log_events := TabKey{text: "Decoded bus events" on_click: || logger(LogCmd.Events(true)) bind +: {draw_bg: {active: || now.events}}}
+                log_filter := Key{visible: false on_click: || logger(LogCmd.Filter) bind +: {visible: || now.events text: || now.filter}}
             }
-            log_source := Readout{text: "Calibrated channel measurements"}
+            log_source := Readout{bind +: {text: || now.source}}
             log_table := LogGrid{}
-            log_message := Readout{text: "CSV destination · Documents / Makepad DSO"}
+            log_message := Readout{bind +: {text: || now.message}}
         }
     }
+}
+
+/// `mod.dso.state.logger`.
+#[derive(ScriptState)]
+pub struct LogState {
+    recording: bool,
+    recordable: bool,
+    clearable: bool,
+    savable: bool,
+    /// Clearing waits for a second press.
+    confirm: bool,
+    /// The tab of bus events is in front.
+    events: bool,
+    filter: &'static str,
+    filtered: bool,
+    counts: Arc<str>,
+    source: Arc<str>,
+    message: Arc<str>,
+}
+
+/// `mod.dso.send.logger`.
+#[derive(Script, ScriptHook, Clone, Debug, PartialEq)]
+pub enum LogCmd {
+    #[pick] Open,
+    Record,
+    Clear,
+    Cancel,
+    #[live(false)] Events(bool),
+    Filter,
+    Save,
 }
 
 #[derive(Script, ScriptHook, Widget)]
@@ -178,85 +212,63 @@ impl DesktopLog {
         }
         local
     }
-    pub fn actions(
-        &mut self,
-        cx: &mut Cx,
-        ui: &WidgetRef,
-        panel: &WidgetRef,
-        actions: &Actions,
-    ) -> bool {
-        if panel.button(cx, ids!(data_log_open)).clicked(actions) {
+    pub fn recording(&self) -> bool { self.last_recording == Some(true) }
+
+    pub fn command(&mut self, cx: &mut Cx, ui: &WidgetRef, cmd: &LogCmd) {
+        if *cmd == LogCmd::Open {
             ui.window(cx, ids!(log_window)).show(cx);
             self.open = true;
             self.focused = true;
-            self.last_paint = None;
             self.last_size = None;
-            self.refresh(cx, ui, panel);
-            return true;
         }
-        if !self.open {
-            return false;
-        }
-        let clicked = |cx: &mut Cx, id: &[LiveId]| ui.button(cx, id).clicked(actions);
-        if clicked(cx, ids!(log_cancel)) {
-            self.confirm = false;
-        } else if clicked(cx, ids!(log_clear)) {
-            if self.confirm {
+        if !self.open { return; }
+        let confirmed = std::mem::take(&mut self.confirm);
+        match *cmd {
+            LogCmd::Open | LogCmd::Cancel => {}
+            LogCmd::Clear if confirmed => {
                 self.collector.reset();
                 self.pending = None;
                 *book().lock().unwrap() = Default::default();
-                self.confirm = false;
                 self.notice = "Log cleared".into();
-            } else {
-                self.confirm = true;
             }
-        } else if clicked(cx, ids!(log_record)) {
-            self.confirm = false;
-            let mut b = book().lock().unwrap();
-            if b.recording {
-                b.recording = false;
-            } else if b.limit.is_empty() && !self.collector.draining() {
-                b.start(cx.get_global::<crate::Instrument>().capture.as_ref());
-                self.last_size = None;
+            LogCmd::Clear => self.confirm = true,
+            LogCmd::Record => {
+                let mut b = book().lock().unwrap();
+                if b.recording {
+                    b.recording = false;
+                } else if b.limit.is_empty() && !self.collector.draining() {
+                    b.start(cx.get_global::<crate::Instrument>().capture.as_ref());
+                    self.last_size = None;
+                }
             }
-        } else if clicked(cx, ids!(log_measure)) {
-            self.tab = Tab::Measurements;
-            self.confirm = false;
-        } else if clicked(cx, ids!(log_events)) {
-            self.tab = Tab::Events;
-            self.confirm = false;
-        } else if clicked(cx, ids!(log_filter)) {
-            self.filter = match self.filter {
-                Filter::All => Filter::Framing,
-                Filter::Framing => Filter::Errors,
-                Filter::Errors => Filter::All,
-            };
-            self.confirm = false;
-        } else if clicked(cx, ids!(log_save)) {
-            self.confirm = false;
-            if self.export.is_none() {
+            LogCmd::Events(events) => self.tab = if events { Tab::Events } else { Tab::Measurements },
+            LogCmd::Filter => {
+                self.filter = match self.filter {
+                    Filter::All => Filter::Framing,
+                    Filter::Framing => Filter::Errors,
+                    Filter::Errors => Filter::All,
+                };
+            }
+            LogCmd::Save => if self.export.is_none() {
                 let (tab, filter) = (self.tab, self.filter);
                 let rows = book().lock().unwrap().snapshot(tab, filter);
                 let count = rows.len();
-                match cx.task_pool().submit(Class::Background, move || {
-                    data_log::export(rows, tab, filter)
-                }) {
+                match cx.task_pool().submit(Class::Background, move || data_log::export(rows, tab, filter)) {
                     Ok(job) => {
                         self.export = Some(job);
                         self.notice = format!("Saving {count} rows…");
                     }
                     Err(e) => self.notice = format!("CSV export failed · {e}"),
                 }
-            }
-        } else {
-            return false;
+            },
         }
-        self.refresh(cx, ui, panel);
-        true
+        // The next tick shows it.
+        self.last_paint = None;
     }
-    pub fn tick(&mut self, cx: &mut Cx, ui: &WidgetRef, panel: &WidgetRef) {
+    /// Whether recording started or stopped.
+    pub fn tick(&mut self, cx: &mut Cx, ui: &WidgetRef) -> bool {
         if !self.open && self.last_recording.is_none() {
-            return;
+            return false;
         }
         let recording = book().lock().unwrap().recording;
         if let Some(batch) = self.collector.poll(cx, recording) {
@@ -296,10 +308,11 @@ impl DesktopLog {
             .last_paint
             .is_none_or(|t| t.elapsed() >= Duration::from_millis(125))
         {
-            self.refresh(cx, ui, panel);
+            self.refresh(cx, ui);
         }
+        self.last_recording.replace(recording).unwrap_or(false) != recording
     }
-    fn refresh(&mut self, cx: &mut Cx, ui: &WidgetRef, panel: &WidgetRef) {
+    fn refresh(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         self.last_paint = Some(Instant::now());
         let b = book().lock().unwrap();
         let recording = b.recording;
@@ -308,87 +321,39 @@ impl DesktopLog {
         let shown = b.count(self.tab, self.filter);
         let limit = b.limit.clone();
         drop(b);
-        if self.last_recording != Some(recording) {
-            self.last_recording = Some(recording);
-            panel.button(cx, ids!(data_log_open)).set_text(
-                cx,
-                if recording {
-                    "Data log   ·   Recording"
-                } else {
-                    "Data log"
-                },
-            );
-        }
         if !self.open {
             return;
         }
-        ui.button(cx, ids!(log_record))
-            .set_text(cx, if recording { "Stop" } else { "Start" });
-        ui.button(cx, ids!(log_record)).set_enabled(
-            cx,
-            limit.is_empty() && (recording || !self.collector.draining()),
-        );
-        ui.button(cx, ids!(log_clear)).set_text(
-            cx,
-            if self.confirm {
-                "Confirm clear"
-            } else {
-                "Clear…"
-            },
-        );
-        ui.button(cx, ids!(log_clear)).set_enabled(
-            cx,
-            measurements + events > 0 || recording || !limit.is_empty(),
-        );
-        ui.widget(cx, ids!(log_cancel))
-            .set_visible(cx, self.confirm);
-        crate::highlight_button(cx, ui, ids!(log_measure), self.tab == Tab::Measurements);
-        crate::highlight_button(cx, ui, ids!(log_events), self.tab == Tab::Events);
-        ui.button(cx, ids!(log_filter))
-            .set_text(cx, self.filter.label());
-        ui.widget(cx, ids!(log_filter))
-            .set_visible(cx, self.tab == Tab::Events);
-        ui.button(cx, ids!(log_save)).set_text(
-            cx,
-            if self.tab == Tab::Events && self.filter != Filter::All {
-                "Save filtered CSV"
-            } else {
-                "Save CSV"
-            },
-        );
-        ui.button(cx, ids!(log_save)).set_enabled(
-            cx,
-            shown > 0 && self.export.is_none() && (recording || !self.collector.draining()),
-        );
         let draining = !recording && self.collector.draining();
-        let state = if recording {
-            "Recording"
-        } else if draining {
-            "Finishing decode"
-        } else {
-            "Stopped"
-        };
-        ui.label(cx, ids!(log_counts)).set_text(
-            cx,
-            &format!("{state}   ·   {measurements} measurements   ·   {events} bus events"),
-        );
-        let source = if self.tab == Tab::Measurements {
-            "Acquisition elapsed time and calibrated channel voltages".into()
-        } else {
-            format!("Latest observed bus record · {}   ·   {shown} shown   ·   {} superseded / {} unsupported · Setup in Logic › Bus decode",
-                if self.collector.status.is_empty() {"Waiting for acquisition"} else {&self.collector.status},
-                self.collector.skipped_records,self.collector.unsupported_records)
-        };
-        ui.label(cx, ids!(log_source))
-            .set_text(cx, if limit.is_empty() { &source } else { &limit });
-        let message = if self.confirm {
-            "Clear both tabs and stop recording? Save Measurements and All events first to keep the full log."
-        } else if !self.notice.is_empty() {
-            &self.notice
-        } else {
-            "CSV destination · Documents / Makepad DSO"
-        };
-        ui.label(cx, ids!(log_message)).set_text(cx, message);
+        let events_tab = self.tab == Tab::Events;
+        cx.publish_state(LogState {
+            recording,
+            recordable: limit.is_empty() && !draining,
+            clearable: measurements + events > 0 || recording || !limit.is_empty(),
+            savable: shown > 0 && self.export.is_none() && !draining,
+            confirm: self.confirm,
+            events: events_tab,
+            filter: self.filter.label(),
+            filtered: events_tab && self.filter != Filter::All,
+            counts: format!("{}   ·   {measurements} measurements   ·   {events} bus events",
+                if recording { "Recording" } else if draining { "Finishing decode" } else { "Stopped" }).into(),
+            source: if !limit.is_empty() {
+                limit.into()
+            } else if !events_tab {
+                "Acquisition elapsed time and calibrated channel voltages".into()
+            } else {
+                format!("Latest observed bus record · {}   ·   {shown} shown   ·   {} superseded / {} unsupported · Setup in Logic › Bus decode",
+                    if self.collector.status.is_empty() { "Waiting for acquisition" } else { &self.collector.status },
+                    self.collector.skipped_records, self.collector.unsupported_records).into()
+            },
+            message: if self.confirm {
+                "Clear both tabs and stop recording? Save Measurements and All events first to keep the full log."
+            } else if !self.notice.is_empty() {
+                &self.notice
+            } else {
+                "CSV destination · Documents / Makepad DSO"
+            }.into(),
+        });
         let size = (self.tab, self.filter, shown);
         if self.last_size != Some(size) {
             // A whole decoder batch can land on the same tick that draining ends.

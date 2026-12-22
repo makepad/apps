@@ -1,10 +1,113 @@
 use crate::{
-    bus_decode::{Config, Parity, Protocol},
+    bus_decode::{Config, Event, Parity, Protocol},
     bus_record::Record,
+    panel_state::Text,
     *,
 };
-use makepad_widgets::makepad_platform::thread::{Class, FrameJob, TaskPool};
+use makepad_widgets::{makepad_platform::thread::{Class, FrameJob, TaskPool}, makepad_script::*};
 use std::{fs, io::BufWriter, path::PathBuf};
+
+type EventLine = Text<(f64, Event)>;
+type Input = Text<(&'static str, bool, u8)>;
+
+/// `mod.dso.state.bus`.
+#[derive(ScriptState)]
+pub struct BusState {
+    /// What fills the page: "settings", "keypad", "events", "event", or nothing before a capture.
+    page: &'static str,
+    title: Text<Option<(&'static str, &'static str, u64)>>,
+    message: Arc<str>,
+    typed: Arc<str>,
+    protocol: &'static str,
+    analog: bool,
+    /// The inputs the protocol uses.
+    input1: Input,
+    input2: Option<Input>,
+    input3: Option<Input>,
+    threshold: Text<f64>,
+    spi_mode: u8,
+    select_high: bool,
+    baud: u32,
+    bits: u8,
+    stops: u8,
+    parity: &'static str,
+    idle_low: bool,
+    row1: Option<EventLine>,
+    row2: Option<EventLine>,
+    row3: Option<EventLine>,
+    row4: Option<EventLine>,
+    event: Option<Text<Event>>,
+    time: Option<Text<(f64, f64, usize)>>,
+    position: Text<(usize, usize)>,
+}
+
+/// `mod.dso.send.bus`.
+#[derive(Script, ScriptHook, Clone, Debug, PartialEq)]
+pub enum BusCmd {
+    #[pick] Open,
+    Close,
+    /// Shows or hides the inputs and format.
+    Settings,
+    Protocol,
+    Source,
+    #[live(1)] Input(u32),
+    #[live(false)] Threshold(bool),
+    SpiMode,
+    SelectLevel,
+    Baud,
+    Bits,
+    Stops,
+    Parity,
+    Invert,
+    Capture,
+    #[live(Default::default())] Type(String),
+    #[live(false)] Keypad(bool),
+    #[live(0)] Digit(u32),
+    Find,
+    Export,
+    // The next or previous event or page of them.
+    #[live(false)] Step(bool),
+    #[live(1)] Row(u32),
+    Events,
+}
+
+/// The settings after `cmd`.
+fn configured(cmd: &BusCmd, mut c: Config) -> Config {
+    let inputs = |analog| if analog { 4 } else { 16 };
+    match *cmd {
+        BusCmd::Protocol => c.protocol = match c.protocol {
+            Protocol::I2c => Protocol::Spi,
+            Protocol::Spi => Protocol::Uart,
+            Protocol::Uart => Protocol::I2c,
+        },
+        BusCmd::Source => {
+            c.analog = !c.analog;
+            c.lines = c.lines.map(|line| line % inputs(c.analog));
+        }
+        BusCmd::Input(role) => if let Some(line) = (role as usize).checked_sub(1).and_then(|i| c.lines.get_mut(i)) {
+            *line = (*line + 1) % inputs(c.analog);
+        },
+        BusCmd::Threshold(up) => c.threshold += if up { 0.1 } else { -0.1 },
+        BusCmd::SpiMode => c.spi_mode = (c.spi_mode + 1) % 4,
+        BusCmd::SelectLevel => c.cs_high = !c.cs_high,
+        BusCmd::Baud => {
+            const RATES: [u32; 12] = [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1_000_000];
+            c.baud = RATES.into_iter().find(|rate| *rate > c.baud).unwrap_or(RATES[0]);
+        }
+        BusCmd::Bits => c.bits = if c.bits == 8 { 5 } else { c.bits + 1 },
+        BusCmd::Stops => c.stops = 3 - c.stops,
+        BusCmd::Parity => c.parity = match c.parity { Parity::None => Parity::Even, Parity::Even => Parity::Odd, Parity::Odd => Parity::None },
+        BusCmd::Invert => c.invert = !c.invert,
+        _ => {}
+    }
+    c
+}
+
+/// `typed` after the keypad's hex key: a second digit completes the byte, a third starts another.
+fn typed_digit(typed: &str, digit: u32) -> String {
+    let first = typed.strip_prefix("0x").filter(|digits| digits.len() == 1 && digits.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or("");
+    format!("0x{first}{:X}", digit & 15)
+}
 
 enum Completed {
     Decoded(Record),
@@ -18,14 +121,34 @@ pub struct Inspector {
     pub selected: usize,
     pub page: usize,
     pub query: String,
-    pub message: String,
+    pub message: Arc<str>,
     pub detail: bool,
+    /// What the user is about to search for.
+    typed: Arc<str>,
     compact: bool,
     revision: u64,
     task: Option<(u64, FrameJob<Result<Completed, String>>)>,
 }
 pub const ROWS: usize = 4;
 impl Inspector {
+    /// A low window shows fewer rows.
+    pub(super) fn set_compact(&mut self, compact: bool) {
+        if self.compact != compact {
+            self.compact = compact;
+            self.page = self.page / self.rows() * self.rows();
+        }
+    }
+    fn step(&mut self, next: bool) {
+        let Some(count) = self.table.as_ref().map(|r| r.events.len()) else { return };
+        let rows = self.rows();
+        if self.detail {
+            self.select(if next { self.selected.saturating_add(1) } else { self.selected.saturating_sub(1) });
+        } else if !next {
+            self.page = self.page.saturating_sub(rows);
+        } else if self.page + rows < count {
+            self.page += rows;
+        }
+    }
     fn rows(&self) -> usize {
         if self.compact {
             2
@@ -82,7 +205,7 @@ impl Inspector {
                 self.message = if r.events.is_empty() {
                     "No complete bus traffic found".into()
                 } else {
-                    String::new()
+                    "".into()
                 };
                 self.table = Some(Arc::new(r));
                 self.page = 0;
@@ -93,12 +216,12 @@ impl Inspector {
                 self.page = i / self.rows() * self.rows();
                 self.selected = i;
                 self.detail = true;
-                self.message.clear();
+                self.message = "".into();
             }
             Ok(Completed::Found(None)) => self.message = "No matching event".into(),
-            Ok(Completed::Saved(path)) => self.message = format!("Saved {}", path.display()),
+            Ok(Completed::Saved(path)) => self.message = format!("Saved {}", path.display()).into(),
             Err(e) => {
-                self.message = e;
+                self.message = e.into();
             }
         }
         true
@@ -185,374 +308,99 @@ pub fn capture(cx: &mut Cx) -> Result<(), String> {
     Ok(())
 }
 
-const EVENT_ROWS: [&[LiveId]; ROWS] = [
-    ids!(bus_row0),
-    ids!(bus_row1),
-    ids!(bus_row2),
-    ids!(bus_row3),
-];
-const HEX_KEYS: [&[LiveId]; 16] = [
-    ids!(bus_hex_0),
-    ids!(bus_hex_1),
-    ids!(bus_hex_2),
-    ids!(bus_hex_3),
-    ids!(bus_hex_4),
-    ids!(bus_hex_5),
-    ids!(bus_hex_6),
-    ids!(bus_hex_7),
-    ids!(bus_hex_8),
-    ids!(bus_hex_9),
-    ids!(bus_hex_a),
-    ids!(bus_hex_b),
-    ids!(bus_hex_c),
-    ids!(bus_hex_d),
-    ids!(bus_hex_e),
-    ids!(bus_hex_f),
-];
 impl App {
-    pub fn handle_bus(&mut self, cx: &mut Cx, actions: &Actions) {
-        let panel = self.panel.clone();
-        let press = |cx: &mut Cx, id: &[LiveId]| panel.button(cx, id).clicked(actions);
-        if press(cx, ids!(bus_open)) || press(cx, ids!(bus_back)) {
-            self.settings_bus = press(cx, ids!(bus_open));
-            self.bus_keypad_open = false;
-            self.bus_config_open =
-                self.settings_bus && cx.get_global::<Instrument>().bus.table.is_none();
-            panel
-                .view(cx, ids!(logic_settings))
-                .set_scroll_pos(cx, dvec2(0., 0.));
-            cx.get_global::<Instrument>().dirty = true;
-        }
-        if !self.settings_bus || !self.settings_logic {
-            return;
-        }
-        let state = &cx.get_global::<Instrument>().bus;
-        if state.table.is_none() || state.detail {
-            self.bus_keypad_open = false;
-        }
-        let field = panel.text_input(cx, ids!(bus_query));
-        if press(cx, ids!(bus_keyboard)) {
-            self.bus_keypad_open = true;
-            cx.get_global::<Instrument>().dirty = true;
-            return;
-        }
-        let keypad_find = self.bus_keypad_open && press(cx, ids!(bus_k_find));
-        if self.bus_keypad_open {
-            let current = field.text();
-            let mut edit = None;
-            if let Some(i) = HEX_KEYS.iter().position(|id| press(cx, id)) {
-                let one = current
-                    .strip_prefix("0x")
-                    .filter(|digits| {
-                        digits.len() == 1 && digits.bytes().all(|b| b.is_ascii_hexdigit())
-                    })
-                    .unwrap_or("");
-                edit = Some(format!("0x{one}{i:X}"));
-            }
-            for (id, name) in [
-                (ids!(bus_k_error), "error"),
-                (ids!(bus_k_nack), "NACK"),
-                (ids!(bus_k_address), "Address"),
-                (ids!(bus_k_data), "Data"),
-                (ids!(bus_k_clear), ""),
-            ] {
-                if press(cx, id) {
-                    edit = Some(name.to_owned());
-                }
-            }
-            if let Some(e) = edit {
-                field.set_text(cx, &e);
-                cx.get_global::<Instrument>().dirty = true;
-            }
-            if keypad_find || press(cx, ids!(bus_k_cancel)) {
-                self.bus_keypad_open = false;
-                cx.get_global::<Instrument>().dirty = true;
-            }
-            if !keypad_find {
-                return;
-            }
-        }
-        let mut c = cx.get_global::<Instrument>().bus.config;
-        let toggled = press(cx, ids!(bus_config));
-        if toggled {
-            self.bus_config_open = !self.bus_config_open;
-        }
-        if press(cx, ids!(bus_proto)) {
-            c.protocol = match c.protocol {
-                Protocol::I2c => Protocol::Spi,
-                Protocol::Spi => Protocol::Uart,
-                Protocol::Uart => Protocol::I2c,
-            };
-        }
-        if press(cx, ids!(bus_source)) {
-            c.analog = !c.analog;
-            let n = if c.analog { 4 } else { 16 };
-            c.lines = c.lines.map(|v| v % n);
-        }
-        for (i, id) in [ids!(bus_data), ids!(bus_clock), ids!(bus_cs)]
-            .into_iter()
-            .enumerate()
-        {
-            if press(cx, id) {
-                c.lines[i] = (c.lines[i] + 1) % if c.analog { 4 } else { 16 };
-            }
-        }
-        if press(cx, ids!(bus_threshold_down)) {
-            c.threshold -= 0.1;
-        }
-        if press(cx, ids!(bus_threshold_up)) {
-            c.threshold += 0.1;
-        }
-        if press(cx, ids!(bus_spi_mode)) {
-            c.spi_mode = (c.spi_mode + 1) % 4;
-        }
-        if press(cx, ids!(bus_cs_level)) {
-            c.cs_high = !c.cs_high;
-        }
-        if press(cx, ids!(bus_baud)) {
-            let rates = [
-                1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600,
-                1_000_000,
-            ];
-            c.baud = rates
-                .iter()
-                .copied()
-                .find(|v| *v > c.baud)
-                .unwrap_or(rates[0]);
-        }
-        if press(cx, ids!(bus_uart_bits)) {
-            c.bits = if c.bits == 8 { 5 } else { c.bits + 1 };
-        }
-        if press(cx, ids!(bus_uart_parity)) {
-            c.parity = match c.parity {
-                Parity::None => Parity::Even,
-                Parity::Even => Parity::Odd,
-                Parity::Odd => Parity::None,
-            };
-        }
-        if press(cx, ids!(bus_uart_stop)) {
-            c.stops = 3 - c.stops;
-        }
-        if press(cx, ids!(bus_uart_invert)) {
-            c.invert = !c.invert;
-        }
-        let changed = c != cx.get_global::<Instrument>().bus.config;
-        cx.get_global::<Instrument>().bus.configure(c);
-        let result = if press(cx, ids!(bus_capture)) {
-            self.bus_config_open = false;
-            Some(capture(cx))
-        } else if keypad_find || press(cx, ids!(bus_find)) {
-            let q = panel.text_input(cx, ids!(bus_query)).text();
-            let pool = cx.task_pool();
-            Some(cx.get_global::<Instrument>().bus.search(&pool, q))
-        } else if press(cx, ids!(bus_export)) {
-            let pool = cx.task_pool();
-            Some(cx.get_global::<Instrument>().bus.export(&pool))
-        } else {
-            None
-        };
-        let started = result.is_some();
-        if let Some(Err(e)) = result {
-            cx.get_global::<Instrument>().bus.message = e;
-        }
-        let prev = press(cx, ids!(bus_prev));
-        let next = press(cx, ids!(bus_next));
-        let back = press(cx, ids!(bus_events));
-        let row = EVENT_ROWS.iter().position(|id| press(cx, id));
-        let s = cx.get_global::<Instrument>();
-        let b = &mut s.bus;
-        let rows = b.rows();
-        if back {
-            b.detail = false;
-        }
-        if let Some(i) = row {
-            b.select(b.page + i);
-        }
-        if let Some(r) = &b.table {
-            if prev || next {
-                if b.detail {
-                    let i = if prev {
-                        b.selected.saturating_sub(1)
-                    } else {
-                        b.selected.saturating_add(1)
-                    };
-                    b.select(i);
-                } else if prev {
-                    b.page = b.page.saturating_sub(rows);
-                } else if b.page + rows < r.events.len() {
-                    b.page += rows;
-                }
-            }
-        }
-        s.dirty |= changed || toggled || started || prev || next || back || row.is_some();
-    }
-    pub fn show_bus(&self, cx: &mut Cx) {
-        let size = self.ui.window(cx, ids!(main_window)).get_inner_size(cx);
-        let s = cx.get_global::<Instrument>();
-        let b = &mut s.bus;
-        let compact = size.y < 540.;
-        if compact != b.compact {
-            b.compact = compact;
-            b.page = b.page / b.rows() * b.rows();
-        }
-        let rows = b.rows();
+    pub(super) fn bus_state(&self, s: &Instrument) -> BusState {
+        let b = &s.bus;
         let c = b.config;
-        let table = b.table.clone();
-        let page = b.page;
-        let selected = b.selected;
-        let detail = b.detail;
-        let message = b.message.clone();
-        let config = self.bus_config_open;
-        let keypad = self.bus_keypad_open && table.is_some() && !detail && !config;
-        let visible =
-            |cx: &mut Cx, id: &[LiveId], on| self.panel.widget(cx, id).set_visible(cx, on);
-        let label = |cx: &mut Cx, id: &[LiveId], s: &str| self.panel.widget(cx, id).set_text(cx, s);
-        self.panel.view(cx, ids!(bus_timeline_box)).set_walk(
-            cx,
-            Walk {
-                height: Size::Fixed(if compact { 96. } else { 134. }),
-                ..Walk::fill()
-            },
-        );
-        visible(cx, ids!(bus_keypad), keypad);
-        if keypad {
-            let text = self.panel.text_input(cx, ids!(bus_query)).text();
-            label(cx, ids!(bus_keypad_value), &format!("Find   {text}"));
-        }
-        visible(cx, ids!(bus_commands), (!detail || config) && !keypad);
-        visible(cx, ids!(bus_status), !message.is_empty());
-        visible(cx, ids!(bus_controls), config);
-        visible(cx, ids!(bus_threshold_row), c.analog);
-        visible(cx, ids!(bus_uart_settings), c.protocol == Protocol::Uart);
-        visible(cx, ids!(bus_spi_settings), c.protocol == Protocol::Spi);
-        visible(
-            cx,
-            ids!(bus_events_table),
-            !config && table.is_some() && !detail && !keypad,
-        );
-        visible(cx, ids!(bus_detail), !config && table.is_some() && detail);
-        visible(
-            cx,
-            ids!(bus_navigation),
-            !keypad && !config && table.is_some(),
-        );
-        let pin = table
-            .as_ref()
-            .map(|r| {
-                format!(
-                    "{} · {} · record {}",
-                    r.config.protocol.name(),
-                    r.source,
-                    r.hardware
-                )
-            })
-            .unwrap_or_else(|| "Bus decode".into());
-        label(cx, ids!(bus_title), &pin);
-        let short = message
-            .strip_prefix("Saved ")
-            .and_then(|p| std::path::Path::new(p).file_name())
-            .map(|f| format!("Saved {}", f.to_string_lossy()));
-        label(cx, ids!(bus_status), short.as_deref().unwrap_or(&message));
-        label(cx, ids!(bus_proto), c.protocol.name());
-        label(
-            cx,
-            ids!(bus_source),
-            if c.analog {
-                "Analog inputs"
-            } else {
-                "Digital pod"
-            },
-        );
+        let table = b.table.as_deref();
         let names = match c.protocol {
             Protocol::I2c => ["SDA", "SCL", ""],
             Protocol::Spi => ["MOSI", "SCLK", "CS"],
             Protocol::Uart => ["RX", "", ""],
         };
-        for (i, id) in [ids!(bus_data), ids!(bus_clock), ids!(bus_cs)]
-            .into_iter()
-            .enumerate()
-        {
-            visible(cx, id, i < c.protocol.roles());
-            let input = if c.analog {
-                format!("CH{}", c.lines[i] + 1)
-            } else {
-                format!("D{}", c.lines[i])
-            };
-            label(cx, id, &format!("{}   {input}", names[i]));
-        }
-        label(
-            cx,
-            ids!(bus_threshold),
-            &format!("Analog threshold   {}", volts(c.threshold, 3)),
-        );
-        label(
-            cx,
-            ids!(bus_spi_mode),
-            &format!("Mode {}  ·  8-bit MSB", c.spi_mode),
-        );
-        label(
-            cx,
-            ids!(bus_cs_level),
-            if c.cs_high {
-                "Select high"
-            } else {
-                "Select low"
+        let input = |role: usize| Text((names[role], c.analog, c.lines[role]),
+            |(name, analog, line)| if analog { format!("{name}   CH{}", line + 1) } else { format!("{name}   D{line}") });
+        let row = |i: usize| table.and_then(|r| r.events.get(b.page + i).map(|e| Text((r.time(e.start), *e), |(t, e): (f64, Event)| format!("{}     {}", seconds(t, 5), e.text()))))
+            .filter(|_| i < b.rows());
+        let event = table.and_then(|r| r.events.get(b.selected)).filter(|_| b.detail);
+        let count = table.map_or(0, |r| r.events.len());
+        BusState {
+            page: if self.bus_config_open { "settings" } else if table.is_none() { "" } else if b.detail { "event" }
+                else if self.bus_keypad_open { "keypad" } else { "events" },
+            title: Text(table.map(|r| (r.config.protocol.name(), r.source, r.hardware)),
+                |record| record.map_or_else(|| "Bus decode".into(), |(protocol, source, record)| format!("{protocol} · {source} · record {record}"))),
+            message: match b.message.strip_prefix("Saved ").and_then(|path| std::path::Path::new(path).file_name()) {
+                Some(file) => format!("Saved {}", file.to_string_lossy()).into(),
+                None => b.message.clone(),
             },
-        );
-        label(cx, ids!(bus_baud), &format!("{} baud", c.baud));
-        label(cx, ids!(bus_uart_bits), &format!("{} bits", c.bits));
-        label(cx, ids!(bus_uart_stop), &format!("{} stop", c.stops));
-        label(
-            cx,
-            ids!(bus_uart_parity),
-            &format!("Parity {}", c.parity.name()),
-        );
-        label(
-            cx,
-            ids!(bus_uart_invert),
-            if c.invert { "Idle low" } else { "Idle high" },
-        );
-        if let Some(r) = &table {
-            for (i, id) in EVENT_ROWS.iter().enumerate() {
-                let e = r.events.get(page + i).filter(|_| i < rows);
-                visible(cx, id, e.is_some());
-                if let Some(e) = e {
-                    label(
-                        cx,
-                        id,
-                        &format!("{}     {}", seconds(r.time(e.start), 5), e.text()),
-                    );
-                }
-            }
-            if let Some(e) = r.events.get(selected).filter(|_| detail) {
-                label(cx, ids!(bus_event_name), &e.text());
-                label(
-                    cx,
-                    ids!(bus_event_time),
-                    &format!(
-                        "{} to {}   ·   {} samples",
-                        seconds(r.time(e.start), 5),
-                        seconds(r.time(e.end), 5),
-                        e.end - e.start + 1
-                    ),
-                );
-                self.panel.widget(cx, ids!(bus_timeline)).redraw(cx);
-            }
-            label(
-                cx,
-                ids!(bus_page),
-                &format!(
-                    "{} / {}",
-                    if r.events.is_empty() {
-                        0
-                    } else if detail {
-                        selected + 1
-                    } else {
-                        page + 1
-                    },
-                    r.events.len()
-                ),
-            );
+            typed: b.typed.clone(),
+            protocol: c.protocol.name(),
+            analog: c.analog,
+            input1: input(0),
+            input2: (c.protocol.roles() > 1).then(|| input(1)),
+            input3: (c.protocol.roles() > 2).then(|| input(2)),
+            threshold: Text(c.threshold, |v| format!("Analog threshold   {}", volts(v, 3))),
+            spi_mode: c.spi_mode,
+            select_high: c.cs_high,
+            baud: c.baud,
+            bits: c.bits,
+            stops: c.stops,
+            parity: c.parity.name(),
+            idle_low: c.invert,
+            row1: row(0), row2: row(1), row3: row(2), row4: row(3),
+            event: event.map(|e| Text(*e, Event::text)),
+            time: event.zip(table).map(|(e, r)| Text((r.time(e.start), r.time(e.end), e.end - e.start + 1),
+                |(from, to, samples)| format!("{} to {}   ·   {samples} samples", seconds(from, 5), seconds(to, 5)))),
+            position: Text((if count == 0 { 0 } else if b.detail { b.selected + 1 } else { b.page + 1 }, count), |(at, count)| format!("{at} / {count}")),
         }
     }
+
+    pub(super) fn bus_command(&mut self, cx: &mut Cx, cmd: &BusCmd) {
+        if matches!(cmd, BusCmd::Open | BusCmd::Close) {
+            self.settings_bus = *cmd == BusCmd::Open;
+            self.bus_keypad_open = false;
+            self.panel.view(cx, ids!(logic_settings)).set_scroll_pos(cx, dvec2(0., 0.));
+        }
+        let pool = cx.task_pool();
+        let s = cx.get_global::<Instrument>();
+        s.dirty = true;
+        if *cmd == BusCmd::Open { self.bus_config_open = s.bus.table.is_none(); }
+        if !self.settings_bus || !self.settings_logic { return; }
+        let b = &mut s.bus;
+        if b.table.is_none() || b.detail { self.bus_keypad_open = false; }
+        let result = match *cmd {
+            BusCmd::Open | BusCmd::Close => Ok(()),
+            BusCmd::Settings => { self.bus_config_open = !self.bus_config_open; Ok(()) }
+            BusCmd::Capture => { self.bus_config_open = false; capture(cx) }
+            BusCmd::Type(ref text) => { b.typed = text.as_str().into(); Ok(()) }
+            BusCmd::Keypad(open) => { self.bus_keypad_open = open; Ok(()) }
+            BusCmd::Digit(digit) => { b.typed = typed_digit(&b.typed, digit).into(); Ok(()) }
+            BusCmd::Find => { self.bus_keypad_open = false; b.search(&pool, b.typed.to_string()) }
+            BusCmd::Export => b.export(&pool),
+            BusCmd::Step(next) => { b.step(next); Ok(()) }
+            BusCmd::Row(row) => { b.select(b.page + (row as usize).saturating_sub(1)); Ok(()) }
+            BusCmd::Events => { b.detail = false; Ok(()) }
+            _ => { b.configure(configured(cmd, b.config)); Ok(()) }
+        };
+        if let Err(error) = result { cx.get_global::<Instrument>().bus.message = error.into(); }
+    }
+}
+
+#[test]
+fn bus_settings_cycle_within_what_the_source_offers() {
+    use BusCmd as C;
+    let digital = Config { protocol: Protocol::I2c, analog: false, lines: [15, 6, 2], threshold: 1.5, spi_mode: 3, cs_high: false,
+        baud: 1_000_000, bits: 8, parity: Parity::Odd, stops: 1, invert: false };
+    let analog = configured(&C::Source, digital);
+    assert_eq!((analog.analog, analog.lines), (true, [3, 2, 2]));
+    assert_eq!([configured(&C::Input(1), digital).lines, configured(&C::Input(1), analog).lines, configured(&C::Input(4), analog).lines],
+        [[0, 6, 2], [0, 2, 2], [3, 2, 2]]);
+    let all = [C::Protocol, C::SpiMode, C::Baud, C::Bits, C::Stops, C::Parity, C::SelectLevel, C::Invert].iter().fold(digital, |c, cmd| configured(cmd, c));
+    assert_eq!(all, Config { protocol: Protocol::Spi, spi_mode: 0, baud: 1200, bits: 5, stops: 2, parity: Parity::None, cs_high: true, invert: true, ..digital });
+    assert_eq!(configured(&C::Find, digital), digital);
+}
+
+#[test]
+fn the_keypad_types_whole_bytes() {
+    assert_eq!([("", 4), ("0x4", 10), ("0x4A", 7), ("error", 15)].map(|(typed, digit)| typed_digit(typed, digit)), ["0x4", "0x4A", "0x7", "0xF"]);
 }

@@ -82,7 +82,7 @@ let PanelCmd = mod.dso.send.PanelCmd
 mod.dso.layout(SolidView{
     width: Fill height: Fill flow: Overlay show_bg: true
     draw_bg +: {theme_surface: instance(#x06120d) pixel: fn(){return self.theme_surface}}
-    instrument_workspace := View{width: Fill height: Fill flow: Overlay
+    instrument_workspace := View{width: Fill height: Fill flow: Overlay bind +: {visible: || up.workspace == nil}
     scope_scene := View{width: Fill height: Fill flow: Down new_batch: true
         scope_panel := View{width: Fill height: Fill{weight: 2} new_batch: true cursor: MouseCursor.Default grab_key_focus: false
             bind +: {visible: || up.scope}

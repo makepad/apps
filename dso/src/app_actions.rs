@@ -2,29 +2,33 @@ use super::{panel_state::PanelCmd, *};
 
 impl MatchEvent for App {
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
-        #[cfg(target_os = "macos")]
-        if self.logger.actions(cx, &self.ui, &self.panel, actions) { return; }
-        self.safe_mode.handle_actions(cx, &self.ui, actions);
-        if self.handle_usb_gadget(cx,actions) { return; }
-        if self.handle_audio(cx,actions) { return; }
-        self.handle_appearance(cx,actions);
         // While it asks about the defaults the panel takes nothing but the answer.
-        if self.has_reset_confirm && cx.get_global::<Instrument>().confirm_default {
-            for cmd in actions.iter().filter_map(|action| action.downcast_ref::<PanelCmd>()) {
-                if matches!(cmd, PanelCmd::Restore(_) | PanelCmd::Close) { self.panel_command(cx, cmd); }
-            }
-            return;
-        }
-        if self.handle_raw_controls(cx, actions) { return; }
+        let asking = self.has_reset_confirm && cx.get_global::<Instrument>().confirm_default;
         for action in actions {
-            if let Some(cmd) = action.downcast_ref() { self.panel_command(cx, cmd); }
+            if let Some(cmd) = action.downcast_ref() { self.safe_mode.command(cx, &self.ui, cmd); }
+            else if let Some(cmd) = action.downcast_ref::<PanelCmd>() {
+                if !asking || matches!(cmd, PanelCmd::Restore(_) | PanelCmd::Close) { self.panel_command(cx, cmd); }
+            }
+            else if self.window_command(cx, action) || asking { continue; }
             else if let Some(cmd) = action.downcast_ref() { self.view_command(cx, cmd); }
             else if let Some(cmd) = action.downcast_ref() { self.scope_command(cx, cmd); }
             else if let Some(cmd) = action.downcast_ref() { self.trigger_command(cx, cmd); }
             else if let Some(cmd) = action.downcast_ref() { self.path_command(cx, cmd); }
             else if let Some(cmd) = action.downcast_ref() { self.generator_command(cx, cmd); }
             else if let Some(cmd) = action.downcast_ref() { self.statistics_command(cx, cmd); }
+            else if let Some(cmd) = action.downcast_ref() { self.appearance_command(cx, cmd); }
+            else if let Some(cmd) = action.downcast_ref() { self.bus_command(cx, cmd); }
+            else if let Some(cmd) = action.downcast_ref() { self.raw_command(cx, cmd); }
+            else if let Some(cmd) = action.downcast_ref() { self.search_command(cx, cmd); }
+            else if let Some(cmd) = action.downcast_ref() { self.replay_command(cx, cmd); }
+            else if let Some(cmd) = action.downcast_ref() { self.response_command(cx, cmd); }
+            else if let Some(cmd) = action.downcast_ref() { self.component_command(cx, cmd); }
+            else if let Some(cmd) = action.downcast_ref() { self.audio_command(cx, cmd); }
+            else if let Some(cmd) = action.downcast_ref() { self.usb_command(cx, cmd); }
+            else if let Some(cmd) = action.downcast_ref() { self.network_command(cx, cmd); }
         }
+        let s = cx.get_global::<Instrument>();
+        if asking || s.usb_gadget.open || s.audio.open || self.handle_raw_stage(cx, actions) { return; }
         let dismiss = self.has_settings_modal && self.panel.view(cx, ids!(settings_scrim)).finger_up(actions)
             .is_some_and(|up| up.is_primary_hit() && up.was_tap() && !up.cancelled
                 && !self.panel.widget(cx, ids!(settings_sheet)).area().rect(cx).contains(up.abs));
@@ -48,12 +52,17 @@ impl MatchEvent for App {
                 if tap && !consumed { cx.get_global::<Instrument>().plot_tap(Instant::now(), up.abs); }
             }
         }
-        self.handle_bus(cx, actions);
-        self.handle_replay(cx, actions);
-        self.handle_network(cx, actions);
-        self.handle_fra(cx, actions);
-        self.handle_fixture(cx, actions);
     }
+}
+
+impl App {
+    /// The data log has a window of its own, which no question on the panel holds up.
+    #[cfg(target_os = "macos")]
+    fn window_command(&mut self, cx: &mut Cx, action: &Action) -> bool {
+        action.downcast_ref().is_some_and(|cmd| { self.logger.command(cx, &self.ui, cmd); true })
+    }
+    #[cfg(not(target_os = "macos"))]
+    fn window_command(&mut self, _cx: &mut Cx, _action: &Action) -> bool { false }
 }
 
 #[cfg(test)]

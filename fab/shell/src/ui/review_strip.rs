@@ -430,7 +430,7 @@ impl ShownRow {
         check.set_visible(cx, self.model.check_enabled.is_some());
         check.set_enabled(cx, self.model.check_enabled == Some(true));
         actions.button(cx, ids!(accept_tip.accept)).set_enabled(cx, self.model.accept_tip.is_none());
-        actions.tip(cx, ids!(accept_tip)).set_text(self.model.accept_tip.unwrap_or(""));
+        actions.tip(cx, ids!(accept_tip)).set_text(cx, self.model.accept_tip.unwrap_or(""));
         for (path, action) in [(ids!(accept_tip.accept).as_slice(), self.model.decide(true)),
             (ids!(decline), self.model.decide(false)), (ids!(check), self.model.check())] {
             actions.widget(cx, path).set_action_data(action);
@@ -493,7 +493,7 @@ impl ShownRow {
             self.widget.view(cx, ids!(band.words.spinner)).set_visible(cx, true);
             if self.model.accept_tip.is_some() {
                 self.model.accept_tip = Some("Checking…");
-                self.widget.tip(cx, ids!(band.actions.accept_tip)).set_text("Checking…");
+                self.widget.tip(cx, ids!(band.actions.accept_tip)).set_text(cx, "Checking…");
             }
         }
         self.model.seconds = Some(seconds);
@@ -586,7 +586,7 @@ impl ReviewStrip {
             self.next_reason = reason;
             let bar = self.view.view(cx, ids!(next_banner));
             bar.button(cx, ids!(next_tip.next)).set_enabled(cx, reason.is_none());
-            bar.tip(cx, ids!(next_tip)).set_text(reason.unwrap_or(""));
+            bar.tip(cx, ids!(next_tip)).set_text(cx, reason.unwrap_or(""));
         }
     }
 
@@ -653,7 +653,7 @@ impl ReviewStrip {
                 button.set_enabled(cx, tip.is_none());
                 row.widget.widget(cx, ids!(band.actions.preview_tip.preview)).set_action_data(proposal.id);
                 button.set_text(cx, if self.previewing == Some(proposal.id) { "End preview" } else { "Preview" });
-                row.widget.tip(cx, ids!(band.actions.preview_tip)).set_text(tip.unwrap_or(""));
+                row.widget.tip(cx, ids!(band.actions.preview_tip)).set_text(cx, tip.unwrap_or(""));
                 row.preview_bound = Arc::downgrade(proposal);
             }
             self.busy |= row.count.0.is_some() || row.expanded;

@@ -170,7 +170,7 @@ impl Widget for FabBusyLine {
         };
         self.view.label(cx, ids!(words)).set_text(cx, &words);
         self.view.label(cx, ids!(elapsed)).set_text(cx, &elapsed);
-        self.view.widget(cx, ids!(head)).tip(cx, ids!(tip)).set_text(if running.is_some() { "" } else { &self.tip });
+        self.view.widget(cx, ids!(head)).tip(cx, ids!(tip)).set_text(cx, if running.is_some() { "" } else { &self.tip });
         let button = self.view.button(cx, ids!(act));
         button.set_visible(cx, act.is_some());
         if let Some(a) = &act {

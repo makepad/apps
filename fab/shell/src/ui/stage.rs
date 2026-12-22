@@ -3726,7 +3726,7 @@ impl SketchMenu {
             } else {
                 keymap::shortcut(Key::SketchPolyline)
             };
-            tv.tip(cx, ids!(line_tip)).set_text(&format!(
+            tv.tip(cx, ids!(line_tip)).set_text(cx, &format!(
                 "{} ({}): click to pick Polyline or Spline",
                 line_shown.label(),
                 chord
@@ -3738,7 +3738,7 @@ impl SketchMenu {
             self.icon_svg = Some(shape_svg);
             let mut btn = tv.widget(cx, ids!(t_sketch));
             script_apply_eval!(cx, btn, { draw_icon +: { svg: mod.res.crate_resource(#(shape_svg)) } });
-            tv.tip(cx, ids!(sketch_tip)).set_text(&format!(
+            tv.tip(cx, ids!(sketch_tip)).set_text(cx, &format!(
                 "Sketch ({}): click to pick a 2D shape to draw",
                 shape_shown.label()
             ));
@@ -3767,7 +3767,7 @@ impl SketchMenu {
             script_apply_eval!(cx, btn, { draw_icon +: { svg: mod.res.crate_resource(#(svg)) } });
             let lit = active || (self.open && self.drawer == ToolbarDrawer::Primitive);
             tv.radio_button(cx, ids!(t_prim)).set_active(cx, lit, Animate::No);
-            tv.tip(cx, ids!(prim_tip)).set_text(&format!(
+            tv.tip(cx, ids!(prim_tip)).set_text(cx, &format!(
                 "3D Primitives ({}): click or drag in the viewport to create",
                 kind.label()
             ));
@@ -9055,7 +9055,7 @@ impl Widget for FabStage {
                     sk.widget(cx, ids!(sk_sides_tip)).set_visible(cx, show_corners);
                     if show_corners {
                         let is_star = kind == SketchToolKind::Star;
-                        sk.tip(cx, ids!(sk_sides_tip)).set_text(if is_star {
+                        sk.tip(cx, ids!(sk_sides_tip)).set_text(cx, if is_star {
                             "How many points the star has (and any selected star)"
                         } else {
                             "How many corners the polygon has (and any selected polygon)"
@@ -9091,7 +9091,7 @@ impl Widget for FabStage {
                         || (is_rect && rect_mode == crate::tools::sketch::RectMode::ThreePoint);
                     sk.widget(cx, ids!(sk_undo_sep)).set_visible(cx, show_undo);
                     sk.widget(cx, ids!(sk_undo_tip)).set_visible(cx, show_undo);
-                    sk.tip(cx, ids!(sk_height_tip)).set_text(if is_floor {
+                    sk.tip(cx, ids!(sk_height_tip)).set_text(cx, if is_floor {
                         "Height of the floor plane the next section is drawn on (in Design view, may be below 0; each closed section raises it)"
                     } else {
                         "Depth offset along the vertical drawing plane (mm), closer to or farther from the camera"
@@ -9266,7 +9266,7 @@ impl Widget for FabStage {
                 self.synced = Some(key);
                 let tv = v.view(cx, ids!(model_ui.left.tools));
                 tv.redraw(cx);
-                tv.tip(cx, ids!(section_tip)).set_text(&if sculpt_on { keymap::entry(Key::Section).action.into() } else { keymap::tooltip(Key::Section) });
+                tv.tip(cx, ids!(section_tip)).set_text(cx, &if sculpt_on { keymap::entry(Key::Section).action.into() } else { keymap::tooltip(Key::Section) });
                 // Modeling toolset (including Paint) is shown only in Design (modeling) mode, not in Print or Analysis mode.
                 let show_modeling = design && modeling;
                 tv.widget(cx, ids!(rail_sep_create)).set_visible(cx, show_modeling);
@@ -9302,7 +9302,7 @@ impl Widget for FabStage {
                 tv.widget(cx, ids!(t_settings_here)).set_visible(cx, show_settings_here);
                 // a box goes on the picked part: none picked, the tool waits for one
                 tv.widget(cx, ids!(t_settings_here)).set_disabled(cx, !has_part);
-                tv.tip(cx, ids!(settings_here_tip)).set_text(if has_part { SETTINGS_HERE_TIP } else { SELECT_A_PART });
+                tv.tip(cx, ids!(settings_here_tip)).set_text(cx, if has_part { SETTINGS_HERE_TIP } else { SELECT_A_PART });
                 // the render mode in its flyout's button
                 let shown = match mode { RenderMode::Slice => "Sliced", RenderMode::Force => "Force", _ => "Normal" };
                 v.widget(cx, ids!(render_row.render_mode.label)).set_text(cx, shown);

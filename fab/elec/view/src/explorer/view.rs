@@ -1250,7 +1250,7 @@ impl ExplorerView {
             let note = if draft.slot == Some(slot) { draft.view.as_ref().map(|v| v.text.as_str()) }
                 else if working { Some("Another stage is being drafted") } else { None };
             self.tools.button(cx, button).set_enabled(cx, !working && draft.admit.is_ok());
-            self.tools.tip(cx, tip).set_text(note.or(draft.admit.err()).unwrap_or(label));
+            self.tools.tip(cx, tip).set_text(cx, note.or(draft.admit.err()).unwrap_or(label));
         }
         self.strip_draft = Some(draft);
     }

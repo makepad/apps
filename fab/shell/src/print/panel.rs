@@ -1659,7 +1659,7 @@ impl FabPrinterPanel {
         let overridable = !errors.is_empty() && p.can_send() && p.firm_blocker().is_none();
         accept.set_visible(cx, overridable);
         if overridable {
-            accept.set_text(&if errors.len() == 1 { "Print anyway, with this problem".to_string() } else { format!("Print anyway, with these {} problems", errors.len()) });
+            accept.set_text(cx, &if errors.len() == 1 { "Print anyway, with this problem".to_string() } else { format!("Print anyway, with these {} problems", errors.len()) });
             accept.set_active(cx, p.errors_accepted(), Animate::No);
         }
         for path in [ids!(flow_cali), ids!(timelapse)] {
@@ -1883,7 +1883,7 @@ impl FabPrinterPanel {
         let overridable = !errors.is_empty() && r.ready && resin::firm_blocker(p, r).is_none();
         accept.set_visible(cx, overridable);
         if overridable {
-            accept.set_text(&if errors.len() == 1 { "Print anyway, with this problem".to_string() } else { format!("Print anyway, with these {} problems", errors.len()) });
+            accept.set_text(cx, &if errors.len() == 1 { "Print anyway, with this problem".to_string() } else { format!("Print anyway, with these {} problems", errors.len()) });
             accept.set_active(cx, resin::errors_accepted(r), Animate::No);
         }
         // a filament printer's options

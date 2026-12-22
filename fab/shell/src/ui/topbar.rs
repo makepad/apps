@@ -260,7 +260,7 @@ impl Widget for FabJobsSlot {
         let version = (job, jobs::board().seq());
         if !tip.child(id!(quit_line)).visible() && self.tip_version != Some(version) {
             let text = job.and_then(|id| jobs::board().get(id)).map_or_else(String::new, |j| j.line());
-            tip.as_tip().set_text(&text);
+            tip.as_tip().set_text(cx, &text);
             self.tip_version = Some(version);
         }
         self.view.draw_walk(cx, scope, walk)
@@ -525,7 +525,7 @@ pub fn sync_requirements(cx: &mut Cx, bar: &WidgetRef, shown: Option<&ReqShown>)
         let report = &shown.report;
         let (met, total) = report.met_count();
         chip.set_text(cx, &format!("Requirements {met}/{total}"));
-        bar.tip(cx, ids!(right.requirements_tip)).set_text(&format!("What the project requires: {met} of {total} met"));
+        bar.tip(cx, ids!(right.requirements_tip)).set_text(cx, &format!("What the project requires: {met} of {total} met"));
         if let Some(mut button) = chip.borrow_mut() {
             button.draw_text.set_dyn_instance(cx, id!(failing), &[u8::from(report.fail > 0) as f32]);
             button.draw_text.set_dyn_instance(cx, id!(unknown), &[u8::from(report.unknown > 0) as f32]);
@@ -545,7 +545,7 @@ pub fn quit_status(cx: &mut Cx, bar: &WidgetRef, text: Option<&str>) {
     tip.child(id!(strip)).set_visible(cx, text.is_none());
     if let Some(text) = text {
         line.set_text(cx, text);
-        tip.as_tip().set_text(text);
+        tip.as_tip().set_text(cx, text);
     } else {
         slot.tip_version = None;
     }

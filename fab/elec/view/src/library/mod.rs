@@ -683,7 +683,7 @@ impl LibraryPanel {
         let note = if draft.slot == Some("parts") { draft.view.as_ref().map(|v| v.text.as_str()) }
             else if working { Some("Another stage is being drafted") } else { None };
         self.view.button(cx, ids!(lib_choose_parts_tip.lib_choose_parts)).set_enabled(cx, !working && draft.admit.is_ok());
-        self.view.tip(cx, ids!(lib_choose_parts_tip)).set_text(note.or(draft.admit.err()).unwrap_or("Choose parts"));
+        self.view.tip(cx, ids!(lib_choose_parts_tip)).set_text(cx, note.or(draft.admit.err()).unwrap_or("Choose parts"));
         self.draft = Some(draft);
     }
 

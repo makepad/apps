@@ -168,7 +168,7 @@ impl FabStatusBar {
                 makepad_widgets_core::badge::BadgeIntent::Neutral
             };
         }
-        tip.as_tip().set_text(tip_text);
+        tip.as_tip().set_text(cx, tip_text);
         let slice = self.view.view(cx, ids!(slice));
         slice.set_visible(cx, said.slice.is_some());
         if let Some((text, progress)) = &said.slice {

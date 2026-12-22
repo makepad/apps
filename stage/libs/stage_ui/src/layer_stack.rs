@@ -334,7 +334,7 @@ impl LayerStackView {
         item.label(cx, ids!(layer_detail)).set_text(cx, &row.detail);
         // A failed layer's reason is its tip (its edge is red); any other
         // row's tip says what it does.
-        item.tip(cx, ids!(row_tip)).set_text(row.failed.as_deref().unwrap_or(&row.detail));
+        item.tip(cx, ids!(row_tip)).set_text(cx, row.failed.as_deref().unwrap_or(&row.detail));
         let eye = item.check_box(cx, ids!(layer_eye));
         if eye.active(cx) != row.on {
             eye.set_active(cx, row.on, Animate::No);

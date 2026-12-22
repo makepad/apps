@@ -359,10 +359,10 @@ impl StatusLines {
     /// Shows the rows in `status`, an `ElecSetupStatus`.
     pub fn show(&self, cx: &mut Cx, status: &WidgetRef) {
         status.label(cx, ids!(status_run)).set_text(cx, &self.run);
-        status.tip(cx, ids!(run_tip)).set_text(&self.run_tip);
+        status.tip(cx, ids!(run_tip)).set_text(cx, &self.run_tip);
         status.label(cx, ids!(status_speed)).set_text(cx, &self.speed);
         status.label(cx, ids!(status_steps)).set_text(cx, &self.steps);
-        status.tip(cx, ids!(steps_tip)).set_text(&self.steps_tip);
+        status.tip(cx, ids!(steps_tip)).set_text(cx, &self.steps_tip);
         for (id, text) in [ids!(share_solver), ids!(share_scope), ids!(share_emulator)].into_iter().zip(&self.shares) {
             status.label(cx, id).set_text(cx, text);
         }

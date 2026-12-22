@@ -22,6 +22,7 @@ pub mod job_stats;
 pub mod job_list;
 pub mod jobs;
 pub mod panel;
+pub mod printer_view;
 pub mod resin;
 pub mod stepper;
 pub mod timeline;
@@ -2524,6 +2525,8 @@ pub fn script_mod(vm: &mut ScriptVm) {
     job_list::script_mod(vm);
     // the calibration steps before the Printers editor, which shows them
     calibrate::script_mod(vm);
+    // the state the Printers editor binds to, before the editor
+    printer_view::script_mod(vm);
     panel::script_mod(vm);
     resin::script_mod(vm);
 }

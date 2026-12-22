@@ -7,7 +7,10 @@ use makepad_wasm_remote::rtc::{LinkPhase, LinkState};
 /// What the section shows.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Shown {
+    /// The page's address by number.
     address: Option<String>,
+    /// The page's address by name, while the network is told the name.
+    named: Option<String>,
     link: Option<String>,
     state: String,
     /// A link exists, waiting or in use.
@@ -18,6 +21,11 @@ pub(super) struct Shown {
 /// the address; elsewhere it is this computer's own, never that of the instrument it shows.
 fn own_address(host_ip: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
     if cfg!(makepad_os) { lan_api::hub().snapshot(crate::api_pair::now_unix()).address.or(host_ip) } else { web_remote::lan_address() }
+}
+
+fn named_address() -> Option<String> {
+    let port = web_remote::served_port().filter(|_| lan_api::hub().named())?;
+    Some(web_remote::named_url(lan_api::WEB_NAME, port))
 }
 
 fn clock(until: Instant) -> String {
@@ -46,7 +54,7 @@ impl App {
         let LinkState { phase, url } = remote().link().unwrap_or(LinkState { phase: LinkPhase::Off, url: None });
         let (state, active) = describe(&phase);
         let address = s.network.browser.address.clone();
-        let shown = Shown { address, link: url, state, active };
+        let shown = Shown { address, named: named_address(), link: url, state, active };
         if s.network.browser != shown {
             s.network.browser = shown;
             s.dirty = true;
@@ -59,22 +67,27 @@ impl App {
         s.network.browser.address = address;
         // Only the DSO that reads the instrument has its stream to pass on.
         let viewer = s.viewer;
-        let Shown { address, link, state, active } = s.network.browser.clone();
-        let none = "Not served on this network";
+        let Shown { address, named, link, state, active } = s.network.browser.clone();
+        let (main, other) = match (named, address) {
+            (Some(named), Some(address)) => (Some(named), format!("or {address}")),
+            (None, Some(address)) => (Some(address), "by this instrument's address".into()),
+            (named, None) => (named, String::new()),
+        };
         for (id, text) in [
-            (ids!(web_url), address.as_deref().unwrap_or(none)),
+            (ids!(web_url), main.as_deref().unwrap_or("Not served on this network")),
+            (ids!(web_url_other), &other),
             (ids!(web_link_state), &state),
             (ids!(web_link_new), if active { "New Link" } else { "Show Link" }),
         ] {
             self.panel.widget(cx, id).set_text(cx, text);
         }
-        for (id, text) in [(ids!(web_url_qr), &address), (ids!(web_link_qr), &link)] {
+        for (id, text) in [(ids!(web_url_qr), &main), (ids!(web_link_qr), &link)] {
             if let Some(mut qr) = self.panel.widget(cx, id).borrow_mut::<DsoQrView>() { qr.set_text(cx, text.as_deref()); }
         }
         for (id, visible) in [
             (ids!(web_section), !viewer),
-            (ids!(web_url_card), address.is_some()),
-            (ids!(web_url_note), address.is_some()),
+            (ids!(web_url_card), main.is_some()),
+            (ids!(web_url_note), main.is_some()),
             (ids!(web_link_card), link.is_some()),
             (ids!(web_link_end), active),
         ] {

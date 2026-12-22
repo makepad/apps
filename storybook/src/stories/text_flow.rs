@@ -79,7 +79,7 @@ impl Widget for StoryTextFlow {
         // out inline with the text around it - the one place in this widget
         // where a real child appears mid-paragraph.
         self.flow
-            .draw_link(cx, live_id!(link), live_id!(story_link), "this part is a link");
+            .draw_link(cx, id!(link), id!(story_link), "this part is a link");
         self.flow.draw_text(
             cx,
             ". They nest, so bold inside italic is a matter of pushing both. \

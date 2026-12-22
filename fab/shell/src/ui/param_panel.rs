@@ -380,10 +380,10 @@ fn row_num(cx: &mut Cx, row: &WidgetRef) -> Option<WidgetRef> {
     // (a number row is a `PropRow`, its children its View's)
     let child = |w: &WidgetRef, name: LiveId| w.borrow::<View>().and_then(|v| find(&v, name))
         .or_else(|| w.borrow::<makepad_widgets_core::property::PropRow>().and_then(|r| find(&r, name)));
-    let value = child(row, live_id!(value))?;
-    let num = child(&value, live_id!(num))?;
+    let value = child(row, id!(value))?;
+    let num = child(&value, id!(num))?;
     if row.widget(cx, ids!(num)).widget_uid() != num.widget_uid() {
-        cx.widget_tree_insert_child(value.widget_uid(), live_id!(num), num.clone());
+        cx.widget_tree_insert_child(value.widget_uid(), id!(num), num.clone());
     }
     Some(num)
 }
@@ -495,28 +495,28 @@ impl ScriptHook for FabParamPanel {
 
 fn row_id(kind: &RowKind) -> LiveId {
     match kind {
-        RowKind::Group(g) => live_id!(group).str_append(g),
-        RowKind::Param(k) => live_id!(param).str_append(k),
-        RowKind::Hint => live_id!(param_hint),
-        RowKind::Mass => live_id!(param_mass),
+        RowKind::Group(g) => id!(group).str_append(g),
+        RowKind::Param(k) => id!(param).str_append(k),
+        RowKind::Hint => id!(param_hint),
+        RowKind::Mass => id!(param_mass),
     }
 }
 
 fn template_for(p: &ParamView) -> LiveId {
     if p.kind == ParamKind::Growth {
-        return live_id!(Growth);
+        return id!(Growth);
     }
     if p.derived {
-        return live_id!(Derived);
+        return id!(Derived);
     }
     match p.kind {
-        ParamKind::Bool => live_id!(Bool),
-        ParamKind::Seed => live_id!(Seed),
-        ParamKind::Choice if p.choices.len() <= 4 => live_id!(Choice),
-        ParamKind::Choice => live_id!(Pick),
-        ParamKind::Point => live_id!(Point),
-        ParamKind::Profile => live_id!(Profile),
-        _ => live_id!(Num),
+        ParamKind::Bool => id!(Bool),
+        ParamKind::Seed => id!(Seed),
+        ParamKind::Choice if p.choices.len() <= 4 => id!(Choice),
+        ParamKind::Choice => id!(Pick),
+        ParamKind::Point => id!(Point),
+        ParamKind::Profile => id!(Profile),
+        _ => id!(Num),
     }
 }
 
@@ -681,7 +681,7 @@ impl FabParamPanel {
         // a range nothing declared scales the drag; a typed number goes past it
         let reach = reach_only(p);
         match template_for(p) {
-            t if t == live_id!(Num) || t == live_id!(Seed) => {
+            t if t == id!(Num) || t == id!(Seed) => {
                 let mut num = w.widget(cx, ids!(num));
                 let (mn, mx) = if p.kind == ParamKind::Ratio { (min * 100.0, max * 100.0) } else { (min, max) };
                 let st = if p.kind == ParamKind::Ratio { step * 100.0 } else { step };
@@ -693,11 +693,11 @@ impl FabParamPanel {
                 crate::ui::print_settings::name_control(cx, &num, &label, "spin_button");
                 script_apply_eval!(cx, num, { min: #(mn) max: #(mx) step: #(st) snap: #(sn) precision: #(prec) suffix: #(suf) show_fill: #(bounded) reach_only: #(reach) });
             }
-            t if t == live_id!(Bool) => {
+            t if t == id!(Bool) => {
                 let mut c = w.widget(cx, ids!(check));
                 script_apply_eval!(cx, c, { text: #(label) });
             }
-            t if t == live_id!(Choice) || t == live_id!(Pick) => {
+            t if t == id!(Choice) || t == id!(Pick) => {
                 w.label(cx, ids!(label)).set_text(cx, &p.label);
                 let pick = w.widget(cx, ids!(pick));
                 crate::ui::print_settings::name_control(cx, &pick, &p.label, "combo_box");
@@ -713,7 +713,7 @@ impl FabParamPanel {
                     }
                 }
             }
-            t if t == live_id!(Point) => {
+            t if t == id!(Point) => {
                 let n = match &p.value { ParamValue::Point(c) => c.len(), _ => 3 };
                 w.label(cx, ids!(label)).set_text(cx, &p.label);
                 for (i, axis) in [ids!(value.x), ids!(value.y), ids!(value.z)].into_iter().enumerate() {
@@ -727,7 +727,7 @@ impl FabParamPanel {
                     num.set_visible(cx, i < n);
                 }
             }
-            t if t == live_id!(Profile) => {
+            t if t == id!(Profile) => {
                 w.label(cx, ids!(label)).set_text(cx, &format!("{} · drag the points", p.label));
             }
             _ => {
@@ -763,7 +763,7 @@ impl FabParamPanel {
                 }
                 if n >= 2 {
                     let aid = row_id(&RowKind::Param(format!("axes:{}", rows[k].0 .0)));
-                    if let Some(axes) = self.item(cx, aid, live_id!(Axes)) {
+                    if let Some(axes) = self.item(cx, aid, id!(Axes)) {
                         axes.label(cx, ids!(label)).set_text(cx, &base);
                         // the axes' own fields, side by side (each still its row's: its value, drag and
                         // refusal are the row's; the row itself is not drawn)
@@ -890,7 +890,7 @@ impl Widget for FabParamPanel {
                 .collect();
             crate::ui::widgets::section_reorder(cx, event, key, &order, self.area);
         }
-        crate::ui::widgets::section_headers(cx, event, self.items.iter().filter(|(_, (_, t))| *t == live_id!(Group)).map(|(_, (w, _))| w));
+        crate::ui::widgets::section_headers(cx, event, self.items.iter().filter(|(_, (_, t))| *t == id!(Group)).map(|(_, (w, _))| w));
         let claimed_before = event.pointer_claimed_area();
         let Some(state) = scope.data.get::<AppState>() else { return };
         let outside = match event {
@@ -1171,31 +1171,31 @@ impl Widget for FabParamPanel {
         if filtering {
             // (the hints say what the part is; a search shows its matches alone)
         } else if let Some(rows) = &editing {
-            if let Some(w) = self.item(cx, live_id!(param_edit_step), live_id!(Hint)) {
+            if let Some(w) = self.item(cx, id!(param_edit_step), id!(Hint)) {
                 w.label(cx, ids!(text)).set_text(cx, &rows.heading);
                 w.draw_all(cx, &mut Scope::empty());
-                self.rows.push((live_id!(param_edit_step), RowKind::Hint, w.area().rect(cx)));
+                self.rows.push((id!(param_edit_step), RowKind::Hint, w.area().rect(cx)));
             }
         } else if !pp.readout.is_empty() && !self.volumes {
-            if let Some(w) = self.item(cx, live_id!(param_readout), live_id!(Hint)) {
+            if let Some(w) = self.item(cx, id!(param_readout), id!(Hint)) {
                 w.label(cx, ids!(text)).set_text(cx, &pp.readout);
                 w.draw_all(cx, &mut Scope::empty());
-                self.rows.push((live_id!(param_readout), RowKind::Hint, w.area().rect(cx)));
+                self.rows.push((id!(param_readout), RowKind::Hint, w.area().rect(cx)));
             }
         }
         let grow: Vec<&str> = state.params.grow_lines.iter().filter(|l| l.object == pp.object).map(|l| l.text.as_str()).collect();
         if !grow.is_empty() && !self.volumes && editing.is_none() && !filtering {
-            if let Some(w) = self.item(cx, live_id!(param_grow), live_id!(Hint)) {
+            if let Some(w) = self.item(cx, id!(param_grow), id!(Hint)) {
                 w.label(cx, ids!(text)).set_text(cx, &grow.join("\n"));
                 w.draw_all(cx, &mut Scope::empty());
-                self.rows.push((live_id!(param_grow), RowKind::Hint, w.area().rect(cx)));
+                self.rows.push((id!(param_grow), RowKind::Hint, w.area().rect(cx)));
             }
         }
         if groups.is_empty() && !self.volumes && editing.is_none() && !filtering {
-            if let Some(w) = self.item(cx, live_id!(param_hint), live_id!(Hint)) {
+            if let Some(w) = self.item(cx, id!(param_hint), id!(Hint)) {
                 w.label(cx, ids!(text)).set_text(cx, "This part has no shape parameters (an imported mesh). Ask the AI to rebuild it as a program to tune it here.");
                 w.draw_all(cx, &mut Scope::empty());
-                self.rows.push((live_id!(param_hint), RowKind::Hint, w.area().rect(cx)));
+                self.rows.push((id!(param_hint), RowKind::Hint, w.area().rect(cx)));
             }
         }
         for (group, params) in groups {
@@ -1203,7 +1203,7 @@ impl Widget for FabParamPanel {
             let gid = row_id(&gk);
             // (the picked volume's one group always shows its rows)
             let open = self.volumes || editing.is_some() || filtering || self.open.contains(&group);
-            let Some(section) = self.item(cx, gid, live_id!(Group)) else { continue };
+            let Some(section) = self.item(cx, gid, id!(Group)) else { continue };
             if !self.applied.get(&gid).is_some_and(|c| c.shows_group(&group)) {
                 section.label(cx, ids!(hdr.title)).set_text(cx, &group);
                 self.applied.insert(gid, RowConfig::Group { title: group.clone() });
@@ -1235,7 +1235,7 @@ impl Widget for FabParamPanel {
                     (v, _) => v,
                 };
                 match (&value, template_for(p)) {
-                    (_, t) if t == live_id!(Growth) => {
+                    (_, t) if t == id!(Growth) => {
                         let (text, running) = growth_text(state, &pp.object, &value);
                         w.label(cx, ids!(value.text)).set_text(cx, &text);
                         let pause = w.button(cx, ids!(pause));
@@ -1244,7 +1244,7 @@ impl Widget for FabParamPanel {
                             pause.set_text(cx, if paused { "Resume" } else { "Pause" });
                         }
                     }
-                    (_, t) if t == live_id!(Derived) => {
+                    (_, t) if t == id!(Derived) => {
                         w.label(cx, ids!(value.text)).set_text(cx, &format_value(p, &value));
                     }
                     (ParamValue::Num(x), _) => {
@@ -1295,12 +1295,12 @@ impl Widget for FabParamPanel {
                         self.capped_seen.insert(p.key.clone(), cap.serial);
                         if Cx::time_now() - cap.at < 1.0 {
                             match (&cap.hold, template_for(p)) {
-                                (ParamValue::Num(x), t) if t == live_id!(Num) => {
+                                (ParamValue::Num(x), t) if t == id!(Num) => {
                                     let num = w.value_input(cx, ids!(num));
                                     let value = if p.kind == ParamKind::Ratio { x * 100.0 } else { *x };
                                     if cap.flash { num.refuse(cx, value); } else { num.hold(cx, value); }
                                 }
-                                (ParamValue::Point(c), t) if t == live_id!(Point) => {
+                                (ParamValue::Point(c), t) if t == id!(Point) => {
                                     for (i, axis) in [ids!(value.x), ids!(value.y), ids!(value.z)].into_iter().enumerate() {
                                         if let Some(x) = c.get(i) {
                                             let num = w.value_input(cx, axis);
@@ -1314,7 +1314,7 @@ impl Widget for FabParamPanel {
                     }
                 }
                 children.push((id, w.clone()));
-                labels.push((template_for(p) == live_id!(Num)).then(|| p.label.clone()));
+                labels.push((template_for(p) == id!(Num)).then(|| p.label.clone()));
                 if open { self.rows.push((id, rk, Rect::default())); }
             }
             let children = self.axis_runs(cx, children, &labels);
@@ -1373,7 +1373,7 @@ impl FabParamPanel {
     fn draw_mass(&mut self, cx: &mut Cx2d, state: &AppState, pp: &PartParamsView) {
         let shown = state.params.mass.as_ref().filter(|m| m.panel && m.object == pp.object);
         let gid = row_id(&RowKind::Mass);
-        let Some(section) = self.item(cx, gid, live_id!(Group)) else { return };
+        let Some(section) = self.item(cx, gid, id!(Group)) else { return };
         if !self.applied.get(&gid).is_some_and(|c| c.shows_group(MASS)) {
             section.label(cx, ids!(hdr.title)).set_text(cx, MASS);
             self.applied.insert(gid, RowConfig::Group { title: MASS.into() });
@@ -1390,8 +1390,8 @@ impl FabParamPanel {
                 None => vec![(String::new(), "Weighing…".to_string())],
             };
             for (i, (label, value)) in rows.iter().enumerate() {
-                let id = live_id!(param_mass_row).str_append(&i.to_string());
-                let Some(w) = self.item(cx, id, live_id!(Derived)) else { continue };
+                let id = id!(param_mass_row).str_append(&i.to_string());
+                let Some(w) = self.item(cx, id, id!(Derived)) else { continue };
                 w.label(cx, ids!(label)).set_text(cx, label);
                 w.label(cx, ids!(value.text)).set_text(cx, value);
                 children.push((id, w.clone()));
@@ -1550,11 +1550,11 @@ mod tests {
         let panel = part.root.widget(&part.cx, ids!(body.rest.params_slot.params.panel));
         let base_id = row_id(&RowKind::Group("Base".into()));
         let mass_id = row_id(&RowKind::Mass);
-        let base_hdr = rect_of(&part.cx, &panel.widget(&part.cx, &[base_id, live_id!(hdr)]));
-        let base_grip = rect_of(&part.cx, &panel.widget(&part.cx, &[base_id, live_id!(hdr), live_id!(grip)]));
+        let base_hdr = rect_of(&part.cx, &panel.widget(&part.cx, &[base_id, id!(hdr)]));
+        let base_grip = rect_of(&part.cx, &panel.widget(&part.cx, &[base_id, id!(hdr), id!(grip)]));
         let base_row = rect_of(&part.cx, &panel.widget(&part.cx, &[row_id(&RowKind::Param("p1/base_h".into()))]));
-        let mass_hdr = rect_of(&part.cx, &panel.widget(&part.cx, &[mass_id, live_id!(hdr)]));
-        let mass_grip = rect_of(&part.cx, &panel.widget(&part.cx, &[mass_id, live_id!(hdr), live_id!(grip)]));
+        let mass_hdr = rect_of(&part.cx, &panel.widget(&part.cx, &[mass_id, id!(hdr)]));
+        let mass_grip = rect_of(&part.cx, &panel.widget(&part.cx, &[mass_id, id!(hdr), id!(grip)]));
 
         // 2. Slice panel: top-level Legend vs nested LegendPart (key_box).
         let mut slice = PartTest::new(|vm| {
@@ -1597,8 +1597,8 @@ mod tests {
         let pr_cal_hdr = rect_of(&printer.cx, &printer.root.widget(&printer.cx, ids!(body.active.calibrate_part.hdr)));
         let pr_cal_grip = rect_of(&printer.cx, &printer.root.widget(&printer.cx, ids!(body.active.calibrate_part.hdr.grip)));
         let steps_w = printer.root.widget(&printer.cx, ids!(body.active.calibrate_part.steps));
-        let pr_step_hdr = rect_of(&printer.cx, &steps_w.widget(&printer.cx, &[LiveId(1), live_id!(hdr)]));
-        let pr_step_grip = rect_of(&printer.cx, &steps_w.widget(&printer.cx, &[LiveId(1), live_id!(hdr), live_id!(grip)]));
+        let pr_step_hdr = rect_of(&printer.cx, &steps_w.widget(&printer.cx, &[LiveId(1), id!(hdr)]));
+        let pr_step_grip = rect_of(&printer.cx, &steps_w.widget(&printer.cx, &[LiveId(1), id!(hdr), id!(grip)]));
 
         assert!(top_hdr.size.x > 0.0 && slice_top_hdr.size.x > 0.0 && pr_top_hdr.size.x > 0.0, "all three panels must draw");
         assert!((transform_hdr.pos.x + transform_hdr.size.x - (top_hdr.pos.x + top_hdr.size.x)).abs() < 0.5);

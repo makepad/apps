@@ -689,15 +689,15 @@ impl CalcSurfaceCanvas {
         let v = self.params;
         let style = self.style;
         let vars = &mut self.draw_surface.draw_super.draw_vars;
-        vars.set_uniform(cx, live_id!(params), &[v.a as f32, v.b as f32, v.c as f32, v.d as f32]);
-        vars.set_uniform(cx, live_id!(style), &[style.grid as u8 as f32, style.contours as u8 as f32, v.t as f32, radius]);
-        vars.set_uniform(cx, live_id!(projection), &[pan.x as f32, pan.y as f32, scale, perspective]);
-        vars.set_uniform(cx, live_id!(right_dir), &[right.x, right.y, right.z]);
-        vars.set_uniform(cx, live_id!(up_dir), &[up.x, up.y, up.z]);
-        vars.set_uniform(cx, live_id!(eye_dir), &[eye.x, eye.y, eye.z]);
-        vars.set_dyn_instance(cx, live_id!(palette), &[f32::from_bits(style.map as u32)]);
+        vars.set_uniform(cx, id!(params), &[v.a as f32, v.b as f32, v.c as f32, v.d as f32]);
+        vars.set_uniform(cx, id!(style), &[style.grid as u8 as f32, style.contours as u8 as f32, v.t as f32, radius]);
+        vars.set_uniform(cx, id!(projection), &[pan.x as f32, pan.y as f32, scale, perspective]);
+        vars.set_uniform(cx, id!(right_dir), &[right.x, right.y, right.z]);
+        vars.set_uniform(cx, id!(up_dir), &[up.x, up.y, up.z]);
+        vars.set_uniform(cx, id!(eye_dir), &[eye.x, eye.y, eye.z]);
+        vars.set_dyn_instance(cx, id!(palette), &[f32::from_bits(style.map as u32)]);
         if self.family == Family::Parametric {
-            vars.set_uniform(cx, live_id!(uv_bounds), &self.domain.uv);
+            vars.set_uniform(cx, id!(uv_bounds), &self.domain.uv);
             let mesh = self.mesh.get_or_insert_with(|| MeshTarget::new(cx));
             mesh.draw(cx, rect, &mut self.draw_surface.draw_super, &mut self.draw_image);
         } else {

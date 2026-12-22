@@ -201,7 +201,7 @@ fn overview_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
         anchor.set_count(cx, 0);
         root.label(cx, ids!(count_label)).set_text(cx, "count 0");
     }
-    for id in [live_id!(marker_1), live_id!(marker_2), live_id!(marker_3), live_id!(marker_4)] {
+    for id in [id!(marker_1), id!(marker_2), id!(marker_3), id!(marker_4)] {
         let marker = root.marker(cx, &[id]);
         if marker.clicked(actions) {
             let what = match marker.number() {

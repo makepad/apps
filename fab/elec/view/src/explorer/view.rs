@@ -2288,7 +2288,7 @@ impl ExplorerView {
             above.pos.x + above.size.x - INSET - size.x
         };
         self.library_at = Rect { pos: dvec2(x, above.pos.y + INSET), size };
-        draw_float(cx, scope, self.uid, live_id!(library), &self.library, self.library_at);
+        draw_float(cx, scope, self.uid, id!(library), &self.library, self.library_at);
         if !folded && std::mem::take(&mut self.library_search_pending) {
             self.library.widget(cx, ids!(library.search)).set_key_focus(cx);
         }
@@ -4404,7 +4404,7 @@ pub(super) fn draw_mini_layer(cx: &mut Cx2d, layer: &mut CanvasLayer, draw: &mut
     if uniforms.layer_alpha <= 0.0 { return; }
     uniforms.with(tokens, |u| {
         // The canvas uniforms, then mini_hover.
-        let mut values = [(live_id!(mini_hover), std::slice::from_ref(&hover)); CanvasUniforms::COUNT + 1];
+        let mut values = [(id!(mini_hover), std::slice::from_ref(&hover)); CanvasUniforms::COUNT + 1];
         values[..CanvasUniforms::COUNT].copy_from_slice(u);
         layer.draw(cx, &mut draw.draw_vars, &values, live);
     });

@@ -289,14 +289,14 @@ impl Widget for StoryCoverage {
                 list.set_item_range(cx, 0, self.rows.len() + 1);
                 while let Some(item_id) = list.next_visible_item(cx) {
                     if item_id == 0 {
-                        let head = list.item(cx, item_id, live_id!(Head));
+                        let head = list.item(cx, item_id, id!(Head));
                         head.draw_all(cx, &mut Scope::empty());
                         continue;
                     }
                     let Some(row) = self.rows.get(item_id - 1) else {
                         continue;
                     };
-                    let item = list.item(cx, item_id, live_id!(Row));
+                    let item = list.item(cx, item_id, id!(Row));
                     item.label(cx, ids!(name)).set_text(cx, &row.name);
                     item.label(cx, ids!(kind)).set_text(cx, &row.kind);
                     item.label(cx, ids!(base)).set_text(cx, &row.base);

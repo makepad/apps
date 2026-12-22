@@ -89,7 +89,7 @@ fn dialog_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
         full.open(cx);
     }
     if root.button(cx, ids!(under)).clicked(actions) {
-        let n = crate::stories::bump(live_id!(dialog_under));
+        let n = crate::stories::bump(id!(dialog_under));
         root.label(cx, ids!(under_note)).set_text(cx, &format!("pressed {n} times"));
     }
 

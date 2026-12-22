@@ -455,7 +455,7 @@ impl AreaTree {
 
     /// The split the dock knows as `live` (the top one is the dock's root, [`present`]).
     pub fn split_of_live_id(&self, live: LiveId) -> Option<AreaId> {
-        if let (AreaTree::Split { id, .. }, true) = (self, live == live_id!(root)) {
+        if let (AreaTree::Split { id, .. }, true) = (self, live == id!(root)) {
             return Some(*id);
         }
         let mut found = None;
@@ -471,7 +471,7 @@ impl AreaTree {
 
     /// The area the dock knows as `live` (its tab set; the dock's root when it is the only area).
     pub fn area_of_live_id(&self, live: LiveId) -> Option<AreaId> {
-        if let (AreaTree::Area { id, .. }, true) = (self, live == live_id!(root)) {
+        if let (AreaTree::Area { id, .. }, true) = (self, live == id!(root)) {
             return Some(*id);
         }
         self.stacks().into_iter().map(|(id, ..)| id).find(|id| id.area_live_id() == live)
@@ -894,7 +894,7 @@ impl AreaTree {
                             continue;
                         }
                         let name = how.ghost.first().map_or("", |i| i.editor.name());
-                        map.insert(GHOST_TAB, DockItem::Tab { name: name.to_string(), template: live_id!(PermanentTab), kind: GHOST_KIND });
+                        map.insert(GHOST_TAB, DockItem::Tab { name: name.to_string(), template: id!(PermanentTab), kind: GHOST_KIND });
                         GHOST_TAB
                     } else {
                         map.insert(instance.tab(), tab_item(instance.editor, closable));
@@ -968,14 +968,14 @@ fn narrowed(axis: SplitterAxis, align: SplitterAlign, room: Option<f64>) -> (Spl
 
 /// The dock's tab of an instance of `editor`.
 fn tab_item(editor: Editor, closable: bool) -> DockItem {
-    let template = if closable { live_id!(CloseableTab) } else { live_id!(PermanentTab) };
+    let template = if closable { id!(CloseableTab) } else { id!(PermanentTab) };
     DockItem::Tab { name: editor.name().to_string(), template, kind: editor.kind() }
 }
 
 /// The dock's tab of a drag's ghost: what the drag carries, shown where its drop would put it.
-pub const GHOST_TAB: LiveId = live_id!(fab_area_ghost);
+pub const GHOST_TAB: LiveId = id!(fab_area_ghost);
 /// The ghost's body: its template in the shell's `Dock`.
-pub const GHOST_KIND: LiveId = live_id!(Ghost);
+pub const GHOST_KIND: LiveId = id!(Ghost);
 
 /// How a tree is shown in the dock: what the map adds to it or leaves out, never stored.
 #[derive(Default)]
@@ -1008,7 +1008,7 @@ impl Present<'_> {
         if let Some(editor) = self.page {
             let mut map = DockMap::new();
             map.insert(editor.tab(), tab_item(editor, false));
-            map.insert(live_id!(root), DockItem::Tabs { tabs: vec![editor.tab()], selected: 0, closable: false, hide_tab_bar: true });
+            map.insert(id!(root), DockItem::Tabs { tabs: vec![editor.tab()], selected: 0, closable: false, hide_tab_bar: true });
             return map;
         }
         let extra: Vec<(Editor, Editor, bool)> = self.extra.iter().copied().filter(|(_, editor, _)| tree.showing(*editor).is_none()).collect();
@@ -1018,7 +1018,7 @@ impl Present<'_> {
         let multiple_areas = matches!(tree, AreaTree::Split { .. });
         let top = node.put(&mut map, self, &extra, &area_extras, self.narrow, multiple_areas);
         if let Some(item) = map.remove(&top) {
-            map.insert(live_id!(root), item);
+            map.insert(id!(root), item);
         }
         map
     }
@@ -1105,32 +1105,32 @@ mod tests {
         let map = Present { extra: &extra, ..Present::default() }
             .with_area_extra(&split, Some((parts_area, Editor::Part, false)));
         for editor in [Editor::Plates, Editor::Parts, Editor::Viewport] {
-            assert_eq!(template_of(&map, editor.tab()), live_id!(CloseableTab), "{editor:?} should be closable");
+            assert_eq!(template_of(&map, editor.tab()), id!(CloseableTab), "{editor:?} should be closable");
         }
-        assert_eq!(template_of(&map, Editor::Analysis.tab()), live_id!(PermanentTab), "transient Analysis stays permanent");
-        assert_eq!(template_of(&map, Editor::Part.tab()), live_id!(PermanentTab), "transient Part stays permanent");
+        assert_eq!(template_of(&map, Editor::Analysis.tab()), id!(PermanentTab), "transient Analysis stays permanent");
+        assert_eq!(template_of(&map, Editor::Part.tab()), id!(PermanentTab), "transient Part stays permanent");
 
         // Maximized single-tab area in a multi-area workspace stays closable (closing it restores the other area).
         let view_area = split.showing(Editor::Viewport).unwrap();
         let max_map = present(&split, &Present { maximized: Some(view_area), ..Present::default() });
-        assert_eq!(template_of(&max_map, Editor::Viewport.tab()), live_id!(CloseableTab));
+        assert_eq!(template_of(&max_map, Editor::Viewport.tab()), id!(CloseableTab));
 
         // Drag ghost tab is never closable.
         let ghost = [Instance::first(Editor::Viewport)];
         let ghost_map = present(&split, &Present { ghost: &ghost, ..Present::default() });
-        assert_eq!(template_of(&ghost_map, GHOST_TAB), live_id!(PermanentTab));
+        assert_eq!(template_of(&ghost_map, GHOST_TAB), id!(PermanentTab));
 
         // Single area with two tabs: both are closable.
         let stacked = AreaTree::stack(&[Editor::Viewport, Editor::Code], 0).numbered();
         let stacked_map = layout_map(&stacked);
-        assert_eq!(template_of(&stacked_map, Editor::Viewport.tab()), live_id!(CloseableTab));
-        assert_eq!(template_of(&stacked_map, Editor::Code.tab()), live_id!(CloseableTab));
+        assert_eq!(template_of(&stacked_map, Editor::Viewport.tab()), id!(CloseableTab));
+        assert_eq!(template_of(&stacked_map, Editor::Code.tab()), id!(CloseableTab));
 
         // Lone single tab in the whole workspace cannot close, even when a transient tab joins it.
         let lone = AreaTree::area(Editor::Viewport).numbered();
         let lone_area = lone.showing(Editor::Viewport).unwrap();
         let lone_map = Present::default().with_area_extra(&lone, Some((lone_area, Editor::Part, false)));
-        assert_eq!(template_of(&lone_map, Editor::Viewport.tab()), live_id!(PermanentTab));
-        assert_eq!(template_of(&lone_map, Editor::Part.tab()), live_id!(PermanentTab));
+        assert_eq!(template_of(&lone_map, Editor::Viewport.tab()), id!(PermanentTab));
+        assert_eq!(template_of(&lone_map, Editor::Part.tab()), id!(PermanentTab));
     }
 }

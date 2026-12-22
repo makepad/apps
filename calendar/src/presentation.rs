@@ -411,11 +411,11 @@ pub fn retint_widget(
 ) -> Vec4f {
     let source = widget.script_source();
     let colors = cx.with_vm(|vm| {
-        [live_id!(draw_bg), live_id!(draw_text), live_id!(draw_icon)].map(|field| {
+        [id!(draw_bg), id!(draw_text), id!(draw_icon)].map(|field| {
             let draw = vm.value(source, field);
-            let mut value = vm.value(draw.as_object()?, live_id!(color));
+            let mut value = vm.value(draw.as_object()?, id!(color));
             if let Some(object) = value.as_object() {
-                value = vm.value(object, live_id!(value));
+                value = vm.value(object, id!(value));
             }
             if value.as_color().is_some() || value.as_pod().is_some() {
                 Some(Vec4f::script_from_value(vm, value))
@@ -439,7 +439,7 @@ pub fn retint_widget(
         .into_iter()
         .find_map(|(old, new)| if old == value { Some(new) } else { None })
     };
-    let paints = cx.with_vm(|vm| vm.value(source, live_id!(show_bg)).as_bool().unwrap_or(false));
+    let paints = cx.with_vm(|vm| vm.value(source, id!(show_bg)).as_bool().unwrap_or(false));
     let surface = if paints {
         colors[0].and_then(mapped).map(|c| composite(c, surface)).unwrap_or(surface)
     } else { surface };

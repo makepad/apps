@@ -284,7 +284,7 @@ impl MpVideoView {
 }
 
 /// Tags our file dialog, so its answer is not confused with another's.
-const PICK_VIDEO: LiveId = live_id!(pick_video);
+const PICK_VIDEO: LiveId = id!(pick_video);
 
 /// The Open chip: the platform's file picker (on Android the document
 /// picker, which answers with a `content://` URI the player plays as is).

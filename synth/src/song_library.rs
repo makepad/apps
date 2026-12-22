@@ -83,12 +83,12 @@ script_mod! {
 }
 
 const ROWS: [LiveId; 16] = [
-    live_id!(song_0), live_id!(song_1), live_id!(song_2), live_id!(song_3), live_id!(song_4), live_id!(song_5), live_id!(song_6), live_id!(song_7),
-    live_id!(song_8), live_id!(song_9), live_id!(song_10), live_id!(song_11), live_id!(song_12), live_id!(song_13), live_id!(song_14), live_id!(song_15),
+    id!(song_0), id!(song_1), id!(song_2), id!(song_3), id!(song_4), id!(song_5), id!(song_6), id!(song_7),
+    id!(song_8), id!(song_9), id!(song_10), id!(song_11), id!(song_12), id!(song_13), id!(song_14), id!(song_15),
 ];
 
 /// The open-music-file dialog's id.
-const DIALOG: LiveId = live_id!(synth_open_music_file);
+const DIALOG: LiveId = id!(synth_open_music_file);
 
 /// Files the importers read: MIDI, and the tracker and chip formats.
 pub fn is_music_file(path: &Path) -> bool {
@@ -252,8 +252,8 @@ impl SongLibrary {
             let decade = e.decade().map_or(String::new(), |d| format!("{:02}s · ", d % 100));
             let genre = e.genres.first().map_or(String::new(), |g| format!("{} · ", g.trim_start_matches('~')));
             ui.view(cx, &[id]).set_visible(cx, true);
-            ui.label(cx, &[id, live_id!(name)]).set_text(cx, &e.label());
-            ui.label(cx, &[id, live_id!(meta)]).set_text(cx, &format!("{decade}{genre}{} bpm · {} · {}:{:02} · {} parts · quality {}", f.bpm, f.key, f.seconds as u64 / 60, f.seconds as u64 % 60, f.parts, f.quality));
+            ui.label(cx, &[id, id!(name)]).set_text(cx, &e.label());
+            ui.label(cx, &[id, id!(meta)]).set_text(cx, &format!("{decade}{genre}{} bpm · {} · {}:{:02} · {} parts · quality {}", f.bpm, f.key, f.seconds as u64 / 60, f.seconds as u64 % 60, f.parts, f.quality));
         }
     }
 
@@ -266,8 +266,8 @@ impl SongLibrary {
                 continue;
             };
             ui.view(cx, &[id]).set_visible(cx, true);
-            ui.label(cx, &[id, live_id!(name)]).set_text(cx, &g.name);
-            ui.label(cx, &[id, live_id!(meta)]).set_text(cx, &format!("{} · {} · {} · Open downloads the game's music", g.console, g.year, g.developer));
+            ui.label(cx, &[id, id!(name)]).set_text(cx, &g.name);
+            ui.label(cx, &[id, id!(meta)]).set_text(cx, &format!("{} · {} · {} · Open downloads the game's music", g.console, g.year, g.developer));
         }
         ui.label(cx, ids!(songs_status)).set_text(cx, &self.status);
         ui.redraw(cx);
@@ -377,8 +377,8 @@ impl SongLibrary {
             ui.label(cx, ids!(songs_status)).set_text(cx, &self.status);
         }
         for (row, id) in ROWS.iter().copied().enumerate() {
-            let open = ui.button(cx, &[id, live_id!(open)]).clicked(actions);
-            let arrange = ui.button(cx, &[id, live_id!(arrange)]).clicked(actions);
+            let open = ui.button(cx, &[id, id!(open)]).clicked(actions);
+            let arrange = ui.button(cx, &[id, id!(arrange)]).clicked(actions);
             if let (Some(games), true) = (&self.games, open || arrange) {
                 if self.online.is_some() {
                     continue;

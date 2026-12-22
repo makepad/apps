@@ -313,7 +313,7 @@ impl WidgetNode for GuestSlot {
     fn area(&self) -> Area { self.area }
     fn redraw(&mut self, cx: &mut Cx) { self.area.redraw(cx); }
     fn children(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) {
-        if !self.guest.is_empty() { visit(live_id!(splash), self.guest.clone()); }
+        if !self.guest.is_empty() { visit(id!(splash), self.guest.clone()); }
     }
 }
 

@@ -576,8 +576,8 @@ mod tests {
         let mut view = cx.with_vm(View::script_new);
         let label = WidgetRef::new_with_inner(Box::new(cx.with_vm(Label::script_new)));
         let badge = WidgetRef::new_with_inner(Box::new(cx.with_vm(Label::script_new)));
-        view.children.push((live_id!(score_init), label.clone()));
-        view.children.push((live_id!(score_state), badge.clone()));
+        view.children.push((id!(score_init), label.clone()));
+        view.children.push((id!(score_state), badge.clone()));
         let ui = WidgetRef::new_with_inner(Box::new(view));
         set_ui_root(&mut cx, &ui);
         let mut desk = Desk::default();

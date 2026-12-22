@@ -545,7 +545,7 @@ impl WriteCanvas {
             top: shade + if page.page_mode { page.margin_top_pt as f64 * ratio } else { 30.0 },
             bottom: shade + if page.page_mode { page.margin_bottom_pt as f64 * ratio } else { 30.0 },
         };
-        self.paper.draw_vars.set_dyn_instance(cx, live_id!(shadow), &[if page.page_mode { 1.0 } else { 0.0 }]);
+        self.paper.draw_vars.set_dyn_instance(cx, id!(shadow), &[if page.page_mode { 1.0 } else { 0.0 }]);
         self.paper.begin(cx, sheet, Layout::flow_down().with_padding(margins));
         let map = &mut self.map;
         map.fields.clear();
@@ -611,7 +611,7 @@ impl WriteCanvas {
                     cx.turtle_mut().move_right_down(dvec2(offset, 0.0));
                     let padding = pos.x + size.x - cx.turtle().origin().x;
                     cx.turtle_mut().set_padding_left(padding);
-                    self.checkbox.draw_vars.set_dyn_instance(cx, live_id!(checked), &[if *checked { 1.0 } else { 0.0 }]);
+                    self.checkbox.draw_vars.set_dyn_instance(cx, id!(checked), &[if *checked { 1.0 } else { 0.0 }]);
                     self.checkbox.draw_abs(cx, Rect { pos: pos + dvec2(0.0, 3.5 * scale), size: dvec2(16.0, 16.0) * scale });
                     map.checks.push((i, Rect { pos, size }));
                 }
@@ -990,9 +990,9 @@ impl WriteCanvas {
         let dialog = self.file_dialog();
         let dialog = if export {
             name.set_extension("pdf");
-            dialog.set_id(live_id!(export_pdf)).add_filter("PDF".into(), vec!["pdf".into()])
+            dialog.set_id(id!(export_pdf)).add_filter("PDF".into(), vec!["pdf".into()])
         } else {
-            dialog.set_id(live_id!(save_write)).add_filter("Documents".into(), ["html", "md", "rtf", "txt"].map(String::from).to_vec())
+            dialog.set_id(id!(save_write)).add_filter("Documents".into(), ["html", "md", "rtf", "txt"].map(String::from).to_vec())
         };
         cx.open_save_file_dialog(dialog.set_filename(name.file_name().unwrap_or_default().to_string_lossy().to_string()));
     }
@@ -1034,9 +1034,9 @@ impl WriteCanvas {
     fn choose_open(&self, cx: &mut Cx, picture: bool) {
         let dialog = self.file_dialog();
         let dialog = if picture {
-            dialog.set_id(live_id!(insert_image)).add_filter("Images".into(), ["png","jpg","jpeg","webp","svg"].map(String::from).to_vec())
+            dialog.set_id(id!(insert_image)).add_filter("Images".into(), ["png","jpg","jpeg","webp","svg"].map(String::from).to_vec())
         } else {
-            dialog.set_id(live_id!(open_write)).add_filter("Documents".into(), ["html","htm","md","markdown","rtf","txt"].map(String::from).to_vec())
+            dialog.set_id(id!(open_write)).add_filter("Documents".into(), ["html","htm","md","markdown","rtf","txt"].map(String::from).to_vec())
         };
         cx.open_select_file_dialog(dialog);
     }
@@ -1146,12 +1146,12 @@ impl WriteCanvas {
         ui.drop_down(cx, ids!(style)).set_selected_item(cx, selected);
         ui.drop_down(cx, ids!(alignment)).set_selected_item(cx, self.doc.active_alignment() as usize);
         ui.drop_down(cx, ids!(size)).set_selected_item(cx, SIZES.iter().position(|n| *n as f32 == size).unwrap_or(0));
-        for (id, on) in [(live_id!(bold), style.bold), (live_id!(italic), style.italic),
-            (live_id!(underline), style.underline), (live_id!(strike), style.strike), (live_id!(code), style.code),
-            (live_id!(bullets), matches!(b.kind, BlockKind::BulletList { .. })),
-            (live_id!(numbers), matches!(b.kind, BlockKind::NumberedList { .. })),
-            (live_id!(checks), matches!(b.kind, BlockKind::Checklist { .. })),
-            (live_id!(case_btn), self.options.case_sensitive), (live_id!(whole), self.options.whole_word)] {
+        for (id, on) in [(id!(bold), style.bold), (id!(italic), style.italic),
+            (id!(underline), style.underline), (id!(strike), style.strike), (id!(code), style.code),
+            (id!(bullets), matches!(b.kind, BlockKind::BulletList { .. })),
+            (id!(numbers), matches!(b.kind, BlockKind::NumberedList { .. })),
+            (id!(checks), matches!(b.kind, BlockKind::Checklist { .. })),
+            (id!(case_btn), self.options.case_sensitive), (id!(whole), self.options.whole_word)] {
             ui.button(cx, &[id]).set_open(cx, on);
         }
         let fmt = match Format::from_path(Path::new(&self.title)) {
@@ -1201,7 +1201,7 @@ fn toggle(ui: &WidgetRef, cx: &mut Cx, id: LiveId) -> bool {
 
 impl WriteCanvas {
     fn find_bar(&mut self, cx: &mut Cx, ui: &WidgetRef) {
-        if toggle(ui, cx, live_id!(find_bar)) {
+        if toggle(ui, cx, id!(find_bar)) {
             let field = ui.text_input(cx, ids!(query));
             self.query = field.text();
             field.set_key_focus(cx);
@@ -1213,7 +1213,7 @@ impl WriteCanvas {
     }
 
     fn link_bar(&self, cx: &mut Cx, ui: &WidgetRef) {
-        if toggle(ui, cx, live_id!(link_bar)) {
+        if toggle(ui, cx, id!(link_bar)) {
             let field = ui.text_input(cx, ids!(url));
             field.set_text(cx, &self.doc.active_style().link.unwrap_or_default());
             field.set_key_focus(cx);
@@ -1238,12 +1238,12 @@ impl WriteCanvas {
             match action.downcast_ref::<FileDialogAction>() {
                 Some(FileDialogAction::FileSelected { id, paths }) => {
                     let Some(path) = paths.first() else { continue };
-                    if *id == live_id!(insert_image) {
+                    if *id == id!(insert_image) {
                         self.insert_picture(self.doc.selection.cursor.block + 1, Picture::File(path.clone()));
-                    } else if *id == live_id!(open_write) { self.open(path.clone(), false) }
+                    } else if *id == id!(open_write) { self.open(path.clone(), false) }
                 }
-                Some(FileDialogAction::SaveFileSelected { id, path }) if *id == live_id!(save_write) || *id == live_id!(export_pdf) => {
-                    self.save(path.clone(), *id == live_id!(export_pdf));
+                Some(FileDialogAction::SaveFileSelected { id, path }) if *id == id!(save_write) || *id == id!(export_pdf) => {
+                    self.save(path.clone(), *id == id!(export_pdf));
                 }
                 _ => {}
             }
@@ -1268,7 +1268,7 @@ impl WriteCanvas {
             self.refresh = true;
         }
         if hit!(sidebar_btn) {
-            if toggle(ui, cx, live_id!(sidebar)) { self.send(Job::List); }
+            if toggle(ui, cx, id!(sidebar)) { self.send(Job::List); }
             self.refresh = true;
         }
         if let Some(n) = pick!(recent) {
@@ -1290,13 +1290,13 @@ impl WriteCanvas {
         if hit!(image) { self.choose_open(cx, true) }
         if hit!(find_btn) || hit!(close_find) { self.find_bar(cx, ui) }
         if hit!(link) { self.link_bar(cx, ui) }
-        if hit!(assistant_btn) { toggle(ui, cx, live_id!(assistant)); }
+        if hit!(assistant_btn) { toggle(ui, cx, id!(assistant)); }
         for (id, task) in [
-            (live_id!(polish), "Polish the prose without changing its meaning"),
-            (live_id!(grammar), "Fix grammar and spelling"),
-            (live_id!(summarize), "Summarize concisely"),
-            (live_id!(expand), "Expand this outline into paragraphs"),
-            (live_id!(convert), "Convert this material into a Markdown table with a header and separator row"),
+            (id!(polish), "Polish the prose without changing its meaning"),
+            (id!(grammar), "Fix grammar and spelling"),
+            (id!(summarize), "Summarize concisely"),
+            (id!(expand), "Expand this outline into paragraphs"),
+            (id!(convert), "Convert this material into a Markdown table with a header and separator row"),
         ] {
             if ui.button(cx, &[id]).clicked(actions) { self.assistant(cx, ui, task) }
         }
@@ -1342,8 +1342,8 @@ impl WriteCanvas {
             self.highlight = bg;
             ui.label(cx, ids!(palette_title)).set_text(cx, if bg { "Highlight" } else { "Text color" });
         }
-        let swatches = [live_id!(c0), live_id!(c1), live_id!(c2), live_id!(c3), live_id!(c4), live_id!(c5),
-            live_id!(c6), live_id!(c7), live_id!(c8), live_id!(c9), live_id!(c10), live_id!(c11)];
+        let swatches = [id!(c0), id!(c1), id!(c2), id!(c3), id!(c4), id!(c5),
+            id!(c6), id!(c7), id!(c8), id!(c9), id!(c10), id!(c11)];
         let swatch = swatches.iter().position(|id| ui.button(cx, &[*id]).clicked(actions));
         let index = self.doc.selection.cursor.block;
         if let Some(i) = pick!(zoom) {
@@ -1387,7 +1387,7 @@ impl WriteCanvas {
             self.doc.insert_blocks(index + 1, vec![Block { kind: BlockKind::HorizontalRule, ..Default::default() }, Block::default()]);
         } else if hit!(table) {
             if matches!(self.doc.blocks[index].kind, BlockKind::Table(_)) {
-                toggle(ui, cx, live_id!(table_menu));
+                toggle(ui, cx, id!(table_menu));
             } else {
                 let table = TableData {
                     headers: ["Column 1", "Column 2"].map(|s| TableCell { runs: vec![Run::plain(s)], ..Default::default() }).to_vec(),

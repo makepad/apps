@@ -48,9 +48,9 @@ use std::{
 pub const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 /// The sidebar's width where the window has the room.
 const SIDEBAR_W: f64 = 400.0;
-const DIALOG_OPEN: LiveId = live_id!(bk_open_workbook);
-const DIALOG_STATEMENT: LiveId = live_id!(bk_import_statement);
-const DIALOG_INVOICES: LiveId = live_id!(bk_link_invoices);
+const DIALOG_OPEN: LiveId = id!(bk_open_workbook);
+const DIALOG_STATEMENT: LiveId = id!(bk_import_statement);
+const DIALOG_INVOICES: LiveId = id!(bk_link_invoices);
 /// The attachment buttons of the email preview.
 const ATTACHMENT_ROWS: usize = 8;
 
@@ -1783,16 +1783,16 @@ impl Widget for BookkeepingView {
                     let item = match entry {
                         ChatItem::User(text) | ChatItem::Assistant(text) | ChatItem::Note(text) => {
                             let template = match entry {
-                                ChatItem::User(_) => live_id!(User),
-                                ChatItem::Assistant(_) => live_id!(Assistant),
-                                _ => live_id!(Note),
+                                ChatItem::User(_) => id!(User),
+                                ChatItem::Assistant(_) => id!(Assistant),
+                                _ => id!(Note),
                             };
                             let item = list.item(cx, index, template);
                             item.label(cx, ids!(text)).set_text(cx, text);
                             item
                         }
                         ChatItem::Tools { calls, open } => {
-                            let item = list.item(cx, index, live_id!(Tools));
+                            let item = list.item(cx, index, id!(Tools));
                             item.button(cx, ids!(toggle)).set_text(cx, &tools_heading(calls, *open));
                             item.widget(cx, ids!(detail)).set_visible(cx, *open);
                             item.label(cx, ids!(detail)).set_text(cx, &calls.iter().map(ToolCall::line).collect::<Vec<_>>().join("\n"));
@@ -1805,7 +1805,7 @@ impl Widget for BookkeepingView {
                 list.set_item_range(cx, 0, self.link_files.len());
                 while let Some(index) = list.next_visible_item(cx) {
                     let Some(path) = self.link_files.get(index) else { continue };
-                    let item = list.item(cx, index, live_id!(File));
+                    let item = list.item(cx, index, id!(File));
                     item.button(cx, ids!(pick)).set_text(cx, &file_name(path));
                     item.draw_all(cx, &mut Scope::empty());
                 }
@@ -2079,13 +2079,13 @@ mod tests {
 
         // Another dialog's answer and a cancel are not this import's.
         let other = cx.capture_actions(|cx| {
-            cx.action(FileDialogAction::FileSelected { id: live_id!(someone_elses), paths: vec![statement.clone()] });
+            cx.action(FileDialogAction::FileSelected { id: id!(someone_elses), paths: vec![statement.clone()] });
             cx.action(FileDialogAction::FileCancelled { id: DIALOG_STATEMENT });
         });
         view.actions(&mut cx, &other);
         assert!(view.outbox.is_empty() && view.awaited.statements.is_empty());
 
-        let chosen = cx.capture_actions(|cx| cx.action(FileDialogAction::FileSelected { id: live_id!(bk_import_statement), paths: vec![statement.clone()] }));
+        let chosen = cx.capture_actions(|cx| cx.action(FileDialogAction::FileSelected { id: id!(bk_import_statement), paths: vec![statement.clone()] }));
         view.actions(&mut cx, &chosen);
         assert!(matches!(view.outbox.back(), Some(IoRequest::ParseStatement { path, .. }) if *path == statement), "the statement is read by the worker");
         pump(&mut view, &mut cx, "the statement", |view| view.awaited.statements.is_empty());

@@ -265,7 +265,7 @@ impl App {
         self.milk.loaded = true;
         self.milk.auto.restart(cx.seconds_since_app_start());
         self.ui.milkdrop_view(cx, ids!(milk)).load_preset_source(cx, name, source);
-        self.set_label(cx, live_id!(milk_now), ids!(milk_now), name);
+        self.set_label(cx, id!(milk_now), ids!(milk_now), name);
         self.update_milk(cx);
     }
 
@@ -277,7 +277,7 @@ impl App {
         self.milk.loaded = true;
         self.milk.auto.restart(cx.seconds_since_app_start());
         self.ui.milkdrop_view(cx, ids!(milk)).load_preset(cx, &pick.path);
-        self.set_label(cx, live_id!(milk_now), ids!(milk_now), &pick.line());
+        self.set_label(cx, id!(milk_now), ids!(milk_now), &pick.line());
         self.update_milk(cx);
     }
 
@@ -329,14 +329,14 @@ impl App {
                 script_apply_eval!(cx, button, {draw_text +: {color: #(color)}});
             }
         }
-        self.set_label(cx, live_id!(milk_full), ids!(milk_full), if full { "\u{f066}" } else { "\u{f065}" });
+        self.set_label(cx, id!(milk_full), ids!(milk_full), if full { "\u{f066}" } else { "\u{f065}" });
         self.ui.segmented_control(cx, ids!(eq_view)).set_selected(cx, settings.on as usize);
         self.ui.segmented_control(cx, ids!(deck_mode)).set_selected(cx, settings.on as usize);
         self.ui.relief_view(cx, ids!(deck_presets_cap)).set_lit(cx, if drawer { 1.0 } else { 0.0 });
         self.ui.relief_view(cx, ids!(deck_presets_icon_cap)).set_lit(cx, if drawer { 1.0 } else { 0.0 });
         self.ui.drop_down(cx, ids!(milk_auto)).set_selected_item(cx, settings.auto);
         let every = AUTO_CHOICES[settings.auto];
-        self.set_label(cx, live_id!(deck_auto), ids!(deck_auto), &format!("CHANGE: {}", auto_words(every).to_uppercase()));
+        self.set_label(cx, id!(deck_auto), ids!(deck_auto), &format!("CHANGE: {}", auto_words(every).to_uppercase()));
         let view = self.ui.milkdrop_view(cx, ids!(milk));
         view.set_resolution_scale(cx, SCALE_CHOICES.get(settings.scale).copied().unwrap_or(1.0));
         view.set_max_pixels(cx, Self::milk_max_pixels(cx));
@@ -444,37 +444,37 @@ impl App {
                 .collect();
             let key = if self.ui.widget(cx, ids!(deck_auto_cap)).visible() { ids!(deck_auto_cap) } else { ids!(deck_auto_icon_cap) };
             let anchor = self.ui.widget(cx, key).area().rect(cx);
-            self.ui.menu_layer(cx, ids!(menus)).open(cx, live_id!(deck_auto_menu), rows, anchor, MenuPlace::Below);
+            self.ui.menu_layer(cx, ids!(menus)).open(cx, id!(deck_auto_menu), rows, anchor, MenuPlace::Below);
         }
         // A narrow deck's menu: the keys it has no room for.
         if self.ui.button(cx, ids!(deck_more)).clicked(actions) {
             let tabbed = self.ui.hw_stage(cx, ids!(stage)).panels().0.len() > 1;
             let mut rows = vec![
-                MenuRow::new(live_id!(deck_m_random), "Random preset"),
-                MenuRow::new(live_id!(deck_m_presets), "Presets…").checked(self.milk.settings.browser),
-                MenuRow::new(live_id!(deck_m_map), "Theme colours").checked(crate::hw::color_map_on(cx)),
+                MenuRow::new(id!(deck_m_random), "Random preset"),
+                MenuRow::new(id!(deck_m_presets), "Presets…").checked(self.milk.settings.browser),
+                MenuRow::new(id!(deck_m_map), "Theme colours").checked(crate::hw::color_map_on(cx)),
             ];
             if !tabbed {
-                rows.push(MenuRow::new(live_id!(deck_m_eq), "Equalizer"));
+                rows.push(MenuRow::new(id!(deck_m_eq), "Equalizer"));
             }
             rows.push(MenuRow::separator());
             for (i, secs) in AUTO_CHOICES.iter().enumerate() {
                 rows.push(MenuRow::new(LiveId(i as u64 + 1), &format!("Change: {}", auto_words(*secs))).radio(i == self.milk.settings.auto));
             }
             let anchor = self.ui.widget(cx, ids!(deck_more_cap)).area().rect(cx);
-            self.ui.menu_layer(cx, ids!(menus)).open(cx, live_id!(deck_more_menu), rows, anchor, MenuPlace::Below);
+            self.ui.menu_layer(cx, ids!(menus)).open(cx, id!(deck_more_menu), rows, anchor, MenuPlace::Below);
         }
-        if let Some(id) = menu_picked(actions, live_id!(deck_more_menu)) {
-            if id == live_id!(deck_m_random) {
+        if let Some(id) = menu_picked(actions, id!(deck_more_menu)) {
+            if id == id!(deck_m_random) {
                 self.visual_random(cx);
-            } else if id == live_id!(deck_m_presets) {
+            } else if id == id!(deck_m_presets) {
                 self.milk.settings.browser = !self.milk.settings.browser;
                 changed = true;
-            } else if id == live_id!(deck_m_map) {
+            } else if id == id!(deck_m_map) {
                 let on = !crate::hw::color_map_on(cx);
                 crate::hw::set_color_map(cx, on);
                 self.apply_color_map(cx);
-            } else if id == live_id!(deck_m_eq) {
+            } else if id == id!(deck_m_eq) {
                 let (_, page) = self.ui.hw_stage(cx, ids!(stage)).panels();
                 self.show_page(cx, if page == "eq" { "tracks" } else { "eq" });
             } else {
@@ -484,7 +484,7 @@ impl App {
                 cx.widget_action(auto.widget_uid(), DropDownAction::Select(at));
             }
         }
-        if let Some(id) = menu_picked(actions, live_id!(deck_auto_menu)) {
+        if let Some(id) = menu_picked(actions, id!(deck_auto_menu)) {
             let at = (id.0 as usize).saturating_sub(1).min(AUTO_CHOICES.len() - 1);
             let auto = self.ui.drop_down(cx, ids!(milk_auto));
             auto.set_selected_item(cx, at);

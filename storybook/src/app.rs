@@ -227,7 +227,7 @@ script_mod! {
     }
 }
 
-const PANELS: &[LiveId] = &[live_id!(docs), live_id!(controls), live_id!(actions), live_id!(tokens)];
+const PANELS: &[LiveId] = &[id!(docs), id!(controls), id!(actions), id!(tokens)];
 
 /// How many steps the toolbar can give way by, cheapest loss first: the two
 /// commands at the end shrink to their marks, then the title goes, then the
@@ -1051,7 +1051,7 @@ mod tests {
     /// draw.
     fn keep_back(app: &App, band: f64) {
         let mut root = app.ui.borrow_mut::<View>().expect("the root is a View");
-        root.set_child_reserve(live_id!(body), (band > 0.0).then(|| Inset { right: band, ..Default::default() }));
+        root.set_child_reserve(id!(body), (band > 0.0).then(|| Inset { right: band, ..Default::default() }));
     }
 
     fn body_width(cx: &Cx, app: &App) -> f64 {

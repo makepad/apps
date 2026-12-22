@@ -996,7 +996,7 @@ impl DeckPage {
         if self.presenting.is_none() && has_focus(cx, ui.widget(cx, ids!(chat_split.ai_chat)).widget(cx, ids!(input)).area()) {
             return;
         }
-        if ui.menu_layer(cx, ids!(menus)).open_owner() == Some(live_id!(deck_file_menu)) || self.slide_menu_open(cx, ui)
+        if ui.menu_layer(cx, ids!(menus)).open_owner() == Some(id!(deck_file_menu)) || self.slide_menu_open(cx, ui)
             || ui.popover(cx, ids!(deck_file_prompt)).is_open() { return; }
         if let Event::KeyDown(key) = event {
             if key.key_code == KeyCode::KeyS && (key.modifiers.logo || key.modifiers.control) && !key.is_repeat { return self.save(cx, ui); }
@@ -1153,7 +1153,7 @@ impl DeckPage {
         self.sync_columns(cx, ui);
         ui.widget(cx, ids!(output_full)).set_visible(cx, true);
         if self.lib.store.is_none() {
-            self.lib.attach(cx, live_id!(deck_surface));
+            self.lib.attach(cx, id!(deck_surface));
             self.lib.set_lane(PageLane::Store(LibLane::Decks));
             self.lib_dirty = true;
         }
@@ -1988,8 +1988,8 @@ impl DeckPage {
         }
         self.panels_seen = Some(states);
         for (id, open) in [
-            live_id!(deck_toggle_library), live_id!(deck_toggle_sorter), live_id!(deck_toggle_view),
-            live_id!(deck_toggle_side), live_id!(deck_toggle_chat), live_id!(deck_toggle_code),
+            id!(deck_toggle_library), id!(deck_toggle_sorter), id!(deck_toggle_view),
+            id!(deck_toggle_side), id!(deck_toggle_chat), id!(deck_toggle_code),
         ].into_iter().zip(states) {
             if let Some(mut button) = ui.widget(cx, &[id]).borrow_mut::<Button>() {
                 button.set_open_with(cx, open, Animate::No);
@@ -2019,7 +2019,7 @@ impl DeckPage {
     /// The chat and the code editor fold away with their bars, and come back
     /// as they were.
     fn fold_docks(&mut self, cx: &mut Cx, ui: &WidgetRef, on: bool) {
-        let docks = [live_id!(chat_split), live_id!(deck_code_split)];
+        let docks = [id!(chat_split), id!(deck_code_split)];
         if on {
             self.saved_docks = docks.iter().map(|id| ui.splitter(cx, &[*id]).collapse()).collect();
             for id in docks {
@@ -2049,7 +2049,7 @@ impl DeckPage {
         script_apply_eval!(cx, next, {use mod.prelude.widgets.*; height: #(picture)});
         let mut scroll = ui.widget(cx, ids!(deck_notes_scroll));
         script_apply_eval!(cx, scroll, {use mod.prelude.widgets.*; height: #(notes_height)});
-        for (id, size) in [(live_id!(deck_notes), notes), (live_id!(deck_beats), time)] {
+        for (id, size) in [(id!(deck_notes), notes), (id!(deck_beats), time)] {
             let mut label = ui.widget(cx, &[id]);
             script_apply_eval!(cx, label, {use mod.prelude.widgets.*; draw_text +: {text_style +: {font_size: #(size)}}});
         }

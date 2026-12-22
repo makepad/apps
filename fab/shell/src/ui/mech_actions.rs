@@ -9,9 +9,9 @@ use crate::api::PaneId;
 use crate::ui::popover::{dropdown_clicked, menu_picked, open_menu, speed_in_menu, speed_label, speed_menu, speed_pick, MenuItem, MenuPlace, SpeedMenuKind};
 use makepad_widgets_core::*;
 
-const SPEED_MENU: LiveId = live_id!(fab_mech_speed);
-const CONTACT_MENU: LiveId = live_id!(fab_mech_contact);
-const CONTEXT_MENU: LiveId = live_id!(fab_mech_context);
+const SPEED_MENU: LiveId = id!(fab_mech_speed);
+const CONTACT_MENU: LiveId = id!(fab_mech_contact);
+const CONTEXT_MENU: LiveId = id!(fab_mech_context);
 
 script_mod! {
     use mod.prelude.fab.*
@@ -189,20 +189,20 @@ impl FabMechActions {
             cx.action(ShellAction::SelectOnly(hit.element));
         }
         let items = vec![
-            MenuItem::new(live_id!(mech_drop), "Drop"),
-            MenuItem::new(live_id!(mech_hang), "Hang"),
+            MenuItem::new(id!(mech_drop), "Drop"),
+            MenuItem::new(id!(mech_hang), "Hang"),
             if state.mech.targets_pinned {
-                MenuItem::new(live_id!(mech_unpin), "Unpin")
+                MenuItem::new(id!(mech_unpin), "Unpin")
             } else {
-                MenuItem::new(live_id!(mech_pin), "Pin")
+                MenuItem::new(id!(mech_pin), "Pin")
             },
-            MenuItem::new(live_id!(mech_throw), "Throw"),
-            MenuItem::new(live_id!(mech_reset), "Reset to start pose"),
+            MenuItem::new(id!(mech_throw), "Throw"),
+            MenuItem::new(id!(mech_reset), "Reset to start pose"),
             MenuItem::sep(),
             if state.mech.targets_frozen {
-                MenuItem::new(live_id!(mech_thaw), "Unfreeze")
+                MenuItem::new(id!(mech_thaw), "Unfreeze")
             } else {
-                MenuItem::new(live_id!(mech_freeze), "Freeze")
+                MenuItem::new(id!(mech_freeze), "Freeze")
             },
         ];
         open_menu(cx, CONTEXT_MENU, items, Rect { pos: at, size: dvec2(0.0, 0.0) }, MenuPlace::At);
@@ -211,14 +211,14 @@ impl FabMechActions {
 
 fn picked_op(id: LiveId) -> Option<MechOp> {
     Some(match id {
-        id if id == live_id!(mech_drop) => MechOp::Drop,
-        id if id == live_id!(mech_hang) => MechOp::Hang,
-        id if id == live_id!(mech_pin) => MechOp::Pin,
-        id if id == live_id!(mech_unpin) => MechOp::Unpin,
-        id if id == live_id!(mech_throw) => MechOp::Throw,
-        id if id == live_id!(mech_reset) => MechOp::Home,
-        id if id == live_id!(mech_freeze) => MechOp::Freeze(true),
-        id if id == live_id!(mech_thaw) => MechOp::Freeze(false),
+        id if id == id!(mech_drop) => MechOp::Drop,
+        id if id == id!(mech_hang) => MechOp::Hang,
+        id if id == id!(mech_pin) => MechOp::Pin,
+        id if id == id!(mech_unpin) => MechOp::Unpin,
+        id if id == id!(mech_throw) => MechOp::Throw,
+        id if id == id!(mech_reset) => MechOp::Home,
+        id if id == id!(mech_freeze) => MechOp::Freeze(true),
+        id if id == id!(mech_thaw) => MechOp::Freeze(false),
         _ => return None,
     })
 }
@@ -293,15 +293,15 @@ impl Widget for FabMechActions {
                 }
                 if let Some(anchor) = dropdown_clicked(actions, CONTACT_MENU) {
                     let items = vec![
-                        MenuItem::new(live_id!(contact_fast), "Contact geometry: Fast").radio(m.contact == MechContact::Fast),
-                        MenuItem::new(live_id!(contact_exact), "Contact geometry: Exact").radio(m.contact == MechContact::Exact),
+                        MenuItem::new(id!(contact_fast), "Contact geometry: Fast").radio(m.contact == MechContact::Fast),
+                        MenuItem::new(id!(contact_exact), "Contact geometry: Exact").radio(m.contact == MechContact::Exact),
                     ];
                     open_menu(cx, CONTACT_MENU, items, anchor, MenuPlace::Below);
                 }
                 if let Some(id) = menu_picked(actions, CONTACT_MENU) {
-                    if id == live_id!(contact_fast) {
+                    if id == id!(contact_fast) {
                         cx.action(MechAction::Contact(MechContact::Fast));
-                    } else if id == live_id!(contact_exact) {
+                    } else if id == id!(contact_exact) {
                         cx.action(MechAction::Contact(MechContact::Exact));
                     }
                 }

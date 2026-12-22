@@ -350,11 +350,11 @@ fn drag_end(inside_list: bool, mode: LibraryMode, can_load: bool) -> DragEnd {
 
 /// The track menu's rows by verb.
 const MENU_VERBS: [(LiveId, TrackVerb); 5] = [
-    (live_id!(track_load_a), TrackVerb::LoadA),
-    (live_id!(track_load_b), TrackVerb::LoadB),
-    (live_id!(track_enqueue), TrackVerb::Enqueue),
-    (live_id!(track_play_next), TrackVerb::PlayNext),
-    (live_id!(track_unqueue), TrackVerb::Unqueue),
+    (id!(track_load_a), TrackVerb::LoadA),
+    (id!(track_load_b), TrackVerb::LoadB),
+    (id!(track_enqueue), TrackVerb::Enqueue),
+    (id!(track_play_next), TrackVerb::PlayNext),
+    (id!(track_unqueue), TrackVerb::Unqueue),
 ];
 
 fn menu_id(verb: TrackVerb) -> LiveId {
@@ -363,10 +363,10 @@ fn menu_id(verb: TrackVerb) -> LiveId {
 
 /// The view pills and the list each shows.
 const VIEW_TABS: [(LiveId, LibraryMode); 4] = [
-    (live_id!(list_explorer), LibraryMode::Explorer),
-    (live_id!(list_queue), LibraryMode::Queue),
-    (live_id!(list_history), LibraryMode::History),
-    (live_id!(list_loops), LibraryMode::Loops),
+    (id!(list_explorer), LibraryMode::Explorer),
+    (id!(list_queue), LibraryMode::Queue),
+    (id!(list_history), LibraryMode::History),
+    (id!(list_loops), LibraryMode::Loops),
 ];
 
 /// A ⋯ menu row's id: `<name>_<index>` under the menu's own prefix.

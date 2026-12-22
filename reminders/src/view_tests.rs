@@ -57,9 +57,9 @@ fn finish_push(view: &mut RemindersView, cx: &mut Cx, id: LiveId) {
 
 fn open_twelve_in_compact_layout(view: &mut RemindersView, cx: &mut Cx) {
     view.apply_layout(cx, dvec2(402.0, 780.0));
-    finish_push(view, cx, live_id!(list_view));
+    finish_push(view, cx, id!(list_view));
     open_twelve(view, cx);
-    finish_push(view, cx, live_id!(detail_view));
+    finish_push(view, cx, id!(detail_view));
 }
 
 fn send_action_from(view: &mut RemindersView, cx: &mut Cx, uid: WidgetUid, action: impl WidgetActionTrait) {
@@ -220,15 +220,15 @@ fn home_new_and_wide_draft_reach_detail_after_both_stack_transitions() {
         }
         assert_eq!(view.visual_route, Route::List(view.nav.filter));
         assert!(view.queued_nav);
-        finish_push(&mut view, &mut cx, live_id!(list_view));
+        finish_push(&mut view, &mut cx, id!(list_view));
         assert_eq!(view.visual_route, Route::Detail);
-        finish_push(&mut view, &mut cx, live_id!(detail_view));
+        finish_push(&mut view, &mut cx, id!(detail_view));
         let nav = view.view.stack_navigation(&mut cx, ids!(compact.nav));
-        assert_eq!(nav.current_view(), Some(live_id!(detail_view)));
+        assert_eq!(nav.current_view(), Some(id!(detail_view)));
         assert!(!nav.is_transitioning());
         view.discard_draft(&mut cx);
-        assert_eq!(nav.destination_view(), Some(live_id!(list_view)));
-        let child = nav.view_by_id(&mut cx, live_id!(detail_view));
+        assert_eq!(nav.destination_view(), Some(id!(list_view)));
+        let child = nav.view_by_id(&mut cx, id!(detail_view));
         let actions = cx.capture_actions(|cx| {
             cx.widget_action(
                 child.widget_uid(),
@@ -236,7 +236,7 @@ fn home_new_and_wide_draft_reach_detail_after_both_stack_transitions() {
             )
         });
         view.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::empty());
-        assert_eq!(nav.current_view(), Some(live_id!(list_view)));
+        assert_eq!(nav.current_view(), Some(id!(list_view)));
         assert!(!nav.is_transitioning());
     }
 }
@@ -247,11 +247,11 @@ fn compact_back_on_the_detail_pops_to_the_list_rather_than_home() {
     let mut view = root.borrow_mut::<RemindersView>().unwrap();
     open_twelve_in_compact_layout(&mut view, &mut cx);
     let nav = view.view.stack_navigation(&cx, ids!(compact.nav));
-    let detail_uid = nav.view_by_id(&mut cx, live_id!(detail_view)).widget_uid();
+    let detail_uid = nav.view_by_id(&mut cx, id!(detail_view)).widget_uid();
     send_action_from(&mut view, &mut cx, detail_uid, StackNavigationAction::Pop);
     assert!(view.draft.is_none());
     assert_eq!(view.nav.current(), Route::List(Filter::Today));
-    assert_eq!(nav.destination_view(), Some(live_id!(list_view)));
+    assert_eq!(nav.destination_view(), Some(id!(list_view)));
 }
 
 #[test]
@@ -261,28 +261,28 @@ fn compact_interactive_pop_goes_back_once_when_committed_and_not_when_cancelled(
     open_twelve_in_compact_layout(&mut view, &mut cx);
     let nav = view.view.stack_navigation(&cx, ids!(compact.nav));
     let nav_uid = nav.widget_uid();
-    let detail_uid = nav.view_by_id(&mut cx, live_id!(detail_view)).widget_uid();
+    let detail_uid = nav.view_by_id(&mut cx, id!(detail_view)).widget_uid();
 
     send_action_from(&mut view, &mut cx, nav_uid, StackNavigationTransitionAction::InteractivePopStarted);
     send_action_from(&mut view, &mut cx, nav_uid, StackNavigationTransitionAction::InteractivePopCancelled);
     assert!(view.draft.is_some());
     assert_eq!(view.nav.current(), Route::Detail);
-    assert_eq!(nav.current_view(), Some(live_id!(detail_view)));
+    assert_eq!(nav.current_view(), Some(id!(detail_view)));
     assert!(!nav.is_transitioning());
 
     // Tests can't start a real gesture, so a timed pop to the list stands in for the stack's own.
     send_action_from(&mut view, &mut cx, nav_uid, StackNavigationTransitionAction::InteractivePopStarted);
-    nav.pop_to_view(&mut cx, live_id!(list_view));
+    nav.pop_to_view(&mut cx, id!(list_view));
     send_action_from(&mut view, &mut cx, nav_uid, StackNavigationTransitionAction::InteractivePopCommitted);
     assert!(view.draft.is_none());
     assert_eq!(view.nav.current(), Route::List(Filter::Today));
     send_action_from(&mut view, &mut cx, detail_uid, StackNavigationTransitionAction::HideEnd(nav_uid));
-    assert_eq!(nav.current_view(), Some(live_id!(list_view)));
+    assert_eq!(nav.current_view(), Some(id!(list_view)));
     assert!(!nav.is_transitioning(), "the detail must not be pushed back");
 
     // Escape closing the draft mid-swipe already went back, so the commit mustn't go home too.
     open_twelve(&mut view, &mut cx);
-    finish_push(&mut view, &mut cx, live_id!(detail_view));
+    finish_push(&mut view, &mut cx, id!(detail_view));
     send_action_from(&mut view, &mut cx, nav_uid, StackNavigationTransitionAction::InteractivePopStarted);
     let escape = KeyEvent { key_code: KeyCode::Escape, ..Default::default() };
     view.handle_event(&mut cx, &Event::KeyDown(escape), &mut Scope::empty());
@@ -614,7 +614,7 @@ fn geometry_sizes_completed_tiles_and_wrapped_rows_for_each_mode() {
         let row = portal
             .borrow_mut()
             .unwrap()
-            .item(&mut cx, 0, live_id!(Item));
+            .item(&mut cx, 0, id!(Item));
         let mut item = project(view.document.as_ref().unwrap(), Filter::Today, view.now).groups[0]
             .items[0]
             .clone();

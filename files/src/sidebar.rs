@@ -197,7 +197,7 @@ impl FilesView {
                 });
                 chip.label(cx, ids!(label)).set_text(cx, &display_name(path));
                 cx.start_dragging_with(vec![DragItem::FilePath {
-                    path: name.to_owned(), internal_id: Some(live_id!(files_bookmark)),
+                    path: name.to_owned(), internal_id: Some(id!(files_bookmark)),
                 }], chip, dvec2(14., 10.));
             } else if let Some(up) = row.finger_up(actions) {
                 self.bookmark_press = None;
@@ -335,8 +335,8 @@ impl FilesView {
         let mut reorder = false;
         let paths: Vec<_> = items.iter().filter_map(|item| {
             let DragItem::FilePath { path, internal_id } = item else { return None };
-            if *internal_id == Some(live_id!(files_bookmark)) { reorder = true; }
-            else if vfs::is_demo() != (*internal_id == Some(live_id!(files_demo))) { return None; }
+            if *internal_id == Some(id!(files_bookmark)) { reorder = true; }
+            else if vfs::is_demo() != (*internal_id == Some(id!(files_demo))) { return None; }
             let path = PathBuf::from(path);
             path.is_absolute().then_some(path)
         }).collect();

@@ -175,7 +175,7 @@ impl Widget for CalendarBodyDeck {
                 self.draw_old.draw_vars.set_texture(0, frame.texture());
                 self.draw_old
                     .draw_vars
-                    .set_uniform(cx, live_id!(opacity), &[*weight]);
+                    .set_uniform(cx, id!(opacity), &[*weight]);
                 self.draw_old.draw_abs(
                     cx,
                     rect(
@@ -211,7 +211,7 @@ impl Widget for CalendarBodyDeck {
                 self.draw_old.draw_vars.set_texture(0, frame.texture());
                 self.draw_old.draw_vars.set_uniform(
                     cx,
-                    live_id!(opacity),
+                    id!(opacity),
                     &[contribution / accumulated.max(0.00001)],
                 );
                 self.draw_old.draw_abs(cx, r);
@@ -353,12 +353,12 @@ impl CalendarOverlayHost {
     }
     pub fn id(&self) -> LiveId {
         match self.active {
-            OverlayKind::Detail => live_id!(detail_panel),
-            OverlayKind::Editor => live_id!(editor_panel),
-            OverlayKind::Search => live_id!(search_panel),
-            OverlayKind::Calendars => live_id!(calendars_panel),
-            OverlayKind::Confirmation => live_id!(confirmation),
-            OverlayKind::Agenda => live_id!(agenda_panel),
+            OverlayKind::Detail => id!(detail_panel),
+            OverlayKind::Editor => id!(editor_panel),
+            OverlayKind::Search => id!(search_panel),
+            OverlayKind::Calendars => id!(calendars_panel),
+            OverlayKind::Confirmation => id!(confirmation),
+            OverlayKind::Agenda => id!(agenda_panel),
             OverlayKind::None => LiveId(0),
         }
     }
@@ -442,7 +442,7 @@ impl Widget for CalendarOverlayHost {
         self.view
             .draw_bg
             .draw_vars
-            .set_uniform(cx, live_id!(opacity), &[self.amount as f32]);
+            .set_uniform(cx, id!(opacity), &[self.amount as f32]);
         self.view.draw_walk(cx, scope, walk)?;
         self.view.children = all;
         DrawStep::done()

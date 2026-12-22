@@ -1987,7 +1987,7 @@ fn stream_scroll_for(show: &Bind) -> Option<WidgetRef> {
     show.stream_scroll.clone().or_else(|| {
         (show.widget.borrow::<ValueText>().is_some()
             || show.widget.borrow::<ValueView>().is_some())
-        .then(|| show.widget.child(live_id!(text_scroll)))
+        .then(|| show.widget.child(id!(text_scroll)))
         .filter(|scroll| !scroll.is_empty())
     })
 }
@@ -2444,7 +2444,7 @@ fn wrap_declared_inputs(vm: &mut ScriptVm<'_>, root: &WidgetRef) -> Vec<WrappedI
     let Some(row_value) = row_value else {
         return Vec::new();
     };
-    let strip = root.child(live_id!(params));
+    let strip = root.child(id!(params));
     let into_strip = strip.borrow::<View>().is_some();
     let mut rows = Vec::new();
     for (index, id, child) in &candidates {
@@ -2455,7 +2455,7 @@ fn wrap_declared_inputs(vm: &mut ScriptVm<'_>, root: &WidgetRef) -> Vec<WrappedI
         if row.is_empty() {
             continue;
         }
-        if let Some(mut slot) = row.child(live_id!(value)).borrow_mut::<View>() {
+        if let Some(mut slot) = row.child(id!(value)).borrow_mut::<View>() {
             slot.children.push((*id, child.clone()));
         }
         row.label(vm.cx_mut(), ids!(name)).set_text(vm.cx_mut(), &name);
@@ -2495,9 +2495,9 @@ fn wrap_declared_inputs(vm: &mut ScriptVm<'_>, root: &WidgetRef) -> Vec<WrappedI
 /// and index it had, every row detached. The inverse of
 /// `wrap_declared_inputs`, with the same widgets.
 fn unwind_wrappers(face: &MountedFace) {
-    let strip = face.root.child(live_id!(params));
+    let strip = face.root.child(id!(params));
     for wrapped in &face.wrapped {
-        if let Some(mut slot) = wrapped.row.child(live_id!(value)).borrow_mut::<View>() {
+        if let Some(mut slot) = wrapped.row.child(id!(value)).borrow_mut::<View>() {
             slot.children.retain(|(_, child)| *child != wrapped.control);
         }
         if wrapped.into_strip {
@@ -2522,7 +2522,7 @@ fn unwind_wrappers(face: &MountedFace) {
 /// Wrap again after a re-apply: the same rows, brought to the fresh row
 /// prototype, around the same controls, in the same places.
 fn rewind_wrappers(vm: &mut ScriptVm<'_>, face: &mut MountedFace, rebase: &mut Rebase) {
-    let strip = face.root.child(live_id!(params));
+    let strip = face.root.child(id!(params));
     for wrapped in &mut face.wrapped {
         let source = wrapped.row.script_source();
         if let Some(fresh) = appearance::fresh_counterpart(vm, &rebase.index, source) {
@@ -2531,7 +2531,7 @@ fn rewind_wrappers(vm: &mut ScriptVm<'_>, face: &mut MountedFace, rebase: &mut R
         if let Some(name) = wrapped.id.as_string(|name| name.map(str::to_string)) {
             wrapped.row.label(vm.cx_mut(), ids!(name)).set_text(vm.cx_mut(), &name);
         }
-        if let Some(mut slot) = wrapped.row.child(live_id!(value)).borrow_mut::<View>() {
+        if let Some(mut slot) = wrapped.row.child(id!(value)).borrow_mut::<View>() {
             slot.children.push((wrapped.id, wrapped.control.clone()));
         }
         if wrapped.into_strip {
@@ -3014,7 +3014,7 @@ impl FaceHost {
     pub fn surface_run_clicked(&self, actions: &Actions) -> bool {
         self.flow_face
             .as_ref()
-            .map(|face| face.root.child(live_id!(run_button)))
+            .map(|face| face.root.child(id!(run_button)))
             .is_some_and(|button| !button.is_empty() && button.as_button().clicked(actions))
     }
 
@@ -3158,7 +3158,7 @@ impl FaceHost {
             collect_widgets(vm, &root, text_scroll_proto, None, &mut widgets);
             collect_flexible_roots(vm, &root, text_scroll_proto, &mut face.flexible_roots);
             if graph_node.as_ref().is_some_and(|node| node.kind == "ask") {
-                let button = root.child(live_id!(answer_button));
+                let button = root.child(id!(answer_button));
                 if button.borrow::<Button>().is_some() {
                     face.answer_button = Some(button);
                 }
@@ -4859,8 +4859,8 @@ Flow{llm function http ask output}
             .get("picture")
             .unwrap()
             .root
-            .child(live_id!(value))
-            .child(live_id!(empty));
+            .child(id!(value))
+            .child(id!(empty));
         let mut widgets = Vec::new();
         cx.with_script_vm_id(host.vm_id, |vm| {
             collect_widgets(vm, &empty, None, None, &mut widgets)
@@ -4954,9 +4954,9 @@ Flow{video}
             &graph,
             &catalog, &Closure::default(), None,
         );
-        let preview = host.faces["picture"].root.child(live_id!(value));
-        let empty = preview.child(live_id!(empty));
-        let image = preview.child(live_id!(image));
+        let preview = host.faces["picture"].root.child(id!(value));
+        let empty = preview.child(id!(empty));
+        let image = preview.child(id!(image));
         cx.with_vm(|vm| vm.capture_errors());
 
         preview
@@ -4968,7 +4968,7 @@ Flow{video}
         assert!(empty.walk(&mut cx).height.is_fill());
         assert!(image.walk(&mut cx).width.is_fill());
         assert!(image.walk(&mut cx).height.is_fill());
-        for id in [live_id!(video), live_id!(audio), live_id!(mesh), live_id!(splat)] {
+        for id in [id!(video), id!(audio), id!(mesh), id!(splat)] {
             assert!(preview.child(id).walk(&mut cx).height.is_fill());
         }
         assert!(matches!(
@@ -4995,7 +4995,7 @@ Flow{video}
             &graph,
             &catalog, &Closure::default(), None,
         );
-        let value = host.faces["output"].root.child(live_id!(value));
+        let value = host.faces["output"].root.child(id!(value));
         for (content_type, expected) in [
             ("image/png", MediaKind::Image),
             ("video/mp4", MediaKind::Video),
@@ -5033,10 +5033,10 @@ Flow{video}
         );
         assert!(host.error.is_none(), "{:?}", host.error);
         let root = &host.faces.get("value").unwrap().root;
-        for id in [live_id!(audio), live_id!(video), live_id!(mesh)] {
+        for id in [id!(audio), id!(video), id!(mesh)] {
             assert!(root.child(id).borrow::<ValueView>().is_some());
         }
-        assert!(root.child(live_id!(json)).borrow::<ValueText>().is_some());
+        assert!(root.child(id!(json)).borrow::<ValueText>().is_some());
         host.free(&mut cx);
     }
 
@@ -5147,9 +5147,9 @@ Flow{video}
         );
         assert!(host.error.is_none(), "{:?}", host.error);
         let root = host.faces.get("prompt").unwrap().root.clone();
-        let area = root.child(live_id!(value));
+        let area = root.child(id!(value));
         assert!(area.borrow::<TextInput>().is_some_and(|input| input.is_multiline()));
-        assert!(area.child(live_id!(name)).borrow::<Label>().is_none());
+        assert!(area.child(id!(name)).borrow::<Label>().is_none());
         host.free(&mut cx);
     }
 
@@ -5171,11 +5171,11 @@ Flow{video}
         );
         assert!(host.error.is_none(), "{:?}", host.error);
         let root = host.faces.get("add_style").unwrap().root.clone();
-        let row = root.child(live_id!(params)).child(live_id!(style));
+        let row = root.child(id!(params)).child(id!(style));
         assert_eq!(row.label(&cx, ids!(name)).text(), "style");
         assert!(row
-            .child(live_id!(value))
-            .child(live_id!(style))
+            .child(id!(value))
+            .child(id!(style))
             .borrow::<ComboBox>()
             .is_some());
         host.free(&mut cx);

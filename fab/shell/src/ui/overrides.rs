@@ -91,7 +91,7 @@ script_mod! {
     }
 }
 
-const VOLUME_MENU: LiveId = live_id!(fab_overrides_volume);
+const VOLUME_MENU: LiveId = id!(fab_overrides_volume);
 
 /// The add button's tip while a part is picked (none picked, it says to pick one).
 const ADD_VOLUME_TIP: &str = "A print settings volume with its own infill and wall loops: a box, sphere, cylinder or capsule on the picked part, or one that follows the picked feature";
@@ -370,7 +370,7 @@ impl ScriptHook for FabOverrideList {
         }
         if apply.is_reload() {
             for (id, w) in self.items.iter_mut() {
-                let template = if *id == live_id!(empty) { live_id!(Empty) } else { live_id!(Row) };
+                let template = if *id == id!(empty) { id!(Empty) } else { id!(Row) };
                 if let Some(t) = self.templates.get(&template) {
                     let v: ScriptValue = t.as_object().into();
                     w.script_apply(vm, apply, scope, v);
@@ -475,13 +475,13 @@ impl Widget for FabOverrideList {
         }).collect();
         cx.begin_turtle(walk, self.layout);
         if self.shown.is_empty() {
-            if let Some(w) = self.item(cx, live_id!(empty), live_id!(Empty)) {
+            if let Some(w) = self.item(cx, id!(empty), id!(Empty)) {
                 w.draw_all(cx, &mut Scope::empty());
             }
         }
         for k in 0..self.shown.len() {
             let (o, id, on) = self.shown[k].clone();
-            let Some(w) = self.item(cx, id, live_id!(Row)) else { continue };
+            let Some(w) = self.item(cx, id, id!(Row)) else { continue };
             let look = (o.what.clone(), o.whose.clone(), on);
             if self.applied.get(&id) != Some(&look) {
                 w.label(cx, ids!(what)).set_text(cx, &look.0);

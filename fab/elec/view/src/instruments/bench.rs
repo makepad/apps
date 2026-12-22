@@ -266,8 +266,8 @@ fn overlay_host<'a>(stack: &'a LaneStack, drag: Option<&'a TagDrag>, net: &str) 
 fn overlay_guest<'a>(stack: &'a LaneStack, drag: Option<&'a TagDrag>, net: &str) -> Option<&'a str> {
     drag.filter(|drag| drag.target.as_deref() == Some(net)).map(|drag| drag.net.as_str()).or_else(|| stack.guest_of(net))
 }
-const LANE_DRAG: LiveId = live_id!(elec_lane);
-const TRIGGER_DRAG: LiveId = live_id!(elec_trigger);
+const LANE_DRAG: LiveId = id!(elec_lane);
+const TRIGGER_DRAG: LiveId = id!(elec_trigger);
 struct TriggerDrag { net: String, original: f64, level: f64, grab: f64 }
 
 struct KeptDelay {

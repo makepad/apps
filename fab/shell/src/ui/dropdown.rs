@@ -165,7 +165,7 @@ script_mod! {
 pub struct FabDropdownButton {
     #[deref]
     view: View,
-    #[live(live_id!(editor_type))]
+    #[live(id!(editor_type))]
     tag: LiveId,
     /// The menu-owner id the host raises this button's menu under. The
     /// button mirrors the layer's `MenuOpened` / `MenuClosed` for it. Hosts

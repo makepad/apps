@@ -218,19 +218,19 @@ mod tests {
     fn the_flat_stage_overrides_its_layers_instead_of_adding_more() {
         let mut cx = shell();
         let page = build(&mut cx, "GlassPanelOverview");
-        let stage = page.widget(&cx, &[live_id!(flat)]);
+        let stage = page.widget(&cx, &[id!(flat)]);
         assert!(!stage.is_empty(), "the flat stage is named on the page");
         let view = stage.borrow::<View>().expect("a stage is a View");
         let layers: Vec<LiveId> = view.children.iter().map(|(id, _)| *id).collect();
         assert_eq!(
             layers,
-            vec![live_id!(ground), live_id!(scrim), live_id!(body)],
+            vec![id!(ground), id!(scrim), id!(body)],
             "three layers, in paint order, and the demo slot last"
         );
         let ground = view
             .children
             .iter()
-            .find(|(id, _)| *id == live_id!(ground))
+            .find(|(id, _)| *id == id!(ground))
             .map(|(_, w)| w.clone())
             .unwrap();
         assert!(

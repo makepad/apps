@@ -8,7 +8,7 @@ use makepad_widgets_core::*;
 use std::collections::{HashMap, HashSet};
 
 /// Internal drag item identifying an unplaced board part, encoded as `"<unit>:<comp>"`.
-pub const TRAY_PART: LiveId = live_id!(fab_elec_tray_part);
+pub const TRAY_PART: LiveId = id!(fab_elec_tray_part);
 
 /// Reads the unit and component ids from an internal unplaced-part tray drag.
 pub fn tray_drag_part(items: &[DragItem]) -> Option<(BoardId, CompId)> {

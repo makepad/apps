@@ -1278,7 +1278,7 @@ impl Widget for NotesTextSurface {
                     let amount = self.check_amount(paragraph.source_start, checked);
                     self.check
                         .draw_vars
-                        .set_dyn_instance(cx, live_id!(checked), &[amount]);
+                        .set_dyn_instance(cx, id!(checked), &[amount]);
                     self.check.draw_abs(
                         cx,
                         Rect {

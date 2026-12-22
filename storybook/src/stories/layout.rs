@@ -361,7 +361,7 @@ Three rules answer a changing width smoothly and a fourth answers it in a step. 
 
 ```rust
 root.adaptive_view(cx, ids!(adaptive)).set_variant_selector(|_cx, parent| {
-    if parent.x < 440.0 { live_id!(Mobile) } else { live_id!(Desktop) }
+    if parent.x < 440.0 { id!(Mobile) } else { id!(Desktop) }
 });
 ```
 
@@ -413,9 +413,9 @@ fn install_step_selector(cx: &mut Cx, root: &WidgetRef) {
     }
     widget.as_adaptive_view().set_variant_selector(|_cx, parent| {
         if parent.x < STEP_AT {
-            live_id!(Mobile)
+            id!(Mobile)
         } else {
-            live_id!(Desktop)
+            id!(Desktop)
         }
     });
     *installed = uid;

@@ -812,10 +812,10 @@ impl ClockView {
     fn select_mode(&mut self, cx: &mut Cx, mode: usize, animate: bool) {
         self.mode = mode.min(3);
         let (page, title) = match self.mode {
-            0 => (live_id!(clock_page), "Clock"),
-            1 => (live_id!(alarm_page), "Alarms"),
-            2 => (live_id!(stopwatch_page), "Stopwatch"),
-            _ => (live_id!(timer_page), "Timer"),
+            0 => (id!(clock_page), "Clock"),
+            1 => (id!(alarm_page), "Alarms"),
+            2 => (id!(stopwatch_page), "Stopwatch"),
+            _ => (id!(timer_page), "Timer"),
         };
         self.view.page_flip(cx, ids!(modes)).set_active_page(cx, page);
         self.view.label(cx, ids!(title)).set_text(cx, title);
@@ -1183,7 +1183,7 @@ impl ClockView {
 
     fn refresh_countdown(&mut self, cx: &mut Cx) {
         let active = self.countdown.active();
-        self.view.page_flip(cx, ids!(timer_page)).set_active_page(cx, if active { live_id!(running) } else { live_id!(setup) });
+        self.view.page_flip(cx, ids!(timer_page)).set_active_page(cx, if active { id!(running) } else { id!(setup) });
         self.draw_remaining(cx);
         let start = vec4(0.094, 0.482, 0.212, 1.0);
         let stop = vec4(0.773, 0.184, 0.208, 1.0);

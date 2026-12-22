@@ -415,8 +415,8 @@ impl ThemePanel {
 
     fn template_for(preview: Preview) -> LiveId {
         match preview {
-            Preview::Color(_) => live_id!(RowColor),
-            _ => live_id!(RowNum),
+            Preview::Color(_) => id!(RowColor),
+            _ => id!(RowNum),
         }
     }
 

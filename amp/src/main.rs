@@ -1358,10 +1358,10 @@ impl App {
         // Only a large window has a choice; smaller ones have one layout
         // each, picked by the window's size.
         if layout::active_class(cx) != layout::SizeClass::Large {
-            rows.push(MenuRow::new(live_id!(layout_hint), "Make the window larger to choose a layout").enabled(false));
+            rows.push(MenuRow::new(id!(layout_hint), "Make the window larger to choose a layout").enabled(false));
             rows.extend(self.size_rows());
             let anchor = self.controls_anchor(cx);
-            self.ui.menu_layer(cx, ids!(menus)).open(cx, live_id!(layout_menu), rows, anchor, MenuPlace::Below);
+            self.ui.menu_layer(cx, ids!(menus)).open(cx, id!(layout_menu), rows, anchor, MenuPlace::Below);
             return;
         }
         for entry in layout::layout_list().into_iter().filter(|e| e.class == layout::SizeClass::Large) {
@@ -1370,18 +1370,18 @@ impl App {
         rows.extend(self.size_rows());
         let (showcase, styles) = layout::showcase(cx);
         rows.push(MenuRow::separator());
-        rows.push(MenuRow::new(live_id!(showcase), "Showcase: cycle layouts").checked(showcase).key("⇧⌘L"));
-        rows.push(MenuRow::new(live_id!(showcase_styles), "Showcase: cycle styles too").checked(showcase && styles).key("⇧⌘Y"));
+        rows.push(MenuRow::new(id!(showcase), "Showcase: cycle layouts").checked(showcase).key("⇧⌘L"));
+        rows.push(MenuRow::new(id!(showcase_styles), "Showcase: cycle styles too").checked(showcase && styles).key("⇧⌘Y"));
         let anchor = self.controls_anchor(cx);
-        self.ui.menu_layer(cx, ids!(menus)).open(cx, live_id!(layout_menu), rows, anchor, MenuPlace::Below);
+        self.ui.menu_layer(cx, ids!(menus)).open(cx, id!(layout_menu), rows, anchor, MenuPlace::Below);
     }
 
     /// The window sizes the small layouts are made for, as menu rows: the
     /// mini player and the widget (they resize the window), and the way back.
     fn size_rows(&self) -> Vec<MenuRow> {
-        let mut rows = vec![MenuRow::separator(), MenuRow::new(live_id!(size_mini), "Mini player").key("⇧⌘M"), MenuRow::new(live_id!(size_widget), "Widget")];
+        let mut rows = vec![MenuRow::separator(), MenuRow::new(id!(size_mini), "Mini player").key("⇧⌘M"), MenuRow::new(id!(size_widget), "Widget")];
         if self.size_before_small.is_some() {
-            rows.push(MenuRow::new(live_id!(size_back), "Back to the full player").key("⇧⌘M"));
+            rows.push(MenuRow::new(id!(size_back), "Back to the full player").key("⇧⌘M"));
         }
         rows
     }
@@ -1451,7 +1451,7 @@ impl App {
         self.set_visible(cx, ids!(winbtns), own);
         // The rail's title only where there is room for it (it still fills
         // the rail, so the keys stay at the right).
-        self.set_label(cx, live_id!(rail_title), ids!(rail_title), if narrow { "" } else { "Makepad Amp" });
+        self.set_label(cx, id!(rail_title), ids!(rail_title), if narrow { "" } else { "Makepad Amp" });
         let _ = tiny;
         // The rail is the caption: it drags the window, its keys are clicks.
         if !self.rail_registered {
@@ -1476,7 +1476,7 @@ impl App {
                 MenuRow::new(LiveId::from_str(&format!("style:{}", entry.name)), &entry.title).radio(entry.name == current).swatch(fill, dot)
             })
             .collect();
-        let mut rows = vec![MenuRow::new(live_id!(controls_style), "Style").submenu(styles).key("⌘T")];
+        let mut rows = vec![MenuRow::new(id!(controls_style), "Style").submenu(styles).key("⌘T")];
         if layout::active_class(cx) == layout::SizeClass::Large {
             let chosen = layout::chosen(cx);
             let layouts: Vec<MenuRow> = layout::layout_list()
@@ -1484,7 +1484,7 @@ impl App {
                 .filter(|e| e.class == layout::SizeClass::Large)
                 .map(|e| MenuRow::new(LiveId::from_str(&format!("layout:{}", e.name)), &e.title).radio(e.name == chosen))
                 .collect();
-            rows.push(MenuRow::new(live_id!(controls_layout), "Layout").submenu(layouts).key("⌘L"));
+            rows.push(MenuRow::new(id!(controls_layout), "Layout").submenu(layouts).key("⌘L"));
         }
         rows.push(MenuRow::separator());
         if self.caption_narrow(cx) {
@@ -1492,13 +1492,13 @@ impl App {
                 rows.push(row);
             }
         }
-        rows.push(MenuRow::new(live_id!(controls_ai), "AI stylist").key("⌘I"));
-        rows.push(MenuRow::new(live_id!(controls_popout), "Party").key("⇧⌘P"));
+        rows.push(MenuRow::new(id!(controls_ai), "AI stylist").key("⌘I"));
+        rows.push(MenuRow::new(id!(controls_popout), "Party").key("⇧⌘P"));
         let torch = self.torch_on();
-        rows.push(MenuRow::new(live_id!(controls_torch), "Torch").checked(torch).key("⇧⌘L"));
-        rows.push(MenuRow::new(live_id!(controls_eq), "Equalizer").key("⌘E"));
+        rows.push(MenuRow::new(id!(controls_torch), "Torch").checked(torch).key("⇧⌘L"));
+        rows.push(MenuRow::new(id!(controls_eq), "Equalizer").key("⌘E"));
         rows.extend(self.size_rows());
-        self.ui.menu_layer(cx, ids!(menus)).open(cx, live_id!(controls_menu), rows, anchor, MenuPlace::Below);
+        self.ui.menu_layer(cx, ids!(menus)).open(cx, id!(controls_menu), rows, anchor, MenuPlace::Below);
     }
 
     fn controls_menu_actions(&mut self, cx: &mut Cx, actions: &Actions) {
@@ -1506,17 +1506,17 @@ impl App {
             let anchor = self.controls_anchor(cx);
             self.open_controls_menu(cx, anchor);
         }
-        let Some(id) = menu_picked(actions, live_id!(controls_menu)) else { return };
+        let Some(id) = menu_picked(actions, id!(controls_menu)) else { return };
         if self.connection_menu_pick(cx, id) {
             return;
         }
-        if id == live_id!(controls_ai) {
+        if id == id!(controls_ai) {
             crate::theme_manager::toggle_chat(cx, &self.ui);
-        } else if id == live_id!(controls_popout) {
+        } else if id == id!(controls_popout) {
             self.toggle_popout(cx);
-        } else if id == live_id!(controls_torch) {
+        } else if id == id!(controls_torch) {
             self.toggle_torch(cx);
-        } else if id == live_id!(controls_eq) {
+        } else if id == id!(controls_eq) {
             self.toggle_eq();
         } else if let Some(entry) = hw::style_list().into_iter().find(|e| LiveId::from_str(&format!("style:{}", e.name)) == id) {
             self.transition(cx, Change::Style(entry.name.clone()));
@@ -1856,7 +1856,7 @@ impl App {
         if !key.visible() || anchor.size.x <= 0.0 {
             anchor = Rect { pos: dvec2(24.0, 24.0), size: dvec2(160.0, 0.0) };
         }
-        self.ui.menu_layer(cx, ids!(menus)).open(cx, live_id!(style_menu), rows, anchor, MenuPlace::Below);
+        self.ui.menu_layer(cx, ids!(menus)).open(cx, id!(style_menu), rows, anchor, MenuPlace::Below);
     }
 
     fn apply_theme(&mut self, cx: &mut Cx) {
@@ -1866,15 +1866,15 @@ impl App {
         let _ = accent;
         // The presets list paints from the palette like the other lists.
         let theme = self.model.theme;
-        let mut grid = self.ui.widget(cx, &[live_id!(milk_browser), live_id!(grid)]);
+        let mut grid = self.ui.widget(cx, &[id!(milk_browser), id!(grid)]);
         widgets::style_grid(cx, &mut grid, &theme, theme.background);
         self.shown.clear();
         // The headings the layout prints, through the style's capitals.
         for (id, text) in [
-            (live_id!(brand), "Makepad"),
-            (live_id!(brand_sub), "Amp"),
+            (id!(brand), "Makepad"),
+            (id!(brand_sub), "Amp"),
         ] {
-            let text = if id == live_id!(brand) || id == live_id!(brand_sub) { text.to_uppercase() } else { text.to_string() };
+            let text = if id == id!(brand) || id == id!(brand_sub) { text.to_uppercase() } else { text.to_string() };
             self.set_label(cx, id, &[id], &text);
         }
         self.switch_colors = None;
@@ -1887,11 +1887,11 @@ impl App {
     fn update_chrome(&mut self, cx: &mut Cx) {
         self.update_ai_page(cx);
         let (title, _) = self.model.heading();
-        self.set_label(cx, live_id!(title), ids!(title), &title);
+        self.set_label(cx, id!(title), ids!(title), &title);
         // The list's name rides on its tab key, cut short.
         let short: String = if title.chars().count() > 22 { format!("{}…", title.chars().take(21).collect::<String>().trim_end()) } else { title.clone() };
         let tab = if short.is_empty() { "Tracks".to_string() } else { short };
-        self.set_label(cx, live_id!(tab_tracks), ids!(tab_tracks), &tab);
+        self.set_label(cx, id!(tab_tracks), ids!(tab_tracks), &tab);
 
         // The sidebar's one line: only when something is wrong or under way
         // (the music system away included), never counts.
@@ -1905,7 +1905,7 @@ impl App {
             self.model.away_note().unwrap_or_default()
         };
         self.set_visible(cx, ids!(status), !status.is_empty());
-        self.set_label(cx, live_id!(status), ids!(status), &status);
+        self.set_label(cx, id!(status), ids!(status), &status);
 
         let playback = &self.model.playback;
         let (now_title, now_artist, now_context) = match &playback.now {
@@ -1917,9 +1917,9 @@ impl App {
         let art_url = playback.art_url.clone();
         let playing = playback.is_playing();
         let radio_on = playback.now.as_ref().is_some_and(|now| now.context.contains("Radio"));
-        self.set_label(cx, live_id!(now_title), ids!(now_title), &now_title);
-        self.set_label(cx, live_id!(now_artist), ids!(now_artist), &now_artist);
-        self.set_label(cx, live_id!(now_context), ids!(now_context), &now_context);
+        self.set_label(cx, id!(now_title), ids!(now_title), &now_title);
+        self.set_label(cx, id!(now_artist), ids!(now_artist), &now_artist);
+        self.set_label(cx, id!(now_context), ids!(now_context), &now_context);
         // Cast to another device: where it plays, and the parts that need
         // the sound here say why they rest.
         let remote = self.model.remote_device().map(|d| d.name.clone());
@@ -1930,9 +1930,9 @@ impl App {
         self.set_visible(cx, ids!(eq_remote_row), remote.is_some());
         if let Some(name) = &remote {
             let on = format!("Playing on {name}");
-            self.set_label(cx, live_id!(now_cast_name), ids!(now_cast_name), &on);
-            self.set_label(cx, live_id!(remote_title), ids!(remote_title), &on);
-            self.set_label(cx, live_id!(eq_remote), ids!(eq_remote), &format!("{on} · the equalizer applies to playback on this Mac"));
+            self.set_label(cx, id!(now_cast_name), ids!(now_cast_name), &on);
+            self.set_label(cx, id!(remote_title), ids!(remote_title), &on);
+            self.set_label(cx, id!(eq_remote), ids!(eq_remote), &format!("{on} · the equalizer applies to playback on this Mac"));
         }
         let marquee = if now_artist.is_empty() { now_title.clone() } else { format!("{now_artist} – {now_title}") };
         let marquee = match &remote {
@@ -1940,12 +1940,12 @@ impl App {
             None => marquee,
         };
         self.ui.hw_marquee(cx, ids!(marquee)).set(cx, &marquee, playing, None);
-        self.set_label(cx, live_id!(play_pause), ids!(play_pause), if playing { ICON_PAUSE } else { ICON_PLAY });
-        self.set_label(cx, live_id!(previous), ids!(previous), ICON_PREVIOUS);
-        self.set_label(cx, live_id!(next), ids!(next), ICON_NEXT);
-        self.set_label(cx, live_id!(radio), ids!(radio), ICON_RADIO);
-        self.set_label(cx, live_id!(up_next_toggle), ids!(up_next_toggle), ICON_QUEUE);
-        self.set_label(cx, live_id!(volume_icon), ids!(volume_icon), ICON_VOLUME);
+        self.set_label(cx, id!(play_pause), ids!(play_pause), if playing { ICON_PAUSE } else { ICON_PLAY });
+        self.set_label(cx, id!(previous), ids!(previous), ICON_PREVIOUS);
+        self.set_label(cx, id!(next), ids!(next), ICON_NEXT);
+        self.set_label(cx, id!(radio), ids!(radio), ICON_RADIO);
+        self.set_label(cx, id!(up_next_toggle), ids!(up_next_toggle), ICON_QUEUE);
+        self.set_label(cx, id!(volume_icon), ids!(volume_icon), ICON_VOLUME);
         // The record stands in until there is art to show.
         self.set_visible(cx, ids!(art), !art_url.is_empty());
         let image = self.ui.image(cx, ids!(art));
@@ -1975,9 +1975,9 @@ impl App {
             self.style_title = (style.clone(), hw::label(&style).to_uppercase());
         }
         let title = self.style_title.1.clone();
-        self.set_label(cx, live_id!(style_next), ids!(style_next), &title);
-        self.set_label(cx, live_id!(shuffle), ids!(shuffle), ICON_SHUFFLE);
-        self.set_label(cx, live_id!(repeat), ids!(repeat), if self.model.repeat == Repeat::Track { "\u{f01e}1" } else { ICON_REPEAT });
+        self.set_label(cx, id!(style_next), ids!(style_next), &title);
+        self.set_label(cx, id!(shuffle), ids!(shuffle), ICON_SHUFFLE);
+        self.set_label(cx, id!(repeat), ids!(repeat), if self.model.repeat == Repeat::Track { "\u{f01e}1" } else { ICON_REPEAT });
 
         // A picked device stays shown until the device list reports it
         // active (or 8 s pass): the poll lags the transfer.
@@ -2040,8 +2040,8 @@ impl App {
         };
         let position_text = position.map(|p| duration(p as u64)).unwrap_or_else(|| if length > 0.0 { "–:––".into() } else { String::new() });
         let length_text = if length > 0.0 { duration(length as u64) } else { String::new() };
-        self.set_label(cx, live_id!(position), ids!(position), &position_text);
-        self.set_label(cx, live_id!(length), ids!(length), &length_text);
+        self.set_label(cx, id!(position), ids!(position), &position_text);
+        self.set_label(cx, id!(length), ids!(length), &length_text);
         let theme = self.model.theme;
         self.ui.music_bar(cx, ids!(progress)).set(cx, fraction, theme);
         let playing = self.model.playback.is_playing();
@@ -2100,7 +2100,7 @@ impl App {
         self.set_visible(cx, ids!(tracks_panel.header), self.model.page == Page::Folders);
         let theme = self.model.theme;
         let eq = self.model.eq;
-        self.set_label(cx, live_id!(eq_power), ids!(eq_power), if eq.on { "EQ ON" } else { "EQ OFF" });
+        self.set_label(cx, id!(eq_power), ids!(eq_power), if eq.on { "EQ ON" } else { "EQ OFF" });
         if self.power_color != Some(if eq.on { theme.accent } else { theme.muted }) {
             self.power_color = Some(if eq.on { theme.accent } else { theme.muted });
             self.ui.relief_view(cx, ids!(eq_led)).set_lit(cx, if eq.on { 1.0 } else { 0.0 });
@@ -2520,7 +2520,7 @@ impl App {
         let rows: Vec<MenuRow> = commands.iter().map(|(command, _)| MenuRow::new(LiveId::from_str(command.label()), command.label())).collect();
         self.menu_commands = commands;
         let anchor = Rect { pos: abs, size: dvec2(0.0, 0.0) };
-        self.ui.menu_layer(cx, ids!(menus)).open(cx, live_id!(row_menu), rows, anchor, MenuPlace::At);
+        self.ui.menu_layer(cx, ids!(menus)).open(cx, id!(row_menu), rows, anchor, MenuPlace::At);
     }
 
     /// Size and centre every key's legend on the key's face (its quad less
@@ -2582,9 +2582,9 @@ impl App {
         let key = self.ui.relief_view(cx, &[cap]);
         let Some((inset, mech, window, rect)) = key.borrow().map(|k| {
             let mut mech = [0.0f32; 4];
-            k.view.draw_bg.draw_vars.get_uniform(cx, live_id!(mech), &mut mech);
+            k.view.draw_bg.draw_vars.get_uniform(cx, id!(mech), &mut mech);
             let mut window = [0.0f32; 4];
-            k.view.draw_bg.draw_vars.get_uniform(cx, live_id!(window_ink), &mut window);
+            k.view.draw_bg.draw_vars.get_uniform(cx, id!(window_ink), &mut window);
             (k.inset, mech, window, k.view.area().rect_or_zero(cx))
         }) else {
             return false;
@@ -2646,10 +2646,10 @@ impl App {
     fn open_menu_with_filter(&mut self, cx: &mut Cx, commands: Vec<(RowCommand, Activate)>, abs: DVec2) {
         let mut rows: Vec<MenuRow> = commands.iter().map(|(command, _)| MenuRow::new(LiveId::from_str(command.label()), command.label())).collect();
         rows.push(MenuRow::separator());
-        rows.push(MenuRow::new(live_id!(filter_local), "Available Locally Only").checked(self.model.filter == Filter::Local).key("⌘U"));
+        rows.push(MenuRow::new(id!(filter_local), "Available Locally Only").checked(self.model.filter == Filter::Local).key("⌘U"));
         self.menu_commands = commands;
         let anchor = Rect { pos: abs, size: dvec2(0.0, 0.0) };
-        self.ui.menu_layer(cx, ids!(menus)).open(cx, live_id!(row_menu), rows, anchor, MenuPlace::At);
+        self.ui.menu_layer(cx, ids!(menus)).open(cx, id!(row_menu), rows, anchor, MenuPlace::At);
     }
 
     fn toggle_filter(&mut self) {
@@ -2842,54 +2842,54 @@ const SILENCE_NOTE: &str = "Amp hears only silence from Spotify: press SPOTIFY i
 
 /// Keys with an LED at the face's top-left (their word legends keep clear).
 const LED_KEYS: [LiveId; 8] = [
-    live_id!(map_cap),
-    live_id!(eq_page_cap),
-    live_id!(milk_list_cap),
-    live_id!(eq_power_key),
-    live_id!(eq_auto_cap),
-    live_id!(tog_eq_cap),
-    live_id!(tog_pl_cap),
-    live_id!(tog_vis_cap),
+    id!(map_cap),
+    id!(eq_page_cap),
+    id!(milk_list_cap),
+    id!(eq_power_key),
+    id!(eq_auto_cap),
+    id!(tog_eq_cap),
+    id!(tog_pl_cap),
+    id!(tog_vis_cap),
 ];
 
 /// Labels a style's `caps` shows in capitals: titles and headings.
 const CAPS: [LiveId; 4] = [
-    live_id!(title),
-    live_id!(now_title),
-    live_id!(brand),
-    live_id!(brand_sub),
+    id!(title),
+    id!(now_title),
+    id!(brand),
+    id!(brand_sub),
 ];
 
 /// The keys whose legends follow their face: (cap, button, legend is a
 /// word, transport key).
 const LEGENDS: [(LiveId, LiveId, bool, bool); 27] = [
-    (live_id!(shuffle_cap), live_id!(shuffle), false, true),
-    (live_id!(previous_cap), live_id!(previous), false, true),
-    (live_id!(play_cap), live_id!(play_pause), false, true),
-    (live_id!(next_cap), live_id!(next), false, true),
-    (live_id!(repeat_cap), live_id!(repeat), false, true),
-    (live_id!(radio_cap), live_id!(radio), false, true),
-    (live_id!(milk_prev_cap), live_id!(milk_prev), false, false),
-    (live_id!(milk_random_cap), live_id!(milk_random), false, false),
-    (live_id!(milk_next_cap), live_id!(milk_next), false, false),
-    (live_id!(milk_full_cap), live_id!(milk_full), false, false),
-    (live_id!(milk_fav_cap), live_id!(milk_fav), false, false),
-    (live_id!(milk_lock_cap), live_id!(milk_lock), false, false),
-    (live_id!(milk_list_cap), live_id!(milk_list), true, false),
-    (live_id!(up_next_cap), live_id!(up_next_toggle), false, false),
-        (live_id!(tog_eq_cap), live_id!(tog_eq), true, false),
-    (live_id!(tog_pl_cap), live_id!(tog_pl), true, false),
-    (live_id!(tog_vis_cap), live_id!(tog_vis), true, false),
-    (live_id!(eq_page_cap), live_id!(eq_page_key), true, false),
-    (live_id!(map_cap), live_id!(map_key), true, false),
-    (live_id!(eq_power_key), live_id!(eq_power), true, false),
-    (live_id!(eq_flat_cap), live_id!(eq_flat), true, false),
-    (live_id!(eq_auto_cap), live_id!(eq_auto), true, false),
-    (live_id!(eq_save_cap), live_id!(eq_save), true, false),
-    (live_id!(eq_close_cap), live_id!(eq_close), false, false),
-    (live_id!(add_folder_cap), live_id!(add_folder), true, false),
-    (live_id!(drawer_close_cap), live_id!(milk_drawer_close), false, false),
-    (live_id!(drawer_close_cap), live_id!(milk_drawer_close), false, false),
+    (id!(shuffle_cap), id!(shuffle), false, true),
+    (id!(previous_cap), id!(previous), false, true),
+    (id!(play_cap), id!(play_pause), false, true),
+    (id!(next_cap), id!(next), false, true),
+    (id!(repeat_cap), id!(repeat), false, true),
+    (id!(radio_cap), id!(radio), false, true),
+    (id!(milk_prev_cap), id!(milk_prev), false, false),
+    (id!(milk_random_cap), id!(milk_random), false, false),
+    (id!(milk_next_cap), id!(milk_next), false, false),
+    (id!(milk_full_cap), id!(milk_full), false, false),
+    (id!(milk_fav_cap), id!(milk_fav), false, false),
+    (id!(milk_lock_cap), id!(milk_lock), false, false),
+    (id!(milk_list_cap), id!(milk_list), true, false),
+    (id!(up_next_cap), id!(up_next_toggle), false, false),
+        (id!(tog_eq_cap), id!(tog_eq), true, false),
+    (id!(tog_pl_cap), id!(tog_pl), true, false),
+    (id!(tog_vis_cap), id!(tog_vis), true, false),
+    (id!(eq_page_cap), id!(eq_page_key), true, false),
+    (id!(map_cap), id!(map_key), true, false),
+    (id!(eq_power_key), id!(eq_power), true, false),
+    (id!(eq_flat_cap), id!(eq_flat), true, false),
+    (id!(eq_auto_cap), id!(eq_auto), true, false),
+    (id!(eq_save_cap), id!(eq_save), true, false),
+    (id!(eq_close_cap), id!(eq_close), false, false),
+    (id!(add_folder_cap), id!(add_folder), true, false),
+    (id!(drawer_close_cap), id!(milk_drawer_close), false, false),
+    (id!(drawer_close_cap), id!(milk_drawer_close), false, false),
 ];
 
 /// A rect that is empty for an area that drew nothing (a hidden widget),
@@ -2925,7 +2925,7 @@ fn size_from_args() -> Option<Vec2d> {
 
 /// The commands of the Up Next panel's row menu.
 fn up_next_commands() -> [(&'static str, LiveId); 4] {
-    [("Play", live_id!(up_play)), ("Play Next", live_id!(up_first)), ("Remove", live_id!(up_remove)), ("Clear Up Next", live_id!(up_clear))]
+    [("Play", id!(up_play)), ("Play Next", id!(up_first)), ("Remove", id!(up_remove)), ("Clear Up Next", id!(up_clear))]
 }
 
 impl MatchEvent for App {
@@ -3008,10 +3008,10 @@ impl MatchEvent for App {
             let commands = self.model.playlist_commands(at);
             self.open_menu(cx, commands, abs);
         }
-        if menu_picked(actions, live_id!(row_menu)) == Some(live_id!(filter_local)) {
+        if menu_picked(actions, id!(row_menu)) == Some(id!(filter_local)) {
             self.toggle_filter();
         }
-        if let Some(picked) = menu_picked(actions, live_id!(row_menu)) {
+        if let Some(picked) = menu_picked(actions, id!(row_menu)) {
             let commands = std::mem::take(&mut self.menu_commands);
             if let Some((_, chosen)) = commands.into_iter().find(|(command, _)| LiveId::from_str(command.label()) == picked) {
                 self.model.run(chosen);
@@ -3029,17 +3029,17 @@ impl MatchEvent for App {
             Some(UpNextAction::Menu(at, abs)) => {
                 self.up_next_menu = Some(at);
                 let rows = up_next_commands().iter().map(|(label, id)| MenuRow::new(*id, label)).collect();
-                self.ui.menu_layer(cx, ids!(menus)).open(cx, live_id!(up_menu), rows, Rect { pos: abs, size: dvec2(0.0, 0.0) }, MenuPlace::At);
+                self.ui.menu_layer(cx, ids!(menus)).open(cx, id!(up_menu), rows, Rect { pos: abs, size: dvec2(0.0, 0.0) }, MenuPlace::At);
             }
             Some(UpNextAction::None) | None => {}
         }
-        if let Some(picked) = menu_picked(actions, live_id!(up_menu)) {
+        if let Some(picked) = menu_picked(actions, id!(up_menu)) {
             if let Some(at) = self.up_next_menu.take() {
                 match picked {
-                    id if id == live_id!(up_play) => self.model.jump(at),
-                    id if id == live_id!(up_first) => self.model.edit_queue(|queue| queue.move_to(at, 0)),
-                    id if id == live_id!(up_remove) => self.model.edit_queue(|queue| drop(queue.remove(at))),
-                    id if id == live_id!(up_clear) => self.model.edit_queue(|queue| queue.clear()),
+                    id if id == id!(up_play) => self.model.jump(at),
+                    id if id == id!(up_first) => self.model.edit_queue(|queue| queue.move_to(at, 0)),
+                    id if id == id!(up_remove) => self.model.edit_queue(|queue| drop(queue.remove(at))),
+                    id if id == id!(up_clear) => self.model.edit_queue(|queue| queue.clear()),
                     _ => {}
                 }
             }
@@ -3154,22 +3154,22 @@ impl MatchEvent for App {
             window.close(cx);
         }
         self.panels_actions(cx, actions);
-        if let Some(id) = menu_picked(actions, live_id!(layout_menu)).or_else(|| menu_picked(actions, live_id!(controls_menu))) {
-            if id == live_id!(size_mini) {
+        if let Some(id) = menu_picked(actions, id!(layout_menu)).or_else(|| menu_picked(actions, id!(controls_menu))) {
+            if id == id!(size_mini) {
                 self.go_to_layout_size(cx, "mini");
-            } else if id == live_id!(size_widget) {
+            } else if id == id!(size_widget) {
                 self.go_to_layout_size(cx, "widget");
-            } else if id == live_id!(size_back) {
+            } else if id == id!(size_back) {
                 self.toggle_mini_player(cx);
             }
         }
         if self.ui.hw_clock(cx, ids!(clock)).double_clicked(actions) && layout::active_class(cx) == layout::SizeClass::Small {
             self.go_to_layout_size(cx, "widget");
         }
-        if let Some(id) = menu_picked(actions, live_id!(layout_menu)) {
-            if id == live_id!(showcase) {
+        if let Some(id) = menu_picked(actions, id!(layout_menu)) {
+            if id == id!(showcase) {
                 self.toggle_showcase(cx, false);
-            } else if id == live_id!(showcase_styles) {
+            } else if id == id!(showcase_styles) {
                 self.toggle_showcase(cx, true);
             } else if let Some(entry) = layout::layout_list().into_iter().find(|e| LiveId::from_str(&e.name) == id) {
                 self.switch_layout(cx, &entry.name, true);
@@ -3178,7 +3178,7 @@ impl MatchEvent for App {
         if self.ui.button(cx, ids!(layout_next)).clicked(actions) {
             self.open_layout_picker(cx);
         }
-        if let Some(id) = menu_picked(actions, live_id!(style_menu)) {
+        if let Some(id) = menu_picked(actions, id!(style_menu)) {
             if let Some(entry) = hw::style_list().into_iter().find(|entry| LiveId::from_str(&entry.name) == id) {
                 self.transition(cx, Change::Style(entry.name.clone()));
             }
@@ -3426,12 +3426,12 @@ impl AppMain for App {
         }
         if let Event::MacosMenuCommand(item) = event {
             match *item {
-                id if id == live_id!(music_style) => self.open_style_picker(cx),
-                id if id == live_id!(music_layout) => self.open_layout_picker(cx),
-                id if id == live_id!(music_ai) => crate::theme_manager::toggle_chat(cx, &self.ui),
-                id if id == live_id!(music_popout) => self.toggle_popout(cx),
-                id if id == live_id!(music_torch) => self.toggle_torch(cx),
-                id if id == live_id!(music_eq) => self.show_page(cx, if self.model.eq.open { "tracks" } else { "eq" }),
+                id if id == id!(music_style) => self.open_style_picker(cx),
+                id if id == id!(music_layout) => self.open_layout_picker(cx),
+                id if id == id!(music_ai) => crate::theme_manager::toggle_chat(cx, &self.ui),
+                id if id == id!(music_popout) => self.toggle_popout(cx),
+                id if id == id!(music_torch) => self.toggle_torch(cx),
+                id if id == id!(music_eq) => self.show_page(cx, if self.model.eq.open { "tracks" } else { "eq" }),
                 _ => {}
             }
         }

@@ -501,7 +501,7 @@ const CHANNEL_KEYS: [(&[LiveId], &[LiveId]); 4] = [
 ];
 fn highlight_button(cx: &mut Cx, panel: &WidgetRef, id: &[LiveId], active: bool) {
     if let Some(mut button) = panel.widget(cx, id).borrow_mut::<Button>() {
-        if button.draw_bg.draw_vars.set_dyn_instance(cx, live_id!(active), &[if active { 1.0 } else { 0.0 }]) {
+        if button.draw_bg.draw_vars.set_dyn_instance(cx, id!(active), &[if active { 1.0 } else { 0.0 }]) {
             button.redraw(cx);
         }
     }
@@ -522,8 +522,8 @@ fn show_input_switch(cx: &mut Cx, panel: &WidgetRef, id: &[LiveId], state: Optio
     panel.button(cx, id).set_enabled(cx, state.is_some());
     if let Some(mut button) = widget.borrow_mut::<Button>() {
         let vars = &mut button.draw_bg.draw_vars;
-        let known = vars.set_dyn_instance(cx, live_id!(known), &[if state.is_some() { 1.0 } else { 0.0 }]);
-        let active = vars.set_dyn_instance(cx, live_id!(active), &[if state == Some(true) { 1.0 } else { 0.0 }]);
+        let known = vars.set_dyn_instance(cx, id!(known), &[if state.is_some() { 1.0 } else { 0.0 }]);
+        let active = vars.set_dyn_instance(cx, id!(active), &[if state == Some(true) { 1.0 } else { 0.0 }]);
         if known || active { button.redraw(cx); }
     };
 }
@@ -546,7 +546,7 @@ impl InputSwitchRequest {
 fn show_input_tab(cx: &mut Cx, panel: &WidgetRef, tab: &[LiveId], tile: &[LiveId], selected: bool) {
     highlight_button(cx, panel, tab, selected);
     if let Some(mut view) = panel.widget(cx, tile).borrow_mut::<View>() {
-        if view.draw_bg.draw_vars.set_dyn_instance(cx, live_id!(selected), &[f32::from(selected)]) {
+        if view.draw_bg.draw_vars.set_dyn_instance(cx, id!(selected), &[f32::from(selected)]) {
             view.redraw(cx);
         }
     }

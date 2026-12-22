@@ -49,36 +49,36 @@ script_mod! {
 fn menu_rows() -> Vec<MenuRow> {
     vec![
         MenuRow::section("File"),
-        MenuRow::new(live_id!(new_file), "New").key("Ctrl+N"),
-        MenuRow::new(live_id!(open_file), "Open…").key("Ctrl+O"),
-        MenuRow::new(live_id!(recent), "Open recent").submenu(vec![
-            MenuRow::new(live_id!(recent_a), "notes.txt"),
-            MenuRow::new(live_id!(recent_b), "budget.csv"),
-            MenuRow::new(live_id!(recent_c), "shader.frag"),
+        MenuRow::new(id!(new_file), "New").key("Ctrl+N"),
+        MenuRow::new(id!(open_file), "Open…").key("Ctrl+O"),
+        MenuRow::new(id!(recent), "Open recent").submenu(vec![
+            MenuRow::new(id!(recent_a), "notes.txt"),
+            MenuRow::new(id!(recent_b), "budget.csv"),
+            MenuRow::new(id!(recent_c), "shader.frag"),
         ]),
         MenuRow::separator(),
-        MenuRow::new(live_id!(save), "Save").key("Ctrl+S"),
-        MenuRow::new(live_id!(save_as), "Save as…").enabled(false),
+        MenuRow::new(id!(save), "Save").key("Ctrl+S"),
+        MenuRow::new(id!(save_as), "Save as…").enabled(false),
         MenuRow::separator(),
-        MenuRow::new(live_id!(wrap), "Wrap lines").checked(true),
-        MenuRow::new(live_id!(minimap), "Show minimap").checked(false),
+        MenuRow::new(id!(wrap), "Wrap lines").checked(true),
+        MenuRow::new(id!(minimap), "Show minimap").checked(false),
         MenuRow::separator(),
-        MenuRow::new(live_id!(delete_file), "Delete").danger(true),
+        MenuRow::new(id!(delete_file), "Delete").danger(true),
     ]
 }
 
 fn edit_rows() -> Vec<MenuRow> {
     vec![
-        MenuRow::new(live_id!(undo), "Undo").key("Ctrl+Z"),
-        MenuRow::new(live_id!(redo), "Redo").key("Ctrl+Shift+Z").enabled(false),
+        MenuRow::new(id!(undo), "Undo").key("Ctrl+Z"),
+        MenuRow::new(id!(redo), "Redo").key("Ctrl+Shift+Z").enabled(false),
         MenuRow::separator(),
-        MenuRow::new(live_id!(cut), "Cut").key("Ctrl+X"),
-        MenuRow::new(live_id!(copy), "Copy").key("Ctrl+C"),
-        MenuRow::new(live_id!(paste), "Paste").key("Ctrl+V"),
+        MenuRow::new(id!(cut), "Cut").key("Ctrl+X"),
+        MenuRow::new(id!(copy), "Copy").key("Ctrl+C"),
+        MenuRow::new(id!(paste), "Paste").key("Ctrl+V"),
         MenuRow::separator(),
         MenuRow::section("Line endings"),
-        MenuRow::new(live_id!(lf), "LF").radio(true),
-        MenuRow::new(live_id!(crlf), "CRLF").radio(false),
+        MenuRow::new(id!(lf), "LF").radio(true),
+        MenuRow::new(id!(crlf), "CRLF").radio(false),
     ]
 }
 
@@ -88,19 +88,19 @@ fn menu_actions_handler(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
     let file = root.button(cx, ids!(file_menu));
     if file.clicked(actions) {
         let anchor = file.area().rect(cx);
-        layer.open(cx, live_id!(file_menu), menu_rows(), anchor, MenuPlace::Below);
+        layer.open(cx, id!(file_menu), menu_rows(), anchor, MenuPlace::Below);
     }
     let edit = root.button(cx, ids!(edit_menu));
     if edit.clicked(actions) {
         let anchor = edit.area().rect(cx);
-        layer.open(cx, live_id!(edit_menu), edit_rows(), anchor, MenuPlace::Below);
+        layer.open(cx, id!(edit_menu), edit_rows(), anchor, MenuPlace::Below);
     }
     // A secondary press in the panel opens the same rows at the pointer.
     let context = root.view(cx, ids!(context));
     if let Some(fe) = context.finger_down(actions) {
         if !fe.is_primary_hit() {
             let at = Rect { pos: fe.abs, size: dvec2(0.0, 0.0) };
-            layer.open(cx, live_id!(context), menu_rows(), at, MenuPlace::At);
+            layer.open(cx, id!(context), menu_rows(), at, MenuPlace::At);
         }
     }
 

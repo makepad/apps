@@ -2258,7 +2258,7 @@ impl MailboxView {
         self.view.label(cx, ids!(account_status)).set_text(cx, &self.account_summary());
         if let Some(mut dot) = self.view.view(cx, ids!(connection)).borrow_mut() {
             let color = if self.needs_reauth || self.syncing { [0.98, 0.66, 0.16, 1.0] } else { [0.19, 0.73, 0.46, 1.0] };
-            dot.draw_bg.set_dyn_instance(cx, live_id!(color), &color);
+            dot.draw_bg.set_dyn_instance(cx, id!(color), &color);
         }
         self.refresh_settings(cx);
         self.update_actions(cx);
@@ -2527,8 +2527,8 @@ impl MailboxView {
                     ColorSchemeMode::Original => ([255; 4], [0, 0, 0, 0x24], "Auto Dark"),
                 };
                 let channel = |v: u8| f32::from(v) / 255.0;
-                paper.draw_bg.set_dyn_instance(cx, live_id!(color), &surface.map(channel));
-                paper.draw_bg.set_dyn_instance(cx, live_id!(border_color), &border.map(channel));
+                paper.draw_bg.set_dyn_instance(cx, id!(color), &surface.map(channel));
+                paper.draw_bg.set_dyn_instance(cx, id!(border_color), &border.map(channel));
                 toggle.set_text(cx, action);
             }
         }
@@ -3591,13 +3591,13 @@ impl MailboxView {
             // kept on this computer. Trash and Spam show only under their
             // own names, as at Gmail.
             for (key, name, filter, template) in [
-                ("inbox", if self.accounts.accounts.len() > 1 { "All Inboxes" } else { "Inbox" }, "kind:inbox", live_id!(Inbox)),
-                ("starred", "Starred", "is:starred", live_id!(Starred)),
-                ("sent", "Sent", "kind:sent", live_id!(Sent)),
-                (LOCAL_DRAFTS_KEY, "Drafts", "", live_id!(Drafts)),
-                ("archive", "Archive", "-kind:inbox -kind:trash -kind:spam -kind:sent -kind:draft", live_id!(Archive)),
-                ("spam", "Spam", "kind:spam", live_id!(Spam)),
-                ("trash", "Trash", "kind:trash", live_id!(Trash)),
+                ("inbox", if self.accounts.accounts.len() > 1 { "All Inboxes" } else { "Inbox" }, "kind:inbox", id!(Inbox)),
+                ("starred", "Starred", "is:starred", id!(Starred)),
+                ("sent", "Sent", "kind:sent", id!(Sent)),
+                (LOCAL_DRAFTS_KEY, "Drafts", "", id!(Drafts)),
+                ("archive", "Archive", "-kind:inbox -kind:trash -kind:spam -kind:sent -kind:draft", id!(Archive)),
+                ("spam", "Spam", "kind:spam", id!(Spam)),
+                ("trash", "Trash", "kind:trash", id!(Trash)),
             ] {
                 let count = match key {
                     LOCAL_DRAFTS_KEY => self.draft_rows.len(),
@@ -3612,25 +3612,25 @@ impl MailboxView {
                 if multi && !self.collapsed.contains(key) {
                     for account in &self.accounts.accounts {
                         let key = format!("account:{}", account.email);
-                        let mut row = FolderItem::smart(&key, &account.email, &format!("kind:inbox {key}"), live_id!(Folder), 0);
+                        let mut row = FolderItem::smart(&key, &account.email, &format!("kind:inbox {key}"), id!(Folder), 0);
                         row.depth = 1;
                         rows.push(row);
                     }
                 }
             }
-            rows.push(FolderItem::smart("unread", "Unread", "is:unread -kind:trash -kind:spam", live_id!(Unread), 0));
-            rows.push(FolderItem::smart("attachments", "Attachments", "has:attachment", live_id!(Attachment), 0));
-            rows.push(FolderItem::smart("all", "All Mail", "-kind:trash -kind:spam", live_id!(AllMail), 0));
+            rows.push(FolderItem::smart("unread", "Unread", "is:unread -kind:trash -kind:spam", id!(Unread), 0));
+            rows.push(FolderItem::smart("attachments", "Attachments", "has:attachment", id!(Attachment), 0));
+            rows.push(FolderItem::smart("all", "All Mail", "-kind:trash -kind:spam", id!(AllMail), 0));
         } else {
-            rows.push(FolderItem::smart("", "All Mail", "", live_id!(Inbox), self.all_mail_total.unwrap_or(self.page.indexed)));
+            rows.push(FolderItem::smart("", "All Mail", "", id!(Inbox), self.all_mail_total.unwrap_or(self.page.indexed)));
             for (key, name, filter, template) in [
-                ("inbox", "All Inboxes", "kind:inbox", live_id!(Inbox)),
-                ("sent", "All Sent", "kind:sent", live_id!(Sent)),
-                ("draft", "All Drafts", "kind:draft", live_id!(Drafts)),
+                ("inbox", "All Inboxes", "kind:inbox", id!(Inbox)),
+                ("sent", "All Sent", "kind:sent", id!(Sent)),
+                ("draft", "All Drafts", "kind:draft", id!(Drafts)),
             ] {
                 rows.push(FolderItem::smart(key, name, filter, template, kind_count(key)));
             }
-            rows.push(FolderItem::smart("attachments", "Attachments", "has:attachment", live_id!(Attachment), 0));
+            rows.push(FolderItem::smart("attachments", "Attachments", "has:attachment", id!(Attachment), 0));
         }
         let parents: BTreeSet<&[String]> =
             self.mailbox_catalog.iter().filter(|m| m.path.len() > 1).map(|m| &m.path[..m.path.len() - 1]).collect();
@@ -3649,13 +3649,13 @@ impl MailboxView {
             let name = path.last().cloned().unwrap_or_default();
             let expandable = parents.contains(path.as_slice());
             let template = match mailbox_kind(&name) {
-                _ if gmail => live_id!(Folder),
-                Some("inbox") => live_id!(Inbox),
-                Some("sent") => live_id!(Sent),
-                Some("draft") => live_id!(Drafts),
-                Some("archive") => live_id!(Archive),
-                Some("trash") | Some("spam") => live_id!(Trash),
-                _ => live_id!(Folder),
+                _ if gmail => id!(Folder),
+                Some("inbox") => id!(Inbox),
+                Some("sent") => id!(Sent),
+                Some("draft") => id!(Drafts),
+                Some("archive") => id!(Archive),
+                Some("trash") | Some("spam") => id!(Trash),
+                _ => id!(Folder),
             };
             rows.push(FolderItem {
                 filter: format!("folder:{}", quote_query(&key)),
@@ -3674,17 +3674,17 @@ impl MailboxView {
         }
         // The AI virtual mailboxes, where an account's scanner is open.
         if self.smart.worker.is_some() {
-            rows.push(FolderItem { template: live_id!(SheetHeading), ..FolderItem::heading(SMART_HEADING) });
+            rows.push(FolderItem { template: id!(SheetHeading), ..FolderItem::heading(SMART_HEADING) });
             for mailbox in &self.smart.mailboxes {
-                rows.push(FolderItem::smart(&key_of(&mailbox.config.id), &mailbox.config.name, "", live_id!(Sheet), mailbox.progress.extracted_rows as usize));
+                rows.push(FolderItem::smart(&key_of(&mailbox.config.id), &mailbox.config.name, "", id!(Sheet), mailbox.progress.extracted_rows as usize));
             }
             if self.smart.mailboxes.is_empty() {
-                rows.push(FolderItem::smart(SMART_NEW_KEY, "New AI Mailbox…", "", live_id!(SheetNew), 0));
+                rows.push(FolderItem::smart(SMART_NEW_KEY, "New AI Mailbox…", "", id!(SheetNew), 0));
             }
         }
         if self.bookkeeping {
             rows.push(FolderItem::heading("TOOLS"));
-            rows.push(FolderItem::smart("tool:books", "Bookkeeping & VAT", "", live_id!(Folder), 0));
+            rows.push(FolderItem::smart("tool:books", "Bookkeeping & VAT", "", id!(Folder), 0));
         }
         self.folder_rows = rows;
     }
@@ -3805,7 +3805,7 @@ impl MailboxView {
                 continue;
             };
             if row.heading {
-                if row.template == live_id!(SheetHeading) && item.button(cx, ids!(smart_new)).clicked(actions) {
+                if row.template == id!(SheetHeading) && item.button(cx, ids!(smart_new)).clicked(actions) {
                     self.open_form(cx, None);
                     break;
                 }
@@ -4944,7 +4944,7 @@ impl Widget for MailboxView {
                         let Some(rule) = self.smart.rules.get(index) else {
                             continue;
                         };
-                        let item = list.item(cx, index, live_id!(SkipRule));
+                        let item = list.item(cx, index, id!(SkipRule));
                         let (pattern, detail, samples) = rule_lines(rule);
                         let toggle = item.check_box(cx, ids!(rule_toggle));
                         if toggle.active(cx) != (rule.state == RuleState::Enabled) {
@@ -4971,11 +4971,11 @@ impl Widget for MailboxView {
                         let item = list.item(cx, index, row.template);
                         // A narrow sidebar keeps the heading and its button apart.
                         let (roomy, wide) = (self.columns.0 >= 190.0, self.columns.0 >= 216.0);
-                        let name = if row.template == live_id!(SheetHeading) {
+                        let name = if row.template == id!(SheetHeading) {
                             if wide { "AI MAILBOXES" } else { "AI MAIL" }
                         } else { row.name.as_str() };
                         item.label(cx, ids!(name)).set_text(cx, name);
-                        if row.template == live_id!(SheetHeading) {
+                        if row.template == id!(SheetHeading) {
                             item.button(cx, ids!(smart_new)).set_text(cx, if roomy { "+ New" } else { "+" });
                         }
                         if !row.heading {
@@ -5013,7 +5013,7 @@ impl Widget for MailboxView {
                         let Some(row) = self.draft_shown.get(index).and_then(|row| self.draft_rows.get(*row)) else {
                             continue;
                         };
-                        let item = list.item(cx, index, live_id!(Draft));
+                        let item = list.item(cx, index, id!(Draft));
                         style_row(cx, &item, self.preferences.text_scale, true);
                         let (no_recipient, no_subject) = (row.to_raw.trim().is_empty(), row.subject_display == "(No subject)");
                         item.label(cx, ids!(recipient)).set_text(cx, &row.recipient_display);
@@ -5043,9 +5043,9 @@ impl Widget for MailboxView {
                     };
                     // Apple Mail's rows carry no read state: one weight.
                     let template = match (gmail, message.unread) {
-                        (false, _) => live_id!(Message),
-                        (true, true) => live_id!(MessageUnread),
-                        (true, false) => live_id!(MessageRead),
+                        (false, _) => id!(Message),
+                        (true, true) => id!(MessageUnread),
+                        (true, false) => id!(MessageRead),
                     };
                     let item = list.item(cx, index, template);
                     style_row(cx, &item, self.preferences.text_scale, false);
@@ -5084,7 +5084,7 @@ impl Widget for MailboxView {
 fn tint_dot(cx: &mut Cx, item: &WidgetRef, path: &[LiveId], index: usize) {
     if let Some(mut dot) = item.view(cx, path).borrow_mut() {
         let c = account_color(index);
-        dot.draw_bg.set_dyn_instance(cx, live_id!(color), &[c.x, c.y, c.z, c.w]);
+        dot.draw_bg.set_dyn_instance(cx, id!(color), &[c.x, c.y, c.z, c.w]);
     }
 }
 
@@ -5120,7 +5120,7 @@ struct FolderItem {
 }
 impl FolderItem {
     fn heading(name: &str) -> Self {
-        Self { heading: true, ..Self::smart(name, name, "", live_id!(Heading), 0) }
+        Self { heading: true, ..Self::smart(name, name, "", id!(Heading), 0) }
     }
     fn smart(key: &str, name: &str, filter: &str, template: LiveId, count: usize) -> Self {
         Self { key: key.into(), name: name.into(), filter: filter.into(), template, count, depth: 0, expandable: false, heading: false }
@@ -5923,7 +5923,7 @@ mod tests {
         view.set_settings(&mut cx, true);
         let card_top = |view: &mut MailboxView, cx: &mut Cx| {
             draw_at(cx, view, DESKTOP);
-            let card = view.view.flat_list(cx, ids!(account_cards)).item(cx, LiveId::from_str("user@gmail.com"), live_id!(Account)).unwrap();
+            let card = view.view.flat_list(cx, ids!(account_cards)).item(cx, LiveId::from_str("user@gmail.com"), id!(Account)).unwrap();
             card.area().rect(cx).pos.y
         };
         let idle = card_top(&mut view, &mut cx);
@@ -6154,7 +6154,7 @@ mod tests {
         draw(&mut cx, &mut view);
 
         view.set_settings(&mut cx, true);
-        let card = view.view.flat_list(&cx, ids!(account_cards)).item(&mut cx, LiveId::from_str(&view.account_email()), live_id!(Account)).unwrap();
+        let card = view.view.flat_list(&cx, ids!(account_cards)).item(&mut cx, LiveId::from_str(&view.account_email()), id!(Account)).unwrap();
         let sign_out = card.button(&cx, ids!(sign_out));
         assert!(!sign_out.is_empty());
         let actions = cx.capture_actions(|cx| cx.widget_action(sign_out.widget_uid(), ButtonAction::Clicked(KeyModifiers::default())));
@@ -6305,7 +6305,7 @@ mod tests {
             let paper = paper.borrow().unwrap();
             paper.show_bg.then(|| {
                 let mut color = [0.0; 4];
-                paper.draw_bg.get_instance(cx, live_id!(color), &mut color);
+                paper.draw_bg.get_instance(cx, id!(color), &mut color);
                 color.map(|v| (v * 255.0).round() as u8)
             })
         };
@@ -7452,7 +7452,7 @@ mod tests {
         // A template fills in its name, question, instructions, columns and rules default.
         type_into(&mut view, &mut cx, ids!(smart_date_input), "all of 2023");
         for (index, id) in [(2, QueryTemplateId::TravelAndBookings), (4, QueryTemplateId::Custom)] {
-            click(&mut view, &mut cx, &[template_choices()[index][0], live_id!(pick)]);
+            click(&mut view, &mut cx, &[template_choices()[index][0], id!(pick)]);
             let chosen = id.template();
             assert!(face(&mut view, &mut cx, template_choices()[index]) && !face(&mut view, &mut cx, ids!(smart_tpl0)));
             assert_eq!(field(&mut view, &mut cx, ids!(smart_name)), format!("2023 {}", chosen.default_name));

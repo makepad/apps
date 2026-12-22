@@ -243,10 +243,10 @@ impl FabViewPie {
             let pill = self.view.widget(cx, path);
             if let Some(mut view) = pill.borrow_mut::<View>() {
                 view.walk.abs_pos = Some(at);
-                view.draw_bg.set_dyn_instance(cx, live_id!(hot), &[lit]);
+                view.draw_bg.set_dyn_instance(cx, id!(hot), &[lit]);
             }
             if let Some(mut label) = pill.label(cx, ids!(label)).borrow_mut() {
-                label.draw_text.set_dyn_instance(cx, live_id!(hot), &[lit]);
+                label.draw_text.set_dyn_instance(cx, id!(hot), &[lit]);
             }
         }
     }

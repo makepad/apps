@@ -1256,7 +1256,7 @@ impl App {
             .image(cx, ids!(live_image))
             .set_uniform(
                 cx,
-                live_id!(mirror),
+                id!(mirror),
                 &[if mirrored { 1.0 } else { 0.0 }],
             );
         let widget = self.ui.widget(cx, ids!(body_preview));
@@ -1319,7 +1319,7 @@ impl App {
         let bbox = mirror_normalized_bbox(bbox, self.mirrored);
         self.ui
             .image(cx, ids!(live_image))
-            .set_uniform(cx, live_id!(bbox), &bbox);
+            .set_uniform(cx, id!(bbox), &bbox);
         self.ui.widget(cx, ids!(live_image)).redraw(cx);
     }
 

@@ -260,8 +260,8 @@ impl Widget for StoryEaseScope {
 // ---------------------------------------------------------------------------
 
 const ME: TargetId = TargetId(0);
-const PARITY: PropKey = prop(live_id!(parity));
-const PRECISE: PropKey = prop(live_id!(precise));
+const PARITY: PropKey = prop(id!(parity));
+const PRECISE: PropKey = prop(id!(precise));
 
 /// The runtime (parity) solver of four points: what `Ease::Bezier` runs.
 fn parity(p: [f64; 4]) -> Easing {

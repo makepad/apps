@@ -1587,7 +1587,7 @@ impl Widget for Finance {
                         continue;
                     }
                     let account = accounts[index];
-                    let item = list.item(cx, index, live_id!(Account));
+                    let item = list.item(cx, index, id!(Account));
                     let balance = self.ledger.balance(account.id);
                     item.label(cx, ids!(acc_name)).set_text(cx, &account.name);
                     item.label(cx, ids!(acc_kind)).set_text(

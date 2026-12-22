@@ -1667,11 +1667,11 @@ impl Picture {
     /// them too). A shader without them ignores them.
     pub fn set_uniforms(&self, cx: &Cx, draw_vars: &mut DrawVars) {
         let v = |c: Vec4f| [c.x, c.y, c.z, c.w];
-        draw_vars.set_uniform(cx, live_id!(picture_low), &v(self.low));
-        draw_vars.set_uniform(cx, live_id!(picture_mid), &v(self.mid));
-        draw_vars.set_uniform(cx, live_id!(picture_high), &v(self.high));
-        draw_vars.set_uniform(cx, live_id!(picture_peak), &v(self.peak));
-        draw_vars.set_uniform(cx, live_id!(picture_ink), &v(self.ink));
+        draw_vars.set_uniform(cx, id!(picture_low), &v(self.low));
+        draw_vars.set_uniform(cx, id!(picture_mid), &v(self.mid));
+        draw_vars.set_uniform(cx, id!(picture_high), &v(self.high));
+        draw_vars.set_uniform(cx, id!(picture_peak), &v(self.peak));
+        draw_vars.set_uniform(cx, id!(picture_ink), &v(self.ink));
     }
 }
 
@@ -2032,7 +2032,7 @@ impl Widget for HwKnob {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         let value = self.dragging.unwrap_or(self.value) as f32;
         if let Some(mut face) = self.view.relief_view(cx, ids!(face)).borrow_mut() {
-            face.view.draw_bg.set_uniform(cx, live_id!(value), &[value]);
+            face.view.draw_bg.set_uniform(cx, id!(value), &[value]);
             face.lit = value as f64;
         }
         self.view.draw_walk(cx, scope, walk)
@@ -2180,7 +2180,7 @@ impl Widget for HwMeter {
         }
         let id = if bars { ids!(bar_face) } else { ids!(face) };
         if let Some(mut face) = self.view.relief_view(cx, id).borrow_mut() {
-            face.view.draw_bg.set_uniform(cx, live_id!(level), &[level[0], level[1], self.peak, self.needle]);
+            face.view.draw_bg.set_uniform(cx, id!(level), &[level[0], level[1], self.peak, self.needle]);
             face.lit = ((level[0] + level[1]) * 0.5) as f64;
         }
         let step = self.view.draw_walk(cx, scope, walk);

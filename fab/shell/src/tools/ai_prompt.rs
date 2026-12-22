@@ -404,7 +404,7 @@ impl FabAiPromptFloat {
     pub(crate) fn set_pie_hover(&mut self, cx: &mut Cx, hot: bool) {
         if self.pie_hot != hot {
             self.pie_hot = hot;
-            self.card.draw_bg.set_dyn_instance(cx, live_id!(hot), &[if hot { 1.0 } else { 0.0 }]);
+            self.card.draw_bg.set_dyn_instance(cx, id!(hot), &[if hot { 1.0 } else { 0.0 }]);
             self.card.redraw(cx);
         }
     }
@@ -646,7 +646,7 @@ impl Widget for FabAiPromptFloat {
         label_ref.set_visible(cx, label_alpha > 0.01);
         if label_alpha > 0.01 {
             if let Some(mut label) = label_ref.borrow_mut() {
-                label.draw_text.set_dyn_instance(cx, live_id!(fade_alpha), &[label_alpha]);
+                label.draw_text.set_dyn_instance(cx, id!(fade_alpha), &[label_alpha]);
             }
         }
 

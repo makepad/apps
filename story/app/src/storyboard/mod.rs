@@ -165,46 +165,46 @@ pub fn register(vm: &mut ScriptVm) {
 
 /// The inspector's fields: `(widget, board field, label)`.
 const FIELDS: &[(LiveId, &str, &str)] = &[
-    (live_id!(board_f_title), "title", "TITLE"),
-    (live_id!(board_f_text), "text", "TEXT"),
-    (live_id!(board_f_intent), "intent", "INTENT · THE ONE IDEA"),
-    (live_id!(board_f_mood), "mood", "MOOD"),
-    (live_id!(board_f_look), "look", "LOOK · WHAT IS ON SCREEN"),
-    (live_id!(board_f_kit), "kit", "STYLE KIT"),
-    (live_id!(board_f_music), "music", "MUSIC"),
-    (live_id!(board_f_media), "media", "MEDIA IT NEEDS"),
-    (live_id!(board_f_stack), "stack", "LAYER STACK"),
-    (live_id!(board_f_label), "label", "LABEL"),
-    (live_id!(board_f_note), "note", "WHY IT IS HERE"),
-    (live_id!(board_f_url), "url", "LINK"),
-    (live_id!(board_f_prompt), "prompt", "GENERATE · PROMPT"),
-    (live_id!(board_f_negative), "negative", "GENERATE · AVOID"),
-    (live_id!(board_f_flow), "flow", "GENERATE · FLOW PRESET"),
-    (live_id!(board_f_seed), "seed", "GENERATE · SEED"),
-    (live_id!(board_f_from), "from", "GENERATE FROM (A PICTURE REFERENCE)"),
-    (live_id!(board_f_brief), "b_brief", "BRIEF"),
-    (live_id!(board_f_style), "b_style", "STYLE"),
-    (live_id!(board_f_duration), "b_duration", "LENGTH · SECONDS"),
-    (live_id!(board_f_bpm), "b_bpm", "TEMPO · BPM"),
-    (live_id!(board_f_layout), "b_layout", "FRAME LAYOUT · shorts OR EMPTY"),
-    (live_id!(board_f_skill), "skill", "SKILL · THE CHAPTER'S NAME"),
-    (live_id!(board_f_hero), "hero", "HERO ELEMENT"),
-    (live_id!(board_f_out), "out", "TRANSITION OUT"),
-    (live_id!(board_f_idea), "idea", "IDEA"),
-    (live_id!(board_f_palette), "palette", "PALETTE · #rrggbb …"),
-    (live_id!(board_f_body), "body", "PAGE"),
-    (live_id!(board_f_refs), "refs", "REFERENCES · ITEM IDS"),
-    (live_id!(board_f_bars), "bars", "SHOT · BARS"),
-    (live_id!(board_f_camera), "camera", "SHOT · CAMERA"),
-    (live_id!(board_f_why), "why", "SHOT · WHY"),
-    (live_id!(board_f_lyric), "lyric", "SHOT · LYRIC"),
-    (live_id!(board_f_band), "band", "FRAME BAND"),
-    (live_id!(board_f_pun), "pun", "PUN · THE JOKE THE LINE MAKES"),
-    (live_id!(board_f_set), "set", "SET · THE SCENE THAT MAKES IT"),
-    (live_id!(board_f_voice), "voice", "TYPE VOICE"),
-    (live_id!(board_f_device), "device", "DEVICE · WHAT THE TYPE DOES"),
-    (live_id!(board_f_name), "name", "RUNNING DEVICE"),
-    (live_id!(board_f_value), "value", "VALUE HERE"),
+    (id!(board_f_title), "title", "TITLE"),
+    (id!(board_f_text), "text", "TEXT"),
+    (id!(board_f_intent), "intent", "INTENT · THE ONE IDEA"),
+    (id!(board_f_mood), "mood", "MOOD"),
+    (id!(board_f_look), "look", "LOOK · WHAT IS ON SCREEN"),
+    (id!(board_f_kit), "kit", "STYLE KIT"),
+    (id!(board_f_music), "music", "MUSIC"),
+    (id!(board_f_media), "media", "MEDIA IT NEEDS"),
+    (id!(board_f_stack), "stack", "LAYER STACK"),
+    (id!(board_f_label), "label", "LABEL"),
+    (id!(board_f_note), "note", "WHY IT IS HERE"),
+    (id!(board_f_url), "url", "LINK"),
+    (id!(board_f_prompt), "prompt", "GENERATE · PROMPT"),
+    (id!(board_f_negative), "negative", "GENERATE · AVOID"),
+    (id!(board_f_flow), "flow", "GENERATE · FLOW PRESET"),
+    (id!(board_f_seed), "seed", "GENERATE · SEED"),
+    (id!(board_f_from), "from", "GENERATE FROM (A PICTURE REFERENCE)"),
+    (id!(board_f_brief), "b_brief", "BRIEF"),
+    (id!(board_f_style), "b_style", "STYLE"),
+    (id!(board_f_duration), "b_duration", "LENGTH · SECONDS"),
+    (id!(board_f_bpm), "b_bpm", "TEMPO · BPM"),
+    (id!(board_f_layout), "b_layout", "FRAME LAYOUT · shorts OR EMPTY"),
+    (id!(board_f_skill), "skill", "SKILL · THE CHAPTER'S NAME"),
+    (id!(board_f_hero), "hero", "HERO ELEMENT"),
+    (id!(board_f_out), "out", "TRANSITION OUT"),
+    (id!(board_f_idea), "idea", "IDEA"),
+    (id!(board_f_palette), "palette", "PALETTE · #rrggbb …"),
+    (id!(board_f_body), "body", "PAGE"),
+    (id!(board_f_refs), "refs", "REFERENCES · ITEM IDS"),
+    (id!(board_f_bars), "bars", "SHOT · BARS"),
+    (id!(board_f_camera), "camera", "SHOT · CAMERA"),
+    (id!(board_f_why), "why", "SHOT · WHY"),
+    (id!(board_f_lyric), "lyric", "SHOT · LYRIC"),
+    (id!(board_f_band), "band", "FRAME BAND"),
+    (id!(board_f_pun), "pun", "PUN · THE JOKE THE LINE MAKES"),
+    (id!(board_f_set), "set", "SET · THE SCENE THAT MAKES IT"),
+    (id!(board_f_voice), "voice", "TYPE VOICE"),
+    (id!(board_f_device), "device", "DEVICE · WHAT THE TYPE DOES"),
+    (id!(board_f_name), "name", "RUNNING DEVICE"),
+    (id!(board_f_value), "value", "VALUE HERE"),
 ];
 
 /// A picture being imported onto the board: where it goes.
@@ -830,9 +830,9 @@ fn inspect(desk: &mut Desk, cx: &mut Cx, ui: &WidgetRef, board: &Storyboard, sta
                 ("kit", None) => "STYLE KIT",
                 _ => label,
             };
-            ui.widget(cx, &[*id, live_id!(label)]).set_text(cx, label);
+            ui.widget(cx, &[*id, id!(label)]).set_text(cx, label);
             let value = values.iter().find(|(key, _)| key == field).map(|(_, value)| value.clone()).unwrap_or_default();
-            ui.widget(cx, &[*id, live_id!(input)]).set_text(cx, &value);
+            ui.widget(cx, &[*id, id!(input)]).set_text(cx, &value);
         }
     }
     let (kind, span) = match &item {
@@ -953,7 +953,7 @@ fn handle(desk: &mut Desk, page: &mut VideoCut, cx: &mut Cx, ui: &WidgetRef, act
         });
     }
     // The bar.
-    let bar: Vec<LiveId> = [live_id!(board_add_scene), live_id!(board_add_note), live_id!(board_paste), live_id!(board_snap), live_id!(board_zoom_out), live_id!(board_zoom_in), live_id!(board_fit), live_id!(board_duplicate), live_id!(board_delete), live_id!(board_choose)]
+    let bar: Vec<LiveId> = [id!(board_add_scene), id!(board_add_note), id!(board_paste), id!(board_snap), id!(board_zoom_out), id!(board_zoom_in), id!(board_fit), id!(board_duplicate), id!(board_delete), id!(board_choose)]
         .into_iter().filter(|id| ui.button(cx, &[*id]).clicked(actions)).collect();
     let clicked = |id: &[LiveId]| bar.contains(&id[0]);
     if clicked(ids!(board_add_scene)) {
@@ -969,7 +969,7 @@ fn handle(desk: &mut Desk, page: &mut VideoCut, cx: &mut Cx, ui: &WidgetRef, act
         desk.snap_off = !desk.snap_off;
         desk.repaint = true;
     }
-    for (id, factor) in [(live_id!(board_zoom_out), 0.8), (live_id!(board_zoom_in), 1.25)] {
+    for (id, factor) in [(id!(board_zoom_out), 0.8), (id!(board_zoom_in), 1.25)] {
         if clicked(&[id]) {
             if let Some(mut canvas) = canvas_ref.borrow_mut::<StoryboardCanvas>() {
                 canvas.zoom(cx, factor);
@@ -1003,7 +1003,7 @@ fn handle(desk: &mut Desk, page: &mut VideoCut, cx: &mut Cx, ui: &WidgetRef, act
     }
     // The inspector's fields: written on Enter or when they lose focus.
     for (id, field, _) in FIELDS {
-        let input = ui.text_input(cx, &[*id, live_id!(input)]);
+        let input = ui.text_input(cx, &[*id, id!(input)]);
         let committed = input.returned(actions).map(|(text, _)| text).or_else(|| input.key_focus_lost(actions).then(|| input.text()));
         if let Some(text) = committed {
             result = result.and(set_field(desk, page, field, text.trim_end_matches('\n').to_string()));

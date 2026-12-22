@@ -372,21 +372,21 @@ impl StyleManager {
         let Some(row) = self.row(name).cloned() else { return };
         self.menu_row = Some(name.to_string());
         let mut rows = vec![
-            MenuRow::new(live_id!(m_use), "Use"),
-            MenuRow::new(live_id!(m_tweak), if row.builtin { "Tweak a copy…" } else { "Tweak…" }),
-            MenuRow::new(live_id!(m_copy), "Duplicate"),
-            MenuRow::new(live_id!(m_rename), "Rename…").enabled(!row.builtin),
-            MenuRow::new(live_id!(m_hide), if row.hidden { "Show in picker" } else { "Hide from picker" }),
+            MenuRow::new(id!(m_use), "Use"),
+            MenuRow::new(id!(m_tweak), if row.builtin { "Tweak a copy…" } else { "Tweak…" }),
+            MenuRow::new(id!(m_copy), "Duplicate"),
+            MenuRow::new(id!(m_rename), "Rename…").enabled(!row.builtin),
+            MenuRow::new(id!(m_hide), if row.hidden { "Show in picker" } else { "Hide from picker" }),
         ];
         if row.from.is_some() {
-            rows.push(MenuRow::new(live_id!(m_reset), "Reset to original"));
+            rows.push(MenuRow::new(id!(m_reset), "Reset to original"));
         }
         rows.push(MenuRow::separator());
-        rows.push(MenuRow::new(live_id!(m_up), "Move up"));
-        rows.push(MenuRow::new(live_id!(m_down), "Move down"));
+        rows.push(MenuRow::new(id!(m_up), "Move up"));
+        rows.push(MenuRow::new(id!(m_down), "Move down"));
         rows.push(MenuRow::separator());
-        rows.push(MenuRow::new(live_id!(m_delete), "Delete").enabled(!row.builtin).danger(true));
-        self.view.menu_layer(cx, ids!(sm_menu)).open(cx, live_id!(style_row_menu), rows, Rect { pos: at, size: dvec2(0.0, 0.0) }, MenuPlace::At);
+        rows.push(MenuRow::new(id!(m_delete), "Delete").enabled(!row.builtin).danger(true));
+        self.view.menu_layer(cx, ids!(sm_menu)).open(cx, id!(style_row_menu), rows, Rect { pos: at, size: dvec2(0.0, 0.0) }, MenuPlace::At);
     }
 
     fn tweak_value(&mut self, cx: &mut Cx, field: usize, value: &str) {
@@ -447,7 +447,7 @@ impl Widget for StyleManager {
                 list.set_item_range(cx, 0, self.rows.len());
                 while let Some(index) = list.next_visible_item(cx) {
                     let Some(info) = self.rows.get(index).cloned() else { continue };
-                    let row = list.item(cx, index, live_id!(Row));
+                    let row = list.item(cx, index, id!(Row));
                     let (fill, _dot) = hw::swatch(&info.name);
                     let mut chip = row.widget(cx, ids!(chip));
                     script_apply_eval!(cx, chip, {draw_bg +: {color: #(fill)}});
@@ -476,7 +476,7 @@ impl Widget for StyleManager {
                 list.set_item_range(cx, 0, TWEAK_FIELDS.len());
                 while let Some(index) = list.next_visible_item(cx) {
                     let Some((target, label)) = TWEAK_FIELDS.get(index) else { continue };
-                    let row = list.item(cx, index, live_id!(Field));
+                    let row = list.item(cx, index, id!(Field));
                     row.label(cx, ids!(flabel)).set_text(cx, label);
                     let value = style_store::value_of(&source, target).unwrap_or_default();
                     let input = row.text_input(cx, ids!(fvalue));
@@ -538,18 +538,18 @@ impl WidgetMatchEvent for StyleManager {
             }
             self.refresh(cx);
         }
-        if let Some(id) = menu_picked(actions, live_id!(style_row_menu)) {
+        if let Some(id) = menu_picked(actions, id!(style_row_menu)) {
             if let Some(name) = self.menu_row.take() {
                 let ops = [
-                    (live_id!(m_use), "use"),
-                    (live_id!(m_tweak), "tweak"),
-                    (live_id!(m_copy), "copy"),
-                    (live_id!(m_rename), "rename"),
-                    (live_id!(m_hide), "hide"),
-                    (live_id!(m_reset), "reset"),
-                    (live_id!(m_up), "up"),
-                    (live_id!(m_down), "down"),
-                    (live_id!(m_delete), "delete"),
+                    (id!(m_use), "use"),
+                    (id!(m_tweak), "tweak"),
+                    (id!(m_copy), "copy"),
+                    (id!(m_rename), "rename"),
+                    (id!(m_hide), "hide"),
+                    (id!(m_reset), "reset"),
+                    (id!(m_up), "up"),
+                    (id!(m_down), "down"),
+                    (id!(m_delete), "delete"),
                 ];
                 if let Some((_, op)) = ops.iter().find(|(i, _)| *i == id) {
                     if *op == "rename" {
@@ -618,7 +618,7 @@ pub fn extend_style_menu(rows: &mut Vec<MenuRow>) {
         }
     }
     rows.push(MenuRow::separator());
-    rows.push(MenuRow::new(live_id!(edit_styles), "Edit styles…"));
+    rows.push(MenuRow::new(id!(edit_styles), "Edit styles…"));
 }
 
 // ---- the chat's place on the device ----
@@ -697,7 +697,7 @@ pub fn handle_actions(cx: &mut Cx, actions: &Actions, ui: &WidgetRef) {
     if ui.button(cx, ids!(chat_styles)).clicked(actions) {
         open_manager(cx, ui);
     }
-    if menu_picked(actions, live_id!(style_menu)) == Some(live_id!(edit_styles)) {
+    if menu_picked(actions, id!(style_menu)) == Some(id!(edit_styles)) {
         open_manager(cx, ui);
     }
 }

@@ -493,12 +493,12 @@ impl Visualizer {
         let dv = &mut self.draw_scope.draw_vars;
         dv.set_texture(0, samples_tex);
         dv.set_texture(1, levels_tex);
-        dv.set_uniform(cx, live_id!(split), &[split]);
-        dv.set_uniform(cx, live_id!(band_count), &[count as f32]);
-        dv.set_uniform(cx, live_id!(loud), &[loud]);
+        dv.set_uniform(cx, id!(split), &[split]);
+        dv.set_uniform(cx, id!(band_count), &[count as f32]);
+        dv.set_uniform(cx, id!(loud), &[loud]);
         let (ink, ink2) = (theme.picture.mid, theme.picture.high);
-        dv.set_uniform(cx, live_id!(ink), &[ink.x, ink.y, ink.z, ink.w]);
-        dv.set_uniform(cx, live_id!(ink2), &[ink2.x, ink2.y, ink2.z, ink2.w]);
+        dv.set_uniform(cx, id!(ink), &[ink.x, ink.y, ink.z, ink.w]);
+        dv.set_uniform(cx, id!(ink2), &[ink2.x, ink2.y, ink2.z, ink2.w]);
         let pad = self.scope_pad.max(0.0);
         let quad = Rect { pos: inner.pos - dvec2(pad, pad), size: inner.size + dvec2(pad * 2.0, pad * 2.0) };
         let ir = [
@@ -507,7 +507,7 @@ impl Visualizer {
             ((pad + inner.size.x) / quad.size.x) as f32,
             ((pad + inner.size.y) / quad.size.y) as f32,
         ];
-        self.draw_scope.draw_vars.set_uniform(cx, live_id!(inner_rect), &ir);
+        self.draw_scope.draw_vars.set_uniform(cx, id!(inner_rect), &ir);
         self.draw_scope.draw_abs(cx, quad);
     }
 

@@ -999,7 +999,7 @@ impl FileEditor {
     }
 
     fn pdf_dialog_id(&self) -> LiveId {
-        LiveId(live_id!(code_export_pdf).0 ^ self.widget_uid().0)
+        LiveId(id!(code_export_pdf).0 ^ self.widget_uid().0)
     }
 
     fn make_pages(&mut self, cx: &mut Cx, to: PrintTo) {

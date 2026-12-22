@@ -839,7 +839,7 @@ impl MixSurface {
             // Set straight in: this runs in the draw, where an apply would
             // redraw the chip and so ask for the next frame for good.
             if let Some(mut chip) = chip.borrow_mut() {
-                chip.draw_bg.set_uniform(cx, live_id!(color), &[bg.x, bg.y, bg.z, bg.w]);
+                chip.draw_bg.set_uniform(cx, id!(color), &[bg.x, bg.y, bg.z, bg.w]);
                 chip.draw_text.color = ink;
             };
         }
@@ -950,7 +950,7 @@ impl Widget for MixSurface {
                 list.set_item_range(cx, 0, self.rack.len());
                 while let Some(index) = list.next_visible_item(cx) {
                     let Some(row) = self.rack.get(index) else { continue };
-                    let item = list.item(cx, index, live_id!(FxActiveRow));
+                    let item = list.item(cx, index, id!(FxActiveRow));
                     Self::fill_row(cx, &item, row);
                     item.draw_all(cx, scope);
                 }

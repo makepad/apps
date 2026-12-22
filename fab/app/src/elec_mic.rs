@@ -119,7 +119,7 @@ impl MicPlayback {
                 if let Some(mic) = action.downcast_ref::<FirmwareMic>() {
                     match *mic {
                         FirmwareMic::Pick => cx.open_select_file_dialog(FileDialog::new()
-                            .set_id(live_id!(fab_mic_wav)).set_title("Choose a WAV for the board microphone".into())
+                            .set_id(id!(fab_mic_wav)).set_title("Choose a WAV for the board microphone".into())
                             .add_filter("WAV audio".into(), vec!["wav".into()])),
                         FirmwareMic::Level(db) => {
                             let db = db.clamp(-60, 0);
@@ -158,10 +158,10 @@ impl MicPlayback {
                     }
                 }
                 match action.downcast_ref::<FileDialogAction>() {
-                    Some(FileDialogAction::FileSelected { id, paths }) if *id == live_id!(fab_mic_wav) => {
+                    Some(FileDialogAction::FileSelected { id, paths }) if *id == id!(fab_mic_wav) => {
                         if let Some(path) = paths.first() { self.pick(cx, path.clone(), None, None); }
                     }
-                    Some(FileDialogAction::FileLoaded { id, files }) if *id == live_id!(fab_mic_wav) => {
+                    Some(FileDialogAction::FileLoaded { id, files }) if *id == id!(fab_mic_wav) => {
                         if let Some(file) = files.first() { self.pick(cx, PathBuf::from(&file.name), Some(file.bytes.clone()), None); }
                     }
                     _ => {}

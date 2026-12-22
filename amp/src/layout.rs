@@ -339,7 +339,7 @@ impl Widget for HwStage {
                     self.draw_scrim.draw_abs(cx, rect);
                 }
             }
-            let comp = self.view.widget(cx, &[live_id!(components), LiveId::from_str(&format!("c_{name}"))]);
+            let comp = self.view.widget(cx, &[id!(components), LiveId::from_str(&format!("c_{name}"))]);
             comp.draw_walk_all(cx, scope, Walk::abs_rect(rect));
         }
         let mut rising = false;
@@ -352,7 +352,7 @@ impl Widget for HwStage {
             if rect.size.x >= 1.0 && rect.size.y > TABS_H + 20.0 {
                 let tabs = Rect { pos: rect.pos, size: dvec2(rect.size.x, TABS_H - 4.0) };
                 let body = Rect { pos: dvec2(rect.pos.x, rect.pos.y + TABS_H), size: dvec2(rect.size.x, rect.size.y - TABS_H) };
-                self.view.widget(cx, &[live_id!(components), live_id!(c_tabs)]).draw_walk_all(cx, scope, Walk::abs_rect(tabs));
+                self.view.widget(cx, &[id!(components), id!(c_tabs)]).draw_walk_all(cx, scope, Walk::abs_rect(tabs));
                 // The page slides up into place.
                 rising = page_rise < 1.0;
                 let lift = 1.0 - (1.0 - page_rise).powi(3);
@@ -360,7 +360,7 @@ impl Widget for HwStage {
                 self.fits.insert(page.to_string(), fit_of(page, body));
                 shown.insert(page.to_string(), body);
                 shown.insert("tracks_host".to_string(), rect);
-                let comp = self.view.widget(cx, &[live_id!(components), LiveId::from_str(&format!("c_{page}"))]);
+                let comp = self.view.widget(cx, &[id!(components), LiveId::from_str(&format!("c_{page}"))]);
                 comp.draw_walk_all(cx, scope, Walk::abs_rect(shown_rect));
             }
         }
@@ -373,7 +373,7 @@ impl Widget for HwStage {
                 if rect.size.x >= 1.0 && rect.size.y >= 1.0 {
                     self.fits.insert(panel.to_string(), fit_of(panel, *rect));
                     shown.insert(panel.to_string(), *rect);
-                    let comp = self.view.widget(cx, &[live_id!(components), LiveId::from_str(&format!("c_{panel}"))]);
+                    let comp = self.view.widget(cx, &[id!(components), LiveId::from_str(&format!("c_{panel}"))]);
                     comp.draw_walk_all(cx, scope, Walk::abs_rect(*rect));
                 }
             }
@@ -387,7 +387,7 @@ impl Widget for HwStage {
             let rect = Self::eq_drawer_rect(cx.turtle().rect(), tracks, 1.0 - (1.0 - rise).powi(3));
             self.fits.insert("eq".to_string(), fit_of("eq", rect));
             shown.insert("eq".to_string(), rect);
-            let comp = self.view.widget(cx, &[live_id!(components), live_id!(c_eq)]);
+            let comp = self.view.widget(cx, &[id!(components), id!(c_eq)]);
             comp.draw_walk_all(cx, scope, Walk::abs_rect(rect));
         }
         // No `chat` slot: the open stylist as a drawer, over the right of a
@@ -401,7 +401,7 @@ impl Widget for HwStage {
                 stage
             };
             shown.insert("chat".to_string(), rect);
-            let comp = self.view.widget(cx, &[live_id!(components), live_id!(c_chat)]);
+            let comp = self.view.widget(cx, &[id!(components), id!(c_chat)]);
             comp.draw_walk_all(cx, scope, Walk::abs_rect(rect));
         }
         self.shown = shown;

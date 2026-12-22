@@ -206,17 +206,17 @@ impl Widget for NotesTap {
         }
         self.draw_feedback.draw_vars.set_dyn_instance(
             cx,
-            live_id!(focused),
+            id!(focused),
             &[if self.keyboard_focus { 1.0 } else { 0.0 }],
         );
         self.draw_feedback.draw_vars.set_dyn_instance(
             cx,
-            live_id!(amount),
+            id!(amount),
             &[self.pressed.max(self.selected_fill).max(self.hovered) as f32],
         );
         self.draw_feedback.draw_vars.set_dyn_instance(
             cx,
-            live_id!(opacity),
+            id!(opacity),
             &[self.opacity as f32],
         );
         self.draw_feedback.draw_abs(cx, r);
@@ -371,7 +371,7 @@ impl Widget for NotesSelection {
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
         self.draw_bg
             .draw_vars
-            .set_dyn_instance(cx, live_id!(amount), &[self.amount as f32]);
+            .set_dyn_instance(cx, id!(amount), &[self.amount as f32]);
         self.draw_bg.draw_walk(cx, walk);
         DrawStep::done()
     }

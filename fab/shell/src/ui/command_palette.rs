@@ -419,7 +419,7 @@ impl Widget for FabCommandPalette {
                         row.label(cx, ids!(shortcut)).set_text(cx, &key.map(keymap::shortcut).unwrap_or_default());
                         let a: f32 = if self.top + slot == self.cursor { 1.0 } else { 0.0 };
                         if let Some(mut row) = row.borrow_mut() {
-                            row.draw_bg.set_dyn_instance(cx, live_id!(active), &[a]);
+                            row.draw_bg.set_dyn_instance(cx, id!(active), &[a]);
                         }
                     }
                     None => row.set_visible(cx, false),

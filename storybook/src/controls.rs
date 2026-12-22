@@ -422,14 +422,14 @@ impl ControlsPanel {
 
     fn template_for(kind: &ControlKind) -> LiveId {
         match kind {
-            ControlKind::Bool { .. } => live_id!(RowBool),
-            ControlKind::Number { .. } => live_id!(RowNumber),
-            ControlKind::Choice { .. } | ControlKind::Preset { .. } => live_id!(RowChoice),
-            ControlKind::Text { .. } => live_id!(RowText),
-            ControlKind::Color { .. } => live_id!(RowColor),
-            ControlKind::Curve { .. } => live_id!(RowCurve),
-            ControlKind::Disabled { .. } => live_id!(RowDisabled),
-            ControlKind::Section { .. } => live_id!(RowSection),
+            ControlKind::Bool { .. } => id!(RowBool),
+            ControlKind::Number { .. } => id!(RowNumber),
+            ControlKind::Choice { .. } | ControlKind::Preset { .. } => id!(RowChoice),
+            ControlKind::Text { .. } => id!(RowText),
+            ControlKind::Color { .. } => id!(RowColor),
+            ControlKind::Curve { .. } => id!(RowCurve),
+            ControlKind::Disabled { .. } => id!(RowDisabled),
+            ControlKind::Section { .. } => id!(RowSection),
         }
     }
 
@@ -779,7 +779,7 @@ mod tests {
         let control = profile("Profile", "prof");
         let anchors = vec![[0.0, 1.0, 2.0], [0.3, 0.8, 1.0], [0.6, 0.4, 3.0], [1.0, 0.0, 0.0]];
         cx.with_vm(|vm| vm.capture_errors());
-        let row = panel.portal_list(&mut cx, ids!(list)).item(&mut cx, 0, live_id!(RowCurve));
+        let row = panel.portal_list(&mut cx, ids!(list)).item(&mut cx, 0, id!(RowCurve));
         assert!(!row.is_empty(), "no RowCurve template");
         let inner = panel.borrow::<ControlsPanel>().expect("a ControlsPanel");
         inner.fill_row(&mut cx, &row, &control, &ControlValue::Curve(anchors.clone()));

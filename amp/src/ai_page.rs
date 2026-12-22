@@ -405,7 +405,7 @@ impl App {
         let now = Self::now(cx);
         let error = self.ai.error.clone().unwrap_or_default();
         self.set_visible(cx, ids!(ai_status), !error.is_empty());
-        self.set_label(cx, live_id!(ai_status), ids!(ai_status), &error);
+        self.set_label(cx, id!(ai_status), ids!(ai_status), &error);
         let busy = self.ai.busy();
         self.set_visible(cx, ids!(ai_cancel_cap), busy);
         let auto = self.ui.check_box(cx, ids!(ai_auto));
@@ -530,9 +530,9 @@ impl App {
                 None => ("Song".to_string(), "Pick a song to see its style tags and what made it.".to_string(), String::new()),
             }
         };
-        self.set_label(cx, live_id!(ai_detail_title), ids!(ai_detail_title), &title);
-        self.set_label(cx, live_id!(ai_detail_meta), ids!(ai_detail_meta), &meta);
-        self.set_label(cx, live_id!(ai_detail_body), ids!(ai_detail_body), &body);
+        self.set_label(cx, id!(ai_detail_title), ids!(ai_detail_title), &title);
+        self.set_label(cx, id!(ai_detail_meta), ids!(ai_detail_meta), &meta);
+        self.set_label(cx, id!(ai_detail_body), ids!(ai_detail_body), &body);
     }
 
     /// The lyrics view: the shown song's timed lyrics, where playback is in
@@ -542,8 +542,8 @@ impl App {
         let view = self.ui.hw_lyrics(cx, ids!(ai_lyrics));
         let Some(song) = song else {
             view.set_lyrics(cx, "", None);
-            self.set_label(cx, live_id!(ai_lyrics_title), ids!(ai_lyrics_title), "Lyrics");
-            self.set_label(cx, live_id!(ai_lyrics_info), ids!(ai_lyrics_info), "The lyrics of the playing AI song show here, in time with the music.");
+            self.set_label(cx, id!(ai_lyrics_title), ids!(ai_lyrics_title), "Lyrics");
+            self.set_label(cx, id!(ai_lyrics_info), ids!(ai_lyrics_info), "The lyrics of the playing AI song show here, in time with the music.");
             return;
         };
         let live = !song.path.is_empty() && playing_uri == Some(uri_of(&song.path).as_str());
@@ -569,8 +569,8 @@ impl App {
             (None, Some(language)) if !song.lyrics.trim().is_empty() => info.push(format!("already in {language}")),
             _ => {}
         }
-        self.set_label(cx, live_id!(ai_lyrics_title), ids!(ai_lyrics_title), &song.title);
-        self.set_label(cx, live_id!(ai_lyrics_info), ids!(ai_lyrics_info), &info.join(" · "));
+        self.set_label(cx, id!(ai_lyrics_title), ids!(ai_lyrics_title), &song.title);
+        self.set_label(cx, id!(ai_lyrics_info), ids!(ai_lyrics_info), &info.join(" · "));
         view.set_lyrics(cx, &key, timed);
         let position = if live { self.model.playback.position_ms(now).unwrap_or(0.0) / 1000.0 } else { 0.0 };
         view.set_clock(cx, live, position, live && self.model.playback.is_playing());

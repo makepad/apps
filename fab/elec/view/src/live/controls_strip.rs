@@ -294,7 +294,7 @@ impl Widget for ElecControlsStrip {
                 actions: a11y_tree::Actions::PRESS,
                 ..Default::default()
             };
-            out.push((live_id!(elec_controls_strip).0, None, node));
+            out.push((id!(elec_controls_strip).0, None, node));
         }
     }
 
@@ -310,7 +310,7 @@ impl Widget for ElecControlsStrip {
     ) -> a11y_tree::ActionResult {
         use a11y_tree::ActionResult;
         if !self.has_header()
-            || cx.a11y.action_part_key(request.node) != Some(live_id!(elec_controls_strip).0)
+            || cx.a11y.action_part_key(request.node) != Some(id!(elec_controls_strip).0)
         {
             return ActionResult::Unhandled;
         }

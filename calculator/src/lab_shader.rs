@@ -543,9 +543,9 @@ impl Widget for CalcShader {
             let rect = self.widget(cx, ids!(shader_frame)).area().rect(cx);
             if rect.size.y > 0.0 && rect.size.x > 0.0 {
                 let v = self.params.vars;
-                self.draw.draw_vars.set_uniform(cx, live_id!(time), &[v.t as f32]);
-                self.draw.draw_vars.set_uniform(cx, live_id!(params), &[v.a as f32,v.b as f32,v.c as f32,v.d as f32]);
-                self.draw.draw_vars.set_uniform(cx, live_id!(camera), &[self.center.x as f32,self.center.y as f32,self.scale as f32,self.field_color as f32]);
+                self.draw.draw_vars.set_uniform(cx, id!(time), &[v.t as f32]);
+                self.draw.draw_vars.set_uniform(cx, id!(params), &[v.a as f32,v.b as f32,v.c as f32,v.d as f32]);
+                self.draw.draw_vars.set_uniform(cx, id!(camera), &[self.center.x as f32,self.center.y as f32,self.scale as f32,self.field_color as f32]);
                 if let Some(half) = &mut self.half {
                     half.draw(cx, rect, &mut self.draw, &mut self.blit);
                 } else {

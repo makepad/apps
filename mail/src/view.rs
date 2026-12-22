@@ -961,17 +961,17 @@ impl MailView {
         }
         let current = match nav.current_view() {
             None => StackScreen::Root,
-            Some(id) if id == live_id!(messages) => StackScreen::Messages,
-            Some(id) if id == live_id!(message) => StackScreen::Message,
+            Some(id) if id == id!(messages) => StackScreen::Messages,
+            Some(id) if id == id!(message) => StackScreen::Message,
             Some(_) => StackScreen::Root,
         };
         let desired = self.ui.history.last().copied().unwrap_or(Route::Mailboxes);
         match stack_step(current, desired) {
             StackStep::Stay => {}
             StackStep::PopRoot => nav.pop_to_root(cx),
-            StackStep::PopMessages => nav.pop_to_view(cx, live_id!(messages)),
-            StackStep::PushMessages => nav.push(cx, live_id!(messages)),
-            StackStep::PushMessage => nav.push(cx, live_id!(message)),
+            StackStep::PopMessages => nav.pop_to_view(cx, id!(messages)),
+            StackStep::PushMessages => nav.push(cx, id!(messages)),
+            StackStep::PushMessage => nav.push(cx, id!(message)),
         }
     }
 
@@ -1551,7 +1551,7 @@ impl MailView {
                 StackNavigationTransitionAction::InteractivePopStarted
                     if matches!(self.ui.history.last(), Some(Route::Read(_))) =>
                 {
-                    nav.set_interactive_pop_view(cx, Some(live_id!(messages)));
+                    nav.set_interactive_pop_view(cx, Some(id!(messages)));
                 }
                 // The stack finishes this pop itself (sync_stack waits for it), so we only go back in our history.
                 StackNavigationTransitionAction::InteractivePopCommitted => self.pop_compact(cx),
@@ -1665,7 +1665,7 @@ impl MailView {
         list.set_item_range(cx, 0, self.rows.len());
         while let Some(index) = list.next_visible_item(cx) {
             let Some(row) = self.rows.get(index).cloned() else { continue };
-            let item = list.item(cx, index, live_id!(Message));
+            let item = list.item(cx, index, id!(Message));
             let binding = RowBinding {
                 selected: self.ui.selected == Some(row.id),
                 search_all: !self.ui.list.query.trim().is_empty() && self.ui.list.scope == SearchScope::AllMail,
@@ -1946,8 +1946,8 @@ mod tests {
             view.install_doc(&mut cx, seed::generate(seed::test_anchor()), false);
             // Mint the cached phone templates so control/geometry tests cover both presentations.
             let nav = view.view.stack_navigation(&cx, ids!(phone));
-            nav.view_by_id(&mut cx, live_id!(messages));
-            nav.view_by_id(&mut cx, live_id!(message));
+            nav.view_by_id(&mut cx, id!(messages));
+            nav.view_by_id(&mut cx, id!(message));
             view.update_layout(&mut cx, dvec2(1240.0, 800.0));
         }
         (cx, root)
@@ -2304,9 +2304,9 @@ mod tests {
         let mut view = root.borrow_mut::<MailView>().unwrap();
         view.update_layout(&mut cx, dvec2(402.0, 780.0));
         view.open_row(&mut cx, MessageId(1));
-        finish_push(&mut view, &mut cx, live_id!(messages));
+        finish_push(&mut view, &mut cx, id!(messages));
         view.sync_stack(&mut cx);
-        finish_push(&mut view, &mut cx, live_id!(message));
+        finish_push(&mut view, &mut cx, id!(message));
         let nav = view.view.stack_navigation(&cx, ids!(phone));
         let reading = view.ui.history.clone();
 
@@ -2315,24 +2315,24 @@ mod tests {
         assert_eq!(view.ui.history, reading);
         assert_eq!(view.ui.selected, Some(MessageId(1)));
         assert!(!nav.is_transitioning());
-        assert_eq!(nav.current_view(), Some(live_id!(message)));
+        assert_eq!(nav.current_view(), Some(id!(message)));
 
         // A gesture's pop is the stack's own, which a plain pop stands in for here.
-        nav.pop_to_view(&mut cx, live_id!(messages));
+        nav.pop_to_view(&mut cx, id!(messages));
         send_stack_action(&mut view, &mut cx, StackNavigationTransitionAction::InteractivePopStarted);
         send_stack_action(&mut view, &mut cx, StackNavigationTransitionAction::InteractivePopCommitted);
         assert_eq!(view.ui.history, vec![Route::Mailboxes, Route::Messages]);
         assert!(view.ui.selected.is_none());
-        finish_pop(&mut view, &mut cx, live_id!(message));
+        finish_pop(&mut view, &mut cx, id!(message));
         view.sync_stack(&mut cx);
         assert!(!nav.is_transitioning(), "the reader was pushed back");
-        assert_eq!(nav.current_view(), Some(live_id!(messages)));
+        assert_eq!(nav.current_view(), Some(id!(messages)));
 
         nav.pop_to_root(&mut cx);
         send_stack_action(&mut view, &mut cx, StackNavigationTransitionAction::InteractivePopStarted);
         send_stack_action(&mut view, &mut cx, StackNavigationTransitionAction::InteractivePopCommitted);
         assert_eq!(view.ui.history, vec![Route::Mailboxes]);
-        finish_pop(&mut view, &mut cx, live_id!(messages));
+        finish_pop(&mut view, &mut cx, id!(messages));
         view.sync_stack(&mut cx);
         assert!(!nav.is_transitioning(), "the message list was pushed back");
         assert_eq!(nav.current_view(), None);
@@ -2347,22 +2347,22 @@ mod tests {
         assert_eq!(view.ui.history.last(), Some(&Route::Read(MessageId(1))));
         view.update_layout(&mut cx, dvec2(402.0, 780.0));
         let nav = view.view.stack_navigation(&cx, ids!(phone));
-        assert_eq!(nav.destination_view(), Some(live_id!(messages)));
-        finish_push(&mut view, &mut cx, live_id!(messages));
+        assert_eq!(nav.destination_view(), Some(id!(messages)));
+        finish_push(&mut view, &mut cx, id!(messages));
         view.sync_stack(&mut cx);
-        assert_eq!(nav.destination_view(), Some(live_id!(message)));
-        finish_push(&mut view, &mut cx, live_id!(message));
+        assert_eq!(nav.destination_view(), Some(id!(message)));
+        finish_push(&mut view, &mut cx, id!(message));
         view.update_layout(&mut cx, dvec2(1240.0, 800.0));
         view.update_layout(&mut cx, dvec2(402.0, 780.0));
         assert!(!nav.is_transitioning());
-        assert_eq!(nav.current_view(), Some(live_id!(message)));
+        assert_eq!(nav.current_view(), Some(id!(message)));
         view.pop_compact(&mut cx);
-        assert_eq!(nav.destination_view(), Some(live_id!(messages)));
+        assert_eq!(nav.destination_view(), Some(id!(messages)));
         assert_eq!(view.ui.history, vec![Route::Mailboxes, Route::Messages]);
         // A second intent during the first transition is retained, not discarded.
         view.pop_compact(&mut cx);
         assert_eq!(view.ui.history, vec![Route::Mailboxes]);
-        finish_pop(&mut view, &mut cx, live_id!(message));
+        finish_pop(&mut view, &mut cx, id!(message));
         view.sync_stack(&mut cx);
         assert_eq!(nav.destination_view(), None);
         no_script_errors(&mut cx);
@@ -2412,7 +2412,7 @@ mod tests {
         let (mut cx, root) = root();
         let mut view = root.borrow_mut::<MailView>().unwrap();
         let list = view.view.portal_list(&cx, ids!(wide_list));
-        let item = list.item(&mut cx, 0, live_id!(Message));
+        let item = list.item(&mut cx, 0, id!(Message));
         for (width, height, row_h, lines, sender_size) in [(402.0, 780.0, 104.0, 2, 12.75), (1240.0, 800.0, 84.0, 2, 9.75), (874.0, 300.0, 84.0, 2, 9.75), (402.0, 300.0, 76.0, 1, 9.75)] {
             view.update_layout(&mut cx, dvec2(width, height));
             view.bind_message_row(&mut cx, item.clone(), view.rows[0].clone());
@@ -2460,7 +2460,7 @@ mod tests {
                 WidgetRef::script_from_value(vm, value)
             });
             let view = root.borrow::<MailView>().unwrap();
-            let row = view.view.portal_list(&cx, ids!(wide_list)).item(&mut cx, 0, live_id!(Message));
+            let row = view.view.portal_list(&cx, ids!(wide_list)).item(&mut cx, 0, id!(Message));
             for label in [row.label(&cx, ids!(date)), row.label(&cx, ids!(preview)), view.view.label(&cx, ids!(wide_counts)), view.view.label(&cx, ids!(compose_from))] {
                 assert_eq!(label.borrow().unwrap().draw_text.color, muted);
             }

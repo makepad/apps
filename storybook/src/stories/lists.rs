@@ -204,7 +204,7 @@ impl Widget for StoryFlatRows {
             for (i, name) in self.rows().iter().enumerate() {
                 // Row ids are the caller's to choose, and they start at one
                 // here because LiveId(0) is the id of nothing.
-                let Some(row) = list.item(cx, LiveId(i as u64 + 1), live_id!(Row)) else {
+                let Some(row) = list.item(cx, LiveId(i as u64 + 1), id!(Row)) else {
                     continue;
                 };
                 row.label(cx, ids!(label)).set_text(cx, name);
@@ -246,7 +246,7 @@ impl Widget for StoryFeed {
             // part of it that is on screen.
             list.set_item_range(cx, 0, 1000);
             while let Some(id) = list.next_visible_item(cx) {
-                let row = list.item(cx, id, live_id!(Post));
+                let row = list.item(cx, id, id!(Post));
                 let text = format!("{}. {}", id + 1, POSTS[id % POSTS.len()]);
                 row.label(cx, ids!(text)).set_text(cx, &text);
                 row.draw_all(cx, &mut Scope::empty());
@@ -294,7 +294,7 @@ impl Widget for StoryReorderRows {
                     continue;
                 };
                 let name = name.clone();
-                let row = list.item(cx, id, live_id!(Row));
+                let row = list.item(cx, id, id!(Row));
                 row.label(cx, ids!(label)).set_text(cx, &name);
                 row.draw_all(cx, &mut Scope::empty());
             }

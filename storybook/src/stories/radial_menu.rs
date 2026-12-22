@@ -155,7 +155,7 @@ fn radial_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
         }
     }
     if root.button(cx, ids!(under)).clicked(actions) {
-        let count = crate::stories::bump(live_id!(radial_menu_under));
+        let count = crate::stories::bump(id!(radial_menu_under));
         let text = if count == 1 { "pressed once".to_string() } else { format!("pressed {count} times") };
         root.label(cx, ids!(under_count)).set_text(cx, &text);
     }

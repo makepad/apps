@@ -796,7 +796,7 @@ impl LibraryListRef {
 
 /// The column chooser's menu.
 fn columns_menu_owner() -> LiveId {
-    live_id!(music_columns)
+    id!(music_columns)
 }
 
 /// Room kept at a hovered track title's right end for its radio button.

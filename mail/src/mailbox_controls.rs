@@ -113,7 +113,7 @@ impl MailboxView {
                 if let Some(open) = &self.smart.inspected {
                     let key = open.link.msg_key.clone();
                     self.leave_sheet(cx);
-                    self.open_folder_row(cx, FolderItem::smart("all", "All Mail", "", live_id!(Archive), 0));
+                    self.open_folder_row(cx, FolderItem::smart("all", "All Mail", "", id!(Archive), 0));
                     self.pending.push_back(Request::FindMessage(key));
                 } else if let Some(message) = &self.selected_message {
                     cx.open_url(&format!("message:{}", uri_component(&message.message_id)), OpenUrlInPlace::Yes);

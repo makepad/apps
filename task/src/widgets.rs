@@ -1608,7 +1608,7 @@ const SPARK_PX: f64 = 110.0;
 const ROW_HEIGHT: f64 = 30.0;
 /// The column chooser's menu.
 fn columns_menu_owner() -> LiveId {
-    live_id!(task_columns)
+    id!(task_columns)
 }
 
 /// The process list for the view sample: sortable, searchable, list or

@@ -116,29 +116,29 @@ const CARD0: u32 = 20;
 const FOLLOW: TargetId = TargetId(30);
 const TINT_T: TargetId = TargetId(31);
 
-const ALPHA: PropKey = prop(live_id!(alpha));
-const LIFT: PropKey = prop(live_id!(lift));
-const SCALE: PropKey = prop(live_id!(scale));
-const SLIDE: PropKey = prop(live_id!(slide));
-const PX: PropKey = prop(live_id!(px));
-const PY: PropKey = prop(live_id!(py));
-const PR: PropKey = prop(live_id!(pr));
-const TINT: PropKey = prop(live_id!(tint));
+const ALPHA: PropKey = prop(id!(alpha));
+const LIFT: PropKey = prop(id!(lift));
+const SCALE: PropKey = prop(id!(scale));
+const SLIDE: PropKey = prop(id!(slide));
+const PX: PropKey = prop(id!(px));
+const PY: PropKey = prop(id!(py));
+const PR: PropKey = prop(id!(pr));
+const TINT: PropKey = prop(id!(tint));
 
-const SEQ: Tag = tag(live_id!(sequence));
-const INTRO: Tag = tag(live_id!(intro));
-const TRAVEL: Tag = tag(live_id!(travel));
-const T_TITLE: Tag = tag(live_id!(title));
-const T_DOTS: Tag = tag(live_id!(dots));
-const T_CARDS: Tag = tag(live_id!(cards));
+const SEQ: Tag = tag(id!(sequence));
+const INTRO: Tag = tag(id!(intro));
+const TRAVEL: Tag = tag(id!(travel));
+const T_TITLE: Tag = tag(id!(title));
+const T_DOTS: Tag = tag(id!(dots));
+const T_CARDS: Tag = tag(id!(cards));
 const T_CARD: [Tag; 3] = [
-    tag(live_id!(card_1)),
-    tag(live_id!(card_2)),
-    tag(live_id!(card_3)),
+    tag(id!(card_1)),
+    tag(id!(card_2)),
+    tag(id!(card_3)),
 ];
-const T_HALF: Tag = tag(live_id!(halfway));
-const T_PATH: Tag = tag(live_id!(path));
-const T_TINT: Tag = tag(live_id!(tint));
+const T_HALF: Tag = tag(id!(halfway));
+const T_PATH: Tag = tag(id!(path));
+const T_TINT: Tag = tag(id!(tint));
 
 const TAG_NAMES: &[(Tag, &str)] = &[
     (SEQ, "sequence"),

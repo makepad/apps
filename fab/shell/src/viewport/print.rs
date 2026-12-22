@@ -1750,7 +1750,7 @@ impl PrintFrame {
 
     /// `u_layers`: the lowest and highest layer shown, the highlighted one, the highest drawn whole.
     fn layers(&self) -> [f32; 4] {
-        self.uniforms.iter().find(|(id, _)| *id == live_id!(u_layers)).map_or([0.0, 1e9, 0.0, 1e9], |(_, v)| *v)
+        self.uniforms.iter().find(|(id, _)| *id == id!(u_layers)).map_or([0.0, 1e9, 0.0, 1e9], |(_, v)| *v)
     }
 
     /// The lowest and highest layer shown (`u_layers`).
@@ -1787,10 +1787,10 @@ impl PrintFrame {
         let layers = moment.layers;
         Self::closed_parts(&preview, layers, false, &mut closed);
         let uniforms = [
-            (live_id!(u_now), [t as f32, tip[0], tip[1], tip[2]]),
-            (live_id!(u_layers), layers),
-            (live_id!(u_mode), [SURFACE_MODE, preview.speed_range[0], preview.speed_range[1], layers[1]]),
-            (live_id!(u_live), [1e9, 0.0, 0.0, 0.0]),
+            (id!(u_now), [t as f32, tip[0], tip[1], tip[2]]),
+            (id!(u_layers), layers),
+            (id!(u_mode), [SURFACE_MODE, preview.speed_range[0], preview.speed_range[1], layers[1]]),
+            (id!(u_live), [1e9, 0.0, 0.0, 0.0]),
         ];
         Some(PrintFrame {
             colours, preview, cut, travel_count: 0, uniforms, heads, show_markers: false, hovered_marker: None,
@@ -1830,11 +1830,11 @@ impl PrintFrame {
         let compare_planar = play.compare_planar && preview.nonplanar.is_some();
         Self::closed_parts(&preview, layers, compare_planar, &mut closed);
         let uniforms = [
-            (live_id!(u_now), [t_shown, tip[0], tip[1], tip[2]]),
-            (live_id!(u_layers), layers),
+            (id!(u_now), [t_shown, tip[0], tip[1], tip[2]]),
+            (id!(u_layers), layers),
             // The printed surface: the outside of what prints, in its filament (`SURFACE_MODE`).
-            (live_id!(u_mode), [if finish { SURFACE_MODE } else { play.color.shader_mode() }, preview.speed_range[0], preview.speed_range[1], preview.max_layer() as f32]),
-            (live_id!(u_live), [if job { live as f32 } else { 1e9 }, if job { 1.0 } else { 0.0 }, 0.0, 0.0]),
+            (id!(u_mode), [if finish { SURFACE_MODE } else { play.color.shader_mode() }, preview.speed_range[0], preview.speed_range[1], preview.max_layer() as f32]),
+            (id!(u_live), [if job { live as f32 } else { 1e9 }, if job { 1.0 } else { 0.0 }, 0.0, 0.0]),
         ];
         // Both heads while the print is running (the idle one where the
         // timeline says it waits).
@@ -1906,13 +1906,13 @@ fn bind_textures(vars: &mut DrawVars, cx: &mut Cx, palette: &Texture, faded: &Te
     let Some(shader) = vars.draw_shader_id else { return };
     let slots: Vec<LiveId> = cx.draw_shaders[shader.index].mapping.textures.iter().map(|t| t.id).collect();
     for (i, id) in slots.iter().enumerate() {
-        if *id == live_id!(palette) {
+        if *id == id!(palette) {
             vars.set_texture(i, palette);
-        } else if *id == live_id!(faded_parts) {
+        } else if *id == id!(faded_parts) {
             vars.set_texture(i, faded);
-        } else if *id == live_id!(parts) {
+        } else if *id == id!(parts) {
             vars.set_texture(i, parts);
-        } else if *id == live_id!(part_offsets) {
+        } else if *id == id!(part_offsets) {
             vars.set_texture(i, offsets);
         }
     }
@@ -1922,33 +1922,33 @@ fn bind_textures(vars: &mut DrawVars, cx: &mut Cx, palette: &Texture, faded: &Te
 /// lights in Fab's Z-up one, (x, y, z) -> (x, -z, y).
 pub fn bind_light(vars: &mut DrawVars, cx: &mut Cx, light: &TileLight) {
     let d = light.dir;
-    vars.set_uniform(cx, live_id!(u_sun_dir), &[d[0], -d[2], d[1], light.exposure]);
-    vars.set_uniform(cx, live_id!(u_sun_color), &[light.color[0], light.color[1], light.color[2], if light.display { 1.0 } else { 0.0 }]);
-    vars.set_uniform(cx, live_id!(u_sun_sky), &[light.sky[0], light.sky[1], light.sky[2], 0.0]);
-    vars.set_uniform(cx, live_id!(u_sun_ground), &[light.ground[0], light.ground[1], light.ground[2], 0.0]);
+    vars.set_uniform(cx, id!(u_sun_dir), &[d[0], -d[2], d[1], light.exposure]);
+    vars.set_uniform(cx, id!(u_sun_color), &[light.color[0], light.color[1], light.color[2], if light.display { 1.0 } else { 0.0 }]);
+    vars.set_uniform(cx, id!(u_sun_sky), &[light.sky[0], light.sky[1], light.sky[2], 0.0]);
+    vars.set_uniform(cx, id!(u_sun_ground), &[light.ground[0], light.ground[1], light.ground[2], 0.0]);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn bind(vars: &mut DrawVars, cx: &mut CxDraw, frame: &PrintFrame, tex: &FrameTextures, lit: bool, head: bool, place: PrintPlacement, light: &TileLight) {
     bind_target(vars, cx);
     bind_textures(vars, cx, &tex.palette, &tex.faded, &tex.parts, &tex.offsets);
-    vars.set_uniform(cx, live_id!(u_faded), &[if matches!(frame.faded, Faded::Parts(_)) { 1.0 } else { 0.0 }, tex.faded_width as f32, 0.0, 0.0]);
-    vars.set_uniform(cx, live_id!(u_parts), &[frame.parts.len() as f32, 0.0, 0.0, 0.0]);
-    vars.set_uniform(cx, live_id!(u_offsets), &[tex.offsets_width as f32, 0.0, 0.0, 0.0]);
+    vars.set_uniform(cx, id!(u_faded), &[if matches!(frame.faded, Faded::Parts(_)) { 1.0 } else { 0.0 }, tex.faded_width as f32, 0.0, 0.0]);
+    vars.set_uniform(cx, id!(u_parts), &[frame.parts.len() as f32, 0.0, 0.0, 0.0]);
+    vars.set_uniform(cx, id!(u_offsets), &[tex.offsets_width as f32, 0.0, 0.0, 0.0]);
     bind_light(vars, cx, light);
     for (id, v) in &frame.uniforms {
         vars.set_uniform(cx, *id, v);
     }
-    vars.set_uniform(cx, live_id!(u_space), &[if lit { 1.0 } else { 0.0 }, 0.001, if head { 1.0 } else { 0.0 }, if frame.faded == Faded::All { 1.0 } else { 0.0 }]);
-    vars.set_uniform(cx, live_id!(u_place), &[place.origin.x, place.origin.y, place.origin.z, place.scale]);
-    vars.set_uniform(cx, live_id!(u_yaw), &[place.yaw.cos(), place.yaw.sin(), 0.0, 0.0]);
-    vars.set_uniform(cx, live_id!(u_marker), &[frame.hovered_marker.map(|i| i as f32).unwrap_or(-1.0), if frame.compare_planar { 1.0 } else { 0.0 }, if frame.show_supports { 0.0 } else { 1.0 }, 0.0]);
+    vars.set_uniform(cx, id!(u_space), &[if lit { 1.0 } else { 0.0 }, 0.001, if head { 1.0 } else { 0.0 }, if frame.faded == Faded::All { 1.0 } else { 0.0 }]);
+    vars.set_uniform(cx, id!(u_place), &[place.origin.x, place.origin.y, place.origin.z, place.scale]);
+    vars.set_uniform(cx, id!(u_yaw), &[place.yaw.cos(), place.yaw.sin(), 0.0, 0.0]);
+    vars.set_uniform(cx, id!(u_marker), &[frame.hovered_marker.map(|i| i as f32).unwrap_or(-1.0), if frame.compare_planar { 1.0 } else { 0.0 }, if frame.show_supports { 0.0 } else { 1.0 }, 0.0]);
 }
 
 /// The target's size for the shader's `view_point`: the pass being drawn, in its pixels.
 fn bind_target(vars: &mut DrawVars, cx: &mut CxDraw) {
     let size = cx.current_pass_size() * cx.current_dpi_factor();
-    vars.set_uniform(cx, live_id!(u_px), &[(2.0 / size.x.max(1.0)) as f32, (2.0 / size.y.max(1.0)) as f32, 0.0, 0.0]);
+    vars.set_uniform(cx, id!(u_px), &[(2.0 / size.x.max(1.0)) as f32, (2.0 / size.y.max(1.0)) as f32, 0.0, 0.0]);
 }
 
 /// Model-stage markers use the same retained bead format and pass as the
@@ -1960,17 +1960,17 @@ pub fn draw_markers(cx: &mut Cx3d, markers: &RetainedInstances,
     let parts = palette.no_parts(cx.cx);
     let unmarked = palette.unmarked(cx.cx);
     bind_textures(vars, cx.cx, &texture, &unmarked, &parts, &unmarked);
-    vars.set_uniform(cx.cx, live_id!(u_parts), &[0.0, 0.0, 0.0, 0.0]);
-    vars.set_uniform(cx.cx, live_id!(u_offsets), &[0.0, 0.0, 0.0, 0.0]);
-    vars.set_uniform(cx.cx, live_id!(u_faded), &[0.0, 1.0, 0.0, 0.0]);
+    vars.set_uniform(cx.cx, id!(u_parts), &[0.0, 0.0, 0.0, 0.0]);
+    vars.set_uniform(cx.cx, id!(u_offsets), &[0.0, 0.0, 0.0, 0.0]);
+    vars.set_uniform(cx.cx, id!(u_faded), &[0.0, 1.0, 0.0, 0.0]);
     for (id, value) in [
-        (live_id!(u_now), [1e9, 0.0, 0.0, 0.0]),
-        (live_id!(u_layers), [0.0, 1e9, 0.0, 0.0]),
-        (live_id!(u_mode), [0.0, 0.0, 1.0, 1.0]),
-        (live_id!(u_space), [0.0, 0.001, 0.0, 0.0]),
-        (live_id!(u_place), [0.0, 0.0, 0.0, 1.0]),
-        (live_id!(u_yaw), [1.0, 0.0, 0.0, 0.0]),
-        (live_id!(u_marker), [hovered.map(|i| i as f32).unwrap_or(-1.0), 0.0, 0.0, 0.0]),
+        (id!(u_now), [1e9, 0.0, 0.0, 0.0]),
+        (id!(u_layers), [0.0, 1e9, 0.0, 0.0]),
+        (id!(u_mode), [0.0, 0.0, 1.0, 1.0]),
+        (id!(u_space), [0.0, 0.001, 0.0, 0.0]),
+        (id!(u_place), [0.0, 0.0, 0.0, 1.0]),
+        (id!(u_yaw), [1.0, 0.0, 0.0, 0.0]),
+        (id!(u_marker), [hovered.map(|i| i as f32).unwrap_or(-1.0), 0.0, 0.0, 0.0]),
     ] { vars.set_uniform(cx.cx, id, &value); }
     bind_target(vars, cx.cx);
     vars.area = cx.cx.add_retained_instances_count(vars, markers, markers.count());
@@ -2011,10 +2011,10 @@ pub fn draw_issue_spot(cx: &mut Cx3d, spot: &crate::print::IssueSpot,
     let parts = palette.no_parts(cx.cx);
     let unmarked = palette.unmarked(cx.cx);
     bind_textures(vars, cx.cx, &texture, &unmarked, &parts, &unmarked);
-    vars.set_uniform(cx.cx, live_id!(u_parts), &[cx_mm, cy_mm, hx, hy]);
-    vars.set_uniform(cx.cx, live_id!(u_offsets), &[z + 0.08, radius, border, 54.0 + role]);
-    vars.set_uniform(cx.cx, live_id!(u_space), &[0.0, 0.001, 0.0, 0.0]);
-    vars.set_uniform(cx.cx, live_id!(u_opacity), &[opacity]);
+    vars.set_uniform(cx.cx, id!(u_parts), &[cx_mm, cy_mm, hx, hy]);
+    vars.set_uniform(cx.cx, id!(u_offsets), &[z + 0.08, radius, border, 54.0 + role]);
+    vars.set_uniform(cx.cx, id!(u_space), &[0.0, 0.001, 0.0, 0.0]);
+    vars.set_uniform(cx.cx, id!(u_opacity), &[opacity]);
     bind_target(vars, cx.cx);
     vars.area = cx.cx.add_retained_instances_count(vars, &spot.instances, 1);
     1
@@ -2030,17 +2030,17 @@ pub fn draw_overlay_placed(cx: &mut Cx3d, instances: &RetainedInstances, palette
     let parts = palette.no_parts(cx.cx);
     let unmarked = palette.unmarked(cx.cx);
     bind_textures(vars, cx.cx, &texture, &unmarked, &parts, &unmarked);
-    vars.set_uniform(cx.cx, live_id!(u_parts), &[0.0, 0.0, 0.0, 0.0]);
-    vars.set_uniform(cx.cx, live_id!(u_offsets), &[0.0, 0.0, 0.0, 0.0]);
-    vars.set_uniform(cx.cx, live_id!(u_faded), &[0.0, 1.0, 0.0, 0.0]);
+    vars.set_uniform(cx.cx, id!(u_parts), &[0.0, 0.0, 0.0, 0.0]);
+    vars.set_uniform(cx.cx, id!(u_offsets), &[0.0, 0.0, 0.0, 0.0]);
+    vars.set_uniform(cx.cx, id!(u_faded), &[0.0, 1.0, 0.0, 0.0]);
     for (id, value) in [
-        (live_id!(u_now), [1e9, 0.0, 0.0, 0.0]),
-        (live_id!(u_layers), [layers[0], layers[1], layers[2], 0.0]),
-        (live_id!(u_mode), [0.0, 0.0, 1.0, 1.0]),
-        (live_id!(u_space), [1.0, 0.001, 0.0, 0.0]),
-        (live_id!(u_place), [place.origin.x, place.origin.y, place.origin.z, place.scale]),
-        (live_id!(u_yaw), [place.yaw.cos(), place.yaw.sin(), 0.0, 0.0]),
-        (live_id!(u_marker), [hovered.map(|i| i as f32).unwrap_or(-1.0), 0.0, 0.0, 0.0]),
+        (id!(u_now), [1e9, 0.0, 0.0, 0.0]),
+        (id!(u_layers), [layers[0], layers[1], layers[2], 0.0]),
+        (id!(u_mode), [0.0, 0.0, 1.0, 1.0]),
+        (id!(u_space), [1.0, 0.001, 0.0, 0.0]),
+        (id!(u_place), [place.origin.x, place.origin.y, place.origin.z, place.scale]),
+        (id!(u_yaw), [place.yaw.cos(), place.yaw.sin(), 0.0, 0.0]),
+        (id!(u_marker), [hovered.map(|i| i as f32).unwrap_or(-1.0), 0.0, 0.0, 0.0]),
     ] { vars.set_uniform(cx.cx, id, &value); }
     bind_target(vars, cx.cx);
     vars.area = cx.cx.add_retained_instances_count(vars, instances, instances.count());
@@ -2585,11 +2585,11 @@ mod tests {
         }
         let uniform = |id| frame.uniforms.iter().find(|(name, _)| *name == id).unwrap().1;
         let [x, y, z] = now.nozzles[now.active];
-        assert_eq!(uniform(live_id!(u_now)), [t as f32, x, y, z], "the partial bead ends at the active tip at the same time");
-        assert_eq!(uniform(live_id!(u_mode))[0], SURFACE_MODE, "the camera shades deposited surfaces");
+        assert_eq!(uniform(id!(u_now)), [t as f32, x, y, z], "the partial bead ends at the active tip at the same time");
+        assert_eq!(uniform(id!(u_mode))[0], SURFACE_MODE, "the camera shades deposited surfaces");
         assert_eq!(frame.layer_range(), [0.0, pv.max_layer() as f32], "the full layer range is eligible");
         assert_eq!(frame.layers()[2], 0.0, "no layer is highlighted");
-        assert_eq!(uniform(live_id!(u_live))[1], 0.0, "the camera has no Monitor look-ahead");
+        assert_eq!(uniform(id!(u_live))[1], 0.0, "the camera has no Monitor look-ahead");
         assert!(frame.show_supports, "deposited supports are visible");
         assert!(!frame.show_markers && frame.hovered_marker.is_none(), "issue markers are hidden");
         assert_eq!(frame.travel_count, 0, "travel is hidden");
@@ -2652,7 +2652,7 @@ mod tests {
         // outline marks.
         let lit = |state: &AppState| {
             let frame = PrintFrame::of(state, None).expect("the slice view draws");
-            let beads = frame.uniforms.iter().find(|(id, _)| *id == live_id!(u_layers)).expect("u_layers").1[2];
+            let beads = frame.uniforms.iter().find(|(id, _)| *id == id!(u_layers)).expect("u_layers").1[2];
             (beads, outline_at(state, Some(&frame)).map(|(_, layer)| layer))
         };
         // The whole print (the default, the slider at the top): no layer leads.
@@ -2691,7 +2691,7 @@ mod tests {
         apply(&mut state.print, &PrintAction::Preview(true));
         let drawn = |state: &AppState| {
             let frame = PrintFrame::of(state, None).expect("the slice view draws");
-            let layers = frame.uniforms.iter().find(|(id, _)| *id == live_id!(u_layers)).expect("u_layers").1;
+            let layers = frame.uniforms.iter().find(|(id, _)| *id == id!(u_layers)).expect("u_layers").1;
             (layers[0], layers[3], frame.closed)
         };
         // The whole print: every layer up to the top, both parts closed.

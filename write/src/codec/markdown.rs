@@ -1,7 +1,7 @@
 use super::html;
 use crate::doc::*;
 use makepad_html::parse_html;
-use makepad_live_id::{live_id, InternLiveId, LiveId};
+use makepad_live_id::{id, InternLiveId, LiveId};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::fmt::Write;
 use std::mem::take;
@@ -23,11 +23,11 @@ fn inline_tag(raw: &str, block: &mut Block, style: &mut RunStyle, stack: &mut Ve
     let mut node = doc.new_walker();
     while !node.done() {
         if let Some(tag) = node.open_tag_lc() {
-            if tag == live_id!(br) {
+            if tag == id!(br) {
                 append(block, style, "\n");
-            } else if matches!(tag, live_id!(span) | live_id!(u) | live_id!(b) | live_id!(strong)
-                | live_id!(em) | live_id!(i) | live_id!(mark) | live_id!(code) | live_id!(s)
-                | live_id!(del) | live_id!(a)) {
+            } else if matches!(tag, id!(span) | id!(u) | id!(b) | id!(strong)
+                | id!(em) | id!(i) | id!(mark) | id!(code) | id!(s)
+                | id!(del) | id!(a)) {
                 stack.push((tag, style.clone()));
                 html::inline_style(&node, style);
             }

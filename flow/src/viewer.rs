@@ -1259,19 +1259,19 @@ mod tests {
     #[test]
     fn modal_routes_each_media_kind_to_its_widget() {
         let cases = [
-            ("video/mp4", b"video".to_vec(), MediaKind::Video, live_id!(video)),
-            ("audio/wav", tiny_wav(), MediaKind::Audio, live_id!(audio)),
+            ("video/mp4", b"video".to_vec(), MediaKind::Video, id!(video)),
+            ("audio/wav", tiny_wav(), MediaKind::Audio, id!(audio)),
             (
                 "model/gltf-binary",
                 b"glTF\x02\0\0\0\x10\0\0\0".to_vec(),
                 MediaKind::Mesh,
-                live_id!(mesh),
+                id!(mesh),
             ),
             (
                 "application/x-ply",
                 b"ply\nformat ascii 1.0\nend_header\n".to_vec(),
                 MediaKind::Splat,
-                live_id!(splat),
+                id!(splat),
             ),
         ];
         for (content_type, bytes, expected, child) in cases {

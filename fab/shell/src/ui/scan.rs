@@ -717,9 +717,9 @@ impl FabScanView {
             if self.splat_list.begin_maybe(cx, self.recorded.is_none_or(|k| k.splats != splats)).is_redrawing() {
                 let vars = &mut self.draw_splat.draw_vars;
                 let [r, g, b] = splats.accent;
-                vars.set_uniform(cx, live_id!(u_new), &[splats.newest as f32, f32::from(u8::from(splats.busy)), NEW_FOR as f32, 0.0]);
-                vars.set_uniform(cx, live_id!(u_accent), &[r, g, b, 1.0]);
-                vars.set_uniform(cx, live_id!(u_px), &[splats.size.x as f32, splats.size.y as f32, 0.75, f32::from(u8::from(!splats.colour))]);
+                vars.set_uniform(cx, id!(u_new), &[splats.newest as f32, f32::from(u8::from(splats.busy)), NEW_FOR as f32, 0.0]);
+                vars.set_uniform(cx, id!(u_accent), &[r, g, b, 1.0]);
+                vars.set_uniform(cx, id!(u_px), &[splats.size.x as f32, splats.size.y as f32, 0.75, f32::from(u8::from(!splats.colour))]);
                 vars.area = cx.add_retained_instances_count(vars, instances, built.count);
                 self.splat_list.end(cx);
             }

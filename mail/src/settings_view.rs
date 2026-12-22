@@ -427,7 +427,7 @@ impl MailSettingsView {
         self.cards.clear();
         if let Some(mut list) = self.view.flat_list(cx, ids!(account_cards)).borrow_mut() {
             for (index, account) in accounts.iter().enumerate() {
-                let Some(card) = list.item(cx, LiveId::from_str(&account.email), live_id!(Account)) else { continue };
+                let Some(card) = list.item(cx, LiveId::from_str(&account.email), id!(Account)) else { continue };
                 Self::bind_account(cx, &card, &state, index, account);
                 self.cards.push((account.email.clone(), card));
             }
@@ -456,7 +456,7 @@ impl MailSettingsView {
         let expired = active && state.expired;
         let color = account_color(index);
         if let Some(mut avatar) = card.view(cx, ids!(account_avatar)).borrow_mut() {
-            avatar.draw_bg.set_dyn_instance(cx, live_id!(color), &[color.x, color.y, color.z, 0.18]);
+            avatar.draw_bg.set_dyn_instance(cx, id!(color), &[color.x, color.y, color.z, 0.18]);
         }
         let initials = account.email.split('@').next().unwrap_or("").chars().take(2).collect::<String>().to_uppercase();
         card.label(cx, ids!(account_initials)).set_text(cx, &initials);

@@ -287,16 +287,16 @@ mod tests {
         // leave every box on this page empty with nothing failing.
         let has_face = cx.with_vm(|vm| {
             let widgets = vm.module(id!(widgets));
-            let declared = vm.value(widgets, live_id!(ItemGrid));
+            let declared = vm.value(widgets, id!(ItemGrid));
             let Some(declared) = declared.as_object() else {
                 return false;
             };
-            let layout = vm.value(declared, live_id!(grid));
+            let layout = vm.value(declared, id!(grid));
             let Some(layout) = layout.as_object() else {
                 return false;
             };
             vm.vec_with(layout, |_vm, vec| {
-                vec.iter().any(|kv| kv.key.as_id() == Some(live_id!(Tile)))
+                vec.iter().any(|kv| kv.key.as_id() == Some(id!(Tile)))
             })
         });
         assert!(has_face, "the layout inside the grid has no Tile face to build");

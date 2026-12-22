@@ -452,7 +452,7 @@
         shell.update_part_placement(&mut state, Some(&def));
         shell.show_workspace(&mut cx, &def);
         assert!(!state.ui.part_side_offered);
-        assert_eq!(shell.set_of_tab(Editor::Part.tab()), Some(live_id!(root)));
+        assert_eq!(shell.set_of_tab(Editor::Part.tab()), Some(id!(root)));
         for origin in [Origin::Mechanics, Origin::Monitor] {
             show(&mut cx, &mut shell, &mut state, origin);
             shell.sync_part_placement(&mut cx, &mut state);
@@ -472,7 +472,7 @@
             shell.tab_pressed(cx, tab, None);
         }
         fn root_tabs(shell: &FabShell) -> (&[LiveId], usize) {
-            let DockItem::Tabs { tabs, selected, .. } = &shell.layout[&live_id!(root)] else {
+            let DockItem::Tabs { tabs, selected, .. } = &shell.layout[&id!(root)] else {
                 panic!("compact root must hold a tab set");
             };
             (tabs, *selected)
@@ -793,7 +793,7 @@
         let crossprobe = map(&cx, &shell);
         assert_eq!(panels_in(&crossprobe), vec![Editor::Board, Editor::Circuit, Editor::Scope, Editor::Transport],
             "Schematic | Board shows the Schematic, the Board and the Scope over the recorder");
-        assert!(matches!(crossprobe.get(&live_id!(root)), Some(DockItem::Splitter { axis: SplitterAxis::Vertical, align: SplitterAlign::FromB(_), .. })),
+        assert!(matches!(crossprobe.get(&id!(root)), Some(DockItem::Splitter { axis: SplitterAxis::Vertical, align: SplitterAlign::FromB(_), .. })),
             "the recorder's area is pinned at the bottom");
         let tree = |shell: &FabShell| shell.areas.clone().expect("an areas workspace shows");
         let original = tree(&shell);
@@ -1218,11 +1218,11 @@
                     }
                 }
             }
-            assert!(layout.contains_key(&live_id!(root)), "{ws:?} has a dock root");
+            assert!(layout.contains_key(&id!(root)), "{ws:?} has a dock root");
             if ws == Workspace::Electronics {
                 assert_eq!(panels_in(&layout), vec![Editor::Circuit, Editor::Scope, Editor::Transport],
                     "Electronics starts on its first workspace: the Schematic over the Scope, over the recorder");
-                assert!(matches!(layout.get(&live_id!(root)), Some(DockItem::Splitter { axis: SplitterAxis::Vertical, align: SplitterAlign::FromB(_), a, b })
+                assert!(matches!(layout.get(&id!(root)), Some(DockItem::Splitter { axis: SplitterAxis::Vertical, align: SplitterAlign::FromB(_), a, b })
                     if *a == AreaId(1).split_live_id() && layout.get(b).is_some_and(|i| matches!(i, DockItem::Tabs { tabs, hide_tab_bar: true, .. } if *tabs == [Editor::Transport.tab()]))),
                     "the recorder's area is pinned under the others, its tab bar hidden (its notch is its menu)");
                 assert!(matches!(layout.get(&AreaId(1).split_live_id()), Some(DockItem::Splitter { axis: SplitterAxis::Vertical, align: SplitterAlign::Weighted(w), a, b })
@@ -1257,9 +1257,9 @@
             Some(DockItem::Tab { template, .. }) => Some(*template),
             _ => None,
         };
-        assert_eq!(template_of(&shell, Editor::Plates.tab()), Some(live_id!(CloseableTab)));
-        assert_eq!(template_of(&shell, Editor::Parts.tab()), Some(live_id!(CloseableTab)));
-        assert_eq!(template_of(&shell, Editor::Viewport.tab()), Some(live_id!(CloseableTab)));
+        assert_eq!(template_of(&shell, Editor::Plates.tab()), Some(id!(CloseableTab)));
+        assert_eq!(template_of(&shell, Editor::Parts.tab()), Some(id!(CloseableTab)));
+        assert_eq!(template_of(&shell, Editor::Viewport.tab()), Some(id!(CloseableTab)));
 
         let dock_uid = shell.view.dock(&cx, ids!(main.dock)).widget_uid();
         let close_tab = |cx: &mut Cx, shell: &mut FabShell, state: &mut AppState, tab: LiveId| {
@@ -1270,17 +1270,17 @@
         // Closing the background tab (Parts) closes Parts and keeps Plates active.
         close_tab(&mut cx, &mut shell, &mut state, Editor::Parts.tab());
         assert_eq!(template_of(&shell, Editor::Parts.tab()), None, "Parts closed from its tab button");
-        assert_eq!(template_of(&shell, Editor::Plates.tab()), Some(live_id!(CloseableTab)), "Plates remains and stays closable");
-        assert_eq!(template_of(&shell, Editor::Viewport.tab()), Some(live_id!(CloseableTab)));
+        assert_eq!(template_of(&shell, Editor::Plates.tab()), Some(id!(CloseableTab)), "Plates remains and stays closable");
+        assert_eq!(template_of(&shell, Editor::Viewport.tab()), Some(id!(CloseableTab)));
 
         // Closing Plates removes its area and leaves Viewport alone as a non-closable PermanentTab.
         close_tab(&mut cx, &mut shell, &mut state, Editor::Plates.tab());
         assert_eq!(template_of(&shell, Editor::Plates.tab()), None);
-        assert_eq!(template_of(&shell, Editor::Viewport.tab()), Some(live_id!(PermanentTab)), "last remaining tab drops close button");
+        assert_eq!(template_of(&shell, Editor::Viewport.tab()), Some(id!(PermanentTab)), "last remaining tab drops close button");
 
         // Closing the lone remaining tab is ignored cleanly.
         close_tab(&mut cx, &mut shell, &mut state, Editor::Viewport.tab());
-        assert_eq!(template_of(&shell, Editor::Viewport.tab()), Some(live_id!(PermanentTab)));
+        assert_eq!(template_of(&shell, Editor::Viewport.tab()), Some(id!(PermanentTab)));
     }
 
     #[test]
@@ -2349,10 +2349,10 @@
         });
         // Check File > New… menu item wires to the new-project command.
         let file_items = crate::ui::menus::file_menu(&test.state.borrow());
-        assert_eq!(file_items[0].id, live_id!(file_new_plate));
+        assert_eq!(file_items[0].id, id!(file_new_plate));
         assert_eq!(file_items[0].label, "New…");
         assert!(matches!(
-            crate::ui::menus::action_for(&test.state.borrow(), live_id!(file_new_plate)),
+            crate::ui::menus::action_for(&test.state.borrow(), id!(file_new_plate)),
             Some(ShellAction::Command(ref c)) if c == "new plate"
         ));
 

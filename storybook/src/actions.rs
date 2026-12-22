@@ -85,7 +85,7 @@ impl Widget for ActionsPanel {
                     let Some(line) = self.lines.get(item_id) else {
                         continue;
                     };
-                    let item = list.item(cx, item_id, live_id!(Row));
+                    let item = list.item(cx, item_id, id!(Row));
                     item.set_text(cx, line);
                     item.draw_all(cx, &mut Scope::empty());
                 }

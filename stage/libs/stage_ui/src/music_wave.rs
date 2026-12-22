@@ -1009,11 +1009,11 @@ impl MusicWave {
         match &placement {
             Some(placed) => {
                 lane.draw_vars.set_texture(2, &placed.mask);
-                lane.draw_vars.set_uniform(cx, live_id!(known_span), &[placed.mask_w as f32, placed.mask_h as f32, 1.0, 0.0]);
+                lane.draw_vars.set_uniform(cx, id!(known_span), &[placed.mask_w as f32, placed.mask_h as f32, 1.0, 0.0]);
             }
             None => {
                 lane.draw_vars.empty_texture(2);
-                lane.draw_vars.set_uniform(cx, live_id!(known_span), &[1.0, 1.0, 0.0, 0.0]);
+                lane.draw_vars.set_uniform(cx, id!(known_span), &[1.0, 1.0, 0.0, 0.0]);
             }
         }
         let fallback = self.fallback.as_ref().filter(|_| !self.overview && placement.is_some());
@@ -1024,16 +1024,16 @@ impl MusicWave {
                 let ratio = ov.textures.source.cols_per_second / cols_per_second.max(f64::EPSILON);
                 lane.draw_vars.set_texture(3, &ov.textures.bands);
                 lane.draw_vars.set_texture(4, &ov.mask);
-                lane.draw_vars.set_uniform(cx, live_id!(ov_tex), &[ov_bands.width.max(1) as f32, ov_bands.height.max(1) as f32, ov_cols as f32, 1.0]);
-                lane.draw_vars.set_uniform(cx, live_id!(ov_map), &[
+                lane.draw_vars.set_uniform(cx, id!(ov_tex), &[ov_bands.width.max(1) as f32, ov_bands.height.max(1) as f32, ov_cols as f32, 1.0]);
+                lane.draw_vars.set_uniform(cx, id!(ov_map), &[
                     ov.mask_w as f32, ov.mask_h as f32, ratio as f32, (origin * ratio - ov.coverage.origin_col) as f32,
                 ]);
             }
             None => {
                 lane.draw_vars.empty_texture(3);
                 lane.draw_vars.empty_texture(4);
-                lane.draw_vars.set_uniform(cx, live_id!(ov_tex), &[1.0, 1.0, 0.0, 0.0]);
-                lane.draw_vars.set_uniform(cx, live_id!(ov_map), &[1.0, 1.0, 0.0, 0.0]);
+                lane.draw_vars.set_uniform(cx, id!(ov_tex), &[1.0, 1.0, 0.0, 0.0]);
+                lane.draw_vars.set_uniform(cx, id!(ov_map), &[1.0, 1.0, 0.0, 0.0]);
             }
         }
         lane.head_on = if self.overview && cols > 0 { 1.0 } else { 0.0 };
@@ -1056,30 +1056,30 @@ impl MusicWave {
         lane.gain_drums = gains[1];
         lane.gain_bass = gains[2];
         lane.gain_other = gains[3];
-        lane.draw_vars.set_uniform(cx, live_id!(wave_gain), &[1.0]);
-        lane.draw_vars.set_uniform(cx, live_id!(eq_gain), &[1.0, 1.0, 1.0, 0.0]);
-        lane.draw_vars.set_uniform(cx, live_id!(head_fraction), &[0.5]);
-        lane.draw_vars.set_uniform(cx, live_id!(preview_span), &[0.0; 4]);
-        lane.draw_vars.set_uniform(cx, live_id!(warn), &[0.0]);
+        lane.draw_vars.set_uniform(cx, id!(wave_gain), &[1.0]);
+        lane.draw_vars.set_uniform(cx, id!(eq_gain), &[1.0, 1.0, 1.0, 0.0]);
+        lane.draw_vars.set_uniform(cx, id!(head_fraction), &[0.5]);
+        lane.draw_vars.set_uniform(cx, id!(preview_span), &[0.0; 4]);
+        lane.draw_vars.set_uniform(cx, id!(warn), &[0.0]);
         let palette = makepad_look::palette::get(cx);
-        lane.draw_vars.set_uniform(cx, live_id!(light_theme), &[palette.wave_is_light() as u8 as f32]);
+        lane.draw_vars.set_uniform(cx, id!(light_theme), &[palette.wave_is_light() as u8 as f32]);
         for (id, rgba) in [
-            (live_id!(color_bg), palette.wave_bg),
-            (live_id!(color_grey), palette.wave_muted),
-            (live_id!(color_grid), palette.wave_grid),
-            (live_id!(color_grid_bar), palette.wave_bar),
-            (live_id!(color_warn), palette.wave_warn),
-            (live_id!(color_head), palette.wave_ink),
-            (live_id!(color_vocals), palette.wave_vocals),
-            (live_id!(color_drums), palette.wave_drums),
-            (live_id!(color_bass), palette.wave_bass),
-            (live_id!(color_other), palette.wave_other),
+            (id!(color_bg), palette.wave_bg),
+            (id!(color_grey), palette.wave_muted),
+            (id!(color_grid), palette.wave_grid),
+            (id!(color_grid_bar), palette.wave_bar),
+            (id!(color_warn), palette.wave_warn),
+            (id!(color_head), palette.wave_ink),
+            (id!(color_vocals), palette.wave_vocals),
+            (id!(color_drums), palette.wave_drums),
+            (id!(color_bass), palette.wave_bass),
+            (id!(color_other), palette.wave_other),
         ] {
             let color = Vec4f::from_u32(rgba);
             lane.draw_vars.set_uniform(cx, id, &[color.x, color.y, color.z, color.w]);
         }
         let accent = Vec4f::from_u32(if self.state.deck == 0 { palette.wave_accent } else { makepad_look::palette::on_wave(cx, palette.link) });
-        lane.draw_vars.set_uniform(cx, live_id!(color_loop), &[accent.x, accent.y, accent.z, 0.18]);
+        lane.draw_vars.set_uniform(cx, id!(color_loop), &[accent.x, accent.y, accent.z, 0.18]);
         let loop_scale = if self.overview && placement.is_none() {
             cols as f64 / self.state.duration.max(f64::EPSILON)
         } else {
@@ -1087,7 +1087,7 @@ impl MusicWave {
         };
         let (loop_in, loop_out) = self.state.loop_span.filter(|_| self.state.loaded)
             .map_or((0.0, 0.0), |(start, end)| (start * loop_scale - origin, end * loop_scale - origin));
-        lane.draw_vars.set_uniform(cx, live_id!(loop_span), &[loop_in as f32, loop_out as f32, 0.0, 0.0]);
+        lane.draw_vars.set_uniform(cx, id!(loop_span), &[loop_in as f32, loop_out as f32, 0.0, 0.0]);
         lane.draw_abs(cx, rect);
     }
 
@@ -1322,7 +1322,7 @@ impl Widget for MusicWave {
         self.draw_bg.color = Vec4f::from_u32(palette.wave_ruler_bg);
         self.draw_text.color = Vec4f::from_u32(palette.wave_muted);
         self.draw_rule.color = Vec4f::from_u32(palette.wave_grid);
-        for (id, rgba) in [(live_id!(color), palette.wave_head), (live_id!(glow), palette.wave_glow)] {
+        for (id, rgba) in [(id!(color), palette.wave_head), (id!(glow), palette.wave_glow)] {
             let color = Vec4f::from_u32(rgba);
             self.draw_head.draw_vars.set_uniform(cx, id, &[color.x, color.y, color.z, color.w]);
         }

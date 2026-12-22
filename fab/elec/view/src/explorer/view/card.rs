@@ -595,7 +595,7 @@ impl ExplorerView {
                     abs_pos: Some(value_box.pos), width: Size::Fixed(value_box.size.x),
                     height: Size::Fixed(value_box.size.y), ..Walk::default()
                 };
-                cx.widget_tree_insert_child(self.uid, live_id!(value_combo), self.value_combo.clone());
+                cx.widget_tree_insert_child(self.uid, id!(value_combo), self.value_combo.clone());
                 self.value_combo.draw_walk_all(cx, &mut Scope::empty(), walk);
                 if self.value_focus_pending {
                     self.value_focus_pending = false;

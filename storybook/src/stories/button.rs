@@ -274,17 +274,17 @@ fn presses(n: usize) -> String {
 fn press_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
     // Each counting button keeps a count of its own.
     if root.button(cx, ids!(basicbutton)).clicked(actions) {
-        let n = crate::stories::bump(live_id!(button_basic));
+        let n = crate::stories::bump(id!(button_basic));
         root.button(cx, ids!(basicbutton)).set_text(cx, &presses(n));
     }
 
     if root.button(cx, ids!(iconbutton)).clicked(actions) {
-        let n = crate::stories::bump(live_id!(button_icon));
+        let n = crate::stories::bump(id!(button_icon));
         root.button(cx, ids!(iconbutton)).set_text(cx, &presses(n));
     }
 
     if root.button(cx, ids!(subject)).clicked(actions) {
-        let n = crate::stories::bump(live_id!(button_subject));
+        let n = crate::stories::bump(id!(button_subject));
         root.label(cx, ids!(clicks)).set_text(cx, &times(n));
     }
 }
@@ -296,7 +296,7 @@ fn waiting_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
         waiting.set_loading(cx, loading);
     }
     if waiting.clicked(actions) {
-        let n = crate::stories::bump(live_id!(button_variants));
+        let n = crate::stories::bump(id!(button_variants));
         root.label(cx, ids!(waiting_clicks)).set_text(cx, &times(n));
     }
     let burger = root.button(cx, ids!(burger));

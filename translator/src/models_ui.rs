@@ -75,7 +75,7 @@ impl TranslatorView {
             self.view.label(cx, ids!(offer.offer_text)).set_text(cx, &models::offer_text(&list));
         }
         for i in 0..ROWS {
-            let id = |name: &str| [live_id!(settings), live_id!(models_card), LiveId::from_str(&format!("{name}{i}"))];
+            let id = |name: &str| [id!(settings), id!(models_card), LiveId::from_str(&format!("{name}{i}"))];
             let row = self.view.widget(cx, &id("m"));
             match list.get(i) {
                 Some(m) => {
@@ -148,5 +148,5 @@ impl TranslatorView {
 
 /// A widget inside model row `i` (the rows share one template).
 fn row_path(i: usize, name: &str) -> [LiveId; 4] {
-    [live_id!(settings), live_id!(models_card), LiveId::from_str(&format!("m{i}")), LiveId::from_str(name)]
+    [id!(settings), id!(models_card), LiveId::from_str(&format!("m{i}")), LiveId::from_str(name)]
 }

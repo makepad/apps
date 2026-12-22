@@ -6,24 +6,30 @@ use mod.dso.panel_styles.*
 let PairRow = Row{visible: false height: 44 spacing: 8}
 let PairName = Ink{width: Fill padding: 0}
 let QrCard = RoundedView{visible: false width: Fit height: Fit padding: 6 draw_bg.color: #xffffff draw_bg.border_radius: 10.0}
+// Both codes are this size, whatever their text: a whole number of points for each module of the longest.
+let Code = DsoQrView{width: 212 height: 212}
 
 mod.dso.panels.network_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 6
     ControlGroup{network_back := Key{text: "‹  System"} SectionTitle{width: Fill text: "Network & SSH"} network_refresh := Key{text: "Refresh"}}
-    web_section := View{visible: false width: Fill height: Fit flow: Down spacing: 6
+    // The space below keeps the next section's first line whole: on the next page of the 600 px panel.
+    web_section := View{visible: false width: Fill height: Fit flow: Down spacing: 6 padding: Inset{bottom: 14}
         SectionTitle{text: "Open in a Browser"}
         View{width: Fill height: Fit flow: Right spacing: 14
             Section{spacing: 6
                 Caption{padding: 0 text: "On this network"}
                 web_url := Value{width: Fill padding: 0 text: ""}
+                web_url_other := Caption{width: Fill padding: 0 text: ""}
                 View{width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
-                    web_url_card := QrCard{web_url_qr := DsoQrView{width: 132 height: 132}}
+                    web_url_card := QrCard{web_url_qr := Code{}}
                     web_url_note := Caption{visible: false width: Fill padding: 0 draw_text.wrap: Words text: "Anyone on this network can see and control the instrument there."}
                 }
             }
             Section{spacing: 6
                 Caption{padding: 0 text: "From anywhere"}
+                Value{width: Fill padding: 0 text: "Single-use link"}
+                Caption{width: Fill padding: 0 text: "for one browser on any network"}
                 View{width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
-                    web_link_card := QrCard{web_link_qr := DsoQrView{width: 212 height: 212}}
+                    web_link_card := QrCard{web_link_qr := Code{}}
                     View{width: Fill height: Fit flow: Down spacing: 6
                         web_link_state := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
                         web_link_new := Choice{text: "Show Link"}

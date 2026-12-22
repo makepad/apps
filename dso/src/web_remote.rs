@@ -17,7 +17,10 @@ use makepad_wasm_remote::{
 use makepad_widgets::{log, SignalToUI};
 use std::{io, net::Ipv4Addr, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}, thread, time::Duration};
 
-pub(crate) const WEB_PORT: u16 = 8080;
+/// The instrument serves where a browser looks without being told. A desktop leaves port 80,
+/// which needs root on some systems, alone.
+const fn default_port(instrument: bool) -> u16 { if instrument { 80 } else { 8080 } }
+pub(crate) const WEB_PORT: u16 = default_port(cfg!(makepad_os));
 /// The page a scanned link opens. It serves only the static files of `rtc::PEER_PAGE` and the
 /// mailbox the two ends find each other by; nothing of the instrument passes through it.
 const PEER_PAGE: &str = "https://makepad.nl/remote/";
@@ -74,6 +77,11 @@ pub(crate) fn port(mut args: impl Iterator<Item = String>, env: Option<String>, 
         else if let Some(value) = arg.strip_prefix("--web-port=") { chosen = Some(value.into()); }
     }
     chosen.map_or(Ok(default), |value| value.trim().parse().map_err(|_| format!("--web-port expects a port number, not {value:?}")))
+}
+
+/// The page at a name: `http://<name>[:port]/`.
+pub(crate) fn named_url(name: &str, port: u16) -> String {
+    if port == 80 { format!("http://{name}/") } else { format!("http://{name}:{port}/") }
 }
 
 /// The browsers of both paths, as viewers of this process's stream.
@@ -147,6 +155,9 @@ pub(crate) fn remote() -> &'static Remote {
     })
 }
 
+/// The port the panel's page is served at. None while it is not.
+pub(crate) fn served_port() -> Option<u16> { REMOTE.get()?.served_port() }
+
 /// Serves the panel on the local network. Returns at once.
 pub(crate) fn serve(port: u16) {
     if port == 0 { return; }
@@ -178,10 +189,11 @@ impl Remote {
         Ok(())
     }
 
+    fn served_port(&self) -> Option<u16> { Some(self.server.lock().unwrap().as_ref()?.port()) }
+
     /// The local address of the panel's page. None while it is not served.
     pub(crate) fn address(&self, ip: Option<Ipv4Addr>) -> Option<String> {
-        let port = self.server.lock().unwrap().as_ref()?.port();
-        Some(page_url(ip?.into(), port))
+        Some(page_url(ip?.into(), self.served_port()?))
     }
 
     /// Makes a new link for one browser. The one before ends, with its connection.
@@ -286,7 +298,16 @@ pub(crate) mod tests {
         let port = |args: &str, env: Option<&str>| super::port(args.split_whitespace().map(str::to_owned), env.map(str::to_owned), WEB_PORT);
         assert_eq!([port("", None), port("--web-port 0", Some("81")), port("--web-port=9000", None), port("--connect x", Some("81"))],
             [Ok(WEB_PORT), Ok(0), Ok(9000), Ok(81)]);
+        assert_eq!((default_port(true), default_port(false)), (80, 8080));
+        assert_eq!(WEB_PORT, default_port(cfg!(makepad_os)));
         assert!(port("--web-port", None).is_err() && port("--web-port=99999", None).is_err());
+    }
+
+    #[test]
+    fn port_80_is_left_out_of_an_address() {
+        let ip = Ipv4Addr::new(192, 0, 2, 7).into();
+        assert_eq!((named_url("rigol.local", 80), page_url(ip, 80)), ("http://rigol.local/".into(), "http://192.0.2.7/".into()));
+        assert_eq!((named_url("rigol.local", 8080), page_url(ip, 8080)), ("http://rigol.local:8080/".into(), "http://192.0.2.7:8080/".into()));
     }
 
     /// The longest link there is still fits the code on the network page.

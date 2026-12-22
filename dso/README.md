@@ -158,7 +158,7 @@ The `--extended` option includes the confirmed trigger configuration for the vie
 
 ### In a browser
 
-A running DSO serves its own panel as a web app at `http://<address>:8080/`. The address is in the startup log and, with a QR code, under System › Network. `--web-port N` or `MAKEPAD_DSO_WEB_PORT` chooses another port, and 0 turns the server off. Anyone who can reach that port sees the waveforms and can change the settings, as with the LAN stream. A DSO that only views another one's stream serves nothing: open the page of the one attached to the instrument.
+A running DSO serves its own panel as a web app: at `http://rigol.local/` on the instrument, which announces that name over mDNS, and at `http://<address>:8080/` on a desktop. The address is in the startup log and, with a QR code, under System › Network & SSH. While the name cannot be announced, as when another program holds the mDNS port, the page shows the numeric address instead. `--web-port N` or `MAKEPAD_DSO_WEB_PORT` chooses another port, and 0 turns the server off. Anyone who can reach that port sees the waveforms and can change the settings, as with the LAN stream. A DSO that only views another one's stream serves nothing: open the page of the one attached to the instrument.
 
 From another network, tap **Show Link** on the same page and scan the code. The link admits one browser, which then talks to the instrument directly over an encrypted WebRTC connection. A link nobody used ends after ten minutes. **End Link** ends it at once.
 

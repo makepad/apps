@@ -1,12 +1,14 @@
-//! Static ARM64 MakepadOS link for `makepad-dso-os` at 1 GiB using `jit_aarch64.ld`,
-//! `makepad-os-std-shim`, and a local static `libunwind.a` / `libgcc_eh.a`.
+//! Static ARM64 MakepadOS link for `makepad-dso-os`: `linker.ld` at 1 GiB, every C symbol from
+//! `makepad-os-std-shim`, and the unwinder from a local static archive (nothing is downloaded).
+//! `.cargo/config.toml` picks the toolchain's own LLD, so the link is the same on every host.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=linker.ld");
     println!("cargo:rerun-if-env-changed=MAKEPADOS_ARM64_UNWIND");
-    println!("cargo:rerun-if-env-changed=CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER");
+    println!("cargo:rerun-if-env-changed=CC");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
@@ -14,55 +16,37 @@ fn main() {
         panic!("makepad-dso-os builds only for aarch64-unknown-linux-gnu (got {target_arch}-{target_os})");
     }
 
-    let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let ld_script = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("linker.ld");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let ld_script = dir.join("../../../os/jit_host/linker/jit_aarch64.ld");
-    println!("cargo:rerun-if-changed={}", ld_script.display());
 
+    // std's and the libc crate's `-l` lines: `makepad-os-std-shim` has the symbols.
     for lib in ["c", "m", "rt", "pthread", "dl", "util", "gcc_s", "unwind"] {
         std::fs::write(out.join(format!("lib{lib}.a")), b"!<arch>\n")
             .expect("write empty archive");
     }
     println!("cargo:rustc-link-search=native={}", out.display());
 
-    let unwind_a = find_arm64_unwind().expect(
-        "no static aarch64 unwind archive found; set MAKEPADOS_ARM64_UNWIND or install local Android NDK under $HOME/.makepad",
-    );
+    let unwind_a = find_arm64_unwind().unwrap_or_else(|| panic!(
+        "no static aarch64 unwind archive found. Provide one of:\n\
+         \x20 1. MAKEPADOS_ARM64_UNWIND=<path to an aarch64 libgcc_eh.a or libunwind.a>\n\
+         \x20 2. the GNU cross compiler: aarch64-linux-gnu-gcc (or CC) on PATH, which brings libgcc_eh.a\n\
+         \x20 3. an Android NDK at $HOME/.makepad/android_*/ndk/*, which brings libunwind.a"
+    ));
+    println!("cargo:rerun-if-changed={}", unwind_a.display());
 
-    let linker = std::env::var("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER").unwrap_or_default();
-    let encoded_flags = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
-    let direct_lld = linker_is_lld(&linker)
-        || encoded_flags.contains("linker-flavor=ld.lld")
-        || (linker.is_empty() && cfg!(target_os = "macos"));
-
-    if direct_lld {
-        for arg in ["-static", "--gc-sections", "--icf=safe", "--eh-frame-hdr", "-z", "noexecstack", "--error-limit=0"] {
-            println!("cargo:rustc-link-arg-bins={arg}");
-        }
-        println!("cargo:rustc-link-arg-bins=-T{}", ld_script.display());
-        println!("cargo:rustc-link-arg-bins={}", unwind_a.display());
-    } else {
-        for arg in ["-nostdlib", "-nostartfiles", "-static", "-no-pie", "-Wl,--eh-frame-hdr", "-Wl,-z,noexecstack", "-Wl,--error-limit=0"] {
-            println!("cargo:rustc-link-arg-bins={arg}");
-        }
-        println!("cargo:rustc-link-arg-bins=-Wl,-T,{}", ld_script.display());
-        println!("cargo:rustc-link-arg-bins={}", unwind_a.display());
+    for arg in ["-static", "--gc-sections", "--icf=safe", "--eh-frame-hdr", "-z", "noexecstack", "--error-limit=0"] {
+        println!("cargo:rustc-link-arg-bins={arg}");
     }
+    println!("cargo:rustc-link-arg-bins=-T{}", ld_script.display());
+    println!("cargo:rustc-link-arg-bins={}", unwind_a.display());
 }
 
-fn linker_is_lld(linker: &str) -> bool {
-    Path::new(linker)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|name| name == "rust-lld" || name == "ld.lld" || name.ends_with("-lld"))
-}
-
+/// `MAKEPADOS_ARM64_UNWIND`, then the GNU cross compiler's, then the newest Android NDK's.
 fn find_arm64_unwind() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("MAKEPADOS_ARM64_UNWIND") {
         let path = PathBuf::from(explicit);
-        if path.is_file() {
-            return Some(path);
-        }
+        assert!(path.is_file(), "MAKEPADOS_ARM64_UNWIND is not a file: {}", path.display());
+        return Some(path);
     }
     let cc_candidates: Vec<String> = match std::env::var("CC") {
         Ok(cc) if !cc.is_empty() => vec![cc],

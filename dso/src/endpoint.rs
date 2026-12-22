@@ -1,14 +1,29 @@
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io,
-    os::unix::{fs::{FileTypeExt, OpenOptionsExt, PermissionsExt}, io::AsRawFd, net::{UnixListener, UnixStream}},
     path::{Path, PathBuf},
+};
+#[cfg(not(target_arch = "wasm32"))]
+use std::{
+    fs::OpenOptions,
+    os::unix::{fs::{FileTypeExt, OpenOptionsExt, PermissionsExt}, io::AsRawFd, net::{UnixListener, UnixStream}},
 };
 
 pub const MAX_SOURCE: usize = 256 * 1024;
 /// The local control owner allows eight seconds for a UI evaluation.
 pub const CONTROL_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 
+#[cfg(target_arch = "wasm32")]
+pub fn directory() -> io::Result<PathBuf> { Err(crate::host::unsupported()) }
+
+#[cfg(target_arch = "wasm32")]
+pub fn bind(directory: &Path, name: &str) -> io::Result<(crate::host::UnixListener, Bound)> {
+    let path = directory.join(format!("{name}.sock"));
+    let lock = File::create(directory.join(format!("{name}.lock")))?;
+    Ok((crate::host::UnixListener::bind(&path)?, Bound { path, _lock: lock }))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn directory() -> io::Result<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     unsafe extern "C" { fn geteuid() -> u32; }
@@ -37,6 +52,7 @@ impl Drop for Bound {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(makepad_os, allow(dead_code))]
 pub fn bind(directory: &Path, name: &str) -> io::Result<(UnixListener, Bound)> {
     unsafe extern "C" {

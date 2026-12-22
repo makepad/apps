@@ -1,4 +1,5 @@
-use std::time::{Duration,Instant};
+use crate::host::Instant;
+use std::time::Duration;
 
 /// Auto preserves the existing 450 ms phosphor half-life. The numbered settings
 /// specify a visible duration, with an eight-stop fade to display black.

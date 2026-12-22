@@ -581,7 +581,8 @@ impl Widget for AudioPlot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use crate::host::Instant;
+    use std::time::Duration;
 
     #[test]
     fn radar_leaves_unsampled_age_sectors_empty_and_keeps_lufs_and_rms_distinct() {

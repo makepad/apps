@@ -3,7 +3,7 @@ use crate::{
     replay_record::{self as storage, Record},
     *,
 };
-use makepad_widgets::makepad_platform::thread::{Class, TaskHandle, TaskPool};
+use makepad_widgets::makepad_platform::thread::{Class, FrameJob, TaskPool};
 use std::sync::Arc;
 
 const PREVIEW_SECONDS: f64 = 4.;
@@ -72,7 +72,7 @@ pub struct Panel {
     plan: Result<Arc<Plan>, String>,
     driver: ReplayDrive,
     confirmation: Confirm,
-    task: Option<TaskHandle<Result<Finished, String>>>,
+    task: Option<FrameJob<Result<Finished, String>>>,
     message: String,
     pub(super) last_file: Option<std::path::PathBuf>,
 }
@@ -210,7 +210,7 @@ impl Panel {
         let record = self.record.clone();
         let slot = self.slot + 1;
         self.task = Some(
-            pool.submit(Class::Background, move || match op {
+            pool.submit_frame_job(Class::Background, move || match op {
                 FileOp::Load => storage::load(&path).map(|r| Finished::Loaded(r, path)),
                 FileOp::Save(overwrite) => {
                     let r = record.ok_or("Capture a record first")?;

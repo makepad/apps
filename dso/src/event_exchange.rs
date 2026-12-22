@@ -5,7 +5,7 @@ use crate::{
     raw_record::{Record, Tool},
     *,
 };
-use makepad_widgets::makepad_platform::thread::{Class, TaskHandle, TaskPool};
+use makepad_widgets::makepad_platform::thread::{Class, FrameJob, TaskPool};
 use std::{
     fs,
     io::{self, Write},
@@ -14,7 +14,7 @@ use std::{
 
 #[derive(Default)]
 pub(crate) struct Exchange {
-    export: Option<TaskHandle<Result<PathBuf, String>>>,
+    export: Option<FrameJob<Result<PathBuf, String>>>,
     pub saved: Option<PathBuf>,
     pending: Option<(Channel, TriggerSlope, f64, Instant, Option<Instant>)>,
 }
@@ -144,7 +144,7 @@ impl Instrument {
         }
         let c = self.raw.search.criteria;
         self.raw.event_io.export = Some(
-            pool.submit(Class::Background, move || save_csv(&r, c).map_err(|e| e.to_string()))
+            pool.submit_frame_job(Class::Background, move || save_csv(&r, c).map_err(|e| e.to_string()))
                 .map_err(|e| e.to_string())?,
         );
         self.raw.event_io.saved = None;
@@ -200,7 +200,7 @@ impl Instrument {
 }
 
 fn save_csv(r: &Record, c: Criteria) -> io::Result<PathBuf> {
-    let dir = crate::capture_directory("Documents");
+    let dir = crate::capture_directory("Documents")?;
     fs::create_dir_all(&dir)?;
     let stamp =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();

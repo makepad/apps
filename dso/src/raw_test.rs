@@ -93,7 +93,7 @@ pub(crate) struct TestRun {
     pub failures: VecDeque<(Record, f64)>,
     pub last_id: Option<u64>,
     pub viewing: Option<usize>,
-    session: Option<std::time::Instant>,
+    session: Option<crate::host::Instant>,
 }
 
 impl TestRun {
@@ -109,7 +109,7 @@ impl TestRun {
         self.viewing = None;
     }
 
-    pub fn observe(&mut self, frame: Option<&crate::capture::Frame>, session: Option<std::time::Instant>) -> bool {
+    pub fn observe(&mut self, frame: Option<&crate::capture::Frame>, session: Option<crate::host::Instant>) -> bool {
         if !self.running { return false; }
         if session != self.session {
             self.running = false;
@@ -137,7 +137,7 @@ impl TestRun {
         true
     }
 
-    pub fn start(&mut self, session: Option<std::time::Instant>) -> bool {
+    pub fn start(&mut self, session: Option<crate::host::Instant>) -> bool {
         if self.rule.is_none() { return false; }
         if self.session != session { self.last_id = None; }
         self.session = session;

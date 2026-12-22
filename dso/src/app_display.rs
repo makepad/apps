@@ -89,11 +89,20 @@ impl App {
         }
     }
 
+    /// Passes the scope's stream in from the web page that hosts this viewer, and this
+    /// viewer's requests and controls out.
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn serve_host_page(&mut self, cx: &mut Cx, event: &Event) {
+        const LINES: u32 = 2;
+        let Some(capture) = &cx.get_global::<Instrument>().capture else { return };
+        if let Event::WebHostBytes(message) = event { capture.host_bytes(message.channel, &message.bytes); }
+        if let Some(lines) = capture.host_lines() { cx.send_web_host_bytes(LINES, lines); }
+    }
+
     pub(super) fn tick_screenshot(&mut self, cx: &mut Cx) {
         if std::mem::take(&mut cx.get_global::<Instrument>().save_picture) && self.pending_picture.is_none() {
-            let directory = capture_directory("Pictures");
-            match std::fs::create_dir_all(&directory) {
-                Ok(()) => {
+            match capture_directory("Pictures").and_then(|dir| std::fs::create_dir_all(&dir).map(|()| dir)) {
+                Ok(directory) => {
                     let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
                     let path = directory.join(format!("capture-{millis}.png"));
                     let id = cx.capture_next_frame_to_file(path.clone());
@@ -137,6 +146,14 @@ impl App {
                 state.snapshot = Some(capture.latest());
                 state.capture = Some(capture);
             }
+            Err(reason) => state.startup_error = reason,
+        }
+        // Only the DSO that reads the instrument has its stream to pass on. One started beside
+        // the instrument's own leaves the usual port to it.
+        #[cfg(not(target_arch = "wasm32"))]
+        match web_remote::port(std::env::args().skip(1), std::env::var("MAKEPAD_DSO_WEB_PORT").ok(), if lane { 0 } else { web_remote::WEB_PORT }) {
+            Ok(port) if !state.viewer => web_remote::serve(port),
+            Ok(_) => {}
             Err(reason) => state.startup_error = reason,
         }
         cx.set_global(state);
@@ -407,6 +424,7 @@ impl App {
         if self.has_settings_modal && !cx.get_global::<Instrument>().focus { self.sync_settings_overflow(cx); }
         cx.get_global::<Instrument>().finish_download();
         cx.get_global::<Instrument>().finish_event_work();
+        if let Some(capture) = &cx.get_global::<Instrument>().capture { capture.step_spectra(); }
         let state=cx.get_global::<Instrument>(); state.dirty |= state.fra.poll();
         #[cfg(target_os = "macos")]
         self.logger.tick(cx, &self.ui, &self.panel);

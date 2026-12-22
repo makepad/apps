@@ -8,7 +8,7 @@ pub(crate) struct Record {
     pub deep: bool,
     pub extrema: Arc<[(u32,u32)]>,
     pub id: u64,
-    pub session: Option<std::time::Instant>,
+    pub session: Option<crate::host::Instant>,
     pub channel: Channel,
     pub scale: f64,
     pub offset: f64,
@@ -95,7 +95,7 @@ pub(crate) struct Inspector {
 }
 
 impl Inspector {
-    pub fn freeze(&mut self, ch: Channel, frame: Option<&Frame>, session:Option<std::time::Instant>) {
+    pub fn freeze(&mut self, ch: Channel, frame: Option<&Frame>, session:Option<crate::host::Instant>) {
         if self.test.rule.as_ref().is_some_and(|r| r.base().channel != ch) {
             self.test = Default::default();
         }

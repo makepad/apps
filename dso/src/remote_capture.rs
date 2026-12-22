@@ -1,22 +1,26 @@
 //! Reader for the DSO1 wire format specified in STREAM.md. The forwarded Unix
-//! socket, SSH's standard output and a MakepadOS scope's LAN stream carry the
-//! identical sequence of records.
+//! socket, SSH's standard output, a MakepadOS scope's LAN stream and the page that
+//! hosts a web build carry the identical sequence of records.
 use crate::stream::ChannelFormat;
 use super::{
     invalid, Channel, Control, Coupling, Frame, Shared, Snapshot, TriggerSettings, TriggerStatus,
     RESPONSE_LIMIT,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+#[cfg(not(target_arch = "wasm32"))]
 use std::os::fd::{AsFd, AsRawFd, RawFd};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::Ordering, mpsc::Receiver, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use crate::host::{Instant, UnixStream};
+use std::time::Duration;
 
 const HEADER: usize = 168;
+/// Opens every subscription: envelopes of all inputs.
+const SUBSCRIBE: &[u8] = b"DSO2\nDSO3\n";
 const STALE: Duration = Duration::from_secs(3);
 /// The longest wait for input before the reader checks for a stop request.
 const POLL: Duration = Duration::from_millis(250);
@@ -82,13 +86,15 @@ impl ControlRoute {
     fn send(&mut self, control: Control) -> io::Result<()> {
         match self {
             Self::Socket(path) => send(path, control),
-            Self::Tcp(link) => {
-                let line = crate::stream::encode_control_line(control)
-                    .ok_or_else(|| invalid(format!("{control:?} is not available over a LAN stream")))?;
-                link.write_all(line.as_bytes())
-            }
+            Self::Tcp(link) => link.write_all(control_line(control)?.as_bytes()),
         }
     }
+}
+
+/// The `CTL` line that carries `control` on the stream's own connection.
+fn control_line(control: Control) -> io::Result<String> {
+    crate::stream::encode_control_line(control)
+        .ok_or_else(|| invalid(format!("{control:?} is not available over a LAN stream")))
 }
 
 struct Channels {
@@ -348,12 +354,16 @@ trait Readable: Read {
     fn readable(&self) -> io::Result<bool>;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Readable for File {
     fn readable(&self) -> io::Result<bool> { poll_input(self.as_raw_fd()) }
 }
 
 impl Readable for UnixStream {
+    #[cfg(not(target_arch = "wasm32"))]
     fn readable(&self) -> io::Result<bool> { poll_input(self.as_raw_fd()) }
+    #[cfg(target_arch = "wasm32")]
+    fn readable(&self) -> io::Result<bool> { Err(crate::host::unsupported()) }
 }
 
 /// A LAN stream's read timeout bounds each read instead of `poll`.
@@ -362,6 +372,7 @@ impl Readable for TcpStream {
 }
 
 // POLLIN, HUP and ERR all warrant a read: a closing pipe can still hold complete records.
+#[cfg(not(target_arch = "wasm32"))]
 fn poll_input(fd: RawFd) -> io::Result<bool> {
     #[repr(C)]
     struct PollFd {
@@ -388,16 +399,14 @@ fn poll_input(fd: RawFd) -> io::Result<bool> {
     }
 }
 
-// Wait before reading an unbuffered fd so stdin can stay open across a long
-// acquisition gap and a dropped viewer always releases its capture worker.
-struct Reader<'a, R, W> {
-    source: R,
-    shared: &'a Shared,
+/// One connection to a publisher, whatever carries its records: what this viewer has
+/// asked for, and the settings reported between acquisitions.
+struct Session {
+    can_control: bool,
+    /// Request lines reach the publisher. A plain pipe carries what it was started with.
+    negotiates: bool,
     last_complete: Instant,
-    last_input: Instant,
     waiting: bool,
-    socket: bool,
-    negotiation: Option<W>,
     digital_requested: bool,
     phase_requested: bool,
     supports_instrument_settings: bool,
@@ -407,70 +416,154 @@ struct Reader<'a, R, W> {
     path_requested: bool,
     path_supported: bool,
     negotiated: bool,
+    family: crate::trigger_family::Settings,
+    generator: Option<crate::generator::Settings>,
+    path: crate::trigger_path::Settings,
+    options: crate::input_options::All,
+}
+
+impl Session {
+    fn open(shared: &Shared, can_control: bool, negotiates: bool) -> Self {
+        *shared.session_started.lock().unwrap() = Some(Instant::now());
+        shared.logic.publish_remote(super::LogicSnapshot { status: "Waiting for DSO4 digital data (dso-stream --logic)".into(), ..Default::default() });
+        Self {
+            can_control, negotiates, last_complete: Instant::now(), waiting: false,
+            digital_requested: false, phase_requested: false, supports_instrument_settings: false,
+            generator_requested: false, generator_supported: false, generator_current: false,
+            path_requested: false, path_supported: false, negotiated: false,
+            family: Default::default(), generator: None, path: Default::default(), options: Default::default(),
+        }
+    }
+
+    /// Older publishers stop parsing after an unknown version. Their supported features
+    /// must be negotiated first on a new connection when the wanted set changes.
+    fn needs_new_connection(&self, shared: &Shared) -> bool {
+        let sampling_changed = shared.logic.watched() != self.digital_requested || shared.phase_wanted() != self.phase_requested;
+        let optional_changed = shared.trigger_path_wanted.load(Ordering::Acquire) != self.path_requested
+            || shared.generator_wanted.load(Ordering::Acquire) != self.generator_requested;
+        let unknown_extension = self.path_requested && !self.path_supported || self.generator_requested && !self.generator_supported;
+        self.negotiated && (sampling_changed && !self.supports_instrument_settings
+            || unknown_extension && (sampling_changed || optional_changed))
+    }
+
+    /// The request lines for whatever this viewer newly wants, or no longer does.
+    fn requests(&mut self, shared: &Shared) -> Vec<u8> {
+        let mut lines = Vec::new();
+        let digital = shared.logic.watched();
+        if digital != self.digital_requested {
+            lines.extend(if digital { b"DSO4\n" } else { b"DSO3\n" });
+            self.digital_requested = digital;
+        }
+        let phase = shared.phase_wanted();
+        if phase != self.phase_requested {
+            lines.extend(if phase { b"DSO5\n" } else { b"NOXY\n" });
+            self.phase_requested = phase;
+        }
+        if !self.negotiated {
+            lines.extend(b"DSO6\nDSO7\nDSO8\n");
+            self.negotiated = true;
+        }
+        let path = shared.trigger_path_wanted.load(Ordering::Acquire);
+        if path != self.path_requested {
+            lines.extend(if path { b"DSOA\n" } else { b"NOTR\n" });
+            self.path_requested = path;
+        }
+        let generator = shared.generator_wanted.load(Ordering::Acquire);
+        if generator != self.generator_requested {
+            lines.extend(if generator { b"DSOB\n" } else { b"NOGN\n" });
+            self.generator_requested = generator;
+            self.generator_current = false;
+        }
+        lines
+    }
+
+    /// Clears the picture once when complete records stop arriving.
+    fn check_stale(&mut self, shared: &Shared) {
+        if !self.waiting && self.last_complete.elapsed() >= STALE {
+            shared.publish("Waiting for a complete stream frame".into(), None, None, None, None);
+            self.waiting = true;
+        }
+    }
+
+    fn settle(&self, setup: &mut super::InputSetup) {
+        setup.options = self.options;
+        setup.trigger_family = self.family;
+        if !self.negotiates || self.generator_requested && self.generator_current { setup.generator = self.generator; }
+        if !self.negotiates || self.path_requested { setup.trigger_path = self.path; }
+    }
+
+    fn apply(&mut self, record: Record, shared: &Shared) {
+        self.last_complete = Instant::now();
+        self.waiting = false;
+        let live = if self.can_control { "Remote stream" } else { "Read-only stream" };
+        match record {
+            Record::Generator(next) => {
+                self.generator = next;
+                self.generator_supported = true;
+                self.generator_current = true;
+            }
+            Record::TriggerPath(next) => {
+                self.path = next;
+                self.path_supported = true;
+            }
+            Record::TriggerFamily(next) => {
+                self.family = next;
+                self.supports_instrument_settings = true;
+            }
+            Record::InputOptions(confirmed) => self.options = confirmed,
+            Record::Logic(s) => return shared.logic.publish_remote(s),
+            Record::Channels(batch) => {
+                let status = if batch.frames.iter().any(Option::is_some) { live }
+                    else if batch.enabled.is_some() { "Waiting for remote waveform" } else { "Remote instrument is disconnected" };
+                let mut setup = super::InputSetup::from_frames(&batch.frames);
+                self.settle(&mut setup);
+                return shared.publish_channels(status.into(), batch.frames, batch.active, batch.enabled, batch.trigger, batch.ethernet_ip, Some(setup));
+            }
+            Record::Frame(frame) => {
+                let channels = frame.channel_enabled;
+                let trigger = frame.trigger;
+                return shared.publish(live.into(), Some(frame), Some(channels), trigger, None);
+            }
+            Record::Gap(channels, trigger) => {
+                let status = if channels.is_some() { "Waiting for remote waveform" } else { "Remote instrument is disconnected" };
+                return shared.publish(status.into(), None, channels, trigger, None);
+            }
+        }
+        // A setting shows at once: an instrument that is stopped sends no further waveform.
+        shared.revise_setup(|setup| self.settle(setup));
+    }
+}
+
+// Wait before reading an unbuffered fd so stdin can stay open across a long
+// acquisition gap and a dropped viewer always releases its capture worker.
+struct Reader<'a, R, W> {
+    source: R,
+    shared: &'a Shared,
+    session: Session,
+    last_input: Instant,
+    negotiation: Option<W>,
 }
 
 impl<R: Readable, W: Write> Read for Reader<'_, R, W> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         loop {
             if let Some(tx) = &mut self.negotiation {
-                let wanted = self.shared.logic.watched();
-                let phase = self.shared.phase_wanted();
-                let path=self.shared.trigger_path_wanted.load(Ordering::Acquire);
-                let generator=self.shared.generator_wanted.load(Ordering::Acquire);
-                let missing_path = self.path_requested && !self.path_supported;
-                let missing_generator = self.generator_requested && !self.generator_supported;
-                let unknown_extension = missing_path || missing_generator;
-                let sampling_changed = wanted != self.digital_requested || phase != self.phase_requested;
-                let optional_changed = path != self.path_requested || generator != self.generator_requested;
-                if self.negotiated && (sampling_changed && !self.supports_instrument_settings
-                    || unknown_extension && (sampling_changed || optional_changed)) {
-                    // Older publishers stop parsing after an unknown version.
-                    // Re-negotiate their supported features first on a new socket.
+                if self.session.needs_new_connection(self.shared) {
                     return Err(io::Error::new(io::ErrorKind::ConnectionReset, "Updating legacy stream subscriptions"));
                 }
-                if wanted != self.digital_requested {
-                    tx.write_all(if wanted { b"DSO4\n" } else { b"DSO3\n" })?;
-                    self.digital_requested = wanted;
-                }
-                if phase != self.phase_requested {
-                    tx.write_all(if phase { b"DSO5\n" } else { b"NOXY\n" })?;
-                    self.phase_requested = phase;
-                }
-                if !self.negotiated {
-                    tx.write_all(b"DSO6\nDSO7\nDSO8\n")?;
-                    self.negotiated = true;
-                }
-                if path != self.path_requested {
-                    tx.write_all(if path { b"DSOA\n" } else { b"NOTR\n" })?;
-                    self.path_requested=path;
-                }
-                if generator != self.generator_requested {
-                    tx.write_all(if generator {b"DSOB\n"} else {b"NOGN\n"})?;
-                    self.generator_requested=generator;
-                    self.generator_current=false;
-                }
+                let lines = self.session.requests(self.shared);
+                if !lines.is_empty() { tx.write_all(&lines)?; }
             }
             if self.shared.stopping.load(Ordering::Acquire) {
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
-            if self.socket && self.last_input.elapsed() >= STALE {
+            if self.session.negotiates && self.last_input.elapsed() >= STALE {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "Waveform stream is idle",
                 ));
             }
-            if self.last_complete.elapsed() >= STALE {
-                if !self.waiting {
-                    self.shared.publish(
-                        "Waiting for a complete stream frame".into(),
-                        None,
-                        None,
-                        None,
-                        None,
-                    );
-                    self.waiting = true;
-                }
-            }
+            self.session.check_stale(self.shared);
             if self.source.readable()? {
                 match self.source.read(bytes) {
                     // A LAN stream's read timeout elapsed without data.
@@ -494,75 +587,78 @@ fn receive<R: Readable, W: Write>(
     can_control: bool,
     negotiation: Option<W>,
 ) -> io::Result<()> {
-    *shared.session_started.lock().unwrap() = Some(Instant::now());
-    shared.logic.publish_remote(super::LogicSnapshot { status: "Waiting for DSO4 digital data (dso-stream --logic)".into(), ..Default::default() });
-    let mut reader = Reader {
-        source,
-        shared,
-        last_complete: Instant::now(),
-        last_input: Instant::now(),
-        waiting: false,
-        socket: negotiation.is_some(),
-        negotiation,
-        digital_requested: false,
-        phase_requested: false,
-        supports_instrument_settings: false,
-        generator_requested:false, generator_supported:false, generator_current:false,
-        path_requested:false, path_supported:false,
-        negotiated: false,
-    };
-    let mut family = Default::default();
-    let mut generator=None;
-    let mut path=Default::default();
-    let mut options = crate::input_options::All::default();
+    let session = Session::open(shared, can_control, negotiation.is_some());
+    let mut reader = Reader { source, shared, session, last_input: Instant::now(), negotiation };
     while let Some(record) = decode(&mut reader)? {
-        reader.last_complete = Instant::now();
-        reader.waiting = false;
-        match record {
-            Record::Generator(next)=>{generator=next;reader.generator_supported=true;reader.generator_current=true;}
-            Record::TriggerPath(next)=>{path=next;reader.path_supported=true;}
-            Record::TriggerFamily(next) => { family=next; reader.supports_instrument_settings=true; }
-            Record::InputOptions(confirmed) => {
-                options = confirmed;
-            }
-            Record::Logic(s) => shared.logic.publish_remote(s),
-            Record::Channels(batch) => {
-                let status = if batch.frames.iter().any(Option::is_some) {
-                    if can_control { "Remote stream" } else { "Read-only stream" }
-                } else if batch.enabled.is_some() { "Waiting for remote waveform" } else { "Remote instrument is disconnected" };
-                let mut setup = super::InputSetup::from_frames(&batch.frames);
-                setup.options = options;
-                setup.trigger_family = family;
-                if !reader.socket || reader.generator_requested && reader.generator_current {setup.generator=generator;}
-                if reader.path_requested || !reader.socket {setup.trigger_path=path;}
-                shared.publish_channels(status.into(), batch.frames, batch.active, batch.enabled, batch.trigger, batch.ethernet_ip, Some(setup));
-            }
-            Record::Frame(frame) => {
-                let channels = frame.channel_enabled;
-                let trigger = frame.trigger;
-                let status = if can_control {
-                    "Remote stream"
-                } else {
-                    "Read-only stream"
-                };
-                shared.publish(status.into(), Some(frame), Some(channels), trigger, None);
-            }
-            Record::Gap(channels, trigger) => {
-                let status = if channels.is_some() {
-                    "Waiting for remote waveform"
-                } else {
-                    "Remote instrument is disconnected"
-                };
-                shared.publish(status.into(), None, channels, trigger, None);
-            }
-        }
+        reader.session.apply(record, shared);
     }
     Ok(())
 }
 
+/// The stream as the web page that hosts this viewer delivers it: the page owns the
+/// connection, hands over whole publications, and takes the viewer's lines back.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
+pub(super) struct HostLink {
+    /// Present while the page's connection is up.
+    session: Option<Session>,
+    /// Lines waiting for the page, in order.
+    outbox: Vec<u8>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl HostLink {
+    /// The page's connection came up, or was lost and is being made again.
+    pub(super) fn connected(&mut self, up: bool, shared: &Shared) {
+        self.outbox.clear();
+        if up {
+            self.outbox.extend(SUBSCRIBE);
+            self.session = Some(Session::open(shared, true, true));
+        } else if self.session.take().is_some() {
+            lost(HOST_PAGE, "connection lost", shared);
+        }
+    }
+
+    /// Shows the records of one message, in order.
+    pub(super) fn publication(&mut self, mut bytes: &[u8], shared: &Shared) {
+        let Some(session) = &mut self.session else { return };
+        loop {
+            match decode(&mut bytes) {
+                Ok(Some(record)) => session.apply(record, shared),
+                Ok(None) => return,
+                Err(e) => return shared.publish(format!("{HOST_PAGE} · {e}"), None, None, None, None),
+            }
+        }
+    }
+
+    pub(super) fn send(&mut self, control: Control) -> Result<(), String> {
+        if self.session.is_none() {
+            return Err("The instrument is disconnected.".into());
+        }
+        self.outbox.extend(control_line(control).map_err(|e| e.to_string())?.as_bytes());
+        Ok(())
+    }
+
+    /// The lines the page should send now, if any. Called every frame, so it also
+    /// notices a stream that has gone quiet.
+    pub(super) fn lines(&mut self, shared: &Shared) -> Option<Vec<u8>> {
+        let session = self.session.as_mut()?;
+        session.check_stale(shared);
+        let mut lines = std::mem::take(&mut self.outbox);
+        lines.extend(session.requests(shared));
+        (!lines.is_empty()).then_some(lines)
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(super) const HOST_PAGE: &str = "Scope stream";
+
 pub(super) fn run(input: Input, can_control: bool, shared: Arc<Shared>) {
     match input {
         Input::Stdin => {
+            #[cfg(target_arch = "wasm32")]
+            let result: io::Result<()> = Err(crate::host::unsupported());
+            #[cfg(not(target_arch = "wasm32"))]
             let result = io::stdin()
                 .as_fd()
                 .try_clone_to_owned()
@@ -577,14 +673,14 @@ pub(super) fn run(input: Input, can_control: bool, shared: Arc<Shared>) {
         Input::Socket(path) => reconnect(&path.display().to_string(), &shared, || {
             UnixStream::connect(&path).and_then(|mut socket| {
                 socket.set_write_timeout(Some(Duration::from_secs(2)))?;
-                socket.write_all(b"DSO2\nDSO3\n")?;
+                socket.write_all(SUBSCRIBE)?;
                 let negotiation = socket.try_clone()?;
                 receive(socket, &shared, can_control, Some(negotiation))
             })
         }),
         Input::Tcp(address, link) => reconnect(&address, &shared, || {
             let session = connect(&address).and_then(|mut socket| {
-                socket.write_all(b"DSO2\nDSO3\n")?;
+                socket.write_all(SUBSCRIBE)?;
                 link.attach(Some(socket.try_clone()?));
                 receive(socket, &shared, can_control, Some(link.clone()))
             });
@@ -594,6 +690,12 @@ pub(super) fn run(input: Input, can_control: bool, shared: Arc<Shared>) {
     }
 }
 
+/// Shows that a connection ended and that its carrier is making the next one.
+fn lost(label: &str, reason: &str, shared: &Shared) {
+    shared.logic.reset();
+    shared.publish(format!("{label} · {reason} · reconnecting"), None, None, None, None);
+}
+
 /// Runs `session` until the capture stops, reporting each loss and retrying after a pause.
 fn reconnect(label: &str, shared: &Shared, mut session: impl FnMut() -> io::Result<()>) {
     while !shared.stopping.load(Ordering::Acquire) {
@@ -601,8 +703,7 @@ fn reconnect(label: &str, shared: &Shared, mut session: impl FnMut() -> io::Resu
             .err()
             .map(|e| e.to_string())
             .unwrap_or_else(|| "stream closed".into());
-        shared.logic.reset();
-        shared.publish(format!("{label} · {reason} · reconnecting"), None, None, None, None);
+        lost(label, &reason, shared);
         if !shared.stopping.load(Ordering::Acquire) {
             thread::park_timeout(Duration::from_millis(600));
         }
@@ -676,7 +777,7 @@ fn command(c: Control) -> String {
 fn send(path: &Path, control: Control) -> io::Result<()> {
     let mut socket = UnixStream::connect(path)?;
     socket.set_write_timeout(Some(Duration::from_secs(3)))?;
-    socket.set_read_timeout(Some(crate::control::CONTROL_REPLY_TIMEOUT))?;
+    socket.set_read_timeout(Some(crate::endpoint::CONTROL_REPLY_TIMEOUT))?;
     socket.write_all(command(control).as_bytes())?;
     socket.shutdown(Shutdown::Write)?;
     let mut reply = String::new();
@@ -813,6 +914,29 @@ mod tests {
         let mut duplicate = bytes;
         duplicate[16 + HEADER + 4 + 36] = 1;
         assert!(decode(&mut duplicate.as_slice()).is_err());
+    }
+
+    #[test]
+    fn host_page_shows_a_setting_with_the_waveform_it_has_and_takes_a_picture_twice() {
+        let shared = Shared::new(String::new());
+        let mut page = HostLink::default();
+        page.connected(true, &shared);
+        let latest = || shared.mailbox.lock().unwrap().latest.clone();
+        for _ in 0..2 { page.publication(&two_channel_packet(), &shared); }
+        let shown = latest();
+        assert_eq!((shown.status.as_str(), shown.setup.options[0].probe_ratio), ("Remote stream", None));
+
+        let mut options = crate::input_options::All::default();
+        options[0].probe_ratio = Some(10.0);
+        let mut states = Vec::new();
+        crate::input_options::write(&mut states, options).unwrap();
+        page.publication(&states, &shared);
+        let revised = latest();
+        assert!(!Arc::ptr_eq(&shown, &revised), "the panel sees a new snapshot");
+        assert_eq!(revised.setup.options, options);
+        assert!(Arc::ptr_eq(shown.frames[0].as_ref().unwrap(), revised.frames[0].as_ref().unwrap()));
+        page.publication(&two_channel_packet(), &shared);
+        assert_eq!(latest().setup.options, options);
     }
 
     #[test]

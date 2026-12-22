@@ -3,7 +3,7 @@ use crate::{
     bus_record::Record,
     *,
 };
-use makepad_widgets::makepad_platform::thread::{Class, TaskHandle, TaskPool};
+use makepad_widgets::makepad_platform::thread::{Class, FrameJob, TaskPool};
 use std::{fs, io::BufWriter, path::PathBuf};
 
 enum Completed {
@@ -22,7 +22,7 @@ pub struct Inspector {
     pub detail: bool,
     compact: bool,
     revision: u64,
-    task: Option<(u64, TaskHandle<Result<Completed, String>>)>,
+    task: Option<(u64, FrameJob<Result<Completed, String>>)>,
 }
 pub const ROWS: usize = 4;
 impl Inspector {
@@ -59,7 +59,7 @@ impl Inspector {
         }
         self.task = Some((
             self.revision,
-            pool.submit(Class::Background, job)
+            pool.submit_frame_job(Class::Background, job)
                 .map_err(|e| e.to_string())?,
         ));
         self.message = label.into();
@@ -140,16 +140,8 @@ impl Inspector {
     pub fn export(&mut self, pool: &TaskPool) -> Result<(), String> {
         let table = self.table.clone().ok_or("Capture a bus record first")?;
         self.start(pool, "Saving CSV…", move || {
-            let dir =
-                if cfg!(target_os = "linux") && std::env::var_os("MAKEPAD_DSO_PANEL").is_some() {
-                    std::env::temp_dir().join("makepad-dso-captures")
-                } else {
-                    std::env::var_os("HOME")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(std::env::temp_dir)
-                        .join("Documents/Makepad DSO")
-                };
             let write = || -> std::io::Result<PathBuf> {
+                let dir = crate::capture_directory("Documents")?;
                 fs::create_dir_all(&dir)?;
                 let stamp = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)

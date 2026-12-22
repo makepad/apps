@@ -8,7 +8,7 @@ use std::{
 #[cfg(not(makepad_os))]
 use std::io::{Read, Write};
 use crate::endpoint;
-pub(crate) use endpoint::CONTROL_REPLY_TIMEOUT;
+use endpoint::CONTROL_REPLY_TIMEOUT;
 pub(super) const MAX_API_SOURCE: usize = endpoint::MAX_SOURCE;
 pub(super) fn stream_path() -> io::Result<std::path::PathBuf> { Ok(endpoint::directory()?.join("stream.sock")) }
 #[path = "panel.rs"]

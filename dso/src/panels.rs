@@ -82,7 +82,10 @@ impl Panel {
         if self.name == AUDIO.name { audio_plot::script_mod(vm); }
         if self.name == USB.name { usb_gadget_widgets::script_mod(vm); }
         if self.name == REPLAY.name { replay_plot::script_mod(vm); }
-        if self.name == PAIR.name { qr_widget::script_mod(vm); }
+        if self.name == NETWORK.name || self.name == PAIR.name {
+            let widgets = vm.module(id!(widgets));
+            if !vm.value(widgets, id!(DsoQrView)).is_object() { qr_widget::script_mod(vm); }
+        }
         vm.eval(ScriptMod::new(env!("CARGO_MANIFEST_DIR"), "dso_panels", self.file, 0, 0, self.source, &[]));
         for error in vm.take_errors() { error!("DSO {}: {}", self.file, error); }
         vm.value(panels, self.name)
@@ -601,6 +604,9 @@ fn boot_prewarm_finishes_before_presentation_and_reuses_all_hidden_pages() {
     assert!(matches!(&app.panel_prewarm, FirstDraw(ids) if !ids.is_empty()));
     let pages = assert_hidden_settings(&mut cx, &app);
     for path in PAGE_SHADERS { assert_page_shader(app.panel.widget(&cx, path)); }
+    for code in [ids!(web_url_qr), ids!(web_link_qr), ids!(pair_qr_view)] {
+        assert!(app.panel.widget(&cx, code).borrow::<qr_widget::DsoQrView>().is_some(), "{code:?}");
+    }
     assert!(app.panel.widget(&cx, ids!(bus_query)).borrow::<TextInput>().unwrap().draw_text.draw_vars.draw_shader_id.is_some());
     assert_eq!(makepad_platform::shader_error::take(), None);
     app.finish_boot_prewarm(&mut cx, &DrawEvent::default());

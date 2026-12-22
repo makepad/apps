@@ -3,7 +3,7 @@
 use super::{rectangle, DrawSpectrumFlyout, DrawSpectrumImage, DrawSpectrumTrace, DsoPlot};
 use crate::{capture::{Channel, Coupling, Frame, TriggerStatus}, spectrum::{CompareMode, Comparison, Spectrum}};
 use makepad_widgets::*;
-use std::time::Instant;
+use crate::host::Instant;
 
 const RANGE_DB: f32 = 100.0;
 const NO_ENERGY_DB: f32 = -1000.0;

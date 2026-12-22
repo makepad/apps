@@ -12,6 +12,9 @@ pub enum Source {
     /// A MakepadOS scope's LAN stream at `host:port`; controls travel on the same connection.
     TcpStream(String),
     Stdin,
+    /// The web page that hosts this viewer.
+    #[cfg(target_arch = "wasm32")]
+    HostPage,
 }
 
 /// `host[:port]` for a LAN stream. A bare host or IP address gets the stream port.
@@ -49,7 +52,9 @@ fn platform_default(lane: bool) -> Source {
     { Source::DirectDho900 }
     #[cfg(all(not(makepad_os), target_os = "macos"))]
     { Source::Bonjour }
-    #[cfg(all(not(makepad_os), not(target_os = "macos")))]
+    #[cfg(target_arch = "wasm32")]
+    { Source::HostPage }
+    #[cfg(all(not(makepad_os), not(target_os = "macos"), not(target_arch = "wasm32")))]
     { Source::Instrument("127.0.0.1:5555".into()) }
 }
 
@@ -107,6 +112,8 @@ impl Connection {
     }
 
     pub fn is_viewer(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        if matches!(self.source, Source::HostPage) { return true; }
         matches!(self.source, Source::Socket(_) | Source::TcpStream(_) | Source::Stdin)
     }
 
@@ -126,6 +133,8 @@ impl Connection {
             Source::Socket(path) => Capture::start_stream(path, self.control),
             Source::TcpStream(address) => Capture::start_tcp_stream(address),
             Source::Stdin => Capture::start_stdin(self.control),
+            #[cfg(target_arch = "wasm32")]
+            Source::HostPage => Capture::start_host_page(),
         }.map_err(|e| e.to_string())
     }
 }

@@ -632,7 +632,7 @@ impl App {
                 for (id, on) in NUMBER_BUTTONS {
                     if self.panel.button(cx, id).clicked(actions) {
                         if let Err(err) = cx.get_global::<Instrument>().set_overlays_visible(on) {
-                            self.last_error = Some((std::time::Instant::now(), format!("Saving numbers setting: {err}")));
+                            self.last_error = Some((crate::host::Instant::now(), format!("Saving numbers setting: {err}")));
                         }
                     }
                 }

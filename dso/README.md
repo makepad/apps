@@ -142,7 +142,7 @@ mod.dso.single()
 
 `status().trigger_sweep` and `trigger_slope` use the same lowercase names as their setters. `trigger_source` returns the OOS source identifier as a string. Analog sources are `"CHAN1"` through `"CHAN4"`. A digital or stored-reference trigger selected through OOS appears as `"D0"` through `"D15"` or `"R1"` through `"R10"`. The menu and Splash source setter select the four analog channels. `trigger_status` reports `"Stopped"`, `"Triggered"`, `"Auto"` or `"Waiting"`. `trigger_level` is in volts. These settings are available from live instrument readback even when the selected waveform channel is off. A missing readback is nil. `trigger_menu` reports local menu visibility.
 
-For a custom panel, start with [instrument.splash](src/instrument.splash). The `plot := DsoPlot{}` widget renders the native trace. Named labels such as `dc_digits` receive live text updates. Loading a new tree preserves the acquisition and the current instrument settings.
+For a custom panel, start with [instrument.splash](src/instrument.splash). The `plot := DsoPlot{}` widget renders the native trace. Labels bind live values, as in `Label{bind +: {text: || mod.dso.state.readout.dc}}`; `dc`, `min`, `max`, `rms`, `time_div`, `run` and the other readouts are fields of `mod.dso.state.readout`, and a value the instrument has not reported reads “—”. Loading a new tree preserves the acquisition and the current instrument settings.
 
 ## Remote waveforms
 
@@ -155,6 +155,19 @@ ssh -T root@scope-host 'dso-boot stream' > capture.dso
 ```
 
 The `--extended` option includes the confirmed trigger configuration for the viewer. The recording example uses the default DSO1 format for existing readers. Stream viewers follow the physical scope’s selected input. Use SSH eval to control the source or supply an already forwarded Unix control socket with `--control-socket path`. With `--stream-socket path`, the viewer reconnects when its local source returns.
+
+### In a browser
+
+A running DSO serves its own panel as a web app: at `http://rigol.local/` on the instrument, which announces that name over mDNS, and at `http://<address>:8080/` on a desktop. The address is in the startup log and, with a QR code, under System › Network & SSH. While the name cannot be announced, as when another program holds the mDNS port, the page shows the numeric address instead. `--web-port N` or `MAKEPAD_DSO_WEB_PORT` chooses another port, and 0 turns the server off. Anyone who can reach that port sees the waveforms and can change the settings, as with the LAN stream. A DSO that only views another one's stream serves nothing: open the page of the one attached to the instrument.
+
+From another network, tap **Show Link** on the same page and scan the code. The link admits one browser, which then talks to the instrument directly over an encrypted WebRTC connection. A link nobody used ends after ten minutes. **End Link** ends it at once.
+
+A DSO run from a source checkout builds the web app when a browser first asks for it, and again after an edit. An instrument serves the one its release contains:
+
+```sh
+dso-web-client --out web-clients
+dho900-img pack … --web-client web-clients
+```
 
 The acquisition service owns the FPGA, ADC and calibration data. This app talks to the installed OOS process over its published SCPI interface and decodes the documented front-panel UART frames. The OOS source references for this integration are the [v0.1.14 command set](https://github.com/dekajoule/oos/blob/v0.1.14/docs/scpi.md) and [DHO front-panel protocol](https://github.com/dekajoule/oos/blob/v0.1.14/docs/protocols/frontpanel.md).
 

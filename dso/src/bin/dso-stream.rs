@@ -1,14 +1,17 @@
 //! Copy the local instrument's binary waveform stream to stdout (also suitable for ssh -T).
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(dead_code)]
 #[path = "../endpoint.rs"]
 mod endpoint;
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::{
     fs::File,
     io::{self, Write},
     os::{fd::AsFd, unix::net::UnixStream},
 };
 
+#[cfg(not(target_arch = "wasm32"))]
 fn request(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<&'static [u8]> {
     Ok(match (args.next(), args.next()) {
         (None, None) => b"",
@@ -25,6 +28,13 @@ fn request(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<&'s
     })
 }
 
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    eprintln!("dso-stream needs the instrument's local socket");
+    std::process::exit(2);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> io::Result<()> {
     let request = request(std::env::args_os().skip(1))?;
     let path = endpoint::directory()?.join("stream.sock");

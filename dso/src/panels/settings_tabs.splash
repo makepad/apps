@@ -2,6 +2,10 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
+use mod.dso.send.*
+
+let up = mod.dso.state.panel
+let edited = |number| up.tab == "channel" && up.channel == number
 
 // The outlined tile identifies the editor independently of its input switch.
 let ChannelUnit = SolidView{width: Fill height: 52 flow: Right
@@ -59,36 +63,41 @@ let CloseKey = Choice{
 mod.dso.panels.settings_tabs = View{width: Fill height: Fit flow: Right spacing: 8
     channel_tabs := View{width: Fill height: Fit flow: Right spacing: 5
         TabPair{
-            channel_tile1 := ChannelUnit{draw_bg.signal: #xe4eb7d
-                tab_ch1 := InputTab{text: "CH1" a11y_name: "Edit channel 1" draw_text.color: #xe4eb7d}
-                enable_ch1 := InputSwitch{text: "Channel 1 input switch" draw_bg.signal: #xe4eb7d}
+            channel_tile1 := ChannelUnit{draw_bg.signal: #xe4eb7d bind +: {draw_bg: {selected: || edited(1)}}
+                tab_ch1 := InputTab{text: "CH1" a11y_name: "Edit channel 1" draw_text.color: #xe4eb7d on_click: || panel(PanelCmd.Channel(1))}
+                enable_ch1 := InputSwitch{text: "Channel 1 input switch" draw_bg.signal: #xe4eb7d
+                    on_click: |on| instrument(ScopeCmd.Input(1, on)) bind +: {active: || up.input1 disabled: || up.input1 == nil}}
             }
-            channel_tile2 := ChannelUnit{draw_bg.signal: #x65dcff
-                tab_ch2 := InputTab{text: "CH2" a11y_name: "Edit channel 2" draw_text.color: #x65dcff}
-                enable_ch2 := InputSwitch{text: "Channel 2 input switch" draw_bg.signal: #x65dcff}
+            channel_tile2 := ChannelUnit{draw_bg.signal: #x65dcff bind +: {draw_bg: {selected: || edited(2)}}
+                tab_ch2 := InputTab{text: "CH2" a11y_name: "Edit channel 2" draw_text.color: #x65dcff on_click: || panel(PanelCmd.Channel(2))}
+                enable_ch2 := InputSwitch{text: "Channel 2 input switch" draw_bg.signal: #x65dcff
+                    on_click: |on| instrument(ScopeCmd.Input(2, on)) bind +: {active: || up.input2 disabled: || up.input2 == nil}}
             }
         }
         TabPair{
-            channel_tile3 := ChannelUnit{draw_bg.signal: #xff83bd
-                tab_ch3 := InputTab{text: "CH3" a11y_name: "Edit channel 3" draw_text.color: #xff83bd}
-                enable_ch3 := InputSwitch{text: "Channel 3 input switch" draw_bg.signal: #xff83bd}
+            channel_tile3 := ChannelUnit{draw_bg.signal: #xff83bd bind +: {draw_bg: {selected: || edited(3)}}
+                tab_ch3 := InputTab{text: "CH3" a11y_name: "Edit channel 3" draw_text.color: #xff83bd on_click: || panel(PanelCmd.Channel(3))}
+                enable_ch3 := InputSwitch{text: "Channel 3 input switch" draw_bg.signal: #xff83bd
+                    on_click: |on| instrument(ScopeCmd.Input(3, on)) bind +: {active: || up.input3 disabled: || up.input3 == nil}}
             }
-            channel_tile4 := ChannelUnit{draw_bg.signal: #x83bbff
-                tab_ch4 := InputTab{text: "CH4" a11y_name: "Edit channel 4" draw_text.color: #x83bbff}
-                enable_ch4 := InputSwitch{text: "Channel 4 input switch" draw_bg.signal: #x83bbff}
+            channel_tile4 := ChannelUnit{draw_bg.signal: #x83bbff bind +: {draw_bg: {selected: || edited(4)}}
+                tab_ch4 := InputTab{text: "CH4" a11y_name: "Edit channel 4" draw_text.color: #x83bbff on_click: || panel(PanelCmd.Channel(4))}
+                enable_ch4 := InputSwitch{text: "Channel 4 input switch" draw_bg.signal: #x83bbff
+                    on_click: |on| instrument(ScopeCmd.Input(4, on)) bind +: {active: || up.input4 disabled: || up.input4 == nil}}
             }
         }
     }
     global_tabs := View{width: 306 height: 52 flow: Right spacing: 5 align: Align{y: 0.5}
-        logic_tile := ChannelUnit{width: 112
-            tab_logic := InputTab{text: "LA" a11y_name: "Edit logic analyzer" draw_text.color: #x98ddcc}
-            enable_logic := InputSwitch{text: "Logic analyzer input switch"}
+        logic_tile := ChannelUnit{width: 112 bind +: {draw_bg: {selected: || up.tab == "logic"}}
+            tab_logic := InputTab{text: "LA" a11y_name: "Edit logic analyzer" draw_text.color: #x98ddcc on_click: || panel(PanelCmd.Logic)}
+            enable_logic := InputSwitch{text: "Logic analyzer input switch"
+                on_click: |on| instrument(ScopeCmd.Logic(on)) bind +: {active: || up.logic disabled: || up.logic == nil}}
         }
         global_tab_spacer := View{visible: false width: Fill height: 1}
         global_actions := View{width: 184 height: 44 flow: Right spacing: 4
-            trigger_tab := Choice{text: "Trigger"}
-            system_tab := Choice{text: "System"}
-            settings_close := CloseKey{}
+            trigger_tab := Pick("Trigger", || up.tab == "trigger", || panel(PanelCmd.Trigger))
+            system_tab := Pick("System", || up.tab == "system", || panel(PanelCmd.System))
+            settings_close := CloseKey{on_click: || panel(PanelCmd.Close)}
         }
     }
 }

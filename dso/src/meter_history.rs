@@ -1,6 +1,7 @@
 use crate::capture::{Coupling, Frame};
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use crate::host::Instant;
+use std::time::Duration;
 
 pub const WINDOW_SECS: u64 = 120;
 const BIN_MS: u64 = 500;

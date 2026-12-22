@@ -15,6 +15,12 @@ perf-trace = []
 
 [dependencies]
 makepad-os-dwc3-gadget = { path = "../../../os/platforms/rk3399/drivers/rk3399_dwc3_gadget" }
+makepad-zune-png = { path = "../../../libs/zune/zune-png" }
+makepad-micro-serde = { path = "../../../libs/micro_serde" }
+makepad-audio-dsp = { path = "../../../libs/audio_dsp" }
+makepad-widgets = { path = "../../../widgets", default-features = false }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 makepad-device-pair = { path = "../../../libs/device_pair" }
 makepad-os-net = { path = "../../../os/net" }
 makepad-ai-services = { path = "../../../libs/ai/services" }
@@ -24,10 +30,8 @@ makepad-bounded-http = { path = "../../../libs/bounded_http" }
 makepad-base64 = { path = "../../../libs/base64" }
 makepad-core-util = { path = "../../../libs/core_util" }
 makepad-remote = { path = "../../../libs/remote" }
-makepad-zune-png = { path = "../../../libs/zune/zune-png" }
-makepad-micro-serde = { path = "../../../libs/micro_serde" }
-makepad-audio-dsp = { path = "../../../libs/audio_dsp" }
-makepad-widgets = { path = "../../../widgets", default-features = false }
+makepad-wasm-remote = { path = "../../../libs/wasm_remote" }
+makepad-qr = { path = "../../../libs/qr" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 makepad-widgets = { path = "../../../widgets", default-features = false, features = ["data"] }

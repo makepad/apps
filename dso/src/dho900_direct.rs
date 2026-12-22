@@ -10,7 +10,8 @@ use super::{
 #[cfg(makepad_os)]
 use std::sync::{atomic::Ordering, Arc};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use crate::host::Instant;
+use std::time::Duration;
 
 #[cfg(makepad_os)]
 extern "C" {
@@ -703,6 +704,7 @@ mod tests {
             session_started: Mutex::new(None),
             logic: Default::default(),
             spectra: Default::default(),
+            next_spectrum: Default::default(),
             stopping: AtomicBool::new(false),
             mailbox: Mutex::new(Mailbox {
                 latest: Arc::new(Snapshot {

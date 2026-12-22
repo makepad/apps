@@ -1,5 +1,5 @@
 // Evaluate this file again to replace the running panel and retain acquisition.
-// Custom layouts can use these same widget ids to receive live readouts.
+// A layout shows live values by binding to mod.dso.state.
 use mod.prelude.widgets.*
 use mod.widgets.*
 
@@ -75,6 +75,9 @@ let ControlsKey = Key{width: 96 height: 44 padding: 0
 
 mod.dso.instrument_styles = {Ink: Ink Caption: Caption Key: Key Row: Row glass_lens: glass_lens}
 let Mount = View{visible: false}
+let up = mod.dso.state.panel
+let panel = mod.dso.send.panel
+let PanelCmd = mod.dso.send.PanelCmd
 
 mod.dso.layout(SolidView{
     width: Fill height: Fill flow: Overlay show_bg: true
@@ -82,6 +85,7 @@ mod.dso.layout(SolidView{
     instrument_workspace := View{width: Fill height: Fill flow: Overlay
     scope_scene := View{width: Fill height: Fill flow: Down new_batch: true
         scope_panel := View{width: Fill height: Fill{weight: 2} new_batch: true cursor: MouseCursor.Default grab_key_focus: false
+            bind +: {visible: || up.scope}
             plot := DsoPlot{}
         }
         logic_mount := Mount{}
@@ -94,7 +98,7 @@ mod.dso.layout(SolidView{
     settings_mount := Mount{}
     focus_controls := View{width: Fill height: Fit flow: Right padding: Inset{right: 6 top: 6}
         focus_spacer := View{width: Fill height: 1}
-        fps_badge := SolidView{visible: false width: 65 height: 24 margin: Inset{right: 5 top: 8}
+        fps_badge := SolidView{visible: false bind +: {visible: || up.fps != nil} width: 65 height: 24 margin: Inset{right: 5 top: 8}
             align: Align{x: 0.5 y: 0.5}
             draw_bg +: {theme_glass: instance(#x263036) pixel: fn(){
                 let size = self.rect_size
@@ -103,10 +107,11 @@ mod.dso.layout(SolidView{
                 sdf.fill(vec4(self.theme_glass.rgb * 0.60, 0.94))
                 return sdf.result
             }}
-            fps_value := Caption{text: "— FPS" draw_text.color: #xe9eeef}
+            fps_value := Caption{bind +: {text: || (if up.fps == nil {"—"} else {up.fps}) + " FPS"} draw_text.color: #xe9eeef}
         }
-        touch_unlock := ControlsKey{visible: false width: 125 text: "Unlock touch"}
-        controls_toggle := ControlsKey{text: "Settings"}
+        touch_unlock := ControlsKey{visible: false width: 125 text: "Unlock touch" on_click: || panel(PanelCmd.Lock) bind +: {visible: || up.locked}}
+        controls_toggle := ControlsKey{text: "Settings" on_click: || panel(PanelCmd.Toggle)
+            bind +: {visible: || up.settings_key text: || if up.open {"Close"} else {"Settings"}}}
     }
     }
     fixture_mount := Mount{}

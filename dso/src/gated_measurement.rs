@@ -2,7 +2,8 @@
 //! hardware acquisition, even if a stopped scope transfers it many times.
 use crate::capture::{Coupling, Frame};
 use crate::input_options::InputOptions;
-use std::{collections::VecDeque, time::Instant};
+use crate::host::Instant;
+use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Metric {

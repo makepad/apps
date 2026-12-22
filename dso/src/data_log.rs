@@ -431,7 +431,7 @@ pub fn observe(snapshot: &Snapshot, session: &Mutex<Option<Instant>>) {
 }
 
 pub fn export(rows: Vec<Arc<Row>>, tab: Tab, filter: Filter) -> io::Result<PathBuf> {
-    let dir = crate::capture_directory("Documents");
+    let dir = crate::capture_directory("Documents")?;
     fs::create_dir_all(&dir)?;
     let title = match tab {
         Tab::Measurements => "measurements",

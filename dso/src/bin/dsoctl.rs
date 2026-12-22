@@ -1,4 +1,5 @@
 //! Feed Splash on stdin, or pass one expression. The socket belongs to the logged-in user.
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(dead_code)]
 #[path = "../endpoint.rs"]
 mod endpoint;
@@ -12,20 +13,32 @@ mod scanout;
 #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
 #[path = "dsoctl/viewer.rs"]
 mod viewer;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "dsoctl/guide.rs"]
 mod guide;
+#[cfg(not(target_arch = "wasm32"))]
 use std::{io::{self, Read, Write}, net::Shutdown, os::unix::net::UnixStream};
 
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(dead_code)]
 #[path = "../network_admin.rs"]
 mod network_admin;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "../network_admin/host.rs"]
 mod network_host;
 
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(dead_code)]
 #[path = "../api_pair.rs"]
 mod api_pair;
 
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    eprintln!("dsoctl needs the instrument's local socket");
+    std::process::exit(2);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().skip(1).eq(["--ai-pair"]) {
         println!("{}", api_pair::pair(&api_pair::directory())?);

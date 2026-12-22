@@ -1,6 +1,7 @@
-//! The pairing QR code: dark modules on white with the 4-module quiet zone a
+//! A QR code: dark modules on white with the 4-module quiet zone a
 //! scanner needs. The module pitch is a whole number of points and the origin
 //! is snapped, so module edges stay sharp.
+#[cfg(not(target_arch = "wasm32"))]
 use makepad_device_pair::qr::QrMatrix;
 use makepad_widgets::*;
 
@@ -34,14 +35,14 @@ fn placement(modules: usize, rect: Rect) -> (f64, Vec2d, f64) {
 }
 
 /// Each row's dark modules as `(x, y, length)`, one quad per run.
-fn dark_runs(matrix: &QrMatrix) -> Vec<(usize, usize, usize)> {
-    let size = matrix.size();
+#[cfg(not(target_arch = "wasm32"))]
+fn dark_runs(size: usize, dark: impl Fn(usize, usize) -> bool) -> Vec<(usize, usize, usize)> {
     let mut runs = Vec::new();
     for y in 0..size {
         let mut x = 0;
         while x < size {
             let start = x;
-            while x < size && matrix.get(x, y) {
+            while x < size && dark(x, y) {
                 x += 1;
             }
             if x > start {
@@ -68,19 +69,39 @@ pub struct DsoQrView {
     #[live]
     draw_module: DrawColor,
     #[rust]
-    matrix: Option<QrMatrix>,
+    modules: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[rust]
+    text: Option<String>,
     #[rust]
     runs: Vec<(usize, usize, usize)>,
 }
 
 impl DsoQrView {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_matrix(&mut self, cx: &mut Cx, matrix: Option<&QrMatrix>) {
-        if self.matrix.as_ref() == matrix {
+        let (modules, runs) = matrix.map(|m| (m.size(), dark_runs(m.size(), |x, y| m.get(x, y)))).unwrap_or_default();
+        self.show(cx, modules, runs);
+    }
+
+    /// Shows `text` as a code. A text no code holds shows nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_text(&mut self, cx: &mut Cx, text: Option<&str>) {
+        if self.text.as_deref() == text {
             return;
         }
-        self.matrix = matrix.cloned();
-        self.runs = matrix.map(dark_runs).unwrap_or_default();
-        self.area.redraw(cx);
+        self.text = text.map(str::to_owned);
+        let code = text.and_then(|text| makepad_qr::Qr::encode(text.as_bytes()).ok());
+        let (modules, runs) = code.map(|qr| (qr.size, dark_runs(qr.size, |x, y| qr.get(x, y)))).unwrap_or_default();
+        self.show(cx, modules, runs);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn show(&mut self, cx: &mut Cx, modules: usize, runs: Vec<(usize, usize, usize)>) {
+        if (self.modules, &self.runs) != (modules, &runs) {
+            (self.modules, self.runs) = (modules, runs);
+            self.area.redraw(cx);
+        }
     }
 }
 
@@ -89,10 +110,10 @@ impl Widget for DsoQrView {
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
         let rect = cx.walk_turtle_with_area(&mut self.area, walk);
-        let Some(matrix) = &self.matrix else {
+        if self.modules == 0 {
             return DrawStep::done();
-        };
-        let (pitch, at, full) = placement(matrix.size(), rect);
+        }
+        let (pitch, at, full) = placement(self.modules, rect);
         self.draw_module.color = vec4(1.0, 1.0, 1.0, 1.0);
         self.draw_module.draw_abs(cx, Rect { pos: at, size: dvec2(full, full) });
         self.draw_module.color = vec4(0.0, 0.0, 0.0, 1.0);
@@ -121,7 +142,7 @@ mod tests {
         .unwrap();
         let size = matrix.size();
         let mut covered = vec![false; size * size];
-        for (x, y, len) in dark_runs(&matrix) {
+        for (x, y, len) in dark_runs(size, |x, y| matrix.get(x, y)) {
             for x in x..x + len {
                 assert!(matrix.get(x, y) && !std::mem::replace(&mut covered[y * size + x], true));
             }

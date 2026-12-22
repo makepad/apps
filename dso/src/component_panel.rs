@@ -1,15 +1,14 @@
 use crate::{
     component_meter::{self, Mode, Reading, Value},
     fixture_drive::{Authority, Drive, Route, TONES},
+    host::UnixStream,
     *,
 };
-use makepad_widgets::makepad_platform::thread::{Class, TaskHandle, TaskPool};
+use makepad_widgets::makepad_platform::thread::{Class, FrameJob, TaskHandle, TaskPool};
 use makepad_widgets::makepad_script::*;
 use std::{
-    os::{fd::OwnedFd, unix::net::UnixStream},
     process::{Command, Stdio},
     sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub const MODES: [(Mode, &str, &str); 5] = [
@@ -256,14 +255,13 @@ impl ContinuityChirp {
         let Ok((lease, playback)) = UnixStream::pair() else { return; };
         let Ok(task) = pool.submit(Class::Background, move || {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else { return; };
-            let Some(expires) = SystemTime::now().checked_add(remaining)
-                .and_then(|v| v.duration_since(UNIX_EPOCH).ok()) else { return; };
+            let expires = crate::host::unix_time() + remaining;
             let Ok(app) = std::env::current_exe() else { return; };
             // Waiting/reaping happens off the UI thread. The helper finishes its own
             // finite pulse if the GUI dies; EOF on its socket cancels queued playback.
             let _ = Command::new(app.with_file_name("dsoctl"))
                 .arg("--internal-continuity-pulse").arg(expires.as_millis().to_string())
-                .stdin(Stdio::from(OwnedFd::from(playback))).stdout(Stdio::null())
+                .stdin(crate::host::stdio(playback)).stdout(Stdio::null())
                 .status();
         }) else { return; };
         self.job = Some(task);
@@ -376,7 +374,7 @@ impl GridBatch {
 
 #[derive(Default)]
 struct GridMeters {
-    task: Option<TaskHandle<GridBatch>>,
+    task: Option<FrameJob<GridBatch>>,
     last: Option<GridBatch>,
     bound_pane: Option<Channel>,
     lease_pane: Option<Channel>,
@@ -399,7 +397,7 @@ impl GridMeters {
             b.record == record && (b.requested & requested) == requested)
         {
             let (Some(source), Some(dut)) = (frames[0].clone(), frames[1].clone()) else { return changed; };
-            self.task = pool.submit(Class::Background, move || {
+            self.task = pool.submit_frame_job(Class::Background, move || {
                 GridBatch::measure(record, requested, &source, &dut)
             }).ok();
         }
@@ -427,7 +425,7 @@ pub struct Panel {
     last_counted: Option<u64>,
     capture_key: Option<(Option<Instant>, u64, usize)>,
     epoch: u64,
-    job: Option<(u64, Option<ContactFrame>, TaskHandle<Result<Observation, &'static str>>)>,
+    job: Option<(u64, Option<ContactFrame>, FrameJob<Result<Observation, &'static str>>)>,
     chirp: ContinuityChirp,
 }
 impl Default for Panel {
@@ -699,7 +697,7 @@ impl Panel {
             return changed;
         }
         self.capture_key = Some(key);
-        match pool.submit(Class::Background, self.measurement_job(a, b)) {
+        match pool.submit_frame_job(Class::Background, self.measurement_job(a, b)) {
             Ok(task) => self.job = Some((self.epoch, self.chirp.current, task)),
             Err(e) => {
                 self.status = e.to_string();

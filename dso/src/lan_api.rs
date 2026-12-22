@@ -36,6 +36,11 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pairing bodies are a few short strings, and arrive unauthenticated.
 const MAX_PAIR_BODY: u64 = 1024;
 const SERVICE: &str = "_makepad-scope._tcp.local";
+const WEB_SERVICE: &str = "_http._tcp.local";
+/// The name a browser on the local network opens the panel by.
+pub(crate) const WEB_NAME: &str = "rigol.local";
+/// Announced records are kept this long, and announced again halfway.
+const NAME_TTL: Duration = Duration::from_secs(120);
 const MODEL: &str = "DHO924S";
 /// How often the listener notices changes another process made to the pairings.
 const REFRESH: Duration = Duration::from_secs(2);
@@ -50,6 +55,8 @@ struct State {
     /// SHA-256 of the listener's certificate, in hex; empty before it has one.
     cert: String,
     address: Option<Ipv4Addr>,
+    /// The network is told that `WEB_NAME` is this instrument.
+    named: bool,
     sas: SasPending,
     /// When each waiting request arrived, for its countdown.
     started: Vec<(String, u64)>,
@@ -197,6 +204,11 @@ impl Hub {
 
     pub(crate) fn hide_qr(&self) {
         self.state().qr = None;
+    }
+
+    /// Whether a browser on the local network can open the panel by `WEB_NAME`.
+    pub(crate) fn named(&self) -> bool {
+        self.state().named
     }
 
     fn set_address(&self, address: Option<Ipv4Addr>) {
@@ -381,16 +393,57 @@ fn hostname(cert: &str) -> String {
     dns::device_local_hostname("makepad-scope", [0, 0, 0, 0, byte(0), byte(2)])
 }
 
-/// The scope's DNS-SD announcement, answered from the listener's own loop.
-struct Announcer {
-    socket: UdpSocket,
+/// What the scope answers to on the local network.
+struct Names {
     ip: Ipv4Addr,
     instance: String,
     host: String,
+    /// The port of the panel's page, under `WEB_NAME`, while one is served.
+    web: Option<u16>,
+}
+
+impl Names {
+    fn new(ip: Ipv4Addr, cert: &str) -> Self {
+        Self {
+            ip,
+            instance: format!("Makepad Scope {}", cert.chars().take(4).collect::<String>().to_uppercase()),
+            host: hostname(cert),
+            web: None,
+        }
+    }
+
+    fn services(&self) -> impl Iterator<Item = dns::MdnsService<'_>> {
+        let service = |service_type, hostname_local, port, txt| dns::MdnsService {
+            instance_name: &self.instance,
+            service_type,
+            hostname_local,
+            port,
+            txt,
+            ttl_secs: NAME_TTL.as_secs() as u32,
+        };
+        let pairing: &[_] = &[("model", MODEL), ("v", "2")];
+        let web: &[_] = &[("path", "/")];
+        let pairing = service(SERVICE, self.host.as_str(), api_pair::PORT, pairing);
+        [Some(pairing), self.web.map(|port| service(WEB_SERVICE, WEB_NAME, port, web))].into_iter().flatten()
+    }
+
+    /// The replies to a query, one for each service it asks about.
+    fn replies(&self, query: &[u8]) -> Vec<Vec<u8>> {
+        self.services().filter_map(|service| dns::answer_mdns_service_query(&service, self.ip.octets(), query)).collect()
+    }
+}
+
+/// The scope's DNS-SD announcement, answered from the listener's own loop.
+struct Announcer {
+    socket: UdpSocket,
+    names: Names,
+    hub: &'static Hub,
+    /// When to announce again, and after how long the time after that.
+    next: (Instant, Duration),
 }
 
 impl Announcer {
-    fn open(ip: Ipv4Addr, cert: &str) -> io::Result<Option<Self>> {
+    fn open(ip: Ipv4Addr, cert: &str, hub: &'static Hub) -> io::Result<Option<Self>> {
         if !makepad_network::lan::allowed() {
             return Ok(None);
         }
@@ -398,37 +451,39 @@ impl Announcer {
         socket.join_multicast_v4(&Ipv4Addr::from(dns::MDNS_ADDR), &ip)?;
         socket.set_multicast_ttl_v4(255)?;
         socket.set_nonblocking(true)?;
-        let announcer = Self {
-            socket,
-            ip,
-            instance: format!("Makepad Scope {}", cert.chars().take(4).collect::<String>().to_uppercase()),
-            host: hostname(cert),
-        };
-        announcer.announce(false);
-        Ok(Some(announcer))
+        Ok(Some(Self { socket, names: Names::new(ip, cert), hub, next: (Instant::now(), Duration::from_secs(1)) }))
     }
 
-    fn with_service<T>(&self, work: impl FnOnce(&dns::MdnsService<'_>) -> T) -> T {
-        work(&dns::MdnsService {
-            instance_name: &self.instance,
-            service_type: SERVICE,
-            hostname_local: &self.host,
-            port: api_pair::PORT,
-            txt: &[("model", MODEL), ("v", "2")],
-            ttl_secs: 120,
-        })
+    /// Announces what changed or is due (twice at first: a packet can be lost), and answers.
+    fn tick(&mut self, web: Option<u16>) {
+        if self.names.web != web {
+            if self.names.web.is_some() {
+                self.announce(true);
+            }
+            self.names.web = web;
+            self.next = (Instant::now(), Duration::from_secs(1));
+            self.hub.state().named = web.is_some();
+            SignalToUI::set_ui_signal();
+        }
+        let (at, after) = self.next;
+        if Instant::now() >= at {
+            self.announce(false);
+            self.next = (Instant::now() + after, NAME_TTL / 2);
+        }
+        self.answer();
     }
 
     fn announce(&self, goodbye: bool) {
-        let packet = self.with_service(|service| {
-            if goodbye {
-                dns::encode_mdns_service_goodbye(service, self.ip.octets())
+        for service in self.names.services() {
+            let ip = self.names.ip.octets();
+            let packet = if goodbye {
+                dns::encode_mdns_service_goodbye(&service, ip)
             } else {
-                dns::encode_mdns_service_announce(service, self.ip.octets())
+                dns::encode_mdns_service_announce(&service, ip)
+            };
+            if let Ok(packet) = packet {
+                let _ = self.socket.send_to(&packet, (Ipv4Addr::from(dns::MDNS_ADDR), dns::MDNS_PORT));
             }
-        });
-        if let Ok(packet) = packet {
-            let _ = self.socket.send_to(&packet, (Ipv4Addr::from(dns::MDNS_ADDR), dns::MDNS_PORT));
         }
     }
 
@@ -439,16 +494,14 @@ impl Announcer {
             let Ok((n, from)) = self.socket.recv_from(&mut packet) else {
                 return;
             };
-            let reply = self.with_service(|service| {
-                dns::answer_mdns_service_query(service, self.ip.octets(), &packet[..n])
-            });
-            let Some(reply) = reply else { continue };
             let to = if from.port() == dns::MDNS_PORT {
                 SocketAddr::from((dns::MDNS_ADDR, dns::MDNS_PORT))
             } else {
                 from
             };
-            let _ = self.socket.send_to(&reply, to);
+            for reply in self.names.replies(&packet[..n]) {
+                let _ = self.socket.send_to(&reply, to);
+            }
         }
     }
 }
@@ -456,6 +509,7 @@ impl Announcer {
 impl Drop for Announcer {
     fn drop(&mut self) {
         self.announce(true);
+        self.hub.state().named = false;
     }
 }
 
@@ -515,10 +569,21 @@ fn serve(ip: Ipv4Addr, dir: &Path, stop: Arc<AtomicBool>) -> io::Result<()> {
     let listener = TcpListener::bind((ip, api_pair::PORT))?;
     let cert = to_hex(&tls.fingerprint());
     // Discovery is a convenience: pairing by address works without it.
-    let announcer = Announcer::open(ip, &cert).unwrap_or_else(|e| {
-        eprintln!("DSO discovery: {e}");
-        None
-    });
+    // After a change of address the last listener's announcer can hold the port a moment longer.
+    let mut tries = 0;
+    let announcer = loop {
+        match Announcer::open(ip, &cert, hub()) {
+            Ok(announcer) => break announcer,
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && tries < 5 => {
+                tries += 1;
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                eprintln!("DSO discovery: {e}");
+                break None;
+            }
+        }
+    };
     serve_on(listener, tls, dir, stop, hub(), announcer)
 }
 
@@ -528,7 +593,7 @@ fn serve_on(
     dir: &Path,
     stop: Arc<AtomicBool>,
     hub: &'static Hub,
-    announcer: Option<Announcer>,
+    mut announcer: Option<Announcer>,
 ) -> io::Result<()> {
     hub.state().cert = to_hex(&tls.fingerprint());
     hub.refresh(dir);
@@ -548,8 +613,8 @@ fn serve_on(
             }
             true
         });
-        if let Some(announcer) = &announcer {
-            announcer.answer();
+        if let Some(announcer) = &mut announcer {
+            announcer.tick(crate::web_remote::served_port());
         }
         if refreshed.elapsed() >= REFRESH {
             refreshed = Instant::now();
@@ -843,6 +908,29 @@ mod tests {
             compute_pair_proof(b"482917", client, cert).unwrap(),
             "ea24f63beabda66115dc0fadc296eef2a37a34cc2e740e226272fe9c5706fdd7"
         );
+    }
+
+    #[test]
+    fn rigol_local_names_the_scope_while_its_page_is_served() {
+        let ip = Ipv4Addr::new(192, 0, 2, 7);
+        let mut names = Names::new(ip, "a4f200");
+        let ask = |names: &Names, name: &str, qtype| names.replies(&dns::encode_query(0, name, qtype, false, false).unwrap());
+        assert!(ask(&names, WEB_NAME, dns::QTYPE_A).is_empty(), "no page, no name");
+        names.web = Some(80);
+        for name in ["rigol.local", "rigol.local.", "RIGOL.local"] {
+            let [reply] = &ask(&names, name, dns::QTYPE_A)[..] else { panic!("{name}") };
+            assert_eq!(*reply, dns::encode_mdns_a_response(WEB_NAME, ip.octets(), 120).unwrap(), "{name}");
+        }
+        assert!(ask(&names, "other.local", dns::QTYPE_A).is_empty());
+        // The pairing service keeps the instrument's own name.
+        let own = hostname("a4f200");
+        assert_ne!(own, WEB_NAME);
+        assert_eq!(ask(&names, &own, dns::QTYPE_A), [dns::encode_mdns_a_response(&own, ip.octets(), 120).unwrap()]);
+        for (service, host, port) in [(WEB_SERVICE, WEB_NAME, 80), (SERVICE, own.as_str(), api_pair::PORT)] {
+            let [reply] = &ask(&names, service, dns::QTYPE_PTR)[..] else { panic!("{service}") };
+            let record = dns::parse_mdns_service_response(reply).unwrap();
+            assert_eq!((record.hostname.as_str(), record.ip, record.port), (host, Some(ip.octets()), port));
+        }
     }
 
     #[test]

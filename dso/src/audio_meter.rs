@@ -6,8 +6,9 @@ use crate::{
     spectrum::RealFft,
 };
 use makepad_audio_dsp::loudness::{lufs, KWeighting};
-use makepad_widgets::makepad_platform::thread::{Class, TaskHandle, TaskPool};
-use std::{collections::VecDeque, sync::Arc, time::Instant};
+use makepad_widgets::makepad_platform::thread::{Class, FrameJob, TaskPool};
+use crate::host::Instant;
+use std::{collections::VecDeque, sync::Arc};
 
 #[derive(Debug)]
 pub struct Band {
@@ -453,7 +454,7 @@ fn loudness(
     (Some(m), s, gated(&powers, ref_db), radar)
 }
 
-type Job = TaskHandle<Result<Analysis, &'static str>>;
+type Job = FrameJob<Result<Analysis, &'static str>>;
 #[derive(Default)]
 pub struct Worker {
     pub latest: Option<Arc<Reading>>,
@@ -574,7 +575,7 @@ impl Worker {
         if self.job.is_none() && self.submitted != Some(pair.record) {
             let (l, r) = inputs.unwrap();
             let (l, r) = (Arc::clone(l), Arc::clone(r));
-            match pool.submit_named(Class::Background, "DSO stereo audio", move || {
+            match pool.submit_frame_job(Class::Background, move || {
                 measure(Pair::from_frames([&l, &r], full_scale_vpk)?)
             }) {
                 Ok(job) => {

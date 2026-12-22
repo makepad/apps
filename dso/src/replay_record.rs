@@ -198,7 +198,7 @@ pub fn directory() -> Result<PathBuf, String> {
         }
         return Ok(path.join("Waveforms"));
     }
-    Ok(crate::capture_directory("Documents").join("Waveforms"))
+    Ok(crate::capture_directory("Documents").map_err(|e| e.to_string())?.join("Waveforms"))
 }
 
 pub fn slot_path(dir: &Path, slot: usize) -> PathBuf {

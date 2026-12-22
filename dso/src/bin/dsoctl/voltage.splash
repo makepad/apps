@@ -1,9 +1,8 @@
 // A passive CH1 readout above the native waveform plot. The acquisition owns
-// the samples and publishes the values these labels are bound to.
+// the samples and refreshes these named widgets whenever fresh data arrives.
 use mod.prelude.widgets.*
 use mod.widgets.*
 
-let live = mod.dso.state.readout
 let Text = Label{padding: 0 draw_text.color: #xe9f0ed
     draw_text.text_style: theme.font_regular{font_size: 16}}
 let Caption = Text{draw_text.color: #xa4b8b1 draw_text.text_style.font_size: 12}
@@ -13,13 +12,13 @@ mod.dso.layout(SolidView{
     View{width: Fill height: Fit flow: Down spacing: 3
         padding: Inset{left: 22 right: 22 top: 24 bottom: 10}
         Text{text: "CH1 DC voltage"}
-        ch1_dc_digits := Text{text: "—" bind +: {text: || live.ch1_dc} draw_text.color: #xe4eb7d
+        ch1_dc_digits := Text{text: "—" draw_text.color: #xe4eb7d
             draw_text.text_style: theme.font_code{font_size: 38}}
-        ch1_dc_note := Caption{text: "Waiting for waveform" bind +: {text: || live.ch1_dc_note}}
+        ch1_dc_note := Caption{text: "Waiting for waveform"}
     }
     View{width: Fill height: Fit flow: Right padding: Inset{left: 22 right: 22 bottom: 5}
         Caption{width: Fill text: "Enabled inputs"}
-        run_state := Caption{text: "OFFLINE" bind +: {text: || live.run}}
+        run_state := Caption{text: "OFFLINE"}
     }
     plot := DsoPlot{width: Fill height: Fill}
 })

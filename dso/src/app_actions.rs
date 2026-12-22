@@ -1,39 +1,94 @@
-use super::{panel_state::PanelCmd, *};
+use super::*;
 
 impl MatchEvent for App {
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
-        // While it asks about the defaults the panel takes nothing but the answer.
-        let asking = self.has_reset_confirm && cx.get_global::<Instrument>().confirm_default;
-        for action in actions {
-            if let Some(cmd) = action.downcast_ref() { self.safe_mode.command(cx, &self.ui, cmd); }
-            else if let Some(cmd) = action.downcast_ref::<PanelCmd>() {
-                if !asking || matches!(cmd, PanelCmd::Restore(_) | PanelCmd::Close) { self.panel_command(cx, cmd); }
+        #[cfg(target_os = "macos")]
+        if self.logger.actions(cx, &self.ui, &self.panel, actions) { return; }
+        self.safe_mode.handle_actions(cx, &self.ui, actions);
+        if self.handle_usb_gadget(cx,actions) { return; }
+        if self.handle_audio(cx,actions) { return; }
+        self.handle_appearance(cx,actions);
+        let panel = self.panel.clone();
+        let clicked = |cx: &mut Cx, id: &[LiveId]| panel.button(cx, id).clicked(actions);
+        if clicked(cx, ids!(reset_cancel)) || clicked(cx, ids!(reset_apply)) {
+            let apply = clicked(cx, ids!(reset_apply));
+            let s = cx.get_global::<Instrument>();
+            if s.confirm_default && apply {
+                if let Err(err) = s.set(Control::DefaultSetup) { self.last_error = Some((Instant::now(), err)); }
             }
-            else if self.window_command(cx, action) || asking { continue; }
-            else if let Some(cmd) = action.downcast_ref() { self.view_command(cx, cmd); }
-            else if let Some(cmd) = action.downcast_ref() { self.scope_command(cx, cmd); }
-            else if let Some(cmd) = action.downcast_ref() { self.trigger_command(cx, cmd); }
-            else if let Some(cmd) = action.downcast_ref() { self.path_command(cx, cmd); }
-            else if let Some(cmd) = action.downcast_ref() { self.generator_command(cx, cmd); }
-            else if let Some(cmd) = action.downcast_ref() { self.statistics_command(cx, cmd); }
-            else if let Some(cmd) = action.downcast_ref() { self.appearance_command(cx, cmd); }
-            else if let Some(cmd) = action.downcast_ref() { self.bus_command(cx, cmd); }
-            else if let Some(cmd) = action.downcast_ref() { self.raw_command(cx, cmd); }
-            else if let Some(cmd) = action.downcast_ref() { self.search_command(cx, cmd); }
-            else if let Some(cmd) = action.downcast_ref() { self.replay_command(cx, cmd); }
-            else if let Some(cmd) = action.downcast_ref() { self.response_command(cx, cmd); }
-            else if let Some(cmd) = action.downcast_ref() { self.component_command(cx, cmd); }
-            else if let Some(cmd) = action.downcast_ref() { self.audio_command(cx, cmd); }
-            else if let Some(cmd) = action.downcast_ref() { self.usb_command(cx, cmd); }
-            else if let Some(cmd) = action.downcast_ref() { self.network_command(cx, cmd); }
+            s.confirm_default = false;
+            s.dirty = true;
+            return;
         }
-        let s = cx.get_global::<Instrument>();
-        if asking || s.usb_gadget.open || s.audio.open || self.handle_raw_stage(cx, actions) { return; }
+        if self.has_reset_confirm && cx.get_global::<Instrument>().confirm_default {
+            if clicked(cx, ids!(settings_close)) { cx.get_global::<Instrument>().set_focus(true); }
+            return;
+        }
+        if clicked(cx, ids!(screen_sync_toggle)) {
+            let s = cx.get_global::<Instrument>();
+            s.set_screen_sync(!s.screen_sync_enabled);
+        }
+        if self.handle_raw_controls(cx, actions) { return; }
+        self.handle_logic_actions(cx, actions);
+        if clicked(cx, ids!(tab_logic)) { cx.get_global::<Instrument>().open_logic_settings(); }
+        if let Some(request) = InputSwitchRequest::read(cx, &panel, ids!(enable_logic), actions) {
+            let confirmed = cx.get_global::<Instrument>().logic_enabled();
+            show_input_switch(cx, &panel, ids!(enable_logic), confirmed);
+            if let Some(target) = confirmed.and_then(|on| request.resolve(on)) {
+                if let Err(e) = cx.get_global::<Instrument>().set(Control::LogicEnabled(target)) {
+                    self.last_error = Some((Instant::now(), e));
+                }
+            } else if confirmed.is_none() && matches!(request, InputSwitchRequest::Toggle) {
+                cx.get_global::<Instrument>().open_logic_settings();
+            }
+        }
+        for (id, c) in [(ids!(auto_setup), Control::Autoset), (ids!(zero_delay), Control::DelaySeconds(0.0))] {
+            if clicked(cx, id) {
+                if let Err(e) = cx.get_global::<Instrument>().set(c) { self.last_error = Some((Instant::now(), e)); }
+            }
+        }
+        if clicked(cx, ids!(zero_offset)) {
+            let s = cx.get_global::<Instrument>();
+            let ch = self.settings_channel.unwrap_or(Channel::Ch1);
+            if let Err(e) = s.set(Control::ChannelOffset(ch, 0.0)) { self.last_error = Some((Instant::now(), e)); }
+        }
+        if clicked(cx, ids!(trigger_mid)) {
+            if let Err(e) = cx.get_global::<Instrument>().adjust(Adjustment::Trigger, 0) { self.last_error = Some((Instant::now(), e)); }
+        }
+        if clicked(cx, ids!(quick_capture)) {
+            let s = cx.get_global::<Instrument>(); s.set_focus(true); s.request_screenshot();
+        }
+        if clicked(cx, ids!(restore_setup)) { cx.get_global::<Instrument>().request_default_setup(); }
+        if clicked(cx, ids!(clear_display)) {
+            if let Err(e) = cx.get_global::<Instrument>().clear_display() { self.last_error = Some((Instant::now(), e)); }
+        }
+        for (id, weight) in [(ids!(weight_fine),1.),(ids!(weight_normal),2.5),(ids!(weight_bold),4.),(ids!(weight_max),6.)] {
+            if clicked(cx,id) { cx.get_global::<Instrument>().set_trace_weight(weight); }
+        }
+        if clicked(cx, ids!(wave_zoom)) { cx.get_global::<Instrument>().toggle_wave_zoom(); }
+        if clicked(cx, ids!(history_toggle)) { cx.get_global::<Instrument>().toggle_record_history(); }
+        for (id, dir) in [(ids!(history_prev), -1), (ids!(history_next), 1)] {
+            if clicked(cx, id) { cx.get_global::<Instrument>().step_record_history(dir); }
+        }
+        if clicked(cx, ids!(cursor_mode)) {
+            if !cx.get_global::<Instrument>().cycle_cursors() { self.last_error = Some((Instant::now(), "Choose a waveform view for cursors".into())); }
+        }
+        for (id, cursor, dir) in [(ids!(cursor_a_less), 0,-1), (ids!(cursor_a_more),0,1),
+            (ids!(cursor_b_less),1,-1), (ids!(cursor_b_more),1,1)] {
+            if clicked(cx,id) { cx.get_global::<Instrument>().adjust_cursor(cursor,dir); }
+        }
         let dismiss = self.has_settings_modal && self.panel.view(cx, ids!(settings_scrim)).finger_up(actions)
             .is_some_and(|up| up.is_primary_hit() && up.was_tap() && !up.cancelled
                 && !self.panel.widget(cx, ids!(settings_sheet)).area().rect(cx).contains(up.abs));
-        if dismiss {
+        if clicked(cx, ids!(touch_lock_toggle)) || clicked(cx, ids!(touch_unlock)) {
+            cx.get_global::<Instrument>().toggle_touch_lock();
+            return;
+        }
+        if clicked(cx, ids!(settings_close)) || dismiss {
             cx.get_global::<Instrument>().set_focus(true);
+        } else if clicked(cx, ids!(controls_toggle)) {
+            let state = cx.get_global::<Instrument>();
+            state.set_focus(!state.focus);
         } else {
             let stage = self.panel.view(cx, ids!(scope_panel));
             let widget = self.panel.widget(cx, ids!(plot));
@@ -52,17 +107,156 @@ impl MatchEvent for App {
                 if tap && !consumed { cx.get_global::<Instrument>().plot_tap(Instant::now(), up.abs); }
             }
         }
+        for (index, id) in EDIT_TABS.into_iter().enumerate() {
+            if clicked(cx, id) {
+                self.settings_logic = false;
+                self.open_channel_page(cx, ChannelPage::Views);
+                self.settings_channel = Some(CHANNELS[index]);
+                self.settings_system = false;
+                let state = cx.get_global::<Instrument>();
+                state.set_trigger_menu(false);
+                state.dirty = true;
+            }
+        }
+        for (id, page) in [(ids!(timing_open), ChannelPage::Measurements), (ids!(channel_input_open), ChannelPage::Input),
+            (ids!(channel_input_back), ChannelPage::Views), (ids!(timing_back), ChannelPage::Views)] {
+            if clicked(cx, id) { self.open_channel_page(cx, page); }
+        }
+        for (id, direction) in [(ids!(settings_prev), -1), (ids!(settings_next), 1)] {
+            if clicked(cx, id) { self.page_settings_scroll(cx, direction); }
+        }
+        let edit = if self.has_channel_tabs { self.settings_channel.unwrap_or(Channel::Ch1) }
+            else { cx.get_global::<Instrument>().selected_channel() };
+        self.handle_statistics(cx, actions, edit);
+        self.handle_trigger_family(cx, actions);
+        self.handle_bus(cx, actions);
+        self.handle_generator(cx, actions);
+        self.handle_replay(cx, actions);
+        self.handle_network(cx, actions);
+        self.handle_fra(cx, actions);
+        self.handle_fixture(cx, actions);
+        if clicked(cx, ids!(system_tab)) {
+            if self.settings_system && !self.settings_logic && !cx.get_global::<Instrument>().trigger_menu {
+                self.appearance_page = display_appearance::Page::System;
+                self.panel.view(cx, ids!(system_panel)).set_scroll_pos(cx, dvec2(0., 0.));
+            }
+            self.settings_logic = false;
+            self.settings_system = true;
+            let state = cx.get_global::<Instrument>();
+            state.set_trigger_menu(false);
+            state.dirty = true;
+        }
+        if clicked(cx, ids!(mode_meter)) { cx.get_global::<Instrument>().set_channel_meter(edit, true); }
+        if clicked(cx, ids!(meter_tab)) || clicked(cx, ids!(scope_tab)) {
+            let meter = clicked(cx, ids!(meter_tab));
+            let state = cx.get_global::<Instrument>();
+            state.set_meter(meter);
+            state.set_trigger_menu(false);
+            state.dirty = true;
+        }
+        for (id, layout) in LAYOUT_KEYS {
+            if clicked(cx, id) { cx.get_global::<Instrument>().set_channel_layout(layout); }
+        }
+        for (target, id) in CHANNELS.into_iter().zip(MERGE_KEYS) {
+            if clicked(cx, id) {
+                let s = cx.get_global::<Instrument>();
+                s.merge_channels(edit, target);
+            }
+        }
+        if clicked(cx, ids!(unmerge_channel)) {
+            let s = cx.get_global::<Instrument>();
+            s.unmerge_channel(edit);
+        }
+        for (i, (toggle, select)) in CHANNEL_KEYS.iter().enumerate() {
+            let cmd = if let Some(request) = InputSwitchRequest::read(cx, &panel, toggle, actions) {
+                let ch = CHANNELS[i];
+                if self.has_channel_tabs {
+                    let confirmed = cx.get_global::<Instrument>().snapshot.as_ref().and_then(|s| s.channel_enabled)
+                        .map(|enabled| enabled[i]);
+                    // The native widget has already moved. Display the confirmed
+                    // hardware state until the next readback acknowledges the command.
+                    show_input_switch(cx, &panel, toggle, confirmed);
+                    confirmed.and_then(|on| request.resolve(on)).map(|on| Control::ChannelEnabled(ch, on))
+                } else { Some(Control::ToggleChannel(ch)) }
+            }
+                else if clicked(cx, select) { Some(Control::SelectChannel(CHANNELS[i])) } else { None };
+            if let Some(cmd) = cmd {
+                if let Err(e) = cx.get_global::<Instrument>().set(cmd) { self.last_error = Some((Instant::now(), e)); }
+            }
+        }
+        if clicked(cx, ids!(fft_compare_mode)) {
+            let s = cx.get_global::<Instrument>();
+            s.set_fft_comparison(edit, s.fft_comparison[edit.index()].next());
+        }
+        if clicked(cx, ids!(fft_compare_clear)) { cx.get_global::<Instrument>().clear_fft_comparison(edit); }
+        if clicked(cx, ids!(fft_marker_toggle)) {
+            let state = cx.get_global::<Instrument>();
+            state.set_fft_markers(edit, !state.fft_markers[edit.index()]);
+        }
+        for (axis, keys) in PHASE_SOURCE_KEYS.iter().enumerate() {
+            for (i, id) in keys.iter().enumerate() {
+                if clicked(cx, id) {
+                    let state = cx.get_global::<Instrument>();
+                    let mut pair = state.phase_inputs[edit.index()];
+                    if pair[1 - axis] == CHANNELS[i] { pair.swap(0, 1); }
+                    else { pair[axis] = CHANNELS[i]; }
+                    state.set_phase_inputs(edit, pair);
+                }
+            }
+        }
+        for (id, mode) in RENDER_CHOICES {
+            if clicked(cx, id) {
+                let s = cx.get_global::<Instrument>();
+                s.set_channel_render_mode(edit, mode);
+                if mode == RenderMode::Multimeter { s.set_focus(true); }
+            }
+        }
+        for (id, step) in [(ids!(depth_less), -0.1), (ids!(depth_more), 0.1)] {
+            if clicked(cx, id) {
+                let state = cx.get_global::<Instrument>();
+                state.set_waterfall_depth(state.waterfall_depth + step);
+            }
+        }
+        if clicked(cx, ids!(trigger_tab)) {
+            self.open_trigger_page(cx, TriggerPage::Main);
+            self.settings_logic = false;
+            let state = cx.get_global::<Instrument>();
+            state.set_trigger_menu(self.has_channel_tabs || !state.trigger_menu);
+        }
+        let front_end = [
+            (&ids!(probe_1)[..], Control::ProbeRatio(edit, 1.0)), (&ids!(probe_10)[..], Control::ProbeRatio(edit, 10.0)),
+            (&ids!(bw_full)[..], Control::Bandwidth(edit, input_options::Bandwidth::Full)),
+            (&ids!(bw_20)[..], Control::Bandwidth(edit, input_options::Bandwidth::Megahertz(20))),
+            (&ids!(bw_auto)[..], Control::Bandwidth(edit, input_options::Bandwidth::Auto)),
+        ];
+        let addressed = COUPLING_KEYS.into_iter().map(|(id, v)| (id, Control::ChannelCoupling(edit, v)));
+        let acquisition: [(&[LiveId], Control); 3] = [(ids!(acq_run), Control::Running(true)), (ids!(acq_stop), Control::Running(false)),
+            (ids!(acq_single), Control::Single)];
+        for (id, command) in TRIGGER_CHOICES.into_iter().chain(TRIGGER_ACTIONS).chain(addressed).chain(front_end).chain(acquisition) {
+            if clicked(cx, id) {
+                if let Err(error) = cx.get_global::<Instrument>().set(command) {
+                    self.last_error = Some((Instant::now(), error));
+                }
+            }
+        }
+        for (id, field, delta) in [
+            (ids!(v_less), Adjustment::VerticalScale, -1), (ids!(v_more), Adjustment::VerticalScale, 1),
+            (ids!(t_less), Adjustment::TimeScale, -1), (ids!(t_more), Adjustment::TimeScale, 1),
+            (ids!(o_less), Adjustment::Offset, -1), (ids!(o_more), Adjustment::Offset, 1),
+            (ids!(delay_less), Adjustment::Delay, -1), (ids!(delay_more), Adjustment::Delay, 1),
+            (ids!(trig_lower), Adjustment::Trigger, -1), (ids!(trig_higher), Adjustment::Trigger, 1),
+        ] {
+            if clicked(cx, id) {
+                let state = cx.get_global::<Instrument>();
+                let change = if self.has_channel_tabs && matches!(field, Adjustment::Offset | Adjustment::VerticalScale) {
+                    state.adjust_channel(edit, field, delta)
+                } else { state.adjust(field, delta) };
+                if let Err(e) = change {
+                    self.last_error = Some((Instant::now(), e));
+                }
+            }
+        }
     }
-}
-
-impl App {
-    /// The data log has a window of its own, which no question on the panel holds up.
-    #[cfg(target_os = "macos")]
-    fn window_command(&mut self, cx: &mut Cx, action: &Action) -> bool {
-        action.downcast_ref().is_some_and(|cmd| { self.logger.command(cx, &self.ui, cmd); true })
-    }
-    #[cfg(not(target_os = "macos"))]
-    fn window_command(&mut self, _cx: &mut Cx, _action: &Action) -> bool { false }
 }
 
 #[cfg(test)]
@@ -258,9 +452,10 @@ mod render_mode_tests {
         let mut instrument = Instrument::default();
         assert!(instrument.focus);
         assert_eq!(instrument.render_mode(), RenderMode::Surface);
+        assert_eq!(RENDER_CHOICES.map(|(_, mode)| mode), RenderMode::ALL);
         assert_eq!(RenderMode::ALL.map(RenderMode::name),
             ["trace", "phosphor", "waterfall", "surface", "spectrum", "spectrum_scroll", "spectrum_flyout", "xy", "multimeter"]);
-        for mode in RenderMode::ALL {
+        for (_, mode) in RENDER_CHOICES {
             instrument.set_render_mode(mode);
             assert_eq!(RenderMode::from_name(mode.name()), Some(mode));
             assert_eq!(mode.is_spectrum(), matches!(mode, RenderMode::Spectrum | RenderMode::SpectrumScroll | RenderMode::SpectrumFlyout));

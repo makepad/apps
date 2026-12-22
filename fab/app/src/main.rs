@@ -10828,8 +10828,6 @@ impl AppMain for App {
                 }
             }
         }
-        // The Printers editor's sections read the state as this event leaves it.
-        fab::print::printer_view::publish(cx, &self.state);
     }
 }
 

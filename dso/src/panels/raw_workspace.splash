@@ -2,91 +2,62 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
-use mod.dso.send.*
 
-let now = mod.dso.state.raw
-let found = mod.dso.state.search
-let bare = || !now.recorded
-let empty = || !now.stored
-let ToolTab = |text, tool| Pick(text, || now.tool == tool, || raw(RawCmd.Tool(tool)))
-let Editing = Choices{visible: false bind +: {visible: || found.editing}}
-let Browse = |read, blocked, send| Choice{on_click: send bind +: {visible: || !found.editing disabled: blocked text: read}}
-let Hit = |read, row| Choice{visible: false on_click: || search(SearchCmd.Row(row)) bind +: {visible: || read() != nil text: read draw_bg: {active: || found.picked == row}}}
-
-mod.dso.panels.raw_workspace = Face{visible: false width: Fill height: Fill flow: Down spacing: 4 bind +: {visible: || now.open}
+mod.dso.panels.raw_workspace = Face{visible: false width: Fill height: Fill flow: Down spacing: 4
     padding: Inset{left: 8 right: 8 top: 32 bottom: 6}
     Row{height: 44 spacing: 6
-        raw_title := Value{width: Fill bind +: {text: || now.title}}
-        raw_deep := Key{height: 44 text: "Full memory" on_click: || raw(RawCmd.Full) bind +: {visible: || now.direct disabled: || now.loading}}
-        raw_latest := Key{height: 44 text: "Freeze latest" on_click: || raw(RawCmd.Latest)}
-        raw_close := Key{height: 44 text: "Close" on_click: || raw(RawCmd.Close)}
+        raw_title := Value{width: Fill text: "Frozen RAW"}
+        raw_deep := Key{height: 44 text: "Full memory"}
+        raw_latest := Key{height: 44 text: "Freeze latest"}
+        raw_close := Key{height: 44 text: "Close"}
     }
     raw_stage := View{width: Fill height: Fill new_batch: true cursor: MouseCursor.Default grab_key_focus: false
         raw_plot := DsoPlot{raw_inspection: true}
     }
-    raw_axis := Caption{bind +: {text: || now.line}}
-    Choices{raw_zoom_tab := Pick("Zoom", || now.tool == "zoom" || now.tool == "search", || raw(RawCmd.Tool("zoom"))) raw_test_tab := ToolTab("Post-capture test", "test")
-        raw_ref_tab := ToolTab("Reference", "reference") raw_hist_tab := ToolTab("Histogram", "histogram")}
-    raw_search_controls := Section{visible: false bind +: {visible: || now.tool == "search"}
-        search_criteria := Editing{
-            search_kind := Cycle(|| found.kind, || search(SearchCmd.Kind))
-            search_lower := Act("Level −", || search(SearchCmd.Level(false)))
-            search_raise := Act("Level +", || search(SearchCmd.Level(true)))
+    raw_axis := Caption{text: ""}
+    Choices{raw_zoom_tab := Choice{text: "Zoom"} raw_test_tab := Choice{text: "Post-capture test"} raw_ref_tab := Choice{text: "Reference"} raw_hist_tab := Choice{text: "Histogram"}}
+    raw_search_controls := Section{visible: false
+        search_criteria := Choices{visible: false
+            search_kind := Choice{text: "Rising edge"}
+            search_lower := Choice{text: "Level −"}
+            search_raise := Choice{text: "Level +"}
         }
-        search_exchange := Editing{
-            search_get_trigger := Guard("Read Edge settings", || !found.readable, || search(SearchCmd.ReadTrigger)) search_set_trigger := Guard("Apply Edge settings", || !found.writable, || search(SearchCmd.ApplyTrigger))
+        search_exchange := Choices{visible: false
+            search_get_trigger := Choice{text: "Read Edge settings"} search_set_trigger := Choice{text: "Apply Edge settings"}
         }
-        search_pulse := Choices{visible: false bind +: {visible: || found.editing && found.pulse}
-            search_shorter := Act("Width ÷ 2", || search(SearchCmd.Width(false))) search_longer := Act("Width × 2", || search(SearchCmd.Width(true)))
+        search_pulse := Choices{visible: false
+            search_shorter := Choice{text: "Width ÷ 2"} search_longer := Choice{text: "Width × 2"}
         }
-        search_table := Section{visible: false spacing: 4 bind +: {visible: || found.table && found.total > 0}
-            search_row_a := Hit(|| found.row1, 1)
-            search_row_b := Hit(|| found.row2, 2)
-            search_row_c := Hit(|| found.row3, 3)
+        search_table := Section{visible: false spacing: 4
+            search_row_a := Choice{text: ""}
+            search_row_b := Choice{text: ""}
+            search_row_c := Choice{text: ""}
         }
         Choices{
-            search_first := Browse(|| "First", || !found.earlier, || search(SearchCmd.End(false)))
-            search_prev := Browse(|| if found.table {"Back 3"} else {"Previous"}, || !found.before, || search(SearchCmd.Step(false)))
-            search_next := Browse(|| if found.table {"Next 3"} else {"Next"}, || !found.after, || search(SearchCmd.Step(true)))
-            search_last := Browse(|| "Last", || !found.later, || search(SearchCmd.End(true)))
-            search_edit := Cycle(|| if found.editing {"Show waveform"} else {"Criteria"}, || search(SearchCmd.Edit))
-            search_list := Choice{on_click: || search(SearchCmd.Table) bind +: {disabled: || found.total == 0 && !found.table text: || if found.table {"Waveform"} else {"Event table"}}}
-            search_export := Choice{visible: false text: "Save CSV" on_click: || search(SearchCmd.Export) bind +: {visible: || found.table disabled: || found.total == 0 || found.saving}}
+            search_first := Choice{text: "First"} search_prev := Choice{text: "Previous"}
+            search_next := Choice{text: "Next"} search_last := Choice{text: "Last"}
+            search_edit := Choice{text: "Criteria"} search_list := Choice{text: "Event table"} search_export := Choice{visible: false text: "Save CSV"}
         }
     }
-    raw_hist_controls := Section{visible: false bind +: {visible: || now.tool == "histogram"}
-        hist_gate_controls := Choices{bind +: {visible: || !now.details}
-            hist_axis := Cycle(|| if now.axis == "time" {"Time   ›"} else {"Voltage   ›"}, || raw(RawCmd.Axis)) hist_draw := Act("Draw gate", || raw(RawCmd.DrawGate)) hist_view := Act("Gate to view", || raw(RawCmd.GateToView))
-            hist_signal := Guard("Gate to signal", || !now.gated, || raw(RawCmd.GateToSignal)) hist_size := Cycle(|| now.size, || raw(RawCmd.Size))}
-        Choices{hist_run := Cycle(|| if now.counting {"Pause"} else {"Accumulate"}, || raw(RawCmd.Count)) hist_zero := Act("Zero counts", || raw(RawCmd.ZeroCounts))
-            hist_fit := Choice{on_click: || raw(RawCmd.FitGate) bind +: {disabled: || !now.gated text: || if now.fitted {"Restore axes"} else {"Fit gate"}}}
-            hist_stats := Cycle(|| if now.details {"Edit gate"} else {"Statistics"}, || raw(RawCmd.Details))}
-        hist_details := Section{visible: false spacing: 2 bind +: {visible: || now.details}
-            hist_extrema := Caption{bind +: {text: || now.extrema}} hist_mean := Caption{bind +: {text: || now.mean}} hist_bins := Caption{bind +: {text: || now.bins}}
+    raw_hist_controls := Section{visible: false
+        hist_gate_controls := Choices{hist_axis := Choice{text: "Voltage"} hist_draw := Choice{text: "Draw gate"} hist_view := Choice{text: "Gate to view"} hist_signal := Choice{text: "Gate to signal"} hist_size := Choice{text: "Size"}}
+        Choices{hist_run := Choice{text: "Accumulate"} hist_zero := Choice{text: "Zero counts"} hist_fit := Choice{text: "Fit gate"} hist_stats := Choice{text: "Statistics"}}
+        hist_details := Section{visible: false spacing: 2
+            hist_extrema := Caption{text: ""} hist_mean := Caption{text: ""} hist_bins := Caption{text: ""}
         }
     }
-    raw_test_controls := Section{visible: false bind +: {visible: || now.tool == "test"}
-        Choices{raw_mask := Guard("Create mask", bare, || raw(RawCmd.Mask)) raw_zone := Guard("Draw zone", bare, || raw(RawCmd.Zone))
-            raw_start := Choice{on_click: || raw(RawCmd.Test) bind +: {disabled: || !now.ruled text: || if now.running {"Stop test"} else {"Start test"}}}}
-        raw_tolerance := Choices{visible: false bind +: {visible: || now.x_tolerance != nil}
-            raw_x_tol := Cycle(|| "X   ±" + now.x_tolerance + " samples   ›", || raw(RawCmd.ToleranceX)) raw_y_tol := Cycle(|| "Y   ±" + now.y_tolerance + "   ›", || raw(RawCmd.ToleranceY))}
-        Choices{raw_failure := Choice{on_click: || raw(RawCmd.Failure) bind +: {disabled: || !now.failed text: || now.failures}} raw_reset := Act("Reset counts", || raw(RawCmd.ResetCounts))}
+    raw_test_controls := Section{visible: false
+        Choices{raw_mask := Choice{text: "Create mask"} raw_zone := Choice{text: "Draw zone"} raw_start := Choice{text: "Start test"}}
+        raw_tolerance := Choices{raw_x_tol := Choice{text: "X tolerance"} raw_y_tol := Choice{text: "Y tolerance"}}
+        Choices{raw_failure := Choice{text: "Review failure"} raw_reset := Choice{text: "Reset counts"}}
     }
-    raw_ref_controls := Section{visible: false bind +: {visible: || now.tool == "reference"}
-        Choices{raw_ref_edit := Choice{on_click: || raw(RawCmd.EditReference) bind +: {disabled: empty text: || if now.editing {"Done editing"} else {"Position & label"}}}
-            raw_difference := Choice{on_click: || raw(RawCmd.Difference) bind +: {visible: || !now.editing disabled: || !now.stored || !now.recorded text: || if now.difference {"Show waveform"} else {"Subtract reference"}}}}
-        raw_ref_editor := Section{visible: false bind +: {visible: || now.editing}
-            Choices{raw_gain := Cycle(|| "Gain   " + now.gain + "×", || raw(RawCmd.Gain)) raw_shift_up := Act("Move up", || raw(RawCmd.Shift(true)))
-                raw_shift_down := Act("Move down", || raw(RawCmd.Shift(false))) raw_restore := Act("Restore", || raw(RawCmd.Restore))}
-            Choices{raw_color := Cycle(|| now.color, || raw(RawCmd.Color))
-                raw_label := TextInput{width: Fill height: 44 empty_text: "Reference label" on_change: |text| raw(RawCmd.TypeLabel(text)) on_return: |text| raw(RawCmd.SetLabel) bind +: {text: || now.label}}
-                raw_apply_label := Act("Set label", || raw(RawCmd.SetLabel))}
+    raw_ref_controls := Section{visible: false
+        Choices{raw_ref_edit := Choice{text: "Position & label"} raw_difference := Choice{text: "Subtract reference"}}
+        raw_ref_editor := Section{visible: false
+            Choices{raw_gain := Choice{text: "Gain"} raw_shift_up := Choice{text: "Move up"} raw_shift_down := Choice{text: "Move down"} raw_restore := Choice{text: "Restore"}}
+            Choices{raw_color := Choice{text: "Color"} raw_label := TextInput{width: Fill height: 44 empty_text: "Reference label"} raw_apply_label := Choice{text: "Set label"}}
         }
-        raw_ref_slots := Choices{bind +: {visible: || !now.editing} raw_slot := Cycle(|| "R" + now.slot + "   ›", || raw(RawCmd.Slot)) raw_store := Guard("Store", bare, || raw(RawCmd.Store))
-            raw_recall := Guard("Recall", empty, || raw(RawCmd.Recall)) raw_ref_show := Choice{on_click: || raw(RawCmd.Overlay) bind +: {disabled: empty text: || if now.overlay {"Hide"} else {"Show"}}}
-            raw_ref_clear := Guard("Clear", empty, || raw(RawCmd.ClearReference))}
+        raw_ref_slots := Choices{raw_slot := Choice{text: "R1"} raw_store := Choice{text: "Store"} raw_recall := Choice{text: "Recall"} raw_ref_show := Choice{text: "Show"} raw_ref_clear := Choice{text: "Clear"}}
     }
-    raw_zoom_controls := Choices{visible: false bind +: {visible: || now.tool == "zoom"}
-        raw_out := Guard("Zoom out", bare, || raw(RawCmd.Zoom(0.5))) raw_fit := Guard("Full record", bare, || raw(RawCmd.Zoom(0.0))) raw_in := Guard("Zoom in", bare, || raw(RawCmd.Zoom(2.0)))
-        raw_find := Guard("Find events", bare, || raw(RawCmd.Tool("search")))}
+    raw_zoom_controls := Choices{raw_out := Choice{text: "Zoom out"} raw_fit := Choice{text: "Full record"} raw_in := Choice{text: "Zoom in"} raw_find := Choice{text: "Find events"}}
 }

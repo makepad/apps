@@ -12,7 +12,6 @@
 //! The panels only edit through [`PrintAction`]s.
 
 use super::*;
-use super::printer_view::PrinterCmd;
 use makepad_fab_settings::virtual_printer::Kind as VirtualKind;
 use crate::api::AppState;
 use std::collections::HashMap;
@@ -24,11 +23,6 @@ const MENU_CHUNK: usize = 24;
 script_mod! {
     use mod.prelude.fab.*
     use mod.widgets.*
-    // what the confirm and Status sections show, and what their controls send (`printer_view`)
-    let ask = mod.fab_print.confirm
-    let told = mod.fab_print.card
-    let send = mod.fab_print.send
-    let PrinterCmd = #(PrinterCmd::script_api(vm))
 
     // A titled group inside a panel: a small upper-case caption over its rows.
     mod.widgets.FabGroup = View{
@@ -164,12 +158,6 @@ script_mod! {
         }
         name := mod.widgets.FabLabelDim{ width: #(TABLE_NAME_W) padding: Inset{left: 0 right: 0 top: 5 bottom: 6} text: "" max_lines: 1 text_overflow: TextOverflow.Ellipsis }
         value := mod.widgets.FabLabel{ width: Fill padding: Inset{left: 0 right: 0 top: 5 bottom: 6} text: "" }
-    }
-    let status_row = |i| TableRow{
-        visible: false
-        bind +: {visible: || i < told.rows.len() draw_bg: {last: || told.rows.at(i).last}}
-        name +: {bind +: {text: || told.rows.at(i).name}}
-        value +: {bind +: {text: || told.rows.at(i).value}}
     }
 
     // The job of the printer in use (in the Printers editor's Jobs tab): its profile, its
@@ -308,54 +296,27 @@ script_mod! {
                     // the print's question, from the top bar's Print until Start print or Cancel
                     confirm := Sub{
                         visible: false
-                        bind +: {visible: || ask.open}
                         header +: {hdr +: {icon +: {visible: true draw_icon +: {svg: crate_resource("self://resources/icons/play.svg")}} title +: {text: "Print"}}}
                         body +: {
-                            question := mod.widgets.FabLabel{ width: Fill text: "" bind +: {text: || ask.question} }
+                            question := mod.widgets.FabLabel{ width: Fill text: "" }
                             stick_row := PrintRow{ visible: false name +: {text: "USB stick"}
-                                bind +: {visible: || ask.stick != nil}
-                                stick := Pick{ tag: @resin_stick owner: @resin_stick label +: {bind +: {text: || ask.stick}} }
+                                stick := Pick{ tag: @resin_stick owner: @resin_stick }
                             }
-                            progress := mod.widgets.FabProgress{ width: Fill height: 8 visible: false
-                                bind +: {visible: || ask.progress != nil draw_bg: {progress: || ask.progress}}
-                            }
-                            check := mod.widgets.FabLabelDim{ width: Fill text: "" visible: false bind +: {visible: || ask.check != nil text: || ask.check} }
-                            blocker := mod.widgets.FabLabel{ width: Fill text: "" visible: false draw_text +: { color: fab.color_error }
-                                bind +: {visible: || ask.blocker != nil text: || ask.blocker}
-                            }
+                            progress := mod.widgets.FabProgress{ width: Fill height: 8 visible: false }
+                            check := mod.widgets.FabLabelDim{ width: Fill text: "" }
+                            blocker := mod.widgets.FabLabel{ width: Fill text: "" visible: false draw_text +: { color: fab.color_error } }
                             FabTip{ text: "Show this printability error in the slice view; again for the next one"
-                                // on the tip: it is hidden while its button is, so the button could not show itself
-                                visible: false
-                                bind +: {visible: || ask.issue != nil}
-                                show_issue := mod.widgets.FabButton{ text: ""
-                                    bind +: {text: || ask.issue}
-                                    on_click: || send(PrinterCmd.ShowIssue)
-                                }
+                                show_issue := mod.widgets.FabButton{ text: "" visible: false }
                             }
-                            accept := mod.widgets.FabCheckBox{ text: "" visible: false
-                                bind +: {visible: || ask.accept != nil text: || ask.accept active: || ask.accepted}
-                                on_click: |on| send(PrinterCmd.AcceptErrors(on))
-                            }
-                            flow_cali := mod.widgets.FabCheckBox{ text: "Flow calibration"
-                                bind +: {visible: || ask.flow_calibration != nil active: || ask.flow_calibration}
-                                on_click: |on| send(PrinterCmd.FlowCalibration(on))
-                            }
-                            timelapse := mod.widgets.FabCheckBox{ text: "Timelapse"
-                                bind +: {visible: || ask.timelapse != nil active: || ask.timelapse}
-                                on_click: |on| send(PrinterCmd.Timelapse(on))
-                            }
-                            plate_clear := mod.widgets.FabCheckBox{ text: "The plate is clear: the last print is off the bed"
-                                bind +: {visible: || ask.plate_clear != nil active: || ask.plate_clear}
-                                on_click: |on| send(PrinterCmd.PlateClear(on))
-                            }
+                            accept := mod.widgets.FabCheckBox{ text: "" visible: false }
+                            flow_cali := mod.widgets.FabCheckBox{ text: "Flow calibration" }
+                            timelapse := mod.widgets.FabCheckBox{ text: "Timelapse" }
+                            plate_clear := mod.widgets.FabCheckBox{ text: "The plate is clear: the last print is off the bed" }
                             speed_row := mod.widgets.FabVirtualSpeed{}
                             buttons := View{
                                 width: Fill height: Fit flow: Right spacing: 6
-                                go := mod.widgets.FabButtonAccent{ text: "Start print" visible: false
-                                    bind +: {visible: || ask.start != nil text: || ask.start}
-                                    on_click: || send(PrinterCmd.Start(ask.shown))
-                                }
-                                cancel := mod.widgets.FabButton{ text: "Cancel" on_click: || send(PrinterCmd.Cancel) }
+                                go := mod.widgets.FabButtonAccent{ text: "Start print" }
+                                cancel := mod.widgets.FabButton{ text: "Cancel" }
                             }
                         }
                     }
@@ -364,60 +325,52 @@ script_mod! {
                     // header (and comes back by the floating card's ×, or here)
                     card := Sub{
                         visible: false
-                        bind +: {visible: || told.open}
                         header +: {hdr +: {
                             icon +: {visible: true draw_icon +: {svg: crate_resource("self://resources/icons/printer.svg")}}
                             title +: {text: "Status"}
                             trail +: {
                                 width: Fit height: Fit flow: Right align: Align{y: 0.5}
                                 pop_tip := FabTip{ text: "Pop the camera out: it floats over the window, wherever you work"
-                                    bind +: {visible: || told.camera || told.floating}
                                     pop_out := mod.widgets.FabIconButton{
                                         width: 24 height: 22 padding: Inset{left: 4 right: 4 top: 3 bottom: 3}
                                         a11y: {label: "Pop out camera"}
                                         draw_icon +: {svg: crate_resource("self://resources/icons/maximize.svg")}
-                                        on_click: || send(PrinterCmd.FloatCamera(!told.floating))
                                     }
                                 }
                             }
                         }}
                         body +: {
-                            cam_box := View{ width: Fill height: 200 bind +: {visible: || told.camera} camera := mod.widgets.FabPrinterCamera{} }
+                            cam_box := View{ width: Fill height: 200 camera := mod.widgets.FabPrinterCamera{} }
                             floating := View{
                                 visible: false
-                                bind +: {visible: || told.floating}
                                 width: Fill height: Fit flow: Right spacing: 6 align: Align{y: 0.5}
                                 mod.widgets.FabLabelDim{ width: Fill text: "The camera floats over the window." }
                                 FabTip{ text: "Put the camera back here"
-                                    back := mod.widgets.FabButton{ text: "Back here" on_click: || send(PrinterCmd.FloatCamera(false)) }
+                                    back := mod.widgets.FabButton{ text: "Back here" }
                                 }
                             }
                             // what the printer reports, as a table: a row each for its model, each head,
                             // the bed, the chamber, storage and errors (`printer_rows`)
                             status_table := View{
                                 width: Fill height: Fit flow: Down spacing: 0
-                                row0 := status_row(0)
-                                row1 := status_row(1)
-                                row2 := status_row(2)
-                                row3 := status_row(3)
-                                row4 := status_row(4)
-                                row5 := status_row(5)
-                                row6 := status_row(6)
-                                row7 := status_row(7)
-                                row8 := status_row(8)
-                                row9 := status_row(9)
+                                row0 := TableRow{ visible: false }
+                                row1 := TableRow{ visible: false }
+                                row2 := TableRow{ visible: false }
+                                row3 := TableRow{ visible: false }
+                                row4 := TableRow{ visible: false }
+                                row5 := TableRow{ visible: false }
+                                row6 := TableRow{ visible: false }
+                                row7 := TableRow{ visible: false }
+                                row8 := TableRow{ visible: false }
+                                row9 := TableRow{ visible: false }
                             }
-                            note := mod.widgets.FabLabel{ width: Fill text: "" bind +: {text: || told.note} }
+                            note := mod.widgets.FabLabel{ width: Fill text: "" }
                             controls := View{
                                 width: Fill height: Fit flow: Right spacing: 6 align: Align{y: 0.5}
-                                bind +: {visible: || told.controls}
-                                clear := mod.widgets.FabButton{ text: "Clear printer error" visible: false
-                                    bind +: {visible: || told.clear}
-                                    on_click: || send(PrinterCmd.ClearError)
-                                }
+                                clear := mod.widgets.FabButton{ text: "Clear printer error" visible: false }
                                 Filler{}
                                 FabTip{ text: "List the files on the printer's USB drive"
-                                    storage := mod.widgets.FabButton{ text: "Storage" on_click: || send(PrinterCmd.CheckStorage) }
+                                    storage := mod.widgets.FabButton{ text: "Storage" }
                                 }
                             }
                         }
@@ -1043,9 +996,36 @@ pub(crate) const TABLE_NAME_W: f64 = 72.0;
 pub(crate) const TABLE_COL_GAP: f64 = 12.0;
 const TABLE_VALUE_X: f64 = TABLE_NAME_W + TABLE_COL_GAP;
 
+/// The Status table's rows (ten rows; a longer list puts the rest in the last).
+fn set_status_rows(cx: &mut Cx, card: &WidgetRef, rows: &[(String, String)]) {
+    let paths = [ids!(row0), ids!(row1), ids!(row2), ids!(row3), ids!(row4), ids!(row5), ids!(row6), ids!(row7), ids!(row8), ids!(row9)];
+    // more rows than the table has: the last one holds the rest, each named
+    let last = paths.len() - 1;
+    let spill = (rows.len() > paths.len()).then(|| rows[last..].iter().map(|(n, v)| format!("{n}: {v}")).collect::<Vec<_>>().join(" · "));
+    let shown = rows.len().min(paths.len());
+    for (i, path) in paths.into_iter().enumerate() {
+        let row = card.widget(cx, path);
+        row.set_visible(cx, i < rows.len());
+        if let Some(mut view) = row.borrow_mut::<View>() {
+            view.draw_bg.set_dyn_instance(cx, live_id!(last), &[u8::from(i + 1 == shown) as f32]);
+        }
+        match (&spill, rows.get(i)) {
+            (Some(rest), Some(_)) if i == last => {
+                row.label(cx, ids!(name)).set_text(cx, "More");
+                row.label(cx, ids!(value)).set_text(cx, rest);
+            }
+            (_, Some((name, value))) => {
+                row.label(cx, ids!(name)).set_text(cx, name);
+                row.label(cx, ids!(value)).set_text(cx, value);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Why printing is not offered, the last command's answer (the job card says it when it shows),
 /// the storage listing.
-pub(super) fn printer_note(printer: &fab_printer_link::Snapshot, supported: bool, job_shown: bool) -> String {
+fn printer_note(printer: &fab_printer_link::Snapshot, supported: bool, job_shown: bool) -> String {
     use fab_printer_link::CommandState;
     if !supported {
         return fab_printer_link::UNSUPPORTED_PRINTING.into();
@@ -1067,7 +1047,7 @@ pub(super) fn printer_note(printer: &fab_printer_link::Snapshot, supported: bool
     out.join("\n")
 }
 
-pub(super) fn confirm_report(p: &PrintState) -> Option<&fab_printer_link::Snapshot> {
+fn confirm_report(p: &PrintState) -> Option<&fab_printer_link::Snapshot> {
     p.confirm_print.as_ref()?;
     p.target_printer().map(Arc::as_ref)
 }
@@ -1415,6 +1395,9 @@ pub struct FabPrinterPanel {
     /// left to try (the panel may be laid out anew on the press, its stack shown or resized).
     #[rust]
     reveal_confirm: u8,
+    /// Which of the printability errors "Show layer" goes to next.
+    #[rust]
+    next_issue: usize,
     /// The raw report is open.
     #[rust]
     raw_open: bool,
@@ -1543,10 +1526,8 @@ impl FabPrinterPanel {
 
     fn sync(&mut self, cx: &mut Cx, state: &AppState) {
         let p = &state.print;
-        self.start_press = printer_view::start_press(p);
-        let speed = job_card::confirm_speed(p).filter(|_| p.resin.is_none());
-        job_card::sync_speed_row(cx, &self.view.view(cx, ids!(body.confirm.speed_row)), speed.as_ref().map(|(_, speed)| *speed));
-        self.speed_destination = speed.map(|(dest, _)| dest);
+        self.start_press = None;
+        self.speed_destination = None;
         self.sync_links(cx, p);
         let v = &self.view;
         // Every press of Print shows the top of the panel (the confirm card, or "No printer
@@ -1562,6 +1543,7 @@ impl FabPrinterPanel {
             self.sync_resin(cx, state, r);
             return;
         }
+        self.sync_confirm(cx, state);
         let v = &self.view;
         v.widget(cx, ids!(body.orient)).set_visible(cx, false);
         // calibration: for the printer and filament the job uses
@@ -1570,6 +1552,10 @@ impl FabPrinterPanel {
         v.label(cx, ids!(body.calibrate_part.cal_context)).set_text(cx, &cal.context_text());
         v.label(cx, ids!(body.calibrate_part.cal_status)).set_visible(cx, !cal.status.is_empty());
         v.label(cx, ids!(body.calibrate_part.cal_status)).set_text(cx, &cal.status);
+        // the camera: in Status, or floating over the window (then a line and the way back)
+        v.widget(cx, ids!(body.card.pop_tip)).set_visible(cx, true);
+        v.view(cx, ids!(body.card.cam_box)).set_visible(cx, !state.ui.camera_pip);
+        v.view(cx, ids!(body.card.floating)).set_visible(cx, state.ui.camera_pip);
         // no printer in use: what to do (pick one below, or add one)
         let in_use = p.links.picked != PrinterChoice::None;
         let none = v.view(cx, ids!(body.none));
@@ -1581,7 +1567,9 @@ impl FabPrinterPanel {
         let shown = p.shown_printer();
         let (pill_state, pill_text) = shown.map_or((0.0, "Connecting".to_string()), |printer| printer_status(printer));
         self.set_pill(cx, pill_state, &pill_text);
-        v.widget(cx, ids!(body.trays_card)).set_visible(cx, shown.is_some());
+        for path in [ids!(body.card), ids!(body.trays_card)] {
+            v.widget(cx, path).set_visible(cx, shown.is_some());
+        }
         v.widget(cx, ids!(body.map_card)).set_visible(cx, true);
         let Some(printer) = shown else {
             v.view(cx, ids!(body.job)).set_visible(cx, false);
@@ -1590,6 +1578,12 @@ impl FabPrinterPanel {
             return;
         };
         let s = &printer.state;
+        let card = v.widget(cx, ids!(body.card));
+        set_status_rows(cx, &card, &printer_rows(printer));
+        let supported = fab_printer_link::printing_supported();
+        card.label(cx, ids!(note)).set_text(cx, &printer_note(printer, supported, job_card::job_view(p, Cx::time_now()).is_some()));
+        card.view(cx, ids!(controls)).set_visible(cx, supported);
+        card.button(cx, ids!(controls.clear)).set_visible(cx, s.print_error.is_some_and(|e| e != 0));
 
         // Everything the printer reports and the job's own numbers: Monitor's.
         let monitor = state.ui.in_mode(crate::api::PlateMode::Monitor);
@@ -1620,6 +1614,61 @@ impl FabPrinterPanel {
         // The job on its way or on the printer; Monitor shows it at the top of its view.
         let job_shown = job_card::job_view(p, Cx::time_now()).is_some();
         v.widget(cx, ids!(body.job)).set_visible(cx, job_shown && !state.ui.in_mode(crate::api::PlateMode::Monitor));
+    }
+
+    fn sync_confirm(&mut self, cx: &mut Cx, state: &AppState) {
+        let p = &state.print;
+        let confirm = self.view.widget(cx, ids!(body.confirm));
+        let printer = confirm_report(p).filter(|_| fab_printer_link::printing_supported());
+        confirm.set_visible(cx, printer.is_some());
+        let Some(printer) = printer else { return };
+        if let (Some(PrintConfirm::Filament(ticket)), Some(preview)) = (&p.confirm_print, &p.preview) {
+            self.start_press = Some(PrintAction::SendToPrinter { ticket: ticket.clone(), preview: preview.id });
+        }
+        let row = confirm.view(cx, ids!(speed_row));
+        let speed = job_card::confirm_speed(p);
+        job_card::sync_speed_row(cx, &row, speed.as_ref().map(|(_, speed)| *speed));
+        self.speed_destination = speed.map(|(dest, _)| dest);
+        let gcode = printer.state.gcode_state.as_deref().unwrap_or("");
+        confirm.view(cx, ids!(stick_row)).set_visible(cx, false);
+        let (question, progress) = confirm_question(p, printer, state.plate.parts.is_empty());
+        confirm.label(cx, ids!(question)).set_text(cx, &question);
+        let bar = confirm.view(cx, ids!(progress));
+        bar.set_visible(cx, progress.is_some());
+        if let Some(f) = progress {
+            crate::ui::widgets::set_progress(cx, &bar, f as f32);
+        }
+        let check = match &p.print_check {
+            Some(Ok(what)) if p.can_send() && printer.virtual_printer => format!("Safety check {what}."),
+            Some(Ok(what)) if p.can_send() => format!("Safety check {what}. The printer homes and levels the bed itself first."),
+            _ => String::new(),
+        };
+        confirm.label(cx, ids!(check)).set_visible(cx, !check.is_empty());
+        confirm.label(cx, ids!(check)).set_text(cx, &check);
+        let blocker = p.send_blocked.as_deref();
+        // Accepted printability errors stay named, above whatever else stops Start print.
+        let accepted = (p.calibration_wait().is_none() && p.calibration_error.is_none() && p.errors_accepted()).then(|| p.errors_text()).flatten();
+        let said: Vec<&str> = accepted.as_deref().into_iter().chain(blocker).collect();
+        confirm.label(cx, ids!(blocker)).set_text(cx, &said.join("\n"));
+        confirm.label(cx, ids!(blocker)).set_visible(cx, !said.is_empty());
+        confirm.button(cx, ids!(buttons.go)).set_visible(cx, self.start_press.is_some() && p.can_send() && blocker.is_none());
+        confirm.button(cx, ids!(buttons.go)).set_text(cx, if p.printer_busy() { "Queue print" } else { "Start print" });
+        let errors = self.show_issue(cx, &confirm, p);
+        // Printability errors alone, on a settled slice: the person may print anyway.
+        let accept = confirm.check_box(cx, ids!(accept));
+        let overridable = !errors.is_empty() && p.can_send() && p.firm_blocker().is_none();
+        accept.set_visible(cx, overridable);
+        if overridable {
+            accept.set_text(&if errors.len() == 1 { "Print anyway, with this problem".to_string() } else { format!("Print anyway, with these {} problems", errors.len()) });
+            accept.set_active(cx, p.errors_accepted(), Animate::No);
+        }
+        for path in [ids!(flow_cali), ids!(timelapse)] {
+            confirm.check_box(cx, path).set_visible(cx, true);
+        }
+        confirm.check_box(cx, ids!(flow_cali)).set_active(cx, p.print_options.flow_calibration, Animate::No);
+        confirm.check_box(cx, ids!(timelapse)).set_active(cx, p.print_options.timelapse, Animate::No);
+        confirm.check_box(cx, ids!(plate_clear)).set_visible(cx, matches!(gcode, "FINISH" | "FAILED"));
+        confirm.check_box(cx, ids!(plate_clear)).set_active(cx, p.print_options.plate_clear, Animate::No);
     }
 }
 
@@ -1714,8 +1763,28 @@ impl FabPrinterPanel {
         shows(&self.query_words, &title)
     }
 
-    /// The resin printer: linked or not, and its job outside Monitor. Nothing here is the
-    /// filament printer's.
+    /// Where the printability errors are, one press each: the confirm card's button. The errors.
+    fn show_issue(&self, cx: &mut Cx, confirm: &WidgetRef, p: &PrintState) -> Vec<usize> {
+        let show = confirm.button(cx, ids!(show_issue));
+        if p.calibration_error.is_some() || p.calibration_wait().is_some() {
+            show.set_visible(cx, false);
+            return Vec::new();
+        }
+        let errors = p.print_errors();
+        show.set_visible(cx, !errors.is_empty());
+        if !errors.is_empty() {
+            let next = self.next_issue % errors.len();
+            let of = if errors.len() > 1 { format!(" ({} of {})", next + 1, errors.len()) } else { String::new() };
+            show.set_text(cx, &match p.report().issues[errors[next]].layer {
+                Some(layer) => format!("Show layer {}{of}", layer + 1),
+                None => format!("Show it{of}"),
+            });
+        }
+        errors
+    }
+
+    /// The resin printer: linked or not, its job outside Monitor, and the confirm card that asks
+    /// before the stack goes to it. Nothing here is the filament printer's.
     fn sync_resin(&mut self, cx: &mut Cx, state: &AppState, r: &resin::ResinShow) {
         use resin::{Linked, ResinStage, Route, Sticks};
         let p = &state.print;
@@ -1723,7 +1792,10 @@ impl FabPrinterPanel {
         for path in [ids!(body.trays_card), ids!(body.stats_card), ids!(body.job_stats_card), ids!(body.map_card)] {
             v.widget(cx, path).set_visible(cx, false);
         }
-        // nor has it filament to calibrate
+        // a resin printer has no camera on Fab's link, nor filament to calibrate
+        for path in [ids!(body.card.pop_tip), ids!(body.card.cam_box), ids!(body.card.floating)] {
+            v.widget(cx, path).set_visible(cx, false);
+        }
         v.widget(cx, ids!(body.calibrate_part)).set_visible(cx, false);
         let job = p.resin_job.as_ref();
         let stick = r.route == Route::Stick;
@@ -1743,17 +1815,20 @@ impl FabPrinterPanel {
         none.label(cx, ids!(text)).set_text(cx, &text);
         // the resin printer's own section (the filament printers below it)
         let active = v.widget(cx, ids!(body.active));
+        let card = v.widget(cx, ids!(body.card));
         let shown = match &r.linked {
             _ if stick => Some(r.printer.as_str()),
             Linked::Found(name) => Some(name.as_str()),
             _ => None,
         };
+        card.set_visible(cx, shown.is_some());
         active.set_visible(cx, true);
         active.as_prop_section().header().label(cx, ids!(hdr.title)).set_text(cx, shown.map_or("Resin printer", |name| job.map_or(name, |j| j.printer.as_str())));
         if shown.is_none() {
             self.set_pill(cx, 0.0, "Not linked");
         }
-        if shown.is_some() {
+        if let Some(_name) = shown {
+            set_status_rows(cx, &card, &[("Kind".to_string(), if stick { "Prints from a USB stick" } else { "Resin printer on Fab's link" }.to_string())]);
             let (pill_state, pill_text) = match job {
                 Some(j) if matches!(j.stage, ResinStage::Saving { .. }) => (2.0, "Saving"),
                 _ if stick => (1.0, "USB stick"),
@@ -1763,6 +1838,8 @@ impl FabPrinterPanel {
                 None => (1.0, "Linked"),
             };
             self.set_pill(cx, pill_state, pill_text);
+            card.label(cx, ids!(note)).set_text(cx, "");
+            card.view(cx, ids!(controls)).set_visible(cx, false);
         }
         // the job on its way or on the printer; Monitor shows it at the top of its view
         v.widget(cx, ids!(body.job)).set_visible(cx, job.is_some() && !state.ui.in_mode(crate::api::PlateMode::Monitor));
@@ -1775,6 +1852,44 @@ impl FabPrinterPanel {
         orient.label(cx, ids!(status)).set_visible(cx, status.is_some());
         orient.label(cx, ids!(status)).set_text(cx, status.as_deref().unwrap_or(""));
         orient.button(cx, ids!(save)).set_visible(cx, !matches!(r.test, resin::TestFile::Saving { .. }));
+
+        // the confirm card: open from the press until Cancel or Start print
+        let confirm = v.widget(cx, ids!(body.confirm));
+        confirm.set_visible(cx, p.confirm_print == Some(PrintConfirm::Resin));
+        if p.confirm_print == Some(PrintConfirm::Resin) {
+            self.start_press = Some(PrintAction::SendResin { stack: r.stack });
+            confirm.view(cx, ids!(speed_row)).set_visible(cx, false);
+        }
+        let empty = state.plate.parts.is_empty();
+        confirm.label(cx, ids!(question)).set_text(cx, &resin::question(r, empty));
+        // the stick it goes to, when there is more than one to pick from
+        let pick = matches!(&r.sticks, Sticks::Found(found) if stick && found.len() > 1);
+        confirm.view(cx, ids!(stick_row)).set_visible(cx, pick);
+        if let Some(s) = r.picked_stick().filter(|_| pick) {
+            confirm.view(cx, ids!(stick_row.stick)).label(cx, ids!(label)).set_text(cx, &s.name);
+        }
+        confirm.view(cx, ids!(progress)).set_visible(cx, false);
+        confirm.label(cx, ids!(check)).set_visible(cx, false);
+        let blocker = resin::blocker(p, r);
+        // accepted printability errors stay named, above whatever else stops Start print
+        let accepted = resin::errors_accepted(r).then(|| p.errors_text()).flatten();
+        let said: Vec<&str> = accepted.as_deref().into_iter().chain(blocker.as_deref()).collect();
+        confirm.label(cx, ids!(blocker)).set_text(cx, &said.join("\n"));
+        confirm.label(cx, ids!(blocker)).set_visible(cx, !said.is_empty());
+        confirm.button(cx, ids!(buttons.go)).set_visible(cx, resin::can_print(p, r, empty));
+        confirm.button(cx, ids!(buttons.go)).set_text(cx, if stick { "Save to the stick" } else { "Start print" });
+        let errors = self.show_issue(cx, &confirm, p);
+        let accept = confirm.check_box(cx, ids!(accept));
+        let overridable = !errors.is_empty() && r.ready && resin::firm_blocker(p, r).is_none();
+        accept.set_visible(cx, overridable);
+        if overridable {
+            accept.set_text(&if errors.len() == 1 { "Print anyway, with this problem".to_string() } else { format!("Print anyway, with these {} problems", errors.len()) });
+            accept.set_active(cx, resin::errors_accepted(r), Animate::No);
+        }
+        // a filament printer's options
+        for path in [ids!(flow_cali), ids!(timelapse), ids!(plate_clear)] {
+            confirm.check_box(cx, path).set_visible(cx, false);
+        }
     }
 }
 
@@ -1840,16 +1955,50 @@ impl Widget for FabPrinterPanel {
             }
         }
         let v = &self.view;
-        let row = v.view(cx, ids!(body.confirm.speed_row));
-        if let (Some(dest), Some(speed)) = (&self.speed_destination, job_card::picked_speed(cx, &row, actions)) {
-            cx.action(PrintAction::SetVirtualSpeed(dest.clone(), speed));
-        }
-        for cmd in actions.iter().filter_map(|a| a.downcast_ref::<PrinterCmd>()) {
-            if let PrinterCmd::FloatCamera(on) = cmd {
-                cx.action(crate::ui::stage::StageAction::CameraPip(*on));
-            } else if let Some(action) = cmd.action(&state.print, self.start_press.as_ref(), self.control_destination.as_ref()) {
-                cx.action(action);
+        let confirm = v.widget(cx, ids!(body.confirm));
+        if confirm.visible() {
+            let row = confirm.view(cx, ids!(speed_row));
+            if let (Some(dest), Some(speed)) = (&self.speed_destination, job_card::picked_speed(cx, &row, actions)) {
+                cx.action(PrintAction::SetVirtualSpeed(dest.clone(), speed));
             }
+        }
+        if confirm.button(cx, ids!(buttons.cancel)).clicked(actions) {
+            cx.action(PrintAction::AskPrint(false));
+        }
+        if confirm.button(cx, ids!(buttons.go)).clicked(actions) {
+            if let Some(press) = &self.start_press { cx.action(press.clone()); }
+        }
+        if confirm.button(cx, ids!(show_issue)).clicked(actions) {
+            let errors = state.print.print_errors();
+            if !errors.is_empty() {
+                let next = self.next_issue % errors.len();
+                self.next_issue = next + 1;
+                cx.action(PrintAction::SelectIssue(errors[next]));
+            }
+        }
+        for (path, option) in [(ids!(flow_cali), PrintOption::FlowCalibration), (ids!(timelapse), PrintOption::Timelapse), (ids!(plate_clear), PrintOption::PlateClear)] {
+            if let Some(on) = confirm.check_box(cx, path).changed(actions) {
+                cx.action(PrintAction::SetPrintOption(option, on));
+            }
+        }
+        if let Some(on) = confirm.check_box(cx, ids!(accept)).changed(actions) {
+            cx.action(PrintAction::AcceptErrors(on));
+        }
+        let card = v.widget(cx, ids!(body.card));
+        if let Some(dest) = &self.control_destination {
+            if card.button(cx, ids!(controls.clear)).clicked(actions) {
+                cx.action(PrintAction::PrinterControl(dest.clone(), PrinterControl::ClearError));
+            }
+            if card.button(cx, ids!(controls.storage)).clicked(actions) {
+                cx.action(PrintAction::PrinterControl(dest.clone(), PrinterControl::CheckStorage));
+            }
+        }
+        // the camera pops out to float over the window, and back
+        if v.button(cx, ids!(body.card.pop_out)).clicked(actions) {
+            cx.action(crate::ui::stage::StageAction::CameraPip(!state.ui.camera_pip));
+        }
+        if v.button(cx, ids!(body.card.back)).clicked(actions) {
+            cx.action(crate::ui::stage::StageAction::CameraPip(false));
         }
         if v.widget(cx, ids!(body.orient)).button(cx, ids!(save)).clicked(actions) {
             cx.action(PrintAction::SaveOrientationTest);
@@ -2070,9 +2219,24 @@ pub(crate) mod tests {
 
     #[test]
     fn printer_status_table_uses_clean_gapped_rows() {
+        use crate::ui::shell::tests::PartTest;
         use fab_printer_link::{model::{CloudNozzleId, Extruder, PrinterState}, Snapshot};
 
-        let mut printer = printer_view::tests::panel();
+        let mut printer = PartTest::new(|vm| {
+            makepad_widgets_core::script_mod_with(vm, WindowFamilies::default(), &[
+                makepad_widgets_fab::fab_mod,
+                makepad_widgets_pickers::pickers_mod,
+                makepad_widgets_data::dock_mod,
+                makepad_widgets_data::data_mod,
+                makepad_widgets_extras::glass_mod,
+                makepad_widgets_extras::color_mod,
+                makepad_widgets_extras::charts_mod,
+                makepad_widgets_rich_text::rich_text_mod,
+            ]);
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabPrinterPanel{} });
+            WidgetRef::script_from_value(vm, value)
+        });
         {
             let mut s = printer.state.borrow_mut();
             let a = PrinterChoice::Real("A".into());
@@ -2093,7 +2257,8 @@ pub(crate) mod tests {
             }));
         }
         let size = dvec2(480.0, 900.0);
-        printer_view::tests::draw_published(&mut printer, size);
+        printer.draw_sized(size);
+        printer.draw_incremental(size);
 
         let card = printer.root.widget(&printer.cx, ids!(body.card));
         let cam_rect = card.widget(&printer.cx, ids!(cam_box)).area().rect(&printer.cx);
@@ -2140,9 +2305,24 @@ pub(crate) mod tests {
     #[test]
     fn printer_accordions_share_consistent_gaps_alignment_and_calibration_section() {
         use crate::print::calibrate::CalStepRow;
+        use crate::ui::shell::tests::PartTest;
         use fab_printer_link::{model::{AmsUnit, CloudNozzleId, Extruder, PrinterState, Tray, TrayId}, Snapshot};
 
-        let mut printer = printer_view::tests::panel();
+        let mut printer = PartTest::new(|vm| {
+            makepad_widgets_core::script_mod_with(vm, WindowFamilies::default(), &[
+                makepad_widgets_fab::fab_mod,
+                makepad_widgets_pickers::pickers_mod,
+                makepad_widgets_data::dock_mod,
+                makepad_widgets_data::data_mod,
+                makepad_widgets_extras::glass_mod,
+                makepad_widgets_extras::color_mod,
+                makepad_widgets_extras::charts_mod,
+                makepad_widgets_rich_text::rich_text_mod,
+            ]);
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabPrinterPanel{} });
+            WidgetRef::script_from_value(vm, value)
+        });
         let b = PrinterChoice::Real("B".into());
         {
             let mut s = printer.state.borrow_mut();
@@ -2173,7 +2353,8 @@ pub(crate) mod tests {
             s.print.calibrate.steps.push(CalStepRow { title: "Slip and press fit".into(), feeds: "Mechanics".into(), ..Default::default() });
         }
         let size = dvec2(480.0, 1400.0);
-        printer_view::tests::draw_published(&mut printer, size);
+        printer.draw_sized(size);
+        printer.draw_incremental(size);
 
         // Open inactive Printer B and fold the calibration steps + tray subsections to verify gaps and alignment.
         let b_id = choice_id(&b);

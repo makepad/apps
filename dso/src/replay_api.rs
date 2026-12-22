@@ -155,11 +155,11 @@ pub fn status(vm: &mut ScriptVm) -> ScriptValue {
     vm.set_value_def(obj, id_lut!(slot), slot as f64);
     vm.set_value_def(obj, id_lut!(playing), playing);
     for (id, s) in [
-        (id_lut!(message), &*message),
-        (id_lut!(afg_stage), &*stage),
-        (id_lut!(afg_status), &*detail),
+        (id_lut!(message), message),
+        (id_lut!(afg_stage), stage),
+        (id_lut!(afg_status), detail),
     ] {
-        let v = vm.new_string(s);
+        let v = vm.new_string(&s);
         vm.set_value_def(obj, id, v);
     }
     if let Some(reason) = reason {

@@ -2,9 +2,8 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
-use mod.dso.send.*
 
-let ThemeFace = Choice{
+let ThemeKey = Choice{
     draw_bg +: {
         swatch_base: instance(#x06120d)
         swatch_tail: instance(#x38e583)
@@ -33,15 +32,11 @@ let ThemeFace = Choice{
     }
 }
 
-let ThemeKey = |text, theme| ThemeFace{text: text on_click: || appearance(AppearanceCmd.Theme(theme))
-    bind +: {draw_bg: {active: || mod.dso.state.appearance.theme == theme}}}
-
 mod.dso.panels.theme_controls = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 6
-    bind +: {visible: || mod.dso.state.panel.palette}
-    ControlGroup{SectionTitle{width: Fill text: "Theme"} themes_back := Key{text: "Done" on_click: || appearance(AppearanceCmd.Palette)}}
-    Choices{theme_graphite := ThemeKey("Graphite", "graphite") theme_matrix := ThemeKey("Matrix", "matrix")}
-    Choices{theme_unicorn := ThemeKey("Unicorn", "unicorn") theme_amber := ThemeKey("Amber", "amber")}
-    Choices{theme_glacier := ThemeKey("Glacier", "glacier") theme_cobalt := ThemeKey("Cobalt", "cobalt")}
-    Choices{theme_ember := ThemeKey("Ember", "ember") theme_lagoon := ThemeKey("Lagoon", "lagoon")}
-    Choices{theme_orchid := ThemeKey("Orchid", "orchid") theme_paper := ThemeKey("Paper", "paper")}
+    ControlGroup{SectionTitle{width: Fill text: "Theme"} themes_back := Key{text: "Done"}}
+    Choices{theme_graphite := ThemeKey{text: "Graphite"} theme_matrix := ThemeKey{text: "Matrix"}}
+    Choices{theme_unicorn := ThemeKey{text: "Unicorn"} theme_amber := ThemeKey{text: "Amber"}}
+    Choices{theme_glacier := ThemeKey{text: "Glacier"} theme_cobalt := ThemeKey{text: "Cobalt"}}
+    Choices{theme_ember := ThemeKey{text: "Ember"} theme_lagoon := ThemeKey{text: "Lagoon"}}
+    Choices{theme_orchid := ThemeKey{text: "Orchid"} theme_paper := ThemeKey{text: "Paper"}}
 }

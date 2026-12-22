@@ -1,8 +1,5 @@
 use mod.prelude.widgets.*
 use mod.widgets.*
-use mod.dso.send.*
-
-let now = mod.dso.state.audio
 
 let AudioInk = Label{padding: 0 margin: 0 draw_text.color: #xdde9e6 draw_text.text_style: theme.font_regular{font_size: 14}}
 let AudioNote = AudioInk{width: Fill draw_text.color: #x9bacaa draw_text.text_style: theme.font_regular{font_size: 12}}
@@ -16,26 +13,25 @@ let AudioKey = Button{width: Fill height: 44 padding: 0
         return mix(rim,face,smoothstep(0.0,1.1,edge))
     }}
 }
-let ViewKey = |text, name| AudioKey{text: text on_click: || audio(AudioCmd.View(name)) bind +: {draw_bg: {active: || !now.calibrating && now.view == name}}}
-mod.widgets.AudioWorkspace = SolidView{bind +: {visible: || mod.dso.state.panel.workspace == "audio"}
+mod.widgets.AudioWorkspace = SolidView{
     width: Fill height: Fill flow: Down spacing: 0 show_bg: true draw_bg.color: #x0b1012
     View{width: Fill height: 66 flow: Right spacing: 6 padding: Inset{left: 14 right: 14 top: 11 bottom: 11}
-        audio_back := AudioKey{width: 89 text: "‹  System" on_click: || audio(AudioCmd.Close)}
-        audio_radar := ViewKey("Radar", "radar")
-        audio_rta := ViewKey("RTA", "rta")
-        audio_phase := ViewKey("Stereo", "stereo")
-        audio_settings := AudioKey{width: 100 text: "Calibration" on_click: || audio(AudioCmd.Calibration) bind +: {draw_bg: {active: || now.calibrating}}}
+        audio_back := AudioKey{width: 89 text: "‹  System"}
+        audio_radar := AudioKey{text: "Radar"}
+        audio_rta := AudioKey{text: "RTA"}
+        audio_phase := AudioKey{text: "Stereo"}
+        audio_settings := AudioKey{width: 100 text: "Calibration"}
     }
-    audio_face := View{bind +: {visible: || !now.calibrating} width: Fill height: Fill AudioPlot{width: Fill height: Fill}}
-    audio_help := ScrollYView{visible: false bind +: {visible: || now.calibrating} width: Fill height: Fill padding: Inset{left: 22 right: 22 top: 8 bottom: 14} flow: Down spacing: 8
+    audio_face := View{width: Fill height: Fill AudioPlot{width: Fill height: Fill}}
+    audio_help := ScrollYView{visible: false width: Fill height: Fill padding: Inset{left: 22 right: 22 top: 8 bottom: 14} flow: Down spacing: 8
         AudioInk{text: "Stereo calibration" draw_text.text_style: theme.font_regular{font_size: 20}}
         AudioNote{text: "Full scale is the input peak voltage that corresponds to 0 dBFS on both channels."}
         View{width: Fill height: 54 flow: Right spacing: 8 align: Align{y: 0.5}
             AudioInk{width: 124 text: "Full scale, Vpk"}
-            audio_reference := TextInput{margin: 0 width: Fill height: 44 on_change: |text| audio(AudioCmd.TypeReference(text)) on_return: |text| audio(AudioCmd.SetReference) bind +: {text: || now.typed}}
-            audio_apply := AudioKey{width: 120 text: "Apply" on_click: || audio(AudioCmd.SetReference)}
+            audio_reference := TextInput{margin: 0 width: Fill height: 44 text: "1"}
+            audio_apply := AudioKey{width: 120 text: "Apply"}
         }
-        audio_error := AudioNote{visible: false text: "Enter a positive finite peak voltage" draw_text.color: #xffc16e bind +: {visible: || now.refused}}
+        audio_error := AudioNote{visible: false draw_text.color: #xffc16e}
         AudioInk{text: "Inputs and record length"}
         AudioNote{text: "Connect left to CH1 and right to CH2. Enable both and use the same acquisition."}
         AudioNote{text: "A 2 V peak-to-peak full-scale sine has a 1 V peak. Enter 1 above."}
@@ -43,10 +39,10 @@ mod.widgets.AudioWorkspace = SolidView{bind +: {visible: || mod.dso.state.panel.
         AudioNote{text: "Integrated loudness uses gated blocks from this record. Separate captures have gaps."}
         AudioNote{text: "For a longer record, return to System and increase Time / div. Check the measured span below."}
         AudioNote{text: "True peak uses the sampled record interior. Sample peak is shown when dBTP is unavailable."}
-        audio_aperture := AudioNote{bind +: {text: || now.aperture}}
+        audio_aperture := AudioNote{}
     }
     View{width: Fill height: 26 flow: Right padding: Inset{left: 14 right: 14} align: Align{y: 0.5} spacing: 10
-        audio_source := AudioNote{width: Fill height: 20 draw_text.text_style.font_size: 10 bind +: {text: || now.source}}
-        audio_scale := AudioNote{width: Fit height: 20 draw_text.color: #xbdcfca draw_text.text_style.font_size: 10 bind +: {text: || now.scale}}
+        audio_source := AudioNote{width: Fill height: 20 draw_text.text_style.font_size: 10}
+        audio_scale := AudioNote{width: Fit height: 20 draw_text.color: #xbdcfca draw_text.text_style.font_size: 10}
     }
 }

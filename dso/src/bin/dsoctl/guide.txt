@@ -24,11 +24,11 @@ path. Use dso preview FILE to load it and dso restore to return to the scope.
    dso-boot eval --example voltage > my.splash
 
    Open the file in your editor. The final mod.dso.layout(...) call installs the
-   widget tree. Keep the bindings when changing fonts, spacing or order.
-   live.ch1_dc and live.ch1_dc_note are the CH1 reading and its quality text
+   widget tree. Keep the widget IDs when changing fonts, spacing or order.
+   ch1_dc_digits and ch1_dc_note receive the CH1 reading and its quality text
    even when another input is selected. plot is the native scope plot showing
-   the enabled inputs with their current display modes. live.run is the
-   acquisition state. A bound label follows its value from incoming data.
+   the enabled inputs with their current display modes. run_state shows the
+   acquisition state. The application updates these widgets from incoming data.
 
 3. Preview with the acquisition running
 

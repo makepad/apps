@@ -69,7 +69,6 @@ mod timing;
 mod trigger_family;
 mod trigger_multi;
 mod trigger_panel;
-mod panel_state;
 mod trigger_path;
 mod generator;
 mod generator_panel;
@@ -234,6 +233,10 @@ impl ChannelLayout {
     }
 }
 
+const LOGIC_LINES: [&[LiveId]; 16] = [
+    ids!(logic_d0), ids!(logic_d1), ids!(logic_d2), ids!(logic_d3), ids!(logic_d4), ids!(logic_d5), ids!(logic_d6), ids!(logic_d7), ids!(logic_d8), ids!(logic_d9), ids!(logic_d10), ids!(logic_d11), ids!(logic_d12), ids!(logic_d13), ids!(logic_d14), ids!(logic_d15)
+];
+
 const CHANNELS: [Channel; 4] = [Channel::Ch1, Channel::Ch2, Channel::Ch3, Channel::Ch4];
 
 struct Instrument {
@@ -349,8 +352,7 @@ pub struct App {
     #[rust] has_reset_confirm: bool,
     #[rust] settings_channel: Option<Channel>,
     #[rust] zone_contact: Option<(event::DigitId, Vec2d)>,
-    /// The name being typed for a stored reference.
-    #[rust] typed_label: Option<(usize, Arc<str>)>,
+    #[rust] shown_ref_label: Option<(usize,String)>,
     #[rust] raw_drag: Option<raw_controls::Pan>,
     #[rust] channel_page: ChannelPage,
     #[rust] trigger_page: TriggerPage,
@@ -364,7 +366,6 @@ pub struct App {
     #[rust] bus_config_open: bool,
     #[rust] bus_keypad_open: bool,
     #[rust] has_logic_pane: bool,
-    #[rust] has_pair_stage: bool,
     #[rust] logic_view_stamp: Option<(Option<bool>, Option<bool>, u16, Option<u64>)>,
     #[rust] pending_picture: Option<(u64, std::path::PathBuf, Instant)> ,
     #[rust] preview_tiles: Vec<WidgetRef>,
@@ -372,10 +373,7 @@ pub struct App {
     #[rust] unlock_contact: Option<(u64, Vec2d)>,
     #[rust] last_touch_lock: bool,
     #[rust] shown_options: Option<(Channel, input_options::InputOptions)>,
-    #[rust] link_text: Arc<str>,
-    #[rust] logic_text: Arc<str>,
-    /// The record and channel the statistics table was last published from.
-    #[rust] shown_statistics: Option<(Channel, Option<u64>)>,
+    #[rust] shown_coupling: Option<(Channel, Option<Coupling>)>,
     #[rust] settings_motion: SettingsMotion,
     #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64", not(makepad_os))), allow(dead_code))]
     #[rust] shared_public_after: Option<u64>,
@@ -395,6 +393,7 @@ pub struct App {
     #[rust] drawn_spectrum_result: [Option<u64>; 4],
     #[rust] drawn_empty_status: String,
     #[rust] last_labels: Option<Instant>,
+    #[rust] trigger_selection: Option<(TriggerSweep, TriggerSource, TriggerSlope)>,
     #[rust] last_error: Option<(Instant, String)>,
     #[rust] safe_mode: safe_mode::SafeModeBanner,
 }
@@ -488,11 +487,108 @@ impl WaveformView {
     }
 }
 
+const RENDER_CHOICES: [(&[LiveId], RenderMode); 9] = [
+    (ids!(mode_trace), RenderMode::Trace), (ids!(glow_toggle), RenderMode::Phosphor),
+    (ids!(mode_waterfall), RenderMode::Waterfall), (ids!(mode_surface), RenderMode::Surface),
+    (ids!(mode_spectrum), RenderMode::Spectrum), (ids!(mode_spectrum_scroll), RenderMode::SpectrumScroll),
+    (ids!(mode_spectrum_flyout), RenderMode::SpectrumFlyout), (ids!(mode_xy), RenderMode::Phase),
+    (ids!(mode_multimeter), RenderMode::Multimeter),
+];
+
+const CHANNEL_KEYS: [(&[LiveId], &[LiveId]); 4] = [
+    (ids!(enable_ch1), ids!(active_ch1)), (ids!(enable_ch2), ids!(active_ch2)),
+    (ids!(enable_ch3), ids!(active_ch3)), (ids!(enable_ch4), ids!(active_ch4)),
+];
+fn highlight_button(cx: &mut Cx, panel: &WidgetRef, id: &[LiveId], active: bool) {
+    if let Some(mut button) = panel.widget(cx, id).borrow_mut::<Button>() {
+        if button.draw_bg.draw_vars.set_dyn_instance(cx, live_id!(active), &[if active { 1.0 } else { 0.0 }]) {
+            button.redraw(cx);
+        }
+    }
+}
+
+fn show_input_switch(cx: &mut Cx, panel: &WidgetRef, id: &[LiveId], state: Option<bool>) {
+    let widget = panel.widget(cx, id);
+    if let Some(mut toggle) = widget.borrow_mut::<CheckBox>() {
+        let confirmed = match state {
+            Some(true) => CheckState::On, Some(false) => CheckState::Off, None => CheckState::Mixed,
+        };
+        if toggle.state(cx) != confirmed { toggle.set_state(cx, confirmed, Animate::No); }
+        if toggle.disabled(cx) != state.is_none() { toggle.set_disabled(cx, state.is_none()); }
+        return;
+    }
+    // Older live layouts use ordinary buttons, including their state captions.
+    widget.set_text(cx, match state { Some(true) => "On", Some(false) => "Off", None => "—" });
+    panel.button(cx, id).set_enabled(cx, state.is_some());
+    if let Some(mut button) = widget.borrow_mut::<Button>() {
+        let vars = &mut button.draw_bg.draw_vars;
+        let known = vars.set_dyn_instance(cx, live_id!(known), &[if state.is_some() { 1.0 } else { 0.0 }]);
+        let active = vars.set_dyn_instance(cx, live_id!(active), &[if state == Some(true) { 1.0 } else { 0.0 }]);
+        if known || active { button.redraw(cx); }
+    };
+}
+
+#[derive(Clone, Copy)]
+enum InputSwitchRequest { Set(bool), Toggle }
+
+impl InputSwitchRequest {
+    fn read(cx: &mut Cx, panel: &WidgetRef, id: &[LiveId], actions: &Actions) -> Option<Self> {
+        panel.check_box(cx, id).changed(actions).map(Self::Set)
+            .or_else(|| panel.button(cx, id).clicked(actions).then_some(Self::Toggle))
+    }
+
+    fn resolve(self, current: bool) -> Option<bool> {
+        let target = match self { Self::Set(on) => on, Self::Toggle => !current };
+        (current != target).then_some(target)
+    }
+}
+
+fn show_input_tab(cx: &mut Cx, panel: &WidgetRef, tab: &[LiveId], tile: &[LiveId], selected: bool) {
+    highlight_button(cx, panel, tab, selected);
+    if let Some(mut view) = panel.widget(cx, tile).borrow_mut::<View>() {
+        if view.draw_bg.draw_vars.set_dyn_instance(cx, live_id!(selected), &[f32::from(selected)]) {
+            view.redraw(cx);
+        }
+    }
+}
+
+const EDIT_TABS: [&[LiveId]; 4] = [ids!(tab_ch1), ids!(tab_ch2), ids!(tab_ch3), ids!(tab_ch4)];
+const EDIT_TILES: [&[LiveId]; 4] = [ids!(channel_tile1), ids!(channel_tile2), ids!(channel_tile3), ids!(channel_tile4)];
+const PHASE_SOURCE_KEYS: [[&[LiveId]; 4]; 2] = [
+    [ids!(phase_x1), ids!(phase_x2), ids!(phase_x3), ids!(phase_x4)],
+    [ids!(phase_y1), ids!(phase_y2), ids!(phase_y3), ids!(phase_y4)],
+];
 const PREVIEWS: [&[LiveId]; 10] = [
     ids!(preview_trace), ids!(preview_phosphor), ids!(preview_waterfall), ids!(preview_surface),
     ids!(preview_spectrum), ids!(preview_scroll), ids!(preview_flyout), ids!(preview_meter), ids!(preview_xy),
     ids!(preview_multimeter),
 ];
+const COUPLING_KEYS: [(&[LiveId], Coupling); 3] =
+    [(ids!(coupling_dc), Coupling::DC), (ids!(coupling_ac), Coupling::AC), (ids!(coupling_gnd), Coupling::Ground)];
+const MERGE_KEYS: [&[LiveId]; 4] = [ids!(merge_ch1), ids!(merge_ch2), ids!(merge_ch3), ids!(merge_ch4)];
+const LAYOUT_KEYS: [(&[LiveId], ChannelLayout); 3] = [
+    (ids!(view_rows), ChannelLayout::Rows), (ids!(view_columns), ChannelLayout::Columns), (ids!(view_grid), ChannelLayout::Grid),
+];
+
+const TRIGGER_CHOICES: [(&[LiveId], Control); 11] = [
+    (ids!(trig_free), Control::TriggerSweep(TriggerSweep::FreeRun)),
+    (ids!(trig_auto), Control::TriggerSweep(TriggerSweep::Auto)),
+    (ids!(trig_normal), Control::TriggerSweep(TriggerSweep::Normal)),
+    (ids!(trig_single), Control::TriggerSweep(TriggerSweep::Single)),
+    (ids!(trig_ch1), Control::TriggerSource(Channel::Ch1)),
+    (ids!(trig_ch2), Control::TriggerSource(Channel::Ch2)),
+    (ids!(trig_ch3), Control::TriggerSource(Channel::Ch3)),
+    (ids!(trig_ch4), Control::TriggerSource(Channel::Ch4)),
+    (ids!(trig_rise), Control::TriggerSlope(TriggerSlope::Rising)),
+    (ids!(trig_fall), Control::TriggerSlope(TriggerSlope::Falling)),
+    (ids!(trig_either), Control::TriggerSlope(TriggerSlope::Either)),
+];
+
+const TRIGGER_ACTIONS: [(&[LiveId], Control); 2] = [
+    (ids!(trig_arm), Control::Single),
+    (ids!(trig_force), Control::ForceTrigger),
+];
+
 fn trigger_status_text(status: TriggerStatus) -> &'static str {
     match status {
         TriggerStatus::Stopped => "STOPPED",
@@ -530,20 +626,15 @@ fn volts(value: f64, digits: usize) -> String {
     quantity(value, digits, "V", &[(1e3, "k"), (1., ""), (1e-3, "m"), (1e-6, "µ")])
 }
 
-fn dc_reading(frame: Option<&Frame>) -> (Option<f64>, &'static str) {
-    match frame {
-        None => (None, "Waiting for waveform"),
-        Some(f) if matches!(f.coupling, Coupling::AC) => (None, "AC coupled"),
-        Some(f) if matches!(f.coupling, Coupling::Ground) => (None, "Ground coupled"),
-        Some(f) if f.clipped => (None, "Input clipped"),
-        Some(f) if !f.dc_volts.is_finite() => (None, "Average unavailable"),
-        Some(f) => (Some(f.dc_volts), "DC coupled  ·  mean"),
-    }
-}
-
 fn dc_readout(frame: Option<&Frame>) -> (String, &'static str) {
-    let (level, note) = dc_reading(frame);
-    (level.map_or_else(|| "—".into(), |v| volts(v, 4)), note)
+    match frame {
+        None => ("—".into(), "Waiting for waveform"),
+        Some(f) if matches!(f.coupling, Coupling::AC) => ("—".into(), "AC coupled"),
+        Some(f) if matches!(f.coupling, Coupling::Ground) => ("—".into(), "Ground coupled"),
+        Some(f) if f.clipped => ("—".into(), "Input clipped"),
+        Some(f) if !f.dc_volts.is_finite() => ("—".into(), "Average unavailable"),
+        Some(f) => (volts(f.dc_volts, 4), "DC coupled  ·  mean"),
+    }
 }
 
 fn seconds(value: f64, digits: usize) -> String {
@@ -579,18 +670,15 @@ impl AppMain for App {
     fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
         makepad_widgets::script_mod(vm);
         plot::script_mod(vm);
-        splash_api::install(vm);
-        panel_state::install(vm);
         log_window::script_mod(vm);
         safe_mode::script_mod(vm);
+        splash_api::install(vm);
         self::script_mod(vm)
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
-        if matches!(event, Event::Startup) { self.start(cx); self.safe_mode.start(cx); }
-        // The panels are evaluated outside `script_mod`.
-        if matches!(event, Event::LiveEdit) && !self.custom_layout { Self::stock_layout(cx); }
-        self.safe_mode.handle_event(cx, event);
+        if matches!(event, Event::Startup) { self.start(cx); self.safe_mode.start(cx, &self.ui); }
+        self.safe_mode.handle_event(cx, &self.ui, event);
         #[cfg(not(target_arch = "wasm32"))]
         {
             if matches!(event, Event::Startup) { self.ai.open(cx); }

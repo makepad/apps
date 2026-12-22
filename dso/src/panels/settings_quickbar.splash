@@ -2,36 +2,29 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
-use mod.dso.send.*
-
-let live = mod.dso.state.readout
-let shown = mod.dso.state.view
 
 let TimeStep = StepKey{draw_text.text_style.font_size: 18}
-let LayoutKey = |width, name, title, layout| Choice{width: width text: name a11y_name: title
-    on_click: || view(ViewCmd.Layout(layout)) bind +: {draw_bg: {active: || shown.layout == layout}}}
 
 mod.dso.panels.settings_quickbar = Row{spacing: 16
     time_controls := Row{width: Fit spacing: 16
         time_stepper := ControlGroup{width: Fit spacing: 4
-            t_less := TimeStep{text: "−" a11y_name: "Decrease time per division" on_click: || instrument(ScopeCmd.Time(false))}
-            Section{width: 90 spacing: 1 Caption{width: Fill padding: 0 align: Align{x: 0.5} text: "Time / div"} time_div := Value{width: Fill padding: 0 draw_text.text_style.font_size: 13 align: Align{x: 0.5} text: "—" bind +: {text: || live.time_div}}}
-            t_more := TimeStep{text: "+" a11y_name: "Increase time per division" on_click: || instrument(ScopeCmd.Time(true))}
+            t_less := TimeStep{text: "−" a11y_name: "Decrease time per division"}
+            Section{width: 90 spacing: 1 Caption{width: Fill padding: 0 align: Align{x: 0.5} text: "Time / div"} time_div := Value{width: Fill padding: 0 draw_text.text_style.font_size: 13 align: Align{x: 0.5} text: "—"}}
+            t_more := TimeStep{text: "+" a11y_name: "Increase time per division"}
         }
         delay_stepper := ControlGroup{width: Fit spacing: 4
-            delay_less := TimeStep{text: "−" a11y_name: "Decrease horizontal delay" on_click: || instrument(ScopeCmd.Delay(false))}
-            Section{width: 90 spacing: 1 Caption{width: Fill padding: 0 align: Align{x: 0.5} text: "Delay"} delay_value := Value{width: Fill padding: 0 draw_text.text_style.font_size: 13 align: Align{x: 0.5} text: "—" bind +: {text: || live.delay}}}
-            delay_more := TimeStep{text: "+" a11y_name: "Increase horizontal delay" on_click: || instrument(ScopeCmd.Delay(true))}
-            zero_delay := Key{width: 50 padding: 0 text: "Zero" a11y_name: "Zero horizontal delay" on_click: || instrument(ScopeCmd.ZeroDelay)}
+            delay_less := TimeStep{text: "−" a11y_name: "Decrease horizontal delay"}
+            Section{width: 90 spacing: 1 Caption{width: Fill padding: 0 align: Align{x: 0.5} text: "Delay"} delay_value := Value{width: Fill padding: 0 draw_text.text_style.font_size: 13 align: Align{x: 0.5} text: "—"}}
+            delay_more := TimeStep{text: "+" a11y_name: "Increase horizontal delay"}
+            zero_delay := Key{width: 50 padding: 0 text: "Zero" a11y_name: "Zero horizontal delay"}
         }
     }
     display_shortcuts := Row{width: Fit spacing: 6
         ControlGroup{width: Fit spacing: 3 Caption{padding: 0 text: "Layout"}
-            view_rows := LayoutKey(46, "Rows", "Arrange panes in rows", "rows")
-            view_columns := LayoutKey(66, "Columns", "Arrange panes in columns", "columns")
-            view_grid := LayoutKey(46, "Grid", "Arrange panes in a grid", "grid")
+            view_rows := Choice{width: 46 text: "Rows" a11y_name: "Arrange panes in rows"}
+            view_columns := Choice{width: 66 text: "Columns" a11y_name: "Arrange panes in columns"}
+            view_grid := Choice{width: 46 text: "Grid" a11y_name: "Arrange panes in a grid"}
         }
-        themes_open := Tab{width: 160 padding: 0 align: Align{x: 0.5 y: 0.5} a11y_name: "Choose display theme" on_click: || appearance(AppearanceCmd.Palette)
-            bind +: {text: || "Theme   ·   " + mod.dso.state.appearance.theme_title draw_bg: {active: || mod.dso.state.panel.palette}}}
+        themes_open := Tab{width: 134 padding: 0 text: "Theme" a11y_name: "Choose display theme"}
     }
 }

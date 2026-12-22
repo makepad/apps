@@ -2,18 +2,12 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
-use mod.dso.send.*
-
-let now = mod.dso.state.response
 
 mod.dso.panels.fra_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 5
-    bind +: {visible: || mod.dso.state.panel.page == "response"}
-    Choices{fra_back := Act("‹   System", || response(ResponseCmd.Close)) fra_capture := Act("Capture tone", || response(ResponseCmd.Capture))}
-    Choices{fra_input := Cycle(|| "Excitation   CH" + now.excitation + "   ›", || response(ResponseCmd.Excitation))
-        fra_output := Cycle(|| "Response   CH" + now.response + "   ›", || response(ResponseCmd.Response))}
-    fra_record := Caption{width: Fill bind +: {text: || now.point}}
-    ControlGroup{fra_frequency := Value{width: Fill bind +: {text: || now.frequency}} fra_gain := Value{width: Fill bind +: {text: || now.gain}} fra_phase := Show(|| now.phase)}
-    Choices{fra_prev := Step("‹", || response(ResponseCmd.Point(false))) fra_next := Step("›", || response(ResponseCmd.Point(true)))
-        fra_export := Act("Save curve CSV", || response(ResponseCmd.Export)) fra_clear := Act("Clear curve", || response(ResponseCmd.Clear))}
-    fra_status := Caption{width: Fill bind +: {text: || if now.message == "" && now.point == "No captured points" {"Capture a stable sine tone on both inputs"} else {now.message}}}
+    Choices{fra_back := Choice{text: "‹   System"} fra_capture := Choice{text: "Capture tone"}}
+    Choices{fra_input := Choice{text: "Excitation"} fra_output := Choice{text: "Response"}}
+    fra_record := Caption{width: Fill text: "No captured points"}
+    ControlGroup{fra_frequency := Value{width: Fill text: "— Hz"} fra_gain := Value{width: Fill text: "— dB"} fra_phase := Value{text: "—°"}}
+    Choices{fra_prev := StepKey{text: "‹"} fra_next := StepKey{text: "›"} fra_export := Choice{text: "Save curve CSV"} fra_clear := Choice{text: "Clear curve"}}
+    fra_status := Caption{width: Fill text: ""}
 }

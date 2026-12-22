@@ -3,14 +3,12 @@ use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
-let live = mod.dso.state.readout
-
-mod.dso.panels.meter_panel = Face{visible: false bind +: {visible: || mod.dso.state.panel.meter} width: Fill height: Fill flow: Down
+mod.dso.panels.meter_panel = Face{visible: false width: Fill height: Fill flow: Down
     padding: Inset{left: 36 right: 24 top: 54 bottom: 24} spacing: 5
     View{width: 1 height: Fill}
-    meter_channel := Caption{bind +: {text: || (if live.channel == nil {"INPUT"} else {"CH" + live.channel}) + "  /  METER"}}
+    meter_channel := Caption{text: "INPUT  /  METER"}
     Ink{text: "DC voltage" draw_text.text_style.font_size: 23}
-    meter_digits := Value{text: "—" bind +: {text: || live.dc} draw_text.color: #xe4eb7d draw_text.text_style.font_size: 58}
-    meter_note := Caption{text: "Waiting for waveform" bind +: {text: || live.dc_note}}
+    meter_digits := Value{text: "—" draw_text.color: #xe4eb7d draw_text.text_style.font_size: 58}
+    meter_note := Caption{text: "Waiting for waveform"}
     View{width: 1 height: Fill}
 }

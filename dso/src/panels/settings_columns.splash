@@ -2,6 +2,10 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
+use mod.dso.send.*
+
+let up = mod.dso.state.panel
+let shown = mod.dso.state.view
 
 let Tile = View{width: Fill height: Fill flow: Overlay}
 let PreviewBox = View{new_batch: true width: Fill height: Fill padding: Inset{left: 6 right: 6 top: 5 bottom: 24}}
@@ -10,34 +14,43 @@ let PresetKey = Key{width: Fill height: Fill align: Align{x: 0.5 y: 1.0} padding
         return glass_lens(self.pos, self.rect_size, 13.0, self.active, self.hover, self.down, 1.0, self.theme_glass, self.theme_accent)
     }}
 }
+let Mode = |text, mode| PresetKey{text: text on_click: || view(ViewCmd.Mode(mode)) bind +: {draw_bg: {active: || shown.mode == mode}}}
 let GalleryRow = View{width: Fill height: 76 flow: Right spacing: 5}
 
-mod.dso.tiles = {Tile: Tile PreviewBox: PreviewBox PresetKey: PresetKey GalleryRow: GalleryRow}
+mod.dso.tiles = {Tile: Tile PreviewBox: PreviewBox Mode: Mode GalleryRow: GalleryRow}
+
+let PhaseX = |number| Pick("CH" + number, || shown.phase_x == number, || view(ViewCmd.PhaseX(number)))
+let PhaseY = |number| Pick("CH" + number, || shown.phase_y == number, || view(ViewCmd.PhaseY(number)))
+let Merge = |number, offered| Choice{text: "Merge CH" + number on_click: || view(ViewCmd.Merge(number)) bind +: {visible: offered}}
 
 mod.dso.panels.settings_columns = View{width: Fill height: Fit flow: Right spacing: 14
+    bind +: {visible: || up.page == "views"}
     gallery := Section{width: Fill{weight: 125}
-        editor_title := SectionTitle{width: Fill text: "CH1 views"}
-        preview_example_note := Caption{visible: false text: "Preview examples · input off"}
+        editor_title := SectionTitle{width: Fill bind +: {text: || "CH" + up.channel + " views"}}
+        preview_example_note := Caption{visible: false text: "Preview examples · input off" bind +: {visible: || shown.examples}}
     }
     Section{
-        channel_input_open := SettingsLink{text: "Analog input"}
-        timing_open := SettingsLink{text: "Measurements"}
+        channel_input_open := SettingsLink{text: "Analog input" on_click: || panel(PanelCmd.Page("input"))}
+        timing_open := SettingsLink{text: "Measurements" on_click: || panel(PanelCmd.Page("measurements"))}
         raw_open := SettingsLink{text: "Inspect RAW"}
-        channel_trace_width := TraceWidth{visible: false}
-        phase_source_controls := Section{visible: false
-            Choices{Caption{width: 70 text: "X INPUT"} phase_x1 := Choice{text: "CH1"} phase_x2 := Choice{text: "CH2"} phase_x3 := Choice{text: "CH3"} phase_x4 := Choice{text: "CH4"}}
-            Choices{Caption{width: 70 text: "Y INPUT"} phase_y1 := Choice{text: "CH1"} phase_y2 := Choice{text: "CH2"} phase_y3 := Choice{text: "CH3"} phase_y4 := Choice{text: "CH4"}}
+        channel_trace_width := TraceWidth{visible: false bind +: {value: || shown.width visible: || shown.mode == "trace" || shown.mode == "phosphor"}}
+        phase_source_controls := Section{visible: false bind +: {visible: || shown.mode == "xy"}
+            Choices{Caption{width: 70 text: "X INPUT"} phase_x1 := PhaseX(1) phase_x2 := PhaseX(2) phase_x3 := PhaseX(3) phase_x4 := PhaseX(4)}
+            Choices{Caption{width: 70 text: "Y INPUT"} phase_y1 := PhaseY(1) phase_y2 := PhaseY(2) phase_y3 := PhaseY(3) phase_y4 := PhaseY(4)}
         }
-        fft_marker_controls := Section{visible: false
-            Choices{height: 46 fft_compare_mode := Choice{height: 46 width: Fill text: "FFT trace   Live   ›"} fft_compare_clear := Choice{height: 46 width: 90 text: "Clear"}}
-            fft_marker_toggle := Choice{height: 46 width: Fill text: "Peak markers   Off"}
+        fft_marker_controls := Section{visible: false bind +: {visible: || shown.spectral}
+            Choices{height: 46 fft_compare_mode := Choice{height: 46 on_click: || view(ViewCmd.Compare)
+                bind +: {text: || "FFT trace   " + shown.compare + "   ›" draw_bg: {active: || shown.compare != "Live"}}}
+                fft_compare_clear := Choice{height: 46 width: 90 text: "Clear" on_click: || view(ViewCmd.ClearCompare)}}
+            fft_marker_toggle := Choice{height: 46 on_click: || view(ViewCmd.Peaks)
+                bind +: {text: || "Peak markers   " + if shown.peaks {"On"} else {"Off"} draw_bg: {active: || shown.peaks}}}
         }
-        group_controls := Section{
-            pane_members := Caption{text: "PANE"}
+        group_controls := Section{bind +: {visible: || shown.shared || shown.merge1 || shown.merge2 || shown.merge3 || shown.merge4}
+            pane_members := Caption{bind +: {text: || shown.pane}}
             Choices{
-                merge_ch1 := Choice{text: "Merge CH1"} merge_ch2 := Choice{text: "Merge CH2"}
-                merge_ch3 := Choice{text: "Merge CH3"} merge_ch4 := Choice{text: "Merge CH4"}
-                unmerge_channel := Choice{text: "Separate"}
+                merge_ch1 := Merge(1, || shown.merge1) merge_ch2 := Merge(2, || shown.merge2)
+                merge_ch3 := Merge(3, || shown.merge3) merge_ch4 := Merge(4, || shown.merge4)
+                unmerge_channel := Choice{on_click: || view(ViewCmd.Separate) bind +: {visible: || shown.shared text: || "Separate CH" + up.channel}}
             }
         }
     }

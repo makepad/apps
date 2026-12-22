@@ -2,6 +2,9 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
+use mod.dso.send.*
+
+let now = mod.dso.state.generator
 
 // Waveforms use the same native, resolution-independent stroke on GLES and Metal.
 let GeneratorWaveKey = Choice{
@@ -51,30 +54,37 @@ let GeneratorWaveKey = Choice{
     }
 }
 
+let WaveKey = |name, wave, kind| GeneratorWaveKey{a11y_name: name draw_bg.wave_kind: kind
+    on_click: || generator(GeneratorCmd.Wave(wave)) bind +: {disabled: || !now.writable draw_bg: {active: || now.wave == wave}}}
+let shaped = || now.wave == "SQU" || now.wave == "RAMP" || now.wave == "PULS"
+
 mod.dso.panels.generator_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 4
-    Choices{generator_back := Choice{text: "‹   System"} generator_output := Choice{text: "Output   —"}}
+    bind +: {visible: || mod.dso.state.panel.page == "generator"}
+    Choices{generator_back := Act("‹   System", || generator(GeneratorCmd.Close))
+        generator_output := Choice{on_click: || generator(GeneratorCmd.Output) bind +: {draw_bg: {active: || now.on == true}
+            text: || if now.on == nil {"No output readback"} else if now.on {"Output on   ·   Disable"} else {"Output off   ·   Enable"}}}}
     Caption{text: "GI/GO   ·   Vpp into high impedance   ·   External load unmeasured"}
     Caption{text: "Waveform"}
     generator_waves := View{width: Fill height: Fit flow: Right spacing: 4
         View{width: Fill{weight: 4} height: 52 flow: Right spacing: 4
-            gen_wave_sine := GeneratorWaveKey{a11y_name: "Sine"}
-            gen_wave_square := GeneratorWaveKey{a11y_name: "Square" draw_bg.wave_kind: 1.}
-            gen_wave_ramp := GeneratorWaveKey{a11y_name: "Ramp" draw_bg.wave_kind: 2.}
-            gen_wave_pulse := GeneratorWaveKey{a11y_name: "Pulse" draw_bg.wave_kind: 3.}
+            gen_wave_sine := WaveKey("Sine", "SIN", 0.) gen_wave_square := WaveKey("Square", "SQU", 1.)
+            gen_wave_ramp := WaveKey("Ramp", "RAMP", 2.) gen_wave_pulse := WaveKey("Pulse", "PULS", 3.)
         }
         View{width: Fill{weight: 3} height: 52 flow: Right spacing: 4
-            gen_wave_noise := GeneratorWaveKey{a11y_name: "Noise" draw_bg.wave_kind: 4.}
-            gen_wave_dc := GeneratorWaveKey{a11y_name: "DC" draw_bg.wave_kind: 5.}
-            gen_wave_arbitrary := GeneratorWaveKey{a11y_name: "Arbitrary" draw_bg.wave_kind: 6.}
+            gen_wave_noise := WaveKey("Noise", "NOIS", 4.) gen_wave_dc := WaveKey("DC", "DC", 5.)
+            gen_wave_arbitrary := WaveKey("Arbitrary", "ARB", 6.)
         }
     }
-    gen_shape_row := ControlGroup{visible: false
-        generator_shape := Value{width: Fill text: "—"}
-        gen_shape_less := StepKey{text: "−"} gen_shape_more := StepKey{text: "+"}}
-    gen_frequency_row := ControlGroup{StatName{text: "Frequency"} generator_frequency := Value{text: "—"}
-        gen_f_less := StepKey{text: "−"} gen_f_more := StepKey{text: "+"}}
-    gen_amplitude_row := ControlGroup{StatName{text: "Amplitude (Vpp)"} generator_amplitude := Value{text: "—"}
-        gen_a_less := StepKey{text: "−"} gen_a_more := StepKey{text: "+"}}
-    gen_offset_row := ControlGroup{StatName{text: "DC offset"} generator_offset := Value{text: "—"}
-        gen_o_less := StepKey{text: "−"} gen_o_more := StepKey{text: "+"}}
+    gen_shape_row := ControlGroup{visible: false bind +: {visible: shaped}
+        generator_shape := Value{width: Fill bind +: {text: || now.shape}}
+        gen_shape_less := Step("−", || generator(GeneratorCmd.Shape(false))) gen_shape_more := Step("+", || generator(GeneratorCmd.Shape(true)))}
+    gen_frequency_row := ControlGroup{bind +: {visible: || now.wave != nil && now.wave != "DC" && now.wave != "NOIS"}
+        StatName{text: "Frequency"} generator_frequency := Show(|| now.frequency)
+        gen_f_less := Step("−", || generator(GeneratorCmd.Frequency(false))) gen_f_more := Step("+", || generator(GeneratorCmd.Frequency(true)))}
+    gen_amplitude_row := ControlGroup{bind +: {visible: || now.wave != nil && now.wave != "DC"}
+        StatName{text: "Amplitude (Vpp)"} generator_amplitude := Show(|| now.amplitude)
+        gen_a_less := Step("−", || generator(GeneratorCmd.Amplitude(false))) gen_a_more := Step("+", || generator(GeneratorCmd.Amplitude(true)))}
+    gen_offset_row := ControlGroup{bind +: {visible: || now.wave != nil}
+        StatName{text: "DC offset"} generator_offset := Show(|| now.offset)
+        gen_o_less := Step("−", || generator(GeneratorCmd.Offset(false))) gen_o_more := Step("+", || generator(GeneratorCmd.Offset(true)))}
 }

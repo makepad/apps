@@ -7,42 +7,72 @@ struct Panel {
     parent: &'static [LiveId],
     slot: Option<LiveId>,
     name: LiveId,
-    file: &'static str,
-    source: &'static str,
 }
 
 macro_rules! panel {
-    ($name:ident, $parent:expr, $slot:expr, $file:literal, $suffix:literal) => {
-        Panel { parent: $parent, slot: $slot, name: id!($name), file: concat!("src/", $file),
-            source: concat!(include_str!($file), $suffix) }
-    };
-    ($name:ident, $parent:expr, $slot:expr, $file:literal) => {
-        panel!($name, $parent, $slot, $file, "")
-    };
-    ($name:ident, $parent:ident) => {
-        Panel { parent: ids!($parent), slot: None, name: id!($name),
-            file: concat!("src/panels/", stringify!($name), ".splash"),
-            source: include_str!(concat!("panels/", stringify!($name), ".splash")) }
+    ($name:ident, $parent:expr, $slot:expr) => { Panel { parent: $parent, slot: $slot, name: id!($name) } };
+    ($name:ident, $parent:ident) => { panel!($name, ids!($parent), None) };
+}
+
+macro_rules! sources {
+    ($name:expr, $($id:ident: $file:literal $(+ $more:literal)?),* $(,)?) => {
+        match $name {
+            $(id!($id) => (concat!("src/", $file), concat!(include_str!($file) $(, $more)?)),)*
+            name => unreachable!("no panel {:?}", name),
+        }
     };
 }
 
+/// A panel's file and text. The constants hold neither, so an edited file reaches a running app.
+fn source(name: LiveId) -> (&'static str, &'static str) {
+    sources!(name,
+        settings_modal: "panels/settings_shell.splash",
+        settings_tabs: "panels/settings_tabs.splash",
+        settings_quickbar: "panels/settings_quickbar.splash",
+        logic_pane: "panels/logic_pane.splash",
+        meter_panel: "panels/meter_panel.splash",
+        raw_workspace: "panels/raw_workspace.splash",
+        fixture_workspace: "panels/fixture_workspace.splash",
+        usb_gadget_workspace: "usb_gadget.splash"
+            + "\nmod.dso.panels.usb_gadget_workspace = mod.widgets.UsbGadgetWorkspace{visible: false}",
+        audio_workspace: "audio.splash"
+            + "\nmod.dso.panels.audio_workspace = mod.widgets.AudioWorkspace{visible: false}",
+        settings_columns: "panels/settings_columns.splash",
+        gallery_traces: "panels/gallery_traces.splash",
+        gallery_spectra: "panels/gallery_spectra.splash",
+        gallery_meters: "panels/gallery_meters.splash",
+        channel_input_page: "panels/channel_input_page.splash",
+        timing_panel: "panels/timing_panel.splash",
+        statistics_panel: "panels/statistics_panel.splash",
+        theme_controls: "panels/theme_controls.splash",
+        logic_settings: "panels/logic_settings.splash",
+        bus_panel: "panels/bus_panel.splash",
+        system_panel: "panels/system_panel.splash",
+        history_settings: "panels/history_settings.splash",
+        trigger_panel: "panels/trigger_panel.splash",
+        generator_panel: "panels/generator_panel.splash",
+        fra_panel: "panels/fra_panel.splash",
+        network_panel: "panels/network_panel.splash",
+        pair_stage: "panels/pair_stage.splash",
+        replay_panel: "panels/replay_panel.splash",
+    )
+}
+
 const SHELL: &[Panel] = &[
-    panel!(settings_modal, ids!(instrument_workspace), Some(id!(settings_mount)), "panels/settings_shell.splash"),
-    panel!(settings_tabs, ids!(settings_contents), Some(id!(tabs_mount)), "panels/settings_tabs.splash"),
-    panel!(settings_quickbar, ids!(settings_contents), Some(id!(quickbar_mount)), "panels/settings_quickbar.splash"),
+    panel!(settings_modal, ids!(instrument_workspace), Some(id!(settings_mount))),
+    panel!(settings_tabs, ids!(settings_contents), Some(id!(tabs_mount))),
+    panel!(settings_quickbar, ids!(settings_contents), Some(id!(quickbar_mount))),
     panel!(settings_columns, drawer_settings),
     panel!(gallery_traces, gallery),
     panel!(gallery_spectra, gallery),
     panel!(gallery_meters, gallery),
 ];
-const LOGIC: Panel = panel!(logic_pane, ids!(scope_scene), Some(id!(logic_mount)), "panels/logic_pane.splash");
-const METER: Panel = panel!(meter_panel, ids!(instrument_workspace), Some(id!(meter_mount)), "panels/meter_panel.splash");
-const RAW: Panel = panel!(raw_workspace, ids!(instrument_workspace), Some(id!(raw_mount)), "panels/raw_workspace.splash");
-const FIXTURE: Panel = panel!(fixture_workspace, &[], Some(id!(fixture_mount)), "panels/fixture_workspace.splash");
-const USB: Panel = panel!(usb_gadget_workspace, &[], Some(id!(usb_mount)), "usb_gadget.splash",
-    "\nmod.dso.panels.usb_gadget_workspace = mod.widgets.UsbGadgetWorkspace{visible: false}");
-const AUDIO: Panel = panel!(audio_workspace, &[], Some(id!(audio_mount)), "audio.splash",
-    "\nmod.dso.panels.audio_workspace = mod.widgets.AudioWorkspace{visible: false}");
+const LOGIC: Panel = panel!(logic_pane, ids!(scope_scene), Some(id!(logic_mount)));
+const METER: Panel = panel!(meter_panel, ids!(instrument_workspace), Some(id!(meter_mount)));
+const RAW: Panel = panel!(raw_workspace, ids!(instrument_workspace), Some(id!(raw_mount)));
+const FIXTURE: Panel = panel!(fixture_workspace, &[], Some(id!(fixture_mount)));
+const USB: Panel = panel!(usb_gadget_workspace, &[], Some(id!(usb_mount)));
+const AUDIO: Panel = panel!(audio_workspace, &[], Some(id!(audio_mount)));
 const INPUT: Panel = panel!(channel_input_page, drawer_settings);
 const TIMING: Panel = panel!(timing_panel, drawer_settings);
 const STATS: Panel = panel!(statistics_panel, drawer_settings);
@@ -86,8 +116,9 @@ impl Panel {
             let widgets = vm.module(id!(widgets));
             if !vm.value(widgets, id!(DsoQrView)).is_object() { qr_widget::script_mod(vm); }
         }
-        vm.eval(ScriptMod::new(env!("CARGO_MANIFEST_DIR"), "dso_panels", self.file, 0, 0, self.source, &[]));
-        for error in vm.take_errors() { error!("DSO {}: {}", self.file, error); }
+        let (file, text) = source(self.name);
+        vm.eval(ScriptMod::new(env!("CARGO_MANIFEST_DIR"), "dso_panels", file, 0, 0, text, &[]));
+        for error in vm.take_errors() { error!("DSO {}: {}", file, error); }
         vm.value(panels, self.name)
     }
 }
@@ -489,14 +520,25 @@ fn install_test_layout(cx: &mut Cx, app: &mut App, source: &str) {
 }
 
 #[cfg(test)]
-pub(super) fn panel_app() -> (Cx, App) {
-    let mut cx = Cx::new(Box::new(|_, _| {}));
+pub(super) fn panel_app() -> (Cx, App) { panel_app_with(Box::new(|_, _| {})) }
+
+/// Ends an event turn: what was published in it reaches the widgets.
+#[cfg(test)]
+pub(super) fn end_turn(cx: &mut Cx) {
+    cx.new_next_frame();
+    cx.call_next_frame_event(0.);
+}
+
+#[cfg(test)]
+pub(super) fn panel_app_with(handler: Box<dyn FnMut(&mut Cx, &Event)>) -> (Cx, App) {
+    let mut cx = Cx::new(handler);
     cx.init_cx_os();
     cx.set_global(Instrument::default());
     let mut app = cx.with_vm(|vm| {
         makepad_widgets::script_mod(vm);
         plot::script_mod(vm);
         splash_api::install(vm);
+        panel_state::install(vm);
         let mut app = App::script_new(vm);
         let root = script_eval!(vm, {
             use mod.widgets.*
@@ -505,6 +547,7 @@ pub(super) fn panel_app() -> (Cx, App) {
         app.ui = WidgetRef::script_from_value(vm, root);
         app
     });
+    makepad_widgets::widget_tree::set_ui_root(&mut cx, &app.ui);
     install_test_layout(&mut cx, &mut app, PANEL);
     (cx, app)
 }
@@ -541,24 +584,30 @@ fn first_settings_open_and_page_draws_use_boot_shaders() {
 
     cx.get_global::<Instrument>().set_focus(false);
     app.tick(&mut cx, true);
+    end_turn(&mut cx);
     app.panel.view(&cx, ids!(settings_sheet)).set_walk(&mut cx, Walk::fixed(892., 556.));
     frame(&mut cx, &app.panel);
     assert_eq!(cx.draw_shaders.shaders.len(), shaders, "Views");
     app.open_channel_page(&mut cx, ChannelPage::Measurements);
     app.tick(&mut cx, true);
+    end_turn(&mut cx);
     assert!(app.panel.widget(&cx, ids!(timing_panel)).visible());
     frame(&mut cx, &app.panel);
     assert_eq!(cx.draw_shaders.shaders.len(), shaders, "Measurements");
     app.settings_system = true;
     app.tick(&mut cx, true);
+    end_turn(&mut cx);
     assert!(app.panel.widget(&cx, ids!(system_panel)).visible());
     frame(&mut cx, &app.panel);
     assert_eq!(cx.draw_shaders.shaders.len(), shaders, "System");
 
     // Exercise every page's draw code without starting its instrument service.
+    let now = app.trigger_state(cx.get_global::<Instrument>());
+    cx.publish_state(now);
     for panel in PAGES {
         let page = app.panel.widget(&cx, &[panel.name]);
         page.set_visible(&mut cx, true);
+        end_turn(&mut cx);
         frame(&mut cx, &page);
         assert_eq!(cx.draw_shaders.shaders.len(), shaders, "{:?}", panel.name);
     }

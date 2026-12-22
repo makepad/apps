@@ -77,9 +77,18 @@ let StatName = Ink{width: Fill draw_text.color: #xacbfbb draw_text.text_style.fo
 let SectionTitle = Ink{padding: 0 draw_text.text_style: theme.font_bold{font_size: 15}}
 let Section = View{width: Fill height: Fit flow: Down spacing: 7}
 
+// What a page is made of: a readout, and keys that send one command.
+let dash = |value| if value == nil {"—"} else {value}
+let Show = |read| Value{text: "—" bind +: {text: read}}
+let Step = |sign, send| StepKey{text: sign on_click: send}
+let Act = |text, send| Choice{text: text on_click: send}
+let Cycle = |read, send| Choice{bind +: {text: read} on_click: send}
+let Pick = |text, on, send| Choice{text: text on_click: send bind +: {draw_bg: {active: on}}}
+
 mod.dso.panel_styles = {
     Value: Value Rule: Rule Face: Face Tab: Tab Choice: Choice
     SettingsLink: SettingsLink InputSwitch: InputSwitch Choices: Choices PlotPercent: PlotPercent TraceWidth: TraceWidth StepKey: StepKey
     ControlGroup: ControlGroup StatName: StatName SectionTitle: SectionTitle Section: Section
+    dash: dash Show: Show Step: Step Act: Act Cycle: Cycle Pick: Pick
 }
 mod.dso.panels = {}

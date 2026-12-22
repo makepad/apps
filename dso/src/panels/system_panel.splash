@@ -2,8 +2,15 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
+use mod.dso.send.*
+
+let up = mod.dso.state.panel
+let shown = mod.dso.state.view
+let live = mod.dso.state.readout
+let Weight = |text, width| Pick(text, || shown.width == width, || view(ViewCmd.Width(width)))
 
 mod.dso.panels.system_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 7
+    bind +: {visible: || up.page == "system"}
     system_setup := View{width: Fill height: Fit flow: Right spacing: 14
         Section{spacing: 5
             SectionTitle{text: "Display"}
@@ -18,11 +25,12 @@ mod.dso.panels.system_panel = ScrollYView{visible: false width: Fill height: Fil
             history_settings_open := SettingsLink{text: "History & cursors"}
             network_open := SettingsLink{text: "Network & SSH"}
             ControlGroup{StatName{text: "Numbers"} numbers_on := Choice{text: "On"} numbers_off := Choice{text: "Off"}}
-            screen_sync_toggle := Choice{text: "Screen sync   On"}
+            screen_sync_toggle := Choice{on_click: || panel(PanelCmd.ScreenSync)
+                bind +: {text: || "Screen sync   " + if up.screen_sync {"On"} else {"Off"} draw_bg: {active: || up.screen_sync}}}
         }
         Section{spacing: 5
             SectionTitle{text: "Tools"}
-            generator_open := SettingsLink{text: "Generator"}
+            generator_open := SettingsLink{text: "Generator" on_click: || generator(GeneratorCmd.Open)}
             fra_open := SettingsLink{text: "Frequency response"}
             replay_open := SettingsLink{text: "Waveform replay"}
             audio_open := SettingsLink{text: "Stereo audio"}
@@ -32,14 +40,15 @@ mod.dso.panels.system_panel = ScrollYView{visible: false width: Fill height: Fil
     }
     acquisition_settings := Section{visible: false spacing: 8
         ControlGroup{acquisition_settings_back := Key{text: "‹  System"} SectionTitle{text: "Acquisition"}}
-        Choices{auto_setup := Choice{text: "Autoset"} acq_run := Choice{text: "Run"} acq_stop := Choice{text: "Stop"} acq_single := Choice{text: "Arm single"}}
-        Choices{wave_zoom := Choice{text: "4× zoom"} quick_capture := Choice{text: "Screenshot"}}
+        Choices{auto_setup := Act("Autoset", || instrument(ScopeCmd.Autoset)) acq_run := Act("Run", || instrument(ScopeCmd.Run(true)))
+            acq_stop := Act("Stop", || instrument(ScopeCmd.Run(false))) acq_single := Act("Arm single", || instrument(ScopeCmd.Single))}
+        Choices{wave_zoom := Pick("4× zoom", || shown.zoom, || view(ViewCmd.Zoom)) quick_capture := Act("Screenshot", || panel(PanelCmd.Screenshot))}
         Rule{}
-        Row{channel_tag := Caption{width: Fill text: "INPUT"} run_state := Caption{text: "CONNECTING"}}
-        sampling := Caption{text: "AWAITING DATA"}
-        sample_rate := Caption{text: ""}
-        capture_rate := Caption{text: ""}
-        restore_setup := Key{text: "Restore default setup…"}
+        Row{channel_tag := Caption{width: Fill bind +: {text: || if live.channel == nil {"INPUT"} else {"CH" + live.channel}}} run_state := Caption{text: "CONNECTING" bind +: {text: || live.run}}}
+        sampling := Caption{bind +: {text: || if live.points == nil {"AWAITING DATA"} else {live.points + " POINTS"}}}
+        sample_rate := Caption{bind +: {text: || "ADC  " + live.adc_rate}}
+        capture_rate := Caption{bind +: {text: || live.rates}}
+        restore_setup := Key{text: "Restore default setup…" on_click: || panel(PanelCmd.Defaults)}
     }
     appearance_controls := Section{visible: false spacing: 7
         ControlGroup{appearance_done := Key{text: "‹  System"} SectionTitle{text: "Grid & intensity"}}
@@ -48,7 +57,7 @@ mod.dso.panels.system_panel = ScrollYView{visible: false width: Fill height: Fil
         trace_intensity := PlotPercent{text: "Trace intensity" min: 1.}
     }
     screen_controls := Section{visible: false spacing: 6
-        ControlGroup{screen_back := Key{text: "‹  System"} SectionTitle{width: Fill text: "Screen"} touch_lock_toggle := Key{text: "Lock touch"}}
+        ControlGroup{screen_back := Key{text: "‹  System"} SectionTitle{width: Fill text: "Screen"} touch_lock_toggle := Key{on_click: || panel(PanelCmd.Lock) bind +: {text: || if up.locked {"Unlock touch"} else {"Lock touch"}}}}
         ControlGroup{StatName{text: "Scale labels"} scale_on := Choice{text: "Show"} scale_off := Choice{text: "Hide"}
             StatName{width: Fit text: "Display FPS"} fps_switch := InputSwitch{height: 44 text: "Show display frame rate" state: CheckState.Off}}
         cursor_brightness := PlotPercent{text: "Cursor brightness" min: 0. default: 80.}
@@ -62,10 +71,10 @@ mod.dso.panels.system_panel = ScrollYView{visible: false width: Fill height: Fil
     }
     wave_controls := Section{visible: false spacing: 6
         ControlGroup{wave_back := Key{text: "‹  System"} SectionTitle{text: "Waveform"}}
-        plot_trace_width := TraceWidth{}
-        Choices{weight_fine := Choice{text: "Fine"} weight_normal := Choice{text: "Normal"} weight_bold := Choice{text: "Bold"} weight_max := Choice{text: "Heavy"}}
+        plot_trace_width := TraceWidth{bind +: {value: || shown.width}}
+        Choices{weight_fine := Weight("Fine", 1.) weight_normal := Weight("Normal", 2.5) weight_bold := Weight("Bold", 4.) weight_max := Weight("Heavy", 6.)}
         ControlGroup{StatName{text: "Trace style"} style_vector := Choice{text: "Vector"} style_dots := Choice{text: "Sample dots"}}
-        ControlGroup{depth_label := Ink{width: Fill text: "3D depth"} depth_less := StepKey{text: "−"} depth_more := StepKey{text: "+"}}
+        ControlGroup{depth_label := Ink{width: Fill bind +: {text: || shown.depth}} depth_less := Step("−", || view(ViewCmd.Depth(false))) depth_more := Step("+", || view(ViewCmd.Depth(true)))}
         ControlGroup{StatName{text: "Color grade"} grade_off := Choice{text: "Off"} grade_on := Choice{text: "On"}}
         grade_clear := Key{text: "Clear exposure"}
         Caption{text: "Color grade shows how often each cell contains a sample."}

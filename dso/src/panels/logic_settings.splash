@@ -2,25 +2,30 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
+use mod.dso.send.*
 
-mod.dso.panels.logic_settings = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 6
-    logic_inputs := Section{
-    ControlGroup{logic_status := Ink{width: Fill text: "Logic analyzer"} bus_open := Key{height: 44 text: "Bus decode"}}
-    logic_record := Caption{text: ""}
+let up = mod.dso.state.panel
+let now = mod.dso.state.logic
+let Line = |line| Pick("D" + line, || (now.lines >> line) & 1 == 1, || instrument(ScopeCmd.LogicLine(line)))
+
+mod.dso.panels.logic_settings = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 6 bind +: {visible: || up.page == "logic"}
+    logic_inputs := Section{bind +: {visible: || !up.bus}
+    ControlGroup{logic_status := Ink{width: Fill text: "Logic analyzer" bind +: {text: || now.status}} bus_open := Key{height: 44 text: "Bus decode"}}
+    logic_record := Caption{bind +: {text: || now.record}}
     logic_pods := View{width: Fill height: Fit flow: Right spacing: 14
         Section{
             SectionTitle{text: "D0–D7"}
-            Choices{logic_d0 := Choice{text: "D0"} logic_d1 := Choice{text: "D1"} logic_d2 := Choice{text: "D2"} logic_d3 := Choice{text: "D3"}}
-            Choices{logic_d4 := Choice{text: "D4"} logic_d5 := Choice{text: "D5"} logic_d6 := Choice{text: "D6"} logic_d7 := Choice{text: "D7"}}
-            ControlGroup{logic_threshold1 := Ink{width: Fill text: "D0–D7"}
-                logic_p1_less := StepKey{text: "−"} logic_p1_more := StepKey{text: "+"}}
+            Choices{logic_d0 := Line(0) logic_d1 := Line(1) logic_d2 := Line(2) logic_d3 := Line(3)}
+            Choices{logic_d4 := Line(4) logic_d5 := Line(5) logic_d6 := Line(6) logic_d7 := Line(7)}
+            ControlGroup{logic_threshold1 := Ink{width: Fill bind +: {text: || "D0–D7   " + now.threshold1}}
+                logic_p1_less := Step("−", || instrument(ScopeCmd.LogicThreshold(1, false))) logic_p1_more := Step("+", || instrument(ScopeCmd.LogicThreshold(1, true)))}
         }
         Section{
             SectionTitle{text: "D8–D15"}
-            Choices{logic_d8 := Choice{text: "D8"} logic_d9 := Choice{text: "D9"} logic_d10 := Choice{text: "D10"} logic_d11 := Choice{text: "D11"}}
-            Choices{logic_d12 := Choice{text: "D12"} logic_d13 := Choice{text: "D13"} logic_d14 := Choice{text: "D14"} logic_d15 := Choice{text: "D15"}}
-            ControlGroup{logic_threshold2 := Ink{width: Fill text: "D8–D15"}
-                logic_p2_less := StepKey{text: "−"} logic_p2_more := StepKey{text: "+"}}
+            Choices{logic_d8 := Line(8) logic_d9 := Line(9) logic_d10 := Line(10) logic_d11 := Line(11)}
+            Choices{logic_d12 := Line(12) logic_d13 := Line(13) logic_d14 := Line(14) logic_d15 := Line(15)}
+            ControlGroup{logic_threshold2 := Ink{width: Fill bind +: {text: || "D8–D15   " + now.threshold2}}
+                logic_p2_less := Step("−", || instrument(ScopeCmd.LogicThreshold(2, false))) logic_p2_more := Step("+", || instrument(ScopeCmd.LogicThreshold(2, true)))}
         }
     }
     }

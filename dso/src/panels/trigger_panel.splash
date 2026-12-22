@@ -2,81 +2,140 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
+use mod.dso.send.*
+
+let now = mod.dso.state.trigger
+let of = |family| now.family == family
+let dual = || of("Delay") || of("Setup/hold")
+let patterned = || of("Pattern") || of("Duration")
+let sourced = || !patterned() && !of("Bus")
+let role = || if of("Delay") {"Input B"} else {"Clock"}
+
+let FamilyKey = |text, family| Pick(text, || of(family), || trigger(TriggerCmd.Family(family)))
+let PathKey = |text, coupling| Pick(text, || now.coupling == coupling, || path(PathCmd.Coupling(coupling)))
+let SweepKey = |text, sweep| Pick(text, || now.sweep == sweep, || trigger(TriggerCmd.Sweep(sweep)))
+let SourceKey = |number| Pick("CH" + number, || now.channel == number, || trigger(TriggerCmd.Source(number)))
+let SlopeKey = |text, slope| Pick(text, || now.slope == slope, || trigger(TriggerCmd.Slope(slope)))
+let PadKey = |number, bit| Choice{
+    on_click: || trigger(TriggerCmd.Pad(number))
+    bind +: {text: || "CH" + number + "   " + dash(bit()) draw_bg: {active: || now.pad == number}}
+}
 
 mod.dso.panels.trigger_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 5
+    bind +: {visible: || mod.dso.state.panel.page == "trigger"}
     Row{height: 44 spacing: 12
-        trigger_page_back := Key{visible: false text: "‹  Trigger"}
-        trigger_page_title := SectionTitle{width: Fill text: "Trigger"}
-        trig_state := Caption{text: "NO READBACK"}
+        trigger_page_back := Key{text: "‹  Trigger" on_click: || trigger(TriggerCmd.Main) bind +: {visible: || now.page != "main"}}
+        trigger_page_title := SectionTitle{width: Fill bind +: {text: || match now.page {
+            "path" => "Signal path"
+            "families" => "Trigger family"
+            "conditions" => "Trigger conditions"
+            _ => "Trigger"
+        }}}
+        trig_state := Caption{text: "NO READBACK" bind +: {text: || now.status}}
     }
-    trigger_links := Choices{spacing: 6
-        family_open := SettingsLink{text: "Trigger family" height: 44}
-        qualifiers_open := SettingsLink{visible: false text: "Conditions" height: 44}
-        path_open := SettingsLink{text: "Signal path" height: 44}
+    trigger_links := Choices{spacing: 6 bind +: {visible: || now.page == "main"}
+        family_open := SettingsLink{height: 44 on_click: || trigger(TriggerCmd.Families) bind +: {text: || "Family   " + dash(now.family)}}
+        qualifiers_open := SettingsLink{text: "Conditions" height: 44 on_click: || trigger(TriggerCmd.Conditions)
+            bind +: {visible: || now.family != nil && !of("Edge")}}
+        path_open := SettingsLink{text: "Signal path" height: 44 on_click: || trigger(TriggerCmd.Path)}
     }
-    path_controls := Section{visible: false spacing: 4
-        path_status := Ink{text: ""}
-        path_couplings := Choices{path_dc := Choice{text: "DC"} path_ac := Choice{text: "AC"} path_lfr := Choice{text: "LF reject"} path_hfr := Choice{text: "HF reject"}}
-        path_noise := Choice{text: "Noise rejection    —"}
-        ControlGroup{StatName{text: "Holdoff"} path_holdoff := Value{text: "—"}
-            path_off := Key{height: 44 text: "Off"} path_less := StepKey{text: "−"} path_more := StepKey{text: "+"}}
+    path_controls := Section{spacing: 4 bind +: {visible: || now.page == "path"}
+        path_status := Ink{bind +: {text: ||
+            if !now.path_read {"Waiting for instrument path readback"}
+            else if !of("Edge") {"Trigger coupling is available in Edge mode"}
+            else {"Edge coupling   " + dash(now.coupling)}
+        }}
+        path_couplings := Choices{bind +: {visible: || of("Edge")}
+            path_dc := PathKey("DC", "DC") path_ac := PathKey("AC", "AC")
+            path_lfr := PathKey("LF reject", "LF reject") path_hfr := PathKey("HF reject", "HF reject")}
+        path_noise := Cycle(|| "Noise rejection    " + if now.noise == nil {"—"} else if now.noise {"On"} else {"Off"}, || path(PathCmd.Noise))
+        ControlGroup{StatName{text: "Holdoff"} path_holdoff := Show(|| now.holdoff)
+            path_off := Key{height: 44 text: "Off" on_click: || path(PathCmd.HoldoffOff)}
+            path_less := Step("−", || path(PathCmd.Holdoff(false))) path_more := Step("+", || path(PathCmd.Holdoff(true)))}
     }
-    family_main := Section{spacing: 4
-    family_grid := Section{visible: false
-        Choices{family_edge := Choice{text: "Edge"} family_pulse := Choice{text: "Pulse width"} family_runt := Choice{text: "Runt"} family_timeout := Choice{text: "Timeout"}}
-        Choices{family_slope := Choice{text: "Slope"} family_window := Choice{text: "Window"} family_video := Choice{text: "Video"} family_nth := Choice{text: "Nth edge"}}
-        Choices{family_pattern := Choice{text: "Pattern"} family_duration := Choice{text: "Duration"} family_delay := Choice{text: "Delay"} family_setup_hold := Choice{text: "Setup/hold"}}
+    family_grid := Section{bind +: {visible: || now.page == "families"}
+        Choices{family_edge := FamilyKey("Edge", "Edge") family_pulse := FamilyKey("Pulse width", "Pulse")
+            family_runt := FamilyKey("Runt", "Runt") family_timeout := FamilyKey("Timeout", "Timeout")}
+        Choices{family_slope := FamilyKey("Slope", "Slope") family_window := FamilyKey("Window", "Window")
+            family_video := FamilyKey("Video", "Video") family_nth := FamilyKey("Nth edge", "Nth edge")}
+        Choices{family_pattern := FamilyKey("Pattern", "Pattern") family_duration := FamilyKey("Duration", "Duration")
+            family_delay := FamilyKey("Delay", "Delay") family_setup_hold := FamilyKey("Setup/hold", "Setup/hold")}
     }
-    trigger_conditions := Section{visible: false spacing: 4
-    secondary_open := Choice{visible: false text: "Second input"}
-    secondary_editor := Section{visible: false spacing: 3
-        Choices{secondary_source := Choice{text: "Source"} secondary_slope := Choice{text: "Edge"}}
-        ControlGroup{StatName{text: "Threshold"} secondary_level := Value{text: "—"} secondary_less := StepKey{text: "−"} secondary_more := StepKey{text: "+"}}
+    trigger_conditions := Section{spacing: 4 bind +: {visible: || now.page == "conditions"}
+        secondary_open := Choice{on_click: || trigger(TriggerCmd.Second) bind +: {visible: dual
+            text: || if now.second {"‹   " + role() + " controls"} else {role() + "   " + now.second_source + "   ›"}}}
+        secondary_editor := Section{spacing: 3 bind +: {visible: || dual() && now.second}
+            Choices{
+                secondary_source := Cycle(|| role() + "   " + now.second_source, || trigger(TriggerCmd.SecondSource))
+                secondary_slope := Cycle(|| "Edge   " + dash(now.second_slope), || trigger(TriggerCmd.SecondSlope))
+            }
+            ControlGroup{StatName{text: "Threshold"} secondary_level := Show(|| now.second_level)
+                secondary_less := Step("−", || trigger(TriggerCmd.SecondLevel(false))) secondary_more := Step("+", || trigger(TriggerCmd.SecondLevel(true)))}
+        }
+        setup_times := Section{spacing: 3 bind +: {visible: || of("Setup/hold") && !now.second}
+            ControlGroup{StatName{text: "Setup"} setup_t := Show(|| now.setup)
+                setup_less := Step("−", || trigger(TriggerCmd.Setup(false))) setup_more := Step("+", || trigger(TriggerCmd.Setup(true)))}
+            ControlGroup{StatName{text: "Hold"} hold_t := Show(|| now.hold)
+                hold_less := Step("−", || trigger(TriggerCmd.Hold(false))) hold_more := Step("+", || trigger(TriggerCmd.Hold(true)))}
+        }
+        pattern_editor := Section{spacing: 3 bind +: {visible: patterned}
+            Choices{pat_ch1 := PadKey(1, || now.bit1) pat_ch2 := PadKey(2, || now.bit2) pat_ch3 := PadKey(3, || now.bit3) pat_ch4 := PadKey(4, || now.bit4)}
+            pat_bit := Cycle(|| "CH" + now.pad + "   " + dash(now.pad_state) + "   ›", || trigger(TriggerCmd.Bit))
+            ControlGroup{StatName{text: "Threshold"} pat_level := Show(|| now.pad_level)
+                pat_less := Step("−", || trigger(TriggerCmd.PadLevel(false))) pat_more := Step("+", || trigger(TriggerCmd.PadLevel(true)))}
+        }
+        window_choices := Choices{bind +: {visible: || of("Window")}
+            window_qualifier := Cycle(|| "Window   " + dash(now.window), || trigger(TriggerCmd.Window))
+            window_rails := Cycle(|| if now.rails {"‹  Window controls"} else {"Voltage thresholds   ›"}, || trigger(TriggerCmd.Rails))}
+        nth_qualifier := Section{spacing: 3 bind +: {visible: || of("Nth edge")}
+            ControlGroup{StatName{text: "Edge number"} nth_count := Show(|| "" + dash(now.count))
+                nth_less := Step("−", || trigger(TriggerCmd.Count(false))) nth_more := Step("+", || trigger(TriggerCmd.Count(true)))}
+            ControlGroup{StatName{text: "Idle before counting"} nth_idle := Show(|| now.idle)
+                nth_idle_less := Step("−", || trigger(TriggerCmd.Idle(false))) nth_idle_more := Step("+", || trigger(TriggerCmd.Idle(true)))}
+        }
+        video_qualifier := Section{spacing: 3 bind +: {visible: || of("Video")}
+            Choices{video_standard := Cycle(|| "Standard   " + dash(now.standard), || trigger(TriggerCmd.Standard))
+                video_sync := Cycle(|| dash(now.sync), || trigger(TriggerCmd.Sync))}
+            video_line_row := ControlGroup{StatName{text: "Line"} bind +: {visible: || now.sync == "Selected line"}
+                video_line := Show(|| "" + dash(now.line))
+                video_less := Step("−", || trigger(TriggerCmd.Line(false))) video_more := Step("+", || trigger(TriggerCmd.Line(true)))}
+        }
+        family_condition_row := Choices{bind +: {visible: || now.conditional}
+            family_polarity := Choice{on_click: || trigger(TriggerCmd.Polarity) bind +: {visible: || of("Pulse") || of("Runt")
+                text: || if now.positive == nil {"—"} else if now.positive {"Positive pulse"} else {"Negative pulse"}}}
+            family_condition := Cycle(|| dash(now.condition), || trigger(TriggerCmd.Condition))}
+        family_time_row := ControlGroup{StatName{text: "Time"} bind +: {visible: || now.timed}
+            family_time := Show(|| now.time)
+            family_time_less := Step("−", || trigger(TriggerCmd.Time(false))) family_time_more := Step("+", || trigger(TriggerCmd.Time(true)))}
+        family_upper_row := ControlGroup{StatName{text: "Upper time"} bind +: {visible: || now.ranged}
+            family_upper := Show(|| now.upper)
+            family_upper_less := Step("−", || trigger(TriggerCmd.Upper(false))) family_upper_more := Step("+", || trigger(TriggerCmd.Upper(true)))}
+        family_thresholds := Section{bind +: {visible: || of("Runt") || of("Slope") || now.rails}
+            ControlGroup{StatName{text: "Lower threshold"} family_low := Show(|| now.low)
+                family_low_less := Step("−", || trigger(TriggerCmd.Low(false))) family_low_more := Step("+", || trigger(TriggerCmd.Low(true)))}
+            ControlGroup{StatName{text: "Upper threshold"} family_high := Show(|| now.high)
+                family_high_less := Step("−", || trigger(TriggerCmd.High(false))) family_high_more := Step("+", || trigger(TriggerCmd.High(true)))}
+        }
     }
-    setup_times := Section{visible: false spacing: 3
-        ControlGroup{StatName{text: "Setup"} setup_t := Value{text: "—"} setup_less := StepKey{text: "−"} setup_more := StepKey{text: "+"}}
-        ControlGroup{StatName{text: "Hold"} hold_t := Value{text: "—"} hold_less := StepKey{text: "−"} hold_more := StepKey{text: "+"}}
-    }
-    pattern_editor := Section{visible: false spacing: 3
-        Choices{pat_ch1 := Choice{text: "CH1"} pat_ch2 := Choice{text: "CH2"} pat_ch3 := Choice{text: "CH3"} pat_ch4 := Choice{text: "CH4"}}
-        pat_bit := Choice{text: "Logic state"}
-        ControlGroup{StatName{text: "Threshold"} pat_level := Value{text: "—"} pat_less := StepKey{text: "−"} pat_more := StepKey{text: "+"}}
-    }
-    window_choices := Choices{visible: false window_qualifier := Choice{text: "Window"} window_rails := Choice{text: "Voltage thresholds   ›"}}
-    nth_qualifier := Section{visible: false spacing: 3
-        ControlGroup{StatName{text: "Edge number"} nth_count := Value{text: "—"} nth_less := StepKey{text: "−"} nth_more := StepKey{text: "+"}}
-        ControlGroup{StatName{text: "Idle before counting"} nth_idle := Value{text: "—"} nth_idle_less := StepKey{text: "−"} nth_idle_more := StepKey{text: "+"}}
-    }
-    video_qualifier := Section{visible: false spacing: 3
-        Choices{video_standard := Choice{text: "Standard"} video_sync := Choice{text: "Sync"}}
-        video_line_row := ControlGroup{StatName{text: "Line"} video_line := Value{text: "—"} video_less := StepKey{text: "−"} video_more := StepKey{text: "+"}}
-    }
-    family_condition_row := Choices{visible: false family_polarity := Choice{text: "Positive pulse"} family_condition := Choice{text: "Shorter than"}}
-    family_time_row := ControlGroup{visible: false StatName{text: "Time"} family_time := Value{text: "—"}
-        family_time_less := StepKey{text: "−"} family_time_more := StepKey{text: "+"}}
-    family_upper_row := ControlGroup{visible: false StatName{text: "Upper time"} family_upper := Value{text: "—"}
-        family_upper_less := StepKey{text: "−"} family_upper_more := StepKey{text: "+"}}
-    family_thresholds := Section{visible: false
-        ControlGroup{StatName{text: "Lower threshold"} family_low := Value{text: "—"} family_low_less := StepKey{text: "−"} family_low_more := StepKey{text: "+"}}
-        ControlGroup{StatName{text: "Upper threshold"} family_high := Value{text: "—"} family_high_less := StepKey{text: "−"} family_high_more := StepKey{text: "+"}}
-    }
-    }
-    trigger_sweep_page := Section{spacing: 4
-    Choices{align: Align{y: 0.5} Caption{width: 84 text: "Sweep"}
-        trig_free := Choice{text: "Free run"} trig_auto := Choice{text: "Auto"}
-        trig_normal := Choice{text: "Normal"} trig_single := Choice{text: "Single"}
-    }
-    trig_source_choices := Choices{align: Align{y: 0.5} trig_source_label := Caption{width: 84 text: "Source"}
-        trig_ch1 := Choice{text: "CH1"} trig_ch2 := Choice{text: "CH2"}
-        trig_ch3 := Choice{text: "CH3"} trig_ch4 := Choice{text: "CH4"}
-    }
-    trig_slope_choices := Choices{align: Align{y: 0.5} trig_slope_label := Caption{width: 84 text: "Edge slope"}
-        trig_rise := Choice{text: "Rising"} trig_fall := Choice{text: "Falling"}
-        trig_either := Choice{text: "Either"}
-    }
-    trig_base_level := ControlGroup{trig_level_caption := Caption{text: "LEVEL"} trig_level := Value{width: Fill text: "— V"}
-        trigger_mid := Key{text: "50%"} trig_lower := StepKey{text: "−"} trig_higher := StepKey{text: "+"}}
-    Choices{trig_arm := Choice{text: "Arm single"} trig_force := Choice{text: "Force"}}
-    }
+    trigger_sweep_page := Section{spacing: 4 bind +: {visible: || now.page == "main"}
+        Choices{align: Align{y: 0.5} Caption{width: 84 text: "Sweep"}
+            trig_free := SweepKey("Free run", "free") trig_auto := SweepKey("Auto", "auto")
+            trig_normal := SweepKey("Normal", "normal") trig_single := SweepKey("Single", "single")
+        }
+        trig_source_choices := Choices{align: Align{y: 0.5} bind +: {visible: sourced}
+            trig_source_label := Caption{width: 84 bind +: {text: ||
+                if of("Delay") {"INPUT A"} else if of("Setup/hold") {"DATA"} else {"SOURCE"} + now.source}}
+            trig_ch1 := SourceKey(1) trig_ch2 := SourceKey(2) trig_ch3 := SourceKey(3) trig_ch4 := SourceKey(4)
+        }
+        trig_slope_choices := Choices{align: Align{y: 0.5} Caption{width: 84 text: "Edge slope"}
+            bind +: {visible: || now.family == nil || of("Edge") || of("Timeout") || of("Slope") || of("Delay") || of("Nth edge")}
+            trig_rise := SlopeKey("Rising", "rising") trig_fall := SlopeKey("Falling", "falling") trig_either := SlopeKey("Either", "either")
+        }
+        trig_base_level := ControlGroup{bind +: {visible: || sourced() && !of("Window") && !of("Runt") && !of("Slope")}
+            trig_level_caption := Caption{bind +: {text: || if of("Delay") {"LEVEL A"} else if of("Setup/hold") {"DATA LEVEL"} else {"LEVEL"}}}
+            trig_level := Value{width: Fill bind +: {text: || now.level}}
+            trigger_mid := Key{text: "50%" on_click: || trigger(TriggerCmd.Mid)}
+            trig_lower := Step("−", || trigger(TriggerCmd.Level(false))) trig_higher := Step("+", || trigger(TriggerCmd.Level(true)))}
+        Choices{trig_arm := Act("Arm single", || trigger(TriggerCmd.Arm)) trig_force := Act("Force", || trigger(TriggerCmd.Force))}
     }
 }

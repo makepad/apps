@@ -1,5 +1,10 @@
+# The toolchain's own LLD, so the image links the same on every host. It runs ThinLTO itself
+# (linker-plugin-lto): rustc's leaves out the no_builtins std shim, and can drop what it references.
 [target.aarch64-unknown-linux-gnu]
 rustflags = [
+    "-C", "linker=rust-lld",
+    "-C", "linker-flavor=ld.lld",
+    "-C", "linker-plugin-lto",
     "-C", "target-cpu=generic",
     "-C", "relocation-model=static",
     "-Z", "allow-features=",

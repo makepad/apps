@@ -156,6 +156,19 @@ ssh -T root@scope-host 'dso-boot stream' > capture.dso
 
 The `--extended` option includes the confirmed trigger configuration for the viewer. The recording example uses the default DSO1 format for existing readers. Stream viewers follow the physical scope’s selected input. Use SSH eval to control the source or supply an already forwarded Unix control socket with `--control-socket path`. With `--stream-socket path`, the viewer reconnects when its local source returns.
 
+### In a browser
+
+A running DSO serves its own panel as a web app at `http://<address>:8080/`. The address is in the startup log and, with a QR code, under System › Network. `--web-port N` or `MAKEPAD_DSO_WEB_PORT` chooses another port, and 0 turns the server off. Anyone who can reach that port sees the waveforms and can change the settings, as with the LAN stream. A DSO that only views another one's stream serves nothing: open the page of the one attached to the instrument.
+
+From another network, tap **Show Link** on the same page and scan the code. The link admits one browser, which then talks to the instrument directly over an encrypted WebRTC connection. A link nobody used ends after ten minutes. **End Link** ends it at once.
+
+A DSO run from a source checkout builds the web app when a browser first asks for it, and again after an edit. An instrument serves the one its release contains:
+
+```sh
+dso-web-client --out web-clients
+dho900-img pack … --web-client web-clients
+```
+
 The acquisition service owns the FPGA, ADC and calibration data. This app talks to the installed OOS process over its published SCPI interface and decodes the documented front-panel UART frames. The OOS source references for this integration are the [v0.1.14 command set](https://github.com/dekajoule/oos/blob/v0.1.14/docs/scpi.md) and [DHO front-panel protocol](https://github.com/dekajoule/oos/blob/v0.1.14/docs/protocols/frontpanel.md).
 
 

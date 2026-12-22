@@ -18,7 +18,7 @@ struct Record {
 
 #[derive(Default)]
 pub struct RecordHistory {
-    session: Option<std::time::Instant>,
+    session: Option<crate::host::Instant>,
     records: VecDeque<Record>,
     bytes: usize,
     selected: Option<u64>,
@@ -26,7 +26,7 @@ pub struct RecordHistory {
 }
 
 impl RecordHistory {
-    pub fn observe(&mut self, s: &Snapshot, session: Option<std::time::Instant>) {
+    pub fn observe(&mut self, s: &Snapshot, session: Option<crate::host::Instant>) {
         if self.session != session { *self = Self { session, ..Default::default() }; }
         let Some(mask) = s.channel_enabled else {
             *self = Self { session, ..Default::default() };
@@ -111,7 +111,7 @@ mod tests {
             clipped:false, x_increment:0.001, adc_sample_rate_hz:1000., x_origin:0.,
             volts_per_div:1., offset_volts:0., seconds_per_div:0.01, delay_seconds:0., coupling:Coupling::DC,
             trigger_status:TriggerStatus::Stopped, trigger:None, running:false, trigger_level:0.,
-            source_elapsed_ns: None, received_at:std::time::Instant::now(), transfer_fps:0., hardware_fps:0. });
+            source_elapsed_ns: None, received_at:crate::host::Instant::now(), transfer_fps:0., hardware_fps:0. });
         let a = frame(Channel::Ch1);
         Snapshot { setup:InputSetup::default(), ethernet_ip:None, trigger:None, status:String::new(),
             frame:Some(a.clone()), frames:[Some(a),Some(frame(Channel::Ch2)),None,None],

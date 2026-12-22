@@ -126,3 +126,18 @@ The 56-byte record begins with ASCII `DSO6` and a little-endian u32 containing 5
 
 
 A client can append `DSO7\n` to its DSO5 negotiation to request the full timed analysis window. DSO7 uses the same per-channel timestamps and voltage layout as DSO5 and permits up to 32,768 consecutive RAW samples. DSO5 retains its limit of 4,096 consecutive samples with the same origin and sample interval. A scope without a timed RAW window returns a zero-length page. `dso-stream --analysis` subscribes to the full analog window, and `--all` also requests digital data and input settings.
+
+## In-process and web viewers
+
+The DSO's own web server ([web_remote.rs](src/web_remote.rs)) attaches a viewer inside the process and carries the stream over a WebSocket or a WebRTC data channel. `Viewer::next_record` returns the newest publication in two parts and skips older ones. `states` holds the settings and digital channels that changed, which are sent once and must arrive. `picture` holds the analog channels, which the next one replaces. `Viewer::input` accepts the same request and `CTL` lines as the LAN stream. At most four viewers can be attached at once. An attached viewer that requests DSO3 receives the current acquisition immediately.
+
+A web build of the DSO is always a viewer. The page that hosts it owns the connection and exchanges bytes on four host channels:
+
+| Channel | Direction | Bytes |
+| --- | --- | --- |
+| 0 | To the app | One byte. 1 when the connection is up, 0 when it is lost |
+| 1 | To the app | The `picture` of one `next_record` result. The same picture can come twice |
+| 2 | To the page | Request and `CTL` lines, each ending in LF |
+| 3 | To the app | The `states` of one `next_record` result: settings and logic records, each sent once when it changes. This channel must not lose or reorder messages |
+
+The app sends all of its requests again after each 1 on channel 0. A loss clears the waveform until the next connection.

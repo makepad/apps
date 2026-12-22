@@ -3,9 +3,12 @@ use makepad_micro_serde::*;
 use std::{
     io::{Read, Write},
     net::Shutdown,
-    os::unix::net::UnixStream,
     time::Duration,
 };
+#[cfg(target_arch = "wasm32")]
+use crate::host::UnixStream;
+#[cfg(not(target_arch = "wasm32"))]
+use std::os::unix::net::UnixStream;
 
 pub(crate) const SOCKET: &str = "/tmp/dso-home/network-admin.sock";
 pub(crate) const LIMIT: usize = 32 * 1024;

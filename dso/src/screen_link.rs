@@ -4,15 +4,15 @@ use std::{
     collections::BTreeMap,
     io::{self, Read, Write},
     net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
-    os::unix::net::UnixStream,
     path::PathBuf,
     sync::{Arc, Condvar, Mutex, OnceLock},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[cfg_attr(makepad_os, allow(unused_imports))]
 use crate::endpoint;
+use crate::host::{Instant, UnixStream};
 
 pub const MAX_BYTES: usize = 16 * 1024;
 const PORT: u16 = 5559;
@@ -304,6 +304,7 @@ pub(crate) fn scope_address(addr: Option<Ipv4Addr>) {
     }
     let addr = addr.filter(|a| !a.is_unspecified() && !a.is_multicast() && !a.is_broadcast());
     if s.address != addr {
+        #[cfg(not(target_arch = "wasm32"))]
         crate::lan_api::address(addr);
         s.address = addr;
         s.reset();
@@ -315,6 +316,7 @@ pub(crate) fn lost() {
     let link = global();
     let mut s = link.state.lock().unwrap();
     if matches!(s.role, Role::Scope | Role::Direct) && s.endpoint.take().is_some() {
+        #[cfg(not(target_arch = "wasm32"))]
         if s.role == Role::Scope { crate::lan_api::address(None); }
         s.serial.clear();
         s.address = None;

@@ -226,7 +226,7 @@ pub(crate) struct Histogram {
     pub drawing: bool,
     pub original_window: Option<Window>,
     last: Option<u64>,
-    session: Option<std::time::Instant>,
+    session: Option<crate::host::Instant>,
 }
 impl Histogram {
     pub fn height_fraction(&self) -> f64 {
@@ -274,12 +274,12 @@ impl Histogram {
         self.result = Distribution::default();
     }
 
-    pub fn start(&mut self, session: Option<std::time::Instant>) {
+    pub fn start(&mut self, session: Option<crate::host::Instant>) {
         self.session = session;
         self.accumulating = self.gate.is_some();
     }
 
-    pub fn observe(&mut self, r: &Record, session: Option<std::time::Instant>) -> bool {
+    pub fn observe(&mut self, r: &Record, session: Option<crate::host::Instant>) -> bool {
         if !self.accumulating {
             return false;
         }

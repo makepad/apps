@@ -4,6 +4,7 @@ use crate::{
     capture::Capture,
     fixture_drive::{self as lease, Authority, Route},
     generator::Settings,
+    host::Instant,
     Instrument,
 };
 use makepad_widgets::{makepad_script::*, *};
@@ -13,7 +14,7 @@ use std::{
     net::{SocketAddr, TcpStream},
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const POINTS: usize = 8192;
@@ -826,7 +827,7 @@ mod tests {
         let wait = |stage| {
             let deadline = Instant::now()
                 + if stage == Stage::Loaded {
-                    crate::control::CONTROL_REPLY_TIMEOUT + Duration::from_secs(1)
+                    crate::endpoint::CONTROL_REPLY_TIMEOUT + Duration::from_secs(1)
                 } else {
                     Duration::from_secs(4)
                 };

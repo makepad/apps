@@ -1,13 +1,13 @@
 //! One authority on the scope owns the fixture output. A UI request grants a
 //! short renewable lease; merely displaying or measuring a fixture cannot arm it.
-use crate::generator::Settings;
+use crate::{generator::Settings, host::{Instant, UnixStream}};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{Shutdown, SocketAddr, TcpStream},
     path::PathBuf,
     sync::{Arc, Condvar, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub const TONES: [u32; 5] = [100, 300, 1000, 3000, 10000];
@@ -80,6 +80,7 @@ impl Authority {
     pub fn shutdown(&self) {
         let mut s = self.state.lock().unwrap();
         s.stop = true;
+        if s.owner.is_none() { return; }
         self.wake.notify_all();
         let _ = self
             .wake
@@ -530,7 +531,7 @@ pub(crate) fn remote_replay(
     let timeout = if arm_sent {
         IO
     } else {
-        crate::control::CONTROL_REPLY_TIMEOUT
+        crate::endpoint::CONTROL_REPLY_TIMEOUT
     };
     send_typed(route, &action.wire(token, serial), timeout)
 }
@@ -550,7 +551,7 @@ fn rpc_serial(route: &Route) -> Result<&str, String> {
     Ok(serial)
 }
 fn forwarded_lease(
-    mut socket: std::os::unix::net::UnixStream,
+    mut socket: UnixStream,
     expr: &str,
     timeout: Duration,
 ) -> io::Result<String> {
@@ -639,7 +640,7 @@ fn forwarded_lease(
 }
 fn send_typed(route: &Route, expr: &str, timeout: Duration) -> Result<String, String> {
     let reply = match route {
-        Route::Socket(path) => std::os::unix::net::UnixStream::connect(path)
+        Route::Socket(path) => UnixStream::connect(path)
             .and_then(|s| forwarded_lease(s, expr, timeout))
             .map_err(|e| format!("Forwarded control: {e}"))?,
         #[cfg(target_os = "macos")]
@@ -690,7 +691,6 @@ mod tests {
     };
     #[test]
     fn forwarded_control_rejects_incomplete_and_oversized_acknowledgements() {
-        use std::os::unix::net::UnixStream;
         let incomplete = b"OK\nActive".to_vec();
         let oversized = [b"OK\n".as_slice(), &[b'x'; 4100]].concat();
         for (bytes, kind) in [

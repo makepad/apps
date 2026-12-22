@@ -2,9 +2,9 @@
 //! Acquisitions feed a latest-only work queue. A bounded history of completed FFTs
 //! lets the display catch up while preserving each sweep and its receipt time.
 use crate::capture::{Channel, Coupling, Frame};
+use crate::host::Instant;
 use std::{
     collections::VecDeque,
-    time::Instant,
     sync::{Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
 };
@@ -144,6 +144,9 @@ impl FftSourceSelection {
     }
 }
 
+/// A frame to analyze: its mailbox generation, and whether to read its RAW page.
+type Pending = (u64, Arc<Frame>, bool);
+
 #[derive(Default)]
 struct Mailbox {
     generation: u64,
@@ -151,7 +154,7 @@ struct Mailbox {
     last: Option<(Calibration, u64, u64)>,
     display_calibration: Option<Calibration>,
     selection: FftSourceSelection,
-    pending: Option<(u64, Arc<Frame>, bool)>,
+    pending: Option<Pending>,
     completed: VecDeque<Arc<Spectrum>>,
     compare_mode: CompareMode,
     compare_epoch: u64,
@@ -170,6 +173,13 @@ impl Mailbox {
         (raw && frame.phase_raw.is_none()) || calibration == Calibration::for_frame(frame, raw)
     }
 
+    fn has_work(&self) -> bool { self.pending.is_some() || self.compare_refresh }
+
+    fn take_work(&mut self) -> Option<Pending> {
+        self.compare_refresh = false;
+        self.pending.take()
+    }
+
     fn reset(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.last = None;
@@ -182,7 +192,53 @@ impl Mailbox {
 
 pub struct SpectrumWorker {
     shared: Arc<(Mutex<Mailbox>, Condvar)>,
-    thread: Option<JoinHandle<()>>,
+    driver: Driver,
+}
+
+enum Driver {
+    Thread(Option<JoinHandle<()>>),
+    Steps(Mutex<Analysis>),
+}
+
+/// The transform and the running comparison one channel's analyses share.
+#[derive(Default)]
+struct Analysis {
+    analyzer: Analyzer,
+    accumulation: spectrum_compare::Accumulator,
+}
+
+impl Analysis {
+    /// Publishes the spectrum of `pending`, then the comparison with the newest result.
+    fn run(&mut self, mail: &Mutex<Mailbox>, pending: Option<Pending>) {
+        if let Some((generation, frame, raw)) = pending {
+            let result = self.analyzer.analyze_from(&frame, raw);
+            let mut m = mail.lock().unwrap();
+            if m.generation != generation || m.stopping { return; }
+            if let Some(mut result) = result {
+                m.next_id = m.next_id.wrapping_add(1);
+                result.generation = generation;
+                result.result_id = m.next_id;
+                if m.completed.len() == COMPLETED_HISTORY { m.completed.pop_front(); }
+                m.completed.push_back(Arc::new(result));
+            } else {
+                m.completed.clear();
+                m.compare_epoch = m.compare_epoch.wrapping_add(1);
+                m.comparison = None;
+                m.compare_cleared = None;
+            }
+        }
+        let (mode, epoch, cleared, scan) = {
+            let m = mail.lock().unwrap();
+            if m.compare_mode == CompareMode::Live { return; }
+            let Some(scan) = m.completed.back() else { return; };
+            (m.compare_mode, m.compare_epoch, m.compare_cleared, scan.clone())
+        };
+        let product = self.accumulation.observe(&scan, mode, epoch, cleared).map(Arc::new);
+        let mut m = mail.lock().unwrap();
+        if m.generation == scan.generation && m.compare_epoch == epoch && m.compare_mode == mode {
+            m.comparison = product;
+        }
+    }
 }
 
 impl Default for SpectrumWorker {
@@ -193,51 +249,42 @@ impl Default for SpectrumWorker {
 
 impl SpectrumWorker {
     pub fn new() -> Self {
+        // A browser page has no worker thread here; the display's frames run the analysis.
+        if cfg!(target_arch = "wasm32") { return Self::stepped(); }
         let shared = Arc::new((Mutex::new(Mailbox::default()), Condvar::new()));
         let state = shared.clone();
         let thread = thread::Builder::new().name("dso-spectrum".into()).spawn(move || {
             let (mail, ready) = &*state;
-            let mut analyzer = Analyzer::default();
-            let mut accumulation = spectrum_compare::Accumulator::default();
+            let mut analysis = Analysis::default();
             loop {
                 let pending = {
                     let guard = mail.lock().unwrap();
-                    let mut m = ready.wait_while(guard, |m| m.pending.is_none() && !m.compare_refresh && !m.stopping).unwrap();
+                    let mut m = ready.wait_while(guard, |m| !m.has_work() && !m.stopping).unwrap();
                     if m.stopping { break; }
-                    m.compare_refresh = false;
-                    m.pending.take()
+                    m.take_work()
                 };
-                if let Some((generation, frame, raw)) = pending {
-                    let result = analyzer.analyze_from(&frame, raw);
-                    let mut m = mail.lock().unwrap();
-                    if m.generation != generation || m.stopping { continue; }
-                    if let Some(mut result) = result {
-                        m.next_id = m.next_id.wrapping_add(1);
-                        result.generation = generation;
-                        result.result_id = m.next_id;
-                        if m.completed.len() == COMPLETED_HISTORY { m.completed.pop_front(); }
-                        m.completed.push_back(Arc::new(result));
-                    } else {
-                        m.completed.clear();
-                        m.compare_epoch = m.compare_epoch.wrapping_add(1);
-                        m.comparison = None;
-                        m.compare_cleared = None;
-                    }
-                }
-                let (mode, epoch, cleared, scan) = {
-                    let m = mail.lock().unwrap();
-                    if m.compare_mode == CompareMode::Live { continue; }
-                    let Some(scan) = m.completed.back() else { continue; };
-                    (m.compare_mode, m.compare_epoch, m.compare_cleared, scan.clone())
-                };
-                let product = accumulation.observe(&scan, mode, epoch, cleared).map(Arc::new);
-                let mut m = mail.lock().unwrap();
-                if m.generation == scan.generation && m.compare_epoch == epoch && m.compare_mode == mode {
-                    m.comparison = product;
-                }
+                analysis.run(mail, pending);
             }
         }).expect("start DSO spectrum worker");
-        Self { shared, thread: Some(thread) }
+        Self { shared, driver: Driver::Thread(Some(thread)) }
+    }
+
+    /// A worker without a thread: each [`Self::step`] does one waiting analysis.
+    fn stepped() -> Self {
+        Self { shared: Default::default(), driver: Driver::Steps(Default::default()) }
+    }
+
+    /// Runs one waiting analysis here when this worker has no thread. False when there was none.
+    pub fn step(&self) -> bool {
+        let Driver::Steps(analysis) = &self.driver else { return false; };
+        let mail = &self.shared.0;
+        let pending = {
+            let mut m = mail.lock().unwrap();
+            if !m.has_work() { return false; }
+            m.take_work()
+        };
+        analysis.lock().unwrap().run(mail, pending);
+        true
     }
 
     /// Live also suspends computation when the channel's FFT pane is hidden.
@@ -335,7 +382,9 @@ impl Drop for SpectrumWorker {
             m.pending = None;
             self.shared.1.notify_one();
         }
-        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+        if let Driver::Thread(thread) = &mut self.driver {
+            if let Some(thread) = thread.take() { let _ = thread.join(); }
+        }
     }
 }
 
@@ -435,7 +484,7 @@ impl Analyzer {
 mod tests {
     use super::*;
     use crate::capture::TriggerStatus;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     fn frame(samples: Vec<f32>, hardware_frames: u64) -> Frame {
         Frame {
@@ -539,7 +588,11 @@ mod tests {
 
     #[test]
     fn comparison_pauses_hidden_sweeps_resumes_held_data_once_and_resets_on_calibration() {
-        let worker = SpectrumWorker::new();
+        check_comparison(SpectrumWorker::new());
+        check_comparison(SpectrumWorker::stepped());
+    }
+
+    fn check_comparison(worker: SpectrumWorker) {
         let read = |n, level:f32, scale:f64| {
             let mut f = frame(vec![level;256],n);
             f.volts_per_div = scale;
@@ -548,6 +601,7 @@ mod tests {
             worker.offer(frame.clone());
             let deadline = Instant::now()+Duration::from_secs(4);
             loop {
+                worker.step();
                 if let Some(s) = worker.latest_for(&frame).filter(|s| s.hardware_frames == n) { return s; }
                 assert!(Instant::now()<deadline);
                 thread::yield_now();
@@ -556,6 +610,7 @@ mod tests {
         let wait = |s:&Spectrum,mode| {
             let deadline = Instant::now()+Duration::from_secs(4);
             loop {
+                worker.step();
                 if let Some(c) = worker.comparison_for(s,mode).filter(|c| c.result_id==s.result_id) { return c; }
                 assert!(Instant::now()<deadline);
                 thread::yield_now();

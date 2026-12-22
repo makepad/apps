@@ -4,7 +4,8 @@
 use crate::WaveformRecord;
 use crate::{capture::{Channel, Coupling, Frame, TriggerSource, TriggerStatus, TriggerSweep}, seconds, volts, ChannelLayout, Instrument, Preset, RenderMode, CHANNELS};
 use makepad_widgets::{event::{DigitId, ScrollEvent, ScrollPhase}, *};
-use std::{sync::Arc, time::Instant};
+use crate::host::Instant;
+use std::sync::Arc;
 #[path = "spectrum_plot.rs"]
 mod spectrum_plot;
 #[path = "raw_plot.rs"]

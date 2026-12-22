@@ -1,20 +1,23 @@
 //! Latest-frame subscribers. The UI publishes a reference; socket and encoding work stays on workers.
 //! On MakepadOS the same records reach LAN subscribers on TCP port 5558, whose
-//! `CTL` request lines carry typed instrument controls, never Splash source.
+//! `CTL` request lines carry typed instrument controls, never Splash source. A server in
+//! this process serves the same records and lines through a [`Viewer`].
 use crate::capture::{Channel, Control, Coupling, Frame, Snapshot, TriggerSettings};
 use crate::capture::LogicSnapshot;
+use crate::host::{Instant, UnixStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[path = "logic_stream.rs"]
 pub(crate) mod logic_stream;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "stream_viewer.rs"]
+mod viewer;
+#[cfg(not(target_arch = "wasm32"))]
+pub use viewer::{attach, Record, Viewer, ViewerInput};
 use std::{
     io::{self, Read, Write},
-    os::unix::{
-        io::AsRawFd,
-        net::UnixStream,
-    },
     sync::{Arc, Condvar, Mutex, OnceLock},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[cfg_attr(makepad_os, allow(unused_imports))]
@@ -25,6 +28,8 @@ const MAX_CLIENTS: usize = 4;
 // OOS caps a batched WORD reply at 64 MiB. Calibrated f32 doubles the sample bytes.
 pub(crate) const MAX_CHANNEL_RECORD_BYTES: usize = 16 + 4 * HEADER_SIZE + (128 << 20);
 const FRESHNESS: Duration = Duration::from_secs(3);
+/// A subscriber with no new acquisition hears from the stream at least this often.
+const HEARTBEAT: Duration = Duration::from_secs(1);
 /// LAN subscribers connect here on MakepadOS; `--stream-tcp host` defaults to it.
 pub(crate) const TCP_STREAM_PORT: u16 = 5558;
 
@@ -98,6 +103,7 @@ impl Hub {
 
 static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn latest_channel(index: usize) -> Option<Arc<Frame>> {
     let hub = HUB.get()?;
     let latest = hub.latest.lock().unwrap();
@@ -212,52 +218,6 @@ pub(crate) fn encode_control_line(control: Control) -> Option<String> {
         | Control::LogicEnabled(_) | Control::LogicLine(..) | Control::LogicThreshold(..) => return None,
     };
     Some(format!("CTL {line}\n"))
-}
-
-/// The control in one `CTL` request line, without its newline. Anything but exactly
-/// one supported control with valid, finite settings is rejected.
-#[cfg(any(makepad_os, test))]
-pub(crate) fn decode_control_line(line: &str) -> Option<Control> {
-    let channel = |word: Option<&str>| match word? {
-        "1" => Some(Channel::Ch1), "2" => Some(Channel::Ch2), "3" => Some(Channel::Ch3), "4" => Some(Channel::Ch4),
-        _ => None,
-    };
-    let number = |word: Option<&str>| word?.parse::<f64>().ok().filter(|v| v.is_finite());
-    let flag = |word: Option<&str>| match word? { "true" => Some(true), "false" => Some(false), _ => None };
-    let mut words = line.strip_prefix("CTL ")?.split(' ');
-    let control = match words.next()? {
-        "toggle_channel" => Control::ToggleChannel(channel(words.next())?),
-        "enable_pair" => Control::EnablePair(channel(words.next())?, channel(words.next())?),
-        "channel" => Control::SelectChannel(channel(words.next())?),
-        "focus_channel" => Control::FocusChannel(channel(words.next())?),
-        "channel_enabled" => Control::ChannelEnabled(channel(words.next())?, flag(words.next())?),
-        "channel_volts_div" => Control::ChannelVoltsPerDiv(channel(words.next())?, number(words.next())?),
-        "channel_input_scale_step" => Control::ChannelInputScaleStep(channel(words.next())?, number(words.next())?),
-        "channel_offset" => Control::ChannelOffset(channel(words.next())?, number(words.next())?),
-        "channel_coupling" => Control::ChannelCoupling(channel(words.next())?, Coupling::parse(words.next()?).ok()?),
-        "volts_div" => Control::VoltsPerDiv(number(words.next())?),
-        "offset" => Control::OffsetVolts(number(words.next())?),
-        "time_div" => Control::SecondsPerDiv(number(words.next())?),
-        "delay" => Control::DelaySeconds(number(words.next())?),
-        "coupling" => Control::Coupling(Coupling::parse(words.next()?).ok()?),
-        "running" => Control::Running(flag(words.next())?),
-        "trigger_level" => Control::TriggerLevel(number(words.next())?),
-        "trigger_sweep" => Control::TriggerSweep(words.next()?.parse().ok()?),
-        "trigger_slope" => Control::TriggerSlope(words.next()?.parse().ok()?),
-        "trigger_source" => Control::TriggerSource(channel(words.next())?),
-        "edge_criteria" => Control::EdgeCriteria(channel(words.next())?, words.next()?.parse().ok()?, number(words.next())?),
-        "single" => Control::Single,
-        "force" => Control::ForceTrigger,
-        "autoset" => Control::Autoset,
-        "clear_display" => Control::ClearDisplay,
-        "reset_setup" => Control::DefaultSetup,
-        _ => return None,
-    };
-    if words.next().is_some() {
-        return None;
-    }
-    control.validate().ok()?;
-    Some(control)
 }
 
 fn header(f: &Frame, epoch: Instant, extended: bool) -> io::Result<[u8; HEADER_SIZE]> {
@@ -394,7 +354,7 @@ pub(crate) fn write_channels(out: &mut impl Write, frames: &[Option<Arc<Frame>>;
 struct Clients(Vec<thread::JoinHandle<()>>);
 
 impl Clients {
-    fn spawn<S: Send + 'static>(&mut self, hub: &Arc<Hub>, stream: S, serve: fn(S, &Hub, u64) -> io::Result<()>) {
+    fn spawn<S: Send + 'static>(&mut self, hub: &Arc<Hub>, stream: S, serve: fn(S, &Arc<Hub>, u64) -> io::Result<()>) {
         self.0.retain(|client| !client.is_finished());
         if self.0.len() == MAX_CLIENTS {
             return;
@@ -582,21 +542,15 @@ impl Subscriber {
     }
 
     fn write(&mut self, out: &mut impl Write, published: Published, epoch: Instant) -> io::Result<()> {
-        let Published {
-            changed, mut frames, active, ethernet_ip, channels, trigger, options, family, generator, path, logic, logic_generation,
-        } = published;
-        for slot in &mut frames {
-            if slot.as_ref().is_some_and(|f| f.received_at.elapsed() >= FRESHNESS) { *slot = None; }
-        }
-        let version = self.requests.version;
-        if version < 3 {
-            let frame = active.and_then(|ch| frames[ch.index()].as_ref());
-            return match frame {
-                Some(f) if changed => write_frame(out, f, epoch, version == 2),
-                None if version == 2 => write_gap(out, channels, trigger),
-                _ => Ok(()),
-            };
-        }
+        self.write_states(out, &published)?;
+        self.write_picture(out, &published, epoch)?;
+        self.write_logic(out, &published)
+    }
+
+    /// The settings that changed since they were last written, each once.
+    fn write_states(&mut self, out: &mut impl Write, published: &Published) -> io::Result<()> {
+        let &Published { options, family, generator, path, .. } = published;
+        if self.requests.version < 3 { return Ok(()); }
         if self.generator.0 && self.last_generator != Some(generator) {
             crate::generator::write(out, generator)?;
             self.last_generator = Some(generator);
@@ -613,15 +567,39 @@ impl Subscriber {
             crate::input_options::write(out, options)?;
             self.last_options = Some(options);
         }
+        Ok(())
+    }
+
+    /// The analog channels as they are now.
+    fn write_picture(&self, out: &mut impl Write, published: &Published, epoch: Instant) -> io::Result<()> {
+        let &Published { changed, ref frames, active, ethernet_ip, channels, trigger, .. } = published;
+        let mut frames = frames.clone();
+        for slot in &mut frames {
+            if slot.as_ref().is_some_and(|f| f.received_at.elapsed() >= FRESHNESS) { *slot = None; }
+        }
+        let version = self.requests.version;
+        if version < 3 {
+            let frame = active.and_then(|ch| frames[ch.index()].as_ref());
+            return match frame {
+                Some(f) if changed => write_frame(out, f, epoch, version == 2),
+                None if version == 2 => write_gap(out, channels, trigger),
+                _ => Ok(()),
+            };
+        }
         if changed || frames.iter().all(Option::is_none) {
             let format = match (self.phase.0, self.requests.wide_pages) {
                 (false, _) => ChannelFormat::Display, (true, false) => ChannelFormat::Phase, (true, true) => ChannelFormat::Analysis,
             };
             write_channels(out, &frames, active, channels, trigger, ethernet_ip, epoch, format)?;
         }
-        if self.digital.0 && self.seen_logic != logic_generation {
-            if let Some(logic) = logic { logic_stream::write(out, &logic)?; }
-            self.seen_logic = logic_generation;
+        Ok(())
+    }
+
+    /// The digital channels, once each time they are acquired.
+    fn write_logic(&mut self, out: &mut impl Write, published: &Published) -> io::Result<()> {
+        if self.requests.version >= 3 && self.digital.0 && self.seen_logic != published.logic_generation {
+            if let Some(logic) = &published.logic { logic_stream::write(out, logic)?; }
+            self.seen_logic = published.logic_generation;
         }
         Ok(())
     }
@@ -629,8 +607,10 @@ impl Subscriber {
 
 // POLLOUT makes Darwin report a hangup even for a subscriber which never sends
 // data. A half-closed write end still receives frames.
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(makepad_os, allow(dead_code))]
 fn peer_events(stream: &UnixStream) -> io::Result<i16> {
+    use std::os::fd::AsRawFd;
     #[repr(C)]
     struct PollFd {
         fd: i32,
@@ -650,8 +630,11 @@ fn peer_events(stream: &UnixStream) -> io::Result<i16> {
     Ok(p.revents)
 }
 
+#[cfg(target_arch = "wasm32")]
+fn peer_events(_stream: &UnixStream) -> io::Result<i16> { Err(crate::host::unsupported()) }
+
 #[cfg_attr(makepad_os, allow(dead_code))]
-fn serve(mut stream: UnixStream, hub: &Hub, seen: u64) -> io::Result<()> {
+fn serve(mut stream: UnixStream, hub: &Arc<Hub>, seen: u64) -> io::Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut negotiation = true;
     let mut token = Vec::with_capacity(4);
@@ -659,7 +642,7 @@ fn serve(mut stream: UnixStream, hub: &Hub, seen: u64) -> io::Result<()> {
     let mut subscriber = Subscriber::new(seen);
     loop {
         let latest = hub.latest.lock().unwrap();
-        let (latest, _) = hub.changed.wait_timeout_while(latest, Duration::from_secs(1), |s| subscriber.idle(s)).unwrap();
+        let (latest, _) = hub.changed.wait_timeout_while(latest, HEARTBEAT, |s| subscriber.idle(s)).unwrap();
         let published = subscriber.take(&latest);
         drop(latest);
         let events = match peer_events(&stream) {
@@ -688,29 +671,8 @@ fn serve(mut stream: UnixStream, hub: &Hub, seen: u64) -> io::Result<()> {
 /// carry typed `CTL` controls, so a separate thread reads them while records stream.
 #[cfg(any(makepad_os, test))]
 mod lan {
-    use super::*;
+    use super::{*, viewer::*};
     use std::net::{Shutdown, TcpStream};
-    use std::sync::atomic::AtomicBool;
-
-    /// Longest request line a LAN subscriber may send, without its newline.
-    pub(super) const MAX_REQUEST_LINE: usize = 256;
-
-    impl Hub {
-        /// Wakes every subscriber writer. Taking the lock orders this wake after a
-        /// waiter's predicate check, so it cannot be missed.
-        fn wake(&self) {
-            drop(self.latest.lock().unwrap());
-            self.changed.notify_all();
-        }
-
-        fn dispatch(&self, control: Control) {
-            let sink = self.control.lock().unwrap().clone();
-            let result = sink.map_or_else(|| Err("no instrument takes LAN controls".into()), |sink| sink(control));
-            if let Err(error) = result {
-                eprintln!("DSO TCP control {control:?}: {error}");
-            }
-        }
-    }
 
     /// Accepts LAN subscribers for the life of the process. Early in boot the network
     /// stack can refuse the bind, so it is retried until it succeeds.
@@ -743,87 +705,53 @@ mod lan {
         }
     }
 
-    struct Peer {
-        requests: Mutex<Requests>,
-        requested: AtomicBool,
-        closed: AtomicBool,
-    }
-
     /// Serves one LAN subscriber until either side closes. Request lines are read on a
     /// second thread, so a subscriber that never writes still receives records.
-    pub(super) fn serve_tcp_stream(mut stream: TcpStream, hub: &Hub, seen: u64) -> io::Result<()> {
+    pub(super) fn serve_tcp_stream(mut stream: TcpStream, hub: &Arc<Hub>, seen: u64) -> io::Result<()> {
         stream.set_nodelay(true)?;
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-        let input = stream.try_clone()?;
-        let peer = Peer { requests: Mutex::new(Requests::NONE), requested: AtomicBool::new(false), closed: AtomicBool::new(false) };
+        let socket = stream.try_clone()?;
+        let mut viewer = Viewer::new(hub, seen, Subscription(false, &ATTACHED));
+        let input = viewer.input();
         thread::scope(|scope| {
-            thread::Builder::new().name("dso-stream-tcp-rx".into()).spawn_scoped(scope, || peer.read(input, hub))?;
-            let result = peer.write(&mut stream, hub, seen);
+            thread::Builder::new().name("dso-stream-tcp-rx".into()).spawn_scoped(scope, || read(socket, input))?;
+            let result = loop {
+                match viewer.write_next(&mut stream, None) {
+                    Ok(true) => {}
+                    Ok(false) => break Ok(()),
+                    Err(error) => break Err(error),
+                }
+            };
             // Ends the reader's blocking read; the scope then joins it.
             let _ = stream.shutdown(Shutdown::Both);
             result
         })
     }
 
-    impl Peer {
-        fn read(&self, mut input: TcpStream, hub: &Hub) {
-            let mut line = Vec::with_capacity(MAX_REQUEST_LINE);
-            let mut overlong = false;
-            let mut bytes = [0u8; 1024];
-            loop {
-                let n = match input.read(&mut bytes) {
-                    Ok(0) => break,
-                    Ok(n) => n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                };
-                for &byte in &bytes[..n] {
-                    if byte != b'\n' {
-                        if line.len() < MAX_REQUEST_LINE { line.push(byte); } else { overlong = true; }
-                        continue;
-                    }
-                    if !std::mem::take(&mut overlong) {
-                        self.line(line.strip_suffix(b"\r").unwrap_or(&line), hub);
-                    }
-                    line.clear();
+    fn read(mut socket: TcpStream, viewer: ViewerInput) {
+        let mut line = Vec::with_capacity(MAX_REQUEST_LINE);
+        let mut overlong = false;
+        let mut bytes = [0u8; 1024];
+        loop {
+            let n = match socket.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            for &byte in &bytes[..n] {
+                if byte != b'\n' {
+                    if line.len() < MAX_REQUEST_LINE { line.push(byte); } else { overlong = true; }
+                    continue;
                 }
-            }
-            self.closed.store(true, Ordering::Release);
-            hub.wake();
-        }
-
-        /// Applies a stream request or submits a control. Other lines are ignored, and
-        /// negotiation continues after them.
-        fn line(&self, line: &[u8], hub: &Hub) {
-            if line.starts_with(b"CTL ") {
-                if let Some(control) = std::str::from_utf8(line).ok().and_then(decode_control_line) {
-                    hub.dispatch(control);
+                if !std::mem::take(&mut overlong) {
+                    viewer.0.line(line.strip_suffix(b"\r").unwrap_or(&line));
                 }
-            } else if self.requests.lock().unwrap().apply(line) {
-                self.requested.store(true, Ordering::Release);
-                hub.wake();
+                line.clear();
             }
         }
-
-        fn write(&self, out: &mut TcpStream, hub: &Hub, seen: u64) -> io::Result<()> {
-            let mut subscriber = Subscriber::new(seen);
-            loop {
-                let latest = hub.latest.lock().unwrap();
-                let (latest, _) = hub.changed.wait_timeout_while(latest, Duration::from_secs(1), |s| {
-                    subscriber.idle(s) && !self.requested.load(Ordering::Acquire) && !self.closed.load(Ordering::Acquire)
-                }).unwrap();
-                if self.closed.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                let published = subscriber.take(&latest);
-                drop(latest);
-                if self.requested.swap(false, Ordering::AcqRel) {
-                    subscriber.request(*self.requests.lock().unwrap());
-                }
-                subscriber.write(out, published, hub.epoch)?;
-            }
-        }
+        viewer.close();
     }
 }
 
@@ -874,7 +802,7 @@ mod logic_tests {
 
 #[cfg(test)]
 mod lan_tests {
-    use super::*;
+    use super::{*, viewer::*};
     use crate::capture::{Capture, TriggerSlope, TriggerSource, TriggerStatus, TriggerSweep};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::sync::mpsc;
@@ -895,6 +823,9 @@ mod lan_tests {
             received_at: Instant::now(), transfer_fps: 60.0, hardware_fps: 60.0, hardware_frames: sequence,
         })
     }
+
+    /// A process has one capture session, so the tests that open one take turns.
+    static SESSION: Mutex<()> = Mutex::new(());
 
     fn recording_sink(hub: &Hub) -> mpsc::Receiver<Control> {
         let (tx, rx) = mpsc::channel();
@@ -925,7 +856,7 @@ mod lan_tests {
         for control in carried {
             let line = encode_control_line(control).unwrap();
             let body = line.strip_suffix('\n').unwrap();
-            assert!(body.starts_with("CTL ") && body.len() <= lan::MAX_REQUEST_LINE && !body.contains('\n'), "{line:?}");
+            assert!(body.starts_with("CTL ") && body.len() <= MAX_REQUEST_LINE && !body.contains('\n'), "{line:?}");
             assert_eq!(decode_control_line(body), Some(control), "{line:?}");
         }
         assert_eq!(encode_control_line(Control::EdgeCriteria(Ch3, TriggerSlope::Falling, 0.125)).unwrap(),
@@ -954,7 +885,7 @@ mod lan_tests {
         client.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
         let mut lines = b"DSO2\nCTL mod.dso.reset_setup()\nCTL volts_div NaN\nNOPE\n".to_vec();
         // An overlong line is dropped whole, even when it ends like a valid control.
-        lines.extend([b'x'; lan::MAX_REQUEST_LINE]);
+        lines.extend([b'x'; MAX_REQUEST_LINE]);
         lines.extend(b"CTL single\nDSO3\r\nCTL time_div 1e-3\n");
         client.write_all(&lines).unwrap();
         assert_eq!(controls.recv_timeout(Duration::from_secs(2)).unwrap(), Control::SecondsPerDiv(1e-3));
@@ -975,8 +906,134 @@ mod lan_tests {
         ended(server);
     }
 
+    /// One publication of two inputs that share an acquisition.
+    fn publish_inputs(hub: &Hub, sequence: u64) {
+        hub.publish(Some(&Snapshot {
+            setup: Default::default(), ethernet_ip: Some(Ipv4Addr::new(192, 0, 2, 7)), trigger: Some(TRIGGER),
+            status: String::new(), frame: None, active_channel: Some(Channel::Ch1),
+            channel_enabled: Some([true, true, false, false]),
+            frames: [Some(frame(Channel::Ch1, vec![-0.5, 0.25, 0.75], 0.5, sequence)),
+                Some(frame(Channel::Ch2, vec![1.0, -1.0], 2.0, sequence)), None, None],
+        }));
+    }
+
+    /// Brings a record to the page as a browser's link does.
+    fn show(page: &Capture, record: Record) {
+        page.host_bytes(3, &record.states);
+        page.host_bytes(1, &record.picture);
+    }
+
+    #[test]
+    fn an_attached_viewer_feeds_the_host_page_link_and_carries_its_controls() {
+        const WAIT: Duration = Duration::from_secs(2);
+        let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        let hub = Arc::new(Hub::new());
+        let controls = recording_sink(&hub);
+        // Published before anyone attached, as by an instrument that has stopped.
+        publish_inputs(&hub, 1);
+        let mut viewer = attach_to(&hub).unwrap();
+        let input = viewer.input();
+        assert_eq!(viewer.next_record(Duration::from_millis(1)), None);
+
+        let page = Capture::start_host_page().unwrap();
+        assert!(page.can_control() && page.host_lines().is_none());
+        assert!(page.set(Control::Single).is_err(), "no link yet");
+        page.host_bytes(0, &[1]);
+        let lines = String::from_utf8(page.host_lines().unwrap()).unwrap();
+        assert!(lines.starts_with("DSO2\nDSO3\n") && lines.contains("DSO6\nDSO7\nDSO8\n"), "{lines:?}");
+        assert!(page.host_lines().is_none(), "requests are sent once");
+        thread::scope(|scope| { scope.spawn(|| input.line(&lines)); });
+
+        show(&page, viewer.next_record(WAIT).unwrap());
+        let snapshot = page.latest();
+        let (a, b) = (snapshot.frames[0].as_ref().unwrap(), snapshot.frames[1].as_ref().unwrap());
+        assert_eq!((a.samples.as_slice(), b.samples.as_slice()), (&[-0.5, 0.25, 0.75][..], &[1.0, -1.0][..]));
+        assert_eq!((a.sequence, b.volts_per_div, snapshot.status.as_str()), (1, 2.0, "Remote stream"));
+        assert_eq!(snapshot.ethernet_ip, Some(Ipv4Addr::new(192, 0, 2, 7)));
+
+        // Only the newest of several publications reaches a slow viewer.
+        for sequence in 2..=4 { publish_inputs(&hub, sequence); }
+        show(&page, viewer.next_record(WAIT).unwrap());
+        assert_eq!(page.latest().frames[0].as_ref().unwrap().sequence, 4);
+        assert_eq!(viewer.next_record(Duration::from_millis(1)), None);
+
+        let sent = [Control::VoltsPerDiv(0.5), Control::Running(false)];
+        for control in sent { page.set(control).unwrap(); }
+        assert!(page.set(Control::LogicEnabled(true)).unwrap_err().contains("not available"));
+        input.line(std::str::from_utf8(&page.host_lines().unwrap()).unwrap());
+        assert_eq!([controls.recv_timeout(WAIT).unwrap(), controls.recv_timeout(WAIT).unwrap()], sent);
+
+        // A damaged record is reported and the next complete one is shown.
+        page.host_bytes(1, b"DSO3");
+        assert!(page.latest().frame.is_none());
+        publish_inputs(&hub, 5);
+        show(&page, viewer.next_record(WAIT).unwrap());
+        assert!(page.latest().frame.is_some());
+
+        page.host_bytes(0, &[0]);
+        assert!(page.latest().frame.is_none() && page.latest().status.ends_with("reconnecting"));
+        assert!(page.set(Control::Single).is_err() && page.host_lines().is_none());
+        page.host_bytes(0, &[1]);
+        assert!(page.host_lines().unwrap().starts_with(b"DSO2\nDSO3\n"), "a new link asks again");
+
+        let others: Vec<_> = (1..MAX_CLIENTS).map(|_| attach_to(&hub).unwrap()).collect();
+        assert!(attach_to(&hub).is_none());
+        drop(others);
+        assert!(attach_to(&hub).is_some());
+        let closing = Instant::now();
+        thread::scope(|scope| {
+            scope.spawn(|| input.close());
+            assert_eq!(viewer.next_record(Duration::from_secs(9)), None);
+        });
+        assert!(viewer.input().is_closed() && closing.elapsed() < WAIT);
+        input.line("CTL single");
+        assert!(controls.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_browser_shows_live_records_over_http_and_controls_the_instrument() {
+        const WAIT: Duration = Duration::from_secs(5);
+        let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        let hub = Arc::new(Hub::new());
+        let controls = recording_sink(&hub);
+        let server = { let hub = hub.clone(); crate::web_remote::tests::serve_viewers(move || attach_to(&hub)) };
+        let mut socket = crate::web_remote::tests::Page::open(server.port());
+        let page = Capture::start_host_page().unwrap();
+        page.host_bytes(0, &[1]);
+        socket.lines(&page.host_lines().unwrap());
+        let shown = |socket: &mut crate::web_remote::tests::Page, sequence: u64| {
+            let deadline = Instant::now() + WAIT;
+            while page.latest().frames[0].as_ref().is_none_or(|f| f.sequence != sequence) {
+                assert!(Instant::now() < deadline, "{}", page.latest().status);
+                let (channel, bytes) = socket.message();
+                page.host_bytes(channel, &bytes);
+            }
+        };
+        for sequence in 1..=3 {
+            publish_inputs(&hub, sequence);
+            shown(&mut socket, sequence);
+        }
+        assert_eq!(page.latest().frames[1].as_ref().unwrap().samples, [1.0, -1.0]);
+        // A stopped instrument: the last picture comes once more, in case it was lost.
+        assert_eq!(socket.message().0, 1);
+
+        for control in [Control::VoltsPerDiv(0.5), Control::Running(false)] {
+            page.set(control).unwrap();
+            socket.lines(&page.host_lines().unwrap());
+            assert_eq!(controls.recv_timeout(WAIT).unwrap(), control);
+        }
+        // A browser that leaves makes room for another.
+        drop(socket);
+        let deadline = Instant::now() + WAIT;
+        while ATTACHED.load(Ordering::Acquire) != 0 {
+            assert!(Instant::now() < deadline, "the viewer outlived its browser");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn lan_viewer_receives_calibrated_inputs_and_sends_ordered_controls() {
+        let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
         let hub = Arc::new(Hub::new());
         let controls = recording_sink(&hub);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -991,13 +1048,7 @@ mod lan_tests {
         let mut sequence = 0;
         let snapshot = loop {
             sequence += 1;
-            hub.publish(Some(&Snapshot {
-                setup: Default::default(), ethernet_ip: Some(Ipv4Addr::new(192, 0, 2, 7)), trigger: Some(TRIGGER),
-                status: String::new(), frame: None, active_channel: Some(Channel::Ch1),
-                channel_enabled: Some([true, true, false, false]),
-                frames: [Some(frame(Channel::Ch1, vec![-0.5, 0.25, 0.75], 0.5, sequence)),
-                    Some(frame(Channel::Ch2, vec![1.0, -1.0], 2.0, sequence)), None, None],
-            }));
+            publish_inputs(&hub, sequence);
             let snapshot = capture.latest();
             if snapshot.frames[0].is_some() && snapshot.frames[1].is_some() { break snapshot; }
             assert!(Instant::now() < deadline, "no LAN frames: {}", snapshot.status);

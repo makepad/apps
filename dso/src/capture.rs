@@ -28,7 +28,8 @@ mod dho900_direct;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use crate::host::Instant;
+use std::time::Duration;
 
 pub(crate) const WARMUP_INTERVAL: Duration = Duration::from_millis(16);
 pub(crate) const WARMUP_STATUS: &str = "Initializing FPGA...";
@@ -802,7 +803,7 @@ impl InputSetup {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Snapshot {
     pub setup: InputSetup,
     pub ethernet_ip: Option<std::net::Ipv4Addr>,
@@ -843,11 +844,40 @@ struct Shared {
     session_started: Mutex<Option<Instant>>,
     logic: Arc<logic_capture::LogicBus>,
     spectra: [OnceLock<crate::spectrum::SpectrumWorker>; 4],
+    /// Where [`Capture::step_spectra`] continues.
+    next_spectrum: std::sync::atomic::AtomicUsize,
     mailbox: Mutex<Mailbox>,
     stopping: AtomicBool,
 }
 
 impl Shared {
+    fn new(status: String) -> Self {
+        Self {
+            deep_endpoint: Default::default(), deep_busy: Default::default(),
+            phase_mask: Default::default(), generator_wanted: Default::default(), trigger_path_wanted: Default::default(),
+            session_started: Mutex::new(None),
+            logic: Default::default(),
+            spectra: Default::default(),
+            next_spectrum: Default::default(),
+            stopping: AtomicBool::new(false),
+            mailbox: Mutex::new(Mailbox {
+                latest: Arc::new(Snapshot {
+                    setup: InputSetup::default(),
+                    ethernet_ip: None,
+                    trigger: None,
+                    status,
+                    frame: None,
+                    frames: Default::default(),
+                    active_channel: None,
+                    channel_enabled: None,
+                }),
+                online: false,
+                controls: VecDeque::new(),
+                viewer_control_error: None,
+            }),
+        }
+    }
+
     fn phase_wanted(&self) -> bool { self.phase_mask.load(Ordering::Relaxed) != 0 }
 
     fn publish(
@@ -903,6 +933,12 @@ impl Shared {
         crate::data_log::observe(&published, &self.session_started);
         drop(old);
     }
+
+    /// Changes the settings shown with the current waveform.
+    fn revise_setup(&self, revise: impl FnOnce(&mut InputSetup)) {
+        let mut mailbox = self.mailbox.lock().unwrap();
+        revise(&mut Arc::make_mut(&mut mailbox.latest).setup);
+    }
 }
 
 enum ScopeTarget {
@@ -934,6 +970,9 @@ enum Source {
     Viewer(remote_capture::Input, Option<PathBuf>),
     #[cfg(makepad_os)]
     DirectDho900,
+    /// The web page that hosts this viewer delivers a scope's stream.
+    #[cfg(any(target_arch = "wasm32", test))]
+    HostPage,
 }
 
 enum ControlTransport {
@@ -941,6 +980,9 @@ enum ControlTransport {
     ReadOnly,
     /// A viewer's controls, forwarded by a worker. The path is its Splash control socket.
     Remote(SyncSender<Control>, Option<PathBuf>),
+    /// The hosting page's link, which carries the records in and the controls out.
+    #[cfg(any(target_arch = "wasm32", test))]
+    HostPage(Mutex<remote_capture::HostLink>),
 }
 
 pub struct Capture {
@@ -1022,6 +1064,34 @@ impl Capture {
         Self::open(Source::Viewer(remote_capture::Input::Tcp(address, Default::default()), None))
     }
 
+    /// Views the stream that the hosting page passes to [`Self::host_bytes`]. It needs no
+    /// thread: the page's events and the display's frames drive it.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn start_host_page() -> io::Result<Self> {
+        Self::open(Source::HostPage)
+    }
+
+    /// Bytes from the hosting page. Channel 0 is its connection, one byte: 1 is up and
+    /// 0 is lost. Channel 1 is one publication of the scope's stream and may come twice.
+    /// Channel 3 is the records that come only when they change, each once and in order.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn host_bytes(&self, channel: u32, bytes: &[u8]) {
+        let ControlTransport::HostPage(link) = &self.control else { return };
+        let mut link = link.lock().unwrap();
+        match (channel, bytes) {
+            (0, [up]) => link.connected(*up != 0, &self.shared),
+            (1 | 3, records) => link.publication(records, &self.shared),
+            _ => {}
+        }
+    }
+
+    /// Stream request and control lines for the hosting page to send. Call once per frame.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn host_lines(&self) -> Option<Vec<u8>> {
+        let ControlTransport::HostPage(link) = &self.control else { return None };
+        link.lock().unwrap().lines(&self.shared)
+    }
+
     #[cfg(makepad_os)]
     pub fn start_dho900_direct() -> io::Result<Self> {
         Self::open(Source::DirectDho900)
@@ -1043,30 +1113,10 @@ impl Capture {
             // Seeded below with the 0 V trace before the first frame reads it.
             #[cfg(makepad_os)]
             Source::DirectDho900 => String::new(),
+            #[cfg(any(target_arch = "wasm32", test))]
+            Source::HostPage => format!("{} · connecting", remote_capture::HOST_PAGE),
         };
-        let shared = Arc::new(Shared {
-            deep_endpoint: Default::default(), deep_busy: Default::default(),
-            phase_mask: Default::default(), generator_wanted: Default::default(), trigger_path_wanted: Default::default(),
-            session_started: Mutex::new(None),
-            logic: Default::default(),
-            spectra: Default::default(),
-            stopping: AtomicBool::new(false),
-            mailbox: Mutex::new(Mailbox {
-                latest: Arc::new(Snapshot {
-                    setup: InputSetup::default(),
-                    ethernet_ip: None,
-                    trigger: None,
-                    status,
-                    frame: None,
-                    frames: Default::default(),
-                    active_channel: None,
-                    channel_enabled: None,
-                }),
-                online: false,
-                controls: VecDeque::new(),
-                viewer_control_error: None,
-            }),
-        });
+        let shared = Arc::new(Shared::new(status));
         let route = match &source {
             Source::Viewer(remote_capture::Input::Tcp(_, link), _) => Some(remote_capture::ControlRoute::Tcp(link.clone())),
             Source::Viewer(_, path) => path.clone().map(remote_capture::ControlRoute::Socket),
@@ -1087,28 +1137,34 @@ impl Capture {
                 ControlTransport::Remote(tx, socket)
             }
             None if matches!(source, Source::Viewer(..)) => ControlTransport::ReadOnly,
+            #[cfg(any(target_arch = "wasm32", test))]
+            None if matches!(source, Source::HostPage) => ControlTransport::HostPage(Default::default()),
             None => ControlTransport::Scope,
         };
         let can_control = !matches!(control, ControlTransport::ReadOnly);
         let state = Arc::clone(&shared);
         let reader_owner = owner.clone();
-        let acquire: Box<dyn FnOnce() + Send> = match source {
-            Source::Scope(endpoint) => Box::new(move || run(endpoint, state)),
-            Source::Viewer(input, _) => Box::new(move || remote_capture::run(input, can_control, state)),
+        let acquire: Option<Box<dyn FnOnce() + Send>> = match source {
+            Source::Scope(endpoint) => Some(Box::new(move || run(endpoint, state))),
+            Source::Viewer(input, _) => Some(Box::new(move || remote_capture::run(input, can_control, state))),
+            #[cfg(any(target_arch = "wasm32", test))]
+            Source::HostPage => None,
             // The first frame draws the 0 V trace while the FPGA still attaches.
             #[cfg(makepad_os)]
             Source::DirectDho900 => {
                 let direct = dho900_direct::DirectState::starting(&state, Instant::now());
-                Box::new(move || dho900_direct::run(direct, state))
+                Some(Box::new(move || dho900_direct::run(direct, state)))
             }
         };
-        let worker = thread::Builder::new()
-            .name("dso-acquisition".into())
-            .spawn(move || {
-                let _owner = reader_owner;
-                acquire()
-            })?;
-        let worker = worker.thread().clone();
+        let worker = match acquire {
+            Some(acquire) => thread::Builder::new()
+                .name("dso-acquisition".into())
+                .spawn(move || {
+                    let _owner = reader_owner;
+                    acquire()
+                })?.thread().clone(),
+            None => thread::current(),
+        };
         let fixture_authority: Arc<crate::fixture_drive::Authority> = Default::default();
         let control_sink = matches!(control, ControlTransport::Scope).then(|| {
             let (shared, worker, fixture) = (shared.clone(), worker.clone(), fixture_authority.clone());
@@ -1166,6 +1222,8 @@ impl Capture {
         match &self.control {
             ControlTransport::ReadOnly=>None,
             ControlTransport::Remote(_,path)=>path.clone().map(Route::Socket),
+            #[cfg(any(target_arch = "wasm32", test))]
+            ControlTransport::HostPage(_)=>None,
             ControlTransport::Scope=>{
                 let (addr,serial)=self.shared.deep_endpoint.lock().unwrap().clone()?;
                 if serial.is_empty() || serial=="0"{return None;}
@@ -1193,7 +1251,21 @@ impl Capture {
                     "The remote control worker has stopped.".into()
                 }
             }),
+            #[cfg(any(target_arch = "wasm32", test))]
+            ControlTransport::HostPage(link) => link.lock().unwrap().send(control),
             ControlTransport::Scope => queue(&self.shared, &self.worker, control),
+        }
+    }
+
+    /// Runs one waiting spectrum here when no thread does, a channel at a time so that a
+    /// frame never pays for all of them.
+    pub fn step_spectra(&self) {
+        let start = self.shared.next_spectrum.load(Ordering::Relaxed);
+        for i in (0..4).map(|i| (start + i) % 4) {
+            if self.shared.spectra[i].get().is_some_and(|worker| worker.step()) {
+                self.shared.next_spectrum.store((i + 1) % 4, Ordering::Relaxed);
+                return;
+            }
         }
     }
 }

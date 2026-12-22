@@ -1,5 +1,5 @@
 use crate::{fra::Point, *};
-use makepad_widgets::makepad_platform::thread::{Class, TaskHandle, TaskPool};
+use makepad_widgets::makepad_platform::thread::{Class, FrameJob, TaskPool};
 use std::{
     fs,
     io::{self, Write},
@@ -22,7 +22,7 @@ pub struct Inspector {
     pub open: bool,
     pub inputs: [Channel; 2],
     series: [Curve; 16],
-    task: Option<(usize, TaskHandle<Result<Work, String>>)>,
+    task: Option<(usize, FrameJob<Result<Work, String>>)>,
 }
 impl Default for Inspector {
     fn default() -> Self {
@@ -104,7 +104,7 @@ impl Inspector {
         }
         self.task = Some((
             slot(self.inputs),
-            pool.submit(Class::Background, move || {
+            pool.submit_frame_job(Class::Background, move || {
                 crate::fra::measure(&a, &b)
                     .map(|p| Work::Measured(p, session))
                     .map_err(str::to_owned)
@@ -124,7 +124,7 @@ impl Inspector {
         }
         self.task = Some((
             slot(self.inputs),
-            pool.submit(Class::Background, move || {
+            pool.submit_frame_job(Class::Background, move || {
                 save(&points).map(Work::Saved).map_err(|e| e.to_string())
             })
             .map_err(|e| e.to_string())?,
@@ -164,7 +164,7 @@ impl Inspector {
     }
 }
 fn save(points: &[Point]) -> io::Result<PathBuf> {
-    let dir = crate::capture_directory("Documents");
+    let dir = crate::capture_directory("Documents")?;
     fs::create_dir_all(&dir)?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

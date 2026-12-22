@@ -28,14 +28,20 @@ mod log_window {
         mod.widgets.DsoLogWindow = Root{}
     }
 }
+mod host;
 mod capture;
 mod connection;
+#[cfg(not(target_arch = "wasm32"))]
 mod control;
 #[allow(dead_code)]
 mod endpoint;
+#[cfg(not(target_arch = "wasm32"))]
 mod ai_service;
+#[cfg(not(target_arch = "wasm32"))]
 use ai_service::InstrumentAi;
+#[cfg(not(target_arch = "wasm32"))]
 mod api_pair;
+#[cfg(not(target_arch = "wasm32"))]
 mod lan_api;
 mod display_lease;
 mod meter_history;
@@ -104,11 +110,14 @@ mod spectrum;
 mod splash_api;
 mod stream;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod web_remote;
 use capture::{
     Capture, Channel, Control, Coupling, Frame, Snapshot, TriggerSettings, TriggerSlope,
     TriggerSource, TriggerStatus, TriggerSweep,
 };
-use std::{sync::Arc, time::{Duration, Instant}};
+use host::Instant;
+use std::{sync::Arc, time::Duration};
 
 app_main!(App);
 
@@ -327,6 +336,7 @@ pub struct App {
     #[live] ui: WidgetRef,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     #[rust] logger: log_window::DesktopLog,
+    #[cfg(not(target_arch = "wasm32"))]
     #[rust] ai: InstrumentAi,
     #[rust] panel: WidgetRef,
     #[rust] next: NextFrame,
@@ -599,13 +609,17 @@ fn quantity(value: f64, precision: usize, unit: &str, scales: &[(f64, &str)]) ->
     format!("{scaled:.decimals$} {prefix}{unit}")
 }
 
-fn capture_directory(folder:&str)->std::path::PathBuf {
-    if cfg!(target_os="linux") && std::env::var_os("MAKEPAD_DSO_PANEL").is_some() {
+/// Where captures and exports are written. A browser has no such place.
+fn capture_directory(folder:&str)->std::io::Result<std::path::PathBuf> {
+    if cfg!(target_arch="wasm32") {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "Saving files is not available in the browser"));
+    }
+    Ok(if cfg!(target_os="linux") && std::env::var_os("MAKEPAD_DSO_PANEL").is_some() {
         std::env::temp_dir().join("makepad-dso-captures")
     } else {
         std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir)
             .join(folder).join("Makepad DSO")
-    }
+    })
 }
 
 fn volts(value: f64, digits: usize) -> String {
@@ -663,12 +677,18 @@ impl AppMain for App {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
-        if matches!(event, Event::Startup) { self.start(cx); self.safe_mode.start(cx, &self.ui); self.ai.open(cx); }
+        if matches!(event, Event::Startup) { self.start(cx); self.safe_mode.start(cx, &self.ui); }
         self.safe_mode.handle_event(cx, &self.ui, event);
-        self.ai.handle_event(cx, event);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if matches!(event, Event::Startup) { self.ai.open(cx); }
+            self.ai.handle_event(cx, event);
+        }
         #[cfg(target_os = "macos")]
         if self.logger.local_input(cx, &self.ui, event) { return; }
         if cx.has_global::<Instrument>() {
+            #[cfg(target_arch = "wasm32")]
+            self.serve_host_page(cx, event);
             // A pinch releases widget captures while the fingers are still down.
             match event {
                 Event::TouchUpdate(e) => {
@@ -683,6 +703,7 @@ impl AppMain for App {
             self.sync_display_lease(cx);
             if self.display_service_timer.is_event(event).is_some() {
                 self.service_held_display(cx);
+                #[cfg(not(target_arch = "wasm32"))]
                 control::handle_event(cx);
                 return;
             }
@@ -801,6 +822,7 @@ impl AppMain for App {
         }
         self.ui.handle_event(cx, event, &mut Scope::empty());
         if let Event::Draw(draw) = event { self.finish_boot_prewarm(cx, draw); }
+        #[cfg(not(target_arch = "wasm32"))]
         control::handle_event(cx);
     }
 }

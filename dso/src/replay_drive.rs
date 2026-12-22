@@ -348,7 +348,7 @@ pub enum Stage {
 }
 struct Client {
     stage: Stage,
-    message: Arc<str>,
+    message: String,
     stop: bool,
     arm: bool,
     tick: Instant,
@@ -433,10 +433,7 @@ impl ReplayDrive {
             c.lock().unwrap().tick = Instant::now();
         }
     }
-    pub fn stage(&self) -> Stage {
-        self.client.as_ref().map_or(Stage::Idle, |c| c.lock().unwrap().stage)
-    }
-    pub fn status(&self) -> (Stage, Arc<str>) {
+    pub fn status(&self) -> (Stage, String) {
         self.client
             .as_ref()
             .map(|c| {
@@ -522,10 +519,10 @@ fn run_client(
                 let mut c = client.lock().unwrap();
                 if done {
                     if let Some(e) = transport_error {
-                        c.message = format!("{e} · {msg}").into();
+                        c.message = format!("{e} · {msg}");
                         c.stage = Stage::Error;
                     } else {
-                        c.message = msg.into();
+                        c.message = msg;
                         c.stage = stage;
                     }
                     c.done = true;
@@ -533,26 +530,26 @@ fn run_client(
                 }
                 if stage == Stage::Stopping || (!c.stop && !c.arm && lost_since.is_none()) {
                     c.stage = stage;
-                    c.message = msg.into();
+                    c.message = msg;
                 }
             }
             Err(e) => {
                 let mut c = client.lock().unwrap();
                 if matches!(&route, Route::Local(..)) && matches!(action, Action::Load(_)) {
                     c.stage = Stage::Error;
-                    c.message = e.into();
+                    c.message = e;
                     c.done = true;
                     return;
                 }
                 if lost_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(9) {
                     c.stage = Stage::Error;
-                    c.message = format!("Replay status unconfirmed · check AFG at scope · {e}").into();
+                    c.message = format!("Replay status unconfirmed · check AFG at scope · {e}");
                     c.done = true;
                     return;
                 }
                 let cause = transport_error.get_or_insert(e);
                 c.stage = Stage::Stopping;
-                c.message = format!("Verifying replay stop · {cause}").into();
+                c.message = format!("Verifying replay stop · {cause}");
                 stopping = false;
             }
         }
@@ -808,7 +805,7 @@ mod tests {
         });
         let shared = Arc::new(Mutex::new(Client {
             stage: Stage::Loading,
-            message: "".into(),
+            message: String::new(),
             stop: false,
             arm: false,
             tick: Instant::now(),

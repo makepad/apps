@@ -61,28 +61,54 @@ impl App {
         }
     }
 
-    pub(super) fn browser_state(&self, cx: &mut Cx, host_ip: Option<Ipv4Addr>) -> BrowserState {
+    pub(super) fn show_browser(&self, cx: &mut Cx, host_ip: Option<Ipv4Addr>) {
         let address = remote().address(own_address(host_ip));
         let s = cx.get_global::<Instrument>();
         s.network.browser.address = address;
         // Only the DSO that reads the instrument has its stream to pass on.
-        let shown = !s.viewer;
+        let viewer = s.viewer;
         let Shown { address, named, link, state, active } = s.network.browser.clone();
-        let (url, other) = match (named, address) {
+        let (main, other) = match (named, address) {
             (Some(named), Some(address)) => (Some(named), format!("or {address}")),
             (None, Some(address)) => (Some(address), "by this instrument's address".into()),
             (named, None) => (named, String::new()),
         };
-        if let Some(mut code) = self.panel.widget(cx, ids!(web_link_qr)).borrow_mut::<DsoQrView>() { code.set_text(cx, link.as_deref().unwrap_or("")); }
-        BrowserState { shown, url: url.map(Into::into), other: other.into(), link: link.is_some(), state: state.into(), active }
+        for (id, text) in [
+            (ids!(web_url), main.as_deref().unwrap_or("Not served on this network")),
+            (ids!(web_url_other), &other),
+            (ids!(web_link_state), &state),
+            (ids!(web_link_new), if active { "New Link" } else { "Show Link" }),
+        ] {
+            self.panel.widget(cx, id).set_text(cx, text);
+        }
+        for (id, text) in [(ids!(web_url_qr), &main), (ids!(web_link_qr), &link)] {
+            if let Some(mut qr) = self.panel.widget(cx, id).borrow_mut::<DsoQrView>() { qr.set_text(cx, text.as_deref()); }
+        }
+        for (id, visible) in [
+            (ids!(web_section), !viewer),
+            (ids!(web_url_card), main.is_some()),
+            (ids!(web_url_note), main.is_some()),
+            (ids!(web_link_card), link.is_some()),
+            (ids!(web_link_end), active),
+        ] {
+            self.panel.widget(cx, id).set_visible(cx, visible);
+        }
     }
 
     /// On the instrument a link needs a tap on its own screen: it hands out control.
-    pub(super) fn browser_command(&self, cx: &mut Cx, cmd: &NetworkCmd) {
-        if *cmd == NetworkCmd::EndLink { return remote().end_link(); }
-        if cx.get_global::<Instrument>().network.local && !self.accepts_network_tap(cx, cmd) { return; }
-        let p = &mut cx.get_global::<Instrument>().network;
-        p.notice.clear();
-        if let Err(error) = remote().new_link(own_address(None)) { p.notice = format!("Browser link: {error}"); }
+    pub(super) fn handle_browser(&self, cx: &mut Cx, actions: &Actions) -> bool {
+        let clicked = |cx: &mut Cx, id: &[LiveId]| self.panel.button(cx, id).clicked(actions);
+        if clicked(cx, ids!(web_link_end)) {
+            remote().end_link();
+        } else if clicked(cx, ids!(web_link_new)) {
+            if cx.get_global::<Instrument>().network.local && !self.accepts_network_tap(cx, ids!(web_link_new)) { return true; }
+            let p = &mut cx.get_global::<Instrument>().network;
+            p.notice.clear();
+            if let Err(error) = remote().new_link(own_address(None)) { p.notice = format!("Browser link: {error}"); }
+        } else {
+            return false;
+        }
+        cx.get_global::<Instrument>().dirty = true;
+        true
     }
 }

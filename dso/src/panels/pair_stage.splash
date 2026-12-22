@@ -2,10 +2,6 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
-use mod.dso.send.*
-
-let up = mod.dso.state.panel
-let now = mod.dso.state.pairing
 
 // AI and laptop pairing. The 6-digit code has a box of its own: the device
 // name above it is chosen by whoever asks and must never read as the code.
@@ -18,7 +14,7 @@ let PairCodeBox = RoundedView{width: Fill height: Fit flow: Down spacing: 2 alig
     draw_bg +: {color: #x000000d0 border_radius: 10.0 border_size: 1.5 border_color: #xffffff80}
 }
 let PairCountdown = SolidView{width: Fill height: 4 show_bg: true
-    draw_bg +: {left: instance(1.0) pixel: fn(){
+    draw_bg +: {left: uniform(1.0) pixel: fn(){
         let lit = 1.0 - step(self.left, self.pos.x)
         return mix(vec4(0.16, 0.19, 0.20, 1.0), vec4(0.62, 0.93, 0.76, 1.0), lit)
     }}
@@ -31,40 +27,32 @@ let PairAllow = PairAnswer{
     }}
 }
 
-mod.dso.panels.pair_stage = View{visible: false bind +: {visible: || up.staged} width: Fill height: Fill flow: Down align: Center padding: 12
-    pair_request := PairCard{width: Fill{max: 560} visible: false bind +: {visible: || now.request}
+mod.dso.panels.pair_stage = View{visible: false width: Fill height: Fill flow: Down align: Center padding: 12
+    pair_request := PairCard{width: Fill{max: 560} visible: false
         SectionTitle{text: "Incoming pairing request"}
-        pair_from := Caption{width: Fill padding: 0 draw_text.wrap: Words bind +: {text: || now.from}}
+        pair_from := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
         PairCodeBox{
             Caption{padding: 0 text: "Verification Code"}
-            pair_code := Value{padding: 0 bind +: {text: || now.code} draw_text.text_style.font_size: 40}
+            pair_code := Value{padding: 0 text: "000 000" draw_text.text_style.font_size: 40}
         }
-        pair_countdown := PairCountdown{bind +: {draw_bg: {left: || now.left}}}
-        pair_expires := Caption{width: Fill padding: 0 bind +: {text: || now.expires}}
+        pair_countdown := PairCountdown{}
+        pair_expires := Caption{width: Fill padding: 0 text: ""}
         View{width: Fill height: 52 flow: Right spacing: 12 align: Align{y: 0.5}
-            pair_deny := PairAnswer{text: "Deny" on_click: || network(NetworkCmd.Deny)}
-            pair_allow := PairAllow{text: "Allow" on_click: || network(NetworkCmd.Allow) bind +: {disabled: || !now.armed}}
+            pair_deny := PairAnswer{text: "Deny"}
+            pair_allow := PairAllow{text: "Allow"}
         }
     }
-    pair_qr := PairCard{width: Fill{max: 560} visible: false bind +: {visible: || now.qr != nil && !now.request}
+    pair_qr := PairCard{width: Fill{max: 560} visible: false
         pair_columns := View{width: Fill height: Fit flow: Right spacing: 14 align: Align{y: 0.5}
-            pair_qr_card := RoundedView{bind +: {visible: || now.qr == "live"} width: Fit height: Fit padding: 6
+            pair_qr_card := RoundedView{width: Fit height: Fit padding: 6
                 draw_bg.color: #xffffff draw_bg.border_radius: 10.0
                 pair_qr_view := DsoQrView{width: 196 height: 196}
             }
             View{width: Fill height: Fit flow: Down spacing: 8
-                pair_qr_title := SectionTitle{bind +: {text: || match now.qr {
-                    "live" => "Scan to pair" "used" => "Code used" "locked" => "Code locked" "expired" => "Code expired" _ => ""
-                }}}
-                pair_qr_hint := Caption{width: Fill padding: 0 draw_text.wrap: Words bind +: {text: || match now.qr {
-                    "live" => "Give the scanned link to your laptop:\ndso-ai.py pair --qr \"<link>\""
-                    "used" => "Each code admits one device."
-                    "locked" => "Three wrong attempts. A new code needs your tap."
-                    "expired" => "Tap New Code to try again."
-                    _ => ""
-                }}}
-                pair_qr_expires := Caption{width: Fill padding: 0 bind +: {text: || now.qr_expires}}
-                Choices{pair_qr_new := Act("New Code", || network(NetworkCmd.NewCode)) pair_qr_hide := Act("Hide QR", || network(NetworkCmd.HideCode))}
+                pair_qr_title := SectionTitle{text: ""}
+                pair_qr_hint := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
+                pair_qr_expires := Caption{width: Fill padding: 0 text: ""}
+                Choices{pair_qr_new := Choice{text: "New Code"} pair_qr_hide := Choice{text: "Hide QR"}}
             }
         }
     }

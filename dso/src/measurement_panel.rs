@@ -1,10 +1,4 @@
-//! The Measurements and Statistics pages of the edited channel.
-use crate::{
-    capture::Channel,
-    gated_measurement::Metric,
-    panel_state::{reading, seconds_reading, Reading, Text},
-    *,
-};
+use crate::{capture::Channel, gated_measurement::Metric, *};
 
 impl Instrument {
     pub fn start_statistics(&mut self, ch: Channel) {
@@ -26,65 +20,16 @@ impl Instrument {
     }
 }
 
-/// `mod.dso.state.timing`: the Measurements page.
-#[derive(ScriptState)]
-pub struct TimingState {
-    frequency: Reading,
-    period: Reading,
-    duty: Reading,
-    /// Whether RAW samples were timed, the aperture and its complete cycles; or why there is no timing.
-    note: Text<Result<(bool, f64, u32), &'static str>>,
-    voltage: Text<(Option<f64>, Option<f64>)>,
-}
-
-/// `mod.dso.state.statistics`: a row for each measurement.
-#[derive(ScriptState)]
-pub struct StatisticsState {
-    rows: Vec<StatisticsRow>,
-    gate_start: u8,
-    gate_end: u8,
-    window: usize,
-    /// Whether RAW samples were measured, their first and last second, and their count.
-    aperture: Text<Option<(bool, f64, f64, usize)>>,
-    missing: Text<[Option<&'static str>; 8]>,
-}
-
-#[derive(ScriptState)]
-pub struct StatisticsRow {
-    name: &'static str,
-    unit: &'static str,
-    current: Cell,
-    min: Cell,
-    max: Cell,
-    mean: Cell,
-    sd: Cell,
-    count: usize,
-}
-
-/// A value and the scale of its row's unit.
-type Cell = Text<(Option<f64>, f64)>;
-
-/// `mod.dso.send.statistics`. A `bool` is a step up.
-#[derive(Script, ScriptHook, Clone, Debug, PartialEq)]
-pub enum StatisticsCmd {
-    #[pick] Copy,
-    Reset,
-    Window,
-    #[live(false)] GateStart(bool),
-    #[live(false)] GateEnd(bool),
-}
-
-/// The gate, in percent, and the window after `cmd`.
-fn gate_and_window(cmd: &StatisticsCmd, [lo, hi]: [u8; 2], window: usize) -> ([u8; 2], usize) {
-    let moved = |edge: u8, up: bool| i16::from(edge) + if up { 10 } else { -10 };
-    match *cmd {
-        StatisticsCmd::GateStart(up) => ([moved(lo, up).clamp(0, i16::from(hi) - 1) as u8, hi], window),
-        StatisticsCmd::GateEnd(up) => ([lo, moved(hi, up).clamp(i16::from(lo) + 1, 100) as u8], window),
-        StatisticsCmd::Window => ([lo, hi], match window { 1..=15 => 16, 16..=63 => 64, 64..=255 => 256, _ => 4 }),
-        StatisticsCmd::Copy | StatisticsCmd::Reset => ([lo, hi], window),
-    }
-}
-
+const TABLE_ROWS: [&[LiveId]; 8] = [
+    ids!(stats_vmean),
+    ids!(stats_vrms),
+    ids!(stats_vmin),
+    ids!(stats_vmax),
+    ids!(stats_vpp),
+    ids!(stats_freq),
+    ids!(stats_period),
+    ids!(stats_duty),
+];
 fn display_unit(metric: Metric, peak: f64) -> (f64, &'static str) {
     let units: &[(f64, &str)] = match metric {
         Metric::Frequency => &[
@@ -166,7 +111,11 @@ impl App {
         if state.focus || state.trigger_menu || state.confirm_default || state.touch_locked {
             return false;
         }
-        let ch = self.edited_channel(state);
+        let ch = if self.has_channel_tabs {
+            self.settings_channel.unwrap_or(Channel::Ch1)
+        } else {
+            state.selected_channel()
+        };
         let text = state.statistics[ch.index()].tsv(ch.number(), availability(state, ch));
         if let Event::TextCopy(e) = event {
             *e.response.borrow_mut() = Some(text);
@@ -175,84 +124,153 @@ impl App {
         }
         true
     }
-    pub(super) fn statistics_command(&mut self, cx: &mut Cx, cmd: &StatisticsCmd) {
-        let state = cx.get_global::<Instrument>();
-        let ch = self.edited_channel(state);
-        if *cmd == StatisticsCmd::Copy {
-            let text = state.statistics[ch.index()].tsv(ch.number(), availability(state, ch));
-            return cx.copy_to_clipboard(&text);
+    pub fn handle_statistics(&mut self, cx: &mut Cx, actions: &Actions, ch: Channel) {
+        let panel = self.panel.clone();
+        let clicked = |cx: &mut Cx, id: &[LiveId]| panel.button(cx, id).clicked(actions);
+        let open = clicked(cx, ids!(stats_open));
+        if open || clicked(cx, ids!(stats_back)) {
+            self.open_channel_page(cx, if open { ChannelPage::Statistics } else { ChannelPage::Measurements });
         }
+        if self.channel_page != ChannelPage::Statistics {
+            return;
+        }
+        if clicked(cx, ids!(stats_copy)) {
+            let state = cx.get_global::<Instrument>();
+            let text = state.statistics[ch.index()].tsv(ch.number(), availability(state, ch));
+            cx.copy_to_clipboard(&text);
+            return;
+        }
+        let window = clicked(cx, ids!(stats_window));
+        let reset = clicked(cx, ids!(stats_reset));
+        let start = (clicked(cx, ids!(stats_start_more)) as i16
+            - clicked(cx, ids!(stats_start_less)) as i16)
+            * 10;
+        let end = (clicked(cx, ids!(stats_end_more)) as i16
+            - clicked(cx, ids!(stats_end_less)) as i16)
+            * 10;
+        if !(window || reset || start != 0 || end != 0) {
+            return;
+        }
+        let state = cx.get_global::<Instrument>();
         let s = &mut state.statistics[ch.index()];
-        if *cmd == StatisticsCmd::Reset {
+        if reset {
             s.clear();
         } else {
-            let (gate, window) = gate_and_window(cmd, s.gate, s.window);
+            let [lo, hi] = s.gate.map(i16::from);
+            let gate = [
+                (lo + start).clamp(0, hi - 1) as u8,
+                (hi + end).clamp(lo + 1, 100) as u8,
+            ];
+            let window = if window {
+                match s.window {
+                    1..=15 => 16,
+                    16..=63 => 64,
+                    64..=255 => 256,
+                    _ => 4,
+                }
+            } else {
+                s.window
+            };
             s.configure(gate, s.metric, window);
         }
         state.refresh_statistics(ch);
     }
-
-    pub(super) fn timing_state(&self, s: &Instrument) -> TimingState {
-        let edit = self.edited_channel(s);
-        let frame = s.reading(edit);
-        let f = frame.as_deref();
-        let on = s.snapshot.as_ref().and_then(|s| s.channel_enabled).is_some_and(|on| on[edit.index()]);
-        let result = f.map(Frame::timing).unwrap_or(Err(if on { "Waiting for waveform" } else { "Input off" }));
-        let timing = result.ok();
-        TimingState {
-            frequency: reading!(timing.map(|r| r.frequency_hz), |hz| quantity(hz, 4, "Hz", &[(1e9, "G"), (1e6, "M"), (1e3, "k"), (1., ""), (0.001, "m")])),
-            period: seconds_reading(timing.map(|r| r.period_seconds)),
-            duty: reading!(timing.map(|r| r.positive_duty_percent), |duty| format!("{duty:.1} %")),
-            note: Text(result.map(|r| (r.source == "timed_raw", r.aperture_seconds, r.cycles)), |result| result.map_or_else(str::to_owned,
-                |(raw, aperture, cycles)| format!("{}  ·  {} aperture  ·  {cycles} complete cycles",
-                    if raw { "RAW samples" } else { "Display samples" }, seconds(aperture, 4)))),
-            voltage: Text((dc_reading(f).0, f.filter(|f| !f.clipped).map(|f| f.max_volts - f.min_volts)), |(dc, vpp)| {
-                let text = |v: Option<f64>| v.map_or_else(|| "—".into(), |v| volts(v, 4));
-                format!("DC  {}     ·     Peak to peak  {}", text(dc), text(vpp))
-            }),
-        }
-    }
-
-    pub(super) fn statistics_state(&self, state: &Instrument) -> StatisticsState {
-        let ch = self.edited_channel(state);
+    pub fn show_statistics(&self, cx: &mut Cx, ch: Channel, enabled: bool, fresh: bool) {
+        let state = cx.get_global::<Instrument>();
         let s = &state.statistics[ch.index()];
-        let unavailable = availability(state, ch).or_else(|| state.reading(ch).is_none().then_some("Waiting for waveform"));
-        let ready = unavailable.is_none();
-        StatisticsState {
-            rows: Metric::TABLE_ORDER.iter().map(|&metric| {
-                let row = s.row(metric);
-                let (current, summary) = (row.current.ok().filter(|_| ready), row.summary.filter(|_| ready));
-                let [min, max, mean, sd] = [summary.map(|x| x.min), summary.map(|x| x.max), summary.map(|x| x.mean), summary.map(|x| x.deviation)];
-                let peak = [current, min, max, mean, sd].into_iter().flatten().fold(0., |peak: f64, v| peak.max(v.abs()));
-                let (scale, unit) = display_unit(metric, peak);
-                let cell = |value| Text((value, scale), |(value, scale)| cell_text(value, scale));
-                StatisticsRow {
-                    name: metric.label(), unit,
-                    current: cell(current), min: cell(min), max: cell(max), mean: cell(mean), sd: cell(sd),
-                    count: if ready { row.count } else { 0 },
+        let confirmed_off = !enabled
+            && state
+                .snapshot
+                .as_ref()
+                .and_then(|v| v.channel_enabled)
+                .is_some_and(|mask| !mask[ch.index()]);
+        let unavailable = if confirmed_off {
+            Some("Input off")
+        } else if !fresh {
+            Some("Waiting for waveform")
+        } else {
+            None
+        };
+        let mut cells = Vec::with_capacity(TABLE_ROWS.len());
+        let mut missing = Vec::new();
+        for (metric, id) in Metric::TABLE_ORDER.into_iter().zip(TABLE_ROWS) {
+            let row = s.row(metric);
+            let summary = row.summary.filter(|_| unavailable.is_none());
+            let values = [
+                row.current.ok().filter(|_| unavailable.is_none()),
+                summary.map(|x| x.min),
+                summary.map(|x| x.max),
+                summary.map(|x| x.mean),
+                summary.map(|x| x.deviation),
+            ];
+            let peak = values
+                .iter()
+                .flatten()
+                .fold(0.0_f64, |max, v| max.max(v.abs()));
+            let (scale, unit) = display_unit(metric, peak);
+            let count = if unavailable.is_none() { row.count } else { 0 };
+            cells.push((
+                id,
+                metric.label(),
+                unit,
+                values.map(|v| cell_text(v, scale)),
+                count.to_string(),
+            ));
+            if let Some(reason) = unavailable.or(row.current.err()) {
+                if !missing.contains(&reason) {
+                    missing.push(reason);
                 }
-            }).collect(),
-            gate_start: s.gate[0],
-            gate_end: s.gate[1],
-            window: s.window,
-            aperture: Text(s.aperture.filter(|_| ready).map(|a| (a.source == "timed_raw", a.first, a.last, a.points)),
-                |aperture| aperture.map_or_else(String::new, |(raw, first, last, points)| format!("{}   ·   {} to {}   ·   {points} samples",
-                    if raw { "RAW page" } else { "Timed display" }, seconds(first, 3), seconds(last, 3)))),
-            missing: Text(Metric::TABLE_ORDER.map(|metric| unavailable.or(s.row(metric).current.err())), |reasons| {
-                let mut seen = Vec::new();
-                for reason in reasons.into_iter().flatten() { if !seen.contains(&reason) { seen.push(reason); } }
-                seen.join(" · ")
-            }),
+            }
+        }
+        let gate = format!("Gate   {}–{}%", s.gate[0], s.gate[1]);
+        let window = format!("Window   {} acquisitions", s.window);
+        let provenance = s
+            .aperture
+            .filter(|_| unavailable.is_none())
+            .map(|a| {
+                format!(
+                    "{}   ·   {} to {}   ·   {} samples",
+                    if a.source == "timed_raw" {
+                        "RAW page"
+                    } else {
+                        "Timed display"
+                    },
+                    seconds(a.first, 3),
+                    seconds(a.last, 3),
+                    a.points
+                )
+            })
+            .unwrap_or_default();
+        let missing = missing.join(" · ");
+        for (id, name, unit, values, count) in cells {
+            let r = self.panel.widget(cx, id);
+            for (cell, value) in [
+                (ids!(cell_name), name),
+                (ids!(cell_unit), unit),
+                (ids!(cell_current), values[0].as_str()),
+                (ids!(cell_min), &values[1]),
+                (ids!(cell_max), &values[2]),
+                (ids!(cell_mean), &values[3]),
+                (ids!(cell_sd), &values[4]),
+                (ids!(cell_count), count.as_str()),
+            ] {
+                r.widget(cx, cell).set_text(cx, value);
+            }
+        }
+        self.panel
+            .widget(cx, ids!(stats_aperture))
+            .set_visible(cx, !provenance.is_empty());
+        self.panel
+            .widget(cx, ids!(stats_missing))
+            .set_visible(cx, !missing.is_empty());
+        for (id, text) in [
+            (ids!(stats_title), format!("CH{} statistics", ch.number())),
+            (ids!(stats_gate), gate),
+            (ids!(stats_window), window),
+            (ids!(stats_aperture), provenance),
+            (ids!(stats_missing), missing),
+        ] {
+            self.panel.widget(cx, id).set_text(cx, &text);
         }
     }
-}
-
-#[test]
-fn gate_edges_never_cross_and_the_window_cycles() {
-    use StatisticsCmd as C;
-    for (cmd, gate, window, expected) in [
-        (C::GateStart(true), [0, 100], 16, ([10, 100], 16)), (C::GateStart(false), [0, 100], 16, ([0, 100], 16)),
-        (C::GateStart(true), [90, 95], 16, ([94, 95], 16)), (C::GateEnd(false), [90, 95], 16, ([90, 91], 16)),
-        (C::GateEnd(true), [0, 95], 16, ([0, 100], 16)), (C::Window, [0, 100], 256, ([0, 100], 4)), (C::Window, [0, 100], 4, ([0, 100], 16)),
-    ] { assert_eq!(gate_and_window(&cmd, gate, window), expected, "{cmd:?} from {gate:?}"); }
 }

@@ -18,38 +18,6 @@ script_mod! {
     mod.widgets.UsbGadgetSurface = set_type_default() do #(UsbGadgetSurface::register_widget(vm)){
         draw_text +: {text_style: theme.font_code{font_size: 11}}
     }
-    mod.widgets.UsbGadgetHold = set_type_default() do #(UsbGadgetHold::register_widget(vm)){width: Fill height: Fit}
-}
-/// Holds a key of the keyboard, by its HID usage, or a button of the mouse, by its bit, for as
-/// long as the button inside is held.
-#[derive(Script, ScriptHook, Widget)]
-pub struct UsbGadgetHold {
-    #[deref]
-    view: View,
-    #[live]
-    key: u32,
-    #[live]
-    button: u32,
-}
-impl Widget for UsbGadgetHold {
-    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        let actions = cx.capture_actions(|cx| self.view.handle_event(cx, event, scope));
-        for action in actions.iter().filter_map(|action| action.as_widget_action()) {
-            let down = match action.cast() {
-                ButtonAction::Pressed(_) => true,
-                ButtonAction::Clicked(_) | ButtonAction::Released(_) => false,
-                _ => continue,
-            };
-            let Some(p) = Panel::from_cx(cx) else { continue };
-            if self.key != 0 { p.hold_key(self.key as u8, down); }
-            if self.button != 0 { p.hold_button(self.button as u8, down); }
-            cx.get_global::<Instrument>().dirty = true;
-        }
-        cx.extend_actions(actions);
-    }
-    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        self.view.draw_walk(cx, scope, walk)
-    }
 }
 #[derive(Script, ScriptHook)]
 #[repr(C)]

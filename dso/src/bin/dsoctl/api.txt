@@ -36,15 +36,10 @@ instrument's serial number and reads its public network configuration.
 
 Install a panel and choose its display
 
-layout takes a registered widget tree. Bind a label to a live value with
-bind +: {text: || mod.dso.state.readout.ch1_dc}. ch1_dc_note is the reason for
-an unavailable CH1 reading, run the acquisition state. Other values are dc,
-dc_note, min, max, peak_to_peak, rms, time_div and delay of the active input.
-A control sends commands as the stock pages do, on_click: ||
-mod.dso.send.component(mod.dso.send.ComponentCmd.Open), and that page's state
-is mod.dso.state.component. plot receives live redraws. panel(code, delta) is
-the replaceable physical-key callback.
-A CH key selects a visible input or enables a hidden one. Pressing
+layout takes a registered widget tree. Native label IDs ch1_dc_digits and
+ch1_dc_note display CH1 DC voltage and the reason for an unavailable reading.
+plot receives live redraws. panel(code, delta) is the replaceable physical-key
+callback. A CH key selects a visible input or enables a hidden one. Pressing
 the focused CH key turns that input off. A pane tap selects its channel for
 the vertical knobs. toggle_channel(channel) always toggles visibility.
 themes() lists available names. theme() reads the current theme.

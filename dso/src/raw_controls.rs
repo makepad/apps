@@ -1,125 +1,6 @@
-use super::{panel_state::Text, *};
-use crate::{histogram::{self, Histogram}, raw_record::{Inspector, Tool}, raw_test::{Rule, Zone}};
-use makepad_widgets::makepad_script::*;
-
-/// `mod.dso.state.raw`: the frozen record and what is done with it.
-#[derive(ScriptState)]
-pub struct RawState {
-    open: bool,
-    title: Text<Option<(u8, Option<(bool, u64)>)>>,
-    /// Says what the tool found, or what went wrong.
-    line: Arc<str>,
-    /// "zoom", "test", "reference", "histogram" or "search".
-    tool: &'static str,
-    recorded: bool,
-    /// The whole acquisition memory can be read.
-    direct: bool,
-    loading: bool,
-    ruled: bool,
-    running: bool,
-    failures: Text<(Option<usize>, usize)>,
-    failed: bool,
-    x_tolerance: Option<usize>,
-    y_tolerance: Option<Text<f64>>,
-    slot: usize,
-    stored: bool,
-    overlay: bool,
-    editing: bool,
-    difference: bool,
-    gain: f64,
-    color: &'static str,
-    label: Arc<str>,
-    axis: &'static str,
-    size: Text<f64>,
-    counting: bool,
-    gated: bool,
-    fitted: bool,
-    /// The histogram's numbers take the place of its gate.
-    details: bool,
-    extrema: Arc<str>,
-    mean: Arc<str>,
-    bins: Arc<str>,
-}
-
-/// `mod.dso.send.raw`.
-#[derive(Script, ScriptHook, Clone, Debug, PartialEq)]
-pub enum RawCmd {
-    #[pick] Open,
-    Close,
-    Full,
-    Latest,
-    // Magnifies the record by a factor; 0 shows all of it.
-    #[live(2.0)] Zoom(f64),
-    // A name of `RawState::tool`.
-    #[live(Default::default())] Tool(String),
-    Mask,
-    Zone,
-    Test,
-    ToleranceX,
-    ToleranceY,
-    Failure,
-    ResetCounts,
-    Slot,
-    Store,
-    Recall,
-    Overlay,
-    ClearReference,
-    EditReference,
-    Difference,
-    Gain,
-    #[live(false)] Shift(bool),
-    Restore,
-    Color,
-    #[live(Default::default())] TypeLabel(String),
-    SetLabel,
-    Axis,
-    DrawGate,
-    GateToView,
-    GateToSignal,
-    FitGate,
-    Count,
-    ZeroCounts,
-    Size,
-    Details,
-}
-
-const TOOLS: [(Tool, &str); 5] = [(Tool::Zoom, "zoom"), (Tool::Test, "test"), (Tool::Reference, "reference"), (Tool::Histogram, "histogram"), (Tool::Search, "search")];
-
-fn test_line(raw: &Inspector) -> String {
-    if raw.drawing_zone { return "Drag diagonally across the waveform to set an exclusion zone".into(); }
-    let test = &raw.test;
-    let rule = match test.rule { Some(Rule::Mask {..}) => "Mask", Some(Rule::Exclude {..}) => "Exclusion zone", None => "No rule" };
-    format!("{rule}   ·   {} tested   {} passed   {} failed   {} skipped", test.passed + test.failed, test.passed, test.failed, test.skipped)
-}
-
-fn histogram_line(h: &Histogram) -> String {
-    if h.drawing { return "Drag diagonally to gate sample times and voltages".into(); }
-    let unit = if h.result.records == 1 { "record" } else { "records" };
-    let width = h.width().map_or_else(|| "—".into(), |w| h.axis.format(w));
-    format!("{} hits   ·   {} {unit}   ·   peak bin {}   ·   width {width}", h.result.hits, h.result.records, h.result.peak())
-}
-
-fn histogram_details(h: &Histogram) -> [String; 3] {
-    let d = &h.result;
-    if d.hits == 0 { return ["No hits".into(), String::new(), String::new()]; }
-    let text = |v: f64| h.axis.format(v);
-    let median = d.exact_median.unwrap_or_else(|| h.center(d.median_index()).unwrap());
-    [format!("Min {}    Max {}    Span {}", text(d.min), text(d.max), text(d.max - d.min)),
-        format!("Mean {}    σ {}", text(d.mean), text(d.deviation())),
-        format!("{} {}    Mode bin {}", if d.exact_median.is_some() { "Median" } else { "Median bin" }, text(median), text(h.center(d.mode_index() as f64).unwrap()))]
-}
-
-/// The mask after one tolerance has taken its next value, the smallest after the largest.
-fn next_tolerance(rule: &Rule, across: bool) -> Option<Rule> {
-    let Rule::Mask { base, x, y, .. } = rule else { return None };
-    let (mut samples, mut level) = (*x, *y);
-    if across {
-        samples = [1, 2, 4, 8, 16, 32].into_iter().find(|v| *v > samples).unwrap_or(0);
-    } else {
-        level = [0.125, 0.25, 0.5, 1., 2.].map(|v| v * base.scale).into_iter().find(|v| *v > level).unwrap_or(0.125 * base.scale);
-    }
-    Rule::mask(base.clone(), samples, level)
-}
+use super::*;
+use crate::raw_record::Tool;
+use crate::raw_test::{Rule, Zone};
 
 /// Both targets retain the initial mapping until release. A cancelled gesture
 /// restores the starting window, including an overview jump on contact.
@@ -150,167 +31,270 @@ impl App {
         if let Some(pan)=self.raw_drag.take() { pan.apply(cx.get_global::<Instrument>(),pan.start_x,true); }
         self.zone_contact=None;
     }
-    fn raw_line(&self, s: &Instrument) -> String {
-        let raw = &s.raw;
-        if raw.tool == Tool::Search && raw.search.editing {
-            if let Err(reason) = s.require_edge_family() { return reason.to_string(); }
+    pub(super) fn sync_raw_controls(&mut self, cx: &mut Cx) {
+        let s = cx.get_global::<Instrument>();
+        let source = s.raw.source;
+        if source.is_none() {
+            self.panel.widget(cx,ids!(raw_workspace)).set_visible(cx,false);
+            return;
         }
-        if let Some(message) = &raw.message { return message.clone(); }
+        let (title, axis) = match (source, &s.raw.record) {
+            (Some(ch), Some(r)) => {
+                let w = s.raw.window;
+                (format!("CH{}   {} #{}", ch.number(),if r.deep {"Full RAW"} else {"RAW page"},r.id),
+                 format!("{} … {}   ·   {} / {} samples",
+                    seconds(r.time(w.first), 5), seconds(r.time(w.last), 5), w.span()+1, r.data.samples.len()))
+            }
+            (Some(ch), None) => (format!("CH{}   RAW unavailable", ch.number()), "Freeze latest after a RAW page arrives".into()),
+            (None, _) => (String::new(), String::new()),
+        };
+        let raw = &s.raw;
+        let tool = raw.tool;
+        let test = &raw.test;
+        let mask = match test.rule.as_ref() { Some(Rule::Mask {x,y,..}) => Some((*x,*y)), _ => None };
+        let has_record = raw.record.is_some();
+        let has_rule = test.rule.is_some();
+        let has_failures = !test.failures.is_empty();
+        let stats = if raw.drawing_zone { "Drag diagonally across the waveform to set an exclusion zone".to_string() }
+            else {
+                let rule = match test.rule { Some(Rule::Mask {..}) => "Mask", Some(Rule::Exclude {..}) => "Exclusion zone", None => "No rule" };
+                format!("{}   ·   {} tested   {} passed   {} failed   {} skipped", rule, test.passed+test.failed, test.passed, test.failed, test.skipped)
+            };
+        let failure = match test.viewing {
+            Some(i) => format!("Failure {} of {}   ‹",i+1,test.failures.len()),
+            None => format!("Review failures  ({})",test.failures.len()),
+        };
+        let running = test.running;
         let slot = raw.refs.selected;
-        let reference = || raw.refs.slots[slot].as_ref().map_or_else(|| format!("R{}   empty", slot + 1), |r| format!("R{}   CH{} #{}", slot + 1, r.channel.number(), r.id));
-        match raw.tool {
+        let r = &raw.refs.slots[slot];
+        let ref_name = r.as_ref().map_or_else(|| format!("R{}   empty",slot+1),|r| format!("R{}   CH{} #{}",slot+1,r.channel.number(),r.id));
+        let stored = r.is_some();
+        let a=raw.refs.appearance[slot].clone();
+        let edit_ref=raw.edit_reference && stored;
+        let diff=raw.delta.is_some();
+        let show_ref = r.is_some() && raw.refs.visible;
+        let axis = match tool {
             Tool::Search => crate::event_controls::caption(&raw.search),
-            Tool::Histogram => histogram_line(&raw.histogram),
-            Tool::Test => test_line(raw),
-            Tool::Reference => {
-                let a = &raw.refs.appearance[slot];
-                if let (Some(_), Some(source)) = (&raw.delta, raw.source) { format!("CH{} − {}   ·   original calibrated volts", source.number(), reference()) }
-                else if raw.refs.slots[slot].is_some() && raw.refs.visible {
-                    format!("{}   {}   ·   {}×   {}   {}", reference(), a.label, a.gain, volts(a.offset, 3), crate::reference::COLORS[a.color].0)
-                } else { format!("{}   ·   Overlay off", reference()) }
+            Tool::Histogram => {
+                let h=&raw.histogram;
+                if h.drawing { "Drag diagonally to gate sample times and voltages".into() }
+                else { format!("{} hits   ·   {} {}   ·   peak bin {}   ·   width {}",
+                    h.result.hits,h.result.records,if h.result.records==1 {"record"} else {"records"},h.result.peak(),h.width().map_or_else(||"—".into(),|w|h.axis.format(w))) }
             }
-            Tool::Zoom => raw.record.as_ref().map_or_else(|| "Freeze latest after a RAW page arrives".into(), |r| {
-                let w = raw.window;
-                format!("{} … {}   ·   {} / {} samples", seconds(r.time(w.first), 5), seconds(r.time(w.last), 5), w.span() + 1, r.data.samples.len())
-            }),
-        }
-    }
-
-    pub(super) fn raw_state(&self, s: &Instrument) -> RawState {
-        let raw = &s.raw;
-        let (test, h, slot) = (&raw.test, &raw.histogram, raw.refs.selected);
-        let stored = raw.refs.slots[slot].is_some();
-        let a = &raw.refs.appearance[slot];
-        let mask = match &test.rule { Some(Rule::Mask { x, y, .. }) => Some((*x, *y)), _ => None };
-        let [extrema, mean, bins] = if h.show_stats { histogram_details(h).map(Into::into) } else { std::array::from_fn(|_| "".into()) };
-        RawState {
-            open: raw.source.is_some(),
-            title: Text(raw.source.map(|ch| (ch.number(), raw.record.as_ref().map(|r| (r.deep, r.id)))), |title| match title {
-                Some((ch, Some((deep, id)))) => format!("CH{ch}   {} #{id}", if deep { "Full RAW" } else { "RAW page" }),
-                Some((ch, None)) => format!("CH{ch}   RAW unavailable"),
-                None => String::new(),
-            }),
-            line: if raw.source.is_some() { self.raw_line(s).into() } else { "".into() },
-            tool: TOOLS.iter().find(|(tool, _)| *tool == raw.tool).map_or("", |(_, name)| name),
-            recorded: raw.record.is_some(),
-            direct: s.capture.as_ref().is_some_and(Capture::direct),
-            loading: raw.download.is_some(),
-            ruled: test.rule.is_some(),
-            running: test.running,
-            failures: Text((test.viewing, test.failures.len()), |(viewing, count)| match viewing {
-                Some(i) => format!("Failure {} of {count}   ‹", i + 1),
-                None => format!("Review failures  ({count})"),
-            }),
-            failed: !test.failures.is_empty(),
-            x_tolerance: mask.map(|(x, _)| x),
-            y_tolerance: mask.map(|(_, y)| Text(y, |y| volts(y, 3))),
-            slot: slot + 1,
-            stored,
-            overlay: stored && raw.refs.visible,
-            editing: raw.edit_reference && stored,
-            difference: raw.delta.is_some(),
-            gain: a.gain,
-            color: crate::reference::COLORS[a.color].0,
-            label: match &self.typed_label { Some((typed_for, text)) if *typed_for == slot => text.clone(), _ => a.label.as_str().into() },
-            axis: h.axis.name(),
-            size: Text(h.height_fraction(), |size| format!("Size   {:.0}%", size * 100.)),
-            counting: h.accumulating,
-            gated: h.gate.is_some(),
-            fitted: h.original_window.is_some(),
-            details: h.show_stats,
-            extrema, mean, bins,
-        }
-    }
-
-    pub(super) fn raw_command(&mut self, cx: &mut Cx, cmd: &RawCmd) {
-        let s = cx.get_global::<Instrument>();
-        if *cmd == RawCmd::Open { return s.inspect_raw(self.settings_channel.unwrap_or_else(|| s.selected_channel())); }
-        let Some(source) = s.raw.source.filter(|_| s.focus) else { return };
-        s.dirty = true;
-        let session = s.capture.as_ref().and_then(Capture::session_started);
-        let slot = s.raw.refs.selected;
-        if matches!(cmd, RawCmd::Slot | RawCmd::Store | RawCmd::Recall | RawCmd::Overlay | RawCmd::ClearReference | RawCmd::EditReference) { self.typed_label = None; }
-        match *cmd {
-            RawCmd::Open => {}
-            RawCmd::Close => {
-                s.close_raw();
-                (self.raw_drag, self.zone_contact, self.typed_label) = (None, None, None);
+            Tool::Test => stats,
+            Tool::Reference if diff => format!("CH{} − {ref_name}   ·   original calibrated volts",source.unwrap().number()),
+            Tool::Reference if show_ref => format!("{ref_name}   {}   ·   {}×   {}   {}",a.label,a.gain,volts(a.offset,3),crate::reference::COLORS[a.color].0),
+            Tool::Reference => format!("{ref_name}   ·   Overlay off"),
+            Tool::Zoom => axis,
+        };
+        let copy_state=if tool==Tool::Search && raw.search.editing {s.require_edge_family().err()} else {None};
+        let axis=copy_state.or_else(||raw.message.clone()).unwrap_or(axis);
+        let h=&raw.histogram;
+        let hist_run=h.accumulating;
+        let hist_axis=h.axis;
+        let hist_size=h.height_fraction();
+        let hist_details=h.show_stats;
+        let fitted=h.original_window.is_some();
+        let gate=h.gate.is_some();
+        let report=if tool==Tool::Histogram && h.show_stats && h.result.hits>0 {
+            let d=&h.result;
+            [format!("Min {}    Max {}    Span {}",h.axis.format(d.min),h.axis.format(d.max),h.axis.format(d.max-d.min)),
+             format!("Mean {}    σ {}",h.axis.format(d.mean),h.axis.format(d.deviation())),
+             format!("{} {}    Mode bin {}",if d.exact_median.is_some() {"Median"} else {"Median bin"},h.axis.format(d.exact_median.unwrap_or_else(||h.center(d.median_index()).unwrap())),h.axis.format(h.center(d.mode_index() as f64).unwrap()))]
+        } else { ["No hits".into(),String::new(),String::new()] };
+        let direct=s.capture.as_ref().is_some_and(Capture::direct);
+        let loading=raw.download.is_some();
+        self.sync_event_controls(cx,tool==Tool::Search);
+        self.panel.widget(cx,ids!(raw_deep)).set_visible(cx,direct);
+        self.panel.button(cx,ids!(raw_deep)).set_enabled(cx,!loading);
+        self.panel.widget(cx, ids!(raw_workspace)).set_visible(cx, source.is_some());
+        if source.is_some() {
+            for (key,enabled) in [(ids!(raw_in),has_record),(ids!(raw_fit),has_record),(ids!(raw_out),has_record),
+                (ids!(raw_mask),has_record),(ids!(raw_zone),has_record),(ids!(raw_store),has_record),
+                (ids!(raw_ref_show),stored),(ids!(raw_ref_clear),stored),(ids!(raw_start),has_rule),(ids!(raw_failure),has_failures)] {
+                self.panel.button(cx,key).set_enabled(cx,enabled);
             }
-            RawCmd::Full => { s.freeze_full(); }
-            RawCmd::Latest => {
-                let frames = s.channel_frames();
-                s.raw.freeze(source, frames[source.index()].as_deref(), session);
+            for (key,tab,controls) in [(ids!(raw_zoom_tab),Tool::Zoom,ids!(raw_zoom_controls)),
+                (ids!(raw_test_tab),Tool::Test,ids!(raw_test_controls)),(ids!(raw_ref_tab),Tool::Reference,ids!(raw_ref_controls)),(ids!(raw_hist_tab),Tool::Histogram,ids!(raw_hist_controls))] {
+                highlight_button(cx,&self.panel,key,tab == tool || tab==Tool::Zoom && tool==Tool::Search);
+                self.panel.widget(cx,controls).set_visible(cx,tab == tool);
             }
-            RawCmd::Zoom(factor) => { s.raw_window(factor.max(f64::MIN_POSITIVE), None); }
-            RawCmd::Tool(ref name) => if let Some(&(tool, _)) = TOOLS.iter().find(|(tool, known)| known == name && *tool != s.raw.tool) {
-                s.raw.switch_tool(tool);
-                self.zone_contact = None;
-            },
-            RawCmd::Mask => if let Some(r) = &s.raw.record { let level = r.scale * 0.25; s.raw.set_mask(0, level); },
-            RawCmd::Zone => s.raw.drawing_zone = s.raw.record.is_some(),
-            RawCmd::Test => { s.raw_test_running(!s.raw.test.running); }
-            RawCmd::ToleranceX | RawCmd::ToleranceY => {
-                if let Some(rule) = s.raw.test.rule.as_ref().and_then(|rule| next_tolerance(rule, *cmd == RawCmd::ToleranceX)) {
-                    s.raw.test.configure(rule);
-                    s.raw.hit = None;
+            if self.shown_ref_label.as_ref().is_none_or(|(i,name)|*i!=slot || *name!=a.label) {
+                self.panel.text_input(cx,ids!(raw_label)).set_text(cx,&a.label);
+                self.shown_ref_label=Some((slot,a.label.clone()));
+            }
+            self.panel.widget(cx,ids!(raw_ref_slots)).set_visible(cx,!edit_ref);
+            self.panel.widget(cx,ids!(raw_ref_edit)).set_text(cx,if edit_ref {"Done editing"} else {"Position & label"});
+            self.panel.widget(cx,ids!(raw_difference)).set_visible(cx,!edit_ref);
+            self.panel.button(cx,ids!(raw_recall)).set_enabled(cx,stored);
+            self.panel.widget(cx,ids!(raw_ref_editor)).set_visible(cx,edit_ref);
+            self.panel.button(cx,ids!(raw_ref_edit)).set_enabled(cx,stored);
+            self.panel.button(cx,ids!(raw_difference)).set_enabled(cx,stored && has_record);
+            self.panel.widget(cx,ids!(raw_difference)).set_text(cx,if diff {"Show waveform"} else {"Subtract reference"});
+            self.panel.widget(cx,ids!(raw_gain)).set_text(cx,&format!("Gain   {}×",a.gain));
+            self.panel.widget(cx,ids!(raw_color)).set_text(cx,crate::reference::COLORS[a.color].0);
+            if tool==Tool::Histogram {
+                self.panel.widget(cx,ids!(hist_fit)).set_text(cx,if fitted {"Restore axes"} else {"Fit gate"});
+                self.panel.button(cx,ids!(hist_fit)).set_enabled(cx,gate);
+                self.panel.button(cx,ids!(hist_signal)).set_enabled(cx,gate);
+                self.panel.widget(cx,ids!(hist_axis)).set_text(cx,match hist_axis {crate::histogram::Axis::Voltage=>"Voltage   ›",crate::histogram::Axis::Time=>"Time   ›"});
+                self.panel.widget(cx,ids!(hist_size)).set_text(cx,&format!("Size   {:.0}%",hist_size*100.));
+                self.panel.widget(cx,ids!(hist_run)).set_text(cx,if hist_run {"Pause"} else {"Accumulate"});
+                self.panel.widget(cx,ids!(hist_gate_controls)).set_visible(cx,!hist_details);
+                self.panel.widget(cx,ids!(hist_stats)).set_text(cx,if hist_details {"Edit gate"} else {"Statistics"});
+                self.panel.widget(cx,ids!(hist_details)).set_visible(cx,hist_details);
+                for (key,text) in [ids!(hist_extrema),ids!(hist_mean),ids!(hist_bins)].into_iter().zip(&report) {
+                    self.panel.label(cx,key).set_text(cx,text);
                 }
             }
-            RawCmd::Failure => {
-                let count = s.raw.test.failures.len();
-                s.raw.failure(s.raw.test.viewing.filter(|i| *i > 0).map_or(0, |i| count - i));
+            self.panel.widget(cx,ids!(raw_tolerance)).set_visible(cx,mask.is_some());
+            if let Some((x,y)) = mask {
+                self.panel.widget(cx,ids!(raw_x_tol)).set_text(cx,&format!("X   ±{x} samples   ›"));
+                self.panel.widget(cx,ids!(raw_y_tol)).set_text(cx,&format!("Y   ±{}   ›",volts(y,3)));
             }
-            RawCmd::ResetCounts => { s.raw.test.reset_counts(); s.raw.hit = None; }
-            RawCmd::Slot => { s.raw.reference((slot + 1) % s.raw.refs.slots.len(), "select"); }
-            RawCmd::Store => { s.raw.reference(slot, "store"); }
-            RawCmd::Recall => { s.raw.reference(slot, "recall"); }
-            RawCmd::Overlay => { s.raw.reference(slot, if s.raw.refs.visible { "hide" } else { "show" }); }
-            RawCmd::ClearReference => { s.raw.reference(slot, "clear"); }
-            RawCmd::EditReference => s.raw.edit_reference = !s.raw.edit_reference,
-            RawCmd::Difference => { s.raw.difference(s.raw.delta.is_none()); }
-            RawCmd::Gain | RawCmd::Shift(_) | RawCmd::Restore => if let Some(r) = &s.raw.record {
-                let a = &s.raw.refs.appearance[slot];
-                let (gain, offset) = match *cmd {
-                    RawCmd::Gain => ([0.25, 0.5, 1., 2., 4.].into_iter().find(|v| *v > a.gain).unwrap_or(0.25), a.offset),
-                    RawCmd::Shift(up) => (a.gain, a.offset + if up { 0.25 } else { -0.25 } * r.scale),
-                    _ => (1., 0.),
-                };
-                s.raw.reference_position(gain, offset);
-            },
-            RawCmd::Color => {
-                let a = &mut s.raw.refs.appearance[slot];
-                a.color = (a.color + 1) % crate::reference::COLORS.len();
-            }
-            RawCmd::TypeLabel(ref text) => self.typed_label = Some((slot, text.as_str().into())),
-            RawCmd::SetLabel => if let Some((_, label)) = self.typed_label.take_if(|(typed_for, _)| *typed_for == slot) {
-                if s.raw.reference_label(&label) { s.raw.message = None; }
-                else {
-                    s.raw.message = Some("Use up to 20 printable characters".into());
-                    self.typed_label = Some((slot, label));
-                }
-            },
-            RawCmd::Axis => if let Some(gate) = s.raw.histogram.gate {
-                use histogram::Axis;
-                let axis = if s.raw.histogram.axis == Axis::Voltage { Axis::Time } else { Axis::Voltage };
-                s.raw.histogram_gate(gate, axis);
-            },
-            RawCmd::DrawGate => s.raw.histogram.drawing = s.raw.record.is_some(),
-            RawCmd::GateToView => { s.raw.histogram_view(); }
-            RawCmd::GateToSignal => { s.raw.gate_to_signal(); }
-            RawCmd::FitGate => { s.raw.fit_histogram(s.raw.histogram.original_window.is_none()); }
-            RawCmd::Count => {
-                let h = &mut s.raw.histogram;
-                if h.accumulating { h.accumulating = false; } else { h.start(session); }
-            }
-            RawCmd::ZeroCounts => s.raw.histogram.zero(),
-            RawCmd::Size => s.raw.histogram.extent = (s.raw.histogram.extent + 1) % 4,
-            RawCmd::Details => s.raw.histogram.show_stats = !s.raw.histogram.show_stats,
+            self.panel.widget(cx,ids!(raw_start)).set_text(cx,if running {"Stop test"} else {"Start test"});
+            self.panel.widget(cx,ids!(raw_failure)).set_text(cx,&failure);
+            self.panel.widget(cx,ids!(raw_slot)).set_text(cx,&format!("R{}   ›",slot+1));
+            self.panel.widget(cx,ids!(raw_ref_show)).set_text(cx,if show_ref {"Hide"} else {"Show"});
+            self.panel.widget(cx, ids!(raw_title)).set_text(cx, &title);
+            self.panel.widget(cx, ids!(raw_axis)).set_text(cx, &axis);
+            self.panel.widget(cx, ids!(raw_plot)).redraw(cx);
         }
     }
 
-    /// Drags on the frozen record. Whether it has the panel, so that nothing under it is touched.
-    pub(super) fn handle_raw_stage(&mut self, cx: &mut Cx, actions: &Actions) -> bool {
+    pub(super) fn handle_raw_controls(&mut self, cx: &mut Cx, actions: &Actions) -> bool {
+        if self.panel.button(cx,ids!(raw_open)).clicked(actions) {
+            let ch = self.settings_channel.unwrap_or_else(|| cx.get_global::<Instrument>().selected_channel());
+            cx.get_global::<Instrument>().inspect_raw(ch);
+            return true;
+        }
+        let Some(ch) = cx.get_global::<Instrument>().raw.source else { return false; };
+        if !cx.get_global::<Instrument>().focus { return false; }
+        let panel = &self.panel;
+        let clicked = |cx: &mut Cx, id: &[LiveId]| panel.button(cx,id).clicked(actions);
+        if clicked(cx,ids!(raw_close)) {
+            cx.get_global::<Instrument>().close_raw();
+            self.raw_drag = None;
+            self.zone_contact = None;
+            return true;
+        }
+        if clicked(cx,ids!(raw_deep)) { cx.get_global::<Instrument>().freeze_full(); }
+        if clicked(cx,ids!(raw_latest)) {
+            let s=cx.get_global::<Instrument>();
+            s.raw.freeze(ch,s.channel_frames()[ch.index()].as_deref(),s.capture.as_ref().and_then(Capture::session_started));
+            s.dirty=true;
+        }
+        for (id, factor) in [(ids!(raw_in),2.), (ids!(raw_out),0.5), (ids!(raw_fit),f64::MIN_POSITIVE)] {
+            if clicked(cx,id) { cx.get_global::<Instrument>().raw_window(factor,None); }
+        }
         let s = cx.get_global::<Instrument>();
-        if s.raw.source.is_none() || !s.focus { return false; }
+        let mut tool = s.raw.tool;
+        for (key,tab) in [(ids!(raw_find),Tool::Search),(ids!(raw_zoom_tab),Tool::Zoom),(ids!(raw_test_tab),Tool::Test),(ids!(raw_ref_tab),Tool::Reference),(ids!(raw_hist_tab),Tool::Histogram)] {
+            if clicked(cx,key) { tool=tab; }
+        }
+        let s = cx.get_global::<Instrument>();
+        if tool != s.raw.tool { s.raw.switch_tool(tool); self.zone_contact=None; s.dirty=true; }
+        if tool==Tool::Search {crate::event_controls::handle(cx,&self.panel,actions);}
+        if clicked(cx,ids!(hist_fit)) {
+            let s=cx.get_global::<Instrument>();
+            s.dirty|=s.raw.fit_histogram(s.raw.histogram.original_window.is_none());
+        }
+        if clicked(cx,ids!(hist_signal)) {
+            let s=cx.get_global::<Instrument>();s.dirty|=s.raw.gate_to_signal();
+        }
+        if clicked(cx,ids!(hist_view)) {
+            let s=cx.get_global::<Instrument>();s.dirty |= s.raw.histogram_view();
+        }
+        if clicked(cx,ids!(hist_axis)) {
+            use crate::histogram::Axis;
+            let s=cx.get_global::<Instrument>();
+            let h=&s.raw.histogram;
+            if let Some(g)=h.gate {s.dirty |= s.raw.histogram_gate(g,if h.axis==Axis::Voltage {Axis::Time} else {Axis::Voltage});}
+        }
+        if clicked(cx,ids!(hist_zero)) {let s=cx.get_global::<Instrument>();s.raw.histogram.zero();s.dirty=true;}
+        if clicked(cx,ids!(hist_draw)) {let s=cx.get_global::<Instrument>();s.raw.histogram.drawing=s.raw.record.is_some();s.dirty=true;}
+        if clicked(cx,ids!(hist_size)) {let s=cx.get_global::<Instrument>();s.raw.histogram.extent=(s.raw.histogram.extent+1)%4;s.dirty=true;}
+        if clicked(cx,ids!(hist_stats)) {let s=cx.get_global::<Instrument>();s.raw.histogram.show_stats=!s.raw.histogram.show_stats;s.dirty=true;}
+        if clicked(cx,ids!(hist_run)) {
+            let s=cx.get_global::<Instrument>();let h=&mut s.raw.histogram;
+            if h.accumulating {h.accumulating=false;} else {h.start(s.capture.as_ref().and_then(Capture::session_started));}
+            s.dirty=true;
+        }
+        if clicked(cx,ids!(raw_start)) {
+            let s = cx.get_global::<Instrument>();
+            s.raw_test_running(!s.raw.test.running);
+        }
+        if clicked(cx,ids!(raw_mask)) {
+            let s = cx.get_global::<Instrument>();
+            if let Some(r) = &s.raw.record { s.raw.set_mask(0,r.scale*0.25); s.dirty=true; }
+        }
+        let x_change=clicked(cx,ids!(raw_x_tol));
+        let y_change=clicked(cx,ids!(raw_y_tol));
+        if x_change || y_change {
+            let s = cx.get_global::<Instrument>();
+            if let Some(Rule::Mask{base,x,y,..})=&s.raw.test.rule {
+                let x = if x_change { [0,1,2,4,8,16,32].into_iter().find(|i| i>x).unwrap_or(0) } else { *x };
+                let y = if y_change { [0.125,0.25,0.5,1.,2.].into_iter().map(|v|v*base.scale).find(|v|v>y).unwrap_or(0.125*base.scale) } else { *y };
+                if let Some(rule)=Rule::mask(base.clone(),x,y) { s.raw.test.configure(rule); s.raw.hit=None; s.dirty=true; }
+            }
+        }
+        if clicked(cx,ids!(raw_zone)) {
+            let s=cx.get_global::<Instrument>(); s.raw.drawing_zone=s.raw.record.is_some(); s.dirty=true;
+        }
+        if clicked(cx,ids!(raw_failure)) {
+            let s=cx.get_global::<Instrument>();
+            let n=s.raw.test.failures.len();
+            let age=s.raw.test.viewing.filter(|i|*i>0).map_or(0,|i|n-i);
+            s.dirty |= s.raw.failure(age);
+        }
+        if clicked(cx,ids!(raw_reset)) {
+            let s=cx.get_global::<Instrument>(); s.raw.test.reset_counts(); s.raw.hit=None; s.dirty=true;
+        }
+        if clicked(cx,ids!(raw_difference)) {
+            let s=cx.get_global::<Instrument>(); s.raw.difference(s.raw.delta.is_none()); s.dirty=true;
+        }
+        if clicked(cx,ids!(raw_ref_edit)) {
+            let s=cx.get_global::<Instrument>(); s.raw.edit_reference=!s.raw.edit_reference; s.dirty=true;
+            let label=s.raw.refs.appearance[s.raw.refs.selected].label.clone();
+            self.panel.text_input(cx,ids!(raw_label)).set_text(cx,&label);
+        }
+        let change_gain=clicked(cx,ids!(raw_gain));
+        let up=clicked(cx,ids!(raw_shift_up));
+        let down=clicked(cx,ids!(raw_shift_down));
+        let restore=clicked(cx,ids!(raw_restore));
+        if change_gain || up || down || restore {
+            let s=cx.get_global::<Instrument>(); let slot=s.raw.refs.selected;
+            if let Some(r)=&s.raw.record {
+                let a=&s.raw.refs.appearance[slot];
+                let gain=if change_gain { [0.25,0.5,1.,2.,4.].into_iter().find(|v|*v>a.gain).unwrap_or(0.25) } else {a.gain};
+                let offset=a.offset + f64::from(i32::from(up)-i32::from(down))*r.scale*0.25;
+                let (gain,offset)=if restore {(1.,0.)} else {(gain,offset)};
+                s.dirty |= s.raw.reference_position(gain,offset);
+            }
+        }
+        if clicked(cx,ids!(raw_color)) {
+            let s=cx.get_global::<Instrument>(); let a=&mut s.raw.refs.appearance[s.raw.refs.selected];
+            a.color=(a.color+1)%crate::reference::COLORS.len(); s.dirty=true;
+        }
+        let name=self.panel.text_input(cx,ids!(raw_label));
+        if clicked(cx,ids!(raw_apply_label)) || name.returned(actions).is_some() {
+            let label=name.text();
+            let s=cx.get_global::<Instrument>();
+            if !s.raw.reference_label(&label) { s.raw.message=Some("Use up to 20 printable characters".into()); }
+            else {s.raw.message=None;}
+            s.dirty=true;
+        }
+        for (key,action) in [(ids!(raw_slot),"select"),(ids!(raw_store),"store"),(ids!(raw_ref_clear),"clear"),(ids!(raw_recall),"recall"),(ids!(raw_ref_show),"toggle")] {
+            if clicked(cx,key) {
+                let s=cx.get_global::<Instrument>();
+                let i=s.raw.refs.selected;
+                let slot=if action=="select" {(i+1)%10} else {i};
+                let action=if action=="toggle" {if s.raw.refs.visible {"hide"} else {"show"}} else {action};
+                s.raw.reference(slot,action); s.dirty=true;
+                let name=s.raw.refs.appearance[slot].label.clone();
+                self.panel.text_input(cx,ids!(raw_label)).set_text(cx,&name);
+            }
+        }
         let stage = self.panel.view(cx,ids!(raw_stage));
         let rect = stage.area().rect(cx);
         let fraction = |x:f64| (x-rect.pos.x)/rect.size.x;

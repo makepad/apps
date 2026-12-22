@@ -2,30 +2,26 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
-use mod.dso.send.*
-
-let up = mod.dso.state.panel
-let now = mod.dso.state.timing
 
 let TimingRow = Row{height: 47}
 let TimingLabel = Ink{width: Fill draw_text.color: #xc1d6d0}
-let TimingValue = |read| Value{draw_text.text_style.font_size: 26 text: "—" bind +: {text: read}}
+let TimingValue = Value{draw_text.text_style.font_size: 26}
 // The swatch paints only measured samples from the channel being edited.
-mod.dso.panels.timing_panel = Section{visible: false spacing: 3 bind +: {visible: || up.page == "measurements"}
+mod.dso.panels.timing_panel = Section{visible: false spacing: 3
     Row{height: 44
-        timing_back := Key{text: "‹  Channel" on_click: || panel(PanelCmd.Page("views"))}
-        timing_title := Ink{width: Fill bind +: {text: || "CH" + up.channel + " measurements"} draw_text.text_style: theme.font_bold{font_size: 18}}
-        stats_open := Key{height: 44 text: "Statistics" on_click: || panel(PanelCmd.Page("statistics"))}
+        timing_back := Key{text: "‹  Channel"}
+        timing_title := Ink{width: Fill text: "CH1 measurements" draw_text.text_style: theme.font_bold{font_size: 18}}
+        stats_open := Key{height: 44 text: "Statistics"}
     }
     RoundedView{width: Fill height: Fit flow: Down spacing: 1
         padding: Inset{left: 16 right: 16 top: 3 bottom: 4}
         draw_bg +: {color: #x0f1b20dc border_radius: 8.0}
-        TimingRow{TimingLabel{text: "Frequency"} timing_frequency := TimingValue(|| now.frequency)}
+        TimingRow{TimingLabel{text: "Frequency"} timing_frequency := TimingValue{text: "—"}}
         Rule{}
-        TimingRow{TimingLabel{text: "Period"} timing_period := TimingValue(|| now.period)}
+        TimingRow{TimingLabel{text: "Period"} timing_period := TimingValue{text: "—"}}
         Rule{}
-        TimingRow{TimingLabel{text: "Positive duty"} timing_duty := TimingValue(|| now.duty)}
+        TimingRow{TimingLabel{text: "Positive duty"} timing_duty := TimingValue{text: "—"}}
     }
-    timing_note := Ink{width: Fill text: "Waiting for samples" bind +: {text: || now.note} draw_text.text_style.font_size: 12}
-    timing_voltage := Caption{width: Fill bind +: {text: || now.voltage}}
+    timing_note := Ink{width: Fill text: "Waiting for samples" draw_text.text_style.font_size: 12}
+    timing_voltage := Caption{width: Fill text: ""}
 }

@@ -72,7 +72,7 @@ pub struct DsoQrView {
     modules: usize,
     #[cfg(not(target_arch = "wasm32"))]
     #[rust]
-    text: String,
+    text: Option<String>,
     #[rust]
     runs: Vec<(usize, usize, usize)>,
 }
@@ -81,6 +81,18 @@ impl DsoQrView {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_matrix(&mut self, cx: &mut Cx, matrix: Option<&QrMatrix>) {
         let (modules, runs) = matrix.map(|m| (m.size(), dark_runs(m.size(), |x, y| m.get(x, y)))).unwrap_or_default();
+        self.show(cx, modules, runs);
+    }
+
+    /// Shows `text` as a code. A text no code holds shows nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_text(&mut self, cx: &mut Cx, text: Option<&str>) {
+        if self.text.as_deref() == text {
+            return;
+        }
+        self.text = text.map(str::to_owned);
+        let code = text.and_then(|text| makepad_qr::Qr::encode(text.as_bytes()).ok());
+        let (modules, runs) = code.map(|qr| (qr.size, dark_runs(qr.size, |x, y| qr.get(x, y)))).unwrap_or_default();
         self.show(cx, modules, runs);
     }
 
@@ -95,23 +107,6 @@ impl DsoQrView {
 
 impl Widget for DsoQrView {
     fn handle_event(&mut self, _cx: &mut Cx, _event: &Event, _scope: &mut Scope) {}
-
-    // No `text`: a code may hold a one-time link, which no script should read back.
-    fn set_bound(&mut self, cx: &mut Cx, prop: LiveId, value: &BoundValue) -> bool {
-        if prop != live_id!(text) { return false; }
-        value.with_text(|text| self.set_text(cx, text));
-        true
-    }
-
-    /// Shows `v` as a code. A text no code holds, or none, shows nothing.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn set_text(&mut self, cx: &mut Cx, v: &str) {
-        if self.text == v { return; }
-        self.text = v.to_owned();
-        let code = if v.is_empty() { None } else { makepad_qr::Qr::encode(v.as_bytes()).ok() };
-        let (modules, runs) = code.map(|qr| (qr.size, dark_runs(qr.size, |x, y| qr.get(x, y)))).unwrap_or_default();
-        self.show(cx, modules, runs);
-    }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
         let rect = cx.walk_turtle_with_area(&mut self.area, walk);
@@ -161,17 +156,5 @@ mod tests {
         assert_eq!((at.x.fract(), at.y.fract()), (0.0, 0.0));
         assert_eq!(full, pitch * (size + 8) as f64);
         assert!(full <= 200.0 && at.x >= 10.0 && at.y >= 20.0);
-    }
-
-    #[test]
-    fn a_code_follows_its_bound_text_and_gives_none_back() {
-        let (mut cx, mut app) = crate::panels::panel_app();
-        app.prewarm_boot_settings(&mut cx);
-        let code = app.panel.widget(&cx, ids!(web_url_qr));
-        let modules = || code.borrow::<DsoQrView>().unwrap().modules;
-        assert!(code.set_bound(&mut cx, live_id!(text), &BoundValue::Text("http://192.0.2.200/".into())));
-        assert!(modules() > 0 && code.text().is_empty());
-        assert!(code.set_bound(&mut cx, live_id!(text), &BoundValue::Nil));
-        assert_eq!(modules(), 0);
     }
 }

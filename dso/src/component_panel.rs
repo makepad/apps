@@ -2,7 +2,6 @@ use crate::{
     component_meter::{self, Mode, Reading, Value},
     fixture_drive::{Authority, Drive, Route, TONES},
     host::UnixStream,
-    panel_state::{numbered, Text},
     *,
 };
 use makepad_widgets::makepad_platform::thread::{Class, FrameJob, TaskHandle, TaskPool};
@@ -19,88 +18,19 @@ pub const MODES: [(Mode, &str, &str); 5] = [
     (Mode::Diode, "diode", "Diode"),
     (Mode::Impedance, "impedance", "Impedance"),
 ];
-const REFERENCES: [u32; 3] = [1_000, 10_000, 100_000];
-
-/// `mod.dso.state.component`: the multimeter workspace.
-#[derive(ScriptState)]
-pub struct ComponentState {
-    /// The channel whose DC voltage is read. Nil while a component is measured.
-    channel: Option<u8>,
-    /// A `MODES` name, or nil for DC voltage.
-    mode: Option<&'static str>,
-    reference: u32,
-    /// The generator drives the fixture.
-    armed: bool,
-    /// The generator can be driven from here.
-    drivable: bool,
-    /// The running measurement can go on in its pane, and is confirmed there.
-    movable: bool,
-    confirmed: bool,
-    /// Every tone has been measured.
-    completed: bool,
-    status: Arc<str>,
-    result: Arc<str>,
-    detail: Arc<str>,
-    wiring: Text<(Option<u8>, u32)>,
-    plan: Text<(Mode, u32)>,
-    breaks: Text<(usize, Option<(f64, bool)>, f64)>,
-    tone: Option<Text<usize>>,
-    /// The measured points, and once complete the tones side by side.
-    curve: Arc<str>,
-    frequencies: Arc<str>,
-    resistances: Arc<str>,
-    reactances: Arc<str>,
-}
-
-/// `mod.dso.send.component`.
-#[derive(Script, ScriptHook, Clone, Debug, PartialEq)]
-pub enum ComponentCmd {
-    /// Expands the active channel's meter.
-    #[pick] Open,
-    Close,
-    Voltage,
-    #[live(1)] Channel(u32),
-    #[live(Default::default())] Mode(String),
-    #[live(1000)] Reference(u32),
-    Arm,
-    Stop,
-    Clear,
-    /// Continues the armed measurement in its pane.
-    ShowInPane,
-}
-
-fn wiring_text((channel, reference): (Option<u8>, u32)) -> String {
-    match (channel, reference / 1_000) {
-        (Some(2), _) => "Two-lead adapter · open TEST. Red to test point, black to ground.".into(),
-        (Some(ch), _) => format!("CH{ch} tip to test point, ground clip to common. Adapter uses CH2 with TEST open."),
-        (None, 1) => "AFG OUT → 1 kΩ → TEST closed → red".into(),
-        (None, kilo) => format!("AFG OUT → 1 kΩ + {} kΩ → TEST closed → red", kilo - 1),
-    }
-}
-
-fn plan_text((mode, reference): (Mode, u32)) -> String {
-    let kilo = reference / 1_000;
-    let limit = match reference { 1_000 => "1 mA", 10_000 => "100 µA", _ => "10 µA" };
-    match mode {
-        Mode::Capacitance => format!("Arm for 0–1 V square, 100 Hz · up to {limit}. Capture a full RC edge."),
-        Mode::Impedance => format!("Arm for 0–1 V sine, 100 Hz–10 kHz · up to {limit}. Show ≥3 cycles at 100 Hz."),
-        Mode::Resistance => {
-            let guidance = if reference == 1_000 { "Suggested DUT range 100 Ω–10 kΩ." } else { "Reads DUT in parallel with CH2." };
-            format!("Best near {kilo} kΩ. {guidance}\nArm for 1 V DC · up to {limit} through {kilo} kΩ.")
-        }
-        _ => format!("Arm for 1 V DC · {kilo} kΩ reference · up to {limit}."),
-    }
-}
-
-fn breaks_text((breaks, shortest, observed): (usize, Option<(f64, bool)>, f64)) -> String {
-    let shortest = match shortest {
-        None => "—".into(),
-        Some((_, true)) => "1 open sample · duration unresolved".into(),
-        Some((t, false)) => seconds(t),
-    };
-    format!("{breaks} observed breaks   ·   shortest {shortest}   ·   {} sampled", seconds(observed))
-}
-
+const MODE_KEYS: [&[LiveId]; 5] = [
+    ids!(fixture_cont),
+    ids!(fixture_ohms),
+    ids!(fixture_cap),
+    ids!(fixture_diode),
+    ids!(fixture_z),
+];
+const VOLTAGE_KEYS: [&[LiveId]; 4] = [
+    ids!(fixture_ch1), ids!(fixture_ch2), ids!(fixture_ch3), ids!(fixture_ch4),
+];
+const REFERENCES: [(u32, &[LiveId]); 3] = [
+    (1_000, ids!(fixture_ref1k)), (10_000, ids!(fixture_ref10k)), (100_000, ids!(fixture_ref100k)),
+];
 const CLOSED: f64 = 50.;
 const DEFAULT_REFERENCE: u32 = 1_000;
 const fn stimulus(mode: Mode) -> Drive {
@@ -560,7 +490,7 @@ impl Panel {
         Ok(())
     }
     pub fn select_reference(&mut self, ohms: u32) -> Result<(), String> {
-        if !REFERENCES.contains(&ohms) {
+        if !REFERENCES.iter().any(|r| r.0 == ohms) {
             return Err("Match the adapter to 1000, 10000 or 100000 Ω total".into());
         }
         if ohms == self.reference_ohms { return Ok(()); }
@@ -1184,97 +1114,272 @@ impl App {
             && state.capture.as_ref().is_some_and(Capture::is_on_scope);
         state.dirty |= state.fixture.tick(frames, session, local_live, &pool);
     }
-    pub(super) fn component_state(&self, s: &Instrument) -> ComponentState {
-        let f = &s.fixture;
-        let (mode, armed, bound) = (f.mode, f.armed(), f.grid.bound_pane);
-        let component = f.voltage_input.is_none();
-        let movable = component && armed && bound.is_some() && f.grid.lease_pane == bound;
-        let (status, result, detail) = if let Some(ch) = f.voltage_input {
-            let dc = s.meter_voltage(ch);
-            let detail = if dc.held { format!("{} · Held", dc.note) } else { dc.note.into() };
-            (format!("CH{} · DC voltage · Passive", ch.number()), dc.display, detail)
-        } else {
-            let (value, mut detail) = f.detail();
-            if mode == Mode::Continuity && s.capture.as_ref().is_some_and(Capture::is_on_scope) {
-                if !detail.is_empty() { detail.push_str("   ·   "); }
-                detail.push_str("Chirp on live closure");
-            }
-            let drive = if f.drive_status == "Passive" { "Stimulus disarmed" } else { &f.drive_status };
-            (format!("{} · {drive}", MODES[mode_index(mode)].2), value, detail)
-        };
-        let impedance = component && mode == Mode::Impedance;
-        let completed = impedance && f.completed && !armed;
-        let curve: Vec<_> = f.curve.iter().filter(|_| impedance && !completed)
-            .map(|(hz, re, im)| format!("{hz:>8.1} Hz    {re:>8.2} Ω    {im:>+8.2} Ω")).collect();
-        let mut columns = ["Hz ", "R Ω", "X Ω"].map(String::from);
-        let tones = f.curve.iter().filter(|p| completed && TONES.iter().any(|t| (p.0 / f64::from(*t) - 1.).abs() < 0.05));
-        for &(hz, re, im) in tones.take(TONES.len()) {
-            use std::fmt::Write as _;
-            let _ = write!(columns[0], " {hz:>8.0}");
-            let _ = write!(columns[1], " {re:>8.2}");
-            let _ = write!(columns[2], " {im:>8.2}");
-        }
-        let [frequencies, resistances, reactances] = columns.map(Into::into);
-        ComponentState {
-            channel: f.voltage_input.map(|ch| ch.number()),
-            mode: component.then(|| MODES[mode_index(mode)].1),
-            reference: f.reference_ohms,
-            armed,
-            drivable: s.capture.as_ref().and_then(Capture::fixture_route).is_some(),
-            movable,
-            confirmed: movable && f.confirmed_active() && s.history_record().is_none()
-                && bound.is_some_and(|ch| s.meter_band_visible(ch) && s.meter_functions[ch.index()] == Some(mode)),
-            completed,
-            status: status.into(),
-            result: result.into(),
-            detail: detail.into(),
-            wiring: Text((f.voltage_input.map(|ch| ch.number()), f.reference_ohms), wiring_text),
-            plan: Text((mode, f.reference_ohms), plan_text),
-            breaks: Text((f.breaks, f.shortest.map(|t| (t, f.shortest_sample)), f.observed), breaks_text),
-            tone: (impedance && armed).then(|| Text(f.tone, |tone| format!("Measuring {} Hz   ·   step {} / 5", TONES[tone], tone + 1))),
-            curve: curve.join("\n").into(),
-            frequencies, resistances, reactances,
-        }
-    }
-
-    pub(super) fn component_command(&mut self, cx: &mut Cx, cmd: &ComponentCmd) {
+    pub fn show_fixture(&self, cx: &mut Cx) {
         let s = cx.get_global::<Instrument>();
-        if *cmd == ComponentCmd::Open {
-            let ch = s.selected_channel();
-            if s.preset(ch) == Preset::Wave(RenderMode::Multimeter) { let _ = s.expand_pane_meter(ch); } else { s.open_voltage_meter(ch); }
+        let voltage = s.fixture.voltage_input;
+        let mode = s.fixture.mode;
+        let active = s.fixture.armed();
+        let reference = s.fixture.reference_ohms;
+        let dc = voltage.map(|ch| (ch, s.meter_voltage(ch)));
+        let bound = s.fixture.grid.bound_pane;
+        let can_transfer = voltage.is_none() && active && bound.is_some() && s.fixture.grid.lease_pane == bound;
+        let confirmed = can_transfer && s.fixture.confirmed_active()
+            && bound.is_some_and(|ch| s.meter_band_visible(ch) && s.meter_functions[ch.index()] == Some(mode))
+            && s.history_record().is_none();
+        self.panel.widget(cx, ids!(fixture_run_in_pane)).set_visible(cx, can_transfer);
+        self.panel.button(cx, ids!(fixture_run_in_pane)).set_enabled(cx, confirmed);
+        self.panel.widget(cx, ids!(fixture_channels)).set_visible(cx, voltage.is_some());
+        self.panel.widget(cx, ids!(fixture_ranges)).set_visible(cx, voltage.is_none());
+        self.panel.widget(cx, ids!(fixture_stimulus)).set_visible(cx, voltage.is_none());
+        self.panel.widget(cx, ids!(fixture_sense)).set_visible(cx, voltage.is_none());
+        highlight_button(cx, &self.panel, ids!(fixture_dc), voltage.is_some());
+        self.panel.button(cx, ids!(fixture_dc)).set_enabled(cx, !active);
+        for (n, key) in MODE_KEYS.iter().enumerate() {
+            highlight_button(cx, &self.panel, key, voltage.is_none() && mode == MODES[n].0);
+            self.panel.button(cx, key).set_enabled(cx, !active);
+        }
+        if let Some((ch, dc)) = dc {
+            for (key, input) in VOLTAGE_KEYS.iter().zip(Channel::ALL) {
+                highlight_button(cx, &self.panel, key, input == ch);
+            }
+            let detail = if dc.held { format!("{} · Held", dc.note) } else { dc.note.into() };
+            let wiring = if ch == Channel::Ch2 {
+                "Two-lead adapter · open TEST. Red to test point, black to ground.".into()
+            } else {
+                format!("CH{} tip to test point, ground clip to common. Adapter uses CH2 with TEST open.", ch.number())
+            };
+            for (id,text) in [
+                (ids!(fixture_state), format!("CH{} · DC voltage · Passive", ch.number())),
+                (ids!(fixture_result), dc.display), (ids!(fixture_detail), detail),
+                (ids!(fixture_wiring), wiring),
+            ] { self.panel.widget(cx, id).set_text(cx, &text); }
+            for (id, show) in [
+                (ids!(fixture_result), true), (ids!(fixture_detail), true), (ids!(fixture_wiring), true),
+                (ids!(fixture_wiring_done), false), (ids!(fixture_completed), false),
+                (ids!(fixture_breaks), false), (ids!(fixture_progress), false),
+                (ids!(fixture_curve), false), (ids!(fixture_curve_head), false),
+                (ids!(fixture_plan), false), (ids!(fixture_connection), false),
+            ] { self.panel.widget(cx, id).set_visible(cx, show); }
+            for key in [ids!(fixture_arm), ids!(fixture_stop), ids!(fixture_clear)] {
+                self.panel.button(cx, key).set_enabled(cx, false);
+            }
             return;
         }
-        if !s.fixture.open { return; }
-        s.dirty = true;
-        match *cmd {
-            ComponentCmd::Open => {}
-            ComponentCmd::Close => s.set_fixture_menu(false),
-            ComponentCmd::ShowInPane => if let Err(error) = s.show_armed_meter_in_pane() { s.fixture.status = error; },
-            ComponentCmd::Voltage => {
-                let ch = s.fixture.grid.bound_pane.or(s.fixture.voltage_input).unwrap_or_else(|| s.selected_channel());
-                let _ = s.select_workspace_function(ch, None);
+        for (ohms, key) in REFERENCES {
+            highlight_button(cx, &self.panel, key, reference == ohms);
+            self.panel.button(cx, key).set_enabled(cx, !active);
+        }
+        let s = cx.get_global::<Instrument>();
+        let f = &s.fixture;
+        let available = s
+            .capture
+            .as_ref()
+            .and_then(Capture::fixture_route)
+            .is_some();
+        let (value, mut detail) = f.detail();
+        if mode == Mode::Continuity && s.capture.as_ref().is_some_and(Capture::is_on_scope) {
+            if !detail.is_empty() { detail.push_str("   ·   "); }
+            detail.push_str("Chirp on live closure");
+        }
+        let status = format!("{} · {}", MODES.iter().find(|m| m.0 == mode).unwrap().2,
+            if f.drive_status == "Passive" { "Stimulus disarmed" } else { &f.drive_status });
+        let observed = format!(
+            "{} observed breaks   ·   shortest {}   ·   {} sampled",
+            f.breaks,
+            f.shortest.map_or_else(
+                || "—".into(),
+                |t| if f.shortest_sample {
+                    "1 open sample · duration unresolved".into()
+                } else {
+                    seconds(t)
+                }
+            ),
+            seconds(f.observed)
+        );
+        let pts: Vec<String> = f
+            .curve
+            .iter()
+            .map(|(hz, re, im)| format!("{hz:>8.1} Hz    {re:>8.2} Ω    {im:>+8.2} Ω"))
+            .collect();
+        let completed = f.completed && !active && mode == Mode::Impedance;
+        let mut frequency = String::from("Hz ");
+        let mut resistance = String::from("R Ω");
+        let mut reactance = String::from("X Ω");
+        if completed {
+            for &(hz, re, im) in f
+                .curve
+                .iter()
+                .filter(|p| {
+                    TONES
+                        .iter()
+                        .any(|t| (p.0 / f64::from(*t) - 1.).abs() < 0.05)
+                })
+                .take(TONES.len())
+            {
+                use std::fmt::Write as _;
+                let _ = write!(frequency, " {hz:>8.0}");
+                let _ = write!(resistance, " {re:>8.2}");
+                let _ = write!(reactance, " {im:>8.2}");
             }
-            ComponentCmd::Channel(number) => if let Some(ch) = numbered(number).filter(|_| s.fixture.voltage_input.is_some()) { let _ = s.select_workspace_function(ch, None); },
-            ComponentCmd::Mode(ref name) => if let Some(&(mode, ..)) = MODES.iter().find(|(_, known, _)| known == name) { let _ = s.select_workspace_function(s.selected_channel(), Some(mode)); },
-            // The rest is about a component between the leads.
-            _ if s.fixture.voltage_input.is_some() => {}
-            ComponentCmd::Reference(ohms) => if let Err(error) = s.fixture.select_reference(ohms) { s.fixture.status = error; },
-            ComponentCmd::Arm => if let Err(error) = s.start_fixture() { s.fixture.drive_status = error; },
-            ComponentCmd::Stop => s.fixture.stop(),
-            ComponentCmd::Clear => if !s.fixture.armed() { s.fixture.reset(); },
+        }
+        let progress = if active && mode == Mode::Impedance {
+            format!(
+                "Measuring {} Hz   ·   step {} / 5",
+                TONES[f.tone],
+                f.tone + 1
+            )
+        } else {
+            String::new()
+        };
+        let kilo = f.reference_ohms / 1_000;
+        let limit = match f.reference_ohms {
+            1_000 => "1 mA", 10_000 => "100 µA", _ => "10 µA",
+        };
+        let resistor = if kilo == 1 { "1 kΩ".into() } else { format!("1 kΩ + {} kΩ", kilo - 1) };
+        let wiring = format!("AFG OUT → {resistor} → TEST closed → red");
+        let drive = match mode {
+            Mode::Capacitance => format!("Arm for 0–1 V square, 100 Hz · up to {limit}. Capture a full RC edge."),
+            Mode::Impedance => format!("Arm for 0–1 V sine, 100 Hz–10 kHz · up to {limit}. Show ≥3 cycles at 100 Hz."),
+            Mode::Resistance => {
+                let guidance = if f.reference_ohms == 1_000 {
+                    "Suggested DUT range 100 Ω–10 kΩ."
+                } else {
+                    "Reads DUT in parallel with CH2."
+                };
+                format!("Best near {kilo} kΩ. {guidance}\nArm for 1 V DC · up to {limit} through {kilo} kΩ.")
+            }
+            _ => format!("Arm for 1 V DC · {kilo} kΩ reference · up to {limit}."),
+        };
+        for (id, text) in [
+            (ids!(fixture_final), format!("Last point   {value}")),
+            (ids!(fixture_end_hz), frequency),
+            (ids!(fixture_end_r), resistance),
+            (ids!(fixture_end_x), reactance),
+            (ids!(fixture_result), value),
+            (ids!(fixture_detail), detail),
+            (ids!(fixture_state), status),
+            (ids!(fixture_breaks), observed),
+            (ids!(fixture_plan), drive),
+            (ids!(fixture_wiring), wiring.clone()),
+            (ids!(fixture_wiring_done), wiring),
+            (ids!(fixture_progress), progress),
+            (ids!(fixture_curve), pts.join("\n")),
+            (
+                ids!(fixture_connection),
+                if available {
+                    String::new()
+                } else {
+                    "Passive viewer · Arm on scope or supply --control-socket over SSH.".into()
+                },
+            ),
+        ] {
+            self.panel.widget(cx, id).set_text(cx, &text);
+        }
+        for (id, show) in [
+            (ids!(fixture_plan), true),
+            (ids!(fixture_wiring), !completed),
+            (ids!(fixture_wiring_done), completed),
+            (ids!(fixture_result), !completed),
+            (ids!(fixture_detail), !completed),
+            (ids!(fixture_completed), completed),
+            (ids!(fixture_breaks), mode == Mode::Continuity),
+            (ids!(fixture_progress), active && mode == Mode::Impedance),
+            (
+                ids!(fixture_curve),
+                !completed && !pts.is_empty() && mode == Mode::Impedance,
+            ),
+            (
+                ids!(fixture_curve_head),
+                !completed && !pts.is_empty() && mode == Mode::Impedance,
+            ),
+            (ids!(fixture_connection), !available),
+        ] {
+            self.panel.widget(cx, id).set_visible(cx, show);
+        }
+        self.panel
+            .button(cx, ids!(fixture_arm))
+            .set_enabled(cx, available && !active);
+        self.panel
+            .button(cx, ids!(fixture_stop))
+            .set_enabled(cx, active);
+        self.panel
+            .button(cx, ids!(fixture_clear))
+            .set_enabled(cx, !active);
+    }
+    pub fn handle_fixture(&mut self, cx: &mut Cx, actions: &Actions) {
+        let clicked = |cx: &mut Cx, id: &[LiveId]| self.panel.button(cx, id).clicked(actions);
+        let from_channel = clicked(cx, ids!(fixture_meter_open));
+        if from_channel || clicked(cx, ids!(fixture_open)) || clicked(cx, ids!(meter_workspace_open)) {
+            let s = cx.get_global::<Instrument>();
+            let ch = if from_channel && self.has_channel_tabs { self.settings_channel.unwrap_or_else(||s.selected_channel()) } else { s.selected_channel() };
+            if s.preset(ch) == Preset::Wave(RenderMode::Multimeter) {
+                let _ = s.expand_pane_meter(ch);
+            } else {
+                s.open_voltage_meter(ch);
+            }
+            return;
+        }
+        if clicked(cx, ids!(fixture_run_in_pane)) {
+            let s = cx.get_global::<Instrument>();
+            if let Err(e) = s.show_armed_meter_in_pane() { s.fixture.status = e; s.dirty = true; }
+            return;
+        }
+        if clicked(cx, ids!(fixture_back)) {
+            cx.get_global::<Instrument>().set_fixture_menu(false);
+            return;
+        }
+        let s = cx.get_global::<Instrument>();
+        if !s.fixture.open {
+            return;
+        }
+        if clicked(cx, ids!(fixture_dc)) {
+            let s = cx.get_global::<Instrument>();
+            let ch = s.fixture.grid.bound_pane.or(s.fixture.voltage_input).unwrap_or_else(||s.selected_channel());
+            let _ = s.select_workspace_function(ch, None);
+            return;
+        }
+        if cx.get_global::<Instrument>().fixture.voltage_input.is_some() {
+            for (key,ch) in VOLTAGE_KEYS.iter().zip(Channel::ALL) {
+                if clicked(cx,key) {
+                    let _ = cx.get_global::<Instrument>().select_workspace_function(ch, None);
+                    return;
+                }
+            }
+        }
+        for (n, key) in MODE_KEYS.iter().enumerate() {
+            if clicked(cx, key) {
+                let s = cx.get_global::<Instrument>();
+                let _ = s.select_workspace_function(s.selected_channel(), Some(MODES[n].0));
+                return;
+            }
+        }
+        if cx.get_global::<Instrument>().fixture.voltage_input.is_some() { return; }
+        for (ohms, key) in REFERENCES {
+            if clicked(cx, key) {
+                let s = cx.get_global::<Instrument>();
+                if let Err(e) = s.fixture.select_reference(ohms) { s.fixture.status = e; }
+                s.dirty = true;
+                return;
+            }
+        }
+        if clicked(cx, ids!(fixture_arm)) {
+            let s = cx.get_global::<Instrument>();
+            if let Err(err) = s.start_fixture() {
+                s.fixture.drive_status = err;
+            }
+            s.dirty = true;
+        }
+        if clicked(cx, ids!(fixture_stop)) {
+            cx.get_global::<Instrument>().fixture.stop();
+        }
+        if clicked(cx, ids!(fixture_clear)) {
+            let s = cx.get_global::<Instrument>();
+            if !s.fixture.armed() {
+                s.fixture.reset();
+                s.dirty = true;
+            }
         }
     }
-}
-
-#[test]
-fn the_meter_says_how_to_wire_what_it_measures() {
-    assert_eq!([(Some(2), 1_000), (Some(3), 1_000), (None, 1_000), (None, 100_000)].map(wiring_text), [
-        "Two-lead adapter · open TEST. Red to test point, black to ground.",
-        "CH3 tip to test point, ground clip to common. Adapter uses CH2 with TEST open.",
-        "AFG OUT → 1 kΩ → TEST closed → red", "AFG OUT → 1 kΩ + 99 kΩ → TEST closed → red"]);
-    assert_eq!(plan_text((Mode::Diode, 10_000)), "Arm for 1 V DC · 10 kΩ reference · up to 100 µA.");
-    assert_eq!(breaks_text((2, Some((1e-3, true)), 0.5)), "2 observed breaks   ·   shortest 1 open sample · duration unresolved   ·   500.0 ms sampled");
-    assert_eq!(breaks_text((0, None, 2.)), "0 observed breaks   ·   shortest —   ·   2.000 s sampled");
 }
 fn channel_arg(arg: ScriptValue) -> Option<Channel> {
     let n = arg.as_number()?;
@@ -1340,7 +1445,7 @@ pub fn install(vm: &mut ScriptVm, module: ScriptObject) {
             return vm.with_cx(|cx|cx.get_global_ref::<Instrument>().map(|s| s.fixture.reference_ohms))
                 .map_or(NIL,|ohms| f64::from(ohms).into());
         }
-        let Some(n)=arg.as_number().and_then(|v| REFERENCES.into_iter().find(|&r|f64::from(r)==v))
+        let Some(n)=arg.as_number().and_then(|v| REFERENCES.iter().map(|r|r.0).find(|&r|f64::from(r)==v))
             else {return script_err_invalid_args!(vm.trap(),"Match the adapter to 1000, 10000 or 100000 Ω total");};
         let r=vm.with_cx_mut(|cx|{
             let s=cx.get_global::<Instrument>();

@@ -1,44 +1,17 @@
-use crate::{fra::Point, panel_state::Text, *};
-use makepad_widgets::{makepad_platform::thread::{Class, FrameJob, TaskPool}, makepad_script::*};
+use crate::{fra::Point, *};
+use makepad_widgets::makepad_platform::thread::{Class, FrameJob, TaskPool};
 use std::{
     fs,
     io::{self, Write},
     path::PathBuf,
 };
 
-/// `mod.dso.state.response`: the frequency response being collected.
-#[derive(ScriptState)]
-pub struct ResponseState {
-    excitation: u8,
-    response: u8,
-    /// The stored point shown, the number stored, and its record.
-    point: Text<Option<(usize, usize, u64)>>,
-    frequency: Text<Option<f64>>,
-    gain: Text<Option<f64>>,
-    phase: Text<Option<f64>>,
-    message: Arc<str>,
-}
-
-/// `mod.dso.send.response`.
-#[derive(Script, ScriptHook, Clone, Debug, PartialEq)]
-pub enum ResponseCmd {
-    #[pick] Open,
-    Close,
-    Capture,
-    /// The next channel for the excitation or the response.
-    Excitation,
-    Response,
-    #[live(false)] Point(bool),
-    Export,
-    Clear,
-}
-
 #[derive(Default)]
 struct Curve {
     points: Vec<Point>,
     selected: usize,
     session: Option<Instant>,
-    message: Arc<str>,
+    message: String,
     saved: Option<PathBuf>,
 }
 enum Work {
@@ -65,14 +38,14 @@ fn slot(pair: [Channel; 2]) -> usize {
     4 * pair[0].index() + pair[1].index()
 }
 impl Inspector {
-    pub fn message(&self) -> &Arc<str> {
+    pub fn message(&self) -> &str {
         &self.series[slot(self.inputs)].message
     }
     pub fn saved(&self) -> Option<&PathBuf> {
         self.series[slot(self.inputs)].saved.as_ref()
     }
-    fn notice(&mut self, s: impl Into<Arc<str>>) {
-        self.series[slot(self.inputs)].message = s.into();
+    fn notice(&mut self, s: String) {
+        self.series[slot(self.inputs)].message = s;
     }
     pub fn points(&self) -> &[Point] {
         &self.series[slot(self.inputs)].points
@@ -95,7 +68,7 @@ impl Inspector {
             return Err("Choose a captured frequency point".into());
         }
         self.series[slot(self.inputs)].selected = index;
-        self.notice("");
+        self.notice(String::new());
         Ok(())
     }
     pub fn clear(&mut self) -> Result<(), String> {
@@ -104,12 +77,6 @@ impl Inspector {
         }
         self.series[slot(self.inputs)] = Default::default();
         Ok(())
-    }
-    /// The next channel for the excitation (0) or the response (1) that the other does not use.
-    fn cycle_input(&mut self, role: usize) {
-        let next = |ch: Channel| CHANNELS[(ch.index() + 1) % 4];
-        self.inputs[role] = next(self.inputs[role]);
-        if self.inputs[role] == self.inputs[1 - role] { self.inputs[role] = next(self.inputs[role]); }
     }
     pub fn capture(
         &mut self,
@@ -144,7 +111,7 @@ impl Inspector {
             })
             .map_err(|e| e.to_string())?,
         ));
-        self.notice("Measuring tone…");
+        self.notice("Measuring tone…".into());
         Ok(())
     }
     pub fn export(&mut self, pool: &TaskPool) -> Result<(), String> {
@@ -162,7 +129,7 @@ impl Inspector {
             })
             .map_err(|e| e.to_string())?,
         ));
-        self.notice("Saving curve…");
+        self.notice("Saving curve…".into());
         Ok(())
     }
     pub fn poll(&mut self) -> bool {
@@ -181,17 +148,17 @@ impl Inspector {
                 curve.points.insert(pos, p);
                 curve.selected = pos;
                 curve.session = session;
-                curve.message = "".into();
+                curve.message.clear();
                 curve.saved = None;
             }
             Ok(Work::Saved(path)) => {
                 curve.message = format!(
                     "Saved {}",
                     path.file_name().unwrap_or_default().to_string_lossy()
-                ).into();
+                );
                 curve.saved = Some(path);
             }
-            Err(e) => curve.message = e.into(),
+            Err(e) => curve.message = e,
         }
         true
     }
@@ -251,51 +218,113 @@ impl Instrument {
     }
 }
 impl App {
-    pub(super) fn response_state(&self, s: &Instrument) -> ResponseState {
-        let s = &s.fra;
-        let current = s.points().get(s.selected());
-        ResponseState {
-            excitation: s.inputs[0].number(),
-            response: s.inputs[1].number(),
-            point: Text(current.map(|p| (s.selected() + 1, s.points().len(), p.record)), |point| point.map_or_else(|| "No captured points".into(),
-                |(point, count, record)| format!("Stored point {point} / {count}   ·   Record {record}"))),
-            frequency: Text(current.map(|p| p.frequency), |hz| hz.map_or_else(|| "— Hz".into(), |hz| quantity(hz, 4, "Hz", &[(1e6, "M"), (1e3, "k"), (1., "")]))),
-            gain: Text(current.map(|p| p.gain_db), |db| db.map_or_else(|| "— dB".into(), |db| format!("{db:+.2} dB"))),
-            phase: Text(current.map(|p| p.phase_deg), |deg| deg.map_or_else(|| "—°".into(), |deg| format!("{deg:+.2}°"))),
-            message: s.message().clone(),
+    pub fn show_fra(&self, cx: &mut Cx) {
+        let s = &cx.get_global::<Instrument>().fra;
+        let pair = s.inputs;
+        let index = s.selected();
+        let points = s.points();
+        let count = points.len();
+        let current = points.get(index).copied();
+        let record = current.map_or_else(
+            || "No captured points".into(),
+            |p| {
+                format!(
+                    "Stored point {} / {count}   ·   Record {}",
+                    index + 1,
+                    p.record
+                )
+            },
+        );
+        let status = if s.message().is_empty() && current.is_none() {
+            "Capture a stable sine tone on both inputs"
+        } else {
+            s.message()
         }
+        .to_owned();
+        let panel = &self.panel;
+        let label = |cx: &mut Cx, k: &[LiveId], v: &str| panel.widget(cx, k).set_text(cx, v);
+        label(
+            cx,
+            ids!(fra_input),
+            &format!("Excitation   CH{}   ›", pair[0].number()),
+        );
+        label(
+            cx,
+            ids!(fra_output),
+            &format!("Response   CH{}   ›", pair[1].number()),
+        );
+        label(cx, ids!(fra_status), &status);
+        label(cx, ids!(fra_record), &record);
+        label(
+            cx,
+            ids!(fra_frequency),
+            &current.map_or_else(
+                || "— Hz".into(),
+                |p| quantity(p.frequency, 4, "Hz", &[(1e6, "M"), (1e3, "k"), (1., "")]),
+            ),
+        );
+        label(
+            cx,
+            ids!(fra_gain),
+            &current.map_or_else(|| "— dB".into(), |p| format!("{:+.2} dB", p.gain_db)),
+        );
+        label(
+            cx,
+            ids!(fra_phase),
+            &current.map_or_else(|| "—°".into(), |p| format!("{:+.2}°", p.phase_deg)),
+        );
     }
-
-    pub(super) fn response_command(&mut self, cx: &mut Cx, cmd: &ResponseCmd) {
+    pub fn handle_fra(&mut self, cx: &mut Cx, actions: &Actions) {
+        let panel = self.panel.clone();
+        let tap = |cx: &mut Cx, id: &[LiveId]| panel.button(cx, id).clicked(actions);
+        if tap(cx, ids!(fra_open)) {
+            cx.get_global::<Instrument>().set_fra_menu(true);
+            return;
+        }
+        if !cx.get_global::<Instrument>().fra.open {
+            return;
+        }
+        if tap(cx, ids!(fra_back)) {
+            cx.get_global::<Instrument>().set_fra_menu(false);
+            return;
+        }
         let pool = cx.task_pool();
-        let s = cx.get_global::<Instrument>();
-        if *cmd == ResponseCmd::Open { return s.set_fra_menu(true); }
-        if !s.fra.open { return; }
-        s.dirty = true;
-        let result = match *cmd {
-            ResponseCmd::Open => return,
-            ResponseCmd::Close => return s.set_fra_menu(false),
-            ResponseCmd::Capture => s.capture_tone(&pool),
-            ResponseCmd::Excitation => { s.fra.cycle_input(0); Ok(()) }
-            ResponseCmd::Response => { s.fra.cycle_input(1); Ok(()) }
-            ResponseCmd::Point(next) => {
-                let index = s.fra.selected();
-                s.fra.select(if next { (index + 1).min(s.fra.points().len().saturating_sub(1)) } else { index.saturating_sub(1) })
+        let input = tap(cx, ids!(fra_input));
+        let output = tap(cx, ids!(fra_output));
+        let r = if input || output {
+            let s = &mut cx.get_global::<Instrument>().fra;
+            let mut pair = s.inputs;
+            let i = usize::from(output);
+            for _ in 0..4 {
+                pair[i] = CHANNELS[(pair[i].index() + 1) % 4];
+                if pair[i] != pair[1 - i] {
+                    break;
+                }
             }
-            ResponseCmd::Export => s.fra.export(&pool),
-            ResponseCmd::Clear => s.fra.clear(),
+            s.inputs(pair)
+        } else if tap(cx, ids!(fra_capture)) {
+            cx.get_global::<Instrument>().capture_tone(&pool)
+        } else if tap(cx, ids!(fra_export)) {
+            cx.get_global::<Instrument>().fra.export(&pool)
+        } else if tap(cx, ids!(fra_clear)) {
+            cx.get_global::<Instrument>().fra.clear()
+        } else {
+            let next = tap(cx, ids!(fra_next));
+            if !next && !tap(cx, ids!(fra_prev)) {
+                return;
+            }
+            let s = &mut cx.get_global::<Instrument>().fra;
+            let index = s.selected();
+            s.select(if next {
+                (index + 1).min(s.points().len().saturating_sub(1))
+            } else {
+                index.saturating_sub(1)
+            })
         };
-        if let Err(error) = result { s.fra.notice(error); }
-    }
-}
-
-#[test]
-fn an_input_cycles_past_the_one_the_other_uses() {
-    let mut s = Inspector::default();
-    s.cycle_input(0);
-    assert_eq!(s.inputs, [Channel::Ch3, Channel::Ch2]);
-    for expected in [Channel::Ch4, Channel::Ch1, Channel::Ch2, Channel::Ch4] {
-        s.cycle_input(1);
-        assert_eq!(s.inputs, [Channel::Ch3, expected]);
+        let s = cx.get_global::<Instrument>();
+        if let Err(e) = r {
+            s.fra.notice(e)
+        }
+        s.dirty = true;
     }
 }

@@ -2,35 +2,26 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
-use mod.dso.send.*
-
-let up = mod.dso.state.panel
-let now = mod.dso.state.network
-let pair = mod.dso.state.pairing
-let web = mod.dso.state.browser
-let OnOff = |on| if on {"on"} else {"off"}
-let Digit = |text| Act(text, || network(NetworkCmd.Type(text)))
 
 let PairRow = Row{visible: false height: 44 spacing: 8}
-let Revoke = |row| Key{text: "Revoke" on_click: || network(NetworkCmd.Revoke(row)) bind +: {disabled: || !pair.idle}}
 let PairName = Ink{width: Fill padding: 0}
 let QrCard = RoundedView{visible: false width: Fit height: Fit padding: 6 draw_bg.color: #xffffff draw_bg.border_radius: 10.0}
 // Both codes are this size, whatever their text: a whole number of points for each module of the longest.
 let Code = DsoQrView{width: 212 height: 212}
 
-mod.dso.panels.network_panel = ScrollYView{visible: false bind +: {visible: || up.page == "network"} width: Fill height: Fill flow: Down spacing: 6
-    ControlGroup{network_back := Key{text: "‹  System" on_click: || network(NetworkCmd.Back)} SectionTitle{width: Fill text: "Network & SSH"} network_refresh := Key{text: "Refresh" on_click: || network(NetworkCmd.Refresh) bind +: {disabled: || !now.idle}}}
+mod.dso.panels.network_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 6
+    ControlGroup{network_back := Key{text: "‹  System"} SectionTitle{width: Fill text: "Network & SSH"} network_refresh := Key{text: "Refresh"}}
     // The space below keeps the next section's first line whole: on the next page of the 600 px panel.
-    web_section := View{visible: false bind +: {visible: || web.shown} width: Fill height: Fit flow: Down spacing: 6 padding: Inset{bottom: 14}
+    web_section := View{visible: false width: Fill height: Fit flow: Down spacing: 6 padding: Inset{bottom: 14}
         SectionTitle{text: "Open in a Browser"}
         View{width: Fill height: Fit flow: Right spacing: 14
             Section{spacing: 6
                 Caption{padding: 0 text: "On this network"}
-                web_url := Value{width: Fill padding: 0 bind +: {text: || if web.url == nil {"Not served on this network"} else {web.url}}}
-                web_url_other := Caption{width: Fill padding: 0 bind +: {text: || web.other}}
+                web_url := Value{width: Fill padding: 0 text: ""}
+                web_url_other := Caption{width: Fill padding: 0 text: ""}
                 View{width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
-                    web_url_card := QrCard{bind +: {visible: || web.url != nil} web_url_qr := Code{bind +: {text: || web.url}}}
-                    web_url_note := Caption{visible: false bind +: {visible: || web.url != nil} width: Fill padding: 0 draw_text.wrap: Words text: "Anyone on this network can see and control the instrument there."}
+                    web_url_card := QrCard{web_url_qr := Code{}}
+                    web_url_note := Caption{visible: false width: Fill padding: 0 draw_text.wrap: Words text: "Anyone on this network can see and control the instrument there."}
                 }
             }
             Section{spacing: 6
@@ -38,79 +29,75 @@ mod.dso.panels.network_panel = ScrollYView{visible: false bind +: {visible: || u
                 Value{width: Fill padding: 0 text: "Single-use link"}
                 Caption{width: Fill padding: 0 text: "for one browser on any network"}
                 View{width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
-                    web_link_card := QrCard{bind +: {visible: || web.link} web_link_qr := Code{}}
+                    web_link_card := QrCard{web_link_qr := Code{}}
                     View{width: Fill height: Fit flow: Down spacing: 6
-                        web_link_state := Caption{width: Fill padding: 0 draw_text.wrap: Words bind +: {text: || web.state}}
-                        web_link_new := Cycle(|| if web.active {"New Link"} else {"Show Link"}, || network(NetworkCmd.NewLink))
-                        web_link_end := Choice{visible: false bind +: {visible: || web.active} text: "End Link" on_click: || network(NetworkCmd.EndLink)}
+                        web_link_state := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
+                        web_link_new := Choice{text: "Show Link"}
+                        web_link_end := Choice{visible: false text: "End Link"}
                     }
                 }
             }
         }
         Rule{}
     }
-    pair_section := View{visible: false bind +: {visible: || pair.shown} width: Fill height: Fit flow: Down spacing: 6
+    pair_section := View{visible: false width: Fill height: Fit flow: Down spacing: 6
         SectionTitle{text: "AI & Laptop Pairing"}
-        network_api_url := Value{width: Fill padding: 0 bind +: {text: || pair.address}}
-        pair_identity := Caption{width: Fill padding: 0 draw_text.wrap: Words bind +: {text: || pair.identity}}
-        pair_hint := Caption{width: Fill padding: 0 draw_text.wrap: Words text: "On your laptop run  dso-ai.py pair  and compare the codes."}
-        pair_actions := Choices{bind +: {visible: || pair.qr == nil} pair_qr_show := Act("Show QR Code", || network(NetworkCmd.ShowCode)) network_api_pair := Guard("Manual key", || pair.key_shown, || network(NetworkCmd.ManualKey))}
-        network_api_code := Caption{visible: false bind +: {visible: || pair.key_shown} width: Fill padding: 0 draw_text.wrap: Words text: ""}
+        network_api_url := Value{width: Fill padding: 0 text: ""}
+        pair_identity := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
+        pair_hint := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
+        pair_actions := Choices{pair_qr_show := Choice{text: "Show QR Code"} network_api_pair := Choice{text: "Manual key"}}
+        network_api_code := Caption{visible: false width: Fill padding: 0 draw_text.wrap: Words text: ""}
         Caption{padding: 0 text: "Paired devices"}
-        pair_none := Ink{visible: false bind +: {visible: || pair.device1 == nil} width: Fill padding: 0 text: "None yet"}
-        pair_row_0 := PairRow{bind +: {visible: || pair.device1 != nil} pair_name_0 := PairName{bind +: {text: || pair.device1}} pair_revoke_0 := Revoke(0)}
-        pair_row_1 := PairRow{bind +: {visible: || pair.device2 != nil} pair_name_1 := PairName{bind +: {text: || pair.device2}} pair_revoke_1 := Revoke(1)}
-        pair_row_2 := PairRow{bind +: {visible: || pair.device3 != nil} pair_name_2 := PairName{bind +: {text: || pair.device3}} pair_revoke_2 := Revoke(2)}
-        pair_row_3 := PairRow{bind +: {visible: || pair.device4 != nil} pair_name_3 := PairName{bind +: {text: || pair.device4}} pair_revoke_3 := Revoke(3)}
-        pair_more := Choice{visible: false on_click: || network(NetworkCmd.MoreDevices) bind +: {visible: || pair.more != nil text: || pair.more}}
-        network_api_revoke := Choice{visible: false text: "Revoke All" on_click: || network(NetworkCmd.RevokeAll) bind +: {visible: || pair.revocable disabled: || !pair.idle}}
+        pair_none := Ink{width: Fill padding: 0 text: "None yet"}
+        pair_row_0 := PairRow{pair_name_0 := PairName{} pair_revoke_0 := Key{text: "Revoke"}}
+        pair_row_1 := PairRow{pair_name_1 := PairName{} pair_revoke_1 := Key{text: "Revoke"}}
+        pair_row_2 := PairRow{pair_name_2 := PairName{} pair_revoke_2 := Key{text: "Revoke"}}
+        pair_row_3 := PairRow{pair_name_3 := PairName{} pair_revoke_3 := Key{text: "Revoke"}}
+        pair_more := Choice{visible: false text: ""}
+        network_api_revoke := Choice{visible: false text: "Revoke All"}
         Rule{}
     }
-    network_main := View{bind +: {visible: || now.page == "main"} width: Fill height: Fit flow: Right spacing: 14
+    network_main := View{width: Fill height: Fit flow: Right spacing: 14
     Section{spacing: 4
-    network_login := Value{width: Fill padding: 0 bind +: {text: || now.login}}
-    network_link := Ink{width: Fill padding: 0 draw_text.wrap: Words bind +: {text: || now.link}}
-    network_route := Caption{width: Fill padding: 0 draw_text.wrap: Words bind +: {text: || now.route}}
+    network_login := Value{width: Fill padding: 0 text: "Waiting for the instrument IPv4 address"}
+    network_link := Ink{width: Fill padding: 0 draw_text.wrap: Words text: ""}
+    network_route := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
     Rule{}
     Caption{padding: 0 text: "Trusted networks"}
-    network_lan := Ink{width: Fill padding: 0 draw_text.wrap: Words bind +: {text: || now.lan}}
-    network_pending := Caption{width: Fill padding: 0 draw_text.wrap: Words bind +: {text: || now.pending}}
-    network_edit := Choice{visible: false text: "Edit IPv4 allowlist…" on_click: || network(NetworkCmd.Edit) bind +: {visible: || now.local && now.editable disabled: || !now.writable}}
+    network_lan := Ink{width: Fill padding: 0 draw_text.wrap: Words text: ""}
+    network_pending := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
+    network_edit := Choice{visible: false text: "Edit IPv4 allowlist…"}
     }
     Section{spacing: 4
     Caption{padding: 0 text: "SSH access"}
-    network_ssh_state := Ink{width: Fill padding: 0 draw_text.wrap: Words bind +: {text: || now.ssh_state}}
-    network_fingerprint := Caption{width: Fill padding: 0 draw_text.wrap: Words bind +: {text: || now.fingerprint}}
-    network_keys := Ink{width: Fill padding: 0 bind +: {text: || now.keys}}
-    network_owner := Caption{width: Fill padding: 0 draw_text.wrap: Words bind +: {text: || if now.local {"To grant a Mac or AI SSH access, import its public Ed25519 .pub file from the USB OOS/ folder. Compare fingerprints before trusting it."} else {"Read-only viewer. Copy the Mac’s public key (usually ~/.ssh/id_ed25519.pub) into OOS/ on USB, then choose Import USB public key on the instrument."}}}
-    network_ssh_actions := Choices{visible: false bind +: {visible: || now.local && now.known}
-        network_ssh := Choice{on_click: || network(NetworkCmd.Ssh) bind +: {text: || "SSH   " + OnOff(now.ssh) disabled: || !now.writable}}
-        network_password := Choice{on_click: || network(NetworkCmd.Password) bind +: {text: || "Password login   " + OnOff(now.password) disabled: || !now.writable}}
-    }
-    network_ssh_review := Choice{visible: false text: "Review SSH changes…" on_click: || network(NetworkCmd.ReviewSsh) bind +: {visible: || now.local && now.ssh_changed}}
-    network_usb := Choice{visible: false text: "Import USB public key…" on_click: || network(NetworkCmd.Usb) bind +: {visible: || now.local disabled: || !(now.writable && now.idle)}}
+    network_ssh_state := Ink{width: Fill padding: 0 draw_text.wrap: Words text: ""}
+    network_fingerprint := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
+    network_keys := Ink{width: Fill padding: 0 text: ""}
+    network_owner := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
+    network_ssh_actions := Choices{visible: false network_ssh := Choice{text: "SSH"} network_password := Choice{text: "Password login"}}
+    network_ssh_review := Choice{visible: false text: "Review SSH changes…"}
+    network_usb := Choice{visible: false text: "Import USB public key…"}
     }
     }
-    network_editor := View{visible: false bind +: {visible: || now.page == "editor"} width: Fill height: Fit flow: Down spacing: 4
-        network_list := Caption{width: Fill draw_text.wrap: Words bind +: {text: || now.list}}
-        Choices{network_pick := Choice{on_click: || network(NetworkCmd.Pick) bind +: {text: || if now.pick == nil {"Empty list"} else {now.pick + "   ›"} disabled: || !now.more_subnets}} network_remove := Guard("Remove subnet", || now.pick == nil, || network(NetworkCmd.Remove))}
-        network_entry := Value{width: Fill bind +: {text: || if now.entry == "" {"Enter network / prefix"} else {now.entry}}}
-        Choices{net_1 := Digit("1") net_2 := Digit("2") net_3 := Digit("3") net_dot := Digit(".")}
-        Choices{net_4 := Digit("4") net_5 := Digit("5") net_6 := Digit("6") net_slash := Digit("/")}
-        Choices{net_7 := Digit("7") net_8 := Digit("8") net_9 := Digit("9") net_del := Choice{text: "⌫" a11y_name: "Delete digit" on_click: || network(NetworkCmd.Delete)}}
-        Choices{net_clear := Act("Clear", || network(NetworkCmd.Clear)) net_0 := Digit("0") network_add := Guard("Add subnet", || now.entry == "", || network(NetworkCmd.Add))}
-        Choices{network_cancel_edit := Act("Discard", || network(NetworkCmd.Discard)) network_lan_review := Guard("Review for next boot…", || !(now.writable && now.lan_changed), || network(NetworkCmd.ReviewLan))}
+    network_editor := View{visible: false width: Fill height: Fit flow: Down spacing: 4
+        network_list := Caption{width: Fill draw_text.wrap: Words text: ""}
+        Choices{network_pick := Choice{text: "Next subnet"} network_remove := Choice{text: "Remove subnet"}}
+        network_entry := Value{width: Fill text: "Enter IPv4/prefix"}
+        Choices{net_1 := Choice{text: "1"} net_2 := Choice{text: "2"} net_3 := Choice{text: "3"} net_dot := Choice{text: "."}}
+        Choices{net_4 := Choice{text: "4"} net_5 := Choice{text: "5"} net_6 := Choice{text: "6"} net_slash := Choice{text: "/"}}
+        Choices{net_7 := Choice{text: "7"} net_8 := Choice{text: "8"} net_9 := Choice{text: "9"} net_del := Choice{text: "⌫" a11y_name: "Delete digit"}}
+        Choices{net_clear := Choice{text: "Clear"} net_0 := Choice{text: "0"} network_add := Choice{text: "Add subnet"}}
+        Choices{network_cancel_edit := Choice{text: "Discard"} network_lan_review := Choice{text: "Review for next boot…"}}
     }
-    network_key_picker := View{visible: false bind +: {visible: || now.page == "keys"} width: Fill height: Fit flow: Down spacing: 4
-        network_candidate := Caption{width: Fill draw_text.wrap: Words bind +: {text: || now.candidate}}
-        Choices{network_key_back := Act("Cancel", || network(NetworkCmd.BackKey)) network_key_next := Guard("Next key", || !now.more_keys, || network(NetworkCmd.NextKey)) network_key_review := Guard("Review import…", || !(now.writable && now.candidate_new), || network(NetworkCmd.ReviewKey))}
+    network_key_picker := View{visible: false width: Fill height: Fit flow: Down spacing: 4
+        network_candidate := Caption{width: Fill draw_text.wrap: Words text: ""}
+        Choices{network_key_back := Choice{text: "Cancel"} network_key_next := Choice{text: "Next key"} network_key_review := Choice{text: "Review import…"}}
     }
-    network_notice := Caption{visible: false width: Fill draw_text.wrap: Words bind +: {visible: || now.notice != "" text: || now.notice}}
-    // Only a touch on the instrument confirms, so the button sends nothing.
-    network_review := View{visible: false bind +: {visible: || now.page == "review"} width: Fill height: Fit flow: Down spacing: 6
+    network_notice := Caption{width: Fill draw_text.wrap: Words text: ""}
+    network_review := View{visible: false width: Fill height: Fit flow: Down spacing: 6
         Rule{}
         Caption{text: "REVIEW ON THE INSTRUMENT"}
-        network_summary := Ink{width: Fill draw_text.wrap: Words bind +: {text: || now.summary}}
-        Choices{network_cancel := Act("Cancel", || network(NetworkCmd.Cancel)) network_confirm := Choice{bind +: {text: || now.confirm disabled: || !(now.writable && now.idle)}}}
+        network_summary := Ink{width: Fill draw_text.wrap: Words text: ""}
+        Choices{network_cancel := Choice{text: "Cancel"} network_confirm := Choice{text: "Confirm change"}}
     }
 }

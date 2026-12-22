@@ -2,10 +2,6 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
-use mod.dso.send.*
-
-let up = mod.dso.state.panel
-let live = mod.dso.state.readout
 
 let sheet_color = fn(uv: vec2, glass: vec4, accent: vec4) -> vec3 {
     let unicorn = mix(vec3(0.147, 0.106, 0.225), vec3(0.200, 0.114, 0.206), uv.x)
@@ -30,32 +26,32 @@ mod.dso.panels.settings_modal = View{visible: false width: Fill height: Fill flo
     settings_scrim := View{width: Fill height: Fill cursor: MouseCursor.Default grab_key_focus: false}
     settings_sheet := View{width: Fill{max: 892} height: Fill{max: 560} flow: Overlay
         controls_drawer := View{width: Fill height: Fill flow: Overlay
-            settings_contents := CachedView{bind +: {visible: || !up.staged} width: Fill height: Fill flow: Down spacing: 6
+            settings_contents := CachedView{width: Fill height: Fill flow: Down spacing: 6
                 padding: Inset{left: 16 right: 16 top: 10 bottom: 10}
                 draw_bg +: {phase: uniform(1.0) pixel: fn(){return self.image.sample(self.pos * self.scale + self.shift) * self.phase}}
                 tabs_mount := View{visible: false}
                 Rule{}
-                settings_body_row := View{width: Fill height: Fill flow: Right bind +: {visible: || !up.confirming}
+                settings_body_row := View{width: Fill height: Fill flow: Right
                     settings_pages := View{width: Fill height: Fill flow: Down
-                        settings_page_content := View{width: Fill height: Fill flow: Down bind +: {visible: || !up.palette}
-                            drawer_settings := ScrollYView{width: Fill height: Fill flow: Down bind +: {visible: || up.tab == "channel"}}
+                        settings_page_content := View{width: Fill height: Fill flow: Down
+                            drawer_settings := ScrollYView{width: Fill height: Fill flow: Down}
                         }
                     }
                     settings_pager := View{visible: false width: 50 height: Fill flow: Down align: Align{x: 1.0 y: 0.5} spacing: 3
-                        settings_prev := StepKey{height: Fill{max: 44} text: "↑" a11y_name: "Previous screen of settings" on_click: || panel(PanelCmd.Scroll(false))}
+                        settings_prev := StepKey{height: Fill{max: 44} text: "↑" a11y_name: "Previous screen of settings"}
                         settings_position := Caption{width: 44 padding: 0 align: Align{x: 0.5} text: ""}
-                        settings_next := StepKey{height: Fill{max: 44} text: "↓" a11y_name: "Next screen of settings" on_click: || panel(PanelCmd.Scroll(true))}
+                        settings_next := StepKey{height: Fill{max: 44} text: "↓" a11y_name: "Next screen of settings"}
                     }
                 }
-                reset_confirm := Face{visible: false bind +: {visible: || up.confirming} width: Fill height: Fill flow: Down spacing: 12 padding: 14
+                reset_confirm := Face{visible: false width: Fill height: Fill flow: Down spacing: 12 padding: 14
                     Ink{width: Fill text: "Restore instrument defaults? This replaces the current acquisition setup."}
-                    Choices{reset_cancel := Act("Cancel", || panel(PanelCmd.Restore(false))) reset_apply := Act("Restore defaults", || panel(PanelCmd.Restore(true)))}
+                    Choices{reset_cancel := Choice{text: "Cancel"} reset_apply := Choice{text: "Restore defaults"}}
                 }
                 Rule{}
                 quickbar_mount := View{visible: false}
                 Row{height: 18
-                    link_state := Caption{width: Fill padding: 0 text: "Connecting to instrument" bind +: {text: || live.link}}
-                    Caption{padding: Inset{right: 6} text: "Ethernet"} ethernet_ip := Caption{padding: 0 text: "—" bind +: {text: || live.ethernet}}
+                    link_state := Caption{width: Fill padding: 0 text: "Connecting to instrument"}
+                    Caption{padding: Inset{right: 6} text: "Ethernet"} ethernet_ip := Caption{padding: 0 text: "—"}
                 }
             }
             View{width: Fill height: Fill new_batch: true

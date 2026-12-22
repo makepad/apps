@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use super::{panel_state::Text, *};
+use super::*;
 use makepad_os_dwc3_gadget::{
     descriptors::{configuration, MIDI_OUT, SERIAL_IN, SERIAL_OUT},
     gadget::{Error as UsbError, GadgetEngine, GadgetTransport, Result as UsbResult, VirtualHostSim},
@@ -11,53 +11,24 @@ use std::{collections::VecDeque, fmt::Write as _};
 use GadgetProfile::{CdcSerial, CompositeDebug, HidKeyboard, HidMouse, UsbMidi};
 
 const AWAITING: &str = "Hardware OTG (0xfe80_0000) awaiting kernel binding";
-const PROFILES: [(GadgetProfile, &str); 5] = [(HidKeyboard, "keyboard"), (UsbMidi, "midi"), (HidMouse, "mouse"), (CdcSerial, "serial"), (CompositeDebug, "composite")];
-
-fn profile_name(profile: GadgetProfile) -> &'static str {
-    PROFILES.iter().find(|(known, _)| *known == profile).map_or("", |(_, name)| name)
-}
-
-fn named_profile(name: &str) -> Option<GadgetProfile> {
-    PROFILES.iter().find(|(_, known)| *known == name).map(|(profile, _)| *profile)
-}
-
-/// `mod.dso.state.usb`: the USB device the port acts as.
-#[derive(ScriptState)]
-pub struct UsbState {
-    badge: &'static str,
-    connected: bool,
-    /// A host in this app takes the place of the port.
-    simulated: bool,
-    notice: Arc<str>,
-    counts: Text<[u64; 4]>,
-    /// A `PROFILES` name.
-    profile: &'static str,
-    /// The controls shown: the profile's, or the one chosen of a composite device.
-    surface: &'static str,
-    modifiers: u8,
-    caps: bool,
-    num: bool,
-    scroll: bool,
-    note: Arc<str>,
-    octave: u8,
-    velocity: u8,
-    modulation: u8,
-    cutoff: u8,
-    bend: Text<i32>,
-    sustain: bool,
-    buttons: u8,
-    delta: Text<(i32, i32)>,
-    lines: Arc<str>,
-    console: Arc<str>,
-    typed: Arc<str>,
-    endpoints: Arc<str>,
-    /// "all", "setup" or "data".
-    filter: &'static str,
-    packets: Arc<str>,
-}
-
-const FILTERS: [&str; 3] = ["all", "setup", "data"];
-
+const PROFILES: [(&[LiveId], GadgetProfile); 5] = [
+    (ids!(usb_keyboard), HidKeyboard),
+    (ids!(usb_midi), UsbMidi),
+    (ids!(usb_mouse), HidMouse),
+    (ids!(usb_serial), CdcSerial),
+    (ids!(usb_composite), CompositeDebug),
+];
+const TABS: [(&[LiveId], GadgetProfile); 3] = [
+    (ids!(usb_tab_k), HidKeyboard),
+    (ids!(usb_tab_i), UsbMidi),
+    (ids!(usb_tab_m), HidMouse),
+];
+const MODS: [(&[LiveId], u8); 4] = [
+    (ids!(usb_ctrl), 1),
+    (ids!(usb_shift), 2),
+    (ids!(usb_alt), 4),
+    (ids!(usb_cmd), 8),
+];
 pub struct Panel {
     pub(super) open: bool,
     engine: GadgetEngine,
@@ -70,9 +41,6 @@ pub struct Panel {
     rev: u64,
     last_service: Instant,
     log_dirty: bool,
-    log: Arc<str>,
-    /// Serial text not sent yet.
-    typed: Arc<str>,
     pub(super) input_generation: u64,
     modifiers: u8,
     keys: Vec<u8>,
@@ -102,8 +70,6 @@ impl Default for Panel {
             rev: 0,
             last_service: Instant::now(),
             log_dirty: true,
-            log: "".into(),
-            typed: "".into(),
             input_generation: 0,
             modifiers: 0,
             keys: Vec::new(),
@@ -284,15 +250,6 @@ impl Panel {
         r.keys[0] = k;
         self.engine.keyboard(r)?;
         self.report_key()
-    }
-    pub(super) fn hold_key(&mut self, key: u8, down: bool) {
-        let result = self.key(key, down);
-        self.feedback(result)
-    }
-    pub(super) fn hold_button(&mut self, mask: u8, down: bool) {
-        if down { self.buttons |= mask } else { self.buttons &= !mask }
-        let result = self.engine.mouse(MouseReport { buttons: self.buttons, ..Default::default() });
-        self.feedback(result)
     }
     pub(super) fn note(&mut self, n: u8, down: bool) {
         let p = if down {
@@ -520,51 +477,20 @@ pub(super) fn status(vm: &mut ScriptVm) -> ScriptValue {
 
 #[path = "usb_gadget_controls.rs"]
 mod controls;
-pub use controls::UsbCmd;
 
 impl App {
-    fn usb_state(&self, p: &Panel) -> UsbState {
-        let c = p.engine.telemetry.counters;
-        let (coding, lines) = (p.engine.coding, p.engine.lines);
-        let lamp = |on: bool| if on { "●" } else { "○" };
-        let parity = ["N", "O", "E", "M", "S"][usize::from(coding.parity)];
-        let stops = ["1", "1.5", "2"][usize::from(coding.stop_bits)];
-        UsbState {
-            badge: p.badge(),
-            connected: p.engine.state != DeviceState::Detached,
-            simulated: p.sim,
-            notice: p.message().into(),
-            counts: Text([c.tx_bytes, c.tx_packets, c.rx_bytes, c.rx_packets],
-                |[sent, out, received, inward]| format!("TX {sent} B / {out} pkt   RX {received} B / {inward} pkt")),
-            profile: profile_name(p.engine.profile),
-            surface: profile_name(p.surface()),
-            modifiers: p.modifiers,
-            caps: p.engine.leds.caps(),
-            num: p.engine.leds.num(),
-            scroll: p.engine.leds.scroll(),
-            note: p.last_note.as_str().into(),
-            octave: p.octave,
-            velocity: p.velocity,
-            modulation: p.modulation,
-            cutoff: p.cutoff,
-            bend: Text(i32::from(p.bend) - 8192, |bend| format!("Bend · {bend:+}")),
-            sustain: p.sustain,
-            buttons: p.buttons,
-            delta: Text(p.delta, |(x, y)| format!("dX {x:+}   dY {y:+}")),
-            lines: format!("{} DTR   {} RTS   {} {}{parity}{stops}", lamp(lines.dtr), lamp(lines.rts), coding.baud, coding.data_bits).into(),
-            console: p.console.iter().rev().map(String::as_str).collect::<Vec<_>>().join("\n").into(),
-            typed: p.typed.clone(),
-            endpoints: p.endpoints().into(),
-            filter: FILTERS[usize::from(p.filter)],
-            packets: p.log.clone(),
-        }
-    }
-
     pub(super) fn tick_usb_gadget(&mut self, cx: &mut Cx) -> bool {
-        let state = cx.get_global::<Instrument>();
-        let p = &mut state.usb_gadget;
+        let p = &mut cx.get_global::<Instrument>().usb_gadget;
         if !p.open {
-            state.dirty |= self.shown_usb.take().is_some();
+            if self.shown_usb.take().is_some() {
+                self.panel
+                    .widget(cx, ids!(usb_gadget_workspace))
+                    .set_visible(cx, false);
+                self.panel
+                    .widget(cx, ids!(instrument_workspace))
+                    .set_visible(cx, true);
+                self.panel.redraw(cx);
+            }
             return false;
         }
         let r = p.service();
@@ -572,16 +498,142 @@ impl App {
             p.feedback(r)
         }
         let stamp = (p.rev, p.engine.telemetry.sequence());
-        let shown = self.shown_usb.replace(stamp);
-        if shown == Some(stamp) { return true; }
-        if std::mem::take(&mut p.log_dirty) || shown.is_none_or(|(_, seq)| seq != stamp.1) { p.log = p.packets().into(); }
-        if shown.is_none() {
-            (self.settings_system, self.settings_logic, self.settings_swipe) = (true, false, None);
-            let now = self.panel_state(state, Some("usb"), false, None);
-            cx.publish_state(now);
+        if self.shown_usb == Some(stamp) {
+            return true;
         }
-        let now = self.usb_state(&cx.get_global::<Instrument>().usb_gadget);
-        cx.publish_state(now);
+        let first = self.shown_usb.is_none();
+        let rebuild_log = first || p.log_dirty || self.shown_usb.is_some_and(|(_, seq)| seq != stamp.1);
+        p.log_dirty = false;
+        let packets = rebuild_log.then(|| p.packets());
+        self.shown_usb = Some(stamp);
+        let sim = p.sim;
+        let filter = p.filter;
+        let surface = p.surface();
+        let profile = p.engine.profile;
+        let leds = p.engine.leds;
+        let mods = p.modifiers;
+        let sustain = p.sustain;
+        let buttons = p.buttons;
+        let c = p.engine.telemetry.counters;
+        let coding = p.engine.coding;
+        let lines = p.engine.lines;
+        let parity = ["N", "O", "E", "M", "S"][usize::from(coding.parity)];
+        let stops = ["1", "1.5", "2"][usize::from(coding.stop_bits)];
+        let message = p.message().to_string();
+        let labels = [
+            (ids!(usb_badge), p.badge().into()),
+            (
+                ids!(usb_counts),
+                format!(
+                    "TX {} B / {} pkt   RX {} B / {} pkt",
+                    c.tx_bytes, c.tx_packets, c.rx_bytes, c.rx_packets
+                ),
+            ),
+            (
+                ids!(usb_connect),
+                if p.engine.state == DeviceState::Detached {
+                    "Connect".into()
+                } else {
+                    "Re-Enumerate".into()
+                },
+            ),
+            (
+                ids!(usb_host),
+                format!("Host Sim {}", if sim { "●" } else { "○" }),
+            ),
+            (ids!(usb_notice), message.clone()),
+            (ids!(usb_oct), p.octave.to_string()),
+            (ids!(usb_vel), p.velocity.to_string()),
+            (ids!(usb_mod), format!("Mod · {}", p.modulation)),
+            (ids!(usb_cut), format!("Cutoff · {}", p.cutoff)),
+            (ids!(usb_bend), format!("Bend · {:+}", i32::from(p.bend) - 8192)),
+            (ids!(usb_note), p.last_note.clone()),
+            (
+                ids!(usb_delta),
+                format!("dX {:+}   dY {:+}", p.delta.0, p.delta.1),
+            ),
+            (
+                ids!(usb_lines),
+                format!(
+                    "{} DTR   {} RTS   {} {}{}{}",
+                    if lines.dtr { "●" } else { "○" },
+                    if lines.rts { "●" } else { "○" },
+                    coding.baud,
+                    coding.data_bits,
+                    parity,
+                    stops
+                ),
+            ),
+            (ids!(usb_endpoints), p.endpoints()),
+            (
+                ids!(usb_console),
+                p.console
+                    .iter()
+                    .rev()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        ];
+        if let Some(log) = packets {
+            self.panel.widget(cx, ids!(usb_packets)).set_text(cx, &log);
+        }
+        if first {
+            self.settings_system = true;
+            self.settings_logic = false;
+            self.settings_swipe = None;
+            for id in [
+                ids!(audio_workspace),
+                ids!(fixture_workspace),
+                ids!(instrument_workspace),
+            ] {
+                self.panel.widget(cx, id).set_visible(cx, false)
+            }
+            self.panel
+                .widget(cx, ids!(usb_gadget_workspace))
+                .set_visible(cx, true);
+        }
+        for (id, on) in [
+            (ids!(usb_tabs), profile == CompositeDebug),
+            (ids!(usb_keys), surface == HidKeyboard),
+            (ids!(usb_music), surface == UsbMidi),
+            (ids!(usb_pointer), surface == HidMouse),
+            (ids!(usb_terminal), surface == CdcSerial),
+            (ids!(usb_notice), !message.is_empty()),
+            (ids!(usb_host_led), sim),
+            (ids!(usb_host_serial), sim),
+            (ids!(usb_host_midi), sim),
+        ] {
+            self.panel.widget(cx, id).set_visible(cx, on);
+        }
+        for (id, text) in labels {
+            self.panel.widget(cx, id).set_text(cx, &text);
+        }
+        for (id, p) in PROFILES {
+            highlight_button(cx, &self.panel, id, p == profile)
+        }
+        for (id, p) in TABS {
+            highlight_button(cx, &self.panel, id, p == surface)
+        }
+        for (id, mask) in MODS {
+            highlight_button(cx, &self.panel, id, mods & mask != 0)
+        }
+        for (id, on) in [
+            (ids!(usb_host), sim),
+            (ids!(usb_sustain), sustain),
+            (ids!(usb_all), filter == 0),
+            (ids!(usb_setup), filter == 1),
+            (ids!(usb_data), filter == 2),
+            (ids!(usb_left), buttons & 1 != 0),
+            (ids!(usb_right), buttons & 2 != 0),
+            (ids!(usb_middle), buttons & 4 != 0),
+            (ids!(usb_caps), leds.caps()),
+            (ids!(usb_num), leds.num()),
+            (ids!(usb_scrl), leds.scroll()),
+        ] {
+            highlight_button(cx, &self.panel, id, on)
+        }
+        self.panel.widget(cx, ids!(usb_gadget_workspace)).redraw(cx);
         true
     }
 }

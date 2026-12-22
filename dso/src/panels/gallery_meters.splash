@@ -3,8 +3,8 @@ use mod.widgets.*
 use mod.dso.tiles.*
 
 mod.dso.panels.gallery_meters = GalleryRow{
-    Tile{PreviewBox{preview_flyout := DsoPreview{width: Fill height: Fill preview_kind: 7}} mode_spectrum_flyout := Mode("FFT Flyout", "spectrum_flyout")}
-    Tile{PreviewBox{preview_meter := DsoPreview{width: Fill height: Fill preview_kind: 8}} mode_meter := Mode("DC meter", "meter")}
-    Tile{PreviewBox{preview_xy := DsoPreview{width: Fill height: Fill preview_kind: 9}} mode_xy := Mode("Stereo X–Y", "xy")}
-    Tile{PreviewBox{preview_multimeter := DsoPreview{width: Fill height: Fill preview_kind: 10}} mode_multimeter := Mode("Multimeter", "multimeter")}
+    Tile{PreviewBox{preview_flyout := DsoPreview{width: Fill height: Fill preview_kind: 7}} mode_spectrum_flyout := PresetKey{text: "FFT Flyout"}}
+    Tile{PreviewBox{preview_meter := DsoPreview{width: Fill height: Fill preview_kind: 8}} mode_meter := PresetKey{text: "DC meter"}}
+    Tile{PreviewBox{preview_xy := DsoPreview{width: Fill height: Fill preview_kind: 9}} mode_xy := PresetKey{text: "Stereo X–Y"}}
+    Tile{PreviewBox{preview_multimeter := DsoPreview{width: Fill height: Fill preview_kind: 10}} mode_multimeter := PresetKey{text: "Multimeter"}}
 }

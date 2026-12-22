@@ -2,60 +2,52 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
-use mod.dso.send.*
 
-let now = mod.dso.state.component
-let measuring = || now.channel == nil
-let Mode = |text, mode| Choice{text: text on_click: || component(ComponentCmd.Mode(mode)) bind +: {disabled: || now.armed draw_bg: {active: || now.mode == mode}}}
-let Input = |number| Pick("CH" + number, || now.channel == number, || component(ComponentCmd.Channel(number)))
-let Reference = |text, ohms| Choice{text: text on_click: || component(ComponentCmd.Reference(ohms)) bind +: {disabled: || now.armed draw_bg: {active: || now.reference == ohms}}}
-let Tones = |read| Value{width: Fill height: 18 draw_text.text_style.font_size: 12 bind +: {text: read}}
-
-mod.dso.panels.fixture_workspace = Face{visible: false width: Fill height: Fill flow: Down bind +: {visible: || mod.dso.state.panel.workspace == "component"}
+mod.dso.panels.fixture_workspace = Face{visible: false width: Fill height: Fill flow: Down
     padding: Inset{left: 16 right: 16 top: 20 bottom: 12} spacing: 6
     fixture_panel := View{width: Fill height: Fill flow: Down spacing: 6
         Row{height: 44
             Ink{width: Fill text: "Multimeter" draw_text.text_style: theme.font_bold{font_size: 21}}
-            fixture_back := Key{text: "‹   Scope" on_click: || component(ComponentCmd.Close)}
+            fixture_back := Key{text: "‹   Scope"}
         }
         Rule{}
         fixture_body := ScrollYView{width: Fill height: Fill flow: Down spacing: 6
-            fixture_state := Caption{width: Fill draw_text.wrap: Words bind +: {text: || now.status}}
-            fixture_result := Value{width: Fill height: Fit text: "—" draw_text.wrap: Words draw_text.text_style.font_size: 40 bind +: {visible: || !now.completed text: || now.result}}
-            fixture_detail := Ink{width: Fill draw_text.wrap: Words bind +: {visible: || !now.completed text: || now.detail}}
-            fixture_completed := Section{visible: false spacing: 1 bind +: {visible: || now.completed}
-                fixture_final := Value{width: Fill height: Fit draw_text.wrap: Words draw_text.text_style.font_size: 19 bind +: {text: || "Last point   " + now.result}}
-                fixture_end_hz := Tones(|| now.frequencies)
-                fixture_end_r := Tones(|| now.resistances)
-                fixture_end_x := Tones(|| now.reactances)
+            fixture_state := Caption{width: Fill draw_text.wrap: Words}
+            fixture_result := Value{width: Fill height: Fit text: "—" draw_text.wrap: Words draw_text.text_style.font_size: 40}
+            fixture_detail := Ink{width: Fill draw_text.wrap: Words}
+            fixture_completed := Section{visible: false spacing: 1
+                fixture_final := Value{width: Fill height: Fit draw_text.wrap: Words draw_text.text_style.font_size: 19}
+                fixture_end_hz := Value{width: Fill height: 18 draw_text.text_style.font_size: 12}
+                fixture_end_r := Value{width: Fill height: 18 draw_text.text_style.font_size: 12}
+                fixture_end_x := Value{width: Fill height: 18 draw_text.text_style.font_size: 12}
             }
-            fixture_channels := Choices{visible: false bind +: {visible: || !measuring()}
-                fixture_ch1 := Input(1) fixture_ch2 := Input(2) fixture_ch3 := Input(3) fixture_ch4 := Input(4)
+            fixture_channels := Choices{visible: false
+                fixture_ch1 := Choice{text: "CH1"} fixture_ch2 := Choice{text: "CH2"}
+                fixture_ch3 := Choice{text: "CH3"} fixture_ch4 := Choice{text: "CH4"}
             }
-            fixture_history := View{visible: false width: Fill height: 105 bind +: {visible: || !measuring()}
+            fixture_history := View{visible: false width: Fill height: 105
                 fixture_trend := DsoPlot{width: Fill height: Fill meter_history_only: true}
             }
-            fixture_wiring := Ink{width: Fill draw_text.wrap: Words bind +: {text: || now.wiring}}
-            fixture_sense := Caption{width: Fill draw_text.wrap: Words text: "CH1 at AFG OUT. CH2 on red. Black at common GND. Connect the unpowered, discharged component across red and black." bind +: {visible: measuring}}
-            fixture_plan := Caption{width: Fill draw_text.wrap: Words bind +: {visible: measuring text: || now.plan}}
-            fixture_ranges := Row{width: Fill height: 44 spacing: 4 bind +: {visible: measuring}
-                Caption{text: "Match adapter"} fixture_ref1k := Reference("1 kΩ", 1000) fixture_ref10k := Reference("10 kΩ", 10000) fixture_ref100k := Reference("100 kΩ", 100000)
+            fixture_wiring := Ink{width: Fill draw_text.wrap: Words}
+            fixture_wiring_done := Ink{visible: false width: Fill draw_text.wrap: Words}
+            fixture_sense := Caption{width: Fill draw_text.wrap: Words text: "CH1 at AFG OUT. CH2 on red. Black at common GND. Connect the unpowered, discharged component across red and black."}
+            fixture_plan := Caption{width: Fill draw_text.wrap: Words}
+            fixture_ranges := Row{width: Fill height: 44 spacing: 4
+                Caption{text: "Match adapter"} fixture_ref1k := Choice{text: "1 kΩ"}
+                fixture_ref10k := Choice{text: "10 kΩ"} fixture_ref100k := Choice{text: "100 kΩ"}
             }
-            fixture_stimulus := Choices{bind +: {visible: measuring}
-                fixture_arm := Guard("Arm AFG", || !now.drivable || now.armed, || component(ComponentCmd.Arm)) fixture_stop := Guard("Stop output", || !now.armed, || component(ComponentCmd.Stop))
-                fixture_clear := Guard("Clear", || now.armed, || component(ComponentCmd.Clear))
+            fixture_stimulus := Choices{
+                fixture_arm := Choice{text: "Arm AFG"} fixture_stop := Choice{text: "Stop output"} fixture_clear := Choice{text: "Clear"}
             }
-            fixture_run_in_pane := Choice{visible: false text: "Show in pane" on_click: || component(ComponentCmd.ShowInPane) bind +: {visible: || now.movable disabled: || !now.confirmed}}
-            fixture_breaks := Caption{visible: false width: Fill draw_text.wrap: Words bind +: {visible: || now.mode == "continuity" text: || now.breaks}}
-            fixture_progress := Ink{visible: false width: Fill draw_text.wrap: Words bind +: {visible: || now.tone != nil text: || now.tone}}
-            fixture_curve_head := Caption{visible: false text: "FREQUENCY           REAL        IMAGINARY" bind +: {visible: || now.curve != ""}}
-            fixture_curve := Value{visible: false width: Fill bind +: {visible: || now.curve != "" text: || now.curve}}
-            fixture_connection := Caption{visible: false width: Fill draw_text.wrap: Words text: "Passive viewer · Arm on scope or supply --control-socket over SSH."
-                bind +: {visible: || measuring() && !now.drivable}}
+            fixture_run_in_pane := Choice{visible: false text: "Show in pane"}
+            fixture_breaks := Caption{width: Fill draw_text.wrap: Words}
+            fixture_progress := Ink{visible: false width: Fill draw_text.wrap: Words}
+            fixture_curve_head := Caption{visible: false text: "FREQUENCY           REAL        IMAGINARY"}
+            fixture_curve := Value{visible: false width: Fill}
+            fixture_connection := Caption{visible: false width: Fill draw_text.wrap: Words}
         }
         Rule{}
-        Choices{fixture_dc := Choice{text: "DC volts" on_click: || component(ComponentCmd.Voltage) bind +: {disabled: || now.armed draw_bg: {active: || !measuring()}}}
-            fixture_ohms := Mode("Resistance", "resistance") fixture_cont := Mode("Continuity", "continuity")}
-        Choices{fixture_diode := Mode("Diode", "diode") fixture_cap := Mode("Capacitance", "capacitance") fixture_z := Mode("Impedance", "impedance")}
+        Choices{fixture_dc := Choice{text: "DC volts"} fixture_ohms := Choice{text: "Resistance"} fixture_cont := Choice{text: "Continuity"}}
+        Choices{fixture_diode := Choice{text: "Diode"} fixture_cap := Choice{text: "Capacitance"} fixture_z := Choice{text: "Impedance"}}
     }
 }

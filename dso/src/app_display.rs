@@ -545,8 +545,10 @@ impl App {
             self.panel.widget(cx, ids!(fps_badge)).set_visible(cx, fps_visible);
             controls_toggle.set_text(cx, if focus { "Settings" } else { "Close" });
             let show_settings = inst(cx).raw.source.is_none();
-            controls_toggle.set_visible(cx, show_settings && (!self.has_settings_modal || focus) &&
-                (!focus || overlays_visible && (cfg!(target_os="macos") || meter || self.controls_hint_until.is_some())));
+            let controls_shown = show_settings && (!self.has_settings_modal || focus) &&
+                (!focus || overlays_visible && (cfg!(target_os="macos") || meter || self.controls_hint_until.is_some()));
+            controls_toggle.set_visible(cx, controls_shown);
+            self.panel.widget(cx, ids!(usb_dev_open)).set_visible(cx, controls_shown && focus && !touch_locked);
             if let Some(mut plot) = self.panel.widget(cx, ids!(plot)).borrow_mut::<plot::DsoPlot>() {
                 plot.set_trace_colors(trace_colors);
                 for i in 0..4 {

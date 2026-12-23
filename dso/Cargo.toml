@@ -17,6 +17,7 @@ perf-trace = []
 makepad-os-dwc3-gadget = { path = "../../../os/platforms/rk3399/drivers/rk3399_dwc3_gadget" }
 makepad-zune-png = { path = "../../../libs/zune/zune-png" }
 makepad-micro-serde = { path = "../../../libs/micro_serde" }
+makepad-terminal-core = { path = "../../../libs/terminal_core" }
 makepad-audio-dsp = { path = "../../../libs/audio_dsp" }
 makepad-widgets = { path = "../../../widgets", default-features = false }
 

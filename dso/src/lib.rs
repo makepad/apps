@@ -49,6 +49,8 @@ mod component_meter;
 mod component_panel;
 mod audio_meter;
 mod audio_panel;
+mod usb_gadget_deck;
+mod usb_gadget_link;
 pub mod usb_gadget_panel;
 mod usb_gadget_widgets;
 mod audio_plot;
@@ -381,7 +383,7 @@ pub struct App {
     #[rust] shown_theme: Option<display_appearance::Theme>,
     #[rust] theme_palette_open: bool,
     #[rust] appearance_page: display_appearance::Page,
-    #[rust] shown_usb: Option<(u64,u64)>,
+    #[rust] shown_usb: Option<usb_gadget_panel::Shown>,
     #[rust] shown_audio: Option<audio_panel::Shown>,
     #[rust] settings_swipe: Option<settings_swipe::PageSwipe>,
     #[rust] controls_hint_until: Option<Instant>,
@@ -764,7 +766,7 @@ impl AppMain for App {
             }
             if usb_open {
                 if matches!(event, Event::WindowLostFocus(_)) { inst(cx).usb_gadget.release_inputs(); }
-                if matches!(event, Event::KeyDown(k) if k.key_code == KeyCode::Escape) { inst(cx).usb_menu(false); }
+                if matches!(event, Event::KeyDown(k) if k.key_code == KeyCode::Escape) && !inst(cx).usb_gadget.owns_escape() { inst(cx).usb_menu(false); }
             } else if audio {
                 if let Event::KeyDown(key) = event {
                     if key.key_code == KeyCode::Escape { let _ = inst(cx).audio_menu(false); }

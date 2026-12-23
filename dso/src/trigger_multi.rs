@@ -5,196 +5,106 @@ use crate::{
     trigger_qualifier::{self as q, Change, Values},
     *,
 };
-const PADS: [&[LiveId]; 4] = [ids!(pat_ch1), ids!(pat_ch2), ids!(pat_ch3), ids!(pat_ch4)];
+const PADS: [(LiveId, usize); 4] = [(id!(pat_ch1), 0), (id!(pat_ch2), 1), (id!(pat_ch3), 2), (id!(pat_ch4), 3)];
 impl App {
     pub fn show_multi_trigger(&self, cx: &mut Cx, f: Option<Family>, q: Values) {
-        let visible =
-            |cx: &mut Cx, id: &[LiveId], on| self.panel.widget(cx, id).set_visible(cx, on);
-        let label = |cx: &mut Cx, id: &[LiveId], s: &str| self.panel.widget(cx, id).set_text(cx, s);
-        let dual = matches!(f, Some(Family::Delay | Family::SetupHold));
-        let pattern = matches!(f, Some(Family::Pattern | Family::Duration));
-        let primary = !pattern && f != Some(Family::Bus);
-        let slope = matches!(
-            f,
-            None | Some(
-                Family::Edge | Family::Timeout | Family::Slope | Family::Delay | Family::NthEdge
-            )
-        );
-        visible(cx, ids!(trig_source_label), primary);
-        visible(cx, ids!(trig_source_choices), primary);
-        visible(cx, ids!(trig_slope_label), slope);
-        visible(cx, ids!(trig_slope_choices), slope);
-        visible(
-            cx,
-            ids!(trig_base_level),
-            primary && !matches!(f, Some(Family::Window | Family::Runt | Family::Slope)),
-        );
-        label(
-            cx,
-            ids!(trig_level_caption),
-            match f {
-                Some(Family::Delay) => "LEVEL A",
-                Some(Family::SetupHold) => "DATA LEVEL",
-                _ => "LEVEL",
-            },
-        );
-        visible(cx, ids!(pattern_editor), pattern);
-        visible(cx, ids!(secondary_open), dual);
-        visible(
-            cx,
-            ids!(secondary_editor),
-            dual && self.trigger_secondary_open,
-        );
-        visible(
-            cx,
-            ids!(setup_times),
-            f == Some(Family::SetupHold) && !self.trigger_secondary_open,
-        );
+        let is = |v| f == Some(v);
+        let dual = is(Family::Delay) || is(Family::SetupHold);
+        let pattern = is(Family::Pattern) || is(Family::Duration);
+        let primary = !pattern && !is(Family::Bus);
+        let slope = matches!(f, None | Some(Family::Edge | Family::Timeout | Family::Slope | Family::Delay | Family::NthEdge));
+        let open = self.trigger_secondary_open;
+        let caption = match f {
+            Some(Family::Delay) => "LEVEL A",
+            Some(Family::SetupHold) => "DATA LEVEL",
+            _ => "LEVEL",
+        };
+        let ui = &mut self.panel.ui(cx);
+        ui.show(id!(trig_source_label), primary)
+            .show(id!(trig_source_choices), primary)
+            .show(id!(trig_slope_label), slope)
+            .show(id!(trig_slope_choices), slope)
+            .show(id!(trig_base_level), primary && !matches!(f, Some(Family::Window | Family::Runt | Family::Slope)))
+            .text(id!(trig_level_caption), caption)
+            .show(id!(pattern_editor), pattern)
+            .show(id!(secondary_open), dual)
+            .show(id!(secondary_editor), dual && open)
+            .show(id!(setup_times), is(Family::SetupHold) && !open);
         if pattern {
-            let data = match q {
-                Values::Pattern(fam, b, v) if f == Some(fam) => Some((b, v)),
-                _ => None,
+            let (bits, levels) = match q {
+                Values::Pattern(fam, b, v) if is(fam) => (Some(b), Some(v)),
+                _ => (None, None),
             };
-            let effective = |bit: u8| {
-                if f == Some(Family::Duration) && bit >= 3 {
-                    2
-                } else {
-                    bit
-                }
-            };
-            for (i, id) in PADS.into_iter().enumerate() {
-                let bit = data.map_or("—", |(b, _)| q::BIT_NAMES[effective(b[i]) as usize]);
-                label(cx, id, &format!("CH{}   {bit}", i + 1));
-                highlight_button(cx, &self.panel, id, i == self.pattern_input);
+            let bit = |i: usize| bits.map(|b| if is(Family::Duration) { b[i].min(2) } else { b[i] });
+            let now = self.pattern_input;
+            for (id, i) in PADS {
+                let name = bit(i).map(|b| q::BIT_NAMES[b as usize]);
+                ui.text(id, format_args!("CH{}   {}", i + 1, OrDash(name)));
             }
-            let i = self.pattern_input;
-            let state = data.map_or("—", |(b, _)| q::bit_label(effective(b[i])));
-            label(cx, ids!(pat_bit), &format!("CH{}   {state}   ›", i + 1));
-            label(
-                cx,
-                ids!(pat_level),
-                &data.map_or_else(|| "—".into(), |(_, v)| volts(v[i], 4)),
-            );
+            ui.choose(&PADS, Some(now))
+                .text(id!(pat_bit), format_args!("CH{}   {}   ›", now + 1, OrDash(bit(now).map(q::bit_label))))
+                .text(id!(pat_level), OrDash(levels.map(|v| volts(v[now], 4))));
         }
         if dual {
-            let secondary = match (f, q) {
-                (Some(Family::Delay), Values::Delay(b))
-                | (Some(Family::SetupHold), Values::SetupHold(b, _, _)) => Some(b),
-                _ => None,
+            let (second, times) = match q {
+                Values::Delay(b) if is(Family::Delay) => (Some(b), None),
+                Values::SetupHold(b, s, h) => (Some(b).filter(|_| is(Family::SetupHold)), Some((s, h))),
+                _ => (None, None),
             };
-            let source = secondary.map_or_else(|| "—".into(), |b| b.source.replace("CHAN", "CH"));
-            let role = if f == Some(Family::Delay) {
-                "Input B"
+            let source = OrDash(second.map(|b| b.source.replace("CHAN", "CH")));
+            let role = if is(Family::Delay) { "Input B" } else { "Clock" };
+            if open {
+                ui.text(id!(secondary_open), format_args!("‹   {role} controls"));
             } else {
-                "Clock"
-            };
-            label(
-                cx,
-                ids!(secondary_open),
-                &if self.trigger_secondary_open {
-                    format!("‹   {role} controls")
-                } else {
-                    format!("{role}   {source}   ›")
-                },
-            );
-            label(cx, ids!(secondary_source), &format!("{role}   {source}"));
-            label(
-                cx,
-                ids!(secondary_slope),
-                &format!("Edge   {}", secondary.map_or("—", |b| b.slope)),
-            );
-            label(
-                cx,
-                ids!(secondary_level),
-                &secondary.map_or_else(|| "—".into(), |b| volts(b.volts, 4)),
-            );
-            let times = match q {
-                Values::SetupHold(_, s, h) => Some((s, h)),
-                _ => None,
-            };
-            label(
-                cx,
-                ids!(setup_t),
-                &times.map_or_else(|| "—".into(), |(s, _)| seconds(s, 4)),
-            );
-            label(
-                cx,
-                ids!(hold_t),
-                &times.map_or_else(|| "—".into(), |(_, h)| seconds(h, 4)),
-            );
+                ui.text(id!(secondary_open), format_args!("{role}   {source}   ›"));
+            }
+            ui.text(id!(secondary_source), format_args!("{role}   {source}"))
+                .text(id!(secondary_slope), format_args!("Edge   {}", OrDash(second.map(|b| b.slope))))
+                .text(id!(secondary_level), OrDash(second.map(|b| volts(b.volts, 4))))
+                .text(id!(setup_t), OrDash(times.map(|t| seconds(t.0, 4))))
+                .text(id!(hold_t), OrDash(times.map(|t| seconds(t.1, 4))));
         }
     }
-    pub fn change_multi_trigger(
-        &mut self,
-        cx: &mut Cx,
-        actions: &Actions,
-        f: Option<Family>,
-        snapshot: &Snapshot,
-    ) -> Option<Change> {
-        let panel = self.panel.clone();
-        let click = |cx: &mut Cx, id: &[LiveId]| panel.button(cx, id).clicked(actions);
-        if click(cx, ids!(secondary_open)) {
+    /// Opens the second input or selects a pattern channel, or gives the change this button asks for.
+    pub fn multi_trigger_click(&mut self, cx: &mut Cx, id: LiveId, f: Family, snapshot: &Snapshot) -> Option<Change> {
+        if id == id!(secondary_open) {
             self.trigger_secondary_open = !self.trigger_secondary_open;
-            cx.get_global::<Instrument>().dirty = true;
+            edit(cx);
         }
-        let change = |cx: &mut Cx, minus: &[LiveId], plus: &[LiveId]| {
-            if click(cx, minus) {
-                Some(false)
-            } else if click(cx, plus) {
-                Some(true)
-            } else {
-                None
-            }
-        };
-        let step = |i: usize| snapshot.setup.vertical[i].map(|s| s.0 / 10.);
+        // A tenth of the input's scale, up or down.
+        let step = |i: usize, up| snapshot.setup.vertical[i].map(|s| if up { s.0 / 10. } else { -s.0 / 10. });
+        let time = |t: f64, up| step_125(t.max(1e-12), up);
         match (f, snapshot.setup.trigger_path.qualifier) {
-            (Some(fam), Values::Pattern(g, bits, levels)) if fam == g => {
-                if let Some(i) = PADS.iter().position(|id| click(cx, id)) {
+            (_, Values::Pattern(g, bits, levels)) if f == g => {
+                if let Some(i) = choice_of(&PADS, id) {
                     self.pattern_input = i;
-                    cx.get_global::<Instrument>().dirty = true;
+                    edit(cx);
                 }
                 let i = self.pattern_input;
-                if click(cx, ids!(pat_bit)) {
-                    let count = if fam == Family::Duration { 3 } else { 5 };
-                    return Some(Change::BitAt(i as u8, (bits[i].min(count - 1) + 1) % count));
-                }
-                if let Some(up) = change(cx, ids!(pat_less), ids!(pat_more)) {
-                    return Some(Change::LevelAt(
-                        i as u8,
-                        levels[i] + step(i)? * if up { 1. } else { -1. },
-                    ));
-                }
+                let count = if f == Family::Duration { 3 } else { 5 };
+                Some(match id {
+                    id!(pat_bit) => Change::BitAt(i as u8, (bits[i].min(count - 1) + 1) % count),
+                    id!(pat_less) | id!(pat_more) => Change::LevelAt(i as u8, levels[i] + step(i, id == id!(pat_more))?),
+                    _ => return None,
+                })
             }
-            (Some(Family::Delay), Values::Delay(b))
-            | (Some(Family::SetupHold), Values::SetupHold(b, _, _)) => {
-                if self.trigger_secondary_open {
-                    if click(cx, ids!(secondary_source)) {
-                        let source = q::ANALOG
-                            .iter()
-                            .position(|s| *s == b.source)
-                            .map_or(q::ANALOG[0], |i| q::ANALOG[(i + 1) % 4]);
-                        return Some(Change::Source2(source));
-                    }
-                    if click(cx, ids!(secondary_slope)) {
-                        return Some(Change::Slope2(q::next(&q::EDGES, b.slope)));
-                    }
-                    if let Some(up) = change(cx, ids!(secondary_less), ids!(secondary_more)) {
-                        let ch = q::ANALOG.iter().position(|c| *c == b.source)?;
-                        return Some(Change::Level2(
-                            b.volts + step(ch)? * if up { 1. } else { -1. },
-                        ));
-                    }
-                } else if let Values::SetupHold(_, s, h) = snapshot.setup.trigger_path.qualifier {
-                    if let Some(up) = change(cx, ids!(setup_less), ids!(setup_more)) {
-                        return Some(Change::Setup(step_125(s.max(1e-12), up)));
-                    }
-                    if let Some(up) = change(cx, ids!(hold_less), ids!(hold_more)) {
-                        return Some(Change::Hold(step_125(h.max(1e-12), up)));
-                    }
-                }
+            (Family::Delay, Values::Delay(b)) | (Family::SetupHold, Values::SetupHold(b, ..)) if self.trigger_secondary_open => {
+                let input = q::ANALOG.iter().position(|s| *s == b.source);
+                Some(match id {
+                    id!(secondary_source) => Change::Source2(cycle(&q::ANALOG, b.source)),
+                    id!(secondary_slope) => Change::Slope2(q::next(&q::EDGES, b.slope)),
+                    id!(secondary_less) | id!(secondary_more) => Change::Level2(b.volts + step(input?, id == id!(secondary_more))?),
+                    _ => return None,
+                })
             }
-            _ => {}
+            (Family::SetupHold, Values::SetupHold(_, s, h)) => Some(match id {
+                id!(setup_less) => Change::Setup(time(s, false)),
+                id!(setup_more) => Change::Setup(time(s, true)),
+                id!(hold_less) => Change::Hold(time(h, false)),
+                id!(hold_more) => Change::Hold(time(h, true)),
+                _ => return None,
+            }),
+            _ => None,
         }
-        None
     }
 }

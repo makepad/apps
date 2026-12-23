@@ -24,167 +24,100 @@ pub(super) fn caption(s: &Search) -> String {
     }
 }
 
-fn row_ids() -> [&'static [LiveId]; TABLE_ROWS] {
-    [ids!(search_row_a), ids!(search_row_b), ids!(search_row_c)]
-}
+const ROWS: [LiveId; TABLE_ROWS] = [id!(search_row_a), id!(search_row_b), id!(search_row_c)];
 
 impl App {
     pub(super) fn sync_event_controls(&mut self, cx: &mut Cx, active: bool) {
-        self.panel.widget(cx, ids!(raw_search_controls)).set_visible(cx, active);
-        let raw = &cx.get_global::<Instrument>().raw;
-        let record = raw.record.is_some();
-        self.panel.button(cx, ids!(raw_find)).set_enabled(cx, record);
-        if !active {
-            return;
-        }
-        let instrument = cx.get_global::<Instrument>();
+        let instrument = inst(cx);
+        let record = instrument.raw.record.is_some();
         let (readable, writable) = instrument.edge_copy_available();
         let saving = instrument.raw.event_io.saving();
         let s = &instrument.raw.search;
         let (c, editing, table, total, index, rows) =
             (s.criteria, s.editing, s.table, s.total, s.selected, s.rows());
-        self.panel.widget(cx, ids!(search_exchange)).set_visible(cx, editing);
-        self.panel.button(cx, ids!(search_get_trigger)).set_enabled(cx, readable);
-        self.panel.button(cx, ids!(search_set_trigger)).set_enabled(cx, writable);
-        self.panel.widget(cx, ids!(search_export)).set_visible(cx, table);
-        self.panel.button(cx, ids!(search_export)).set_enabled(cx, total > 0 && !saving);
-        self.panel.widget(cx, ids!(search_kind)).set_text(cx, c.kind.label());
-        self.panel.widget(cx, ids!(search_criteria)).set_visible(cx, editing);
-        self.panel.widget(cx, ids!(search_pulse)).set_visible(cx, editing && c.kind.pulse());
-        self.panel.widget(cx, ids!(search_table)).set_visible(cx, table && total > 0);
-        for id in [ids!(search_first), ids!(search_prev), ids!(search_next), ids!(search_last)] {
-            self.panel.widget(cx, id).set_visible(cx, !editing);
+        let ui = &mut self.panel.ui(cx);
+        ui.show(id!(raw_search_controls), active).enable(id!(raw_find), record);
+        if !active {
+            return;
         }
-        self.panel
-            .widget(cx, ids!(search_edit))
-            .set_text(cx, if editing { "Show waveform" } else { "Criteria" });
-        self.panel.widget(cx, ids!(search_list)).set_text(cx, if table { "Waveform" } else { "Event table" });
-        self.panel.button(cx, ids!(search_list)).set_enabled(cx, total > 0 || table);
-        self.panel.widget(cx, ids!(search_prev)).set_text(cx, if table { "Back 3" } else { "Previous" });
-        self.panel.widget(cx, ids!(search_next)).set_text(cx, if table { "Next 3" } else { "Next" });
         let first = index / TABLE_ROWS * TABLE_ROWS;
-        for (id, enabled) in [
-            (ids!(search_first), index > 0),
-            (ids!(search_last), index + 1 < total),
-            (ids!(search_prev), if table { first > 0 } else { index > 0 }),
-            (ids!(search_next), if table { first + TABLE_ROWS < total } else { index + 1 < total }),
-        ] {
-            self.panel.button(cx, id).set_enabled(cx, enabled);
+        let (back, forward) = if table { (first > 0, first + TABLE_ROWS < total) } else { (index > 0, index + 1 < total) };
+        for id in [id!(search_first), id!(search_prev), id!(search_next), id!(search_last)] {
+            ui.show(id, !editing);
         }
+        ui.show(id!(search_exchange), editing)
+            .enable(id!(search_get_trigger), readable)
+            .enable(id!(search_set_trigger), writable)
+            .show(id!(search_export), table)
+            .enable(id!(search_export), total > 0 && !saving)
+            .text(id!(search_kind), c.kind.label())
+            .show(id!(search_criteria), editing)
+            .show(id!(search_pulse), editing && c.kind.pulse())
+            .show(id!(search_table), table && total > 0)
+            .text(id!(search_edit), if editing { "Show waveform" } else { "Criteria" })
+            .text(id!(search_list), if table { "Waveform" } else { "Event table" })
+            .enable(id!(search_list), total > 0 || table)
+            .text(id!(search_prev), if table { "Back 3" } else { "Previous" })
+            .text(id!(search_next), if table { "Next 3" } else { "Next" })
+            .enable(id!(search_first), index > 0)
+            .enable(id!(search_last), index + 1 < total)
+            .enable(id!(search_prev), back)
+            .enable(id!(search_next), forward);
         if table {
-            for (id, row) in row_ids().into_iter().zip(rows) {
-                self.panel.widget(cx, id).set_visible(cx, row.is_some());
-                if let Some((i, hit)) = row {
-                    self.panel.widget(cx, id).set_text(cx, &hit_label(i + 1, hit));
-                    highlight_button(cx, &self.panel, id, i == index);
-                }
+            for (id, row) in ROWS.into_iter().zip(rows) {
+                ui.text_or_hide(id, row.map(|(i, hit)| hit_label(i + 1, hit))).active(id, row.is_some_and(|(i, _)| i == index));
             }
         }
     }
 }
 
 pub(super) fn handle(cx: &mut Cx, panel: &WidgetRef, actions: &Actions) {
-    let clicked = |cx: &mut Cx, id: &[LiveId]| panel.button(cx, id).clicked(actions);
-    let import = clicked(cx, ids!(search_get_trigger));
-    let apply = clicked(cx, ids!(search_set_trigger));
-    let export = clicked(cx, ids!(search_export));
-    if import || apply || export {
+    for id in panel.clicks(cx, actions) {
         let pool = cx.task_pool();
-        let s = cx.get_global::<Instrument>();
-        let result = if import {
-            s.import_edge()
-        } else if apply {
-            s.apply_edge()
-        } else {
-            s.save_events(&pool)
+        let s = inst(cx);
+        let q = &mut s.raw.search;
+        let (i, page, table, mut c) = (q.selected, q.selected / TABLE_ROWS * TABLE_ROWS, q.table, q.criteria);
+        let exchanged = match id {
+            id!(search_get_trigger) => s.import_edge(),
+            id!(search_set_trigger) => s.apply_edge(),
+            id!(search_export) => s.save_events(&pool),
+            id!(search_edit) | id!(search_list) => {
+                (q.editing, q.table) = if id == id!(search_edit) { (!q.editing, false) } else { (false, !table) };
+                s.raw.message = None;
+                s.dirty = true;
+                continue;
+            }
+            id!(search_kind) | id!(search_lower) | id!(search_raise) | id!(search_shorter) | id!(search_longer) => {
+                let Some(r) = &s.raw.record else { continue };
+                match id {
+                    id!(search_kind) => c.kind = cycle(&Kind::ALL, c.kind),
+                    id!(search_lower) => c.threshold -= r.scale / 10.,
+                    id!(search_raise) => c.threshold += r.scale / 10.,
+                    id!(search_shorter) => c.width = (c.width / 2.).max(r.data.x_increment / 1024.),
+                    _ => c.width *= 2.,
+                }
+                s.dirty |= s.raw.configure_search(c);
+                continue;
+            }
+            _ => {
+                let row = ROWS.iter().position(|row| *row == id).filter(|_| table);
+                let next = match id {
+                    id!(search_first) => 0,
+                    id!(search_last) => q.total.saturating_sub(1),
+                    id!(search_prev) => if table { page.saturating_sub(TABLE_ROWS) } else { i.saturating_sub(1) },
+                    id!(search_next) => if table { page + TABLE_ROWS } else { i + 1 },
+                    _ => if let Some(row) = row { page + row } else { continue },
+                };
+                if s.raw.select_event(next) {
+                    s.raw.search.table &= row.is_none();
+                    s.dirty = true;
+                }
+                continue;
+            }
         };
-        if let Err(e) = result {
+        if let Err(e) = exchanged {
             s.raw.message = Some(e);
             s.dirty = true;
         }
-        return;
-    }
-    let edit = clicked(cx, ids!(search_edit));
-    let list = clicked(cx, ids!(search_list));
-    if edit || list {
-        let s = cx.get_global::<Instrument>();
-        s.raw.message = None;
-        let q = &mut s.raw.search;
-        if edit {
-            q.editing = !q.editing;
-            q.table = false;
-        }
-        if list {
-            q.table = !q.table;
-            q.editing = false;
-        }
-        s.dirty = true;
-        return;
-    }
-    let kind = clicked(cx, ids!(search_kind));
-    let lower = clicked(cx, ids!(search_lower));
-    let raise = clicked(cx, ids!(search_raise));
-    let shorter = clicked(cx, ids!(search_shorter));
-    let longer = clicked(cx, ids!(search_longer));
-    if kind || lower || raise || shorter || longer {
-        let s = cx.get_global::<Instrument>();
-        let Some(r) = &s.raw.record else {
-            return;
-        };
-        let mut c = s.raw.search.criteria;
-        if kind {
-            let i = Kind::ALL.iter().position(|&k| k == c.kind).unwrap();
-            c.kind = Kind::ALL[(i + 1) % Kind::ALL.len()];
-        }
-        if lower {
-            c.threshold -= r.scale / 10.;
-        }
-        if raise {
-            c.threshold += r.scale / 10.;
-        }
-        if shorter {
-            c.width = (c.width / 2.).max(r.data.x_increment / 1024.);
-        }
-        if longer {
-            c.width *= 2.;
-        }
-        s.dirty |= s.raw.configure_search(c);
-        return;
-    }
-    let Some((i, total, table)) = cx
-        .get_global_ref::<Instrument>()
-        .map(|s| (s.raw.search.selected, s.raw.search.total, s.raw.search.table))
-    else {
-        return;
-    };
-    let row = if table { row_ids().into_iter().position(|id| clicked(cx, id)) } else { None };
-    let page = i / TABLE_ROWS * TABLE_ROWS;
-    let next = if let Some(row) = row {
-        page + row
-    } else if clicked(cx, ids!(search_first)) {
-        0
-    } else if clicked(cx, ids!(search_last)) {
-        total.saturating_sub(1)
-    } else if clicked(cx, ids!(search_prev)) {
-        if table {
-            page.saturating_sub(TABLE_ROWS)
-        } else {
-            i.saturating_sub(1)
-        }
-    } else if clicked(cx, ids!(search_next)) {
-        if table {
-            page + TABLE_ROWS
-        } else {
-            i + 1
-        }
-    } else {
-        return;
-    };
-    let s = cx.get_global::<Instrument>();
-    if s.raw.select_event(next) {
-        if row.is_some() {
-            s.raw.search.table = false;
-        }
-        s.dirty = true;
     }
 }

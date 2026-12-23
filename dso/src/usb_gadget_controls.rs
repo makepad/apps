@@ -149,109 +149,91 @@ fn next_cc(v: u8) -> u8 {
         v.saturating_add(16).min(127)
     }
 }
+/// What a click on this button asks for.
+fn command(id: LiveId) -> Option<Command> {
+    use Command::*;
+    Some(match id {
+        id!(usb_connect) => Connect,
+        id!(usb_host) => Host,
+        id!(usb_clear) => Clear,
+        id!(usb_hello) => Hello,
+        id!(usb_copy) => Copy,
+        id!(usb_enter) => Enter,
+        id!(usb_tab) => TabKey,
+        id!(usb_arrows) => Arrows,
+        id!(usb_host_led) => Leds,
+        id!(usb_oct_less) => Octave(-1),
+        id!(usb_oct_more) => Octave(1),
+        id!(usb_vel_less) => Velocity(-8),
+        id!(usb_vel_more) => Velocity(8),
+        id!(usb_mod) => Mod,
+        id!(usb_cut) => Cut,
+        id!(usb_bend) => Bend,
+        id!(usb_sustain) => Sustain,
+        id!(usb_chord) => Chord(false),
+        id!(usb_arp) => Chord(true),
+        id!(usb_host_midi) => HostMidi,
+        id!(usb_up) => Scroll(1),
+        id!(usb_down) => Scroll(-1),
+        id!(usb_host_serial) => HostSerial,
+        id!(usb_at) => Send("AT\r\n".into()),
+        id!(usb_ping) => Send("PING\r\n".into()),
+        id!(usb_idn) => Send("*IDN?\r\n".into()),
+        _ => return choice_of(&PROFILES, id).map(Profile)
+            .or_else(|| choice_of(&TABS, id).map(Tab))
+            .or_else(|| choice_of(&MODS, id).map(Modifier))
+            .or_else(|| choice_of(&FILTERS, id).map(Filter)),
+    })
+}
 impl App {
     pub(crate) fn handle_usb_gadget(&mut self, cx: &mut Cx, actions: &Actions) -> bool {
-        let panel = self.panel.clone();
-        let clicked = |cx: &mut Cx, id: &[LiveId]| panel.button(cx, id).clicked(actions);
-        if clicked(cx, ids!(usb_device_open)) {
-            cx.get_global::<Instrument>().usb_menu(true);
+        let clicks = self.panel.clicks(cx, actions);
+        if clicks.as_slice().contains(&id!(usb_device_open)) {
+            inst(cx).usb_menu(true);
             return true;
         }
-        if !cx.get_global::<Instrument>().usb_gadget.open {
+        if !inst(cx).usb_gadget.open {
             return false;
         }
-        if clicked(cx, ids!(usb_back)) {
-            cx.get_global::<Instrument>().usb_menu(false);
-            return true;
-        }
         let mut commands = Vec::new();
-        for (id, p) in PROFILES {
-            if clicked(cx, id) {
-                commands.push(Command::Profile(p))
+        let input = self.panel.text_input(cx, ids!(usb_text));
+        let mut send = input.returned(actions).is_some();
+        for id in clicks {
+            if id == id!(usb_back) {
+                inst(cx).usb_menu(false);
+                return true;
             }
+            send |= id == id!(usb_send);
+            commands.extend(command(id));
         }
-        for (id, p) in TABS {
-            if clicked(cx, id) {
-                commands.push(Command::Tab(p))
-            }
-        }
-        for (id, m) in MODS {
-            if clicked(cx, id) {
-                commands.push(Command::Modifier(m))
-            }
-        }
-        let input = panel.text_input(cx, ids!(usb_text));
-        if clicked(cx, ids!(usb_send)) || input.returned(actions).is_some() {
+        if send {
             commands.push(Command::Send(input.text()));
             input.set_text(cx, "");
         }
-        use Command::*;
-        for (id, c) in [
-            (ids!(usb_connect), Connect),
-            (ids!(usb_host), Host),
-            (ids!(usb_all), Filter(0)),
-            (ids!(usb_setup), Filter(1)),
-            (ids!(usb_data), Filter(2)),
-            (ids!(usb_clear), Clear),
-            (ids!(usb_hello), Hello),
-            (ids!(usb_copy), Copy),
-            (ids!(usb_enter), Enter),
-            (ids!(usb_tab), TabKey),
-            (ids!(usb_arrows), Arrows),
-            (ids!(usb_host_led), Leds),
-            (ids!(usb_oct_less), Octave(-1)),
-            (ids!(usb_oct_more), Octave(1)),
-            (ids!(usb_vel_less), Velocity(-8)),
-            (ids!(usb_vel_more), Velocity(8)),
-            (ids!(usb_mod), Mod),
-            (ids!(usb_cut), Cut),
-            (ids!(usb_bend), Bend),
-            (ids!(usb_sustain), Sustain),
-            (ids!(usb_chord), Chord(false)),
-            (ids!(usb_arp), Chord(true)),
-            (ids!(usb_host_midi), HostMidi),
-            (ids!(usb_up), Scroll(1)),
-            (ids!(usb_down), Scroll(-1)),
-            (ids!(usb_host_serial), HostSerial),
-        ] {
-            if clicked(cx, id) {
-                commands.push(c)
-            }
-        }
-        for (id, s) in [
-            (ids!(usb_at), "AT"),
-            (ids!(usb_ping), "PING"),
-            (ids!(usb_idn), "*IDN?"),
-        ] {
-            if clicked(cx, id) {
-                commands.push(Send(format!("{s}\r\n")))
-            }
-        }
         for (id, mask) in [(ids!(usb_left), 1), (ids!(usb_middle), 4), (ids!(usb_right), 2)] {
-            let b = panel.button(cx, id);
+            let b = self.panel.button(cx, id);
             if b.pressed(actions) {
-                commands.push(Button(mask, true))
+                commands.push(Command::Button(mask, true))
             }
             if b.released(actions) || b.clicked(actions) {
-                commands.push(Button(mask, false))
+                commands.push(Command::Button(mask, false))
             }
         }
         for &(id, k) in KEY_IDS {
-            let b = panel.button(cx, id);
+            let b = self.panel.button(cx, id);
             if b.pressed(actions) {
-                commands.push(Key(k, true))
+                commands.push(Command::Key(k, true))
             }
             if b.released(actions) || b.clicked(actions) {
-                commands.push(Key(k, false))
+                commands.push(Command::Key(k, false))
             }
         }
         if !commands.is_empty() {
-            let s = cx.get_global::<Instrument>();
+            let s = edit(cx);
             for c in commands {
                 let r = s.usb_gadget.command(c);
                 s.usb_gadget.feedback(r)
             }
-            s.dirty = true;
         }
         true
     }

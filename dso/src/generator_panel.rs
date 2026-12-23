@@ -5,9 +5,9 @@ use crate::{
 use makepad_widgets::makepad_script::*;
 
 // The addresses follow the instrument's canonical waveform order.
-const WAVE_BUTTONS: [&[LiveId]; WAVES.len()] = [
-    ids!(gen_wave_sine), ids!(gen_wave_square), ids!(gen_wave_ramp), ids!(gen_wave_pulse),
-    ids!(gen_wave_noise), ids!(gen_wave_dc), ids!(gen_wave_arbitrary),
+const WAVE_BUTTONS: [(LiveId, usize); WAVES.len()] = [
+    (id!(gen_wave_sine), 0), (id!(gen_wave_square), 1), (id!(gen_wave_ramp), 2), (id!(gen_wave_pulse), 3),
+    (id!(gen_wave_noise), 4), (id!(gen_wave_dc), 5), (id!(gen_wave_arbitrary), 6),
 ];
 
 pub fn status(vm: &mut ScriptVm) -> ScriptValue {
@@ -43,20 +43,8 @@ pub fn status(vm: &mut ScriptVm) -> ScriptValue {
 }
 impl App {
     pub fn show_generator(&self, cx: &mut Cx, s: Option<Settings>) {
-        let panel = &self.panel;
-        let label = |cx: &mut Cx, id: &[LiveId], s: &str| panel.widget(cx, id).set_text(cx, s);
-        let visible = |cx: &mut Cx, id: &[LiveId], v| panel.widget(cx, id).set_visible(cx, v);
-        label(
-            cx,
-            ids!(generator_output),
-            match s.map(|v| v.on) {
-                Some(false) => "Output off   ·   Enable",
-                Some(true) => "Output on   ·   Disable",
-                None => "No output readback",
-            },
-        );
-        highlight_button(cx, panel, ids!(generator_output), s.is_some_and(|v| v.on));
-        let waves = panel.view(cx, ids!(generator_waves));
+        let writable = inst(cx).capture.as_ref().is_some_and(Capture::can_control);
+        let waves = self.panel.view(cx, ids!(generator_waves));
         if let Some(mut row) = waves.borrow_mut() {
             let width = row.area().rect(cx).size.x;
             if width > 0. {
@@ -64,119 +52,66 @@ impl App {
                 if row.layout.flow != flow { row.layout.flow = flow; row.redraw(cx); }
             }
         }
-        let writable = cx.get_global::<Instrument>().capture.as_ref().is_some_and(Capture::can_control);
-        for (wave, id) in WAVE_BUTTONS.iter().enumerate() {
-            panel.button(cx, id).set_enabled(cx, writable && s.is_some());
-            highlight_button(cx, panel, id, s.is_some_and(|v| v.wave == wave));
-        }
-        label(
-            cx,
-            ids!(generator_frequency),
-            &s.map_or_else(
-                || "—".into(),
-                |v| {
-                    quantity(
-                        v.hz,
-                        4,
-                        "Hz",
-                        &[(1e6, "M"), (1e3, "k"), (1., ""), (1e-3, "m")],
-                    )
-                },
-            ),
-        );
-        label(
-            cx,
-            ids!(generator_amplitude),
-            &s.map_or_else(|| "—".into(), |v| volts(v.vpp, 4)),
-        );
-        label(
-            cx,
-            ids!(generator_offset),
-            &s.map_or_else(|| "—".into(), |v| volts(v.offset, 4)),
-        );
+        let output = match s.map(|v| v.on) {
+            Some(false) => "Output off   ·   Enable",
+            Some(true) => "Output on   ·   Disable",
+            None => "No output readback",
+        };
         let wave = s.map(|v| WAVES[v.wave].0);
-        visible(
-            cx,
-            ids!(gen_frequency_row),
-            wave.is_some() && !matches!(wave, Some("DC" | "NOIS")),
-        );
-        visible(
-            cx,
-            ids!(gen_amplitude_row),
-            wave.is_some() && wave != Some("DC"),
-        );
-        visible(
-            cx,
-            ids!(gen_shape_row),
-            matches!(wave, Some("SQU" | "RAMP" | "PULS")),
-        );
-        visible(cx, ids!(gen_offset_row), s.is_some());
+        let ui = &mut self.panel.ui(cx);
+        for (id, _) in WAVE_BUTTONS {
+            ui.enable(id, writable && s.is_some());
+        }
+        let hz = s.map(|v| quantity(v.hz, 4, "Hz", &[(1e6, "M"), (1e3, "k"), (1., ""), (1e-3, "m")]));
+        ui.choose(&WAVE_BUTTONS, s.map(|v| v.wave))
+            .text(id!(generator_output), output)
+            .active(id!(generator_output), s.is_some_and(|v| v.on))
+            .text(id!(generator_frequency), OrDash(hz))
+            .text(id!(generator_amplitude), OrDash(s.map(|v| volts(v.vpp, 4))))
+            .text(id!(generator_offset), OrDash(s.map(|v| volts(v.offset, 4))))
+            .show(id!(gen_frequency_row), wave.is_some_and(|w| w != "DC" && w != "NOIS"))
+            .show(id!(gen_amplitude_row), wave.is_some_and(|w| w != "DC"))
+            .show(id!(gen_shape_row), matches!(wave, Some("SQU" | "RAMP" | "PULS")))
+            .show(id!(gen_offset_row), s.is_some());
         if let Some(v) = s {
-            let ramp = wave == Some("RAMP");
-            let label_text = if ramp { "Symmetry" } else { "Duty" };
-            label(
-                cx,
-                ids!(generator_shape),
-                &format!(
-                    "{label_text}   {:.1} %",
-                    if ramp { v.symmetry } else { v.duty }
-                ),
-            );
+            let (name, value) = if wave == Some("RAMP") { ("Symmetry", v.symmetry) } else { ("Duty", v.duty) };
+            ui.text(id!(generator_shape), format_args!("{name}   {value:.1} %"));
         }
     }
     pub fn handle_generator(&mut self, cx: &mut Cx, actions: &Actions) {
-        let panel = self.panel.clone();
-        let clicked = |cx: &mut Cx, id: &[LiveId]| panel.button(cx, id).clicked(actions);
-        if clicked(cx, ids!(generator_open)) {
-            cx.get_global::<Instrument>().set_generator_menu(true);
-            return;
-        }
-        if clicked(cx, ids!(generator_back)) {
-            cx.get_global::<Instrument>().set_generator_menu(false);
-            return;
-        }
-        let state = cx.get_global::<Instrument>();
-        if !state.generator_open {
-            return;
-        }
-        let Some(s) = state.snapshot.as_ref().and_then(|s| s.setup.generator) else {
-            return;
-        };
-        let step = |cx: &mut Cx, less: &[LiveId], more: &[LiveId]| {
-            if clicked(cx, less) {
-                Some(false)
-            } else if clicked(cx, more) {
-                Some(true)
-            } else {
-                None
+        for id in self.panel.clicks(cx, actions) {
+            let s = inst(cx);
+            match id {
+                id!(generator_open) => s.set_generator_menu(true),
+                id!(generator_back) => s.set_generator_menu(false),
+                _ => if let Some(change) = generator_change(s, id) {
+                    let sent = s.set(change);
+                    self.report(sent);
+                }
             }
-        };
-        let edit = if clicked(cx, ids!(generator_output)) {
-            Change::Output(!s.on)
-        } else if let Some(wave) = WAVE_BUTTONS.iter().position(|id| clicked(cx, id)) {
-            if wave == s.wave { return; }
-            Change::Wave(wave)
-        } else if let Some(up) = step(cx, ids!(gen_f_less), ids!(gen_f_more)) {
-            Change::Hz(step_125(s.hz, up))
-        } else if let Some(up) = step(cx, ids!(gen_a_less), ids!(gen_a_more)) {
-            Change::Vpp(step_125(s.vpp.max(0.001), up))
-        } else if let Some(up) = step(cx, ids!(gen_o_less), ids!(gen_o_more)) {
-            Change::Offset(s.offset + if up { 0.05 } else { -0.05 })
-        } else if let Some(up) = step(cx, ids!(gen_shape_less), ids!(gen_shape_more)) {
-            let d = if up { 5. } else { -5. };
+        }
+    }
+}
+/// The change this button asks for.
+fn generator_change(state: &Instrument, id: LiveId) -> Option<Control> {
+    let s = state.snapshot.as_ref().filter(|_| state.generator_open)?.setup.generator?;
+    let change = match id {
+        id!(generator_output) => Change::Output(!s.on),
+        id!(gen_f_less) => Change::Hz(step_125(s.hz, false)),
+        id!(gen_f_more) => Change::Hz(step_125(s.hz, true)),
+        id!(gen_a_less) => Change::Vpp(step_125(s.vpp.max(0.001), false)),
+        id!(gen_a_more) => Change::Vpp(step_125(s.vpp.max(0.001), true)),
+        id!(gen_o_less) => Change::Offset(s.offset - 0.05),
+        id!(gen_o_more) => Change::Offset(s.offset + 0.05),
+        id!(gen_shape_less) | id!(gen_shape_more) => {
+            let d = if id == id!(gen_shape_more) { 5. } else { -5. };
             if WAVES[s.wave].0 == "RAMP" {
                 Change::Symmetry((s.symmetry + d).clamp(0., 100.))
             } else {
                 Change::Duty((s.duty + d).clamp(5., 95.))
             }
-        } else {
-            return;
-        };
-        if let Err(e) = cx
-            .get_global::<Instrument>()
-            .set(Control::Generator(edit, s.on))
-        {
-            self.last_error = Some((Instant::now(), e));
         }
-    }
+        _ => Change::Wave(choice_of(&WAVE_BUTTONS, id).filter(|wave| *wave != s.wave)?),
+    };
+    Some(Control::Generator(change, s.on))
 }

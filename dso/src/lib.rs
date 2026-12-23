@@ -721,7 +721,12 @@ impl AppMain for App {
                 Event::Scroll(_) | Event::MouseDown(_) | Event::MouseUp(_) => self.last_panel_frame = None,
                 _ => {}
             }
-            if matches!(event,Event::Shutdown){let s=inst(cx);s.fixture.stop();if let Some(c)=&s.capture{c.fixture_authority.shutdown();}}
+            if matches!(event,Event::Shutdown){
+                let s=inst(cx);s.fixture.stop();if let Some(c)=&s.capture{c.fixture_authority.shutdown();}
+                // On the scope the process goes on, with another run of the app on this port.
+                #[cfg(not(target_arch = "wasm32"))]
+                lan_api::address(None);
+            }
             self.sync_display_lease(cx);
             if self.display_service_timer.is_event(event).is_some() {
                 self.service_held_display(cx);

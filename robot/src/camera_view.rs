@@ -1,6 +1,6 @@
 //! The sidebar's camera pane: a live 16:9 viewfinder beside the 3D twin (the
-//! stock `Video` widget with a camera source, a native preview layer on macOS),
-//! a camera dropdown and an On/Off switch that lets go of the camera when off.
+//! stock `Video` widget with a camera source, a native preview layer on macOS)
+//! and a camera dropdown. It starts folded; only the open pane uses the camera.
 //! Cost: nothing per frame but the Video's own draw; the camera list and the
 //! format choice run once per `VideoInputs` event, O(cameras × formats).
 #![forbid(unsafe_code)]
@@ -19,17 +19,22 @@ script_mod! {
 
     mod.widgets.RobotCameraView = set_type_default() do mod.widgets.RobotCameraViewBase{
         width: Fill height: Fit flow: Down spacing: 8
-        header := View{
-            width: Fill height: Fit flow: Right spacing: 6 align: Align{y: 0.5}
-            camera_select := DropDown{width: Fill height: 30 labels: ["Looking for cameras…"] selected_item: 0}
-            camera_toggle := ButtonFlat{width: 46 height: 30 padding: Inset{left: 6 right: 6} draw_text.text_style.font_size: 10.5 text: "Off"}
+        View{
+            width: Fill height: Fit flow: Right align: Align{y: 0.5}
+            Label{padding: 0. margin: 0. text: "Camera" draw_text +: {color: #x95bcb9 text_style: theme.font_bold{font_size: 10}}}
+            View{width: Fill height: 1}
+            camera_toggle := ButtonFlat{width: 60 height: 28 padding: Inset{left: 6 right: 6} draw_text.text_style.font_size: 10.5 text: "Show"}
         }
-        // The viewfinder, centred at the camera's upright aspect
-        // (`fit_viewfinder`); the hint draws over it.
-        finder := RectView{
-            width: Fill height: 178 flow: Overlay align: Align{x: 0.5 y: 0.5} draw_bg.color: #x141c20
-            viewfinder := Video{width: 4 height: 4 autoplay: false}
-            camera_hint := Label{text: "Waiting for camera access…" draw_text +: {color: #x95bcb9 text_style: theme.font_regular{font_size: 10.5}}}
+        body := View{
+            visible: false width: Fill height: Fit flow: Down spacing: 8
+            camera_select := DropDown{width: Fill height: 30 labels: ["Looking for cameras…"] selected_item: 0}
+            // The viewfinder, centred at the camera's upright aspect
+            // (`fit_viewfinder`); the hint draws over it.
+            finder := RectView{
+                width: Fill height: 178 flow: Overlay align: Align{x: 0.5 y: 0.5} draw_bg.color: #x141c20
+                viewfinder := Video{width: 4 height: 4 autoplay: false}
+                camera_hint := Label{text: "Waiting for camera access…" draw_text +: {color: #x95bcb9 text_style: theme.font_regular{font_size: 10.5}}}
+            }
         }
     }
 }
@@ -90,8 +95,8 @@ struct Running {
 pub struct RobotCameraView {
     #[source] source: ScriptObjectRef,
     #[deref] view: View,
-    /// The On/Off switch; on from the start.
-    #[rust(true)] active: bool,
+    /// The pane is open and may use the camera.
+    #[rust] active: bool,
     #[rust] asked_permission: bool,
     #[rust] permission: Option<PermissionStatus>,
     #[rust] listed: bool,
@@ -144,7 +149,8 @@ impl RobotCameraView {
         let select = self.view.drop_down(cx, ids!(camera_select));
         if !select.has_labels(&labels) { select.set_labels(cx, labels); }
         select.set_selected_item(cx, self.selected.unwrap_or(0));
-        self.view.button(cx, ids!(camera_toggle)).set_text(cx, if self.active { "Off" } else { "On" });
+        self.view.button(cx, ids!(camera_toggle)).set_text(cx, if self.active { "Hide" } else { "Show" });
+        self.view.view(cx, ids!(body)).set_visible(cx, self.active);
         self.view.label(cx, ids!(camera_hint)).set_text(cx, &self.hint);
     }
 

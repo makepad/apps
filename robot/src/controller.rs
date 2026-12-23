@@ -7,8 +7,8 @@
 //! Connecting opens only read-only report ports (30000 and 30002). Port 502 opens only on
 //! explicit operator actions.
 
-use crate::recording::{FrameSample, MAX_SAMPLE_GAP_US};
-use crate::workspace::valid_pose;
+use crate::playback::{Leg, Route};
+use crate::pose::{max_delta, valid_measured_pose, valid_pose, Pose};
 use makepad_widgets::{ThreadOptions, ThreadSpawner};
 use std::{
     io::{self, Read, Write},
@@ -23,7 +23,7 @@ const COMMAND_PORT: u16 = 502;
 const ACTUAL_AGE: Duration = Duration::from_millis(200); // actual measurements run at 200–250 Hz
 const RICH_AGE: Duration = Duration::from_millis(700); // rich reports run at 5 Hz
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(3);
-const STREAM_GAP_IDLE: Duration = Duration::from_secs(3);
+const STREAM_GAP: Duration = Duration::from_secs(3);
 const SLOW_TCP: f32 = 10.0;
 const SLOW_JOINT: f32 = 2.0_f32 * std::f32::consts::PI / 180.0;
 
@@ -43,6 +43,10 @@ const TGPIO_HOLD_RELEASE: Duration = Duration::from_millis(80);
 const FREE_DRIVE_SETTLE: Duration = Duration::from_millis(120);
 const MODE_SETTLE_WAIT: Duration = Duration::from_millis(800);
 const FLANGE_INTERRUPT: &str = "Flange button pressed — entering Free-drive";
+const PLAYBACK_STOPPED: &str = "Playback stopped";
+/// The next leg is queued once every joint is this close, so the arm never waits at a pose.
+const LEG_REACHED_RAD: f64 = 0.04;
+const LEG_TIMEOUT: Duration = Duration::from_secs(30);
 /// UF850 end-flange physical button flips bit 0 (0x0001) of Tool Digital Input register 0x0A12.
 const TGPIO_BUTTON_BIT: u32 = 1 << 0;
 /// While a joint servo error is active, its reg 106 servo codes are re-read this often.
@@ -51,7 +55,7 @@ const SERVO_DIAG_INTERVAL: Duration = Duration::from_secs(1);
 /// What the physical end-flange button does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FlangeButtonMode {
-    /// Presses teach Point A and Point B, then the arm loops between them.
+    /// Presses teach Pose 1 and Pose 2, then the arm loops between them.
     #[default]
     AbLoop,
     /// Holding the button free-drives the arm; releasing it locks the arm in Position mode.
@@ -61,7 +65,7 @@ pub enum FlangeButtonMode {
 }
 
 impl FlangeButtonMode {
-    /// Choices in the order of the toolbar drop-down.
+    /// Choices in the order of the drop-down.
     pub const ALL: [Self; 3] = [Self::AbLoop, Self::HoldToMove, Self::Off];
 
     pub fn polls_button(self) -> bool {
@@ -86,7 +90,6 @@ pub struct SlowLimits {
 pub struct Sample {
     pub joints: [f64; 6],
     pub tcp_mm: [f64; 3],
-    pub tcp_offset: [f64; 6],
     pub mode: u8,
     pub state: u8,
     pub rich_state: u8,
@@ -133,9 +136,6 @@ struct Measured {
 
 #[derive(Clone, Copy)]
 struct Metadata {
-    tcp_offset: [f64; 6],
-    payload: [f64; 4],
-    gravity: [f64; 3],
     mode: u8,
     state: u8,
     error: u8,
@@ -143,72 +143,25 @@ struct Metadata {
     slow: Option<SlowLimits>,
 }
 
-pub struct CompletedCapture {
-    pub samples: Vec<FrameSample>,
-    pub tool_offset: [f64; 6],
-    pub reason: String,
-    pub auto_loop: bool,
-}
-
-// Only the actual-report reader appends. It may grow this Vec outside the feed lock,
-// so a long take cannot hold up painting, stopping, or the other report reader.
-type SampleBuffer = Arc<Mutex<Vec<FrameSample>>>;
-
-struct Capture {
-    samples: SampleBuffer,
-    setup: Metadata,
-    armed: Instant,
-    first_us: Option<u64>,
-    prev_us: u64,
-    count: usize,
-    button_triggered: bool,
-}
-
-struct Finished {
-    samples: SampleBuffer,
-    tool_offset: [f64; 6],
-    reason: String,
-    auto_loop: bool,
-}
-
-fn take_finished(slot: &mut Option<Finished>) -> Option<CompletedCapture> {
-    // A reader that accepted a packet just before Stop may be finishing its append.
-    // Once the take closes no new reader can acquire a reference.
-    if Arc::strong_count(&slot.as_ref()?.samples) != 1 {
-        return None;
-    }
-    let finished = slot.take().unwrap();
-    let samples = Arc::into_inner(finished.samples).unwrap().into_inner().unwrap();
-    Some(CompletedCapture {
-        samples,
-        tool_offset: finished.tool_offset,
-        reason: finished.reason,
-        auto_loop: finished.auto_loop,
-    })
-}
-
 #[derive(Default)]
 struct Feed {
     /// The instant a test reads as now (it moves timestamps by hand); the app reads the system clock.
     #[cfg(test)]
     clock: Option<Instant>,
-    capture: Option<Capture>,
-    finished: Option<Finished>,
     actual: Option<(Instant, Measured)>,
     rich: Option<(Instant, Metadata)>,
     /// Servo fault codes of Joints 1..6; zero unless the controller reports error 11..=16.
     servo_errors: [u8; 6],
-    prev_actual_mode: Option<u8>,
     flange_mode: FlangeButtonMode,
-    ui_manual_active: bool,
     flange_presses: u64,
-    flange_button_down: bool,
     /// Free-drive was entered by a hold-to-move press; its release locks the arm.
     flange_hold: bool,
     button_interrupt: bool,
     closed: bool,
     pending: Option<Action>,
     in_flight: Option<Action>,
+    /// The leg the running playback is on.
+    leg: Option<Leg>,
     last_move_sent: Option<Instant>,
     fault: Option<String>,
     notice: String,
@@ -246,132 +199,10 @@ impl Feed {
         Ok((actual, rich))
     }
 
-    fn finish_capture(&mut self, reason: &str) {
-        self.finish_capture_with(reason, false);
-    }
-
-    fn finish_capture_with(&mut self, reason: &str, auto_loop: bool) {
-        if let Some(capture) = self.capture.take() {
-            self.finished = Some(Finished {
-                samples: capture.samples,
-                tool_offset: capture.setup.tcp_offset,
-                reason: reason.to_owned(),
-                auto_loop,
-            });
-        }
-    }
-
     fn report_fault(&mut self, reason: String) {
         if self.active() {
-            self.finish_capture(&reason);
             self.fault = Some(reason);
         }
-    }
-
-    fn teaching_setup(&self, now: Instant) -> Result<Metadata, &'static str> {
-        if !self.active() { return Err("Controller is disconnected"); }
-        let (Some((at, actual)), Some((rt, rich))) = (self.actual, self.rich) else {
-            return Err("Waiting for measured joints and controller settings");
-        };
-        if now.saturating_duration_since(at) > ACTUAL_AGE || now.saturating_duration_since(rt) > RICH_AGE {
-            return Err("Controller telemetry is stale");
-        }
-        if rich.error != 0 || rich.warning != 0 { return Err("Controller reported an alarm or warning"); }
-        let button_grace = self.capture.as_ref().is_some_and(|c| {
-            c.button_triggered && now.saturating_duration_since(c.armed) <= RICH_AGE
-        });
-        if actual.mode != 2 || (!button_grace && rich.mode != 2) {
-            return Err("Hand-guided recording requires Manual Mode");
-        }
-        if !matches!(actual.state, 0..=2) || (!button_grace && !matches!(rich.state, 0..=2)) {
-            return Err("Controller left its active teaching state");
-        }
-        if !valid_pose(actual.joints) { return Err("Measured joint outside the UF850 range"); }
-        if let Some(capture) = &self.capture {
-            if capture.setup.tcp_offset != rich.tcp_offset { return Err("Tool offset changed"); }
-            if capture.setup.gravity != rich.gravity { return Err("Mounting direction changed"); }
-            if capture.setup.payload != rich.payload { return Err("Tool payload changed"); }
-        }
-        Ok(rich)
-    }
-
-    fn check_capture(&mut self, now: Instant) {
-        if let Some(button_triggered) = self.capture.as_ref().map(|c| c.button_triggered) {
-            if let Err(reason) = self.teaching_setup(now) {
-                if button_triggered {
-                    let released_cleanly = self.actual.is_some_and(|(_, a)| a.mode != 2 && a.state != 4)
-                        && self.rich.is_some_and(|(_, r)| r.error == 0 && r.warning == 0);
-                    if released_cleanly {
-                        self.finish_capture_with("Recorded via arm button", true);
-                    } else {
-                        self.finish_capture_with(reason, false);
-                    }
-                } else {
-                    self.finish_capture(reason);
-                }
-            }
-        }
-    }
-
-    fn on_measurement(&mut self, now: Instant, actual: Measured) -> Option<(SampleBuffer, FrameSample)> {
-        let prev_mode = self.prev_actual_mode.replace(actual.mode);
-        self.actual = Some((now, actual));
-        if actual.mode != 2 {
-            self.ui_manual_active = false;
-        }
-        // Pressing the physical Manual/Free-Drive button on the UF850 arm switches actual.mode
-        // to 2 at 250 Hz. In A-B loop mode, auto-start a button-triggered recording unless the
-        // app itself requested Manual mode.
-        if self.flange_mode == FlangeButtonMode::AbLoop
-            && !self.ui_manual_active
-            && self.capture.is_none()
-            && prev_mode.is_some_and(|m| m != 2)
-            && actual.mode == 2
-        {
-            if let Some((rt, rich)) = self.rich {
-                if now.saturating_duration_since(rt) <= RICH_AGE
-                    && rich.error == 0
-                    && rich.warning == 0
-                    && matches!(actual.state, 0..=2)
-                    && valid_pose(actual.joints)
-                {
-                    let samples: SampleBuffer = Arc::default();
-                    self.finished = None;
-                    self.capture = Some(Capture {
-                        samples: samples.clone(),
-                        setup: rich,
-                        armed: now,
-                        first_us: Some(actual.time_us),
-                        prev_us: actual.time_us,
-                        count: 1,
-                        button_triggered: true,
-                    });
-                    self.notice = "Arm button held — recording movement…".into();
-                    return Some((samples, FrameSample {
-                        time_us: 0,
-                        joints: actual.joints,
-                        tcp_mm: actual.tcp_mm,
-                    }));
-                }
-            }
-        }
-        self.check_capture(now);
-        let capture = self.capture.as_mut()?;
-        if now < capture.armed {
-            capture.prev_us = actual.time_us;
-            return None;
-        }
-        let step = actual.time_us.checked_sub(capture.prev_us);
-        if !matches!(step, Some(1..=MAX_SAMPLE_GAP_US)) {
-            self.finish_capture("Gap in the controller sample clock");
-            return None;
-        }
-        let first_us = *capture.first_us.get_or_insert(actual.time_us);
-        capture.prev_us = actual.time_us;
-        capture.count += 1;
-        Some((capture.samples.clone(), FrameSample {
-            time_us: actual.time_us - first_us, joints: actual.joints, tcp_mm: actual.tcp_mm,
-        }))
     }
 
     fn link(&self) -> Link {
@@ -388,14 +219,13 @@ impl Feed {
         if now.saturating_duration_since(at) > ACTUAL_AGE || now.saturating_duration_since(rt) > RICH_AGE {
             return Link::Fault("Controller telemetry is stale".into());
         }
-        // The independently timed reports must agree on the teach mode before admitting a capture.
+        // The independently timed reports must agree on the mode before the arm counts as live.
         if actual.mode != rich.mode {
             return Link::Connecting;
         }
         Link::Live(Sample {
             joints: actual.joints,
             tcp_mm: actual.tcp_mm,
-            tcp_offset: rich.tcp_offset,
             mode: actual.mode,
             state: actual.state,
             rich_state: rich.state,
@@ -418,21 +248,16 @@ impl Feed {
     /// Records the control worker's outcome for `action`.
     fn finish_action(&mut self, action: &Action, outcome: Result<String, String>) {
         self.in_flight = None;
+        self.leg = None;
         match outcome {
             Ok(text) => {
-                if matches!(
-                    action,
-                    Action::MoveJoint { .. }
-                        | Action::MoveJointPath { .. }
-                        | Action::LoopJointPath { .. }
-                        | Action::TweenPoses { .. }
-                ) {
+                if matches!(action, Action::MoveJoint { .. } | Action::PlayPoses { .. }) {
                     self.last_move_sent = Some(self.now());
                 }
                 self.notice = text;
             }
-            // A motion the flange button interrupted hands over to Free-drive; it did not fail.
-            Err(e) if e == FLANGE_INTERRUPT => self.notice = e,
+            // A playback the operator interrupted did what they asked; it did not fail.
+            Err(e) if e == FLANGE_INTERRUPT || e == PLAYBACK_STOPPED => self.notice = e,
             Err(e) => self.report_failure(action.name(), &e),
         }
     }
@@ -479,7 +304,6 @@ fn dispatch(feed: &mut Feed, send: &mpsc::SyncSender<()>, action: Action) -> Res
 fn queue_free_drive(feed: &mut Feed, send: &mpsc::SyncSender<()>) -> Result<(), String> {
     eligible(feed, &Action::ButtonFreeDrive, false)?;
     feed.button_interrupt = true;
-    feed.ui_manual_active = true;
     dispatch(feed, send, Action::ButtonFreeDrive)
 }
 
@@ -498,21 +322,10 @@ enum Action {
         speed_rad_s: f64,
         accel_rad_s2: f64,
     },
-    MoveJointPath {
-        origin: [f64; 6],
-        waypoints: Vec<[f64; 6]>,
-        speed_rad_s: f64,
-        accel_rad_s2: f64,
-        auto_enable: bool,
-    },
-    LoopJointPath {
-        waypoints: Vec<[f64; 6]>,
-        speed_rad_s: f64,
-        accel_rad_s2: f64,
-    },
-    TweenPoses {
-        pos_a: [f64; 6],
-        pos_b: [f64; 6],
+    /// Plays `poses` in order from wherever the arm stands, switching to Position mode first.
+    PlayPoses {
+        poses: Vec<Pose>,
+        loop_forever: bool,
         speed_rad_s: f64,
         accel_rad_s2: f64,
     },
@@ -529,9 +342,7 @@ impl Action {
             Self::HoldPosition => "HoldPosition",
             Self::Disable => "Disable",
             Self::MoveJoint { .. } => "MoveJoint",
-            Self::MoveJointPath { .. } => "MoveJointPath",
-            Self::LoopJointPath { .. } => "LoopJointPath",
-            Self::TweenPoses { .. } => "TweenPoses",
+            Self::PlayPoses { .. } => "PlayPoses",
             Self::Stop => "Stop",
         }
     }
@@ -539,7 +350,6 @@ impl Action {
 
 #[derive(Default)]
 pub struct Controller {
-    detached: Option<Finished>,
     session: Option<(Arc<Mutex<Feed>>, mpsc::SyncSender<()>)>,
     flange_mode: FlangeButtonMode,
 }
@@ -553,36 +363,8 @@ impl Drop for Controller {
 impl Controller {
     pub fn disconnect(&mut self) {
         if let Some((feed, _)) = self.session.take() {
-            let mut feed = feed.lock().unwrap();
-            feed.finish_capture("Controller disconnected");
-            feed.closed = true;
-            if let Some(finished) = feed.finished.take() {
-                debug_assert!(self.detached.is_none());
-                self.detached = Some(finished);
-            }
+            feed.lock().unwrap().closed = true;
         }
-    }
-
-    pub fn start_capture(&mut self) -> Result<(), String> {
-        let (feed, _) = self.session.as_ref().ok_or("Connect to the UF850 first")?;
-        let mut feed = feed.lock().unwrap();
-        if self.detached.is_some() || feed.finished.is_some() {
-            return Err("Collect the previous recording first".into());
-        }
-        if feed.capture.is_some() { return Err("Already recording".into()); }
-        let armed = feed.now();
-        let setup = feed.teaching_setup(armed)?;
-        let (_, previous) = feed.actual.unwrap();
-        feed.capture = Some(Capture {
-            samples: Arc::default(),
-            setup,
-            armed,
-            first_us: None,
-            prev_us: previous.time_us,
-            count: 0,
-            button_triggered: false,
-        });
-        Ok(())
     }
 
     /// Switching modes forgets presses and a pending hold release from the previous mode.
@@ -621,25 +403,18 @@ impl Controller {
         self.session.as_ref()?.0.lock().unwrap().failure.take()
     }
 
-    pub fn is_looping(&self) -> bool {
+    /// Poses are playing, or about to.
+    pub fn is_playing(&self) -> bool {
         self.session.as_ref().is_some_and(|(feed, _)| {
             let g = feed.lock().unwrap();
-            matches!(
-                g.in_flight,
-                Some(Action::LoopJointPath { .. } | Action::TweenPoses { .. })
-            ) || matches!(
-                g.pending,
-                Some(Action::LoopJointPath { .. } | Action::TweenPoses { .. })
-            )
+            matches!(g.in_flight, Some(Action::PlayPoses { .. }))
+                || matches!(g.pending, Some(Action::PlayPoses { .. }))
         })
     }
 
-    pub fn is_tweening(&self) -> bool {
-        self.session.as_ref().is_some_and(|(feed, _)| {
-            let g = feed.lock().unwrap();
-            matches!(g.in_flight, Some(Action::TweenPoses { .. }))
-                || matches!(g.pending, Some(Action::TweenPoses { .. }))
-        })
+    /// The leg the arm is playing, once it moves.
+    pub fn playback_leg(&self) -> Option<Leg> {
+        self.session.as_ref()?.0.lock().unwrap().leg
     }
 
     pub fn take_flange_presses(&self) -> u64 {
@@ -650,48 +425,6 @@ impl Controller {
         let n = g.flange_presses;
         g.flange_presses = 0;
         n
-    }
-
-    pub fn is_flange_button_down(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|(feed, _)| feed.lock().unwrap().flange_button_down)
-    }
-
-    pub fn is_button_capturing(&self) -> bool {
-        self.session.as_ref().is_some_and(|(feed, _)| {
-            feed.lock()
-                .unwrap()
-                .capture
-                .as_ref()
-                .is_some_and(|c| c.button_triggered)
-        })
-    }
-
-    pub fn stop_capture(&mut self) {
-        if let Some((feed, _)) = &self.session {
-            let mut feed = feed.lock().unwrap();
-            let now = feed.now();
-            feed.check_capture(now);
-            feed.finish_capture("Stopped by operator");
-        }
-    }
-
-    /// Sample count and elapsed robot microseconds while a take is active.
-    pub fn capture_status(&self) -> Option<(usize, u64)> {
-        let mut feed = self.session.as_ref()?.0.lock().unwrap();
-        let now = feed.now();
-        feed.check_capture(now);
-        let capture = feed.capture.as_ref()?;
-        Some((capture.count, capture.first_us.map_or(0, |t| capture.prev_us - t)))
-    }
-
-    pub fn take_completed_capture(&mut self) -> Option<CompletedCapture> {
-        if self.detached.is_some() { return take_finished(&mut self.detached); }
-        let mut feed = self.session.as_ref()?.0.lock().unwrap();
-        let now = feed.now();
-        feed.check_capture(now);
-        take_finished(&mut feed.finished)
     }
 
     pub fn status(&self) -> Link {
@@ -775,9 +508,6 @@ impl Controller {
     }
 
     pub fn enable_manual(&self) -> Result<(), String> {
-        if let Some((feed, _)) = &self.session {
-            feed.lock().unwrap().ui_manual_active = true;
-        }
         self.queue(Action::EnableManual)
     }
 
@@ -795,62 +525,22 @@ impl Controller {
         self.queue(Action::MoveJoint { origin, target, speed_rad_s, accel_rad_s2 })
     }
 
-    pub fn move_joint_path(
-        &self,
-        origin: [f64; 6],
-        waypoints: Vec<[f64; 6]>,
-        speed_rad_s: f64,
-        accel_rad_s2: f64,
-        auto_enable: bool,
-    ) -> Result<(), String> {
-        self.queue(Action::MoveJointPath {
-            origin,
-            waypoints,
-            speed_rad_s,
-            accel_rad_s2,
-            auto_enable,
-        })
-    }
-
-    pub fn loop_joint_path(
-        &self,
-        waypoints: Vec<[f64; 6]>,
-        speed_rad_s: f64,
-        accel_rad_s2: f64,
-    ) -> Result<(), String> {
-        self.queue(Action::LoopJointPath {
-            waypoints,
-            speed_rad_s,
-            accel_rad_s2,
-        })
-    }
-
-    /// Stops any active tween/motion and puts the UF850 into Manual (Free-Drive) mode
+    /// Stops any playback or motion and puts the UF850 into Manual (Free-Drive) mode
     /// in response to a physical flange button press.
-    pub fn enter_manual_from_button(&self) -> Result<(), String> {
+    pub fn enter_free_drive(&self) -> Result<(), String> {
         let (feed, send) = self.session.as_ref().ok_or("Connect to the UF850 first")?;
         queue_free_drive(&mut feed.lock().unwrap(), send)
     }
 
-    /// Switches to Position mode and smoothly tweens back and forth between two poses in a loop.
-    pub fn tween_two_poses(
+    /// Plays `poses` once or in a loop until STOP or the flange button.
+    pub fn play_poses(
         &self,
-        pos_a: [f64; 6],
-        pos_b: [f64; 6],
+        poses: Vec<Pose>,
+        loop_forever: bool,
         speed_rad_s: f64,
         accel_rad_s2: f64,
     ) -> Result<(), String> {
-        let (feed, send) = self.session.as_ref().ok_or("Connect to the UF850 first")?;
-        let action = Action::TweenPoses { pos_a, pos_b, speed_rad_s, accel_rad_s2 };
-        let mut guard = feed.lock().unwrap();
-        eligible(&guard, &action, false)?;
-        if guard.in_flight.is_some() || guard.pending.is_some() {
-            return Err("Another controller action is pending".into());
-        }
-        guard.button_interrupt = false;
-        guard.ui_manual_active = false;
-        guard.flange_hold = false;
-        dispatch(&mut guard, send, action)
+        self.queue(Action::PlayPoses { poses, loop_forever, speed_rad_s, accel_rad_s2 })
     }
 
     /// Requests UFACTORY stop state 4 over Ethernet. The physical E-stop is independent.
@@ -859,13 +549,7 @@ impl Controller {
     }
 }
 
-fn validate_move_params(
-    joints: [f64; 6],
-    origin: [f64; 6],
-    target: [f64; 6],
-    speed_rad_s: f64,
-    accel_rad_s2: f64,
-) -> Result<(), String> {
+fn validate_speed(speed_rad_s: f64, accel_rad_s2: f64) -> Result<(), String> {
     if !speed_rad_s.is_finite()
         || !(MIN_JOINT_SPEED_RAD_S..=MAX_JOINT_SPEED_RAD_S).contains(&speed_rad_s)
     {
@@ -874,25 +558,33 @@ fn validate_move_params(
     if !accel_rad_s2.is_finite() || accel_rad_s2 <= 0.0 || accel_rad_s2 > MAX_JOINT_ACCEL_RAD_S2 {
         return Err("Joint acceleration must be > 0 and <= 10.0 rad/s²".into());
     }
-    if !crate::workspace::valid_measured_pose(origin) || !valid_pose(target) {
+    Ok(())
+}
+
+/// `target` is inside the joint limits, also once rounded to the wire's 32-bit floats.
+fn validate_target(target: Pose) -> Result<(), String> {
+    if !valid_pose(target) || !valid_pose(target.map(|v| (v as f32) as f64)) {
         return Err("Target joint angle outside UF850 limits".into());
     }
-    let wire_target = target.map(|v| (v as f32) as f64);
-    if !valid_pose(wire_target) {
-        return Err("Quantized target joint angle outside UF850 limits".into());
+    Ok(())
+}
+
+fn validate_move_params(
+    joints: Pose,
+    origin: Pose,
+    target: Pose,
+    speed_rad_s: f64,
+    accel_rad_s2: f64,
+) -> Result<(), String> {
+    validate_speed(speed_rad_s, accel_rad_s2)?;
+    validate_target(target)?;
+    if !valid_measured_pose(origin) {
+        return Err("Origin joint angle outside UF850 limits".into());
     }
-    if joints
-        .iter()
-        .zip(origin.iter())
-        .any(|(&live, &orig)| (live - orig).abs() > ORIGIN_TOLERANCE_RAD)
-    {
+    if max_delta(joints, origin) > ORIGIN_TOLERANCE_RAD {
         return Err("Arm moved since path check; re-stage the move".into());
     }
-    if joints
-        .iter()
-        .zip(target.iter())
-        .all(|(&live, &tgt)| (live - tgt).abs() < MIN_MOVE_DELTA_RAD)
-    {
+    if max_delta(joints, target) < MIN_MOVE_DELTA_RAD {
         return Err("Arm is already at the requested joint pose".into());
     }
     Ok(())
@@ -937,9 +629,6 @@ fn eligible(feed: &Feed, action: &Action, in_flight_step: bool) -> Result<(), St
             if sample.state == 1 {
                 return Err("Stop the arm before changing power or mode".into());
             }
-            if feed.capture.is_some() {
-                return Err("Stop hand-guiding recording before changing mode".into());
-            }
             Ok(())
         }
         Action::LowerLimits => {
@@ -982,80 +671,6 @@ fn eligible(feed: &Feed, action: &Action, in_flight_step: bool) -> Result<(), St
             }
             validate_move_params(sample.joints, *origin, *target, *speed_rad_s, *accel_rad_s2)
         }
-        Action::MoveJointPath { origin, waypoints, speed_rad_s, accel_rad_s2, auto_enable } => {
-            if stop_pending {
-                return Err("Path superseded by stop request".into());
-            }
-            let Link::Live(sample) = feed.link() else {
-                return Err("Waiting for live, matching UF850 reports".into());
-            };
-            if in_flight_step {
-                if feed.button_interrupt {
-                    return Err(FLANGE_INTERRUPT.into());
-                }
-                if sample.error != 0 || sample.warning != 0 {
-                    return Err("Controller reported error or warning during path".into());
-                }
-                if sample.mode != 0 || !matches!(sample.state, 0 | 1 | 2) {
-                    return Err("Arm stopped during path execution".into());
-                }
-                return Ok(());
-            }
-            if *auto_enable {
-                if sample.state == 1 {
-                    return Err("Wait for the arm to stop before starting a new drawing".into());
-                }
-                if feed.capture.is_some() {
-                    return Err("Stop hand-guiding recording before drawing".into());
-                }
-            } else {
-                if sample.error != 0 || sample.warning != 0 {
-                    return Err("Clear controller error or warning before moving".into());
-                }
-                if sample.mode != 0 {
-                    return Err("Enable Position Mode (mode 0) before moving".into());
-                }
-                if !matches!(sample.state, 0 | 2) || !matches!(sample.rich_state, 0 | 2) {
-                    return Err("Wait for the arm to be enabled and idle before moving".into());
-                }
-            }
-            if waypoints.is_empty() {
-                return Err("Path has no waypoints".into());
-            }
-            let now = feed.now();
-            if feed
-                .last_move_sent
-                .is_some_and(|t| now.saturating_duration_since(t) < MOVE_SETTLE)
-            {
-                return Err("Wait briefly after the previous move command".into());
-            }
-            if !speed_rad_s.is_finite()
-                || !(MIN_JOINT_SPEED_RAD_S..=MAX_JOINT_SPEED_RAD_S).contains(speed_rad_s)
-            {
-                return Err("Joint speed must be between 1°/s and 180°/s".into());
-            }
-            if !accel_rad_s2.is_finite() || *accel_rad_s2 <= 0.0 || *accel_rad_s2 > MAX_JOINT_ACCEL_RAD_S2 {
-                return Err("Joint acceleration must be > 0 and <= 10.0 rad/s²".into());
-            }
-            if !crate::workspace::valid_measured_pose(*origin) {
-                return Err("Origin joint angle outside UF850 limits".into());
-            }
-            if sample
-                .joints
-                .iter()
-                .zip(origin.iter())
-                .any(|(&live, &orig)| (live - orig).abs() > ORIGIN_TOLERANCE_RAD)
-            {
-                return Err("Arm moved since path check; re-stage the move".into());
-            }
-            for &wp in waypoints {
-                let wire_wp = wp.map(|v| (v as f32) as f64);
-                if !valid_pose(wp) || !valid_pose(wire_wp) {
-                    return Err("Path waypoint outside UF850 joint limits".into());
-                }
-            }
-            Ok(())
-        }
         Action::ButtonFreeDrive => {
             if stop_pending {
                 return Err("Free-drive superseded by stop request".into());
@@ -1070,86 +685,31 @@ fn eligible(feed: &Feed, action: &Action, in_flight_step: bool) -> Result<(), St
             feed.fresh_reports().map_err(str::to_owned)?;
             Ok(())
         }
-        Action::TweenPoses { pos_a, pos_b, speed_rad_s, accel_rad_s2 } => {
+        Action::PlayPoses { poses, speed_rad_s, accel_rad_s2, .. } => {
             if stop_pending {
-                return Err("Tween stopped by operator".into());
+                return Err(PLAYBACK_STOPPED.into());
+            }
+            if in_flight_step && feed.button_interrupt {
+                return Err(FLANGE_INTERRUPT.into());
             }
             let (actual, rich) = feed.fresh_reports().map_err(str::to_owned)?;
             if in_flight_step {
-                if feed.button_interrupt {
-                    return Err(FLANGE_INTERRUPT.into());
-                }
                 if rich.error != 0 || rich.warning != 0 {
-                    return Err("Controller reported error or warning during tween".into());
+                    return Err("Controller reported error or warning during playback".into());
                 }
                 if actual.mode != 0 || !matches!(actual.state, 0 | 1 | 2) {
-                    return Err("Arm stopped during tween playback".into());
+                    return Err("Arm stopped during playback".into());
                 }
                 return Ok(());
             }
-            if !speed_rad_s.is_finite()
-                || !(MIN_JOINT_SPEED_RAD_S..=MAX_JOINT_SPEED_RAD_S).contains(speed_rad_s)
-            {
-                return Err("Joint speed must be between 1°/s and 180°/s".into());
+            if rich.error != 0 {
+                return Err("Clear the controller error before playing".into());
             }
-            if !accel_rad_s2.is_finite()
-                || *accel_rad_s2 <= 0.0
-                || *accel_rad_s2 > MAX_JOINT_ACCEL_RAD_S2
-            {
-                return Err("Joint acceleration must be > 0 and <= 10.0 rad/s²".into());
+            if poses.is_empty() {
+                return Err("Set a pose first".into());
             }
-            for &wp in [pos_a, pos_b] {
-                let wire_wp = wp.map(|v| (v as f32) as f64);
-                if !valid_pose(wp) || !valid_pose(wire_wp) {
-                    return Err("Tween position outside UF850 joint limits".into());
-                }
-            }
-            Ok(())
-        }
-        Action::LoopJointPath { waypoints, speed_rad_s, accel_rad_s2 } => {
-            if stop_pending {
-                return Err("Loop stopped by operator".into());
-            }
-            let (actual, rich) = feed.fresh_reports().map_err(str::to_owned)?;
-            if rich.error != 0 || rich.warning != 0 {
-                return Err("Controller reported error or warning".into());
-            }
-            if actual.mode == 2 {
-                return Err("Arm button pressed — recording new track".into());
-            }
-            if in_flight_step {
-                if feed.button_interrupt {
-                    return Err(FLANGE_INTERRUPT.into());
-                }
-                if actual.mode != 0 || !matches!(actual.state, 0 | 1 | 2) {
-                    return Err("Arm stopped during loop playback".into());
-                }
-                return Ok(());
-            }
-            if feed.capture.is_some() {
-                return Err("Recording in progress".into());
-            }
-            if waypoints.len() < 2 {
-                return Err("Recorded track needs at least two waypoints".into());
-            }
-            if !speed_rad_s.is_finite()
-                || !(MIN_JOINT_SPEED_RAD_S..=MAX_JOINT_SPEED_RAD_S).contains(speed_rad_s)
-            {
-                return Err("Joint speed must be between 1°/s and 180°/s".into());
-            }
-            if !accel_rad_s2.is_finite()
-                || *accel_rad_s2 <= 0.0
-                || *accel_rad_s2 > MAX_JOINT_ACCEL_RAD_S2
-            {
-                return Err("Joint acceleration must be > 0 and <= 10.0 rad/s²".into());
-            }
-            for &wp in waypoints {
-                let wire_wp = wp.map(|v| (v as f32) as f64);
-                if !valid_pose(wp) || !valid_pose(wire_wp) {
-                    return Err("Track waypoint outside UF850 joint limits".into());
-                }
-            }
-            Ok(())
+            validate_speed(*speed_rad_s, *accel_rad_s2)?;
+            poses.iter().try_for_each(|&pose| validate_target(pose))
         }
     }
 }
@@ -1233,9 +793,6 @@ fn metadata(frame: &[u8]) -> io::Result<Metadata> {
     Ok(Metadata {
         mode: frame[4] >> 4,
         state: frame[4] & 0x0f,
-        tcp_offset: numbers(frame, 91)?,
-        payload: numbers(frame, 115)?,
-        gravity: numbers(frame, 133)?,
         error: frame[89],
         warning: frame[90],
         slow,
@@ -1249,20 +806,11 @@ fn stream_reports(ip: IpAddr, port: u16, feed: &Mutex<Feed>) -> io::Result<()> {
 fn receive_reports(stream: &mut impl Read, port: u16, feed: &Mutex<Feed>) -> io::Result<()> {
     let mut buf = Vec::new();
     let mut previous_timestamp = None;
-    let mut clock: Option<(u64, Instant)> = None;
     let mut last_arrival: Option<Instant> = None;
     while feed.lock().unwrap().active() {
         read_frame(stream, &mut buf)?;
-        let (now, capturing) = {
-            let guard = feed.lock().unwrap();
-            (guard.now(), guard.capture.is_some())
-        };
-        let max_gap = if capturing {
-            if port == ACTUAL_PORT { ACTUAL_AGE } else { RICH_AGE }
-        } else {
-            STREAM_GAP_IDLE
-        };
-        if last_arrival.is_some_and(|last| now.duration_since(last) > max_gap) {
+        let now = feed.lock().unwrap().now();
+        if last_arrival.is_some_and(|last| now.duration_since(last) > STREAM_GAP) {
             return Err(invalid("Report gap; reconnect to acquire a fresh session"));
         }
         last_arrival = Some(now);
@@ -1272,30 +820,10 @@ fn receive_reports(stream: &mut impl Read, port: u16, feed: &Mutex<Feed>) -> io:
                 return Err(invalid("Controller timestamp stalled or restarted"));
             }
             previous_timestamp = Some(actual.time_us);
-            let (start_us, start) = *clock.get_or_insert((actual.time_us, now));
-            let elapsed = Duration::from_micros(actual.time_us - start_us);
-            let local = now.duration_since(start);
-            if local.saturating_sub(elapsed) > ACTUAL_AGE {
-                if capturing {
-                    return Err(invalid("Measured position stream fell behind"));
-                }
-                // Re-anchor quietly outside recordings so normal crystal clock drift never drops live sessions.
-                clock = Some((actual.time_us, now));
-            } else if elapsed > local {
-                // Re-anchor when the robot clock runs ahead or connection latency improves.
-                clock = Some((actual.time_us, now));
-            }
-            let append = feed.lock().unwrap().on_measurement(now, actual);
-            if let Some((samples, packet)) = append {
-                let mut samples = samples.lock().unwrap();
-                samples.try_reserve(1).map_err(|_| invalid("Insufficient memory for the next measured packet"))?;
-                samples.push(packet);
-            }
+            feed.lock().unwrap().actual = Some((now, actual));
         } else {
             let rich = metadata(&buf)?;
-            let mut feed = feed.lock().unwrap();
-            feed.rich = Some((now, rich));
-            feed.check_capture(now);
+            feed.lock().unwrap().rich = Some((now, rich));
         }
     }
     Ok(())
@@ -1407,7 +935,6 @@ impl FlangeButton {
         if self.mode != feed.flange_mode {
             *self = Self::new(now, feed.flange_mode);
         }
-        feed.flange_button_down = pressed;
         match self.mode {
             FlangeButtonMode::HoldToMove => match self.hold.update(now, pressed) {
                 Some(HoldEdge::Pressed) => feed.press_to_move(send),
@@ -1443,11 +970,7 @@ fn poll_flange_button(ip: IpAddr, feed: &Mutex<Feed>, send: &mpsc::SyncSender<()
             if servo_error.is_none() {
                 guard.servo_errors = [0; 6];
             }
-            let polls_button = guard.flange_mode.polls_button();
-            if !polls_button {
-                guard.flange_button_down = false;
-            }
-            (polls_button, servo_error)
+            (guard.flange_mode.polls_button(), servo_error)
         };
         if servo_error.is_none() {
             servo_read = None;
@@ -1551,12 +1074,6 @@ enum Request {
         speed_rad_s: f64,
         accel_rad_s2: f64,
     },
-    MoveJointB {
-        target: [f64; 6],
-        speed_rad_s: f64,
-        accel_rad_s2: f64,
-        radius_mm: f64,
-    },
 }
 
 impl Request {
@@ -1585,17 +1102,6 @@ impl Request {
                 payload.extend_from_slice(&0.0_f32.to_le_bytes());
                 (23, payload)
             }
-            Self::MoveJointB { target, speed_rad_s, accel_rad_s2, radius_mm } => {
-                let mut payload = Vec::with_capacity(40);
-                for q in target {
-                    payload.extend_from_slice(&(q as f32).to_le_bytes());
-                }
-                payload.extend_from_slice(&0.0_f32.to_le_bytes());
-                payload.extend_from_slice(&(speed_rad_s as f32).to_le_bytes());
-                payload.extend_from_slice(&(accel_rad_s2 as f32).to_le_bytes());
-                payload.extend_from_slice(&(radius_mm as f32).to_le_bytes());
-                (24, payload)
-            }
         }
     }
 
@@ -1605,7 +1111,7 @@ impl Request {
             Self::ReadToolDigitalIn => len == 6 || len == 4,
             // Eight `[status, code]` pairs (Joints 1..6 and two more); at least the six joints.
             Self::ReadServoDebugMsg => len >= 14 && len % 2 == 0,
-            Self::MoveJoint { .. } | Self::MoveJointB { .. } => len == 4 || len == 2,
+            Self::MoveJoint { .. } => len == 4 || len == 2,
             _ => len == 2,
         }
     }
@@ -1618,7 +1124,7 @@ impl Request {
             | Self::Stop
             | Self::ReadToolDigitalIn
             | Self::ReadServoDebugMsg => 0x08,
-            Self::MoveJoint { .. } | Self::MoveJointB { .. } => 0x78,
+            Self::MoveJoint { .. } => 0x78,
             Self::ReadLimits
             | Self::TcpLimit
             | Self::JointLimit
@@ -1736,25 +1242,14 @@ fn submit_action(
             send(Request::SetStateReady)?;
             Ok("Manual hand-guiding mode enabled".into())
         }
-        // `command` runs Free-drive's stop, retries, and mode wait itself.
-        Action::ButtonFreeDrive => Err(invalid("Free-drive runs its own command sequence")),
+        // `command` runs these itself: they retry, wait for the arm and yield to the operator.
+        Action::ButtonFreeDrive | Action::PlayPoses { .. } => {
+            Err(invalid("This action runs its own command sequence"))
+        }
         Action::HoldPosition => {
             send(Request::SetMode(ControlMode::Position))?;
             send(Request::SetStateReady)?;
             Ok("Position mode requested".into())
-        }
-        Action::TweenPoses { pos_a, pos_b, speed_rad_s, accel_rad_s2 } => {
-            send(Request::MoveJoint {
-                target: *pos_a,
-                speed_rad_s: *speed_rad_s,
-                accel_rad_s2: *accel_rad_s2,
-            })?;
-            send(Request::MoveJoint {
-                target: *pos_b,
-                speed_rad_s: *speed_rad_s,
-                accel_rad_s2: *accel_rad_s2,
-            })?;
-            Ok("Tween A-B complete".into())
         }
         Action::MoveJoint { target, speed_rad_s, accel_rad_s2, .. } => {
             send(Request::MoveJoint {
@@ -1764,21 +1259,6 @@ fn submit_action(
             })?;
             Ok(format!(
                 "Joint move accepted at {:.0}°/s",
-                speed_rad_s.to_degrees()
-            ))
-        }
-        Action::MoveJointPath { waypoints, speed_rad_s, accel_rad_s2, .. }
-        | Action::LoopJointPath { waypoints, speed_rad_s, accel_rad_s2 } => {
-            for &wp in waypoints {
-                send(Request::MoveJoint {
-                    target: wp,
-                    speed_rad_s: *speed_rad_s,
-                    accel_rad_s2: *accel_rad_s2,
-                })?;
-            }
-            Ok(format!(
-                "Drawing path complete ({} waypoints at {:.0}°/s)",
-                waypoints.len(),
                 speed_rad_s.to_degrees()
             ))
         }
@@ -1842,345 +1322,124 @@ fn free_drive_step(
     Ok(())
 }
 
-fn command(ip: IpAddr, feed: &Mutex<Feed>, action: &Action) -> Result<String, String> {
-    eligible(&feed.lock().unwrap(), action, false)?;
-    let mut stream = socket(ip, COMMAND_PORT).map_err(|e| e.to_string())?;
-    let mut counter: u16 = 0;
-    if let Action::MoveJointPath { waypoints, speed_rad_s, accel_rad_s2, auto_enable, .. } = action {
-        if *auto_enable {
-            let needs_enable = {
-                let guard = feed.lock().unwrap();
-                match guard.link() {
-                    Link::Live(s) => !(s.error == 0 && s.warning == 0 && s.mode == 0 && matches!(s.state, 0 | 2) && matches!(s.rich_state, 0 | 2)),
-                    _ => true,
-                }
-            };
-            if needs_enable {
-                feed.lock().unwrap().notice = "Switching to Position mode…".into();
-                for req in [
-                    Request::CleanErr,
-                    Request::CleanWar,
-                    Request::MotionEn(true),
-                    Request::SetMode(ControlMode::Position),
-                    Request::SetStateReady,
-                ] {
-                    if matches!(feed.lock().unwrap().pending, Some(Action::Stop)) {
-                        return Err("Drawing superseded by stop request".into());
-                    }
-                    counter = counter.wrapping_add(1).max(1);
-                    exchange(&mut stream, counter, req).map_err(|e| e.to_string())?;
-                }
-                let enable_wait = Instant::now();
-                loop {
-                    {
-                        let guard = feed.lock().unwrap();
-                        if matches!(guard.pending, Some(Action::Stop)) {
-                            return Err("Drawing superseded by stop request".into());
-                        }
-                        if let Link::Live(s) = guard.link() {
-                            if s.error == 0 && s.warning == 0 && s.mode == 0 && matches!(s.state, 0 | 2) && matches!(s.rich_state, 0 | 2) {
-                                break;
-                            }
-                        }
-                    }
-                    if enable_wait.elapsed() > Duration::from_secs(3) {
-                        return Err("Controller did not enter Position mode (check E-stop)".into());
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-            }
+/// Clears alarms and warnings, enables the servos and waits for idle Position mode, unless the
+/// arm is there already.
+fn position_for_playback(
+    feed: &Mutex<Feed>,
+    send: &mut impl FnMut(Request) -> io::Result<(u8, Vec<u8>)>,
+) -> Result<(), String> {
+    // STOP and the flange button end the preparation between requests.
+    let interrupted = |feed: &Feed| -> Result<(), String> {
+        if matches!(feed.pending, Some(Action::Stop)) {
+            return Err(PLAYBACK_STOPPED.into());
         }
-        const LOOKAHEAD: usize = 3;
-        let total = waypoints.len();
-        for (idx, &wp) in waypoints.iter().enumerate() {
-            if idx >= LOOKAHEAD {
-                let anchor = waypoints[idx - LOOKAHEAD];
-                let wait_start = Instant::now();
-                loop {
-                    {
-                        let guard = feed.lock().unwrap();
-                        eligible(&guard, action, true)?;
-                        if let Link::Live(sample) = guard.link() {
-                            let max_err = sample
-                                .joints
-                                .iter()
-                                .zip(anchor.iter())
-                                .map(|(&a, &b)| (a - b).abs())
-                                .fold(0.0_f64, f64::max);
-                            if max_err < 0.08 || sample.state == 2 {
-                                break;
-                            }
-                        }
-                    }
-                    if wait_start.elapsed() > Duration::from_secs(30) {
-                        return Err("Timed out waiting for waypoint progress".into());
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            }
-            {
-                let mut guard = feed.lock().unwrap();
-                eligible(&guard, action, idx > 0)?;
-                guard.notice = format!(
-                    "Drawing {}/{} at {:.0}°/s…",
-                    idx + 1,
-                    total,
-                    speed_rad_s.to_degrees()
-                );
-            }
-            counter = counter.wrapping_add(1).max(1);
-            exchange(
-                &mut stream,
-                counter,
-                Request::MoveJoint {
-                    target: wp,
-                    speed_rad_s: *speed_rad_s,
-                    accel_rad_s2: *accel_rad_s2,
-                },
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        return Ok(format!(
-            "Drawing sent ({total} waypoints at {:.0}°/s)",
-            speed_rad_s.to_degrees()
-        ));
+        if feed.button_interrupt { Err(FLANGE_INTERRUPT.into()) } else { Ok(()) }
+    };
+    let ready = |(a, r): (Measured, Metadata)| {
+        r.error == 0 && r.warning == 0 && a.mode == 0 && matches!(a.state, 0 | 2)
+    };
+    let already = feed.lock().unwrap().fresh_reports().is_ok_and(|(a, r)| r.mode == 0 && ready((a, r)));
+    if already {
+        return Ok(());
     }
-    if let Action::LoopJointPath { waypoints, speed_rad_s, accel_rad_s2 } = action {
-        // Ensure Position mode (mode 0, ready/idle) once after releasing the arm button.
-        let needs_enable = {
+    feed.lock().unwrap().notice = "Switching to Position mode…".into();
+    for request in [
+        Request::CleanErr,
+        Request::CleanWar,
+        Request::MotionEn(true),
+        Request::SetMode(ControlMode::Position),
+        Request::SetStateReady,
+    ] {
+        interrupted(&feed.lock().unwrap())?;
+        send(request).map_err(|e| e.to_string())?;
+    }
+    let wait = Instant::now();
+    loop {
+        {
             let guard = feed.lock().unwrap();
-            match guard.fresh_reports() {
-                Ok((a, r)) => !(r.error == 0 && r.warning == 0 && a.mode == 0 && r.mode == 0 && matches!(a.state, 0 | 2)),
-                Err(_) => true,
-            }
-        };
-        if needs_enable {
-            feed.lock().unwrap().notice = "Preparing Position mode for loop playback…".into();
-            for req in [
-                Request::CleanErr,
-                Request::CleanWar,
-                Request::MotionEn(true),
-                Request::SetMode(ControlMode::Position),
-                Request::SetStateReady,
-            ] {
-                {
-                    let guard = feed.lock().unwrap();
-                    if matches!(guard.pending, Some(Action::Stop)) {
-                        return Err("Loop stopped by operator".into());
-                    }
-                    if guard.actual.is_some_and(|(_, a)| a.mode == 2) {
-                        return Ok("Arm button pressed — recording new track".into());
-                    }
-                }
-                counter = counter.wrapping_add(1).max(1);
-                exchange(&mut stream, counter, req).map_err(|e| e.to_string())?;
-            }
-            let wait_enable = Instant::now();
-            loop {
-                {
-                    let guard = feed.lock().unwrap();
-                    if matches!(guard.pending, Some(Action::Stop)) {
-                        return Err("Loop stopped by operator".into());
-                    }
-                    if guard.actual.is_some_and(|(_, a)| a.mode == 2) {
-                        return Ok("Arm button pressed — recording new track".into());
-                    }
-                    if let Ok((a, r)) = guard.fresh_reports() {
-                        if r.error == 0 && r.warning == 0 && a.mode == 0 && matches!(a.state, 0 | 2) {
-                            break;
-                        }
-                    }
-                }
-                if wait_enable.elapsed() > Duration::from_secs(3) {
-                    return Err("Controller did not enter Position mode (check E-stop)".into());
-                }
-                std::thread::sleep(Duration::from_millis(25));
+            interrupted(&guard)?;
+            if guard.fresh_reports().is_ok_and(ready) {
+                return Ok(());
             }
         }
+        if wait.elapsed() > Duration::from_secs(3) {
+            return Err("Controller did not enter Position mode (check E-stop)".into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
 
-        const LOOKAHEAD: usize = 3;
-        const BLEND_RADIUS_MM: f64 = 25.0;
-        let total = waypoints.len();
-        let mut use_blend = true;
-        let mut pass: usize = 0;
-
-        loop {
-            pass += 1;
-            // Smoothly return to the start pose before each loop pass.
-            let first = waypoints[0];
-            let need_return = {
-                let guard = feed.lock().unwrap();
-                if let Err(e) = eligible(&guard, action, pass > 1) {
-                    if guard.actual.is_some_and(|(_, a)| a.mode == 2) {
-                        return Ok("Arm button pressed — recording new track".into());
-                    }
-                    return Err(e);
-                }
-                guard
-                    .actual
-                    .map(|(_, a)| {
-                        a.joints
-                            .iter()
-                            .zip(first.iter())
-                            .map(|(&x, &y)| (x - y).abs())
-                            .fold(0.0_f64, f64::max)
-                            > 0.02
-                    })
-                    .unwrap_or(true)
-            };
-            if need_return {
-                feed.lock().unwrap().notice = format!(
-                    "Loop pass {pass} · moving to start ({:.0}°/s)…",
-                    speed_rad_s.to_degrees()
-                );
-                counter = counter.wrapping_add(1).max(1);
-                exchange(
-                    &mut stream,
-                    counter,
-                    Request::MoveJoint {
-                        target: first,
-                        speed_rad_s: *speed_rad_s,
-                        accel_rad_s2: *accel_rad_s2,
-                    },
-                )
+/// Plays `poses` leg by leg. Every wait re-checks the arm, STOP and the flange button.
+fn play_poses(
+    feed: &Mutex<Feed>,
+    action: &Action,
+    send: &mut impl FnMut(Request) -> io::Result<(u8, Vec<u8>)>,
+) -> Result<String, String> {
+    let Action::PlayPoses { poses, loop_forever, speed_rad_s, accel_rad_s2 } = action else {
+        return Err("Not a playback".into());
+    };
+    position_for_playback(feed, send)?;
+    let joints = |feed: &Feed| feed.fresh_reports().map(|(a, _)| a.joints).map_err(str::to_owned);
+    let mut route = Route::new(poses, *loop_forever, joints(&feed.lock().unwrap())?);
+    loop {
+        let target = poses[route.leg().to];
+        let distance = {
+            let mut guard = feed.lock().unwrap();
+            eligible(&guard, action, true)?;
+            guard.leg = Some(route.leg());
+            max_delta(joints(&guard)?, target)
+        };
+        if distance >= MIN_MOVE_DELTA_RAD {
+            send(Request::MoveJoint { target, speed_rad_s: *speed_rad_s, accel_rad_s2: *accel_rad_s2 })
                 .map_err(|e| e.to_string())?;
-                let wait_start = Instant::now();
-                loop {
-                    {
-                        let guard = feed.lock().unwrap();
-                        if guard.actual.is_some_and(|(_, a)| a.mode == 2) {
-                            return Ok("Arm button pressed — recording new track".into());
-                        }
-                        eligible(&guard, action, true)?;
-                        if let Ok((a, _)) = guard.fresh_reports() {
-                            let max_err = a
-                                .joints
-                                .iter()
-                                .zip(first.iter())
-                                .map(|(&x, &y)| (x - y).abs())
-                                .fold(0.0_f64, f64::max);
-                            if max_err < 0.04 || (wait_start.elapsed() > Duration::from_millis(250) && a.state == 2) {
-                                break;
-                            }
-                        }
-                    }
-                    if wait_start.elapsed() > Duration::from_secs(30) {
-                        return Err("Timed out moving to loop start".into());
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            }
-
-            // Stream the recorded path smoothly in a loop.
-            for (idx, &wp) in waypoints.iter().skip(1).enumerate() {
-                if idx >= LOOKAHEAD {
-                    let anchor = waypoints[1 + idx - LOOKAHEAD];
-                    let wait_start = Instant::now();
-                    loop {
-                        {
-                            let guard = feed.lock().unwrap();
-                            if guard.actual.is_some_and(|(_, a)| a.mode == 2) {
-                                return Ok("Arm button pressed — recording new track".into());
-                            }
-                            eligible(&guard, action, true)?;
-                            if let Ok((a, _)) = guard.fresh_reports() {
-                                let max_err = a
-                                    .joints
-                                    .iter()
-                                    .zip(anchor.iter())
-                                    .map(|(&x, &y)| (x - y).abs())
-                                    .fold(0.0_f64, f64::max);
-                                if max_err < 0.08 || a.state == 2 {
-                                    break;
-                                }
-                            }
-                        }
-                        if wait_start.elapsed() > Duration::from_secs(30) {
-                            return Err("Timed out waiting for loop waypoint".into());
-                        }
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                }
-                {
-                    let mut guard = feed.lock().unwrap();
-                    if guard.actual.is_some_and(|(_, a)| a.mode == 2) {
-                        return Ok("Arm button pressed — recording new track".into());
-                    }
-                    eligible(&guard, action, true)?;
-                    guard.notice = format!(
-                        "Looping track (pass {pass} · {}/{total} at {:.0}°/s) — hold arm button to re-record or STOP",
-                        idx + 2,
-                        speed_rad_s.to_degrees()
-                    );
-                }
-                let is_last = idx + 2 >= total;
-                counter = counter.wrapping_add(1).max(1);
-                if use_blend && !is_last {
-                    match exchange(
-                        &mut stream,
-                        counter,
-                        Request::MoveJointB {
-                            target: wp,
-                            speed_rad_s: *speed_rad_s,
-                            accel_rad_s2: *accel_rad_s2,
-                            radius_mm: BLEND_RADIUS_MM,
-                        },
-                    ) {
-                        Ok(_) => continue,
-                        Err(e) if e.to_string().contains("invalid") => {
-                            use_blend = false;
-                            counter = counter.wrapping_add(1).max(1);
-                        }
-                        Err(e) => return Err(e.to_string()),
-                    }
-                }
-                exchange(
-                    &mut stream,
-                    counter,
-                    Request::MoveJoint {
-                        target: wp,
-                        speed_rad_s: *speed_rad_s,
-                        accel_rad_s2: *accel_rad_s2,
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-            }
-
-            // Wait for the arm to finish reaching the final waypoint of this pass before repeating.
-            let end_pose = *waypoints.last().unwrap();
-            let wait_end = Instant::now();
+            // Short legs need a tighter match, or they would count as done before they start.
+            let reached = LEG_REACHED_RAD.min(distance * 0.25);
+            let wait = Instant::now();
             loop {
                 {
                     let guard = feed.lock().unwrap();
-                    if guard.actual.is_some_and(|(_, a)| a.mode == 2) {
-                        return Ok("Arm button pressed — recording new track".into());
-                    }
                     eligible(&guard, action, true)?;
-                    if let Ok((a, _)) = guard.fresh_reports() {
-                        let max_err = a
-                            .joints
-                            .iter()
-                            .zip(end_pose.iter())
-                            .map(|(&x, &y)| (x - y).abs())
-                            .fold(0.0_f64, f64::max);
-                        if max_err < 0.05 || (wait_end.elapsed() > Duration::from_millis(250) && a.state == 2) {
-                            break;
-                        }
+                    let (a, _) = guard.fresh_reports().map_err(str::to_owned)?;
+                    if max_delta(a.joints, target) < reached
+                        || (wait.elapsed() > Duration::from_millis(150) && a.state == 2)
+                    {
+                        break;
                     }
                 }
-                if wait_end.elapsed() > Duration::from_secs(30) {
-                    return Err("Timed out waiting for pass completion".into());
+                if wait.elapsed() > LEG_TIMEOUT {
+                    return Err("Timed out waiting for the arm to reach the next pose".into());
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
+        if !route.advance() {
+            return Ok("Playback complete".into());
+        }
+    }
+}
+
+fn command(ip: IpAddr, feed: &Mutex<Feed>, action: &Action) -> Result<String, String> {
+    eligible(&feed.lock().unwrap(), action, false)?;
+    let mut stream = socket(ip, COMMAND_PORT).map_err(|e| e.to_string())?;
+    let mut counter: u16 = 0;
+    if let Action::PlayPoses { .. } = action {
+        let mut send = |request| {
+            counter = counter.wrapping_add(1).max(1);
+            exchange(&mut stream, counter, request)
+        };
+        let outcome = play_poses(feed, action, &mut send);
+        if outcome.as_ref().is_err_and(|e| e == FLANGE_INTERRUPT) {
+            // Halt at once; the Free-drive queued behind this playback takes over.
+            let _ = send(Request::Stop);
+        }
+        return outcome;
     }
     if let Action::ButtonFreeDrive = action {
         let engaged = |feed: &Feed| -> String {
             if feed.flange_hold {
                 "Free-drive ON — move arm by hand, release flange button to lock".into()
             } else {
-                "Free-drive ON — move arm to Point A, then press flange button".into()
+                "Free-drive ON — move arm to Pose 1, then press flange button".into()
             }
         };
         // A stop or the button's release ends the attempt between requests.
@@ -2307,136 +1566,6 @@ fn command(ip: IpAddr, feed: &Mutex<Feed>, action: &Action) -> Result<String, St
         }
         return Err("Controller did not settle into Position mode (mode 0)".into());
     }
-    if let Action::TweenPoses { pos_a, pos_b, speed_rad_s, accel_rad_s2 } = action {
-        let needs_enable = {
-            let guard = feed.lock().unwrap();
-            match guard.fresh_reports() {
-                Ok((a, r)) => !(r.error == 0 && r.warning == 0 && a.mode == 0 && r.mode == 0 && matches!(a.state, 0 | 2)),
-                Err(_) => true,
-            }
-        };
-        if needs_enable {
-            feed.lock().unwrap().notice = "Switching to Position mode for A <-> B tween…".into();
-            for req in [
-                Request::CleanErr,
-                Request::CleanWar,
-                Request::MotionEn(true),
-                Request::SetMode(ControlMode::Position),
-                Request::SetStateReady,
-            ] {
-                {
-                    let guard = feed.lock().unwrap();
-                    if matches!(guard.pending, Some(Action::Stop)) {
-                        return Err("Tween stopped by operator".into());
-                    }
-                    if guard.button_interrupt {
-                        return Ok(FLANGE_INTERRUPT.into());
-                    }
-                }
-                counter = counter.wrapping_add(1).max(1);
-                exchange(&mut stream, counter, req).map_err(|e| e.to_string())?;
-            }
-            let wait_enable = Instant::now();
-            loop {
-                {
-                    let guard = feed.lock().unwrap();
-                    if matches!(guard.pending, Some(Action::Stop)) {
-                        return Err("Tween stopped by operator".into());
-                    }
-                    if guard.button_interrupt {
-                        return Ok(FLANGE_INTERRUPT.into());
-                    }
-                    if let Ok((a, r)) = guard.fresh_reports() {
-                        if r.error == 0 && r.warning == 0 && a.mode == 0 && matches!(a.state, 0 | 2) {
-                            break;
-                        }
-                    }
-                }
-                if wait_enable.elapsed() > Duration::from_secs(3) {
-                    return Err("Controller did not enter Position mode (check E-stop)".into());
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-        }
-
-        let max_diff = |p: [f64; 6], q: [f64; 6]| -> f64 {
-            p.iter()
-                .zip(q.iter())
-                .map(|(&x, &y)| (x - y).abs())
-                .fold(0.0_f64, f64::max)
-        };
-        // Start by moving toward whichever pose is farther from the current live pose
-        // (normally Position A right after capturing Position B).
-        let mut to_a = {
-            let guard = feed.lock().unwrap();
-            guard
-                .actual
-                .map(|(_, a)| max_diff(a.joints, *pos_a) >= max_diff(a.joints, *pos_b))
-                .unwrap_or(true)
-        };
-        let mut cycle: usize = 0;
-
-        loop {
-            let target = if to_a { *pos_a } else { *pos_b };
-            let label = if to_a { "A" } else { "B" };
-            if to_a {
-                cycle += 1;
-            }
-            {
-                let mut guard = feed.lock().unwrap();
-                if guard.button_interrupt {
-                    counter = counter.wrapping_add(1).max(1);
-                    let _ = exchange(&mut stream, counter, Request::Stop);
-                    return Ok(FLANGE_INTERRUPT.into());
-                }
-                eligible(&guard, action, true)?;
-                guard.notice = format!(
-                    "Tweening A <-> B (cycle {cycle} -> {label} at {:.0}°/s) — press flange button to re-teach or STOP",
-                    speed_rad_s.to_degrees()
-                );
-            }
-            counter = counter.wrapping_add(1).max(1);
-            exchange(
-                &mut stream,
-                counter,
-                Request::MoveJoint {
-                    target,
-                    speed_rad_s: *speed_rad_s,
-                    accel_rad_s2: *accel_rad_s2,
-                },
-            )
-            .map_err(|e| e.to_string())?;
-
-            let wait_leg = Instant::now();
-            loop {
-                {
-                    let guard = feed.lock().unwrap();
-                    if matches!(guard.pending, Some(Action::Stop)) {
-                        return Err("Tween stopped by operator".into());
-                    }
-                    if guard.button_interrupt {
-                        drop(guard);
-                        counter = counter.wrapping_add(1).max(1);
-                        let _ = exchange(&mut stream, counter, Request::Stop);
-                        return Ok(FLANGE_INTERRUPT.into());
-                    }
-                    eligible(&guard, action, true)?;
-                    if let Ok((a, _)) = guard.fresh_reports() {
-                        if max_diff(a.joints, target) < 0.04
-                            || (wait_leg.elapsed() > Duration::from_millis(150) && a.state == 2)
-                        {
-                            break;
-                        }
-                    }
-                }
-                if wait_leg.elapsed() > Duration::from_secs(30) {
-                    return Err("Timed out waiting for tween leg".into());
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            to_a = !to_a;
-        }
-    }
     submit_action(action, |request| {
         eligible(&feed.lock().unwrap(), action, counter > 0).map_err(invalid)?;
         counter = counter.wrapping_add(1).max(1);
@@ -2504,7 +1633,7 @@ mod tests {
             ..Default::default()
         }));
         let (send, receive) = mpsc::sync_channel(1);
-        let mut app = Controller { session: Some((feed.clone(), send)), detached: None, flange_mode: FlangeButtonMode::HoldToMove };
+        let mut app = Controller { session: Some((feed.clone(), send)), flange_mode: FlangeButtonMode::HoldToMove };
         app.apply_slow_limits().unwrap();
         app.request_stop().unwrap();
         assert!(matches!(feed.lock().unwrap().pending, Some(Action::Stop)));
@@ -2517,126 +1646,6 @@ mod tests {
         app.disconnect();
         assert!(eligible(&feed.lock().unwrap(), &Action::Stop, false).is_err());
         assert!(matches!(app.status(), Link::Disconnected));
-    }
-
-    fn actual_frame(time_us: u64, angle: f32) -> Vec<u8> {
-        let mut f = vec![0; 784];
-        f[..4].copy_from_slice(&784u32.to_be_bytes());
-        f[4..12].copy_from_slice(&time_us.to_be_bytes());
-        f[12] = 0x21; // hand guiding in motion
-        f[116..120].copy_from_slice(&angle.to_le_bytes());
-        f[472..476].copy_from_slice(&(100.0 + angle).to_le_bytes());
-        f
-    }
-
-    fn teaching_session() -> (Controller, Arc<Mutex<Feed>>, mpsc::Receiver<()>) {
-        let now = Instant::now();
-        let mut rich = rich_frame();
-        rich[4] = 0x22;
-        rich[91..95].copy_from_slice(&25.0f32.to_le_bytes());
-        rich[141..145].copy_from_slice(&(-1.0f32).to_le_bytes()); // base gravity -Z
-        let feed = Arc::new(Mutex::new(Feed {
-            clock: Some(now),
-            actual: Some((now, measured(&actual_frame(12_000, 0.)).unwrap())),
-            rich: Some((now, metadata(&rich).unwrap())),
-            ..Default::default()
-        }));
-        let (tx, rx) = mpsc::sync_channel(1);
-        (Controller { session: Some((feed.clone(), tx)), detached: None, flange_mode: FlangeButtonMode::HoldToMove }, feed, rx)
-    }
-
-    #[test]
-    fn hand_guiding_records_each_wire_packet_and_preserves_it_after_disconnect() {
-        let (mut app, feed, commands) = teaching_session();
-        app.start_capture().unwrap();
-        assert!(app.start_capture().is_err());
-        let mut frames = Vec::new();
-        for i in 1..=4 {
-            frames.extend(actual_frame(12_000 + 4_000*i, 0.25*i as f32));
-        }
-        // Four TCP packets reach the actual-report reader between two UI calls.
-        assert_eq!(receive_reports(&mut frames.as_slice(), ACTUAL_PORT, &feed).unwrap_err().kind(),
-                   io::ErrorKind::UnexpectedEof);
-        assert_eq!(app.capture_status(), Some((4, 12_000)));
-        assert!(app.take_completed_capture().is_none());
-        app.disconnect();
-        let data = app.take_completed_capture().unwrap();
-        assert!(data.reason.contains("disconnected"));
-        assert_eq!(data.tool_offset[0], 25.);
-        for (i, frame) in data.samples.iter().enumerate() {
-            assert_eq!(frame.time_us, 4000 * i as u64);
-            assert_eq!(frame.joints[0], 0.25 * (i+1) as f64);
-            assert_eq!(frame.tcp_mm[0], 100. + frame.joints[0]);
-        }
-        assert!(commands.try_recv().is_err()); // no stop, resume, or movement was queued
-        assert!(app.take_completed_capture().is_none());
-    }
-
-    #[test]
-    fn capture_closes_at_the_first_gap_and_keeps_its_prefix_until_collected() {
-        let (mut app, feed, _) = teaching_session();
-        app.start_capture().unwrap();
-        let t = 16_000 + MAX_SAMPLE_GAP_US + 1;
-        let packets = [actual_frame(16_000, 0.1), actual_frame(t, 0.2), actual_frame(t+4000, 0.3)].concat();
-        let _ = receive_reports(&mut packets.as_slice(), ACTUAL_PORT, &feed);
-        assert_eq!(app.capture_status(), None);
-        assert!(app.start_capture().is_err()); // completed output cannot be overwritten
-        let data = app.take_completed_capture().unwrap();
-        assert!(data.reason.contains("Gap"));
-        assert_eq!(data.samples.len(), 1);
-        assert_eq!(data.samples[0].time_us, 0);
-        app.start_capture().unwrap();
-        app.stop_capture();
-        assert!(app.take_completed_capture().unwrap().samples.is_empty());
-    }
-
-    #[test]
-    fn changed_setup_alarms_stale_reports_and_invalid_joints_end_the_recording() {
-        for (which, reason) in [
-            (0, "Tool offset"), (1, "Mounting"), (2, "payload"), (3, "alarm"),
-            (4, "stale"), (5, "joint"), (6, "Manual"), (7, "state"), (8, "Port"),
-        ] {
-            let (mut app, shared, _) = teaching_session();
-            app.start_capture().unwrap();
-            let _ = receive_reports(&mut actual_frame(16_000, 0.1).as_slice(), ACTUAL_PORT, &shared);
-            let mut feed = shared.lock().unwrap();
-            let (at, rich) = feed.rich.as_mut().unwrap();
-            match which {
-                0 => rich.tcp_offset[0] += 1.,
-                1 => rich.gravity[2] = 1.,
-                2 => rich.payload[0] = 1.,
-                3 => rich.warning = 20,
-                4 => *at -= Duration::from_secs(1),
-                5 => feed.actual.as_mut().unwrap().1.joints[2] = 9.0,
-                6 => rich.mode = 1,
-                7 => rich.state = 4,
-                _ => feed.report_fault("Port closed".into()),
-            }
-            drop(feed);
-            assert_eq!(app.capture_status(), None);
-            let data = app.take_completed_capture().unwrap();
-            assert!(data.reason.contains(reason), "{}", data.reason);
-            assert_eq!(data.samples.len(), 1);
-            assert!(app.capture_status().is_none());
-            // An explicit new take may use a newly configured tool, payload or mounting.
-            assert_eq!(app.start_capture().is_ok(), which < 3);
-        }
-    }
-
-    #[test]
-    fn stopping_during_a_pending_append_waits_for_the_last_accepted_packet() {
-        let (mut app, feed, _) = teaching_session();
-        app.start_capture().unwrap();
-        let (buffer, packet) = {
-            let mut feed = feed.lock().unwrap();
-            let now = feed.now();
-            feed.on_measurement(now, measured(&actual_frame(16_000, 0.4)).unwrap()).unwrap()
-        };
-        app.disconnect();
-        assert!(app.take_completed_capture().is_none());
-        buffer.lock().unwrap().push(packet);
-        drop(buffer);
-        assert_eq!(app.take_completed_capture().unwrap().samples.len(), 1);
     }
 
     #[test]
@@ -2957,127 +1966,12 @@ mod tests {
         feed.rich.as_mut().unwrap().1.mode = 0;
         let shared = Arc::new(Mutex::new(feed));
         let (tx, _rx) = mpsc::sync_channel(1);
-        let ctrl = Controller { session: Some((shared.clone(), tx)), detached: None, flange_mode: FlangeButtonMode::HoldToMove };
+        let ctrl = Controller { session: Some((shared.clone(), tx)), flange_mode: FlangeButtonMode::HoldToMove };
         shared.lock().unwrap().in_flight = Some(Action::EnablePosition);
         assert!(ctrl.move_joint([0.0; 6], [0.05, 0., 0., 0., 0., 0.], 0.2, 1.0).is_err());
         ctrl.request_stop().unwrap();
         assert!(matches!(shared.lock().unwrap().pending, Some(Action::Stop)));
         assert!(eligible(&shared.lock().unwrap(), &Action::EnablePosition, true).is_err());
-    }
-
-    #[test]
-    fn move_joint_path_allows_in_flight_moving_state_and_aborts_on_stop() {
-        let at = Instant::now();
-        let mut feed = position_ready_feed(at);
-        let path = Action::MoveJointPath {
-            origin: [0.0; 6],
-            waypoints: vec![[0.05, 0., 0., 0., 0., 0.], [0.10, 0., 0., 0., 0., 0.]],
-            speed_rad_s: 0.5,
-            accel_rad_s2: 2.0,
-            auto_enable: false,
-        };
-        assert!(eligible(&feed, &path, false).is_ok());
-        // With auto_enable = true, starting straight from Manual mode (mode 2) is allowed
-        let path_auto = Action::MoveJointPath {
-            origin: [0.0; 6],
-            waypoints: vec![[0.05, 0., 0., 0., 0., 0.]],
-            speed_rad_s: 0.5,
-            accel_rad_s2: 2.0,
-            auto_enable: true,
-        };
-        feed.actual.as_mut().unwrap().1.mode = 2;
-        feed.rich.as_mut().unwrap().1.mode = 2;
-        assert!(eligible(&feed, &path, false).is_err());
-        assert!(eligible(&feed, &path_auto, false).is_ok());
-        feed.actual.as_mut().unwrap().1.mode = 0;
-        feed.rich.as_mut().unwrap().1.mode = 0;
-        // While moving (state 1), initial start is refused but in-flight next waypoint is allowed
-        feed.actual.as_mut().unwrap().1.state = 1;
-        assert!(eligible(&feed, &path, false).is_err());
-        assert!(eligible(&feed, &path, true).is_ok());
-        // Stop immediately aborts in-flight streaming
-        feed.pending = Some(Action::Stop);
-        assert!(eligible(&feed, &path, true).is_err());
-    }
-
-    #[test]
-    fn button_press_records_at_250hz_and_release_marks_auto_loop() {
-        let now = Instant::now();
-        let mut rich = rich_frame();
-        rich[4] = 0x02; // Position mode idle before button press
-        let feed = Arc::new(Mutex::new(Feed {
-            clock: Some(now),
-            rich: Some((now, metadata(&rich).unwrap())),
-            flange_mode: FlangeButtonMode::AbLoop,
-            ..Default::default()
-        }));
-        let (tx, _rx) = mpsc::sync_channel(1);
-        let mut app = Controller {
-            session: Some((feed.clone(), tx)),
-            detached: None,
-            flange_mode: FlangeButtonMode::AbLoop,
-        };
-        let make_frame = |time_us: u64, mode_state: u8, angle: f32| {
-            let mut f = vec![0; 784];
-            f[..4].copy_from_slice(&784u32.to_be_bytes());
-            f[4..12].copy_from_slice(&time_us.to_be_bytes());
-            f[12] = mode_state;
-            f[116..120].copy_from_slice(&angle.to_le_bytes());
-            f
-        };
-        // First packet in Position mode establishes baseline (does not capture).
-        let mut packets = Vec::new();
-        packets.extend(make_frame(10_000, 0x02, 0.0));
-        // Physical button pressed -> mode switches to 2 even before 5 Hz rich report updates.
-        for i in 1..=12u64 {
-            packets.extend(make_frame(10_000 + 4_000 * i, 0x21, 0.05 * i as f32));
-        }
-        // Physical button released -> mode returns to 0.
-        packets.extend(make_frame(10_000 + 4_000 * 13, 0x02, 0.60));
-        let _ = receive_reports(&mut packets.as_slice(), ACTUAL_PORT, &feed);
-        assert!(app.capture_status().is_none());
-        let done = app.take_completed_capture().expect("completed button capture");
-        assert!(done.auto_loop);
-        assert_eq!(done.samples.len(), 12);
-        assert_eq!(done.samples[0].time_us, 0);
-        assert!(done.reason.contains("arm button"));
-        // Eligible for loop playback once back in mode 0; interrupted immediately if mode == 2.
-        let loop_act = Action::LoopJointPath {
-            waypoints: vec![[0.0; 6], [0.5, 0.0, 0.0, 0.0, 0.0, 0.0]],
-            speed_rad_s: 0.5,
-            accel_rad_s2: 2.0,
-        };
-        assert!(eligible(&feed.lock().unwrap(), &loop_act, false).is_ok());
-        feed.lock().unwrap().actual.as_mut().unwrap().1.mode = 2;
-        assert!(eligible(&feed.lock().unwrap(), &loop_act, true).is_err());
-    }
-
-    #[test]
-    fn ui_manual_mode_does_not_trigger_button_auto_loop_and_move_jointb_encodes_radius() {
-        let now = Instant::now();
-        let mut rich = rich_frame();
-        rich[4] = 0x02;
-        let feed = Arc::new(Mutex::new(Feed {
-            clock: Some(now),
-            rich: Some((now, metadata(&rich).unwrap())),
-            prev_actual_mode: Some(0),
-            flange_mode: FlangeButtonMode::AbLoop,
-            ui_manual_active: true,
-            ..Default::default()
-        }));
-        let m = measured(&actual_frame(16_000, 0.2)).unwrap();
-        assert!(feed.lock().unwrap().on_measurement(now, m).is_none());
-        assert!(feed.lock().unwrap().capture.is_none());
-        let (reg, payload) = Request::MoveJointB {
-            target: [0.1, -0.2, 0.3, -0.4, 0.5, -0.6],
-            speed_rad_s: 0.5,
-            accel_rad_s2: 2.0,
-            radius_mm: 25.0,
-        }
-        .wire();
-        assert_eq!(reg, 24);
-        assert_eq!(payload.len(), 40);
-        assert_eq!(f32::from_le_bytes(payload[36..40].try_into().unwrap()), 25.0);
     }
 
     #[test]
@@ -3128,32 +2022,6 @@ mod tests {
     }
 
     #[test]
-    fn tween_poses_and_button_free_drive_eligibility() {
-        let now = Instant::now();
-        let mut rich = rich_frame();
-        rich[4] = 0x22; // Manual mode (mode 2, state 2)
-        let feed = Arc::new(Mutex::new(Feed {
-            clock: Some(now),
-            actual: Some((now, measured(&actual_frame(16_000, 0.2)).unwrap())),
-            rich: Some((now, metadata(&rich).unwrap())),
-            ..Default::default()
-        }));
-        let tween = Action::TweenPoses {
-            pos_a: [0.0; 6],
-            pos_b: [0.4, -0.2, -0.8, 0.1, 0.3, 0.0],
-            speed_rad_s: 0.5,
-            accel_rad_s2: 2.0,
-        };
-        assert!(eligible(&feed.lock().unwrap(), &tween, false).is_ok());
-        assert!(eligible(&feed.lock().unwrap(), &Action::ButtonFreeDrive, false).is_ok());
-        // Once in Position mode and running, button_interrupt immediately fails eligibility.
-        feed.lock().unwrap().actual.as_mut().unwrap().1.mode = 0;
-        assert!(eligible(&feed.lock().unwrap(), &tween, true).is_ok());
-        feed.lock().unwrap().button_interrupt = true;
-        assert!(eligible(&feed.lock().unwrap(), &tween, true).is_err());
-    }
-
-    #[test]
     fn hold_debounce_presses_at_once_and_releases_after_80ms() {
         let t0 = Instant::now();
         let ms = |n| t0 + Duration::from_millis(n);
@@ -3184,7 +2052,7 @@ mod tests {
         let mut button = FlangeButton::new(at, feed.flange_mode);
         button.sample(&mut feed, &tx, ms(0), true);
         assert!(matches!(feed.pending, Some(Action::ButtonFreeDrive)));
-        assert!(feed.flange_hold && feed.button_interrupt && feed.ui_manual_active);
+        assert!(feed.flange_hold && feed.button_interrupt);
         rx.try_recv().unwrap();
         feed.in_flight = feed.pending.take();
         button.sample(&mut feed, &tx, ms(40), true);
@@ -3211,7 +2079,7 @@ mod tests {
         feed.release_to_hold(&tx);
         assert!(feed.pending.is_none());
         let shared = Arc::new(Mutex::new(position_ready_feed(at)));
-        let ctrl = Controller { session: Some((shared.clone(), tx.clone())), detached: None, flange_mode: FlangeButtonMode::HoldToMove };
+        let ctrl = Controller { session: Some((shared.clone(), tx.clone())), flange_mode: FlangeButtonMode::HoldToMove };
         shared.lock().unwrap().press_to_move(&tx);
         assert!(ctrl.is_flange_holding());
         ctrl.request_stop().unwrap();
@@ -3233,7 +2101,7 @@ mod tests {
         let ms = |n| at + Duration::from_millis(n);
         let (tx, _rx) = mpsc::sync_channel(1);
         let shared = Arc::new(Mutex::new(position_ready_feed(at)));
-        let mut ctrl = Controller { session: Some((shared.clone(), tx.clone())), detached: None, flange_mode: FlangeButtonMode::HoldToMove };
+        let mut ctrl = Controller { session: Some((shared.clone(), tx.clone())), flange_mode: FlangeButtonMode::HoldToMove };
         ctrl.set_flange_mode(FlangeButtonMode::AbLoop);
         let mut button = FlangeButton::new(at, FlangeButtonMode::HoldToMove);
         let mut feed = shared.lock().unwrap();
@@ -3249,18 +2117,6 @@ mod tests {
         button.sample(&mut feed, &tx, ms(300), false);
         button.sample(&mut feed, &tx, ms(600), true);
         assert!(feed.flange_presses == 0 && feed.pending.is_none());
-        // Only A-B loop mode starts a recording when the arm enters Manual mode by itself.
-        let mut rich = rich_frame();
-        rich[4] = 0x02;
-        let mut idle = Feed {
-            clock: Some(at),
-            rich: Some((at, metadata(&rich).unwrap())),
-            prev_actual_mode: Some(0),
-            flange_mode: FlangeButtonMode::HoldToMove,
-            ..Default::default()
-        };
-        assert!(idle.on_measurement(at, measured(&actual_frame(16_000, 0.2)).unwrap()).is_none());
-        assert!(idle.capture.is_none());
     }
 
     #[test]
@@ -3300,7 +2156,7 @@ mod tests {
         let at = Instant::now();
         let shared = Arc::new(Mutex::new(position_ready_feed(at)));
         let (tx, _rx) = mpsc::sync_channel(1);
-        let ctrl = Controller { session: Some((shared.clone(), tx)), detached: None, flange_mode: FlangeButtonMode::HoldToMove };
+        let ctrl = Controller { session: Some((shared.clone(), tx)), flange_mode: FlangeButtonMode::HoldToMove };
         let rejected = "Controller rejected reg 11 (error); check E-stop or power-cycle the control box";
         {
             let mut feed = shared.lock().unwrap();
@@ -3313,23 +2169,102 @@ mod tests {
         assert_eq!(ctrl.take_failure(), None);
         let Link::Live(sample) = ctrl.status() else { panic!("live feed") };
         assert!(sample.notice.starts_with("Unconfirmed:"));
-        // A flange press interrupts a running path; that hand-over is not a failure.
-        let path = Action::MoveJointPath {
-            origin: [0.0; 6],
-            waypoints: vec![[0.05, 0., 0., 0., 0., 0.]],
-            speed_rad_s: 0.5,
-            accel_rad_s2: 2.0,
-            auto_enable: false,
-        };
-        let mut feed = shared.lock().unwrap();
-        feed.button_interrupt = true;
-        assert_eq!(eligible(&feed, &path, true), Err(FLANGE_INTERRUPT.into()));
-        feed.finish_action(&path, Err(FLANGE_INTERRUPT.into()));
-        assert_eq!(feed.notice, FLANGE_INTERRUPT);
-        assert!(feed.failure.is_none() && feed.last_move_sent.is_none());
-        drop(feed);
+        // A flange press or STOP ends a playback on purpose; neither is a failure.
+        let play = play(&[[0.05; 6], [-0.1; 6]], true);
+        for (interrupt, pending, reason) in
+            [(true, None, FLANGE_INTERRUPT), (false, Some(Action::Stop), PLAYBACK_STOPPED)]
+        {
+            let mut feed = shared.lock().unwrap();
+            feed.button_interrupt = interrupt;
+            feed.pending = pending;
+            assert_eq!(eligible(&feed, &play, true), Err(reason.into()));
+            feed.finish_action(&play, Err(reason.into()));
+            assert_eq!(feed.notice, reason);
+            assert!(feed.failure.is_none() && feed.last_move_sent.is_none());
+            feed.pending = None;
+        }
         // A new operator command clears the stale interrupt.
-        ctrl.move_joint_path([0.0; 6], vec![[0.05, 0., 0., 0., 0., 0.]], 0.5, 2.0, false).unwrap();
+        shared.lock().unwrap().button_interrupt = true;
+        ctrl.play_poses(vec![[0.05; 6], [-0.1; 6]], true, 0.5, 2.0).unwrap();
+        assert!(ctrl.is_playing());
         assert!(!shared.lock().unwrap().button_interrupt);
+    }
+
+    fn play(poses: &[Pose], loop_forever: bool) -> Action {
+        Action::PlayPoses { poses: poses.to_vec(), loop_forever, speed_rad_s: 0.5, accel_rad_s2: 2.0 }
+    }
+
+    /// Plays on an arm that follows every request at once; the flange button is pressed after
+    /// `presses_after` moves. Returns the outcome, the moves' targets and the legs reported.
+    fn played(action: &Action, mut feed: Feed, presses_after: usize) -> (Result<String, String>, Vec<Pose>, Vec<Leg>) {
+        feed.in_flight = Some(action.clone());
+        let feed = Mutex::new(feed);
+        let (mut moves, mut legs) = (Vec::new(), Vec::new());
+        let outcome = play_poses(&feed, action, &mut |request| {
+            let mut guard = feed.lock().unwrap();
+            match request {
+                Request::MoveJoint { target, .. } => {
+                    guard.actual.as_mut().unwrap().1.joints = target;
+                    moves.push(target);
+                    legs.push(guard.leg.unwrap());
+                    guard.button_interrupt = moves.len() == presses_after;
+                }
+                Request::SetMode(mode) => guard.actual.as_mut().unwrap().1.mode = mode as u8,
+                _ => {}
+            }
+            Ok((0, Vec::new()))
+        });
+        (outcome, moves, legs)
+    }
+
+    #[test]
+    fn two_poses_bounce_from_the_farther_one_until_the_flange_button_interrupts() {
+        let at = Instant::now();
+        let (a, b) = ([0.0; 6], [0.4, -0.2, -0.8, 0.1, 0.3, 0.0]);
+        // Right after teaching Pose 2 by hand the arm stands there, still in Free-drive.
+        let mut feed = position_ready_feed(at);
+        let actual = &mut feed.actual.as_mut().unwrap().1;
+        (actual.joints, actual.mode) = (b, 2);
+        feed.rich.as_mut().unwrap().1.mode = 2;
+        let action = play(&[a, b], true);
+        assert!(eligible(&feed, &action, false).is_ok());
+        let (outcome, moves, legs) = played(&action, feed, 5);
+        assert_eq!(outcome, Err(FLANGE_INTERRUPT.into()));
+        assert_eq!(moves, [a, b, a, b, a]);
+        assert_eq!(legs[0], Leg { from: None, to: 0, cycle: 1 });
+        assert_eq!(legs[1], Leg { from: Some(0), to: 1, cycle: 1 });
+        assert_eq!(legs[2], Leg { from: Some(1), to: 0, cycle: 2 });
+    }
+
+    #[test]
+    fn pose_sequences_play_in_order_once_or_looped() {
+        let at = Instant::now();
+        let poses = [[0.05; 6], [-0.2; 6], [-0.5; 6]];
+        let (outcome, moves, _) = played(&play(&poses, false), position_ready_feed(at), 0);
+        assert_eq!(outcome, Ok("Playback complete".into()));
+        assert_eq!(moves, poses);
+        let (outcome, moves, legs) = played(&play(&poses, true), position_ready_feed(at), 5);
+        assert_eq!(outcome, Err(FLANGE_INTERRUPT.into()));
+        assert_eq!(moves, [poses[0], poses[1], poses[2], poses[0], poses[1]]);
+        assert_eq!(legs[3], Leg { from: Some(2), to: 0, cycle: 2 });
+        // An arm already at the first pose is not asked to move there.
+        let mut feed = position_ready_feed(at);
+        feed.actual.as_mut().unwrap().1.joints = poses[0];
+        assert_eq!(played(&play(&poses, false), feed, 0).1, poses[1..]);
+    }
+
+    #[test]
+    fn playback_refuses_errors_empty_lists_limits_and_ends_when_the_arm_stops() {
+        let mut feed = position_ready_feed(Instant::now());
+        let good = play(&[[0.0; 6], [-0.2; 6]], true);
+        assert!(eligible(&feed, &play(&[], true), false).is_err());
+        assert!(eligible(&feed, &play(&[[0.0; 6], [0., 0., 1., 0., 0., 0.]], true), false).is_err());
+        assert!(eligible(&feed, &good, true).is_ok());
+        feed.actual.as_mut().unwrap().1.state = 4;
+        assert!(eligible(&feed, &good, true).is_err()); // stopped mid-way
+        assert!(eligible(&feed, &good, false).is_ok()); // Play enables the servos again
+        feed.rich.as_mut().unwrap().1.error = 31;
+        assert!(eligible(&feed, &good, false).is_err());
+        assert!(eligible(&feed, &good, true).is_err());
     }
 }

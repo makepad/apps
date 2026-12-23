@@ -251,8 +251,9 @@ object(block)
     // never doubles it (it once doubled the workspace tabs).
     for ws in ["Monitor", "3D modeling"] {
         workspace_row::press(&app, ws);
-        app.locator(render_mode::control()).wait_visible();
-        assert_eq!(app.locator(Selector::all().name("Plate mode")).count(), 1, "the plate view's header in {ws} has one Plate mode control");
+        render_mode::reveal_right(&app, render_mode::control());
+        render_mode::reveal_left(&app, render_mode::mode_group());
+        assert_eq!(app.locator(render_mode::mode_group()).count(), 1, "the plate view's header in {ws} has one 3D mode control");
     }
     render_mode::pick(&app, "Sliced");
     // Sliced brings the Slice panel forward beside the parts.

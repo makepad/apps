@@ -45,7 +45,7 @@ script_mod! {
     let selection = mix(theme.color_bg_app, theme.color_focus, 0.26)
     let SheetButton = ButtonFlat{
         margin: 0 padding: Inset{left: 7 right: 7 top: 3 bottom: 3} height: 26 spacing: 5
-        draw_text +: {color: secondary color_hover: theme.color_text color_focus: theme.color_text text_style: theme.font_regular{font_size: 9.5}}
+        draw_text +: {color: secondary color_hover: theme.color_text color_focus: theme.color_text text_style: theme.font_regular{font_size: 9}}
         draw_icon +: {color: secondary color_hover: theme.color_text}
         icon_walk: Walk{width: 14 height: 14}
         draw_bg +: {border_size: 0 border_radius: 5 color: #0000 color_hover: field_bg color_down: selection color_focus: #0000}
@@ -65,7 +65,7 @@ script_mod! {
                             oauth_lock := View{visible: false width: Fit height: Fit
                                 Icon{width: 13 height: 13 icon_walk: Walk{width: 13 height: 13} draw_icon +: {color: secondary svg: crate_resource("self:resources/icons/lock.svg")}}
                             }
-                            oauth_host := Label{width: Fill height: Fit padding: 0 max_lines: 1 text_overflow: Ellipsis draw_text +: {color: theme.color_text text_style: theme.font_regular{font_size: 9.5}}}
+                            oauth_host := Label{width: Fill height: Fit padding: 0 max_lines: 1 text_overflow: Ellipsis draw_text +: {color: theme.color_text text_style: theme.font_regular{font_size: 9}}}
                         }
                         oauth_open := SheetButton{text: "Open in Browser"}
                         oauth_copy := SheetButton{text: "Copy link"}

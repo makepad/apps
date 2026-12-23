@@ -25,7 +25,7 @@ use crate::{
     attachment_cache::{is_pdf_attachment, AttachmentCache},
     bookkeeping_window::BookkeepingContext,
     caption_bar::{MailCaptionAction, MailCaptionBar, MailCaptionState},
-    preferences::{MailPreferences, TextScale},
+    preferences::{MailPreferences, TextScale, READER_FROM_PT, READER_META_PT, READER_SUBJECT_PT},
     settings_view::{account_color, account_label, transport_label, AuthFeedback, MailSettingsAction, MailSettingsState, MailSettingsView},
     pdf_preview_ui::{PdfLoadEvent, PdfPreview},
     compose_ai::{self, AiPhase, ApplyMode, ComposeAiAction, ComposeAiBackend, ComposeAiInput, ComposeAiRun, HubComposeAi, UndoSnapshot},
@@ -87,22 +87,22 @@ script_mod! {
     let success_text = mix(#x24bb79, theme.color_text, 0.26)
     // The error role leaned toward the text colour: readable on a light and on a dark ground.
     let error_text = mix(theme.color_error, theme.color_text, 0.35)
-    let Text = Label{width: Fill height: Fit padding: 0 draw_text +: {color: theme.color_text wrap: Words text_style: theme.font_regular{font_size: 10.5}}}
+    let Text = Label{width: Fill height: Fit padding: 0 draw_text +: {color: theme.color_text wrap: Words text_style: theme.font_regular{font_size: 9.75}}}
     let Muted = Text{draw_text +: {color: secondary}}
-    let Selectable = Html{width: Fill height: Fit padding: 0 selectable: true font_size: 10.5 font_color: theme.color_text paragraph_margin: Inset{top: 0 bottom: 0}}
-    let Strong = Text{draw_text +: {text_style: theme.font_bold{font_size: 10.5}}}
+    let Selectable = Html{width: Fill height: Fit padding: 0 selectable: true font_size: 9.75 font_color: theme.color_text paragraph_margin: Inset{top: 0 bottom: 0}}
+    let Strong = Text{draw_text +: {text_style: theme.font_bold{font_size: 9.75}}}
     let Rule = SolidView{width: Fill height: 1 draw_bg.color: hairline}
     let VRule = SolidView{width: 1 height: Fill draw_bg.color: hairline}
     let Glyph = Icon{width: 15 height: 15 icon_walk: Walk{width: 15 height: 15} draw_icon +: {color: secondary}}
     let QuietButton = ButtonFlat{
         margin: 0 padding: Inset{left: 7 right: 7 top: 3 bottom: 3} height: 26 spacing: 5
-        draw_text +: {color: secondary color_hover: theme.color_text color_focus: theme.color_text text_style: theme.font_regular{font_size: 9.5}}
+        draw_text +: {color: secondary color_hover: theme.color_text color_focus: theme.color_text text_style: theme.font_regular{font_size: 9}}
         draw_icon +: {color: secondary color_hover: theme.color_text}
         icon_walk: Walk{width: 14 height: 14}
         draw_bg +: {border_size: 0 border_radius: 5 color: #0000 color_hover: field_bg color_down: selection color_focus: #0000}
     }
     let PaperMode = RoundedView{width: 76 height: 22 align: Align{x: 0.5 y: 0.5} draw_bg +: {color: selection border_radius: 11}
-        name := Strong{width: Fit draw_text.text_style: theme.font_bold{font_size: 9.5}}
+        name := Strong{width: Fit draw_text.text_style: theme.font_bold{font_size: 9}}
     }
     let AttachmentRow = QuietButton{
         visible: false width: Fill height: 26 align: Align{x: 0.0 y: 0.5}
@@ -115,10 +115,10 @@ script_mod! {
         draw_bg +: {pixel: fn() {return vec4(0.0, 0.0, 0.0, 0.0)}}
     }
     let Field = TextInput{width: Fill height: 30 is_multiline: false}
-    let FieldName = Muted{draw_text.text_style: theme.font_bold{font_size: 9}}
+    let FieldName = Muted{draw_text.text_style: theme.font_bold{font_size: 8.25}}
     // A text field without a frame of its own: the search box and the
     // writer's lines draw the ground it stands on.
-    let BareInput = TextInput{width: Fill margin: 0 is_multiline: false draw_bg +: {border_size: 0 border_radius: 0 color: #0000 color_hover: #0000 color_focus: #0000 color_down: #0000 color_empty: #0000 color_disabled: #0000 color_2: #0000 color_2_hover: #0000 color_2_focus: #0000 color_2_down: #0000 color_2_empty: #0000 color_2_disabled: #0000 border_color: #0000 border_color_hover: #0000 border_color_focus: #0000 border_color_down: #0000 border_color_empty: #0000 border_color_disabled: #0000 border_color_2: #0000 border_color_2_hover: #0000 border_color_2_focus: #0000 border_color_2_down: #0000 border_color_2_empty: #0000 border_color_2_disabled: #0000} draw_text +: {color: theme.color_text text_style: theme.font_regular{font_size: 10.5}}}
+    let BareInput = TextInput{width: Fill margin: 0 is_multiline: false draw_bg +: {border_size: 0 border_radius: 0 color: #0000 color_hover: #0000 color_focus: #0000 color_down: #0000 color_empty: #0000 color_disabled: #0000 color_2: #0000 color_2_hover: #0000 color_2_focus: #0000 color_2_down: #0000 color_2_empty: #0000 color_2_disabled: #0000 border_color: #0000 border_color_hover: #0000 border_color_focus: #0000 border_color_down: #0000 border_color_empty: #0000 border_color_disabled: #0000 border_color_2: #0000 border_color_2_hover: #0000 border_color_2_focus: #0000 border_color_2_down: #0000 border_color_2_empty: #0000 border_color_2_disabled: #0000} draw_text +: {color: theme.color_text text_style: theme.font_regular{font_size: 9.75}}}
     // Sidebar rows: a fixed disclosure slot (so every icon lines up at a
     // depth), an accent glyph at one optical size, the name, and a quiet
     // count on the right edge.
@@ -135,35 +135,35 @@ script_mod! {
             color_slot := View{visible: false width: 15 height: 15 align: Align{x: 0.5 y: 0.5}
                 swatch := RoundedView{width: 7 height: 7 draw_bg +: {color: theme.color_focus border_radius: 3.5}}
             }
-            name := Text{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 11}}
-            count := Muted{width: Fit height: Fit draw_text.text_style: theme.font_regular{font_size: 9}}
+            name := Text{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 9.75}}
+            count := Muted{width: Fit height: Fit draw_text.text_style: theme.font_regular{font_size: 8.25}}
             unread_badge := RoundedView{visible: false width: Fit height: 17 align: Align{y: 0.5} padding: Inset{left: 6 right: 6} draw_bg +: {color: #x2478ed border_radius: 8.5}
-                unread_number := Strong{width: Fit draw_text +: {color: #fff text_style: theme.font_bold{font_size: 9}}}
+                unread_number := Strong{width: Fit draw_text +: {color: #fff text_style: theme.font_bold{font_size: 8.25}}}
             }
         }
     }
     let FolderHeading = View{width: Fill height: 23 flow: Down align: Align{y: 1.0} padding: Inset{left: 8 bottom: 2}
-        name := Muted{draw_text.text_style: theme.font_bold{font_size: 8.5}}
+        name := Muted{draw_text.text_style: theme.font_bold{font_size: 8.25}}
     }
     // One text edge for read and unread mail. The row grows with the reading scale.
     let MessageRow = View{
-        width: Fill height: 82 flow: Overlay
+        width: Fill height: 80 flow: Overlay
         sel := RoundedView{visible: false width: Fill height: Fill margin: Inset{left: 6 right: 6 top: 1 bottom: 1} draw_bg +: {color: selection border_radius: 9}}
         hit := Hit{}
-        View{width: Fill height: Fill flow: Right padding: Inset{left: 11 top: 13}
+        View{width: Fill height: Fill flow: Right padding: Inset{left: 11 top: 13.5}
             dot := RoundedView{visible: false width: 6 height: 6 draw_bg +: {color: theme.color_focus border_radius: 3}}
         }
-        contents := View{width: Fill height: Fill flow: Down margin: Inset{left: 6 right: 6 top: 1 bottom: 1} padding: Inset{left: 16 right: 10 top: 6 bottom: 6} spacing: 1
+        contents := View{width: Fill height: Fill flow: Down margin: Inset{left: 6 right: 6 top: 1 bottom: 1} padding: Inset{left: 16 right: 10 top: 8 bottom: 5} spacing: 3
             top := View{width: Fill height: Fit flow: Right spacing: 6 align: Align{y: 0.5}
                 sender := Strong{max_lines: 1 text_overflow: Ellipsis}
                 star := View{visible: false width: 13 height: 13 Glyph{width: 13 height: 13 icon_walk: Walk{width: 13 height: 13} draw_icon +: {color: #xffa523 svg: crate_resource("self:resources/icons/flag.svg")}}}
                 account_dot := RoundedView{visible: false width: 6 height: 6 draw_bg +: {color: theme.color_focus border_radius: 3}}
-                account_tag := Muted{visible: false width: Fit{max: FitBound.Rel{base: Base.Parent factor: 0.35}} max_lines: 1 text_overflow: Ellipsis}
-                date := Muted{width: Fit max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 9}}
+                account_tag := Muted{visible: false width: Fit{max: FitBound.Rel{base: Base.Parent factor: 0.35}} max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 8.25}}
+                date := Muted{width: Fit max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 8.25}}
             }
-            subject := Text{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 10}}
+            subject := Text{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 8.25}}
             View{width: Fill height: Fit flow: Right spacing: 4 align: Align{y: 0.5}
-                preview := Muted{height: Fit max_lines: 2 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 9.5}}
+                preview := Muted{height: Fit max_lines: 2 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 8.25}}
                 clip := View{visible: false width: 13 height: 13 Glyph{width: 13 height: 13 icon_walk: Walk{width: 13 height: 13} draw_icon.svg: crate_resource("self:resources/icons/outline_attachment.svg")}}
             }
         }
@@ -174,21 +174,21 @@ script_mod! {
     // A local draft in the list, in the message rows' measure: who it goes
     // to, its subject, and the start of what was written.
     let DraftRow = View{
-        width: Fill height: 82 flow: Overlay
+        width: Fill height: 80 flow: Overlay
         sel := RoundedView{visible: false width: Fill height: Fill margin: Inset{left: 6 right: 6 top: 1 bottom: 1} draw_bg +: {color: selection border_radius: 9}}
         hit := Hit{}
-        contents := View{width: Fill height: Fill flow: Down margin: Inset{left: 6 right: 6 top: 1 bottom: 1} padding: Inset{left: 16 right: 10 top: 6 bottom: 6} spacing: 1
+        contents := View{width: Fill height: Fill flow: Down margin: Inset{left: 6 right: 6 top: 1 bottom: 1} padding: Inset{left: 16 right: 10 top: 8 bottom: 5} spacing: 3
             top := View{width: Fill height: Fit flow: Right spacing: 6 align: Align{y: 0.5}
                 recipient := Strong{max_lines: 1 text_overflow: Ellipsis}
                 recipient_none := Muted{visible: false max_lines: 1 text: "(No recipient)"}
-                date := Muted{width: Fit max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 9}}
+                date := Muted{width: Fit max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 8.25}}
             }
             View{width: Fill height: Fit flow: Right spacing: 6 align: Align{y: 0.5}
-                subject := Text{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 10}}
-                subject_none := Muted{visible: false height: Fit max_lines: 1 text: "(No subject)" draw_text.text_style: theme.font_regular{font_size: 10}}
-                kind := Muted{width: Fit height: Fit max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 8.5}}
+                subject := Text{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 8.25}}
+                subject_none := Muted{visible: false height: Fit max_lines: 1 text: "(No subject)" draw_text.text_style: theme.font_regular{font_size: 8.25}}
+                kind := Muted{width: Fit height: Fit max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 8.25}}
             }
-            snippet := Muted{height: Fit max_lines: 2 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 9.5}}
+            snippet := Muted{height: Fit max_lines: 2 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 8.25}}
         }
         View{width: Fill height: Fill flow: Down align: Align{y: 1.0} padding: Inset{left: 18}
             Rule{}
@@ -196,7 +196,7 @@ script_mod! {
     }
     // The writer's lines: a quiet name, then the field.
     let WriterLine = View{width: Fill height: 30 flow: Right spacing: 8 align: Align{y: 0.5}}
-    let WriterName = Muted{width: 50 height: Fit max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 9.5}}
+    let WriterName = Muted{width: 50 height: Fit max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 9.75}}
     let WriterField = BareInput{height: 28 padding: Inset{left: 0 top: 6 right: 0 bottom: 6}}
     // One suggested recipient under a To or Cc field. A press on it leaves
     // the keyboard focus in the field.
@@ -205,9 +205,9 @@ script_mod! {
         ac_sel := RoundedView{visible: false width: Fill height: Fill draw_bg +: {color: selection border_radius: 5}}
         ac_hit := Hit{grab_key_focus: false}
         View{width: Fill height: Fill flow: Right spacing: 8 align: Align{y: 0.5} padding: Inset{left: 8 right: 6}
-            ac_text := Text{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 10}}
+            ac_text := Text{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 9}}
             RoundedView{width: Fit height: Fit align: Align{x: 0.5 y: 0.5} padding: Inset{left: 6 right: 6 top: 1 bottom: 1} draw_bg +: {color: hairline border_radius: 7}
-                ac_badge := Muted{width: Fit height: Fit max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 8}}
+                ac_badge := Muted{width: Fit height: Fit max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 7.5}}
             }
         }
     }
@@ -230,18 +230,18 @@ script_mod! {
     }
     // The sidebar's heading over the AI virtual mailboxes, with the button that makes one.
     let SheetHeading = View{width: Fill height: 30 flow: Right spacing: 2 align: Align{y: 0.5} padding: Inset{left: 8 top: 6}
-        name := Muted{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_bold{font_size: 8.5}}
-        smart_new := QuietButton{height: 20 padding: Inset{left: 6 right: 6 top: 1 bottom: 1} text: "+ New" draw_text +: {color: theme.color_focus color_hover: theme.color_focus text_style: theme.font_bold{font_size: 8.5}}}
+        name := Muted{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_bold{font_size: 8.25}}
+        smart_new := QuietButton{height: 20 padding: Inset{left: 6 right: 6 top: 1 bottom: 1} text: "+ New" draw_text +: {color: theme.color_focus color_hover: theme.color_focus text_style: theme.font_bold{font_size: 8.25}}}
     }
     // One skip rule in the drawer: on or off, what it matches, why, and mail it skipped.
     let SkipRuleRow = View{width: Fill height: Fit flow: Down spacing: 1 padding: Inset{left: 12 right: 8 top: 4 bottom: 5}
         View{width: Fill height: 24 flow: Right spacing: 6 align: Align{y: 0.5}
             rule_toggle := CheckBox{text: ""}
-            rule_pattern := Text{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 10}}
+            rule_pattern := Text{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 9}}
             rule_delete := QuietButton{height: 22 text: "Delete"}
         }
-        rule_detail := Muted{height: Fit max_lines: 1 text_overflow: Ellipsis margin: Inset{left: 28} draw_text.text_style: theme.font_regular{font_size: 9}}
-        rule_samples := Muted{visible: false height: Fit max_lines: 1 text_overflow: Ellipsis margin: Inset{left: 28} draw_text.text_style: theme.font_regular{font_size: 9}}
+        rule_detail := Muted{height: Fit max_lines: 1 text_overflow: Ellipsis margin: Inset{left: 28} draw_text.text_style: theme.font_regular{font_size: 8.25}}
+        rule_samples := Muted{visible: false height: Fit max_lines: 1 text_overflow: Ellipsis margin: Inset{left: 28} draw_text.text_style: theme.font_regular{font_size: 8.25}}
     }
     let FormRow = View{width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}}
     let FormChoices = View{width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 4}
@@ -293,8 +293,8 @@ script_mod! {
                         View{width: Fill height: Fill flow: Right align: Align{y: 0.5} padding: Inset{left: 14 right: 14} spacing: 8
                             connection := RoundedView{width: 6 height: 6 draw_bg +: {color: #x31b678 border_radius: 3}}
                             View{width: Fill height: Fit flow: Down spacing: 1
-                                account_status := Strong{text: "On this Mac" max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_bold{font_size: 10}}
-                                sync_summary := Muted{max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 9}}
+                                account_status := Strong{text: "On this Mac" max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_bold{font_size: 9}}
+                                sync_summary := Muted{max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 8.25}}
                             }
                             Glyph{draw_icon.svg: crate_resource("self:resources/icons/outline_settings.svg")}
                         }
@@ -305,8 +305,8 @@ script_mod! {
                 list_column := View{width: 330 height: Fill flow: Down
                     messages := PortalList{scroll_bar: MailScrollBar{} width: Fill height: Fill
                         Message := MessageRow{}
-                        MessageRead := MessageRow{contents +: {top +: {sender +: {draw_text +: {text_style: theme.font_regular{font_size: 10.5}}}}}}
-                        MessageUnread := MessageRow{contents +: {subject +: {draw_text +: {text_style: theme.font_bold{font_size: 10}}}}}
+                        MessageRead := MessageRow{contents +: {top +: {sender +: {draw_text +: {text_style: theme.font_regular{font_size: 9.75}}}}}}
+                        MessageUnread := MessageRow{contents +: {subject +: {draw_text +: {text_style: theme.font_bold{font_size: 8.25}}}}}
                         Draft := DraftRow{}
                     }
                     list_empty := View{visible: false width: Fill height: Fit flow: Down padding: 18 spacing: 4
@@ -319,15 +319,15 @@ script_mod! {
                 virtual_sheet_column := View{visible: false width: Fill height: Fill flow: Down
                     smart_banner := View{width: Fill height: Fit flow: Down spacing: 6 padding: Inset{left: 16 right: 12 top: 9 bottom: 9} show_bg: true draw_bg.color: sidebar_bg
                         View{width: Fill height: 22 flow: Right spacing: 8 align: Align{y: 0.5}
-                            smart_title := Strong{width: Fit height: Fit max_lines: 1 draw_text.text_style: theme.font_bold{font_size: 12}}
+                            smart_title := Strong{width: Fit height: Fit max_lines: 1 draw_text.text_style: theme.font_bold{font_size: 11.25}}
                             RoundedView{width: Fit height: Fit align: Align{x: 0.5 y: 0.5} padding: Inset{left: 7 right: 7 top: 2 bottom: 2} draw_bg +: {color: selection border_radius: 8}
-                                smart_badge := Text{width: Fit height: Fit max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 8.5}}
+                                smart_badge := Text{width: Fit height: Fit max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 8.25}}
                             }
-                            smart_file := Muted{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 9}}
-                            smart_state := Muted{width: Fit height: Fit max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 9}}
+                            smart_file := Muted{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 8.25}}
+                            smart_state := Muted{width: Fit height: Fit max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 8.25}}
                         }
                         View{width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 4
-                            smart_run := Chip{text: "Start" draw_text +: {color: theme.color_text color_hover: theme.color_text text_style: theme.font_bold{font_size: 9.5}} draw_bg +: {color: selection color_hover: mix(theme.color_bg_app, theme.color_focus, 0.38) color_down: mix(theme.color_bg_app, theme.color_focus, 0.5) color_focus: selection}}
+                            smart_run := Chip{text: "Start" draw_text +: {color: theme.color_text color_hover: theme.color_text text_style: theme.font_bold{font_size: 9}} draw_bg +: {color: selection color_hover: mix(theme.color_bg_app, theme.color_focus, 0.38) color_down: mix(theme.color_bg_app, theme.color_focus, 0.5) color_focus: selection}}
                             smart_scan_new := Chip{text: "Scan New"}
                             smart_rules_btn := Chip{text: "Rules (0)"}
                             smart_copy_path := Chip{text: "Copy .xlsx Path"}
@@ -337,15 +337,15 @@ script_mod! {
                         }
                         View{width: Fill height: 16 flow: Right spacing: 10 align: Align{y: 0.5}
                             smart_progress := ProgressBar{width: 150 height: 6}
-                            smart_stats := Muted{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 9}}
+                            smart_stats := Muted{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 8.25}}
                         }
-                        smart_notice := Text{visible: false height: Fit max_lines: 2 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 9.5}}
+                        smart_notice := Text{visible: false height: Fit max_lines: 2 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 9}}
                     }
                     Rule{}
                     smart_rules_drawer := View{visible: false width: Fill height: 210 flow: Down
                         View{width: Fill height: 30 flow: Right spacing: 8 align: Align{y: 0.5} padding: Inset{left: 16 right: 8}
                             Strong{width: Fit height: Fit text: "Skip Rules"}
-                            Muted{height: Fit max_lines: 1 text_overflow: Ellipsis text: "Mail a rule matches is skipped before the model reads it." draw_text.text_style: theme.font_regular{font_size: 9}}
+                            Muted{height: Fit max_lines: 1 text_overflow: Ellipsis text: "Mail a rule matches is skipped before the model reads it." draw_text.text_style: theme.font_regular{font_size: 8.25}}
                             smart_rule_rescan := CheckBox{text: "Re-scan what a rule skipped when it goes"}
                             smart_rules_close := QuietButton{text: "Close"}
                         }
@@ -361,7 +361,7 @@ script_mod! {
                             smart_rule_shared := CheckBox{text: "All mailboxes"}
                             smart_rule_add := Button{text: "Add Rule" height: 26}
                         }
-                        smart_rule_error := Text{visible: false height: Fit padding: Inset{left: 16 right: 16 bottom: 6} draw_text +: {color: error_text text_style: theme.font_regular{font_size: 9.5}}}
+                        smart_rule_error := Text{visible: false height: Fit padding: Inset{left: 16 right: 16 bottom: 6} draw_text +: {color: error_text text_style: theme.font_regular{font_size: 9}}}
                         Rule{}
                     }
                     virtual_sheets := MpSheets{}
@@ -372,13 +372,13 @@ script_mod! {
                 reader_column := View{width: Fill height: Fill flow: Overlay align: Align{y: 1.0}
                     reader_placeholder := View{width: Fill height: Fill flow: Down align: Align{x: 0.5 y: 0.45} spacing: 8 padding: 28
                         Icon{width: 34 height: 34 icon_walk: Walk{width: 34 height: 34} draw_icon +: {svg: crate_resource("self:resources/icons/outline_inbox.svg") color: secondary}}
-                        Strong{width: Fit text: "No Message Selected" draw_text.text_style: theme.font_bold{font_size: 12}}
+                        Strong{width: Fit text: "No Message Selected" draw_text.text_style: theme.font_bold{font_size: 11.25}}
                     }
                     reader := ScrollYView{scroll_bars +: {scroll_bar_y: MailScrollBar{}} visible: false width: Fill height: Fill flow: Down
                         reader_content := View{width: Fill height: Fit flow: Down spacing: 6 padding: Inset{left: 18 right: 18 top: 8 bottom: 16}
                             View{width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
                                 avatar := RoundedView{width: 32 height: 32 align: Align{x: 0.5 y: 0.5} draw_bg +: {color: selection border_radius: 16}
-                                    initials := Strong{width: Fit draw_text +: {color: theme.color_focus text_style: theme.font_bold{font_size: 11}}}
+                                    initials := Strong{width: Fit draw_text +: {color: theme.color_focus text_style: theme.font_bold{font_size: 9.75}}}
                                 }
                                 View{width: Fill height: Fit flow: Down spacing: 3
                                     View{width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
@@ -386,7 +386,7 @@ script_mod! {
                                         reader_date := Muted{width: Fit max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 9}}
                                     }
                                     View{width: Fill height: Fit flow: Right align: Align{y: 0.5} spacing: 6
-                                        to := Selectable{font_size: 9.75 font_color: secondary}
+                                        to := Selectable{font_size: 9 font_color: secondary}
                                         mailbox := Muted{width: Fit{max: FitBound.Abs(130)} max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 9}}
                                     }
                                     // A narrow reader puts the date on its own line (see
@@ -394,7 +394,7 @@ script_mod! {
                                     reader_date_below := Muted{visible: false width: Fill max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 9}}
                                 }
                             }
-                            subject := Selectable{font_size: 16.5}
+                            subject := Selectable{font_size: 11.25}
                             Rule{}
                             rich_tools := View{visible: false width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 6 align: Align{y: 0.5}
                                 RoundedView{width: Fit height: 22 flow: Right align: Align{y: 0.5} draw_bg +: {color: field_bg border_radius: 11}
@@ -403,13 +403,13 @@ script_mod! {
                                     original_active := PaperMode{visible: false name.text: "Original"}
                                 }
                                 blocked_pill := RoundedView{visible: false width: Fit height: 22 flow: Right align: Align{y: 0.5} padding: Inset{left: 9 right: 9} draw_bg +: {color: field_bg border_radius: 12}
-                                    blocked_text := Muted{width: Fit draw_text.text_style: theme.font_regular{font_size: 9}}
+                                    blocked_text := Muted{width: Fit draw_text.text_style: theme.font_regular{font_size: 8.25}}
                                 }
                             }
                             // Plain-text mail (and HTML mail cached before it was kept as sent)
                             // in the theme's own colours.
                             plain_body := View{width: Fill height: Fit
-                                body := Html{text_style_serif: TextFlow.text_style_serif selectable: true width: Fill height: Fit padding: 0 font_size: 11 font_color: theme.color_text paragraph_margin: Inset{top: 0.3 bottom: 0.5} draw_text.color: theme.color_text
+                                body := Html{text_style_serif: TextFlow.text_style_serif selectable: true width: Fill height: Fit padding: 0 font_size: 9.75 font_color: theme.color_text paragraph_margin: Inset{top: 0.3 bottom: 0.5} draw_text.color: theme.color_text
                                     a := HtmlLink{color: theme.color_focus hover_color: theme.color_text pressed_color: theme.color_focus}
                                 }
                             }
@@ -419,7 +419,7 @@ script_mod! {
                             }
                             attachments := View{visible: false width: Fill height: Fit flow: Down spacing: 6
                                 Rule{}
-                                Muted{text: "Attachments" draw_text.text_style: theme.font_bold{font_size: 9}}
+                                Muted{text: "Attachments" draw_text.text_style: theme.font_bold{font_size: 8.25}}
                                 RoundedView{width: Fill height: Fit flow: Down spacing: 0 padding: 4 draw_bg +: {color: field_bg border_radius: 6}
                                     att0 := AttachmentRow{}
                                     att1 := AttachmentRow{}
@@ -441,7 +441,7 @@ script_mod! {
                                 }
                                 attachment_status := Muted{visible: false}
                             }
-                            coverage := Muted{visible: false draw_text.text_style: theme.font_regular{font_size: 9.5}}
+                            coverage := Muted{visible: false draw_text.text_style: theme.font_regular{font_size: 9}}
                         }
                     }
                     // The Email Writer, in the reader's place: one window and
@@ -481,7 +481,7 @@ script_mod! {
                                 ai_cancel := Button{visible: false text: "Cancel" height: 28}
                             }
                             compose_ai_preview_box := RoundedView{visible: false width: Fill height: Fit flow: Down spacing: 6 padding: 10 margin: Inset{bottom: 6} draw_bg +: {color: field_bg border_radius: 6}
-                                ai_status := Muted{draw_text.text_style: theme.font_regular{font_size: 9}}
+                                ai_status := Muted{draw_text.text_style: theme.font_regular{font_size: 8.25}}
                                 ai_subject := Strong{visible: false}
                                 ai_preview_scroll := ScrollYView{scroll_bars +: {scroll_bar_y: MailScrollBar{}} visible: false width: Fill height: 150 flow: Down
                                     compose_ai_preview_text := Text{}
@@ -494,14 +494,14 @@ script_mod! {
                             }
                         }
                         Rule{}
-                        compose_body := BareInput{height: Fill is_multiline: true submit_on_enter: false padding: Inset{left: 0 top: 10 right: 0 bottom: 6} empty_text: "Write your message" draw_text +: {text_style: theme.font_regular{font_size: 11}}}
+                        compose_body := BareInput{height: Fill is_multiline: true submit_on_enter: false padding: Inset{left: 0 top: 10 right: 0 bottom: 6} empty_text: "Write your message" draw_text +: {text_style: theme.font_regular{font_size: 9.75}}}
                     }
                     // A PDF attachment, read here in the reader's place.
                     pdf_pane := View{visible: false width: Fill height: Fill flow: Down
                         View{width: Fill height: 36 flow: Right spacing: 6 align: Align{y: 0.5} padding: Inset{left: 10 right: 14}
                             pdf_back := QuietButton{text: "Back to Email" draw_text +: {color: theme.color_text} draw_icon.svg: crate_resource("self:resources/icons/back.svg")}
                             pdf_name := Strong{height: Fit max_lines: 1 text_overflow: Ellipsis}
-                            pdf_pages := Muted{width: Fit height: Fit max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 9}}
+                            pdf_pages := Muted{width: Fit height: Fit max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 8.25}}
                         }
                         View{width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 4 padding: Inset{left: 14 right: 12 bottom: 8}
                             pdf_zoom_out := Chip{text: "−"}
@@ -518,7 +518,7 @@ script_mod! {
                     // The whole address of the HTML mail link under the pointer, wrapped over
                     // as many lines as it takes and never cut short.
                     link_bar := RoundedView{visible: false width: Fill height: Fit margin: Inset{left: 12 right: 12 bottom: 10} padding: Inset{left: 10 right: 10 top: 6 bottom: 6} draw_bg +: {color: #x202124f0 border_radius: 6}
-                        link_bar_text := Label{width: Fill height: Fit padding: 0 draw_text +: {color: #xf1f3f4 wrap: Words text_style: theme.font_regular{font_size: 9.5}}}
+                        link_bar_text := Label{width: Fill height: Fit padding: 0 draw_text +: {color: #xf1f3f4 wrap: Words text_style: theme.font_regular{font_size: 9}}}
                     }
                 }
             }
@@ -546,7 +546,7 @@ script_mod! {
             sign_in_card := RoundedView{width: Fill{max: 500.} height: Fit flow: Down spacing: 9 padding: 24 draw_bg +: {color: sidebar_bg border_radius: 10}
                 View{width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
                     Icon{width: 22 height: 22 icon_walk: Walk{width: 22 height: 22} draw_icon +: {svg: crate_resource("self:resources/icons/outline_inbox.svg") color: theme.color_focus}}
-                    Strong{text: "Connect Gmail" draw_text.text_style: theme.font_bold{font_size: 14}}
+                    Strong{text: "Connect Gmail" draw_text.text_style: theme.font_bold{font_size: 12.75}}
                 }
                 Muted{text: "Mail signs in with Google in your browser and keeps the sign-in in this computer's credential store. Your password never passes through Mail."}
                 Rule{}
@@ -599,7 +599,7 @@ script_mod! {
             content +: {
                 smart_card := RoundedView{width: 600 height: 620 flow: Down draw_bg +: {color: theme.color_bg_app border_radius: 10}
                     View{width: Fill height: 44 flow: Right spacing: 8 align: Align{y: 0.5} padding: Inset{left: 20 right: 10}
-                        smart_modal_title := Strong{height: Fit max_lines: 1 text: "New AI Virtual Mailbox" draw_text.text_style: theme.font_bold{font_size: 13}}
+                        smart_modal_title := Strong{height: Fit max_lines: 1 text: "New AI Virtual Mailbox" draw_text.text_style: theme.font_bold{font_size: 11.25}}
                         smart_cancel_x := QuietButton{width: 26 padding: 0 text: "×"}
                     }
                     Rule{}
@@ -613,11 +613,11 @@ script_mod! {
                                 smart_tpl3 := Choice{}
                                 smart_tpl4 := Choice{}
                             }
-                            smart_columns := Muted{height: Fit draw_text.text_style: theme.font_regular{font_size: 9}}
+                            smart_columns := Muted{height: Fit draw_text.text_style: theme.font_regular{font_size: 8.25}}
                             View{width: Fill height: 2}
                             FieldName{text: "Name"}
                             smart_name := Field{empty_text: "2023 Invoices"}
-                            smart_file_preview := Muted{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 9}}
+                            smart_file_preview := Muted{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 8.25}}
                             View{width: Fill height: 2}
                             FieldName{text: "What to look for"}
                             smart_prompt := Field{empty_text: "In your own words: what belongs in this mailbox"}
@@ -639,9 +639,9 @@ script_mod! {
                                 smart_date_from := Field{width: 116 empty_text: "YYYY-MM-DD"}
                                 Muted{width: Fit height: Fit text: "To"}
                                 smart_date_to := Field{width: 116 empty_text: "YYYY-MM-DD"}
-                                smart_date_preview := Muted{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 9}}
+                                smart_date_preview := Muted{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 8.25}}
                             }
-                            smart_date_error := Text{visible: false height: Fit draw_text +: {color: error_text text_style: theme.font_regular{font_size: 9.5}}}
+                            smart_date_error := Text{visible: false height: Fit draw_text +: {color: error_text text_style: theme.font_regular{font_size: 9}}}
                             View{width: Fill height: 2}
                             FieldName{text: "Scope"}
                             FormRow{
@@ -661,7 +661,7 @@ script_mod! {
                     }
                     Rule{}
                     View{width: Fill height: 50 flow: Right spacing: 8 align: Align{y: 0.5} padding: Inset{left: 20 right: 14}
-                        smart_form_error := Text{height: Fit max_lines: 2 text_overflow: Ellipsis draw_text +: {color: error_text text_style: theme.font_regular{font_size: 9.5}}}
+                        smart_form_error := Text{height: Fit max_lines: 2 text_overflow: Ellipsis draw_text +: {color: error_text text_style: theme.font_regular{font_size: 9}}}
                         smart_cancel := QuietButton{height: 30 text: "Cancel"}
                         smart_create := Button{text: "Create & Start Scan" height: 30}
                     }
@@ -4995,9 +4995,6 @@ impl Widget for MailboxView {
                             }
                             let sub_inbox = row.key.starts_with("account:");
                             item.widget(cx, ids!(disclosure)).set_visible(cx, !sub_inbox);
-                            if let Some(mut name) = item.label(cx, ids!(name)).borrow_mut() {
-                                name.draw_text.text_style.font_size = if sub_inbox { 9.5 } else { 11.0 };
-                            }
                             let collapsed = self.collapsed.contains(&row.key);
                             item.widget(cx, ids!(toggle_closed)).set_visible(cx, row.expandable && collapsed);
                             item.widget(cx, ids!(toggle_open)).set_visible(cx, row.expandable && !collapsed);
@@ -5088,21 +5085,23 @@ fn tint_dot(cx: &mut Cx, item: &WidgetRef, path: &[LiveId], index: usize) {
     }
 }
 
+/// A list row in Apple Mail's measure at the default scale: 80 px a row, the sender at 13 px,
+/// the rest at 11 px and the preview's lines 14 px apart (a `font_size` is 3/4 of the pixels).
 fn style_row(cx: &mut Cx, item: &WidgetRef, scale: TextScale, draft: bool) {
     let factor = scale.ui_scale();
     if let Some(mut row) = item.borrow_mut::<View>() {
-        row.walk.height = Size::Fixed((73.0 * f64::from(factor)).ceil() + 14.0);
+        row.walk.height = Size::Fixed((64.0 * f64::from(factor)).ceil() + 16.0);
     }
-    for (path, size) in [
-        (if draft { ids!(recipient) } else { ids!(sender) }, 12.5),
-        (ids!(subject), 11.5),
-        (if draft { ids!(snippet) } else { ids!(preview) }, 11.0),
-        (ids!(date), 10.0),
-        (if draft { ids!(kind) } else { ids!(account_tag) }, 10.0),
+    for (path, size, line_spacing) in [
+        (if draft { ids!(recipient) } else { ids!(sender) }, 9.75, 1.0),
+        (ids!(subject), 8.25, 1.0),
+        (if draft { ids!(snippet) } else { ids!(preview) }, 8.25, 1.06),
+        (ids!(date), 8.25, 1.0),
+        (if draft { ids!(kind) } else { ids!(account_tag) }, 8.25, 1.0),
     ] {
         if let Some(mut label) = item.label(cx, path).borrow_mut() {
             label.draw_text.text_style.font_size = size * factor;
-            label.draw_text.text_style.line_spacing = 1.0;
+            label.draw_text.text_style.line_spacing = line_spacing;
         }
     }
 }
@@ -5536,6 +5535,43 @@ mod tests {
         });
     }
 
+    /// Apple Mail's rows at the default scale: 80 px each, a 13 px sender, all else at 11 px.
+    /// Two lines of preview fit at every scale.
+    #[test]
+    fn rows_have_apple_mails_sizes_and_fit_their_text() {
+        let dir = TempDir::new("rows");
+        let (mut cx, root) = root(&dir, Some(true));
+        let view = root.borrow_mut::<MailboxView>().unwrap();
+        let long = "A long line of text that never fits the width of a list row. ".repeat(5);
+        let mut target = makepad_widgets::ui_checks::UiCheckTarget::new(&mut cx);
+        for (template, draft, texts) in [
+            (id!(Message), false, [ids!(sender), ids!(subject), ids!(preview), ids!(date)]),
+            (id!(MessageUnread), false, [ids!(sender), ids!(subject), ids!(preview), ids!(date)]),
+            (id!(Draft), true, [ids!(recipient), ids!(subject), ids!(snippet), ids!(date)]),
+        ] {
+            let item = view.view.portal_list(&cx, ids!(messages)).item(&mut cx, 0, template);
+            for path in texts {
+                item.label(&cx, path).set_text(&mut cx, if path == ids!(date) { "16:57" } else { &long });
+            }
+            for scale in [TextScale::Default, TextScale::Compact, TextScale::Large, TextScale::ExtraLarge] {
+                style_row(&mut cx, &item, scale, draft);
+                target.draw(&mut cx, &item, dvec2(330., 120.));
+                let runs = target.draw(&mut cx, &item, dvec2(330., 120.));
+                let row = item.area().rect(&cx);
+                if scale == TextScale::Default {
+                    assert_eq!(row.size.y, 80.);
+                }
+                for (path, px) in texts.into_iter().zip([13.0, 11.0, 11.0, 11.0]) {
+                    let label = item.label(&cx, path);
+                    let run = runs.iter().find(|run| run.owner == label.widget_uid().0).unwrap_or_else(|| panic!("{path:?} was not drawn"));
+                    assert!((run.font_size - px * scale.ui_scale()).abs() < 0.01, "{path:?} at {scale:?}: {} px", run.font_size);
+                    let text = label.area().rect(&cx);
+                    assert!(text.pos.y >= row.pos.y && text.pos.y + text.size.y <= row.pos.y + row.size.y - 4., "{path:?} at {scale:?}: {text:?} in {row:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn unified_reader_switches_cache_and_preserves_preferences_and_sender_text() {
         use crate::preferences::ReadingFont;
@@ -5563,7 +5599,7 @@ mod tests {
         view.settings_action(&mut cx, MailSettingsAction::TextScale(TextScale::Large));
         view.settings_action(&mut cx, MailSettingsAction::ReadingFont(ReadingFont::Serif));
         view.settings_action(&mut cx, MailSettingsAction::BlockRemoteImages(false));
-        assert_eq!(view.view.html(&cx, ids!(reader.body)).borrow().unwrap().text_flow.font_size, 15.0);
+        assert_eq!(view.view.html(&cx, ids!(reader.body)).borrow().unwrap().text_flow.font_size, 11.25);
         view.caption_action(&mut cx, MailCaptionAction::Compose);
         let original = writer_id(&view);
         view.view.text_input(&cx, ids!(compose_subject)).set_text(&mut cx, "Market");

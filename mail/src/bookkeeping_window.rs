@@ -67,23 +67,23 @@ script_mod! {
     let field_bg = mix(theme.color_bg_app, theme.color_text, 0.07)
     let hairline = mix(theme.color_bg_app, theme.color_text, 0.10)
     let error_text = mix(theme.color_error, theme.color_text, 0.35)
-    let Text = Label{width: Fill height: Fit padding: 0 draw_text +: {color: theme.color_text wrap: Words text_style: theme.font_regular{font_size: 10.5}}}
+    let Text = Label{width: Fill height: Fit padding: 0 draw_text +: {color: theme.color_text wrap: Words text_style: theme.font_regular{font_size: 9.75}}}
     let Muted = Text{draw_text +: {color: secondary}}
-    let Strong = Text{draw_text +: {text_style: theme.font_bold{font_size: 10.5}}}
-    let FieldName = Muted{draw_text.text_style: theme.font_bold{font_size: 9}}
+    let Strong = Text{draw_text +: {text_style: theme.font_bold{font_size: 9.75}}}
+    let FieldName = Muted{draw_text.text_style: theme.font_bold{font_size: 8.25}}
     let Rule = SolidView{width: Fill height: 1 draw_bg.color: hairline}
     let VRule = SolidView{width: 1 height: Fill draw_bg.color: hairline}
     let Sep = View{width: 9 height: 26 align: Align{x: 0.5 y: 0.5} VRule{height: 16}}
     let QuietButton = ButtonFlat{
         margin: 0 padding: Inset{left: 7 right: 7 top: 3 bottom: 3} height: 26 spacing: 5
-        draw_text +: {color: secondary color_hover: theme.color_text color_focus: theme.color_text text_style: theme.font_regular{font_size: 9.5}}
+        draw_text +: {color: secondary color_hover: theme.color_text color_focus: theme.color_text text_style: theme.font_regular{font_size: 9}}
         draw_icon +: {color: secondary color_hover: theme.color_text}
         icon_walk: Walk{width: 14 height: 14}
         draw_bg +: {border_size: 0 border_radius: 5 color: clear color_hover: field_bg color_down: selection color_focus: clear}
     }
     let Chip = QuietButton{height: 26 padding: Inset{left: 10 right: 10 top: 2 bottom: 2} draw_bg +: {color: field_bg color_hover: hairline color_focus: field_bg border_radius: 13}}
     // The one action a row of chips is for.
-    let Primary = Chip{draw_text +: {color: theme.color_text color_hover: theme.color_text text_style: theme.font_bold{font_size: 9.5}} draw_bg +: {color: selection color_hover: mix(theme.color_bg_app, theme.color_focus, 0.38) color_down: mix(theme.color_bg_app, theme.color_focus, 0.5) color_focus: selection}}
+    let Primary = Chip{draw_text +: {color: theme.color_text color_hover: theme.color_text text_style: theme.font_bold{font_size: 9}} draw_bg +: {color: selection color_hover: mix(theme.color_bg_app, theme.color_focus, 0.38) color_down: mix(theme.color_bg_app, theme.color_focus, 0.5) color_focus: selection}}
     // One choice among a few: the one taken stands on the selection tint.
     let Choice = View{width: Fit height: 26 flow: Right
         pick := Chip{}
@@ -104,15 +104,15 @@ script_mod! {
         }
     }
     let ChatAssistant = View{width: Fill height: Fit flow: Down spacing: 2 padding: Inset{left: 14 right: 14 top: 6 bottom: 2}
-        Muted{height: Fit text: "Qwen" draw_text.text_style: theme.font_bold{font_size: 8.5}}
+        Muted{height: Fit text: "Qwen" draw_text.text_style: theme.font_bold{font_size: 8.25}}
         text := Text{}
     }
     let ChatTools = View{width: Fill height: Fit flow: Down padding: Inset{left: 7 right: 12 top: 1 bottom: 1}
         toggle := QuietButton{width: Fill height: 24 align: Align{x: 0.0 y: 0.5}}
-        detail := Muted{visible: false height: Fit padding: Inset{left: 20 bottom: 4} draw_text.text_style: theme.font_regular{font_size: 9.5}}
+        detail := Muted{visible: false height: Fit padding: Inset{left: 20 bottom: 4} draw_text.text_style: theme.font_regular{font_size: 9}}
     }
     let ChatNote = View{width: Fill height: Fit padding: Inset{left: 14 right: 14 top: 4 bottom: 2}
-        text := Muted{draw_text.text_style: theme.font_regular{font_size: 9.5}}
+        text := Muted{draw_text.text_style: theme.font_regular{font_size: 9}}
     }
     let LinkFile = View{width: Fill height: 28 padding: Inset{left: 14 right: 14}
         pick := QuietButton{width: Fill height: 28 align: Align{x: 0.0 y: 0.5} draw_text +: {color: theme.color_text} draw_icon.svg: crate_resource("self:resources/icons/projects.svg")}
@@ -145,7 +145,7 @@ script_mod! {
                         pill_open := RoundedView{width: 7 height: 7 draw_bg +: {color: theme.color_warning border_radius: 3.5}}
                         pill_ready := RoundedView{visible: false width: 7 height: 7 draw_bg +: {color: theme.color_success border_radius: 3.5}}
                     }
-                    audit_pill := Text{width: Fit height: Fit max_lines: 1 text: "Matched 0/0" draw_text.text_style: theme.font_regular{font_size: 9.5}}
+                    audit_pill := Text{width: Fit height: Fit max_lines: 1 text: "Matched 0/0" draw_text.text_style: theme.font_regular{font_size: 9}}
                 }
                 bk_ai_pane := Chip{text: "AI Pane ▸"}
             }
@@ -157,11 +157,11 @@ script_mod! {
                     // What the books are doing, in one line that is always
                     // there: nothing moves when it changes.
                     status_bar := View{width: Fill height: 30 flow: Right spacing: 10 align: Align{y: 0.5} padding: Inset{left: 14 right: 8}
-                        file := Muted{width: Fit height: Fit max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 9}}
-                        status := Muted{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 9}}
-                        status_error := Text{visible: false height: Fit max_lines: 1 text_overflow: Ellipsis draw_text +: {color: error_text text_style: theme.font_regular{font_size: 9}}}
+                        file := Muted{width: Fit height: Fit max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 8.25}}
+                        status := Muted{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 8.25}}
+                        status_error := Text{visible: false height: Fit max_lines: 1 text_overflow: Ellipsis draw_text +: {color: error_text text_style: theme.font_regular{font_size: 8.25}}}
                         working := View{visible: false width: Fit height: Fill flow: Right spacing: 6 align: Align{y: 0.5}
-                            working_text := Strong{width: Fit height: Fit max_lines: 1 text: "Qwen working…" draw_text.text_style: theme.font_bold{font_size: 9}}
+                            working_text := Strong{width: Fit height: Fit max_lines: 1 text: "Qwen working…" draw_text.text_style: theme.font_bold{font_size: 8.25}}
                             working_stop := Chip{height: 22 text: "Stop"}
                         }
                     }
@@ -187,7 +187,7 @@ script_mod! {
                             }
                         }
                         compact_row := View{visible: false width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5} padding: Inset{left: 14 right: 10 top: 6 bottom: 6}
-                            Muted{height: Fit text: "The conversation no longer fits Qwen's memory." draw_text.text_style: theme.font_regular{font_size: 9.5}}
+                            Muted{height: Fit text: "The conversation no longer fits Qwen's memory." draw_text.text_style: theme.font_regular{font_size: 9}}
                             bk_compact := Chip{text: "Compact & Continue"}
                         }
                         Rule{}
@@ -201,7 +201,7 @@ script_mod! {
                             chat_input := Field{empty_text: "Ask Qwen to match/check..."}
                         }
                         View{width: Fill height: 42 flow: Right spacing: 6 align: Align{y: 0.5} padding: Inset{left: 14 right: 10}
-                            route := Muted{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 8.5}}
+                            route := Muted{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 8.25}}
                             bk_new_chat := QuietButton{text: "New Chat"}
                             bk_stop := Chip{text: "Stop"}
                             bk_send := Primary{text: "Send"}
@@ -214,18 +214,18 @@ script_mod! {
                         }
                         email_pane := View{visible: false width: Fill height: Fill flow: Down
                             View{width: Fill height: 36 flow: Right spacing: 6 align: Align{y: 0.5} padding: Inset{left: 16 right: 8}
-                                email_place := Muted{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 9}}
+                                email_place := Muted{height: Fit max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 8.25}}
                                 open_in_mail := QuietButton{text: "Open in Mail" draw_text +: {color: theme.color_text} draw_icon.svg: crate_resource("self:resources/icons/outline_open.svg")}
                             }
                             Rule{}
                             email_scroll := ScrollYView{scroll_bars +: {scroll_bar_y: BkScrollBar{}} width: Fill height: Fill flow: Down
                                 View{width: Fill height: Fit flow: Down spacing: 7 padding: Inset{left: 16 right: 16 top: 12 bottom: 24}
-                                    email_subject := Strong{draw_text.text_style: theme.font_bold{font_size: 12.5}}
-                                    email_from := Text{draw_text.text_style: theme.font_regular{font_size: 10}}
-                                    email_to := Muted{draw_text.text_style: theme.font_regular{font_size: 9.5}}
-                                    email_date := Muted{draw_text.text_style: theme.font_regular{font_size: 9}}
+                                    email_subject := Strong{draw_text.text_style: theme.font_bold{font_size: 11.25}}
+                                    email_from := Text{draw_text.text_style: theme.font_regular{font_size: 9}}
+                                    email_to := Muted{draw_text.text_style: theme.font_regular{font_size: 9}}
+                                    email_date := Muted{draw_text.text_style: theme.font_regular{font_size: 8.25}}
                                     Rule{}
-                                    email_body := Html{selectable: true width: Fill height: Fit padding: 0 font_size: 10.5 font_color: theme.color_text paragraph_margin: Inset{top: 0.3 bottom: 0.5} draw_text.color: theme.color_text
+                                    email_body := Html{selectable: true width: Fill height: Fit padding: 0 font_size: 9.75 font_color: theme.color_text paragraph_margin: Inset{top: 0.3 bottom: 0.5} draw_text.color: theme.color_text
                                         a := HtmlLink{color: theme.color_focus hover_color: theme.color_text pressed_color: theme.color_focus}
                                     }
                                     email_attachments := View{visible: false width: Fill height: Fit flow: Down spacing: 6
@@ -243,7 +243,7 @@ script_mod! {
                                             att_more := Muted{visible: false padding: Inset{left: 8 top: 4 bottom: 4}}
                                         }
                                     }
-                                    email_status := Text{visible: false draw_text +: {color: error_text text_style: theme.font_regular{font_size: 9.5}}}
+                                    email_status := Text{visible: false draw_text +: {color: error_text text_style: theme.font_regular{font_size: 9}}}
                                 }
                             }
                         }
@@ -251,7 +251,7 @@ script_mod! {
                             View{width: Fill height: 36 flow: Right spacing: 6 align: Align{y: 0.5} padding: Inset{left: 8 right: 14}
                                 pdf_back := QuietButton{text: "Back to Email" draw_text +: {color: theme.color_text} draw_icon.svg: crate_resource("self:resources/icons/back.svg")}
                                 pdf_name := Strong{height: Fit max_lines: 1 text_overflow: Ellipsis}
-                                pdf_pages := Muted{width: Fit height: Fit max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 9}}
+                                pdf_pages := Muted{width: Fit height: Fit max_lines: 1 draw_text.text_style: theme.font_regular{font_size: 8.25}}
                             }
                             View{width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 4 padding: Inset{left: 14 right: 12 bottom: 8}
                                 pdf_zoom_out := Chip{text: "−"}
@@ -273,7 +273,7 @@ script_mod! {
             content +: {
                 link_card := RoundedView{width: 520 height: 470 flow: Down draw_bg +: {color: theme.color_bg_app border_radius: 10}
                     View{width: Fill height: 44 flow: Right spacing: 8 align: Align{y: 0.5} padding: Inset{left: 20 right: 10}
-                        Strong{height: Fit max_lines: 1 text: "Link Invoice Sheets" draw_text.text_style: theme.font_bold{font_size: 13}}
+                        Strong{height: Fit max_lines: 1 text: "Link Invoice Sheets" draw_text.text_style: theme.font_bold{font_size: 11.25}}
                         link_cancel_x := QuietButton{width: 26 padding: 0 text: "×"}
                     }
                     Rule{}

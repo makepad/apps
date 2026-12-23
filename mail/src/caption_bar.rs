@@ -16,9 +16,9 @@ script_mod! {
     let active = mix(theme.color_bg_app, theme.color_focus, 0.24)
     let accent = mix(theme.color_focus, theme.color_text, 0.13)
     let CaptionLine = Label{width: Fill height: Fit padding: 0 max_lines: 1 text_overflow: Ellipsis
-        draw_text +: {color: muted text_style: theme.font_regular{font_size: 9.5}}
+        draw_text +: {color: muted text_style: theme.font_regular{font_size: 8.25}}
     }
-    let CaptionTitle = CaptionLine{draw_text +: {color: theme.color_text text_style: theme.font_bold{font_size: 12.5}}}
+    let CaptionTitle = CaptionLine{draw_text +: {color: theme.color_text text_style: theme.font_bold{font_size: 9.75}}}
     let Capsule = RoundedView{width: Fit height: 30 flow: Right align: Align{y: 0.5} padding: 0 spacing: 0
         draw_bg +: {color: face border_radius: 15 border_size: 1 border_color: edge}
     }
@@ -39,11 +39,11 @@ script_mod! {
     let CaptionButton = Circle{
         width: Fit padding: Inset{left: 11 right: 11} spacing: 5
         icon_walk: Walk{width: 16 height: 16}
-        draw_text +: {color: theme.color_text color_hover: theme.color_text color_down: theme.color_text color_focus: theme.color_text text_style: theme.font_regular{font_size: 10}}
+        draw_text +: {color: theme.color_text color_hover: theme.color_text color_down: theme.color_text color_focus: theme.color_text text_style: theme.font_regular{font_size: 9.75}}
     }
     let BareInput = WellInput{
         is_multiline: false empty_text: "Search · account:<email>"
-        draw_text +: {color: theme.color_text text_style: theme.font_regular{font_size: 10.5}}
+        draw_text +: {color: theme.color_text text_style: theme.font_regular{font_size: 9.75}}
     }
 
     mod.widgets.MailCaptionBar = set_type_default() do mod.widgets.MailCaptionBarBase{
@@ -138,7 +138,7 @@ script_mod! {
                     send_btn := CaptionButton{
                         visible: false text: "Send"
                         draw_icon +: {svg: crate_resource("self:resources/icons/outline_sent.svg") color: #xffffff}
-                        draw_text +: {color: #xffffff color_hover: #xffffff color_down: #xffffff color_focus: #xffffff text_style: theme.font_bold{font_size: 10}}
+                        draw_text +: {color: #xffffff color_hover: #xffffff color_down: #xffffff color_focus: #xffffff text_style: theme.font_bold{font_size: 9.75}}
                         draw_bg +: {color: theme.color_focus color_hover: mix(theme.color_focus, theme.color_text, 0.12) color_down: theme.color_focus color_focus: theme.color_focus border_size: 0}
                     }
                     Tip{text: "Keep in Drafts"
@@ -478,6 +478,12 @@ impl MailCaptionBar {
 }
 
 impl Widget for MailCaptionBar {
+    /// Its buttons and its field take the pointer, not the bar: the space between them
+    /// drags the window.
+    fn is_interactive(&self) -> bool {
+        false
+    }
+
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         if self.frame.is_event(event).is_some() {
             let now = cx.seconds_since_app_start();
@@ -621,6 +627,131 @@ mod tests {
         assert!(bar.view.widget(&cx, ids!(settings_bar)).visible());
         assert!(!bar.view.widget(&cx, ids!(inbox_bar)).visible());
         assert_eq!(bar.view.label(&cx, ids!(status)).text(), "2 accounts · Connected");
+    }
+
+    /// The bar is the window's title bar: all of it drags the window but its controls.
+    #[test]
+    fn the_caption_drags_the_window_everywhere_but_on_its_controls() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let root = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            super::script_mod(vm);
+            let value = script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                Root{main_window := Window{
+                    window.caption_bar_height_override: 44.0
+                    caption_bar +: {caption_label +: {
+                        flow: Right align: Align{x: 0.5 y: 0.5} spacing: 0 padding: 0
+                        label +: {visible: false}
+                        caption_icon +: {visible: false width: 0 height: 0 margin: 0}
+                        View{width: 80 height: 28}
+                        mail_caption := MailCaptionBar{}
+                    }}
+                }}
+            });
+            let root = WidgetRef::script_from_value(vm, value);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "{errors:?}");
+            root
+        });
+        let window_id = cx.windows.id_iter().next().unwrap();
+        cx.windows[window_id].window_geom.inner_size = dvec2(1440., 200.);
+        cx.windows[window_id].window_geom.dpi_factor = 1.;
+        let caption = root.widget(&cx, ids!(mail_caption));
+        let show = |cx: &mut Cx, state: &MailCaptionState| {
+            caption.borrow_mut::<MailCaptionBar>().unwrap().set_state(cx, state.clone());
+            for _ in 0..3 {
+                cx.redraw_all();
+                let draw = Event::Draw(std::mem::take(&mut cx.new_draw_event));
+                root.handle_event(cx, &draw, &mut Scope::empty());
+            }
+        };
+        let check = |cx: &mut Cx, what: &str, at: Vec2d, drags: bool| {
+            let response = std::rc::Rc::new(std::cell::Cell::new(WindowDragQueryResponse::NoAnswer));
+            let query = Event::WindowDragQuery(WindowDragQueryEvent { window_id, abs: at, response: response.clone() });
+            root.handle_event(cx, &query, &mut Scope::empty());
+            let answered = if drags {
+                matches!(response.get(), WindowDragQueryResponse::Caption)
+            } else {
+                matches!(response.get(), WindowDragQueryResponse::Client)
+            };
+            assert!(answered, "{what} at {at:?}: should drag: {drags}");
+        };
+        let rect = |cx: &Cx, path: &[LiveId]| {
+            let rect = caption.widget(cx, path).area().rect(cx);
+            assert!(rect.size.x > 0. && rect.size.y > 0., "{path:?} was not drawn");
+            rect
+        };
+        let mut state = MailCaptionState {
+            sidebar: 216., list: 350., title: "Inbox".into(), counts: "580 messages · 362 unread".into(),
+            gmail: true, can_write: true, selected: true, ..Default::default()
+        };
+        show(&mut cx, &state);
+        for path in [
+            ids!(refresh), ids!(toggle_sidebar), ids!(filter_unread), ids!(help_button), ids!(write_btn),
+            ids!(reply), ids!(reply_all), ids!(forward), ids!(archive), ids!(trash), ids!(junk),
+            ids!(toggle_star), ids!(toggle_read), ids!(search_button), ids!(settings_button),
+        ] {
+            let at = rect(&cx, path).center();
+            check(&mut cx, &format!("{path:?}"), at, false);
+        }
+        for path in [ids!(title), ids!(counts)] {
+            let r = rect(&cx, path);
+            check(&mut cx, &format!("{path:?}"), dvec2(r.pos.x + 12., r.center().y), true);
+        }
+        let bar = rect(&cx, ids!(inbox_bar));
+        let mid = bar.center().y;
+        let first = rect(&cx, ids!(refresh));
+        check(&mut cx, "before Check Mail", dvec2((bar.pos.x + first.pos.x) * 0.5, mid), true);
+        for (left, right) in [
+            (ids!(refresh), ids!(toggle_sidebar)),
+            (ids!(toggle_sidebar), ids!(heading)),
+            (ids!(help_button), ids!(write_btn)),
+            (ids!(write_btn), ids!(answers)),
+            (ids!(answers), ids!(filing)),
+            (ids!(filing), ids!(marks)),
+            (ids!(marks), ids!(search_shell)),
+            (ids!(search_shell), ids!(settings_button)),
+        ] {
+            let (from, to) = (rect(&cx, left), rect(&cx, right).pos.x);
+            let from = from.pos.x + from.size.x;
+            assert!(to - from >= 4., "{left:?} to {right:?}: {from}..{to}");
+            check(&mut cx, &format!("{left:?} to {right:?}"), dvec2((from + to) * 0.5, mid), true);
+        }
+        // The strips over and under the 30 px buttons.
+        for y in [2., 42.] {
+            check(&mut cx, "the bar's edge", dvec2(first.center().x, y), true);
+        }
+
+        // The open search field takes its presses.
+        state.query = "invoice".into();
+        caption.borrow_mut::<MailCaptionBar>().unwrap().expansion = 1.0;
+        show(&mut cx, &state);
+        for path in [ids!(search), ids!(clear_search)] {
+            let at = rect(&cx, path).center();
+            check(&mut cx, &format!("{path:?}"), at, false);
+        }
+
+        state.query.clear();
+        state.writer = true;
+        state.can_send = true;
+        show(&mut cx, &state);
+        for path in [ids!(send_btn), ids!(keep_draft), ids!(discard_draft)] {
+            let at = rect(&cx, path).center();
+            check(&mut cx, &format!("{path:?}"), at, false);
+        }
+
+        state.writer = false;
+        state.settings = true;
+        state.status = "2 accounts · Connected".into();
+        show(&mut cx, &state);
+        let (back, badge) = (rect(&cx, ids!(back_inbox)), rect(&cx, ids!(status_badge)));
+        check(&mut cx, "Back to Inbox", back.center(), false);
+        check(&mut cx, "the status", badge.center(), true);
+        check(&mut cx, "the settings bar's text", dvec2(back.pos.x + back.size.x + 40., mid), true);
+        check(&mut cx, "the settings bar's space", dvec2(badge.pos.x - 6., mid), true);
     }
 
     #[test]

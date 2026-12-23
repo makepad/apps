@@ -3,7 +3,7 @@
 use crate::{
     credentials::{AccountsConfig, SavedAccount},
     gmail::Transport,
-    preferences::{MailPreferences, ReadingFont, TextScale},
+    preferences::{MailPreferences, ReadingFont, TextScale, READER_FROM_PT, READER_SUBJECT_PT},
 };
 use makepad_widgets::*;
 
@@ -21,11 +21,11 @@ script_mod! {
     let danger = mix(theme.color_error, theme.color_text, 0.22)
     let success = mix(#x24bb79, theme.color_text, 0.26)
 
-    let Text = Label{width: Fill height: Fit padding: 0 draw_text +: {color: theme.color_text wrap: Words text_style: theme.font_regular{font_size: 10.5}}}
-    let Detail = Text{draw_text +: {color: muted text_style: theme.font_regular{font_size: 10}}}
-    let Strong = Text{draw_text.text_style: theme.font_bold{font_size: 11.5}}
-    let Title = Strong{draw_text.text_style: theme.font_bold{font_size: 16}}
-    let Small = Detail{width: Fit draw_text.text_style: theme.font_bold{font_size: 9}}
+    let Text = Label{width: Fill height: Fit padding: 0 draw_text +: {color: theme.color_text wrap: Words text_style: theme.font_regular{font_size: 9.75}}}
+    let Detail = Text{draw_text +: {color: muted text_style: theme.font_regular{font_size: 9}}}
+    let Strong = Text{draw_text.text_style: theme.font_bold{font_size: 9.75}}
+    let Title = Strong{draw_text.text_style: theme.font_bold{font_size: 12.75}}
+    let Small = Detail{width: Fit draw_text.text_style: theme.font_bold{font_size: 8.25}}
     let Row = View{width: Fill height: Fit flow: Right align: Align{y: 0.5} spacing: 10}
     let Stack = View{width: Fill height: Fit flow: Down spacing: 3}
     let Rule = SolidView{width: Fill height: 1 draw_bg.color: line}
@@ -39,12 +39,12 @@ script_mod! {
         draw_bg +: {color: line border_radius: 9}
     }
     let Action = ButtonFlat{height: 26 width: Fit margin: 0 padding: Inset{left: 11 right: 11} align: Align{x: 0.5 y: 0.5}
-        draw_text +: {color: theme.color_text color_hover: theme.color_text color_focus: theme.color_text text_style: theme.font_regular{font_size: 10}}
+        draw_text +: {color: theme.color_text color_hover: theme.color_text color_focus: theme.color_text text_style: theme.font_regular{font_size: 9}}
         draw_bg +: {border_size: 0 border_radius: 13 color: line color_hover: hover color_focus: selected color_down: selected}
     }
     let Primary = Action{
         draw_bg +: {color: theme.color_focus color_hover: mix(theme.color_focus, theme.color_text, 0.12) color_focus: theme.color_focus color_down: mix(theme.color_focus, #x000000, 0.15) color_disabled: mix(theme.color_focus, theme.color_bg_app, 0.3)}
-        draw_text +: {color: #xffffff color_focus: #xffffff color_hover: #xffffff color_down: #xffffff color_disabled: #xffffff text_style: theme.font_bold{font_size: 10}}
+        draw_text +: {color: #xffffff color_focus: #xffffff color_hover: #xffffff color_down: #xffffff color_disabled: #xffffff text_style: theme.font_bold{font_size: 9}}
     }
     let Segments = RoundedView{width: Fit height: 28 flow: Right align: Align{y: 0.5} spacing: 1 padding: 2
         draw_bg +: {color: theme.color_bg_app border_radius: 9 border_color: line border_size: 1}
@@ -52,7 +52,7 @@ script_mod! {
     let Segment = RadioButtonTabFlat{
         width: Fit height: 24 margin: 0 padding: Inset{left: 10 right: 10} align: Align{x: 0.5 y: 0.5}
         icon_walk: Walk{width: 0 height: 0} label_walk: Walk{width: Fit height: Fit margin: 0}
-        draw_text +: {color: muted color_active: theme.color_text color_hover: theme.color_text color_focus: theme.color_text text_style: theme.font_regular{font_size: 10}}
+        draw_text +: {color: muted color_active: theme.color_text color_hover: theme.color_text color_focus: theme.color_text text_style: theme.font_regular{font_size: 9}}
         draw_bg +: {
             color: #0000 color_hover: line color_active: selected border_color_focus: theme.color_focus border_radius: 6
             // Disabled transports still identify the account's saved protocol.
@@ -67,13 +67,13 @@ script_mod! {
     }
     let Tab = Segment{width: Fill height: 26 align: Align{x: 0.0 y: 0.5}
         draw_bg +: {border_radius: 7}
-        draw_text +: {color: theme.color_text text_style: theme.font_regular{font_size: 10.5}}
+        draw_text +: {color: theme.color_text text_style: theme.font_regular{font_size: 9.75}}
     }
     // One line under the Accounts title: what a sign-in is doing or came to.
     let Feedback = RoundedView{visible: false width: Fill height: Fit flow: Right spacing: 6 align: Align{y: 0.5}
         padding: Inset{left: 10 right: 3 top: 4 bottom: 4} draw_bg +: {border_radius: 8}
     }
-    let FeedbackText = Text{max_lines: 2 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 10}}
+    let FeedbackText = Text{max_lines: 2 text_overflow: Ellipsis draw_text.text_style: theme.font_regular{font_size: 9}}
     let FeedbackAction = Action{height: 22 padding: Inset{left: 9 right: 9}}
     let Switch = ToggleFlat{width: 34 height: 22 margin: 0 padding: 0 text: "" align: Align{y: 0.5}
         draw_bg +: {size: 20 pill_aspect: 1.7 border_size: 0 border_radius: 5 knob_inset: 2
@@ -87,7 +87,7 @@ script_mod! {
         show_bg: true draw_bg.color: theme.color_bg_app
         reading_sans: theme.font_regular{}
         SolidView{width: 220 height: Fill flow: Down spacing: 4 padding: Inset{left: 10 right: 10 top: 12 bottom: 12} draw_bg.color: rail
-            Small{text: "MAIL SETTINGS" margin: Inset{left: 10 bottom: 4} draw_text.text_style: theme.font_bold{font_size: 8.5}}
+            Small{text: "MAIL SETTINGS" margin: Inset{left: 10 bottom: 4} draw_text.text_style: theme.font_bold{font_size: 8.25}}
             View{width: Fill height: 26 flow: Overlay
                 accounts_tab := Tab{text: "Accounts"}
                 Row{height: 26 align: Align{x: 1.0 y: 0.5} padding: Inset{right: 6}
@@ -106,7 +106,7 @@ script_mod! {
             Rule{}
             Stack{padding: Inset{left: 10 top: 6}
                 Small{text: "Makepad Mail · Local-first"}
-                Detail{text: "Zero cloud proxy · SQLite FTS5" draw_text.text_style: theme.font_regular{font_size: 8.5}}
+                Detail{text: "Zero cloud proxy · SQLite FTS5" draw_text.text_style: theme.font_regular{font_size: 8.25}}
             }
         }
         SolidView{width: 1 height: Fill draw_bg.color: line}
@@ -145,7 +145,7 @@ script_mod! {
                             }
                             Stack{
                                 Row{spacing: 8
-                                    email := Strong{width: Fit{max: FitBound.Rel{base: Base.Parent factor: 0.6}} max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_bold{font_size: 12}}
+                                    email := Strong{width: Fit{max: FitBound.Rel{base: Base.Parent factor: 0.6}} max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_bold{font_size: 9.75}}
                                     account_badge := Badge{draw_bg +: {color: mix(theme.color_bg_app, #x24bb79, 0.14)}
                                         account_state := Small{draw_text.color: success}
                                     }
@@ -174,7 +174,7 @@ script_mod! {
                         }
                         InsetRow{
                             Stack{
-                                Strong{text: "Google OAuth credentials" draw_text.text_style: theme.font_bold{font_size: 10.5}}
+                                Strong{text: "Google OAuth credentials" draw_text.text_style: theme.font_bold{font_size: 9.75}}
                                 credentials := Detail{}
                             }
                             reauthorize := Action{text: "Re-authorize"}
@@ -196,7 +196,7 @@ script_mod! {
                     Rule{}
                     Stack{
                         Strong{text: "Cache location"}
-                        cache_path := Detail{draw_text.text_style: theme.font_code{font_size: 9.5}}
+                        cache_path := Detail{draw_text.text_style: theme.font_code{font_size: 9}}
                     }
                 }
             }
@@ -507,7 +507,7 @@ impl MailSettingsView {
         for (size, path) in SIZES {
             self.view.radio_button(cx, path).set_active(cx, prefs.text_scale == size, Animate::No);
         }
-        for (path, size) in [(ids!(preview_sender), 12.0), (ids!(preview_subject), 16.0)] {
+        for (path, size) in [(ids!(preview_sender), READER_FROM_PT), (ids!(preview_subject), READER_SUBJECT_PT)] {
             if let Some(mut label) = self.view.label(cx, path).borrow_mut() {
                 label.draw_text.text_style.font_size = size * prefs.text_scale.ui_scale();
             }

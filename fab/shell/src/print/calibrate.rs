@@ -289,7 +289,7 @@ impl FabCalibrateSteps {
         w.label(cx, ids!(blocked)).set_text(cx, row.blocked.as_deref().unwrap_or(""));
         w.view(cx, ids!(make)).set_visible(cx, row.blocked.is_none());
         w.widget(cx, ids!(clear_result)).set_visible(cx, row.can_clear);
-        w.tip(cx, ids!(clear_result)).set_text(&state.clear_tip());
+        w.tip(cx, ids!(clear_result)).set_text(cx, &state.clear_tip());
         w.button(cx, ids!(clear_result.clear)).set_text(cx, &state.clear_label());
         let part = state.coupon.as_ref().filter(|_| i == state.selected);
         let coupon = w.view(cx, ids!(coupon));

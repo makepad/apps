@@ -462,7 +462,7 @@ impl ReqItem {
         if edit {
             let why = format!("Why {} is waived", self.controls.name);
             self.view.label(cx, ids!(why)).set_text(cx, &why);
-            self.view.tip(cx, ids!(reason_tip)).set_text(&why);
+            self.view.tip(cx, ids!(reason_tip)).set_text(cx, &why);
             let reason = self.view.text_input(cx, ids!(reason));
             reason.set_text(cx, "");
         }
@@ -635,7 +635,7 @@ impl ReqList {
             else if self.matches_saved_brief(words) { Some("Nothing to save: this is the saved brief") }
             else { None };
         self.view.button(cx, ids!(req_brief_save)).set_enabled(cx, reason.is_none());
-        self.view.tip(cx, ids!(req_brief_save_tip)).set_text(reason.unwrap_or("Save the brief"));
+        self.view.tip(cx, ids!(req_brief_save_tip)).set_text(cx, reason.unwrap_or("Save the brief"));
         self.draft_button(cx, words);
     }
 
@@ -648,7 +648,7 @@ impl ReqList {
     fn draft_button(&self, cx: &mut Cx, words: &str) {
         let reason = self.draft_reason(words);
         self.view.button(cx, ids!(req_draft)).set_enabled(cx, reason.is_none());
-        self.view.tip(cx, ids!(req_draft_tip)).set_text(reason.unwrap_or("Draft requirements"));
+        self.view.tip(cx, ids!(req_draft_tip)).set_text(cx, reason.unwrap_or("Draft requirements"));
     }
 
     fn save_brief(&mut self, cx: &mut Cx, draft_after: bool) {
@@ -739,7 +739,7 @@ impl ReqList {
         self.view.text_input(cx, ids!(req_name)).set_empty_text(cx,
             if template == Some(Template::Wish) { "The wish, in your words" } else { "Requirement name" }.into());
         let submit_name = if template == Some(Template::Wish) { "Add this wish" } else { "Add this requirement" };
-        self.view.tip(cx, ids!(req_submit_tip)).set_text(submit_name);
+        self.view.tip(cx, ids!(req_submit_tip)).set_text(cx, submit_name);
         let mut submit = self.view.widget(cx, ids!(submit));
         script_apply_eval!(cx, submit, { a11y_name: #(submit_name) });
         let hint = match template {
@@ -850,7 +850,7 @@ impl ReqList {
         if count > 0 {
             mistakes.set_text(cx, &format!("{count} document mistake{}", if count == 1 { "" } else { "s" }));
             mistakes.set_text_color(cx, self.color_text_muted);
-            self.view.tip(cx, ids!(mistakes_tip)).set_text(&notes.join("\n"));
+            self.view.tip(cx, ids!(mistakes_tip)).set_text(cx, &notes.join("\n"));
         }
         self.view.redraw(cx);
     }

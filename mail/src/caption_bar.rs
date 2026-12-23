@@ -381,9 +381,9 @@ impl MailCaptionBar {
             let dot = if state.unread { self.accent_ink } else { self.icon_ink };
             button.draw_icon.draw_vars.set_uniform(cx, id!(badge), &[dot.x, dot.y, dot.z, dot.w]);
         }
-        self.view.tip(cx, ids!(sidebar_tip)).set_text(if sidebar { "Hide Sidebar" } else { "Show Sidebar" });
-        self.view.tip(cx, ids!(read_tip)).set_text(if state.unread { "Mark Read" } else { "Mark Unread" });
-        self.view.tip(cx, ids!(star_tip)).set_text(if state.starred { "Unflag" } else { "Flag" });
+        self.view.tip(cx, ids!(sidebar_tip)).set_text(cx, if sidebar { "Hide Sidebar" } else { "Show Sidebar" });
+        self.view.tip(cx, ids!(read_tip)).set_text(cx, if state.unread { "Mark Read" } else { "Mark Unread" });
+        self.view.tip(cx, ids!(star_tip)).set_text(cx, if state.starred { "Unflag" } else { "Flag" });
 
         let input = self.view.text_input(cx, ids!(search));
         if self.state.as_ref().is_none_or(|old| old.query != state.query) && input.text() != state.query {

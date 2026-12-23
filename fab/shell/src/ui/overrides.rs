@@ -131,7 +131,7 @@ impl Widget for FabOverridesPanel {
             // a volume goes on the picked part; none picked, the add button waits for one
             let has_part = active_part(state).is_some();
             self.view.widget(cx, ids!(body.add)).set_disabled(cx, !has_part);
-            self.view.tip(cx, ids!(body.add_tip)).set_text(if has_part { ADD_VOLUME_TIP } else { crate::ui::stage::SELECT_A_PART });
+            self.view.tip(cx, ids!(body.add_tip)).set_text(cx, if has_part { ADD_VOLUME_TIP } else { crate::ui::stage::SELECT_A_PART });
         }
         self.view.draw_walk(cx, scope, walk)
     }

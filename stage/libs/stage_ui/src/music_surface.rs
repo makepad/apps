@@ -1009,13 +1009,13 @@ impl MusicSurface {
                 script_apply_eval!(cx, caption, { draw_text +: {color: #(color)} });
                 let mut gain = column.widget(cx, ids!(gain));
                 script_apply_eval!(cx, gain, { draw_bg +: {val_color: #(color) pointer_color: #(pointer)} });
-                column.tip(cx, ids!(gain_tip)).set_text(if available {
+                column.tip(cx, ids!(gain_tip)).set_text(cx, if available {
                     "Gain of this measured stem"
                 } else { "This track has no complete playable stem set" });
-                column.tip(cx, ids!(mute_tip)).set_text(if available {
+                column.tip(cx, ids!(mute_tip)).set_text(cx, if available {
                     "Mute this stem without changing its gain"
                 } else { "This track has no complete playable stem set" });
-                column.tip(cx, ids!(solo_tip)).set_text(if available {
+                column.tip(cx, ids!(solo_tip)).set_text(cx, if available {
                     "Hear this stem; multiple solos combine"
                 } else { "This track has no complete playable stem set" });
                 column.redraw(cx);
@@ -1111,7 +1111,7 @@ impl MusicSurface {
         let mut meter = self.widget(cx, &[meter_id]);
         // The mark is this observation, not an invented hold or another bus.
         script_apply_eval!(cx, meter, { draw_bg +: { level: #(level) hold: #(level) } });
-        self.tip(cx, &[tip_id]).set_text(if peak.is_some() {
+        self.tip(cx, &[tip_id]).set_text(cx, if peak.is_some() {
             "Stereo peak after this deck's volume and mute"
         } else { "Deck peak is waiting for audio" });
         meter.redraw(cx);

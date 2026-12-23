@@ -281,7 +281,7 @@ impl Widget for FabArmPanel {
                     let r = self.view.radio_button(cx, id);
                     r.set_visible(cx, i < names.len());
                     if let Some(n) = names.get(i) {
-                        r.set_text(n);
+                        r.set_text(cx, n);
                     }
                 }
                 self.sync_radios(cx, slots, Some(on));
@@ -378,7 +378,7 @@ impl Widget for FabArmCompare {
                 let r = self.view.radio_button(cx, id);
                 r.set_visible(cx, i < a.parts.len());
                 if let Some(n) = a.parts.get(i) {
-                    r.set_text(n);
+                    r.set_text(cx, n);
                 }
                 if r.active(cx) != (i == a.compare_part) {
                     r.set_active(cx, i == a.compare_part, Animate::No);

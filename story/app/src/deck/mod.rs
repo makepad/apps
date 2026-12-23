@@ -1932,7 +1932,7 @@ impl DeckPage {
         if self.bar_status == status && self.bar_editor == editor { return; }
         ui.widget(cx, ids!(deck_bar_spinner)).set_visible(cx, route.busy);
         ui.widget(cx, ids!(deck_bar_alert)).set_visible(cx, route.alert.is_some());
-        ui.widget(cx, ids!(deck_bar_alert_tip)).as_tip().set_text(route.alert.as_deref().unwrap_or_default());
+        ui.widget(cx, ids!(deck_bar_alert_tip)).as_tip().set_text(cx, route.alert.as_deref().unwrap_or_default());
         if route.busy && self.bar_timer.is_empty() { self.bar_timer = cx.start_interval(1.0 / 15.0); }
         if !route.busy && !self.bar_timer.is_empty() { cx.stop_timer(self.bar_timer); self.bar_timer = Timer::default(); }
         self.bar_status = status;

@@ -8,6 +8,8 @@ use super::{
     TriggerSource, TriggerStatus, TriggerSweep,
 };
 #[cfg(makepad_os)]
+use std::net::Ipv4Addr;
+#[cfg(makepad_os)]
 use std::sync::{atomic::Ordering, Arc};
 use std::sync::OnceLock;
 use crate::host::Instant;
@@ -492,6 +494,20 @@ impl DirectState {
 }
 
 #[cfg(makepad_os)]
+fn refresh_ethernet_ip(current: &mut Option<Ipv4Addr>, next_probe: &mut Instant) {
+    let now = Instant::now();
+    if now < *next_probe {
+        return;
+    }
+    *next_probe = now + Duration::from_secs(1);
+    let ip = crate::web_remote::lan_address();
+    if *current != ip {
+        *current = ip;
+        crate::lan_api::address(ip);
+    }
+}
+
+#[cfg(makepad_os)]
 pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
     unsafe { setpriority(0, 0, 4); }
 
@@ -507,8 +523,11 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
     let mut fps_frames = 0u64;
     let mut transfer_fps = 0.0f64;
     let mut raw_buf = vec![32768u16; 4 * CAP_PER_CH];
+    let mut ethernet_ip: Option<Ipv4Addr> = None;
+    let mut next_ip_probe = Instant::now();
 
     while !shared.stopping.load(Ordering::Acquire) {
+        refresh_ethernet_ip(&mut ethernet_ip, &mut next_ip_probe);
         // Drain queued UI / front-panel controls.
         {
             let mut mailbox = shared.mailbox.lock().unwrap();
@@ -680,7 +699,7 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
             state.active_channel(),
             Some(state.enabled),
             Some(state.trigger),
-            None,
+            ethernet_ip,
             Some(state.input_setup()),
         );
     }

@@ -117,7 +117,7 @@ use capture::{
     TriggerSource, TriggerStatus, TriggerSweep,
 };
 use host::Instant;
-use std::{sync::Arc, time::Duration};
+use std::{fmt::{self, Display}, sync::Arc, time::Duration};
 
 app_main!(App);
 
@@ -233,8 +233,8 @@ impl ChannelLayout {
     }
 }
 
-const LOGIC_LINES: [&[LiveId]; 16] = [
-    ids!(logic_d0), ids!(logic_d1), ids!(logic_d2), ids!(logic_d3), ids!(logic_d4), ids!(logic_d5), ids!(logic_d6), ids!(logic_d7), ids!(logic_d8), ids!(logic_d9), ids!(logic_d10), ids!(logic_d11), ids!(logic_d12), ids!(logic_d13), ids!(logic_d14), ids!(logic_d15)
+const LOGIC_LINES: [LiveId; 16] = [
+    id!(logic_d0), id!(logic_d1), id!(logic_d2), id!(logic_d3), id!(logic_d4), id!(logic_d5), id!(logic_d6), id!(logic_d7), id!(logic_d8), id!(logic_d9), id!(logic_d10), id!(logic_d11), id!(logic_d12), id!(logic_d13), id!(logic_d14), id!(logic_d15)
 ];
 
 const CHANNELS: [Channel; 4] = [Channel::Ch1, Channel::Ch2, Channel::Ch3, Channel::Ch4];
@@ -487,44 +487,64 @@ impl WaveformView {
     }
 }
 
-const RENDER_CHOICES: [(&[LiveId], RenderMode); 9] = [
-    (ids!(mode_trace), RenderMode::Trace), (ids!(glow_toggle), RenderMode::Phosphor),
-    (ids!(mode_waterfall), RenderMode::Waterfall), (ids!(mode_surface), RenderMode::Surface),
-    (ids!(mode_spectrum), RenderMode::Spectrum), (ids!(mode_spectrum_scroll), RenderMode::SpectrumScroll),
-    (ids!(mode_spectrum_flyout), RenderMode::SpectrumFlyout), (ids!(mode_xy), RenderMode::Phase),
-    (ids!(mode_multimeter), RenderMode::Multimeter),
+const RENDER_CHOICES: [(LiveId, RenderMode); 9] = [
+    (id!(mode_trace), RenderMode::Trace), (id!(glow_toggle), RenderMode::Phosphor),
+    (id!(mode_waterfall), RenderMode::Waterfall), (id!(mode_surface), RenderMode::Surface),
+    (id!(mode_spectrum), RenderMode::Spectrum), (id!(mode_spectrum_scroll), RenderMode::SpectrumScroll),
+    (id!(mode_spectrum_flyout), RenderMode::SpectrumFlyout), (id!(mode_xy), RenderMode::Phase),
+    (id!(mode_multimeter), RenderMode::Multimeter),
 ];
 
-const CHANNEL_KEYS: [(&[LiveId], &[LiveId]); 4] = [
-    (ids!(enable_ch1), ids!(active_ch1)), (ids!(enable_ch2), ids!(active_ch2)),
-    (ids!(enable_ch3), ids!(active_ch3)), (ids!(enable_ch4), ids!(active_ch4)),
+const CHANNEL_KEYS: [(LiveId, LiveId); 4] = [
+    (id!(enable_ch1), id!(active_ch1)), (id!(enable_ch2), id!(active_ch2)),
+    (id!(enable_ch3), id!(active_ch3)), (id!(enable_ch4), id!(active_ch4)),
 ];
-fn highlight_button(cx: &mut Cx, panel: &WidgetRef, id: &[LiveId], active: bool) {
-    if let Some(mut button) = panel.widget(cx, id).borrow_mut::<Button>() {
-        if button.draw_bg.draw_vars.set_dyn_instance(cx, id!(active), &[if active { 1.0 } else { 0.0 }]) {
-            button.redraw(cx);
-        }
+fn inst(cx: &mut Cx) -> &mut Instrument { cx.get_global::<Instrument>() }
+
+/// The instrument, about to change: the panels show it again.
+fn edit(cx: &mut Cx) -> &mut Instrument {
+    let s = inst(cx);
+    s.dirty = true;
+    s
+}
+
+/// The value after `now`, around the list.
+fn cycle<T: Copy + PartialEq>(list: &[T], now: T) -> T {
+    list[list.iter().position(|v| *v == now).map_or(0, |i| (i + 1) % list.len())]
+}
+
+/// A readback, or a dash while there is none.
+struct OrDash<T>(Option<T>);
+
+impl<T: Display> Display for OrDash<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match &self.0 { Some(v) => v.fmt(f), None => f.write_str("—") }
     }
 }
 
-fn show_input_switch(cx: &mut Cx, panel: &WidgetRef, id: &[LiveId], state: Option<bool>) {
-    let widget = panel.widget(cx, id);
+impl App {
+    fn report(&mut self, result: Result<(), String>) {
+        if let Err(e) = result { self.last_error = Some((Instant::now(), e)); }
+    }
+}
+
+fn show_input_switch(cx: &mut Cx, panel: &WidgetRef, id: LiveId, state: Option<bool>) {
+    let ui = &mut panel.ui(cx);
+    let widget = ui.at(id);
     if let Some(mut toggle) = widget.borrow_mut::<CheckBox>() {
         let confirmed = match state {
             Some(true) => CheckState::On, Some(false) => CheckState::Off, None => CheckState::Mixed,
         };
-        if toggle.state(cx) != confirmed { toggle.set_state(cx, confirmed, Animate::No); }
-        if toggle.disabled(cx) != state.is_none() { toggle.set_disabled(cx, state.is_none()); }
+        if toggle.state(ui.cx) != confirmed { toggle.set_state(ui.cx, confirmed, Animate::No); }
+        if toggle.disabled(ui.cx) != state.is_none() { toggle.set_disabled(ui.cx, state.is_none()); }
         return;
     }
     // Older live layouts use ordinary buttons, including their state captions.
-    widget.set_text(cx, match state { Some(true) => "On", Some(false) => "Off", None => "—" });
-    panel.button(cx, id).set_enabled(cx, state.is_some());
+    ui.text(id, match state { Some(true) => "On", Some(false) => "Off", None => "—" })
+        .enable(id, state.is_some())
+        .active(id, state == Some(true));
     if let Some(mut button) = widget.borrow_mut::<Button>() {
-        let vars = &mut button.draw_bg.draw_vars;
-        let known = vars.set_dyn_instance(cx, id!(known), &[if state.is_some() { 1.0 } else { 0.0 }]);
-        let active = vars.set_dyn_instance(cx, id!(active), &[if state == Some(true) { 1.0 } else { 0.0 }]);
-        if known || active { button.redraw(cx); }
+        if button.draw_bg.draw_vars.set_dyn_instance(ui.cx, id!(known), &[f32::from(state.is_some())]) { button.redraw(ui.cx); }
     };
 }
 
@@ -532,9 +552,9 @@ fn show_input_switch(cx: &mut Cx, panel: &WidgetRef, id: &[LiveId], state: Optio
 enum InputSwitchRequest { Set(bool), Toggle }
 
 impl InputSwitchRequest {
-    fn read(cx: &mut Cx, panel: &WidgetRef, id: &[LiveId], actions: &Actions) -> Option<Self> {
-        panel.check_box(cx, id).changed(actions).map(Self::Set)
-            .or_else(|| panel.button(cx, id).clicked(actions).then_some(Self::Toggle))
+    fn read(cx: &mut Cx, panel: &WidgetRef, id: LiveId, actions: &Actions) -> Option<Self> {
+        panel.check_box(cx, &[id]).changed(actions).map(Self::Set)
+            .or_else(|| panel.button(cx, &[id]).clicked(actions).then_some(Self::Toggle))
     }
 
     fn resolve(self, current: bool) -> Option<bool> {
@@ -543,50 +563,50 @@ impl InputSwitchRequest {
     }
 }
 
-fn show_input_tab(cx: &mut Cx, panel: &WidgetRef, tab: &[LiveId], tile: &[LiveId], selected: bool) {
-    highlight_button(cx, panel, tab, selected);
-    if let Some(mut view) = panel.widget(cx, tile).borrow_mut::<View>() {
-        if view.draw_bg.draw_vars.set_dyn_instance(cx, id!(selected), &[f32::from(selected)]) {
-            view.redraw(cx);
-        }
-    }
+fn show_input_tab(ui: &mut Ui, tab: LiveId, tile: LiveId, selected: bool) {
+    let tile = ui.active(tab, selected).at(tile);
+    if let Some(mut view) = tile.borrow_mut::<View>() {
+        if view.draw_bg.draw_vars.set_dyn_instance(ui.cx, id!(selected), &[f32::from(selected)]) { view.redraw(ui.cx); }
+    };
 }
 
-const EDIT_TABS: [&[LiveId]; 4] = [ids!(tab_ch1), ids!(tab_ch2), ids!(tab_ch3), ids!(tab_ch4)];
-const EDIT_TILES: [&[LiveId]; 4] = [ids!(channel_tile1), ids!(channel_tile2), ids!(channel_tile3), ids!(channel_tile4)];
-const PHASE_SOURCE_KEYS: [[&[LiveId]; 4]; 2] = [
-    [ids!(phase_x1), ids!(phase_x2), ids!(phase_x3), ids!(phase_x4)],
-    [ids!(phase_y1), ids!(phase_y2), ids!(phase_y3), ids!(phase_y4)],
+const EDIT_TABS: [LiveId; 4] = [id!(tab_ch1), id!(tab_ch2), id!(tab_ch3), id!(tab_ch4)];
+const EDIT_TILES: [LiveId; 4] = [id!(channel_tile1), id!(channel_tile2), id!(channel_tile3), id!(channel_tile4)];
+const PHASE_SOURCE_KEYS: [[LiveId; 4]; 2] = [
+    [id!(phase_x1), id!(phase_x2), id!(phase_x3), id!(phase_x4)],
+    [id!(phase_y1), id!(phase_y2), id!(phase_y3), id!(phase_y4)],
 ];
-const PREVIEWS: [&[LiveId]; 10] = [
-    ids!(preview_trace), ids!(preview_phosphor), ids!(preview_waterfall), ids!(preview_surface),
-    ids!(preview_spectrum), ids!(preview_scroll), ids!(preview_flyout), ids!(preview_meter), ids!(preview_xy),
-    ids!(preview_multimeter),
+const PREVIEWS: [LiveId; 10] = [
+    id!(preview_trace), id!(preview_phosphor), id!(preview_waterfall), id!(preview_surface),
+    id!(preview_spectrum), id!(preview_scroll), id!(preview_flyout), id!(preview_meter), id!(preview_xy),
+    id!(preview_multimeter),
 ];
-const COUPLING_KEYS: [(&[LiveId], Coupling); 3] =
-    [(ids!(coupling_dc), Coupling::DC), (ids!(coupling_ac), Coupling::AC), (ids!(coupling_gnd), Coupling::Ground)];
-const MERGE_KEYS: [&[LiveId]; 4] = [ids!(merge_ch1), ids!(merge_ch2), ids!(merge_ch3), ids!(merge_ch4)];
-const LAYOUT_KEYS: [(&[LiveId], ChannelLayout); 3] = [
-    (ids!(view_rows), ChannelLayout::Rows), (ids!(view_columns), ChannelLayout::Columns), (ids!(view_grid), ChannelLayout::Grid),
-];
-
-const TRIGGER_CHOICES: [(&[LiveId], Control); 11] = [
-    (ids!(trig_free), Control::TriggerSweep(TriggerSweep::FreeRun)),
-    (ids!(trig_auto), Control::TriggerSweep(TriggerSweep::Auto)),
-    (ids!(trig_normal), Control::TriggerSweep(TriggerSweep::Normal)),
-    (ids!(trig_single), Control::TriggerSweep(TriggerSweep::Single)),
-    (ids!(trig_ch1), Control::TriggerSource(Channel::Ch1)),
-    (ids!(trig_ch2), Control::TriggerSource(Channel::Ch2)),
-    (ids!(trig_ch3), Control::TriggerSource(Channel::Ch3)),
-    (ids!(trig_ch4), Control::TriggerSource(Channel::Ch4)),
-    (ids!(trig_rise), Control::TriggerSlope(TriggerSlope::Rising)),
-    (ids!(trig_fall), Control::TriggerSlope(TriggerSlope::Falling)),
-    (ids!(trig_either), Control::TriggerSlope(TriggerSlope::Either)),
+const COUPLING_KEYS: [(LiveId, Coupling); 3] =
+    [(id!(coupling_dc), Coupling::DC), (id!(coupling_ac), Coupling::AC), (id!(coupling_gnd), Coupling::Ground)];
+const MERGE_KEYS: [LiveId; 4] = [id!(merge_ch1), id!(merge_ch2), id!(merge_ch3), id!(merge_ch4)];
+const LAYOUT_KEYS: [(LiveId, ChannelLayout); 3] = [
+    (id!(view_rows), ChannelLayout::Rows), (id!(view_columns), ChannelLayout::Columns), (id!(view_grid), ChannelLayout::Grid),
 ];
 
-const TRIGGER_ACTIONS: [(&[LiveId], Control); 2] = [
-    (ids!(trig_arm), Control::Single),
-    (ids!(trig_force), Control::ForceTrigger),
+const PROBE_KEYS: [(LiveId, f64); 2] = [(id!(probe_1), 1.), (id!(probe_10), 10.)];
+const BANDWIDTH_KEYS: [(LiveId, input_options::Bandwidth); 3] = [
+    (id!(bw_full), input_options::Bandwidth::Full), (id!(bw_20), input_options::Bandwidth::Megahertz(20)),
+    (id!(bw_auto), input_options::Bandwidth::Auto),
+];
+const WEIGHT_KEYS: [(LiveId, f64); 4] = [(id!(weight_fine), 1.), (id!(weight_normal), 2.5), (id!(weight_bold), 4.), (id!(weight_max), 6.)];
+
+const TRIGGER_CHOICES: [(LiveId, Control); 11] = [
+    (id!(trig_free), Control::TriggerSweep(TriggerSweep::FreeRun)),
+    (id!(trig_auto), Control::TriggerSweep(TriggerSweep::Auto)),
+    (id!(trig_normal), Control::TriggerSweep(TriggerSweep::Normal)),
+    (id!(trig_single), Control::TriggerSweep(TriggerSweep::Single)),
+    (id!(trig_ch1), Control::TriggerSource(Channel::Ch1)),
+    (id!(trig_ch2), Control::TriggerSource(Channel::Ch2)),
+    (id!(trig_ch3), Control::TriggerSource(Channel::Ch3)),
+    (id!(trig_ch4), Control::TriggerSource(Channel::Ch4)),
+    (id!(trig_rise), Control::TriggerSlope(TriggerSlope::Rising)),
+    (id!(trig_fall), Control::TriggerSlope(TriggerSlope::Falling)),
+    (id!(trig_either), Control::TriggerSlope(TriggerSlope::Either)),
 ];
 
 fn trigger_status_text(status: TriggerStatus) -> &'static str {
@@ -699,7 +719,7 @@ impl AppMain for App {
                 Event::Scroll(_) | Event::MouseDown(_) | Event::MouseUp(_) => self.last_panel_frame = None,
                 _ => {}
             }
-            if matches!(event,Event::Shutdown){let s=cx.get_global::<Instrument>();s.fixture.stop();if let Some(c)=&s.capture{c.fixture_authority.shutdown();}}
+            if matches!(event,Event::Shutdown){let s=inst(cx);s.fixture.stop();if let Some(c)=&s.capture{c.fixture_authority.shutdown();}}
             self.sync_display_lease(cx);
             if self.display_service_timer.is_event(event).is_some() {
                 self.service_held_display(cx);
@@ -708,13 +728,13 @@ impl AppMain for App {
                 return;
             }
             if self.display_service_timer.is_empty() { self.swap_layout(cx); }
-            let usb_open = cx.get_global::<Instrument>().usb_gadget.open;
-            let audio = cx.get_global::<Instrument>().audio.open;
-            let meter_open = cx.get_global::<Instrument>().fixture.open;
+            let usb_open = inst(cx).usb_gadget.open;
+            let audio = inst(cx).audio.open;
+            let meter_open = inst(cx).fixture.open;
             if !usb_open && !audio && !meter_open && self.handle_statistics_copy_event(cx, event) { return; }
             // While the Safe Mode popup covers the scope, input goes to the popup through the widget tree alone.
             let safe_mode = self.safe_mode.visible();
-            if cx.get_global::<Instrument>().touch_locked && !safe_mode {
+            if inst(cx).touch_locked && !safe_mode {
                 if let Event::TouchUpdate(touch) = event {
                     // The lock blocks contacts throughout the UI except for a
                     // deliberate tap that starts and ends on the unlock button.
@@ -738,20 +758,20 @@ impl AppMain for App {
                         for p in &mut cancelled.touches { p.state = TouchState::Cancel; }
                         self.ui.handle_event(cx, &Event::TouchUpdate(cancelled), &mut Scope::empty());
                     }
-                    if unlocked { cx.get_global::<Instrument>().toggle_touch_lock(); }
+                    if unlocked { inst(cx).toggle_touch_lock(); }
                     return;
                 }
             }
             if usb_open {
-                if matches!(event, Event::WindowLostFocus(_)) { cx.get_global::<Instrument>().usb_gadget.release_inputs(); }
-                if matches!(event, Event::KeyDown(k) if k.key_code == KeyCode::Escape) { cx.get_global::<Instrument>().usb_menu(false); }
+                if matches!(event, Event::WindowLostFocus(_)) { inst(cx).usb_gadget.release_inputs(); }
+                if matches!(event, Event::KeyDown(k) if k.key_code == KeyCode::Escape) { inst(cx).usb_menu(false); }
             } else if audio {
                 if let Event::KeyDown(key) = event {
-                    if key.key_code == KeyCode::Escape { let _ = cx.get_global::<Instrument>().audio_menu(false); }
+                    if key.key_code == KeyCode::Escape { let _ = inst(cx).audio_menu(false); }
                 }
             } else if meter_open {
                 if let Event::KeyDown(key) = event {
-                    if key.key_code == KeyCode::Escape { cx.get_global::<Instrument>().set_focus(true); }
+                    if key.key_code == KeyCode::Escape { inst(cx).set_focus(true); }
                 }
             } else if !safe_mode {
             if self.network_touch(cx,event) { return; }
@@ -782,7 +802,7 @@ impl AppMain for App {
             }
             if let Event::KeyDown(key) = event {
                 if !key.is_repeat && !key.modifiers.any() {
-                    let s = cx.get_global::<Instrument>();
+                    let s = inst(cx);
                     match key.key_code {
                         KeyCode::KeyH => s.set_focus(!s.focus),
                         KeyCode::Escape if self.theme_palette_open => { self.theme_palette_open = false; s.dirty = true; }
@@ -798,7 +818,7 @@ impl AppMain for App {
                     self.next = cx.new_next_frame_app();
                     self.tick(cx, false);
                     self.prewarm_settings(cx, frame.frame, frame.time, tick_start);
-                } else if cx.get_global::<Instrument>().dirty {
+                } else if inst(cx).dirty {
                     self.tick(cx, true);
                 }
             } else if matches!(event, Event::Draw(_)) {
@@ -817,7 +837,7 @@ impl AppMain for App {
         }
         self.match_event(cx, event);
         // Settings and plot double-taps can open a menu between ticks.
-        if matches!(event, Event::Actions(_)) && cx.get_global::<Instrument>().dirty {
+        if matches!(event, Event::Actions(_)) && inst(cx).dirty {
             self.load_visible_panels(cx);
         }
         self.ui.handle_event(cx, event, &mut Scope::empty());

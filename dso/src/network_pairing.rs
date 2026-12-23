@@ -73,7 +73,7 @@ impl App {
     pub(super) fn stage_pairing(&self, cx: &mut Cx) {
         // Runs every frame: ask for no more than the stage.
         let (request, qr) = lan_api::hub().stage(api_pair::now_unix());
-        let s = cx.get_global::<Instrument>();
+        let s = inst(cx);
         let busy = s.touch_locked || s.usb_gadget.open || s.audio.open || s.fixture.open;
         if let Some(id) = &request {
             if !busy && s.network.pairing.announced.as_ref() != Some(id) {
@@ -103,7 +103,7 @@ impl App {
             return;
         }
         let view = lan_api::hub().snapshot(api_pair::now_unix());
-        let p = &mut cx.get_global::<Instrument>().network;
+        let p = &mut inst(cx).network;
         match &view.prompt {
             Some(prompt) if p.draft.pairing.request.as_ref().is_none_or(|(id, _)| *id != prompt.id) => {
                 p.draft.pairing.request = Some((prompt.id.clone(), Instant::now()));
@@ -122,40 +122,24 @@ impl App {
         p.draft.pairing.rows = shown.iter().map(|(id, _)| id.clone()).collect();
 
         let address = view.address.or(host_ip);
-        let mut labels: Vec<(&[LiveId], String)> = vec![
-            (
-                ids!(network_api_code),
-                p.draft.pairing.code.as_ref().and_then(|s| s.split_once('.'))
-                    .map_or_else(String::new, |(pin, key)| format!("TLS pin  {pin}\nAccess key  {key}")),
-            ),
-            (
-                ids!(network_api_url),
-                address.map_or_else(
-                    || "Ethernet address unavailable".into(),
-                    |ip| format!("https://{ip}:{}", api_pair::PORT),
-                ),
-            ),
-            (ids!(pair_identity), identity(&view)),
-            (
-                ids!(pair_hint),
-                "On your laptop run  dso-ai.py pair  and compare the codes.".to_owned(),
-            ),
-        ];
+        let code = p.draft.pairing.code.as_ref().and_then(|s| s.split_once('.'))
+            .map_or_else(String::new, |(pin, key)| format!("TLS pin  {pin}\nAccess key  {key}"));
+        let url = address.map_or_else(|| "Ethernet address unavailable".into(), |ip| format!("https://{ip}:{}", api_pair::PORT));
+        let ui = &mut self.panel.ui(cx);
+        ui.text(id!(network_api_code), code)
+            .text(id!(network_api_url), url)
+            .text(id!(pair_identity), identity(&view))
+            .text(id!(pair_hint), "On your laptop run  dso-ai.py pair  and compare the codes.");
         if let Some(prompt) = &view.prompt {
             let queued = match view.queued {
                 0 => String::new(),
                 n => format!("   ·   {n} more waiting"),
             };
-            labels.push((ids!(pair_from), format!("Pairing request from: {}", prompt.label)));
-            labels.push((ids!(pair_code), prompt.code.clone()));
-            labels.push((
-                ids!(pair_expires),
-                format!("Expires in {}{queued}", clock(prompt.remaining)),
-            ));
+            ui.text(id!(pair_from), format_args!("Pairing request from: {}", prompt.label))
+                .text(id!(pair_code), &prompt.code)
+                .text(id!(pair_expires), format_args!("Expires in {}{queued}", clock(prompt.remaining)));
             let left = prompt.remaining as f32 / makepad_device_pair::pin::SAS_TTL_SECS as f32;
-            self.panel
-                .view(cx, ids!(pair_countdown))
-                .set_uniform(cx, id!(left), &[left]);
+            ui.at(id!(pair_countdown)).as_view().set_uniform(ui.cx, id!(left), &[left]);
         }
         let mut matrix = None;
         if let Some(qr) = &view.qr {
@@ -176,115 +160,77 @@ impl App {
                 ),
                 QrState::Expired => ("Code expired", "Tap New Code to try again.", String::new()),
             };
-            labels.push((ids!(pair_qr_title), title.into()));
-            labels.push((ids!(pair_qr_hint), hint.into()));
-            labels.push((ids!(pair_qr_expires), expires));
+            ui.text(id!(pair_qr_title), title).text(id!(pair_qr_hint), hint).text(id!(pair_qr_expires), expires);
         }
-        for (name, (id, label)) in PAIR_NAMES.iter().zip(&shown) {
-            let text = if id.is_empty() {
-                label.clone()
-            } else {
-                format!("{label}   ·   {}", id.get(..6).unwrap_or(id))
-            };
-            labels.push((*name, text));
+        for (i, (row, name, revoke)) in PAIR_ROWS.into_iter().enumerate() {
+            let device = shown.get(i);
+            ui.show(row, device.is_some()).enable(revoke, idle);
+            match device {
+                Some((id, label)) if !id.is_empty() => _ = ui.text(name, format_args!("{label}   ·   {}", id.get(..6).unwrap_or(id))),
+                Some((_, label)) => _ = ui.text(name, label),
+                None => {}
+            }
         }
-        if pages > 1 {
-            labels.push((ids!(pair_more), format!("More devices   {} of {pages}", page + 1)));
+        if let Some(mut qr) = ui.at(id!(pair_qr_view)).borrow_mut::<DsoQrView>() {
+            qr.set_matrix(ui.cx, matrix);
         }
-        for (id, text) in labels {
-            self.panel.widget(cx, id).set_text(cx, &text);
-        }
-        if let Some(mut qr) = self
-            .panel
-            .widget(cx, ids!(pair_qr_view))
-            .borrow_mut::<DsoQrView>()
-        {
-            qr.set_matrix(cx, matrix);
-        }
-        for (id, visible) in [
-            (ids!(network_api_code), manual_shown),
-            (ids!(pair_request), view.prompt.is_some()),
-            (ids!(pair_qr), view.qr.is_some() && view.prompt.is_none()),
-            (ids!(pair_qr_card), matrix.is_some()),
-            (ids!(pair_actions), view.qr.is_none()),
-            (ids!(pair_none), devices.is_empty()),
-            (ids!(pair_more), pages > 1),
-            (ids!(network_api_revoke), !devices.is_empty() || view.damaged),
-        ] {
-            self.panel.widget(cx, id).set_visible(cx, visible);
-        }
-        for (i, row) in PAIR_ROWS.iter().enumerate() {
-            self.panel.widget(cx, row).set_visible(cx, i < shown.len());
-        }
-        self.panel.button(cx, ids!(pair_allow)).set_enabled(cx, armed);
-        for id in PAIR_REVOKES {
-            self.panel.button(cx, id).set_enabled(cx, idle);
-        }
-        self.panel.button(cx, ids!(network_api_revoke)).set_enabled(cx, idle);
-        self.panel.button(cx, ids!(network_api_pair)).set_enabled(cx, !manual_shown);
+        ui.text_or_hide(id!(pair_more), (pages > 1).then(|| format!("More devices   {} of {pages}", page + 1)))
+            .show(id!(network_api_code), manual_shown)
+            .show(id!(pair_request), view.prompt.is_some())
+            .show(id!(pair_qr), view.qr.is_some() && view.prompt.is_none())
+            .show(id!(pair_qr_card), matrix.is_some())
+            .show(id!(pair_actions), view.qr.is_none())
+            .show(id!(pair_none), devices.is_empty())
+            .show(id!(network_api_revoke), !devices.is_empty() || view.damaged)
+            .enable(id!(pair_allow), armed)
+            .enable(id!(network_api_revoke), idle)
+            .enable(id!(network_api_pair), !manual_shown);
     }
     /// The pairing page's buttons. Those that grant or remove access need a tap
     /// on the instrument; those that only refuse do not.
-    pub(super) fn handle_pairing(&self, cx: &mut Cx, actions: &Actions) -> bool {
-        let clicked = |cx: &mut Cx, id: &[LiveId]| self.panel.button(cx, id).clicked(actions);
+    pub(super) fn pairing_click(&self, cx: &mut Cx, id: LiveId) -> bool {
         let hub = lan_api::hub();
-        let request = cx.get_global::<Instrument>().network.draft.pairing.request.clone();
-        if clicked(cx, ids!(pair_deny)) {
-            if let Some((id, _)) = request {
-                hub.deny(&id);
+        let request = inst(cx).network.draft.pairing.request.clone();
+        let row = PAIR_ROWS.iter().position(|(.., revoke)| *revoke == id);
+        match id {
+            id!(pair_deny) => {
+                if let Some((id, _)) = request {
+                    hub.deny(&id);
+                }
             }
-        } else if clicked(cx, ids!(pair_qr_hide)) {
-            hub.hide_qr();
-        } else if clicked(cx, ids!(pair_more)) {
-            cx.get_global::<Instrument>().network.draft.pairing.client_page += 1;
-        } else {
-            let buttons: [&[LiveId]; 5] = [
-                ids!(pair_allow),
-                ids!(pair_qr_show),
-                ids!(pair_qr_new),
-                ids!(network_api_pair),
-                ids!(network_api_revoke),
-            ];
-            let Some(id) = buttons
-            .into_iter()
-            .chain(PAIR_REVOKES)
-            .find(|id| clicked(cx, id)) else {
-                return false;
-            };
-            if !self.accepts_network_tap(cx, id) || !cx.get_global::<Instrument>().network.local {
-                return true;
-            }
-            let pool = cx.task_pool();
-            let p = &mut cx.get_global::<Instrument>().network;
-            p.notice.clear();
-            if id == ids!(pair_allow) {
-                // Answer the request that was on screen, not whichever is oldest now.
-                if let Some((request, at)) = request {
-                    if at.elapsed() >= ARM_DELAY && !hub.approve(&request, api_pair::now_unix()) {
-                        p.notice = "That request has expired".into();
+            id!(pair_qr_hide) => hub.hide_qr(),
+            id!(pair_more) => inst(cx).network.draft.pairing.client_page += 1,
+            _ if row.is_none() && !TAP_BUTTONS.contains(&id) => return false,
+            _ if !self.accepts_network_tap(cx, id) || !inst(cx).network.local => return true,
+            _ => {
+                let pool = cx.task_pool();
+                let p = &mut inst(cx).network;
+                p.notice.clear();
+                match id {
+                    // Answer the request that was on screen, not whichever is oldest now.
+                    id!(pair_allow) => if let Some((request, at)) = request {
+                        if at.elapsed() >= ARM_DELAY && !hub.approve(&request, api_pair::now_unix()) {
+                            p.notice = "That request has expired".into();
+                        }
                     }
-                }
-            } else if id == ids!(pair_qr_show) || id == ids!(pair_qr_new) {
-                if let Err(e) = hub.show_qr(api_pair::now_unix()) {
-                    p.notice = e;
-                }
-            } else if id == ids!(network_api_pair) {
-                if let Err(e) = p.start(&pool, true, || {
-                    api_pair::pair(&api_pair::directory())
-                        .map(|code| Done::Api(Some(code)))
-                        .map_err(|e| e.to_string())
-                }) {
-                    p.notice = e;
-                }
-            } else if id == ids!(network_api_revoke) {
-                p.revoke(&pool, None);
-            } else if let Some(row) = PAIR_REVOKES.iter().position(|r| *r == id) {
-                if let Some(device) = p.draft.pairing.rows.get(row).cloned() {
-                    p.revoke(&pool, Some(device));
+                    id!(pair_qr_show) | id!(pair_qr_new) => if let Err(e) = hub.show_qr(api_pair::now_unix()) {
+                        p.notice = e;
+                    }
+                    id!(network_api_pair) => if let Err(e) = p.start(&pool, true, || {
+                        api_pair::pair(&api_pair::directory())
+                            .map(|code| Done::Api(Some(code)))
+                            .map_err(|e| e.to_string())
+                    }) {
+                        p.notice = e;
+                    }
+                    id!(network_api_revoke) => p.revoke(&pool, None),
+                    _ => if let Some(device) = row.and_then(|row| p.draft.pairing.rows.get(row).cloned()) {
+                        p.revoke(&pool, Some(device));
+                    }
                 }
             }
         }
-        cx.get_global::<Instrument>().dirty = true;
+        edit(cx);
         true
     }
 }
@@ -314,24 +260,16 @@ fn identity(view: &Pairing) -> String {
 fn clock(seconds: u64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
-const PAIR_ROWS: [&[LiveId]; ROWS] = [
-    ids!(pair_row_0),
-    ids!(pair_row_1),
-    ids!(pair_row_2),
-    ids!(pair_row_3),
+/// Each device's row, its name and its Revoke button.
+const PAIR_ROWS: [(LiveId, LiveId, LiveId); ROWS] = [
+    (id!(pair_row_0), id!(pair_name_0), id!(pair_revoke_0)),
+    (id!(pair_row_1), id!(pair_name_1), id!(pair_revoke_1)),
+    (id!(pair_row_2), id!(pair_name_2), id!(pair_revoke_2)),
+    (id!(pair_row_3), id!(pair_name_3), id!(pair_revoke_3)),
 ];
-const PAIR_NAMES: [&[LiveId]; ROWS] = [
-    ids!(pair_name_0),
-    ids!(pair_name_1),
-    ids!(pair_name_2),
-    ids!(pair_name_3),
-];
-const PAIR_REVOKES: [&[LiveId]; ROWS] = [
-    ids!(pair_revoke_0),
-    ids!(pair_revoke_1),
-    ids!(pair_revoke_2),
-    ids!(pair_revoke_3),
-];
+/// The other buttons that need a tap on the instrument.
+const TAP_BUTTONS: [LiveId; 5] =
+    [id!(pair_allow), id!(pair_qr_show), id!(pair_qr_new), id!(network_api_pair), id!(network_api_revoke)];
 
 #[cfg(test)]
 mod tests {

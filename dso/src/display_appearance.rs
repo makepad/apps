@@ -1,4 +1,5 @@
 use super::*;
+use crate::persistence::Persistence;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -12,7 +13,7 @@ pub(crate) enum Theme {
 // saved names and screen-sync packets compatible with earlier releases.
 struct ThemeEntry {
     name: &'static str,
-    button: &'static [LiveId],
+    button: LiveId,
     // Surface, grid, axis, label, readout, CH1 peak, phosphor tail.
     colors: [u32; 7],
     // Four ascending dBV stops above the plot surface. Paper grades toward ink.
@@ -20,34 +21,34 @@ struct ThemeEntry {
 }
 
 const THEMES: [ThemeEntry; 10] = [
-    ThemeEntry { name: "matrix", button: ids!(theme_matrix),
+    ThemeEntry { name: "matrix", button: id!(theme_matrix),
         colors: [0x06120dff, 0x1e3929ff, 0x426d52ff, 0x9bbda6ff, 0xe3f7e8ff, 0xdaf97aff, 0x38e583ff],
         spectrum: [0x125537ff, 0x24a15aff, 0xa1df64ff, 0xf1ffd6ff] },
-    ThemeEntry { name: "unicorn", button: ids!(theme_unicorn),
+    ThemeEntry { name: "unicorn", button: id!(theme_unicorn),
         colors: [0x191127ff, 0x3e2d51ff, 0x745987ff, 0xc4acd9ff, 0xf4e9ffff, 0xffda85ff, 0xe383e8ff],
         spectrum: [0x45356fff, 0xbd56a3ff, 0xffa77bff, 0xfff4b5ff] },
-    ThemeEntry { name: "graphite", button: ids!(theme_graphite),
+    ThemeEntry { name: "graphite", button: id!(theme_graphite),
         colors: [0x141619ff, 0x303438ff, 0x596168ff, 0xb0b8beff, 0xf0f2f4ff, 0xf4f6f8ff, 0x93a5b0ff],
         spectrum: [0x3a4149ff, 0x788792ff, 0xbac8d0ff, 0xf5fafcff] },
-    ThemeEntry { name: "amber", button: ids!(theme_amber),
+    ThemeEntry { name: "amber", button: id!(theme_amber),
         colors: [0x150f05ff, 0x382a15ff, 0x725631ff, 0xcaad7fff, 0xfff1ccff, 0xffc54aff, 0xe47f1eff],
         spectrum: [0x603715ff, 0xb76d16ff, 0xf5b84aff, 0xfff4bcff] },
-    ThemeEntry { name: "glacier", button: ids!(theme_glacier),
+    ThemeEntry { name: "glacier", button: id!(theme_glacier),
         colors: [0x0c1d29ff, 0x243d4cff, 0x436c81ff, 0xabc9d9ff, 0xecf9ffff, 0xb6f8ffff, 0x57abc9ff],
         spectrum: [0x1d527aff, 0x348fb1ff, 0x81cfddff, 0xe9fffdff] },
-    ThemeEntry { name: "cobalt", button: ids!(theme_cobalt),
+    ThemeEntry { name: "cobalt", button: id!(theme_cobalt),
         colors: [0x09132cff, 0x1c3057ff, 0x425a8cff, 0xaabde4ff, 0xebf1ffff, 0xf6d566ff, 0x758fffff],
         spectrum: [0x263c84ff, 0x457bc8ff, 0x67c3edff, 0xe2f5ffff] },
-    ThemeEntry { name: "ember", button: ids!(theme_ember),
+    ThemeEntry { name: "ember", button: id!(theme_ember),
         colors: [0x221210ff, 0x462823ff, 0x815248ff, 0xd2afa2ff, 0xffeee2ff, 0xff9665ff, 0xe45648ff],
         spectrum: [0x692331ff, 0xc74c32ff, 0xf69a48ff, 0xffefadff] },
-    ThemeEntry { name: "lagoon", button: ids!(theme_lagoon),
+    ThemeEntry { name: "lagoon", button: id!(theme_lagoon),
         colors: [0x071d1eff, 0x183d40ff, 0x356f70ff, 0x9fc9c3ff, 0xe3fff6ff, 0x87f7c2ff, 0x27b6b7ff],
         spectrum: [0x124e60ff, 0x138d92ff, 0x67d4acff, 0xdeffbdff] },
-    ThemeEntry { name: "orchid", button: ids!(theme_orchid),
+    ThemeEntry { name: "orchid", button: id!(theme_orchid),
         colors: [0x221321ff, 0x43273fff, 0x795071ff, 0xd0adcaff, 0xffedfdff, 0xf9abd9ff, 0xae6cddff],
         spectrum: [0x553574ff, 0xa05ca8ff, 0xe49cc5ff, 0xffe6e8ff] },
-    ThemeEntry { name: "paper", button: ids!(theme_paper),
+    ThemeEntry { name: "paper", button: id!(theme_paper),
         colors: [0xf3efdfff, 0xd5cebcff, 0xa99e87ff, 0x534d40ff, 0x29251dff, 0x815000ff, 0xb46c40ff],
         spectrum: [0xc9bb9eff, 0x9a7759ff, 0x684a3fff, 0x2f232dff] },
 ];
@@ -128,7 +129,7 @@ impl Instrument {
     }
 }
 
-const NUMBER_BUTTONS: [(&[LiveId], bool); 2] = [(ids!(numbers_on), true), (ids!(numbers_off), false)];
+const NUMBER_BUTTONS: [(LiveId, bool); 2] = [(id!(numbers_on), true), (id!(numbers_off), false)];
 
 pub(super) fn load_numbers() -> bool {
     Theme::file().and_then(|path| std::fs::read_to_string(path.with_file_name("numbers")).ok())
@@ -152,10 +153,10 @@ pub(crate) enum HdmiOutputMode {
     MakepadOsDesktop,
 }
 
-const HDMI_MODE_BUTTONS: [(&[LiveId], HdmiOutputMode); 3] = [
-    (ids!(hdmi_off), HdmiOutputMode::Off),
-    (ids!(hdmi_scope), HdmiOutputMode::Scope1080p),
-    (ids!(hdmi_desktop), HdmiOutputMode::MakepadOsDesktop),
+const HDMI_MODE_BUTTONS: [(LiveId, HdmiOutputMode); 3] = [
+    (id!(hdmi_off), HdmiOutputMode::Off),
+    (id!(hdmi_scope), HdmiOutputMode::Scope1080p),
+    (id!(hdmi_desktop), HdmiOutputMode::MakepadOsDesktop),
 ];
 
 impl HdmiOutputMode {
@@ -252,7 +253,7 @@ fn theme_controls(cx: &mut Cx, widget: &WidgetRef, surface: &[f32; 4], accent: &
 
 impl App {
     pub(super) fn sync_theme(&mut self, cx: &mut Cx) {
-        let theme = cx.get_global::<Instrument>().theme;
+        let theme = inst(cx).theme;
         if self.shown_theme == Some(theme) { return; }
         self.shown_theme = Some(theme);
         Self::apply_theme(cx, &self.panel);
@@ -260,7 +261,7 @@ impl App {
     }
 
     pub(super) fn apply_theme(cx: &mut Cx, root: &WidgetRef) {
-        let theme = cx.get_global::<Instrument>().theme;
+        let theme = inst(cx).theme;
         let p = theme.palette();
         let rgb = |v: Vec4f, w: f32| [v.x, v.y, v.z, w];
         // Glass stays dark enough for white control labels, including on Paper.
@@ -268,17 +269,17 @@ impl App {
         theme_controls(cx, root, &rgb(p.surface, 1.), &rgb(p.tail, f32::from(theme == Theme::Unicorn)), &rgb(glass, 1.));
         let shortcut = root.widget(cx, ids!(themes_open));
         if !shortcut.is_empty() {
-            let mut name = root.widget(cx, theme.entry().button).text();
+            let mut name = root.widget(cx, &[theme.entry().button]).text();
             if name.is_empty() {
                 name = theme.name().to_owned();
                 name[..1].make_ascii_uppercase();
             }
             shortcut.set_text(cx, &format!("Theme   ·   {name}"));
         }
-        if root.widget(cx, theme.entry().button).is_empty() { return; }
+        if root.widget(cx, &[theme.entry().button]).is_empty() { return; }
         for choice in Theme::ALL {
             let swatch = choice.palette();
-            if let Some(mut button) = root.widget(cx, choice.entry().button).borrow_mut::<Button>() {
+            if let Some(mut button) = root.widget(cx, &[choice.entry().button]).borrow_mut::<Button>() {
                 let vars = &mut button.draw_bg.draw_vars;
                 vars.set_dyn_instance(cx, id!(swatch_base), &rgb(swatch.surface, 1.));
                 vars.set_dyn_instance(cx, id!(swatch_tail), &rgb(swatch.tail, 1.));
@@ -402,12 +403,12 @@ pub(super) enum Percent {
 }
 
 impl Percent {
-    fn widget(self) -> &'static [LiveId] {
+    fn widget(self) -> LiveId {
         match self {
-            Self::Grid => ids!(grid_brightness),
-            Self::Trace => ids!(trace_intensity),
-            Self::Cursor => ids!(cursor_brightness),
-            Self::Transparency => ids!(window_transparency),
+            Self::Grid => id!(grid_brightness),
+            Self::Trace => id!(trace_intensity),
+            Self::Cursor => id!(cursor_brightness),
+            Self::Transparency => id!(window_transparency),
         }
     }
 
@@ -443,220 +444,144 @@ impl Page {
             _ => None,
         };
         width_slider.is_some_and(|id| panel.widget(cx, id).area().rect(cx).contains(at))
-            || self.sliders().iter().any(|s| panel.widget(cx, s.widget()).area().rect(cx).contains(at))
+            || self.sliders().iter().any(|s| panel.widget(cx, &[s.widget()]).area().rect(cx).contains(at))
     }
 }
 
 impl App {
     pub(super) fn sync_appearance(&self, cx: &mut Cx) {
-        let mut a = cx.get_global::<Instrument>().appearance;
-        for (page, id) in [(Page::System, ids!(system_setup)), (Page::Plot, ids!(appearance_controls)),
-            (Page::Phosphor, ids!(persistence_controls)), (Page::Screen, ids!(screen_controls)), (Page::Waveform, ids!(wave_controls)),
-            (Page::Acquisition, ids!(acquisition_settings)), (Page::History, ids!(history_settings))] {
-            self.panel.widget(cx, id).set_visible(cx, self.appearance_page == page);
-        }
+        let s = inst(cx);
+        let mut a = s.appearance;
+        let (show_fps, hdmi, numbers, theme) = (s.show_fps, s.hdmi_mode, s.overlays_visible, s.theme);
+        let ui = &mut self.panel.ui(cx);
+        ui.show(id!(system_setup), self.appearance_page == Page::System);
+        for (page, controls, _, _) in PAGES { ui.show(controls, self.appearance_page == page); }
         match self.appearance_page {
-            Page::Phosphor => {
-                for (id, mode) in persistence_ids().into_iter().zip(crate::persistence::Persistence::ALL) {
-                    highlight_button(cx, &self.panel, id, a.persistence == mode);
-                }
-                highlight_button(cx, &self.panel, ids!(persist_freeze), a.hold_history);
-                highlight_button(cx, &self.panel, ids!(persist_last), !a.hold_history);
-            }
-            Page::Plot | Page::Themes => {
-                for (id, mode) in grid_modes() {
-                    highlight_button(cx, &self.panel, id, a.grid == mode);
-                }
-            }
-            Page::Waveform => {
-                highlight_button(cx, &self.panel, ids!(style_vector), !a.sample_dots);
-                highlight_button(cx, &self.panel, ids!(style_dots), a.sample_dots);
-                highlight_button(cx, &self.panel, ids!(grade_on), a.color_grade);
-                highlight_button(cx, &self.panel, ids!(grade_off), !a.color_grade);
-            }
+            Page::Phosphor => _ = ui.choose(&PERSISTENCE, Some(a.persistence))
+                .active(id!(persist_freeze), a.hold_history)
+                .active(id!(persist_last), !a.hold_history),
+            Page::Plot | Page::Themes => _ = ui.choose(&GRIDS, Some(a.grid)),
+            Page::Waveform => _ = ui.active(id!(style_vector), !a.sample_dots)
+                .active(id!(style_dots), a.sample_dots)
+                .active(id!(grade_on), a.color_grade)
+                .active(id!(grade_off), !a.color_grade),
             Page::Screen => {
-                let show_fps = cx.get_global::<Instrument>().show_fps;
-                show_input_switch(cx, &self.panel, ids!(fps_switch), Some(show_fps));
-                highlight_button(cx, &self.panel, ids!(scale_on), a.show_scale);
-                highlight_button(cx, &self.panel, ids!(scale_off), !a.show_scale);
-                let hdmi = cx.get_global::<Instrument>().hdmi_mode;
-                for (id, mode) in HDMI_MODE_BUTTONS {
-                    highlight_button(cx, &self.panel, id, hdmi == mode);
-                }
+                show_input_switch(ui.cx, &self.panel, id!(fps_switch), Some(show_fps));
+                ui.active(id!(scale_on), a.show_scale)
+                    .active(id!(scale_off), !a.show_scale)
+                    .choose(&HDMI_MODE_BUTTONS, Some(hdmi));
             }
-            Page::System => {
-                let visible = cx.get_global::<Instrument>().overlays_visible;
-                for (id, on) in NUMBER_BUTTONS {
-                    highlight_button(cx, &self.panel, id, on == visible);
-                }
-            }
+            Page::System => _ = ui.choose(&NUMBER_BUTTONS, Some(numbers)),
             Page::Acquisition | Page::History => {}
         }
-        highlight_button(cx, &self.panel, ids!(themes_open), self.theme_palette_open);
+        ui.active(id!(themes_open), self.theme_palette_open);
         if self.theme_palette_open {
-            let theme = cx.get_global::<Instrument>().theme;
-            for choice in Theme::ALL {
-                highlight_button(cx, &self.panel, choice.entry().button, theme == choice);
-            }
+            for choice in Theme::ALL { ui.active(choice.entry().button, theme == choice); }
         }
         for setting in self.appearance_page.sliders() {
-            let slider = self.panel.slider(cx, setting.widget());
             let value = f64::from(*setting.field(&mut a));
-            if slider.value() != Some(value) { slider.set_value(cx, value); }
+            if ui.at(setting.widget()).as_slider().value() != Some(value) { ui.value(setting.widget(), value); }
         }
     }
 
     pub(super) fn handle_appearance(&mut self, cx: &mut Cx, actions: &Actions) {
-        let s = cx.get_global::<Instrument>();
+        let s = inst(cx);
         if s.focus || s.confirm_default || s.touch_locked { return; }
-        for id in [ids!(channel_trace_width), ids!(plot_trace_width)] {
-            if let Some(width) = self.panel.slider(cx, id).slided(actions) {
-                cx.get_global::<Instrument>().set_trace_weight(width);
-            }
+        let sliders = self.panel.sliders(cx, actions);
+        for (id, width) in sliders.as_slice() {
+            if matches!(*id, id!(channel_trace_width) | id!(plot_trace_width)) { inst(cx).set_trace_weight(*width); }
         }
-        if self.panel.button(cx, ids!(themes_open)).clicked(actions) {
+        let clicks = self.panel.clicks(cx, actions);
+        if clicks.as_slice().contains(&id!(themes_open)) {
             self.theme_palette_open = !self.theme_palette_open;
             self.panel.view(cx, ids!(theme_controls)).set_scroll_pos(cx, dvec2(0., 0.));
-            cx.get_global::<Instrument>().dirty = true;
+            edit(cx);
             return;
         }
         if self.theme_palette_open {
-            let exits: [&[LiveId]; 5] = [ids!(themes_back), ids!(settings_close), ids!(trigger_tab), ids!(system_tab), ids!(tab_logic)];
-            let leave = exits.into_iter().chain(EDIT_TABS).any(|id| self.panel.button(cx, id).clicked(actions));
-            if leave {
+            if clicks.as_slice().iter().any(|id| EDIT_TABS.contains(id)
+                || matches!(*id, id!(themes_back) | id!(settings_close) | id!(trigger_tab) | id!(system_tab) | id!(tab_logic))) {
                 self.theme_palette_open = false;
-                cx.get_global::<Instrument>().dirty = true;
-            } else {
-                for theme in Theme::ALL {
-                    if self.panel.button(cx, theme.entry().button).clicked(actions) {
-                        if let Err(err) = cx.get_global::<Instrument>().set_theme(theme) {
-                            self.last_error = Some((Instant::now(), format!("Saving theme: {err}")));
-                        }
-                    }
-                }
+                edit(cx);
+                return;
+            }
+            for id in clicks {
+                let Some(theme) = Theme::ALL.into_iter().find(|theme| theme.entry().button == id) else { continue };
+                self.report(inst(cx).set_theme(theme).map_err(|err| format!("Saving theme: {err}")));
             }
             return;
         }
         if !self.settings_system { return; }
-        for (page, open, back) in [
-            (Page::Plot, ids!(appearance_toggle), ids!(appearance_done)),
-            (Page::Acquisition, ids!(acquisition_settings_open), ids!(acquisition_settings_back)),
-            (Page::History, ids!(history_settings_open), ids!(history_settings_back)),
-            (Page::Phosphor, ids!(persistence_open), ids!(persistence_back)),
-            (Page::Waveform, ids!(wave_open), ids!(wave_back)),
-            (Page::Screen, ids!(screen_open), ids!(screen_back)),
-        ] {
-            let Some(parent) = page.parent() else { continue };
-            let next = if self.panel.button(cx, open).clicked(actions) { page }
-                else if self.appearance_page == page && self.panel.button(cx, back).clicked(actions) { parent }
-                else { continue };
+        for &id in clicks.as_slice() {
+            let next = PAGES.into_iter().find_map(|(page, _, open, back)|
+                if id == open { Some(page) } else if id == back && self.appearance_page == page { page.parent() } else { None });
+            let Some(next) = next else { continue };
             self.appearance_page = next;
             self.panel.view(cx, ids!(system_panel)).set_scroll_pos(cx, dvec2(0.0, 0.0));
-            cx.get_global::<Instrument>().dirty = true;
+            edit(cx);
             return;
         }
-        match self.appearance_page {
-            Page::Plot | Page::Themes => {
-                for (id, mode) in grid_modes() {
-                    if self.panel.button(cx, id).clicked(actions) {
-                        let s = cx.get_global::<Instrument>();
-                        s.appearance.grid = mode;
-                        s.dirty = true;
-                    }
-                }
-            }
-            Page::Waveform => {
-                for (id, dots) in [(ids!(style_vector), false), (ids!(style_dots), true)] {
-                    if self.panel.button(cx, id).clicked(actions) {
-                        let s = cx.get_global::<Instrument>();
-                        s.appearance.set_sample_dots(dots);
-                        s.dirty = true;
-                    }
-                }
-                for (id, on) in [(ids!(grade_on), true), (ids!(grade_off), false)] {
-                    if self.panel.button(cx, id).clicked(actions) {
-                        let s = cx.get_global::<Instrument>();
-                        s.appearance.set_color_grade(on);
-                        s.dirty = true;
-                    }
-                }
-                if self.panel.button(cx, ids!(grade_clear)).clicked(actions) {
-                    let s = cx.get_global::<Instrument>();
-                    s.appearance.clear_phosphor();
-                    s.dirty = true;
-                }
-            }
-            Page::Screen => {
-                if let Some(show) = self.panel.check_box(cx, ids!(fps_switch)).changed(actions) {
-                    if let Err(err) = cx.get_global::<Instrument>().set_show_fps(show) {
-                        self.last_error = Some((Instant::now(), format!("Saving frame rate setting: {err}")));
-                    }
-                }
-                for (id, show) in [(ids!(scale_on), true), (ids!(scale_off), false)] {
-                    if self.panel.button(cx, id).clicked(actions) {
-                        let s = cx.get_global::<Instrument>();
-                        s.appearance.show_scale = show;
-                        s.dirty = true;
-                    }
-                }
-                for (id, mode) in HDMI_MODE_BUTTONS {
-                    if self.panel.button(cx, id).clicked(actions) {
-                        if let Err(err) = cx.get_global::<Instrument>().set_hdmi_mode(mode) {
-                            self.last_error = Some((Instant::now(), format!("Saving HDMI output: {err}")));
-                        }
-                    }
-                }
-            }
-            Page::Phosphor => {
-                for (id, mode) in persistence_ids().into_iter().zip(crate::persistence::Persistence::ALL) {
-                    if self.panel.button(cx, id).clicked(actions) {
-                        let s = cx.get_global::<Instrument>();
-                        s.appearance.set_persistence(mode);
-                        s.dirty = true;
-                    }
-                }
-                for (id, hold) in [(ids!(persist_freeze), true), (ids!(persist_last), false)] {
-                    if self.panel.button(cx, id).clicked(actions) {
-                        let s = cx.get_global::<Instrument>();
-                        s.appearance.hold_history = hold;
-                        s.dirty = true;
-                    }
-                }
-                if self.panel.button(cx, ids!(persist_clear)).clicked(actions) {
-                    let s = cx.get_global::<Instrument>();
-                    s.appearance.clear_phosphor();
-                    s.dirty = true;
-                }
-            }
-            Page::System => {
-                for (id, on) in NUMBER_BUTTONS {
-                    if self.panel.button(cx, id).clicked(actions) {
-                        if let Err(err) = cx.get_global::<Instrument>().set_overlays_visible(on) {
-                            self.last_error = Some((crate::host::Instant::now(), format!("Saving numbers setting: {err}")));
-                        }
-                    }
-                }
-            }
-            Page::Acquisition | Page::History => {}
-        }
-        for setting in self.appearance_page.sliders() {
-            if let Some(v) = self.panel.slider(cx, setting.widget()).slided(actions) {
-                let s = cx.get_global::<Instrument>();
-                *setting.field(&mut s.appearance) = v.round().clamp(f64::from(setting.minimum()), 100.) as u8;
-                s.dirty = true;
+        for id in clicks { self.appearance_click(cx, id); }
+        if self.appearance_page == Page::Screen {
+            if let Some(show) = self.panel.check_box(cx, ids!(fps_switch)).changed(actions) {
+                self.report(inst(cx).set_show_fps(show).map_err(|err| format!("Saving frame rate setting: {err}")));
             }
         }
+        for (id, v) in sliders {
+            let Some(setting) = self.appearance_page.sliders().iter().find(|setting| setting.widget() == id) else { continue };
+            *setting.field(&mut edit(cx).appearance) = v.round().clamp(f64::from(setting.minimum()), 100.) as u8;
+        }
+    }
+
+    fn appearance_click(&mut self, cx: &mut Cx, id: LiveId) {
+        let s = inst(cx);
+        let a = &mut s.appearance;
+        match (self.appearance_page, id) {
+            (Page::Waveform, id!(style_vector) | id!(style_dots)) => a.set_sample_dots(id == id!(style_dots)),
+            (Page::Waveform, id!(grade_on) | id!(grade_off)) => a.set_color_grade(id == id!(grade_on)),
+            (Page::Waveform, id!(grade_clear)) | (Page::Phosphor, id!(persist_clear)) => a.clear_phosphor(),
+            (Page::Phosphor, id!(persist_freeze) | id!(persist_last)) => a.hold_history = id == id!(persist_freeze),
+            (Page::Screen, id!(scale_on) | id!(scale_off)) => a.show_scale = id == id!(scale_on),
+            (Page::Phosphor, _) => {
+                let Some(mode) = choice_of(&PERSISTENCE, id) else { return };
+                a.set_persistence(mode);
+            }
+            (Page::Plot | Page::Themes, _) => {
+                let Some(grid) = choice_of(&GRIDS, id) else { return };
+                a.grid = grid;
+            }
+            (Page::Screen, _) => {
+                let Some(mode) = choice_of(&HDMI_MODE_BUTTONS, id) else { return };
+                return self.report(s.set_hdmi_mode(mode).map_err(|err| format!("Saving HDMI output: {err}")));
+            }
+            (Page::System, _) => {
+                let Some(on) = choice_of(&NUMBER_BUTTONS, id) else { return };
+                return self.report(s.set_overlays_visible(on).map_err(|err| format!("Saving numbers setting: {err}")));
+            }
+            _ => return,
+        }
+        s.dirty = true;
     }
 }
 
-fn grid_modes() -> [(&'static [LiveId], Grid); 3] {
-    [(ids!(graticule_full), Grid::Full), (ids!(graticule_half), Grid::Half), (ids!(graticule_none), Grid::None)]
-}
+/// Each page under System: its controls, and the buttons that open and leave it.
+const PAGES: [(Page, LiveId, LiveId, LiveId); 6] = [
+    (Page::Plot, id!(appearance_controls), id!(appearance_toggle), id!(appearance_done)),
+    (Page::Acquisition, id!(acquisition_settings), id!(acquisition_settings_open), id!(acquisition_settings_back)),
+    (Page::History, id!(history_settings), id!(history_settings_open), id!(history_settings_back)),
+    (Page::Phosphor, id!(persistence_controls), id!(persistence_open), id!(persistence_back)),
+    (Page::Waveform, id!(wave_controls), id!(wave_open), id!(wave_back)),
+    (Page::Screen, id!(screen_controls), id!(screen_open), id!(screen_back)),
+];
 
-fn persistence_ids()->[&'static [LiveId];10] {
-    [ids!(persist_auto),ids!(persist_min),ids!(persist_100),ids!(persist_200),ids!(persist_500),
-     ids!(persist_1s),ids!(persist_2s),ids!(persist_5s),ids!(persist_10s),ids!(persist_infinite)]
-}
+const GRIDS: [(LiveId, Grid); 3] = [(id!(graticule_full), Grid::Full), (id!(graticule_half), Grid::Half), (id!(graticule_none), Grid::None)];
+
+const PERSISTENCE: [(LiveId, Persistence); 10] = [
+    (id!(persist_auto), Persistence::Auto), (id!(persist_min), Persistence::Minimum),
+    (id!(persist_100), Persistence::Ms100), (id!(persist_200), Persistence::Ms200), (id!(persist_500), Persistence::Ms500),
+    (id!(persist_1s), Persistence::S1), (id!(persist_2s), Persistence::S2), (id!(persist_5s), Persistence::S5),
+    (id!(persist_10s), Persistence::S10), (id!(persist_infinite), Persistence::Infinite),
+];
 
 #[cfg(test)]
 mod theme_tests {

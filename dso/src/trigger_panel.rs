@@ -1,404 +1,189 @@
 use crate::{
     trigger_family::{Condition, Family, Setting, Settings},
+    trigger_path::Coupling,
+    trigger_qualifier::{self as q, Change, Values},
     *,
 };
 
-const FAMILIES: [(&[LiveId], Family); 12] = [
-    (ids!(family_edge), Family::Edge),
-    (ids!(family_pulse), Family::Pulse),
-    (ids!(family_runt), Family::Runt),
-    (ids!(family_timeout), Family::Timeout),
-    (ids!(family_slope), Family::Slope),
-    (ids!(family_window), Family::Window),
-    (ids!(family_video), Family::Video),
-    (ids!(family_nth), Family::NthEdge),
-    (ids!(family_pattern), Family::Pattern),
-    (ids!(family_duration), Family::Duration),
-    (ids!(family_delay), Family::Delay),
-    (ids!(family_setup_hold), Family::SetupHold),
+const FAMILIES: [(LiveId, Family); 12] = [
+    (id!(family_edge), Family::Edge),
+    (id!(family_pulse), Family::Pulse),
+    (id!(family_runt), Family::Runt),
+    (id!(family_timeout), Family::Timeout),
+    (id!(family_slope), Family::Slope),
+    (id!(family_window), Family::Window),
+    (id!(family_video), Family::Video),
+    (id!(family_nth), Family::NthEdge),
+    (id!(family_pattern), Family::Pattern),
+    (id!(family_duration), Family::Duration),
+    (id!(family_delay), Family::Delay),
+    (id!(family_setup_hold), Family::SetupHold),
+];
+const COUPLINGS: [(LiveId, Coupling); 4] = [
+    (id!(path_dc), Coupling::Dc),
+    (id!(path_ac), Coupling::Ac),
+    (id!(path_lfr), Coupling::LowReject),
+    (id!(path_hfr), Coupling::HighReject),
 ];
 
-const COUPLING_KEYS: [&[LiveId]; 4] =
-    [ids!(path_dc), ids!(path_ac), ids!(path_lfr), ids!(path_hfr)];
 impl App {
-    pub(super) fn show_trigger_family(&self, cx: &mut Cx, settings: Settings) {
-        let instrument = cx.get_global::<Instrument>();
-        let path = instrument
-            .snapshot
-            .as_ref()
-            .map_or_else(Default::default, |s| s.setup.trigger_path);
-        let open = instrument.trigger_path_open;
-        let qual = path.qualifier;
-        let paged = !self.panel.widget(cx, ids!(trigger_links)).is_empty();
-        let page = self.trigger_page;
+    pub(super) fn show_trigger_family(&self, cx: &mut Cx, s: Settings) {
+        let i = inst(cx);
+        let path = i.snapshot.as_ref().map_or_else(Default::default, |s| s.setup.trigger_path);
+        let (open, page, family, qual) = (i.trigger_path_open, self.trigger_page, s.family, path.qualifier);
+        let is = |f: Family| family == Some(f);
         let root = !open && page == TriggerPage::Main;
-        let title = if open { "Signal path" } else { match page {
-            TriggerPage::Main => "Trigger", TriggerPage::Families => "Trigger family", TriggerPage::Conditions => "Trigger conditions",
-        }};
-        self.panel.widget(cx, ids!(trigger_page_title)).set_text(cx, title);
-        self.panel.widget(cx, ids!(trigger_page_back)).set_visible(cx, !root);
-        self.panel.widget(cx, ids!(trigger_links)).set_visible(cx, root);
-        self.panel.widget(cx, ids!(qualifiers_open)).set_visible(cx, settings.family.is_some_and(|f| f != Family::Edge));
-        self.panel.widget(cx, ids!(trigger_sweep_page)).set_visible(cx, root);
-        self.panel.widget(cx, ids!(trigger_conditions)).set_visible(cx, !open && page == TriggerPage::Conditions);
-        self.panel.widget(cx, ids!(path_open)).set_text(cx, if paged { "Signal path" } else if open { "‹  Trigger controls" } else { "Signal path   ›" });
-        self.panel
-            .widget(cx, ids!(family_main))
-            .set_visible(cx, !open);
-        self.panel
-            .widget(cx, ids!(path_controls))
-            .set_visible(cx, open);
-        let family = settings.family;
         self.show_multi_trigger(cx, family, qual);
-        if open {
-            let edge = family == Some(Family::Edge);
-            self.panel
-                .widget(cx, ids!(path_couplings))
-                .set_visible(cx, edge);
-            for (k, c) in COUPLING_KEYS
-                .into_iter()
-                .zip(crate::trigger_path::Coupling::ALL)
-            {
-                highlight_button(cx, &self.panel, k, path.coupling == Some(c));
-            }
-            self.panel.widget(cx, ids!(path_noise)).set_text(
-                cx,
-                match path.noise {
-                    Some(true) => "Noise rejection    On",
-                    Some(false) => "Noise rejection    Off",
-                    None => "Noise rejection    —",
-                },
-            );
-            self.panel.widget(cx, ids!(path_holdoff)).set_text(
-                cx,
-                &path.holdoff.map_or_else(
-                    || "—".into(),
-                    |t| if t == 0. { "Off".into() } else { seconds(t, 4) },
-                ),
-            );
-            let note = if path == Default::default() {
-                "Waiting for instrument path readback".into()
-            } else if !edge {
-                "Trigger coupling is available in Edge mode".into()
-            } else {
-                format!(
-                    "Edge coupling   {}",
-                    path.coupling.map_or("—", |c| c.label())
-                )
-            };
-            self.panel.widget(cx, ids!(path_status)).set_text(cx, &note);
-        }
-        self.panel.widget(cx, ids!(family_open)).set_text(
-            cx,
-            &format!("Family   {}{}", family.map_or("—", Family::name), if paged { "" } else { "   ›" }),
-        );
-        self.panel
-            .widget(cx, ids!(family_grid))
-            .set_visible(cx, page == TriggerPage::Families);
-        if self.trigger_page == TriggerPage::Families {
-            for (id, mode) in FAMILIES {
-                highlight_button(cx, &self.panel, id, family == Some(mode));
-            }
-        }
-        use crate::trigger_qualifier::{sync_label, Values};
-        self.panel
-            .widget(cx, ids!(window_choices))
-            .set_visible(cx, family == Some(Family::Window));
-        self.panel
-            .widget(cx, ids!(nth_qualifier))
-            .set_visible(cx, family == Some(Family::NthEdge));
-        self.panel
-            .widget(cx, ids!(video_qualifier))
-            .set_visible(cx, family == Some(Family::Video));
-        let mode = if let Values::Window(v) = qual {
-            v
-        } else {
-            "—"
+
+        let ui = &mut self.panel.ui(cx);
+        let paged = !ui.at(id!(trigger_links)).is_empty();
+        let title = match page {
+            _ if open => "Signal path",
+            TriggerPage::Main => "Trigger",
+            TriggerPage::Families => "Trigger family",
+            TriggerPage::Conditions => "Trigger conditions",
         };
-        self.panel
-            .widget(cx, ids!(window_qualifier))
-            .set_text(cx, &format!("Window   {mode}"));
-        if family == Some(Family::NthEdge) {
-            let (n, t) = if let Values::Nth(n, t) = qual {
-                (n.to_string(), seconds(t, 4))
+        ui.text(id!(trigger_page_title), title)
+            .show(id!(trigger_page_back), !root)
+            .show(id!(trigger_links), root)
+            .show(id!(trigger_sweep_page), root)
+            .show(id!(qualifiers_open), family.is_some_and(|f| f != Family::Edge))
+            .show(id!(trigger_conditions), !open && page == TriggerPage::Conditions)
+            .show(id!(family_main), !open)
+            .show(id!(path_controls), open)
+            .text(id!(path_open), if paged { "Signal path" } else if open { "‹  Trigger controls" } else { "Signal path   ›" });
+        if open {
+            let edge = is(Family::Edge);
+            let noise = path.noise.map(|on| if on { "On" } else { "Off" });
+            let holdoff = path.holdoff.map(|t| if t == 0. { "Off".into() } else { seconds(t, 4) });
+            ui.show(id!(path_couplings), edge)
+                .choose(&COUPLINGS, path.coupling)
+                .text(id!(path_noise), format_args!("Noise rejection    {}", OrDash(noise)))
+                .text(id!(path_holdoff), OrDash(holdoff));
+            if path == Default::default() {
+                ui.text(id!(path_status), "Waiting for instrument path readback");
+            } else if !edge {
+                ui.text(id!(path_status), "Trigger coupling is available in Edge mode");
             } else {
-                ("—".into(), "—".into())
-            };
-            self.panel.widget(cx, ids!(nth_count)).set_text(cx, &n);
-            self.panel.widget(cx, ids!(nth_idle)).set_text(cx, &t);
+                ui.text(id!(path_status), format_args!("Edge coupling   {}", OrDash(path.coupling.map(Coupling::label))));
+            }
         }
-        if family == Some(Family::Video) {
-            let (standard, sync, line) = if let Values::Video(a, b, n) = qual {
-                (a.to_uppercase(), sync_label(b), n.to_string())
-            } else {
-                ("—".into(), "—", "—".into())
-            };
-            self.panel
-                .widget(cx, ids!(video_standard))
-                .set_text(cx, &format!("Standard   {standard}"));
-            self.panel.widget(cx, ids!(video_sync)).set_text(cx, sync);
-            self.panel
-                .widget(cx, ids!(video_line_row))
-                .set_visible(cx, sync == "Selected line");
-            self.panel.widget(cx, ids!(video_line)).set_text(cx, &line);
+        let more = if paged { "" } else { "   ›" };
+        ui.text(id!(family_open), format_args!("Family   {}{more}", OrDash(family.map(Family::name))))
+            .show(id!(family_grid), page == TriggerPage::Families)
+            .choose(&FAMILIES, family);
+
+        let mode = if let Values::Window(v) = qual { v } else { "—" };
+        ui.show(id!(window_choices), is(Family::Window))
+            .text(id!(window_qualifier), format_args!("Window   {mode}"))
+            .show(id!(nth_qualifier), is(Family::NthEdge))
+            .show(id!(video_qualifier), is(Family::Video));
+        if is(Family::NthEdge) {
+            let nth = if let Values::Nth(n, t) = qual { Some((n, t)) } else { None };
+            ui.text(id!(nth_count), OrDash(nth.map(|v| v.0))).text(id!(nth_idle), OrDash(nth.map(|v| seconds(v.1, 4))));
         }
-        let rails = family == Some(Family::Window) && self.window_rails_open;
-        self.panel.widget(cx, ids!(window_rails)).set_text(
-            cx,
-            if rails {
-                "‹  Window controls"
-            } else {
-                "Voltage thresholds   ›"
-            },
-        );
-        let condition = !(family == Some(Family::Delay) && self.trigger_secondary_open)
+        if is(Family::Video) {
+            let video = if let Values::Video(a, b, n) = qual { Some((a, b, n)) } else { None };
+            ui.text(id!(video_standard), format_args!("Standard   {}", OrDash(video.map(|v| v.0.to_uppercase()))))
+                .text(id!(video_sync), OrDash(video.map(|v| q::sync_label(v.1))))
+                .show(id!(video_line_row), video.is_some_and(|v| v.1 == "Line"))
+                .text(id!(video_line), OrDash(video.map(|v| v.2)));
+        }
+
+        let rails = is(Family::Window) && self.window_rails_open;
+        let condition = !(is(Family::Delay) && self.trigger_secondary_open)
             && !rails
-            && (family.is_some_and(Family::has_condition)
-                || family == Some(Family::Window) && mode == "Inside");
-        let timed = condition && settings.condition.is_some_and(|c| c != Condition::Off)
-            || family == Some(Family::Timeout);
-        self.panel
-            .widget(cx, ids!(family_condition_row))
-            .set_visible(cx, condition);
-        self.panel
-            .widget(cx, ids!(family_polarity))
-            .set_visible(cx, matches!(family, Some(Family::Pulse | Family::Runt)));
-        self.panel
-            .widget(cx, ids!(family_time_row))
-            .set_visible(cx, timed);
-        self.panel.widget(cx, ids!(family_upper_row)).set_visible(
-            cx,
-            timed
-                && family != Some(Family::Timeout)
-                && matches!(
-                    settings.condition,
-                    Some(Condition::Inside | Condition::Outside)
-                ),
-        );
-        self.panel.widget(cx, ids!(family_thresholds)).set_visible(
-            cx,
-            matches!(family, Some(Family::Runt | Family::Slope)) || rails,
-        );
-        for (id, text) in [
-            (
-                ids!(family_condition),
-                settings.condition.map_or("—", Condition::label).to_owned(),
-            ),
-            (
-                ids!(family_polarity),
-                settings
-                    .positive
-                    .map_or("—", |p| {
-                        if p {
-                            "Positive pulse"
-                        } else {
-                            "Negative pulse"
-                        }
-                    })
-                    .to_owned(),
-            ),
-            (
-                ids!(family_time),
-                settings.time.map_or_else(|| "—".into(), |n| seconds(n, 4)),
-            ),
-            (
-                ids!(family_upper),
-                settings
-                    .upper_time
-                    .map_or_else(|| "—".into(), |n| seconds(n, 4)),
-            ),
-            (
-                ids!(family_low),
-                settings.low.map_or_else(|| "—".into(), |n| volts(n, 4)),
-            ),
-            (
-                ids!(family_high),
-                settings.high.map_or_else(|| "—".into(), |n| volts(n, 4)),
-            ),
-        ] {
-            self.panel.widget(cx, id).set_text(cx, &text);
+            && (family.is_some_and(Family::has_condition) || is(Family::Window) && mode == "Inside");
+        let timed = condition && s.condition.is_some_and(|c| c != Condition::Off) || is(Family::Timeout);
+        let range = matches!(s.condition, Some(Condition::Inside | Condition::Outside));
+        ui.text(id!(window_rails), if rails { "‹  Window controls" } else { "Voltage thresholds   ›" })
+            .show(id!(family_condition_row), condition)
+            .show(id!(family_polarity), is(Family::Pulse) || is(Family::Runt))
+            .show(id!(family_time_row), timed)
+            .show(id!(family_upper_row), timed && !is(Family::Timeout) && range)
+            .show(id!(family_thresholds), is(Family::Runt) || is(Family::Slope) || rails)
+            .text(id!(family_condition), OrDash(s.condition.map(Condition::label)))
+            .text(id!(family_polarity), OrDash(s.positive.map(|p| if p { "Positive pulse" } else { "Negative pulse" })))
+            .text(id!(family_time), OrDash(s.time.map(|n| seconds(n, 4))))
+            .text(id!(family_upper), OrDash(s.upper_time.map(|n| seconds(n, 4))))
+            .text(id!(family_low), OrDash(s.low.map(|n| volts(n, 4))))
+            .text(id!(family_high), OrDash(s.high.map(|n| volts(n, 4))));
+    }
+
+    pub(super) fn handle_trigger_family(&mut self, cx: &mut Cx, actions: &Actions) {
+        if !inst(cx).trigger_menu {
+            return;
+        }
+        for id in self.panel.clicks(cx, actions) {
+            if let Some(setting) = self.trigger_click(cx, id) {
+                let sent = inst(cx).set(Control::TriggerSetting(setting));
+                self.report(sent);
+            }
         }
     }
-    pub(super) fn handle_trigger_family(&mut self, cx: &mut Cx, actions: &Actions) {
-        if !cx.get_global::<Instrument>().trigger_menu {
-            return;
+
+    /// Turns the page for this button, or gives the setting it asks for.
+    fn trigger_click(&mut self, cx: &mut Cx, id: LiveId) -> Option<Setting> {
+        match id {
+            id!(trigger_page_back) => self.open_trigger_page(cx, TriggerPage::Main),
+            id!(qualifiers_open) => self.open_trigger_page(cx, TriggerPage::Conditions),
+            id!(family_open) if self.trigger_page == TriggerPage::Families => self.open_trigger_page(cx, TriggerPage::Main),
+            id!(family_open) => self.open_trigger_page(cx, TriggerPage::Families),
+            id!(path_open) => {
+                let open = !inst(cx).trigger_path_open;
+                self.open_trigger_page(cx, TriggerPage::Main);
+                inst(cx).trigger_path_open = open;
+            }
+            id!(window_rails) => {
+                self.window_rails_open = !self.window_rails_open;
+                edit(cx);
+            }
+            _ => {}
         }
-        let panel = self.panel.clone();
-        let clicked = |cx: &mut Cx, id: &[LiveId]| panel.button(cx, id).clicked(actions);
-        if clicked(cx, ids!(trigger_page_back)) {
-            self.open_trigger_page(cx, TriggerPage::Main);
-        } else if clicked(cx, ids!(qualifiers_open)) {
-            self.open_trigger_page(cx, TriggerPage::Conditions);
-        } else if clicked(cx, ids!(path_open)) {
-            let show_path = !cx.get_global::<Instrument>().trigger_path_open;
-            self.open_trigger_page(cx, TriggerPage::Main);
-            cx.get_global::<Instrument>().trigger_path_open = show_path;
+        let path_open = inst(cx).trigger_path_open;
+        let snapshot = inst(cx).snapshot.clone()?;
+        let (s, p) = (snapshot.setup.trigger_family, snapshot.setup.trigger_path);
+        if let Some(f) = choice_of(&FAMILIES, id).filter(|_| self.trigger_page == TriggerPage::Families) {
+            let details = f != Family::Edge && !self.panel.widget(cx, ids!(trigger_conditions)).is_empty();
+            self.open_trigger_page(cx, if details { TriggerPage::Conditions } else { TriggerPage::Main });
+            return (s.family? != f).then_some(Setting::Family(f));
         }
-        if clicked(cx, ids!(window_rails)) {
-            self.window_rails_open = !self.window_rails_open;
-            cx.get_global::<Instrument>().dirty = true;
+        if let Some(c) = choice_of(&COUPLINGS, id) {
+            return (path_open && s.family? == Family::Edge && p.coupling? != c).then_some(Setting::Coupling(c));
         }
-        if clicked(cx, ids!(family_open)) {
-            let next = if self.trigger_page == TriggerPage::Families { TriggerPage::Main } else { TriggerPage::Families };
-            self.open_trigger_page(cx, next);
-        }
-        let Some(snapshot) = cx.get_global::<Instrument>().snapshot.clone() else {
-            return;
-        };
-        let s = snapshot.setup.trigger_family;
-        let mut setting = self
-            .change_multi_trigger(cx, actions, s.family, &snapshot)
-            .map(Setting::Qualifier);
-        if cx.get_global::<Instrument>().trigger_path_open {
-            let p = snapshot.setup.trigger_path;
-            if s.family == Some(Family::Edge) && p.coupling.is_some() {
-                for (key, kind) in COUPLING_KEYS
-                    .into_iter()
-                    .zip(crate::trigger_path::Coupling::ALL)
-                {
-                    if clicked(cx, key) && p.coupling != Some(kind) {
-                        setting = Some(Setting::Coupling(kind));
-                    }
-                }
-            }
-            if clicked(cx, ids!(path_noise)) {
-                setting = p.noise.map(|n| Setting::Noise(!n));
-            }
-            if let Some(t) = p.holdoff {
-                if clicked(cx, ids!(path_off)) {
-                    setting = Some(Setting::Holdoff(0.));
-                }
-                if clicked(cx, ids!(path_more)) {
-                    setting = Some(Setting::Holdoff(if t < 1e-7 {
-                        1e-7
-                    } else {
-                        step_125(t, true).min(10.)
-                    }));
-                }
-                if clicked(cx, ids!(path_less)) {
-                    setting = Some(Setting::Holdoff(if t <= 1e-7 {
-                        0.
-                    } else {
-                        step_125(t, false)
-                    }));
-                }
-            }
-        }
-        use crate::trigger_qualifier::{self as q, Change, Values};
-        let target = match (s.family, snapshot.setup.trigger_path.qualifier) {
-            (Some(Family::Window), Values::Window(mode)) if clicked(cx, ids!(window_qualifier)) => {
-                Some(Change::Window(q::next(&q::WINDOWS, mode)))
-            }
-            (Some(Family::NthEdge), Values::Nth(n, _)) if clicked(cx, ids!(nth_more)) => {
-                Some(Change::Nth(n.saturating_add(1)))
-            }
-            (Some(Family::NthEdge), Values::Nth(n, _)) if clicked(cx, ids!(nth_less)) => {
-                Some(Change::Nth(n.saturating_sub(1).max(1)))
-            }
-            (Some(Family::NthEdge), Values::Nth(_, t)) if clicked(cx, ids!(nth_idle_less)) => {
-                Some(Change::Idle(step_125(t.max(1e-12), false)))
-            }
-            (Some(Family::NthEdge), Values::Nth(_, t)) if clicked(cx, ids!(nth_idle_more)) => {
-                Some(Change::Idle(step_125(t.max(1e-12), true)))
-            }
-            (Some(Family::Video), Values::Video(s, _, _)) if clicked(cx, ids!(video_standard)) => {
-                Some(Change::Standard(q::next(&q::STANDARDS, s)))
-            }
-            (Some(Family::Video), Values::Video(_, s, _)) if clicked(cx, ids!(video_sync)) => {
-                Some(Change::Sync(q::next(&q::SYNCS, s)))
-            }
-            (Some(Family::Video), Values::Video(s, "Line", n)) if clicked(cx, ids!(video_more)) => {
-                Some(Change::Line(n.saturating_add(1).min(if s == "Pal" {
-                    302
-                } else {
-                    252
-                })))
-            }
-            (Some(Family::Video), Values::Video(_, "Line", n)) if clicked(cx, ids!(video_less)) => {
-                Some(Change::Line(n.saturating_sub(1).max(1)))
-            }
-            _ => None,
-        };
-        if let Some(v) = target {
-            setting = Some(Setting::Qualifier(v));
-        }
-        if self.trigger_page == TriggerPage::Families {
-            for (id, f) in FAMILIES {
-                if clicked(cx, id) {
-                    let details = !panel.widget(cx, ids!(trigger_conditions)).is_empty() && f != Family::Edge;
-                    self.open_trigger_page(cx, if details { TriggerPage::Conditions } else { TriggerPage::Main });
-                    cx.get_global::<Instrument>().dirty = true;
-                    if s.family.is_some() && s.family != Some(f) {
-                        setting = Some(Setting::Family(f));
-                    }
-                }
-            }
-        }
-        if clicked(cx, ids!(family_condition)) {
-            if let (Some(f), Some(c)) = (s.family, s.condition) {
-                let all = &Condition::ALL[usize::from(f != Family::Runt)..];
-                setting = Some(Setting::Condition(
-                    all[all
-                        .iter()
-                        .position(|&v| v == c)
-                        .map_or(0, |i| (i + 1) % all.len())],
-                ));
-            }
-        }
-        if clicked(cx, ids!(family_polarity)) {
-            setting = s.positive.map(|p| Setting::Positive(!p));
-        }
-        for (minus, plus, value, cmd) in [
-            (
-                ids!(family_time_less),
-                ids!(family_time_more),
-                s.time,
-                Setting::Time as fn(f64) -> Setting,
-            ),
-            (
-                ids!(family_upper_less),
-                ids!(family_upper_more),
-                s.upper_time,
-                Setting::UpperTime,
-            ),
-        ] {
-            let up = clicked(cx, plus);
-            if up || clicked(cx, minus) {
-                setting = value.map(|v| cmd(step_125(v.max(1e-12), up)));
-            }
-        }
-        let step = snapshot.trigger.and_then(|t| match t.source {
+        // A tenth of the source channel's scale.
+        let rail = || match snapshot.trigger?.source {
             TriggerSource::Channel(ch) => snapshot.setup.vertical[ch.index()].map(|a| a.0 / 10.),
             _ => None,
-        });
-        if let Some(step) = step {
-            for (minus, plus, value, cmd) in [
-                (
-                    ids!(family_high_less),
-                    ids!(family_high_more),
-                    s.high,
-                    Setting::High as fn(f64) -> Setting,
-                ),
-                (
-                    ids!(family_low_less),
-                    ids!(family_low_more),
-                    s.low,
-                    Setting::Low,
-                ),
-            ] {
-                let up = clicked(cx, plus);
-                if up || clicked(cx, minus) {
-                    setting = value.map(|v| cmd(if up { v + step } else { v - step }));
-                }
-            }
-        }
-        if let Some(setting) = setting {
-            if let Err(e) = cx
-                .get_global::<Instrument>()
-                .set(Control::TriggerSetting(setting))
-            {
-                self.last_error = Some((Instant::now(), e));
-            }
-        }
+        };
+        let time = |t: Option<f64>, up| Some(step_125(t?.max(1e-12), up));
+        Some(match id {
+            id!(path_noise) if path_open => Setting::Noise(!p.noise?),
+            id!(path_off) if path_open => Setting::Holdoff(p.holdoff.map(|_| 0.)?),
+            id!(path_more) if path_open => Setting::Holdoff(if p.holdoff? < 1e-7 { 1e-7 } else { step_125(p.holdoff?, true).min(10.) }),
+            id!(path_less) if path_open => Setting::Holdoff(if p.holdoff? <= 1e-7 { 0. } else { step_125(p.holdoff?, false) }),
+            id!(family_condition) => Setting::Condition(cycle(&Condition::ALL[usize::from(s.family? != Family::Runt)..], s.condition?)),
+            id!(family_polarity) => Setting::Positive(!s.positive?),
+            id!(family_time_less) => Setting::Time(time(s.time, false)?),
+            id!(family_time_more) => Setting::Time(time(s.time, true)?),
+            id!(family_upper_less) => Setting::UpperTime(time(s.upper_time, false)?),
+            id!(family_upper_more) => Setting::UpperTime(time(s.upper_time, true)?),
+            id!(family_high_less) => Setting::High(s.high? - rail()?),
+            id!(family_high_more) => Setting::High(s.high? + rail()?),
+            id!(family_low_less) => Setting::Low(s.low? - rail()?),
+            id!(family_low_more) => Setting::Low(s.low? + rail()?),
+            _ => Setting::Qualifier(match (s.family?, p.qualifier, id) {
+                (Family::Window, Values::Window(m), id!(window_qualifier)) => Change::Window(q::next(&q::WINDOWS, m)),
+                (Family::NthEdge, Values::Nth(n, _), id!(nth_more)) => Change::Nth(n.saturating_add(1)),
+                (Family::NthEdge, Values::Nth(n, _), id!(nth_less)) => Change::Nth(n.saturating_sub(1).max(1)),
+                (Family::NthEdge, Values::Nth(_, t), id!(nth_idle_less)) => Change::Idle(time(Some(t), false)?),
+                (Family::NthEdge, Values::Nth(_, t), id!(nth_idle_more)) => Change::Idle(time(Some(t), true)?),
+                (Family::Video, Values::Video(s, _, _), id!(video_standard)) => Change::Standard(q::next(&q::STANDARDS, s)),
+                (Family::Video, Values::Video(_, s, _), id!(video_sync)) => Change::Sync(q::next(&q::SYNCS, s)),
+                (Family::Video, Values::Video(s, "Line", n), id!(video_more)) => Change::Line(n.saturating_add(1).min(if s == "Pal" { 302 } else { 252 })),
+                (Family::Video, Values::Video(_, "Line", n), id!(video_less)) => Change::Line(n.saturating_sub(1).max(1)),
+                (f, ..) => self.multi_trigger_click(cx, id, f, &snapshot)?,
+            }),
+        })
     }
 }

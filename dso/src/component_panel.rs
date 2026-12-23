@@ -18,18 +18,18 @@ pub const MODES: [(Mode, &str, &str); 5] = [
     (Mode::Diode, "diode", "Diode"),
     (Mode::Impedance, "impedance", "Impedance"),
 ];
-const MODE_KEYS: [&[LiveId]; 5] = [
-    ids!(fixture_cont),
-    ids!(fixture_ohms),
-    ids!(fixture_cap),
-    ids!(fixture_diode),
-    ids!(fixture_z),
+const MODE_KEYS: [(LiveId, Mode); 5] = [
+    (id!(fixture_cont), Mode::Continuity),
+    (id!(fixture_ohms), Mode::Resistance),
+    (id!(fixture_cap), Mode::Capacitance),
+    (id!(fixture_diode), Mode::Diode),
+    (id!(fixture_z), Mode::Impedance),
 ];
-const VOLTAGE_KEYS: [&[LiveId]; 4] = [
-    ids!(fixture_ch1), ids!(fixture_ch2), ids!(fixture_ch3), ids!(fixture_ch4),
+const VOLTAGE_KEYS: [(LiveId, Channel); 4] = [
+    (id!(fixture_ch1), Channel::Ch1), (id!(fixture_ch2), Channel::Ch2), (id!(fixture_ch3), Channel::Ch3), (id!(fixture_ch4), Channel::Ch4),
 ];
-const REFERENCES: [(u32, &[LiveId]); 3] = [
-    (1_000, ids!(fixture_ref1k)), (10_000, ids!(fixture_ref10k)), (100_000, ids!(fixture_ref100k)),
+const REFERENCES: [(LiveId, u32); 3] = [
+    (id!(fixture_ref1k), 1_000), (id!(fixture_ref10k), 10_000), (id!(fixture_ref100k), 100_000),
 ];
 const CLOSED: f64 = 50.;
 const DEFAULT_REFERENCE: u32 = 1_000;
@@ -490,7 +490,7 @@ impl Panel {
         Ok(())
     }
     pub fn select_reference(&mut self, ohms: u32) -> Result<(), String> {
-        if !REFERENCES.iter().any(|r| r.0 == ohms) {
+        if !REFERENCES.iter().any(|r| r.1 == ohms) {
             return Err("Match the adapter to 1000, 10000 or 100000 Ω total".into());
         }
         if ohms == self.reference_ohms { return Ok(()); }
@@ -1081,12 +1081,12 @@ impl Instrument {
 impl App {
     pub(super) fn tick_grid_meters(&mut self, cx: &mut Cx) {
         let slide = self.panel.widget(cx, ids!(plot)).borrow::<plot::DsoPlot>().and_then(|p| p.screen_swipe());
-        let state = cx.get_global::<Instrument>();
+        let state = inst(cx);
         state.fixture.grid.slide = slide;
         let requested = state.grid_functions();
         if requested == 0 && state.fixture.grid.task.is_none() && state.fixture.grid.last.is_none() { return; }
         let pool = cx.task_pool();
-        let state = cx.get_global::<Instrument>();
+        let state = inst(cx);
         let frames = state.display_frames();
         let session = state.capture.as_ref().and_then(Capture::session_started);
         let record = grid_record(&frames, session, state.fixture.reference_ohms, state.history_record().is_some()).ok();
@@ -1094,9 +1094,9 @@ impl App {
     }
 
     pub fn tick_fixture(&mut self, cx: &mut Cx) {
-        if cx.get_global::<Instrument>().fixture.voltage_input.is_some() { return; }
+        if inst(cx).fixture.voltage_input.is_some() { return; }
         let pool = cx.task_pool();
-        let state = cx.get_global::<Instrument>();
+        let state = inst(cx);
         if !state.fixture.open && !state.fixture.armed() && state.fixture.job.is_none()
             && state.fixture.chirp.job.is_none() && state.fixture.chirp.current.is_none() {
             return;
@@ -1115,7 +1115,7 @@ impl App {
         state.dirty |= state.fixture.tick(frames, session, local_live, &pool);
     }
     pub fn show_fixture(&self, cx: &mut Cx) {
-        let s = cx.get_global::<Instrument>();
+        let s = inst(cx);
         let voltage = s.fixture.voltage_input;
         let mode = s.fixture.mode;
         let active = s.fixture.armed();
@@ -1126,50 +1126,37 @@ impl App {
         let confirmed = can_transfer && s.fixture.confirmed_active()
             && bound.is_some_and(|ch| s.meter_band_visible(ch) && s.meter_functions[ch.index()] == Some(mode))
             && s.history_record().is_none();
-        self.panel.widget(cx, ids!(fixture_run_in_pane)).set_visible(cx, can_transfer);
-        self.panel.button(cx, ids!(fixture_run_in_pane)).set_enabled(cx, confirmed);
-        self.panel.widget(cx, ids!(fixture_channels)).set_visible(cx, voltage.is_some());
-        self.panel.widget(cx, ids!(fixture_ranges)).set_visible(cx, voltage.is_none());
-        self.panel.widget(cx, ids!(fixture_stimulus)).set_visible(cx, voltage.is_none());
-        self.panel.widget(cx, ids!(fixture_sense)).set_visible(cx, voltage.is_none());
-        highlight_button(cx, &self.panel, ids!(fixture_dc), voltage.is_some());
-        self.panel.button(cx, ids!(fixture_dc)).set_enabled(cx, !active);
-        for (n, key) in MODE_KEYS.iter().enumerate() {
-            highlight_button(cx, &self.panel, key, voltage.is_none() && mode == MODES[n].0);
-            self.panel.button(cx, key).set_enabled(cx, !active);
-        }
+        let ui = &mut self.panel.ui(cx);
+        ui.show(id!(fixture_run_in_pane), can_transfer)
+            .enable(id!(fixture_run_in_pane), confirmed)
+            .show(id!(fixture_channels), voltage.is_some())
+            .show(id!(fixture_ranges), voltage.is_none())
+            .show(id!(fixture_stimulus), voltage.is_none())
+            .show(id!(fixture_sense), voltage.is_none())
+            .active(id!(fixture_dc), voltage.is_some())
+            .enable(id!(fixture_dc), !active)
+            .choose(&MODE_KEYS, voltage.is_none().then_some(mode));
+        for (id, _) in MODE_KEYS { ui.enable(id, !active); }
         if let Some((ch, dc)) = dc {
-            for (key, input) in VOLTAGE_KEYS.iter().zip(Channel::ALL) {
-                highlight_button(cx, &self.panel, key, input == ch);
+            ui.choose(&VOLTAGE_KEYS, Some(ch))
+                .text(id!(fixture_state), format_args!("CH{} · DC voltage · Passive", ch.number()))
+                .text_or_hide(id!(fixture_result), Some(dc.display))
+                .text_or_hide(id!(fixture_detail), Some(if dc.held { format!("{} · Held", dc.note) } else { dc.note.into() }))
+                .text_or_hide(id!(fixture_wiring), Some(if ch == Channel::Ch2 {
+                    "Two-lead adapter · open TEST. Red to test point, black to ground.".into()
+                } else {
+                    format!("CH{} tip to test point, ground clip to common. Adapter uses CH2 with TEST open.", ch.number())
+                }));
+            for id in [id!(fixture_wiring_done), id!(fixture_completed), id!(fixture_breaks), id!(fixture_progress),
+                id!(fixture_curve), id!(fixture_curve_head), id!(fixture_plan), id!(fixture_connection)] {
+                ui.show(id, false);
             }
-            let detail = if dc.held { format!("{} · Held", dc.note) } else { dc.note.into() };
-            let wiring = if ch == Channel::Ch2 {
-                "Two-lead adapter · open TEST. Red to test point, black to ground.".into()
-            } else {
-                format!("CH{} tip to test point, ground clip to common. Adapter uses CH2 with TEST open.", ch.number())
-            };
-            for (id,text) in [
-                (ids!(fixture_state), format!("CH{} · DC voltage · Passive", ch.number())),
-                (ids!(fixture_result), dc.display), (ids!(fixture_detail), detail),
-                (ids!(fixture_wiring), wiring),
-            ] { self.panel.widget(cx, id).set_text(cx, &text); }
-            for (id, show) in [
-                (ids!(fixture_result), true), (ids!(fixture_detail), true), (ids!(fixture_wiring), true),
-                (ids!(fixture_wiring_done), false), (ids!(fixture_completed), false),
-                (ids!(fixture_breaks), false), (ids!(fixture_progress), false),
-                (ids!(fixture_curve), false), (ids!(fixture_curve_head), false),
-                (ids!(fixture_plan), false), (ids!(fixture_connection), false),
-            ] { self.panel.widget(cx, id).set_visible(cx, show); }
-            for key in [ids!(fixture_arm), ids!(fixture_stop), ids!(fixture_clear)] {
-                self.panel.button(cx, key).set_enabled(cx, false);
-            }
+            for id in [id!(fixture_arm), id!(fixture_stop), id!(fixture_clear)] { ui.enable(id, false); }
             return;
         }
-        for (ohms, key) in REFERENCES {
-            highlight_button(cx, &self.panel, key, reference == ohms);
-            self.panel.button(cx, key).set_enabled(cx, !active);
-        }
-        let s = cx.get_global::<Instrument>();
+        ui.choose(&REFERENCES, Some(reference));
+        for (id, _) in REFERENCES { ui.enable(id, !active); }
+        let s = inst(cx);
         let f = &s.fixture;
         let available = s
             .capture
@@ -1250,133 +1237,74 @@ impl App {
             }
             _ => format!("Arm for 1 V DC · {kilo} kΩ reference · up to {limit}."),
         };
-        for (id, text) in [
-            (ids!(fixture_final), format!("Last point   {value}")),
-            (ids!(fixture_end_hz), frequency),
-            (ids!(fixture_end_r), resistance),
-            (ids!(fixture_end_x), reactance),
-            (ids!(fixture_result), value),
-            (ids!(fixture_detail), detail),
-            (ids!(fixture_state), status),
-            (ids!(fixture_breaks), observed),
-            (ids!(fixture_plan), drive),
-            (ids!(fixture_wiring), wiring.clone()),
-            (ids!(fixture_wiring_done), wiring),
-            (ids!(fixture_progress), progress),
-            (ids!(fixture_curve), pts.join("\n")),
-            (
-                ids!(fixture_connection),
-                if available {
-                    String::new()
-                } else {
-                    "Passive viewer · Arm on scope or supply --control-socket over SSH.".into()
-                },
-            ),
-        ] {
-            self.panel.widget(cx, id).set_text(cx, &text);
-        }
-        for (id, show) in [
-            (ids!(fixture_plan), true),
-            (ids!(fixture_wiring), !completed),
-            (ids!(fixture_wiring_done), completed),
-            (ids!(fixture_result), !completed),
-            (ids!(fixture_detail), !completed),
-            (ids!(fixture_completed), completed),
-            (ids!(fixture_breaks), mode == Mode::Continuity),
-            (ids!(fixture_progress), active && mode == Mode::Impedance),
-            (
-                ids!(fixture_curve),
-                !completed && !pts.is_empty() && mode == Mode::Impedance,
-            ),
-            (
-                ids!(fixture_curve_head),
-                !completed && !pts.is_empty() && mode == Mode::Impedance,
-            ),
-            (ids!(fixture_connection), !available),
-        ] {
-            self.panel.widget(cx, id).set_visible(cx, show);
-        }
-        self.panel
-            .button(cx, ids!(fixture_arm))
-            .set_enabled(cx, available && !active);
-        self.panel
-            .button(cx, ids!(fixture_stop))
-            .set_enabled(cx, active);
-        self.panel
-            .button(cx, ids!(fixture_clear))
-            .set_enabled(cx, !active);
+        let curve = !completed && !pts.is_empty() && mode == Mode::Impedance;
+        self.panel.ui(cx)
+            .text(id!(fixture_state), status)
+            .text(id!(fixture_final), format_args!("Last point   {value}"))
+            .text(id!(fixture_end_hz), frequency)
+            .text(id!(fixture_end_r), resistance)
+            .text(id!(fixture_end_x), reactance)
+            .text(id!(fixture_result), &value)
+            .show(id!(fixture_result), !completed)
+            .text(id!(fixture_detail), detail)
+            .show(id!(fixture_detail), !completed)
+            .show(id!(fixture_completed), completed)
+            .text(id!(fixture_breaks), observed)
+            .show(id!(fixture_breaks), mode == Mode::Continuity)
+            .text_or_hide(id!(fixture_plan), Some(drive))
+            .text(id!(fixture_wiring), &wiring)
+            .show(id!(fixture_wiring), !completed)
+            .text(id!(fixture_wiring_done), &wiring)
+            .show(id!(fixture_wiring_done), completed)
+            .text(id!(fixture_progress), progress)
+            .show(id!(fixture_progress), active && mode == Mode::Impedance)
+            .text(id!(fixture_curve), pts.join("\n"))
+            .show(id!(fixture_curve), curve)
+            .show(id!(fixture_curve_head), curve)
+            .text_or_hide(id!(fixture_connection), (!available).then_some("Passive viewer · Arm on scope or supply --control-socket over SSH."))
+            .enable(id!(fixture_arm), available && !active)
+            .enable(id!(fixture_stop), active)
+            .enable(id!(fixture_clear), !active);
     }
     pub fn handle_fixture(&mut self, cx: &mut Cx, actions: &Actions) {
-        let clicked = |cx: &mut Cx, id: &[LiveId]| self.panel.button(cx, id).clicked(actions);
-        let from_channel = clicked(cx, ids!(fixture_meter_open));
-        if from_channel || clicked(cx, ids!(fixture_open)) || clicked(cx, ids!(meter_workspace_open)) {
-            let s = cx.get_global::<Instrument>();
-            let ch = if from_channel && self.has_channel_tabs { self.settings_channel.unwrap_or_else(||s.selected_channel()) } else { s.selected_channel() };
-            if s.preset(ch) == Preset::Wave(RenderMode::Multimeter) {
-                let _ = s.expand_pane_meter(ch);
-            } else {
-                s.open_voltage_meter(ch);
-            }
-            return;
-        }
-        if clicked(cx, ids!(fixture_run_in_pane)) {
-            let s = cx.get_global::<Instrument>();
-            if let Err(e) = s.show_armed_meter_in_pane() { s.fixture.status = e; s.dirty = true; }
-            return;
-        }
-        if clicked(cx, ids!(fixture_back)) {
-            cx.get_global::<Instrument>().set_fixture_menu(false);
-            return;
-        }
-        let s = cx.get_global::<Instrument>();
-        if !s.fixture.open {
-            return;
-        }
-        if clicked(cx, ids!(fixture_dc)) {
-            let s = cx.get_global::<Instrument>();
-            let ch = s.fixture.grid.bound_pane.or(s.fixture.voltage_input).unwrap_or_else(||s.selected_channel());
-            let _ = s.select_workspace_function(ch, None);
-            return;
-        }
-        if cx.get_global::<Instrument>().fixture.voltage_input.is_some() {
-            for (key,ch) in VOLTAGE_KEYS.iter().zip(Channel::ALL) {
-                if clicked(cx,key) {
-                    let _ = cx.get_global::<Instrument>().select_workspace_function(ch, None);
-                    return;
+        for id in self.panel.clicks(cx, actions) {
+            let s = inst(cx);
+            let selected = s.selected_channel();
+            match id {
+                id!(fixture_meter_open) | id!(fixture_open) | id!(meter_workspace_open) => {
+                    let from_channel = id == id!(fixture_meter_open) && self.has_channel_tabs;
+                    let ch = self.settings_channel.filter(|_| from_channel).unwrap_or(selected);
+                    if s.preset(ch) == Preset::Wave(RenderMode::Multimeter) {
+                        let _ = s.expand_pane_meter(ch);
+                    } else {
+                        s.open_voltage_meter(ch);
+                    }
                 }
-            }
-        }
-        for (n, key) in MODE_KEYS.iter().enumerate() {
-            if clicked(cx, key) {
-                let s = cx.get_global::<Instrument>();
-                let _ = s.select_workspace_function(s.selected_channel(), Some(MODES[n].0));
-                return;
-            }
-        }
-        if cx.get_global::<Instrument>().fixture.voltage_input.is_some() { return; }
-        for (ohms, key) in REFERENCES {
-            if clicked(cx, key) {
-                let s = cx.get_global::<Instrument>();
-                if let Err(e) = s.fixture.select_reference(ohms) { s.fixture.status = e; }
-                s.dirty = true;
-                return;
-            }
-        }
-        if clicked(cx, ids!(fixture_arm)) {
-            let s = cx.get_global::<Instrument>();
-            if let Err(err) = s.start_fixture() {
-                s.fixture.drive_status = err;
-            }
-            s.dirty = true;
-        }
-        if clicked(cx, ids!(fixture_stop)) {
-            cx.get_global::<Instrument>().fixture.stop();
-        }
-        if clicked(cx, ids!(fixture_clear)) {
-            let s = cx.get_global::<Instrument>();
-            if !s.fixture.armed() {
-                s.fixture.reset();
-                s.dirty = true;
+                id!(fixture_run_in_pane) => if let Err(e) = s.show_armed_meter_in_pane() { s.fixture.status = e; s.dirty = true; },
+                id!(fixture_back) => s.set_fixture_menu(false),
+                _ if !s.fixture.open => {}
+                id!(fixture_dc) => {
+                    let ch = s.fixture.grid.bound_pane.or(s.fixture.voltage_input).unwrap_or(selected);
+                    let _ = s.select_workspace_function(ch, None);
+                }
+                _ => if let Some(mode) = choice_of(&MODE_KEYS, id) {
+                    let _ = s.select_workspace_function(selected, Some(mode));
+                } else if s.fixture.voltage_input.is_some() {
+                    if let Some(ch) = choice_of(&VOLTAGE_KEYS, id) { let _ = s.select_workspace_function(ch, None); }
+                } else if let Some(ohms) = choice_of(&REFERENCES, id) {
+                    if let Err(e) = s.fixture.select_reference(ohms) { s.fixture.status = e; }
+                    s.dirty = true;
+                } else {
+                    match id {
+                        id!(fixture_arm) => {
+                            if let Err(err) = s.start_fixture() { s.fixture.drive_status = err; }
+                            s.dirty = true;
+                        }
+                        id!(fixture_stop) => s.fixture.stop(),
+                        id!(fixture_clear) => if !s.fixture.armed() { s.fixture.reset(); s.dirty = true; },
+                        _ => {}
+                    }
+                },
             }
         }
     }
@@ -1406,7 +1334,7 @@ pub fn install(vm: &mut ScriptVm, module: ScriptObject) {
                 Some(mode)
             }
         };
-        match vm.with_cx_mut(|cx| cx.get_global::<Instrument>().select_pane_meter(ch, mode)) {
+        match vm.with_cx_mut(|cx| inst(cx).select_pane_meter(ch, mode)) {
             Ok(()) => TRUE,
             Err(e) => script_err_invalid_args!(vm.trap(), "{e}"),
         }
@@ -1417,7 +1345,7 @@ pub fn install(vm: &mut ScriptVm, module: ScriptObject) {
             return script_err_invalid_args!(vm.trap(),"Expected a channel number from 1 to 4");
         };
         let r=vm.with_cx_mut(|cx| {
-            let s=cx.get_global::<Instrument>();
+            let s=inst(cx);
             let ch=input.unwrap_or_else(||s.selected_channel());
             s.fixture.select_voltage(ch)?;
             s.fixture.grid.bound_pane = None;
@@ -1434,7 +1362,7 @@ pub fn install(vm: &mut ScriptVm, module: ScriptObject) {
         }
         let Some(ch)=channel_arg(arg) else {return script_err_invalid_args!(vm.trap(),"Expected a channel number from 1 to 4");};
         let r=vm.with_cx_mut(|cx| {
-            let s=cx.get_global::<Instrument>();
+            let s=inst(cx);
             s.select_workspace_function(ch, None)
         });
         match r { Ok(())=>TRUE, Err(e)=>script_err_invalid_args!(vm.trap(),"{e}") }
@@ -1445,10 +1373,10 @@ pub fn install(vm: &mut ScriptVm, module: ScriptObject) {
             return vm.with_cx(|cx|cx.get_global_ref::<Instrument>().map(|s| s.fixture.reference_ohms))
                 .map_or(NIL,|ohms| f64::from(ohms).into());
         }
-        let Some(n)=arg.as_number().and_then(|v| REFERENCES.iter().map(|r|r.0).find(|&r|f64::from(r)==v))
+        let Some(n)=arg.as_number().and_then(|v| REFERENCES.iter().map(|r|r.1).find(|&r|f64::from(r)==v))
             else {return script_err_invalid_args!(vm.trap(),"Match the adapter to 1000, 10000 or 100000 Ω total");};
         let r=vm.with_cx_mut(|cx|{
-            let s=cx.get_global::<Instrument>();
+            let s=inst(cx);
             s.fixture.select_reference(n)?;
             s.dirty=true;
             Ok::<(),String>(())
@@ -1463,7 +1391,7 @@ pub fn install(vm: &mut ScriptVm, module: ScriptObject) {
             let Some(o) = vm.value(args, id!(open)).as_bool() else {
                 return script_err_invalid_args!(vm.trap(), "Expected menu visibility");
             };
-            vm.with_cx_mut(|cx| cx.get_global::<Instrument>().set_fixture_menu(o));
+            vm.with_cx_mut(|cx| inst(cx).set_fixture_menu(o));
             TRUE
         },
     );
@@ -1482,7 +1410,7 @@ pub fn install(vm: &mut ScriptVm, module: ScriptObject) {
             let mode = MODES.iter().find(|m| m.1 == name).map(|m|m.0);
             if !voltage && mode.is_none() {return script_err_invalid_args!(vm.trap(),"Unknown meter mode");}
             let r = vm.with_cx_mut(|cx| {
-                let s = cx.get_global::<Instrument>();
+                let s = inst(cx);
                 let ch = s.fixture.grid.bound_pane.filter(|_| s.fixture.open)
                     .or(s.fixture.voltage_input).unwrap_or_else(|| s.selected_channel());
                 s.select_workspace_function(ch, mode)
@@ -1497,13 +1425,13 @@ pub fn install(vm: &mut ScriptVm, module: ScriptObject) {
         module,
         id_lut!(fixture_arm),
         script_args!(),
-        |vm, _| match vm.with_cx_mut(|cx| cx.get_global::<Instrument>().start_fixture()) {
+        |vm, _| match vm.with_cx_mut(|cx| inst(cx).start_fixture()) {
             Ok(()) => TRUE,
             Err(e) => script_err_invalid_args!(vm.trap(), "{e}"),
         },
     );
     vm.add_method(module, id_lut!(fixture_stop), script_args!(), |vm, _| {
-        vm.with_cx_mut(|cx| cx.get_global::<Instrument>().fixture.stop());
+        vm.with_cx_mut(|cx| inst(cx).fixture.stop());
         TRUE
     });
     vm.add_method(
@@ -1529,7 +1457,7 @@ pub fn install(vm: &mut ScriptVm, module: ScriptObject) {
             let pin = vm.value(args, id!(serial));
             let pin = vm.cast_to_string(pin).to_string();
             match vm.with_cx_mut(|cx| {
-                cx.get_global::<Instrument>()
+                inst(cx)
                     .fixture_rpc(u64::from(token), &op, drive, &pin)
             }) {
                 Ok(msg) => vm.new_string(&msg),

@@ -325,7 +325,7 @@ impl Document {
             (Some(_), None) => " · removed",
             _ => "",
         };
-        self.widget.label(cx, ids!(label)).set_text(cx, &format!("{name}{presence}{status}"));
+        self.widget.ui(cx).text(id!(label), format_args!("{name}{presence}{status}"));
     }
 
     fn new(cx: &mut Cx, template: &ScriptObjectRef, key: &ProposalDoc) -> Self {
@@ -345,7 +345,7 @@ impl Document {
                 if let Ok(session) = CodeSession::from_prepared(CodeDocument::from_prepared_diff(doc), view) {
                     let editor = self.widget.widget(cx, ids!(diff.editor));
                     bind_diff_editor(cx, &editor, Rc::new(RefCell::new(session)), first);
-                    self.widget.view(cx, ids!(diff)).set_visible(cx, true);
+                    self.widget.ui(cx).show(id!(diff), true);
                     self.label(cx, &diff.label, "");
                     return;
                 }
@@ -389,48 +389,29 @@ impl ShownRow {
     }
 
     fn header(&self, cx: &mut Cx) {
-        let words = self.widget.widget(cx, ids!(band.words));
+        let model = &self.model;
         let actions = self.widget.widget(cx, ids!(band.actions));
-        let refused = self.model.reason == Some(Reason::Refused);
-        words.label(cx, ids!(chip.author)).set_text(cx, &self.model.author);
-        words.label(cx, ids!(label)).set_text(cx, &self.model.label);
-        let state = if refused { ids!(refusal) } else { ids!(state) };
-        words.label(cx, state).set_text(cx, &self.model.state);
-        words.widget(cx, ids!(state)).set_visible(cx, !refused && !self.model.state.is_empty());
-        words.widget(cx, ids!(refusal)).set_visible(cx, refused);
-        words.widget(cx, ids!(spinner)).set_visible(cx, self.model.seconds.is_some());
-        actions.button(cx, ids!(decline)).set_text(cx, if refused { "Dismiss" } else { "Decline" });
-        let erc = words.label(cx, ids!(erc));
-        erc.set_text(cx, &self.model.erc_summary);
-        erc.set_visible(cx, self.model.checks.is_some());
-        let (errors, warnings) = self.model.other_problems;
-        for (id, count, word) in [(ids!(errors), errors, "error"), (ids!(warnings), warnings, "warning")] {
-            let field = words.label(cx, id);
-            if count > 0 {
-                field.set_text(cx, &format!("{count} other {word}{}", if count == 1 { "" } else { "s" }));
-            }
-            field.set_visible(cx, count > 0);
+        let refused = model.reason == Some(Reason::Refused);
+        let words = &mut self.widget.widget(cx, ids!(band.words)).ui(cx);
+        words.text(ids!(chip.author), &model.author).text(id!(label), &model.label).text(id!(summary), &self.summary);
+        words.text_or_hide(id!(state), (!refused && !model.state.is_empty()).then_some(&model.state));
+        words.text_or_hide(id!(refusal), refused.then_some(&model.state));
+        words.show(id!(spinner), model.seconds.is_some()).show(id!(ok), model.no_problems);
+        words.text(id!(erc), &model.erc_summary).show(id!(erc), model.checks.is_some());
+        let (errors, warnings) = model.other_problems;
+        for (id, count, word) in [(id!(errors), errors, "error"), (id!(warnings), warnings, "warning")] {
+            let s = if count == 1 { "" } else { "s" };
+            words.text_or_hide(id, (count > 0).then_some(format_args!("{count} other {word}{s}")));
         }
-        let (fail, unknown) = self.model.requirements.as_ref().map_or((0, 0), |r| (r.fail, r.unknown));
-        let failures = words.label(cx, ids!(review_req_fail));
-        if fail > 0 {
-            failures.set_text(cx, &format!("{fail} {}", if fail == 1 { "requirement fails" } else { "requirements fail" }));
-        }
-        failures.set_visible(cx, fail > 0);
-        let unjudged = words.label(cx, ids!(review_req_unknown));
-        if unknown > 0 { unjudged.set_text(cx, &format!("{unknown} not judged")); }
-        unjudged.set_visible(cx, unknown > 0);
-        words.widget(cx, ids!(ok)).set_visible(cx, self.model.no_problems);
-        let pending = words.label(cx, ids!(pending));
-        let pending_text = self.model.pending_text();
-        pending.set_visible(cx, pending_text.is_some());
-        if let Some(text) = pending_text { pending.set_text(cx, &text); }
-        words.label(cx, ids!(summary)).set_text(cx, &self.summary);
-        let check = actions.button(cx, ids!(check));
-        check.set_visible(cx, self.model.check_enabled.is_some());
-        check.set_enabled(cx, self.model.check_enabled == Some(true));
-        actions.button(cx, ids!(accept_tip.accept)).set_enabled(cx, self.model.accept_tip.is_none());
-        actions.tip(cx, ids!(accept_tip)).set_text(cx, self.model.accept_tip.unwrap_or(""));
+        let (fail, unknown) = model.requirements.as_ref().map_or((0, 0), |r| (r.fail, r.unknown));
+        let fails = if fail == 1 { "requirement fails" } else { "requirements fail" };
+        words.text_or_hide(id!(review_req_fail), (fail > 0).then_some(format_args!("{fail} {fails}")));
+        words.text_or_hide(id!(review_req_unknown), (unknown > 0).then_some(format_args!("{unknown} not judged")));
+        words.text_or_hide(id!(pending), model.pending_text());
+        let ui = &mut actions.ui(cx);
+        ui.text(id!(decline), if refused { "Dismiss" } else { "Decline" });
+        ui.show(id!(check), model.check_enabled.is_some()).enable(id!(check), model.check_enabled == Some(true));
+        ui.enable(ids!(accept_tip.accept), model.accept_tip.is_none()).text(id!(accept_tip), model.accept_tip.unwrap_or(""));
         for (path, action) in [(ids!(accept_tip.accept).as_slice(), self.model.decide(true)),
             (ids!(decline), self.model.decide(false)), (ids!(check), self.model.check())] {
             actions.widget(cx, path).set_action_data(action);
@@ -439,42 +420,27 @@ impl ShownRow {
     }
 
     fn show_details(&self, cx: &mut Cx) {
-        let section = self.widget.widget(cx, ids!(review_checks));
+        let ui = &mut self.widget.ui(cx);
         let checks = self.model.checks.as_ref().filter(|c| self.expanded && (!c.findings.is_empty() || c.pending));
-        section.set_visible(cx, checks.is_some());
+        ui.show(id!(review_checks), checks.is_some());
         if let Some(c) = checks {
-            for (path, text) in [ids!(errors).as_slice(), ids!(warnings), ids!(info)].into_iter().zip(self.model.finding_lines(self.all_findings)) {
-                let label = section.label(cx, path);
-                label.set_visible(cx, !text.is_empty());
-                if !text.is_empty() { label.set_text(cx, &text); }
+            let section = &mut ui.within(id!(review_checks));
+            for (id, text) in [id!(errors), id!(warnings), id!(info)].into_iter().zip(self.model.finding_lines(self.all_findings)) {
+                section.text_or_hide(id, (!text.is_empty()).then_some(text));
             }
-            let pending = section.label(cx, ids!(pending_checks));
-            pending.set_visible(cx, c.pending);
-            if let Some(text) = self.model.pending_text() { pending.set_text(cx, &text); }
-            let toggle = section.button(cx, ids!(show_all));
-            toggle.set_visible(cx, c.findings.len() > FIRST_FINDINGS);
-            if c.findings.len() > FIRST_FINDINGS {
-                let text = if self.all_findings { format!("Show first {FIRST_FINDINGS} findings") } else { format!("Show all {} findings", c.findings.len()) };
-                toggle.set_text(cx, &text);
-            }
+            section.text_or_hide(id!(pending_checks), self.model.pending_text().filter(|_| c.pending));
+            let count = c.findings.len();
+            section.text_or_hide(id!(show_all), (count > FIRST_FINDINGS).then(|| {
+                if self.all_findings { format!("Show first {FIRST_FINDINGS} findings") } else { format!("Show all {count} findings") }
+            }));
         }
-        for (path, reason) in [(ids!(refusal_detail), Reason::Refused), (ids!(stale_detail), Reason::Stale)] {
-            let label = self.widget.label(cx, path);
-            let show = self.expanded && self.model.reason == Some(reason);
-            if show { label.set_text(cx, &self.model.state); }
-            label.set_visible(cx, show);
+        for (id, reason) in [(id!(refusal_detail), Reason::Refused), (id!(stale_detail), Reason::Stale)] {
+            ui.text_or_hide(id, (self.expanded && self.model.reason == Some(reason)).then_some(&self.model.state));
         }
         let req = self.model.requirements.as_deref();
-        for (path, rows) in [(ids!(review_req_fail_detail), req.map(|r| r.failures.as_slice())),
-            (ids!(review_req_unknown_detail), req.map(|r| r.unjudged.as_slice()))] {
-            let rows = rows.unwrap_or_default();
-            let label = self.widget.label(cx, path);
-            let show = self.expanded && !rows.is_empty();
-            if show {
-                let text = rows.iter().map(|(name, why)| format!("{name}: {why}")).collect::<Vec<_>>().join("\n");
-                label.set_text(cx, &text);
-            }
-            label.set_visible(cx, show);
+        for (id, rows) in [(id!(review_req_fail_detail), req.map(|r| &r.failures)), (id!(review_req_unknown_detail), req.map(|r| &r.unjudged))] {
+            let rows = rows.filter(|rows| self.expanded && !rows.is_empty());
+            ui.text_or_hide(id, rows.map(|rows| rows.iter().map(|(name, why)| format!("{name}: {why}")).collect::<Vec<_>>().join("\n")));
         }
     }
 
@@ -490,15 +456,15 @@ impl ShownRow {
     fn show_seconds(&mut self, cx: &mut Cx, seconds: u64) {
         if self.model.seconds == Some(seconds) { return; }
         if self.model.seconds.is_none() {
-            self.widget.view(cx, ids!(band.words.spinner)).set_visible(cx, true);
+            self.widget.ui(cx).show(ids!(band.words.spinner), true);
             if self.model.accept_tip.is_some() {
                 self.model.accept_tip = Some("Checking…");
-                self.widget.tip(cx, ids!(band.actions.accept_tip)).set_text(cx, "Checking…");
+                self.widget.ui(cx).text(ids!(band.actions.accept_tip), "Checking…");
             }
         }
         self.model.seconds = Some(seconds);
         self.model.state = checking_text(Some(seconds));
-        self.widget.label(cx, ids!(band.words.state)).set_text(cx, &self.model.state);
+        self.widget.ui(cx).text(ids!(band.words.state), &self.model.state);
     }
 
     fn documents(&mut self, cx: &mut Cx, template: &ScriptObjectRef) {
@@ -513,7 +479,7 @@ impl ShownRow {
             }
         }
         section_rows(cx, &self.widget, children);
-        self.widget.button(cx, ids!(band.actions.review)).set_text(cx, if self.expanded { "Hide review" } else { "Review" });
+        self.widget.ui(cx).text(ids!(band.actions.review), if self.expanded { "Hide review" } else { "Review" });
     }
 
     fn update(&mut self, cx: &mut Cx, doc_template: &ScriptObjectRef, view: &Arc<ProposalView>) {
@@ -532,7 +498,7 @@ impl ShownRow {
     fn poll(&mut self, cx: &mut Cx) -> bool {
         if let Some(Ok(Some(summary))) = self.count.take() {
             self.summary = summary;
-            self.widget.label(cx, ids!(band.words.summary)).set_text(cx, &self.summary);
+            self.widget.ui(cx).text(ids!(band.words.summary), &self.summary);
         }
         let mut pending = self.count.0.is_some();
         for editor in self.editors.values_mut() {

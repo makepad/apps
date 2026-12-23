@@ -388,7 +388,17 @@ impl Widget for FabJournalPanel {
         if let Some(selected) = self.view.drop_down(cx, ids!(filters.source)).selected(actions) {
             cx.action(if selected == 0 { JournalAction::ThisPlate } else { JournalAction::Sessions });
         }
-        if self.view.button(cx, ids!(filters.sessions)).clicked(actions) { cx.action(JournalAction::Sessions); }
+        for id in self.view.clicks(cx, actions) {
+            cx.action(match id {
+                id!(sessions) => JournalAction::Sessions,
+                id!(replay) => JournalAction::Replay,
+                id!(cancel) => JournalAction::CancelReplay,
+                id!(copy) => JournalAction::Copy,
+                id!(older) => JournalAction::Older,
+                id!(newer) => JournalAction::Newer,
+                _ => continue,
+            });
+        }
         if matches!(page.source, JournalSource::Sessions) {
             if page.empty_confirm.is_some() {
                 if self.view.button(cx, ids!(session_bar.empty_confirm.empty_yes)).clicked(actions) {
@@ -426,11 +436,7 @@ impl Widget for FabJournalPanel {
         if actor.is_some() || kind.is_some() {
             cx.action(JournalAction::Filter { actor: actor.unwrap_or(page.actor), kind: kind.unwrap_or(page.kind) });
         }
-        if self.view.button(cx, ids!(detail.replay_bar.replay)).clicked(actions) { cx.action(JournalAction::Replay); }
-        if self.view.button(cx, ids!(detail.replay_bar.cancel)).clicked(actions) { cx.action(JournalAction::CancelReplay); }
-        if self.view.button(cx, ids!(copy_bar.copy)).clicked(actions) { cx.action(JournalAction::Copy); }
-        if self.view.button(cx, ids!(pages.older)).clicked(actions) { cx.action(JournalAction::Older); }
-        if self.view.button(cx, ids!(pages.newer)).clicked(actions) { cx.action(JournalAction::Newer); }
+
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
@@ -441,41 +447,27 @@ impl Widget for FabJournalPanel {
         if self.revision != Some(page.revision) {
             self.revision = Some(page.revision);
             let listing = matches!(page.source, JournalSource::Sessions);
-            self.view.drop_down(cx, ids!(filters.source)).set_selected_item(cx, usize::from(!matches!(page.source, JournalSource::Plate)));
-            self.view.widget(cx, ids!(filters.actor)).set_visible(cx, !listing);
-            self.view.widget(cx, ids!(filters.kind)).set_visible(cx, !listing);
             let session = match &page.source { JournalSource::Session(s) => Some(s), _ => None };
-            self.view.widget(cx, ids!(filters.sessions)).set_visible(cx, session.is_some());
-            let confirming = session.is_some_and(|s| s.token.is_some() && page.remove_confirm.as_ref() == Some(&s.folder));
-            self.view.widget(cx, ids!(filters.remove)).set_visible(cx, session.is_some_and(|s| s.token.is_some()));
+            let removable = session.is_some_and(|s| s.token.is_some());
+            let confirming = removable && session.is_some_and(|s| page.remove_confirm.as_ref() == Some(&s.folder));
             let empty_count = page.empty_confirm.as_ref().filter(|_| listing).map(|a| a.len());
-            self.view.widget(cx, ids!(filters.empty)).set_visible(cx, page.can_empty() || empty_count.is_some());
-            self.view.widget(cx, ids!(session_bar)).set_visible(cx, session.is_some() || page.can_empty() || empty_count.is_some());
-            self.view.widget(cx, ids!(session_bar.confirm)).set_visible(cx, confirming);
-            self.view.widget(cx, ids!(session_bar.session)).set_visible(cx, session.is_some() && !confirming);
-            self.view.widget(cx, ids!(session_bar.empty_confirm)).set_visible(cx, empty_count.is_some());
-            if let Some(n) = empty_count {
-                // Short enough for a narrow panel; the Empty button above says what they are.
-                self.view.label(cx, ids!(session_bar.empty_confirm.question)).set_text(cx, &format!("Delete {n} for good?"));
+            let can_empty = page.can_empty() || empty_count.is_some();
+            let ui = &mut self.view.ui(cx);
+            ui.selected(id!(source), usize::from(!matches!(page.source, JournalSource::Plate))).selected(id!(actor), page.actor).selected(id!(kind), page.kind);
+            ui.show(id!(actor), !listing).show(id!(kind), !listing).show(id!(sessions), session.is_some());
+            ui.show(id!(remove), removable).show(id!(empty), can_empty).show(id!(session_bar), session.is_some() || can_empty);
+            ui.show(id!(confirm), confirming).text_or_hide(id!(session), session.filter(|_| !confirming).map(|s| &s.title));
+            // Short enough for a narrow panel; the Empty button above says what they are.
+            ui.show(id!(empty_confirm), empty_count.is_some()).text_or_hide(id!(question), empty_count.map(|n| format!("Delete {n} for good?")));
+            for (id, text) in [(id!(health), &page.health), (id!(message), &page.message), (id!(replay_status), &page.replay_status)] {
+                ui.text_or_hide(id, (!text.is_empty()).then_some(text));
             }
-            if let Some(s) = session { self.view.label(cx, ids!(session_bar.session)).set_text(cx, &s.title); }
-            self.view.drop_down(cx, ids!(filters.actor)).set_selected_item(cx, page.actor);
-            self.view.drop_down(cx, ids!(filters.kind)).set_selected_item(cx, page.kind);
-            for (path, text) in [(ids!(health).as_slice(), page.health.as_str()), (ids!(message).as_slice(), page.message.as_str())] {
-                self.view.label(cx, path).set_text(cx, text);
-                self.view.widget(cx, path).set_visible(cx, !text.is_empty());
-            }
-            self.view.widget(cx, ids!(detail)).set_visible(cx, !page.detail.is_empty() || !page.diffs.is_empty() || !page.replay_status.is_empty());
-            self.view.widget(cx, ids!(detail.replay_bar.replay)).set_visible(cx, page.count == 1 && !page.replay_waiting);
-            self.view.widget(cx, ids!(detail.replay_bar.cancel)).set_visible(cx, page.replay_waiting);
-            self.view.label(cx, ids!(detail.replay_status)).set_text(cx, &page.replay_status);
-            self.view.widget(cx, ids!(detail.replay_status)).set_visible(cx, !page.replay_status.is_empty());
-            self.view.widget(cx, ids!(copy_bar)).set_visible(cx, page.count > 0);
-            self.view.label(cx, ids!(copy_bar.count)).set_text(cx, &format!("{} {} selected", page.count, if page.count == 1 { "record" } else { "records" }));
-            self.view.label(cx, ids!(detail.text)).set_text(cx, &page.detail);
-            self.view.widget(cx, ids!(pages)).set_visible(cx, page.newer || page.older);
-            self.view.widget(cx, ids!(pages.newer)).set_visible(cx, page.newer);
-            self.view.widget(cx, ids!(pages.older)).set_visible(cx, page.older);
+            ui.show(id!(detail), !page.detail.is_empty() || !page.diffs.is_empty() || !page.replay_status.is_empty());
+            ui.show(id!(replay), page.count == 1 && !page.replay_waiting).show(id!(cancel), page.replay_waiting);
+            let records = if page.count == 1 { "record" } else { "records" };
+            ui.show(id!(copy_bar), page.count > 0).text(id!(count), format_args!("{} {records} selected", page.count));
+            ui.text(ids!(detail.text), &page.detail);
+            ui.show(id!(pages), page.newer || page.older).show(id!(newer), page.newer).show(id!(older), page.older);
         }
         if self.navigation != Some(page.navigation) {
             self.view.portal_list(cx, ids!(list)).set_first_id_and_scroll(0, 0.0);

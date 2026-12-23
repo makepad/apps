@@ -16,6 +16,7 @@ use makepad_fab_settings::virtual_printer::Kind as VirtualKind;
 use crate::api::AppState;
 use std::collections::HashMap;
 use crate::ui::popover::{menu_picked, open_menu, ui_actions, FabUiAction, MenuItem, MenuPlace};
+use crate::ui::stage::StageAction;
 
 /// A menu longer than this splits into submenus.
 const MENU_CHUNK: usize = 24;
@@ -997,29 +998,30 @@ pub(crate) const TABLE_COL_GAP: f64 = 12.0;
 const TABLE_VALUE_X: f64 = TABLE_NAME_W + TABLE_COL_GAP;
 
 /// The Status table's rows (ten rows; a longer list puts the rest in the last).
-fn set_status_rows(cx: &mut Cx, card: &WidgetRef, rows: &[(String, String)]) {
+fn set_status_rows(mut card: Ui, rows: &[(String, String)]) {
     let paths = [ids!(row0), ids!(row1), ids!(row2), ids!(row3), ids!(row4), ids!(row5), ids!(row6), ids!(row7), ids!(row8), ids!(row9)];
     // more rows than the table has: the last one holds the rest, each named
     let last = paths.len() - 1;
     let spill = (rows.len() > paths.len()).then(|| rows[last..].iter().map(|(n, v)| format!("{n}: {v}")).collect::<Vec<_>>().join(" · "));
     let shown = rows.len().min(paths.len());
     for (i, path) in paths.into_iter().enumerate() {
-        let row = card.widget(cx, path);
-        row.set_visible(cx, i < rows.len());
-        if let Some(mut view) = row.borrow_mut::<View>() {
-            view.draw_bg.set_dyn_instance(cx, id!(last), &[u8::from(i + 1 == shown) as f32]);
+        let row = &mut card.show(path, i < rows.len()).within(path);
+        if let Some(mut view) = row.root().borrow_mut::<View>() {
+            view.draw_bg.set_dyn_instance(row.cx, id!(last), &[u8::from(i + 1 == shown) as f32]);
         }
         match (&spill, rows.get(i)) {
-            (Some(rest), Some(_)) if i == last => {
-                row.label(cx, ids!(name)).set_text(cx, "More");
-                row.label(cx, ids!(value)).set_text(cx, rest);
-            }
-            (_, Some((name, value))) => {
-                row.label(cx, ids!(name)).set_text(cx, name);
-                row.label(cx, ids!(value)).set_text(cx, value);
-            }
+            (Some(rest), Some(_)) if i == last => _ = row.text(id!(name), "More").text(id!(value), rest),
+            (_, Some((name, value))) => _ = row.text(id!(name), name).text(id!(value), value),
             _ => {}
         }
+    }
+}
+
+/// A bar at this fraction, or none.
+fn show_progress(ui: &mut Ui, path: &[LiveId], progress: Option<f32>) {
+    let bar = ui.show(path, progress.is_some()).at(path).as_view();
+    if let Some(f) = progress {
+        crate::ui::widgets::set_progress(ui.cx, &bar, f);
     }
 }
 
@@ -1295,14 +1297,15 @@ impl FabSettingsPanel {
     fn sync(&mut self, cx: &mut Cx, state: &AppState) {
         let p = &state.print;
         let s = &p.settings;
-        let v = &self.view;
-        let set_pick = |cx: &mut Cx, path: &[LiveId], text: &str| {
-            v.view(cx, path).label(cx, ids!(label)).set_text(cx, if text.is_empty() { "—" } else { text });
-        };
-        set_pick(cx, ids!(profile.source_row.source), if s.use_installed { "Installed profiles" } else { "Fab defaults" });
-        set_pick(cx, ids!(profile.machine_row.machine), &s.machine);
-        set_pick(cx, ids!(profile.plate_row.plate), if s.plate.is_empty() { NO_PLATE_FITS } else { &s.plate });
-        set_pick(cx, ids!(profile.process_row.process), &s.process);
+        let ui = &mut self.view.ui(cx);
+        for (row, text) in [
+            (id!(source_row), if s.use_installed { "Installed profiles" } else { "Fab defaults" }),
+            (id!(machine_row), s.machine.as_str()),
+            (id!(plate_row), if s.plate.is_empty() { NO_PLATE_FITS } else { &s.plate }),
+            (id!(process_row), s.process.as_str()),
+        ] {
+            ui.text(&[id!(profile), row, id!(label)], if text.is_empty() { "—" } else { text });
+        }
         // Each colour prints the material in its tray, with that material's settings. A material
         // whose colours the slice prints nothing in is not the job's.
         let prints = |i: usize| {
@@ -1314,21 +1317,14 @@ impl FabSettingsPanel {
             format!("{at}: {}", m.preset)
         }).collect();
         let note = [materials.join("\n"), p.profiles.note.clone(), machine_note(p).unwrap_or_default()].into_iter().filter(|t| !t.trim().is_empty()).collect::<Vec<_>>().join("\n");
-        v.label(cx, ids!(colours.note)).set_text(cx, note.trim());
-
         let (status, progress) = slice_status(p);
-        v.label(cx, ids!(slice.status_row.status)).set_text(cx, &status);
-        let bar = v.view(cx, ids!(slice.status_row.progress));
-        bar.set_visible(cx, progress.is_some());
-        if let Some(f) = progress {
-            crate::ui::widgets::set_progress(cx, &bar, f as f32);
-        }
+        ui.text(ids!(colours.note), note.trim()).text(ids!(slice.status_row.status), status);
+        show_progress(ui, ids!(slice.status_row.progress), progress);
         let summary = match &p.preview {
             Some(pv) if !p.stale => pv.summary.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n"),
             _ => String::new(),
         };
-        v.label(cx, ids!(slice.summary)).set_text(cx, &summary);
-        v.button(cx, ids!(slice.actions.export)).set_enabled(cx, !state.plate.parts.is_empty());
+        ui.text(ids!(slice.summary), summary).enable(ids!(slice.actions.export), !state.plate.parts.is_empty());
     }
 }
 
@@ -1428,34 +1424,24 @@ impl FabPrinterPanel {
         self.view.prop_section(cx, ids!(body.active)).header().label(cx, ids!(hdr.title)).set_text(cx, label.unwrap_or(""));
         self.can_switch_mode = matches!(links.picked, PrinterChoice::Real(_)) && p.resin.is_none()
             && (p.target_printer().is_some() || links.disconnected);
-        let modes = self.view.view(cx, ids!(body.active.modes));
-        self.view.view(cx, ids!(body.active.mode_row)).set_visible(cx, self.can_switch_mode);
         let disconnected = p.target_printer().map_or(links.disconnected, |s| s.virtual_printer);
-        for (id, active) in [(ids!(connected), !disconnected), (ids!(disconnected), disconnected)] {
-            let button = modes.radio_button(cx, id);
-            if button.active(cx) != active { button.set_active(cx, active, Animate::No); }
-        }
-        let note = self.view.label(cx, ids!(body.active.link_note));
+        let mut ui = self.view.ui(cx);
+        let ui = &mut ui.within(ids!(body.active));
+        ui.show(id!(mode_row), self.can_switch_mode).choose(&[(ids!(modes.connected), false), (ids!(modes.disconnected), true)], Some(disconnected));
         // The shown job card can carry the target refusal only while showing its report.
         let refusal = p.print_blocked.get(&links.picked).filter(|_| (p.target_printer().is_none() || p.shown_choice() != &links.picked) && p.resin.is_none());
         let text = refusal.unwrap_or(&links.note);
-        note.set_visible(cx, !text.is_empty());
-        note.set_text(cx, text);
-        let card = self.view.view(cx, ids!(body.active.virtual_card));
-        card.set_visible(cx, links.layout.is_some() && p.resin.is_none());
+        ui.text_or_hide(id!(link_note), (!text.is_empty()).then_some(text));
+        ui.show(id!(virtual_card), links.layout.is_some() && p.resin.is_none());
         // a printer with neither a link mode nor a virtual layout: nothing to set
-        self.view.label(cx, ids!(body.active.no_settings)).set_visible(cx, !self.can_switch_mode && (links.layout.is_none() || p.resin.is_some()));
+        ui.show(id!(no_settings), !self.can_switch_mode && (links.layout.is_none() || p.resin.is_some()));
         let Some(layout) = links.layout else { return };
         let nozzles = layout.kind == VirtualKind::Nozzles;
-        card.label(cx, ids!(kind_row.kind.label)).set_text(cx, if nozzles { "Nozzles" } else { "Toolchanger" });
-        card.label(cx, ids!(heads_row.count)).set_text(cx, &layout.heads.to_string());
-        card.button(cx, ids!(heads_row.minus)).set_enabled(cx, layout.heads > 1);
-        card.button(cx, ids!(heads_row.plus)).set_enabled(cx, !nozzles || layout.heads < 2);
-        card.view(cx, ids!(trays_row)).set_visible(cx, nozzles);
-        card.label(cx, ids!(trays_row.count)).set_text(cx, &layout.trays.to_string());
-        card.button(cx, ids!(trays_row.minus)).set_enabled(cx, layout.trays > 0);
-        card.widget(cx, ids!(tpu_row)).set_visible(cx, nozzles);
-        card.check_box(cx, ids!(tpu_row.tpu)).set_active(cx, layout.tpu, Animate::No);
+        let ui = &mut ui.within(id!(virtual_card));
+        ui.text(ids!(kind_row.kind.label), if nozzles { "Nozzles" } else { "Toolchanger" });
+        ui.text(ids!(heads_row.count), layout.heads).enable(ids!(heads_row.minus), layout.heads > 1).enable(ids!(heads_row.plus), !nozzles || layout.heads < 2);
+        ui.show(id!(trays_row), nozzles).text(ids!(trays_row.count), layout.trays).enable(ids!(trays_row.minus), layout.trays > 0);
+        ui.show(id!(tpu_row), nozzles).active(ids!(tpu_row.tpu), layout.tpu);
     }
 
     /// Open a picker or turn a control press into one complete layout change.
@@ -1544,76 +1530,51 @@ impl FabPrinterPanel {
             return;
         }
         self.sync_confirm(cx, state);
-        let v = &self.view;
-        v.widget(cx, ids!(body.orient)).set_visible(cx, false);
+        let ui = &mut self.view.widget(cx, ids!(body)).ui(cx);
         // calibration: for the printer and filament the job uses
         let cal = &p.calibrate;
-        v.widget(cx, ids!(body.calibrate_part)).set_visible(cx, true);
-        v.label(cx, ids!(body.calibrate_part.cal_context)).set_text(cx, &cal.context_text());
-        v.label(cx, ids!(body.calibrate_part.cal_status)).set_visible(cx, !cal.status.is_empty());
-        v.label(cx, ids!(body.calibrate_part.cal_status)).set_text(cx, &cal.status);
+        ui.show(id!(orient), false).show(id!(calibrate_part), true).text(ids!(calibrate_part.cal_context), cal.context_text());
+        ui.text_or_hide(ids!(calibrate_part.cal_status), (!cal.status.is_empty()).then_some(&cal.status));
         // the camera: in Status, or floating over the window (then a line and the way back)
-        v.widget(cx, ids!(body.card.pop_tip)).set_visible(cx, true);
-        v.view(cx, ids!(body.card.cam_box)).set_visible(cx, !state.ui.camera_pip);
-        v.view(cx, ids!(body.card.floating)).set_visible(cx, state.ui.camera_pip);
+        ui.show(ids!(card.pop_tip), true).show(ids!(card.cam_box), !state.ui.camera_pip).show(ids!(card.floating), state.ui.camera_pip);
         // no printer in use: what to do (pick one below, or add one)
         let in_use = p.links.picked != PrinterChoice::None;
-        let none = v.view(cx, ids!(body.none));
-        none.set_visible(cx, !in_use);
         let (title, text) = if listed(p).is_empty() { NO_PRINTERS } else { NO_PRINTER };
-        none.label(cx, ids!(title)).set_text(cx, title);
-        none.label(cx, ids!(text)).set_text(cx, text);
-        v.widget(cx, ids!(body.active)).set_visible(cx, in_use && self.active_shows(p));
+        ui.show(id!(none), !in_use).text(ids!(none.title), title).text(ids!(none.text), text);
+        ui.show(id!(active), in_use && self.active_shows(p));
         let shown = p.shown_printer();
         let (pill_state, pill_text) = shown.map_or((0.0, "Connecting".to_string()), |printer| printer_status(printer));
-        self.set_pill(cx, pill_state, &pill_text);
-        for path in [ids!(body.card), ids!(body.trays_card)] {
-            v.widget(cx, path).set_visible(cx, shown.is_some());
-        }
-        v.widget(cx, ids!(body.map_card)).set_visible(cx, true);
+        self.set_pill(ui.cx, pill_state, &pill_text);
+        ui.show(id!(card), shown.is_some()).show(id!(trays_card), shown.is_some()).show(id!(map_card), true);
         let Some(printer) = shown else {
-            v.view(cx, ids!(body.job)).set_visible(cx, false);
-            v.widget(cx, ids!(body.stats_card)).set_visible(cx, false);
-            v.widget(cx, ids!(body.job_stats_card)).set_visible(cx, false);
+            ui.show(id!(job), false).show(id!(stats_card), false).show(id!(job_stats_card), false);
             return;
         };
         let s = &printer.state;
-        let card = v.widget(cx, ids!(body.card));
-        set_status_rows(cx, &card, &printer_rows(printer));
+        set_status_rows(ui.within(id!(card)), &printer_rows(printer));
         let supported = fab_printer_link::printing_supported();
-        card.label(cx, ids!(note)).set_text(cx, &printer_note(printer, supported, job_card::job_view(p, Cx::time_now()).is_some()));
-        card.view(cx, ids!(controls)).set_visible(cx, supported);
-        card.button(cx, ids!(controls.clear)).set_visible(cx, s.print_error.is_some_and(|e| e != 0));
+        // The job on its way or on the printer; Monitor shows it at the top of its view.
+        let now = Cx::time_now();
+        let job = job_card::job_view(p, now);
+        ui.text(ids!(card.note), printer_note(printer, supported, job.is_some())).show(ids!(card.controls), supported);
+        ui.show(ids!(card.controls.clear), s.print_error.is_some_and(|e| e != 0));
 
         // Everything the printer reports and the job's own numbers: Monitor's.
         let monitor = state.ui.in_mode(crate::api::PlateMode::Monitor);
-        let stats = v.widget(cx, ids!(body.stats_card));
-        let job_stats = v.widget(cx, ids!(body.job_stats_card));
-        stats.set_visible(cx, monitor);
+        let stats = p.job_stats().filter(|_| monitor);
+        ui.show(id!(job), job.is_some() && !monitor).show(id!(stats_card), monitor).show(id!(job_stats_card), stats.is_some());
         if monitor {
-            let now = Cx::time_now();
-            stats.label(cx, ids!(printer_text)).set_text(cx, &job_stats::printer_lines(printer, p.follow.heard.map(|(_, at)| now - at)));
-            let job = p.job_stats();
-            job_stats.set_visible(cx, job.is_some());
-            if let Some((pv, numbers)) = job {
-                job_stats.label(cx, ids!(job_text)).set_text(cx, &job_stats::job_lines(p, pv, numbers, now));
+            ui.text(ids!(stats_card.printer_text), job_stats::printer_lines(printer, p.follow.heard.map(|(_, at)| now - at)));
+            if let Some((pv, numbers)) = stats {
+                ui.text(ids!(job_stats_card.job_text), job_stats::job_lines(p, pv, numbers, now));
             }
-            stats.button(cx, ids!(raw_button)).set_text(cx, if self.raw_open { "Hide raw report" } else { "Raw report" });
-            stats.label(cx, ids!(raw)).set_visible(cx, self.raw_open);
-            if self.raw_open {
-                let lines: Vec<String> = s.details.iter().map(|(k, value)| format!("{k} = {value}")).collect();
-                stats.label(cx, ids!(raw)).set_text(cx, &lines.join("\n"));
+            ui.text(ids!(stats_card.raw_button), if self.raw_open { "Hide raw report" } else { "Raw report" });
+            let lines = || s.details.iter().map(|(k, value)| format!("{k} = {value}")).collect::<Vec<_>>().join("\n");
+            ui.text_or_hide(ids!(stats_card.raw), self.raw_open.then(lines));
+            if job.is_some_and(|j| j.running) && self.tick.is_empty() {
+                self.tick = ui.cx.start_timeout(1.0);
             }
-            if job_card::job_view(p, now).is_some_and(|j| j.running) && self.tick.is_empty() {
-                self.tick = cx.start_timeout(1.0);
-            }
-        } else {
-            job_stats.set_visible(cx, false);
         }
-
-        // The job on its way or on the printer; Monitor shows it at the top of its view.
-        let job_shown = job_card::job_view(p, Cx::time_now()).is_some();
-        v.widget(cx, ids!(body.job)).set_visible(cx, job_shown && !state.ui.in_mode(crate::api::PlateMode::Monitor));
     }
 
     fn sync_confirm(&mut self, cx: &mut Cx, state: &AppState) {
@@ -1625,50 +1586,26 @@ impl FabPrinterPanel {
         if let (Some(PrintConfirm::Filament(ticket)), Some(preview)) = (&p.confirm_print, &p.preview) {
             self.start_press = Some(PrintAction::SendToPrinter { ticket: ticket.clone(), preview: preview.id });
         }
-        let row = confirm.view(cx, ids!(speed_row));
         let speed = job_card::confirm_speed(p);
-        job_card::sync_speed_row(cx, &row, speed.as_ref().map(|(_, speed)| *speed));
+        job_card::sync_speed_row(cx, &confirm.view(cx, ids!(speed_row)), speed.as_ref().map(|(_, speed)| *speed));
         self.speed_destination = speed.map(|(dest, _)| dest);
-        let gcode = printer.state.gcode_state.as_deref().unwrap_or("");
-        confirm.view(cx, ids!(stick_row)).set_visible(cx, false);
+        let ui = &mut confirm.ui(cx);
         let (question, progress) = confirm_question(p, printer, state.plate.parts.is_empty());
-        confirm.label(cx, ids!(question)).set_text(cx, &question);
-        let bar = confirm.view(cx, ids!(progress));
-        bar.set_visible(cx, progress.is_some());
-        if let Some(f) = progress {
-            crate::ui::widgets::set_progress(cx, &bar, f as f32);
-        }
-        let check = match &p.print_check {
-            Some(Ok(what)) if p.can_send() && printer.virtual_printer => format!("Safety check {what}."),
-            Some(Ok(what)) if p.can_send() => format!("Safety check {what}. The printer homes and levels the bed itself first."),
-            _ => String::new(),
-        };
-        confirm.label(cx, ids!(check)).set_visible(cx, !check.is_empty());
-        confirm.label(cx, ids!(check)).set_text(cx, &check);
+        ui.show(id!(stick_row), false).text(id!(question), question);
+        show_progress(ui, ids!(progress), progress);
+        let levels = if printer.virtual_printer { "" } else { " The printer homes and levels the bed itself first." };
+        let check = p.print_check.as_ref().and_then(|check| check.as_ref().ok()).filter(|_| p.can_send());
+        ui.text_or_hide(id!(check), check.map(|what| format!("Safety check {what}.{levels}")));
         let blocker = p.send_blocked.as_deref();
-        // Accepted printability errors stay named, above whatever else stops Start print.
-        let accepted = (p.calibration_wait().is_none() && p.calibration_error.is_none() && p.errors_accepted()).then(|| p.errors_text()).flatten();
-        let said: Vec<&str> = accepted.as_deref().into_iter().chain(blocker).collect();
-        confirm.label(cx, ids!(blocker)).set_text(cx, &said.join("\n"));
-        confirm.label(cx, ids!(blocker)).set_visible(cx, !said.is_empty());
-        confirm.button(cx, ids!(buttons.go)).set_visible(cx, self.start_press.is_some() && p.can_send() && blocker.is_none());
-        confirm.button(cx, ids!(buttons.go)).set_text(cx, if p.printer_busy() { "Queue print" } else { "Start print" });
-        let errors = self.show_issue(cx, &confirm, p);
+        let accepted = p.calibration_wait().is_none() && p.calibration_error.is_none() && p.errors_accepted();
+        let go = self.start_press.is_some() && p.can_send() && blocker.is_none();
+        ui.show(ids!(buttons.go), go).text(ids!(buttons.go), if p.printer_busy() { "Queue print" } else { "Start print" });
         // Printability errors alone, on a settled slice: the person may print anyway.
-        let accept = confirm.check_box(cx, ids!(accept));
-        let overridable = !errors.is_empty() && p.can_send() && p.firm_blocker().is_none();
-        accept.set_visible(cx, overridable);
-        if overridable {
-            accept.set_text(cx, &if errors.len() == 1 { "Print anyway, with this problem".to_string() } else { format!("Print anyway, with these {} problems", errors.len()) });
-            accept.set_active(cx, p.errors_accepted(), Animate::No);
-        }
-        for path in [ids!(flow_cali), ids!(timelapse)] {
-            confirm.check_box(cx, path).set_visible(cx, true);
-        }
-        confirm.check_box(cx, ids!(flow_cali)).set_active(cx, p.print_options.flow_calibration, Animate::No);
-        confirm.check_box(cx, ids!(timelapse)).set_active(cx, p.print_options.timelapse, Animate::No);
-        confirm.check_box(cx, ids!(plate_clear)).set_visible(cx, matches!(gcode, "FINISH" | "FAILED"));
-        confirm.check_box(cx, ids!(plate_clear)).set_active(cx, p.print_options.plate_clear, Animate::No);
+        self.show_blockers(ui, p, accepted, blocker, p.errors_accepted(), p.can_send() && p.firm_blocker().is_none());
+        let options = &p.print_options;
+        ui.show(id!(flow_cali), true).show(id!(timelapse), true);
+        ui.show(id!(plate_clear), matches!(printer.state.gcode_state.as_deref(), Some("FINISH" | "FAILED")));
+        ui.active(id!(flow_cali), options.flow_calibration).active(id!(timelapse), options.timelapse).active(id!(plate_clear), options.plate_clear);
     }
 }
 
@@ -1716,11 +1653,9 @@ impl FabPrinterPanel {
     /// it (its job, the Job panel, syncs itself); with none in use, what to do.
     fn sync_job_tab(&self, cx: &mut Cx, p: &PrintState) {
         use crate::print::job_list::{jobs_count, FabJobRows, JobsOf};
-        let v = &self.view;
         let in_use = p.links.picked != PrinterChoice::None;
-        v.widget(cx, ids!(jobs_body.jobs_none)).set_visible(cx, !in_use);
-        let active = v.widget(cx, ids!(jobs_body.jobs_active));
-        active.set_visible(cx, in_use && self.active_shows(p));
+        let active = self.view.widget(cx, ids!(jobs_body.jobs_active));
+        self.view.ui(cx).show(ids!(jobs_body.jobs_none), !in_use).show(ids!(jobs_body.jobs_active), in_use && self.active_shows(p));
         let Some(id) = p.links.picked.id() else { return };
         let title = p.links.choices.iter().find(|(c, _)| *c == p.links.picked).map(|(_, t)| t.clone()).unwrap_or_default();
         active.as_prop_section().header().label(cx, ids!(hdr.title)).set_text(cx, &title);
@@ -1736,8 +1671,7 @@ impl FabPrinterPanel {
         if let Some(mut pill) = pill.borrow_mut() {
             pill.draw_bg.set_dyn_instance(cx, id!(state), &[dot as f32]);
         }
-        pill.label(cx, ids!(text)).set_text(cx, &text);
-        active.label(cx, ids!(sent_none)).set_visible(cx, count == 0);
+        active.ui(cx).text(ids!(pill.text), text).show(id!(sent_none), count == 0);
         if let Some(mut rows) = active.widget(cx, ids!(sent_rows)).borrow_mut::<FabJobRows>() {
             rows.of = of;
         }
@@ -1763,24 +1697,24 @@ impl FabPrinterPanel {
         shows(&self.query_words, &title)
     }
 
-    /// Where the printability errors are, one press each: the confirm card's button. The errors.
-    fn show_issue(&self, cx: &mut Cx, confirm: &WidgetRef, p: &PrintState) -> Vec<usize> {
-        let show = confirm.button(cx, ids!(show_issue));
-        if p.calibration_error.is_some() || p.calibration_wait().is_some() {
-            show.set_visible(cx, false);
-            return Vec::new();
-        }
-        let errors = p.print_errors();
-        show.set_visible(cx, !errors.is_empty());
-        if !errors.is_empty() {
-            let next = self.next_issue % errors.len();
-            let of = if errors.len() > 1 { format!(" ({} of {})", next + 1, errors.len()) } else { String::new() };
-            show.set_text(cx, &match p.report().issues[errors[next]].layer {
-                Some(layer) => format!("Show layer {}{of}", layer + 1),
-                None => format!("Show it{of}"),
-            });
-        }
-        errors
+    /// What stops the print on the confirm card, a button to each printability error, and the
+    /// box that prints anyway, `on` when ticked, for when those errors alone stop it (`rest_ready`).
+    fn show_blockers(&self, ui: &mut Ui, p: &PrintState, accepted: bool, blocker: Option<&str>, on: bool, rest_ready: bool) {
+        // Accepted printability errors stay named, above whatever else stops Start print.
+        let accepted = accepted.then(|| p.errors_text()).flatten();
+        let said: Vec<&str> = accepted.as_deref().into_iter().chain(blocker).collect();
+        ui.text_or_hide(id!(blocker), (!said.is_empty()).then(|| said.join("\n")));
+        let errors = if p.calibration_error.is_some() || p.calibration_wait().is_some() { Vec::new() } else { p.print_errors() };
+        let count = errors.len();
+        ui.text_or_hide(id!(show_issue), (count > 0).then(|| {
+            let next = self.next_issue % count;
+            let of = if count > 1 { format!(" ({} of {count})", next + 1) } else { String::new() };
+            p.report().issues[errors[next]].layer.map_or_else(|| format!("Show it{of}"), |layer| format!("Show layer {}{of}", layer + 1))
+        }));
+        let problems = if count == 1 { "this problem".to_string() } else { format!("these {count} problems") };
+        let overridable = count > 0 && rest_ready;
+        ui.text_or_hide(id!(accept), overridable.then(|| format!("Print anyway, with {problems}")));
+        if overridable { ui.active(id!(accept), on); }
     }
 
     /// The resin printer: linked or not, its job outside Monitor, and the confirm card that asks
@@ -1788,18 +1722,12 @@ impl FabPrinterPanel {
     fn sync_resin(&mut self, cx: &mut Cx, state: &AppState, r: &resin::ResinShow) {
         use resin::{Linked, ResinStage, Route, Sticks};
         let p = &state.print;
-        let v = &self.view;
-        for path in [ids!(body.trays_card), ids!(body.stats_card), ids!(body.job_stats_card), ids!(body.map_card)] {
-            v.widget(cx, path).set_visible(cx, false);
-        }
+        let ui = &mut self.view.widget(cx, ids!(body)).ui(cx);
+        ui.show(id!(trays_card), false).show(id!(stats_card), false).show(id!(job_stats_card), false).show(id!(map_card), false);
         // a resin printer has no camera on Fab's link, nor filament to calibrate
-        for path in [ids!(body.card.pop_tip), ids!(body.card.cam_box), ids!(body.card.floating)] {
-            v.widget(cx, path).set_visible(cx, false);
-        }
-        v.widget(cx, ids!(body.calibrate_part)).set_visible(cx, false);
+        ui.show(ids!(card.pop_tip), false).show(ids!(card.cam_box), false).show(ids!(card.floating), false).show(id!(calibrate_part), false);
         let job = p.resin_job.as_ref();
         let stick = r.route == Route::Stick;
-        let none = v.view(cx, ids!(body.none));
         let (title, text) = match (&r.linked, &r.sticks) {
             (_, Sticks::Looking) if stick => ("Looking for USB sticks", String::new()),
             (_, Sticks::Found(found)) if stick && found.is_empty() => ("No USB stick found", resin::NO_STICK.to_string()),
@@ -1810,25 +1738,19 @@ impl FabPrinterPanel {
             (Linked::Missing(why), _) => ("The resin printer can't be read", format!("{why}. {}", resin::NO_RESIN_PRINTER)),
             (Linked::Found(_), _) => ("", String::new()),
         };
-        none.set_visible(cx, !title.is_empty());
-        none.label(cx, ids!(title)).set_text(cx, title);
-        none.label(cx, ids!(text)).set_text(cx, &text);
+        ui.show(id!(none), !title.is_empty()).text(ids!(none.title), title).text(ids!(none.text), text);
         // the resin printer's own section (the filament printers below it)
-        let active = v.widget(cx, ids!(body.active));
-        let card = v.widget(cx, ids!(body.card));
         let shown = match &r.linked {
             _ if stick => Some(r.printer.as_str()),
             Linked::Found(name) => Some(name.as_str()),
             _ => None,
         };
-        card.set_visible(cx, shown.is_some());
-        active.set_visible(cx, true);
-        active.as_prop_section().header().label(cx, ids!(hdr.title)).set_text(cx, shown.map_or("Resin printer", |name| job.map_or(name, |j| j.printer.as_str())));
+        ui.show(id!(card), shown.is_some()).show(id!(active), true);
+        ui.at(id!(active)).as_prop_section().header().ui(ui.cx).text(ids!(hdr.title), shown.map_or("Resin printer", |name| job.map_or(name, |j| j.printer.as_str())));
         if shown.is_none() {
-            self.set_pill(cx, 0.0, "Not linked");
-        }
-        if let Some(_name) = shown {
-            set_status_rows(cx, &card, &[("Kind".to_string(), if stick { "Prints from a USB stick" } else { "Resin printer on Fab's link" }.to_string())]);
+            self.set_pill(ui.cx, 0.0, "Not linked");
+        } else {
+            set_status_rows(ui.within(id!(card)), &[("Kind".to_string(), if stick { "Prints from a USB stick" } else { "Resin printer on Fab's link" }.to_string())]);
             let (pill_state, pill_text) = match job {
                 Some(j) if matches!(j.stage, ResinStage::Saving { .. }) => (2.0, "Saving"),
                 _ if stick => (1.0, "USB stick"),
@@ -1837,59 +1759,36 @@ impl FabPrinterPanel {
                 Some(_) => (2.0, "Printing"),
                 None => (1.0, "Linked"),
             };
-            self.set_pill(cx, pill_state, pill_text);
-            card.label(cx, ids!(note)).set_text(cx, "");
-            card.view(cx, ids!(controls)).set_visible(cx, false);
+            self.set_pill(ui.cx, pill_state, pill_text);
+            ui.text(ids!(card.note), "").show(ids!(card.controls), false);
         }
         // the job on its way or on the printer; Monitor shows it at the top of its view
-        v.widget(cx, ids!(body.job)).set_visible(cx, job.is_some() && !state.ui.in_mode(crate::api::PlateMode::Monitor));
+        ui.show(id!(job), job.is_some() && !state.ui.in_mode(crate::api::PlateMode::Monitor));
 
         // the orientation test, for a printer that prints from a stick
-        let orient = v.widget(cx, ids!(body.orient));
-        orient.set_visible(cx, stick);
-        orient.label(cx, ids!(text)).set_text(cx, resin::TEST_TEXT);
-        let status = resin::test_status(r);
-        orient.label(cx, ids!(status)).set_visible(cx, status.is_some());
-        orient.label(cx, ids!(status)).set_text(cx, status.as_deref().unwrap_or(""));
-        orient.button(cx, ids!(save)).set_visible(cx, !matches!(r.test, resin::TestFile::Saving { .. }));
+        ui.show(id!(orient), stick).text(ids!(orient.text), resin::TEST_TEXT).text_or_hide(ids!(orient.status), resin::test_status(r));
+        ui.show(ids!(orient.save), !matches!(r.test, resin::TestFile::Saving { .. }));
 
         // the confirm card: open from the press until Cancel or Start print
-        let confirm = v.widget(cx, ids!(body.confirm));
-        confirm.set_visible(cx, p.confirm_print == Some(PrintConfirm::Resin));
-        if p.confirm_print == Some(PrintConfirm::Resin) {
+        let ui = &mut ui.within(id!(confirm));
+        let open = p.confirm_print == Some(PrintConfirm::Resin);
+        ui.root().set_visible(ui.cx, open);
+        if open {
             self.start_press = Some(PrintAction::SendResin { stack: r.stack });
-            confirm.view(cx, ids!(speed_row)).set_visible(cx, false);
+            ui.show(id!(speed_row), false);
         }
         let empty = state.plate.parts.is_empty();
-        confirm.label(cx, ids!(question)).set_text(cx, &resin::question(r, empty));
         // the stick it goes to, when there is more than one to pick from
         let pick = matches!(&r.sticks, Sticks::Found(found) if stick && found.len() > 1);
-        confirm.view(cx, ids!(stick_row)).set_visible(cx, pick);
+        ui.text(id!(question), resin::question(r, empty)).show(id!(stick_row), pick);
         if let Some(s) = r.picked_stick().filter(|_| pick) {
-            confirm.view(cx, ids!(stick_row.stick)).label(cx, ids!(label)).set_text(cx, &s.name);
+            ui.text(ids!(stick_row.stick.label), &s.name);
         }
-        confirm.view(cx, ids!(progress)).set_visible(cx, false);
-        confirm.label(cx, ids!(check)).set_visible(cx, false);
-        let blocker = resin::blocker(p, r);
-        // accepted printability errors stay named, above whatever else stops Start print
-        let accepted = resin::errors_accepted(r).then(|| p.errors_text()).flatten();
-        let said: Vec<&str> = accepted.as_deref().into_iter().chain(blocker.as_deref()).collect();
-        confirm.label(cx, ids!(blocker)).set_text(cx, &said.join("\n"));
-        confirm.label(cx, ids!(blocker)).set_visible(cx, !said.is_empty());
-        confirm.button(cx, ids!(buttons.go)).set_visible(cx, resin::can_print(p, r, empty));
-        confirm.button(cx, ids!(buttons.go)).set_text(cx, if stick { "Save to the stick" } else { "Start print" });
-        let errors = self.show_issue(cx, &confirm, p);
-        let accept = confirm.check_box(cx, ids!(accept));
-        let overridable = !errors.is_empty() && r.ready && resin::firm_blocker(p, r).is_none();
-        accept.set_visible(cx, overridable);
-        if overridable {
-            accept.set_text(cx, &if errors.len() == 1 { "Print anyway, with this problem".to_string() } else { format!("Print anyway, with these {} problems", errors.len()) });
-            accept.set_active(cx, resin::errors_accepted(r), Animate::No);
-        }
-        // a filament printer's options
-        for path in [ids!(flow_cali), ids!(timelapse), ids!(plate_clear)] {
-            confirm.check_box(cx, path).set_visible(cx, false);
-        }
+        ui.show(ids!(buttons.go), resin::can_print(p, r, empty)).text(ids!(buttons.go), if stick { "Save to the stick" } else { "Start print" });
+        let accepted = resin::errors_accepted(r);
+        self.show_blockers(ui, p, accepted, resin::blocker(p, r).as_deref(), accepted, r.ready && resin::firm_blocker(p, r).is_none());
+        // a filament printer's progress, check and options
+        ui.show(id!(progress), false).show(id!(check), false).show(id!(flow_cali), false).show(id!(timelapse), false).show(id!(plate_clear), false);
     }
 }
 
@@ -1928,17 +1827,15 @@ impl Widget for FabPrinterPanel {
             self.view.redraw(cx);
         }
         // the Printers tab or the Jobs tab
-        for (path, jobs) in [(ids!(editor_bar.printers_tab), false), (ids!(editor_bar.jobs_tab), true)] {
-            if self.view.button(cx, path).clicked(actions) && self.jobs_view != jobs {
-                self.jobs_view = jobs;
-                self.view.redraw(cx);
+        for id in self.view.clicks(cx, actions) {
+            match id {
+                id!(printers_tab) | id!(jobs_tab) => self.jobs_view = id == id!(jobs_tab),
+                id!(raw_button) => self.raw_open = !self.raw_open,
+                _ => continue,
             }
-        }
-        self.link_actions(cx, actions, &state.print);
-        if self.view.widget(cx, ids!(body.stats_card)).button(cx, ids!(raw_button)).clicked(actions) {
-            self.raw_open = !self.raw_open;
             self.view.redraw(cx);
         }
+        self.link_actions(cx, actions, &state.print);
         // the USB stick the print is saved to
         if let Some(resin::Sticks::Found(found)) = state.print.resin.as_ref().map(|r| &r.sticks) {
             for a in ui_actions(actions) {
@@ -1962,43 +1859,41 @@ impl Widget for FabPrinterPanel {
                 cx.action(PrintAction::SetVirtualSpeed(dest.clone(), speed));
             }
         }
-        if confirm.button(cx, ids!(buttons.cancel)).clicked(actions) {
-            cx.action(PrintAction::AskPrint(false));
-        }
-        if confirm.button(cx, ids!(buttons.go)).clicked(actions) {
-            if let Some(press) = &self.start_press { cx.action(press.clone()); }
-        }
-        if confirm.button(cx, ids!(show_issue)).clicked(actions) {
-            let errors = state.print.print_errors();
-            if !errors.is_empty() {
-                let next = self.next_issue % errors.len();
-                self.next_issue = next + 1;
-                cx.action(PrintAction::SelectIssue(errors[next]));
+        for id in confirm.clicks(cx, actions) {
+            match id {
+                id!(cancel) => cx.action(PrintAction::AskPrint(false)),
+                id!(go) => if let Some(press) = &self.start_press { cx.action(press.clone()); }
+                id!(show_issue) => {
+                    let errors = state.print.print_errors();
+                    if !errors.is_empty() {
+                        let next = self.next_issue % errors.len();
+                        self.next_issue = next + 1;
+                        cx.action(PrintAction::SelectIssue(errors[next]));
+                    }
+                }
+                _ => {}
             }
         }
-        for (path, option) in [(ids!(flow_cali), PrintOption::FlowCalibration), (ids!(timelapse), PrintOption::Timelapse), (ids!(plate_clear), PrintOption::PlateClear)] {
-            if let Some(on) = confirm.check_box(cx, path).changed(actions) {
-                cx.action(PrintAction::SetPrintOption(option, on));
-            }
+        for (id, on) in confirm.checks(cx, actions) {
+            let option = match id {
+                id!(flow_cali) => PrintOption::FlowCalibration,
+                id!(timelapse) => PrintOption::Timelapse,
+                id!(plate_clear) => PrintOption::PlateClear,
+                id!(accept) => { cx.action(PrintAction::AcceptErrors(on)); continue }
+                _ => continue,
+            };
+            cx.action(PrintAction::SetPrintOption(option, on));
         }
-        if let Some(on) = confirm.check_box(cx, ids!(accept)).changed(actions) {
-            cx.action(PrintAction::AcceptErrors(on));
-        }
-        let card = v.widget(cx, ids!(body.card));
-        if let Some(dest) = &self.control_destination {
-            if card.button(cx, ids!(controls.clear)).clicked(actions) {
-                cx.action(PrintAction::PrinterControl(dest.clone(), PrinterControl::ClearError));
-            }
-            if card.button(cx, ids!(controls.storage)).clicked(actions) {
-                cx.action(PrintAction::PrinterControl(dest.clone(), PrinterControl::CheckStorage));
-            }
-        }
-        // the camera pops out to float over the window, and back
-        if v.button(cx, ids!(body.card.pop_out)).clicked(actions) {
-            cx.action(crate::ui::stage::StageAction::CameraPip(!state.ui.camera_pip));
-        }
-        if v.button(cx, ids!(body.card.back)).clicked(actions) {
-            cx.action(crate::ui::stage::StageAction::CameraPip(false));
+        for id in v.widget(cx, ids!(body.card)).clicks(cx, actions) {
+            let control = match id {
+                id!(clear) => PrinterControl::ClearError,
+                id!(storage) => PrinterControl::CheckStorage,
+                // the camera pops out to float over the window, and back
+                id!(pop_out) => { cx.action(StageAction::CameraPip(!state.ui.camera_pip)); continue }
+                id!(back) => { cx.action(StageAction::CameraPip(false)); continue }
+                _ => continue,
+            };
+            if let Some(dest) = &self.control_destination { cx.action(PrintAction::PrinterControl(dest.clone(), control)); }
         }
         if v.widget(cx, ids!(body.orient)).button(cx, ids!(save)).clicked(actions) {
             cx.action(PrintAction::SaveOrientationTest);
@@ -2022,15 +1917,11 @@ impl Widget for FabPrinterPanel {
             }
         }
         // the tab shown, and its body
-        self.view.widget(cx, ids!(body)).set_visible(cx, !self.jobs_view);
-        self.view.widget(cx, ids!(jobs_body)).set_visible(cx, self.jobs_view);
-        // the switch names the view not shown
-        self.view.widget(cx, ids!(editor_bar.printers_tab)).set_visible(cx, self.jobs_view);
-        self.view.widget(cx, ids!(editor_bar.jobs_tab)).set_visible(cx, !self.jobs_view);
+        self.view.ui(cx).show(id!(body), !self.jobs_view).show(id!(jobs_body), self.jobs_view)
+            // the switch names the view not shown
+            .show(ids!(editor_bar.printers_tab), self.jobs_view).show(ids!(editor_bar.jobs_tab), !self.jobs_view);
         if let Some(state) = scope.data.get::<AppState>() {
             self.sync_job_tab(cx, &state.print);
-        }
-        if let Some(state) = scope.data.get::<AppState>() {
             self.sync(cx, state);
         }
         let step = self.view.draw_walk(cx, scope, walk);

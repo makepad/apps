@@ -22,8 +22,11 @@ use makepad_widgets_core::*;
 const COLOR_MENU: LiveId = id!(fab_analysis_slice_color);
 const STUDY_AS_MENU: LiveId = id!(fab_analysis_force_study_as);
 
-const STATS: [&[LiveId]; STAT_ROWS] = [ids!(r0), ids!(r1), ids!(r2), ids!(r3), ids!(r4), ids!(r5), ids!(r6)];
-const FLOOR: [&[LiveId]; FLOOR_ROWS] = [ids!(q0), ids!(q1), ids!(q2), ids!(q3), ids!(q4)];
+const STATS: [LiveId; STAT_ROWS] = [id!(r0), id!(r1), id!(r2), id!(r3), id!(r4), id!(r5), id!(r6)];
+const FLOOR: [LiveId; FLOOR_ROWS] = [id!(q0), id!(q1), id!(q2), id!(q3), id!(q4)];
+
+const OVERLAYS: [(LiveId, SurfaceOverlay); 3] =
+    [(id!(ov_none), SurfaceOverlay::None), (id!(ov_overhangs), SurfaceOverlay::Overhangs), (id!(ov_thin_walls), SurfaceOverlay::ThinWalls)];
 
 /// Which top-level accordion section of the Analysis editor to focus/unfold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -458,23 +461,14 @@ impl FabAnalysisPanel {
         } else {
             Some((slice_status(p).0, matches!(p.status, SliceStatus::Failed(_)) || export_failure(p).is_some()))
         };
-        let label = self.view.label(cx, ids!(body.slice_slot.slice.slice_status));
-        label.set_visible(cx, line.is_some());
-        let (text, error) = line.unwrap_or_default();
-        label.set_text(cx, &text);
-        if let Some(mut lbl) = label.borrow_mut() {
+        let error = line.as_ref().is_some_and(|line| line.1);
+        self.view.ui(cx).text_or_hide(id!(slice_status), line.map(|line| line.0));
+        if let Some(mut lbl) = self.view.label(cx, ids!(slice_status)).borrow_mut() {
             lbl.draw_text.set_dyn_instance(cx, id!(error), &[if error { 1.0 } else { 0.0 }]);
         };
     }
 
-    fn sync_radios(&self, cx: &mut Cx, host: &ViewRef, ids: &[&[LiveId]], on: Option<usize>) {
-        for (i, id) in ids.iter().enumerate() {
-            let r = host.radio_button(cx, id);
-            if r.active(cx) != (on == Some(i)) {
-                r.set_active(cx, on == Some(i), Animate::No);
-            }
-        }
-    }
+
 
     fn all_headers(&self, cx: &Cx) -> Vec<WidgetRef> {
         [
@@ -556,66 +550,59 @@ impl Widget for FabAnalysisPanel {
                 cx.action(PrintAction::SetColorBy(*c));
             }
         }
-        let shows = slice.view(cx, ids!(slice_display.shows_row.shows));
-        if shows.radio_button(cx, ids!(show_paths)).clicked(actions) {
-            cx.action(PrintAction::PrintedSurface(false));
-        }
-        if shows.radio_button(cx, ids!(show_surface)).clicked(actions) {
-            cx.action(PrintAction::PrintedSurface(true));
-        }
-        if slice.button(cx, ids!(slice_compare.compare_controls.compare_box.compare_modes)).clicked(actions) {
-            cx.action(PrintAction::Compare(!state.print.showing_b));
-        }
-        if let Some(on) = slice.check_box(cx, ids!(slice_compare.compare_controls.compare_planar)).changed(actions) {
-            cx.action(PrintAction::ComparePlanar(on));
-        }
-        if let Some(on) = slice.check_box(cx, ids!(slice_display.resin.hang)).changed(actions) {
-            cx.action(PrintAction::ResinUpright(!on));
-        }
-        let shading = slice.view(cx, ids!(slice_display.shading_row.shading));
-        for (path, overlay) in [
-            (ids!(ov_none), SurfaceOverlay::None),
-            (ids!(ov_overhangs), SurfaceOverlay::Overhangs),
-            (ids!(ov_thin_walls), SurfaceOverlay::ThinWalls),
-        ] {
-            if shading.radio_button(cx, path).clicked(actions) {
-                cx.action(PrintAction::SurfaceOverlay(overlay));
+        for id in slice.clicks(cx, actions) {
+            match id {
+                id!(show_paths) => cx.action(PrintAction::PrintedSurface(false)),
+                id!(show_surface) => cx.action(PrintAction::PrintedSurface(true)),
+                id!(compare_modes) => cx.action(PrintAction::Compare(!state.print.showing_b)),
+                id!(fix) => if let Some(object) = fixable_object(state) {
+                    cx.action(PartAction::MakePrintable { object });
+                }
+                _ => if let Some(overlay) = choice_of(&OVERLAYS, id) { cx.action(PrintAction::SurfaceOverlay(overlay)); }
             }
         }
-        if let Some(on) = slice.check_box(cx, ids!(slice_display.markers_row.markers)).changed(actions) {
-            cx.action(PrintAction::Markers(on));
-        }
-        if slice.button(cx, ids!(slice_printability.fix)).clicked(actions) {
-            if let Some(object) = fixable_object(state) {
-                cx.action(PartAction::MakePrintable { object });
+        for (id, on) in slice.checks(cx, actions) {
+            match id {
+                id!(compare_planar) => cx.action(PrintAction::ComparePlanar(on)),
+                id!(hang) => cx.action(PrintAction::ResinUpright(!on)),
+                id!(markers) => cx.action(PrintAction::Markers(on)),
+                _ => {}
             }
         }
 
         // ---- Strength actions ----
         if state.ui.on_screen(Editor::Analysis) {
             let strength = self.view.widget(cx, ids!(body.strength_slot.strength));
-            if let Some(text) = strength.text_input(cx, ids!(min)).changed(actions) {
-                cx.action(StrengthAction::MinThickness(text));
-            }
-            if let Some(text) = strength.text_input(cx, ids!(max_angle)).changed(actions) {
-                cx.action(StrengthAction::MaxAngle(text));
+            for (id, text) in strength.text_changes(cx, actions) {
+                match id {
+                    id!(min) => cx.action(StrengthAction::MinThickness(text.into())),
+                    id!(max_angle) => cx.action(StrengthAction::MaxAngle(text.into())),
+                    _ => {}
+                }
             }
             if let Some(goal) = strength.drop_down(cx, ids!(goal)).changed(actions) {
                 cx.action(StrengthAction::Goal(goal));
             }
-            if strength.button(cx, ids!(find)).clicked(actions) {
-                cx.action(StrengthAction::Find);
-            }
-            if strength.button(cx, ids!(apply)).clicked(actions) {
-                cx.action(StrengthAction::Apply);
+            for id in strength.clicks(cx, actions) {
+                match id {
+                    id!(find) => cx.action(StrengthAction::Find),
+                    id!(apply) => cx.action(StrengthAction::Apply),
+                    _ => {}
+                }
             }
         }
 
         // ---- Force actions ----
         let force = self.view.widget(cx, ids!(body.force_slot.force));
-        if force.button(cx, ids!(to_job)).clicked(actions) {
-            cx.action(ShowPanel(Editor::Printer));
-            cx.action(crate::print::panel::ShowJobTab);
+        for id in force.clicks(cx, actions) {
+            match id {
+                id!(to_job) => {
+                    cx.action(ShowPanel(Editor::Printer));
+                    cx.action(crate::print::panel::ShowJobTab);
+                }
+                id!(find_floor) => cx.action(ForceAction::FindFloor),
+                _ => {}
+            }
         }
         if let Some(anchor) = dropdown_clicked(actions, STUDY_AS_MENU) {
             let items = state.force.filaments.iter().enumerate().map(|(i, n)| MenuItem::new(LiveId(i as u64 + 1), n)).collect();
@@ -633,9 +620,7 @@ impl Widget for FabAnalysisPanel {
         if let Some(d) = force.value_input(cx, ids!(deform)).changed(actions) {
             cx.action(ForceAction::Deform(d));
         }
-        if force.button(cx, ids!(find_floor)).clicked(actions) {
-            cx.action(ForceAction::FindFloor);
-        }
+
         if force.fab_busy_line(cx, ids!(busy)).acted(actions) {
             let missing = state.force.hub == ForceHub::Missing;
             cx.action(if missing { ForceAction::StartHub } else { ForceAction::Refine });
@@ -678,68 +663,51 @@ impl Widget for FabAnalysisPanel {
             if self.slice_synced != Some(key) {
                 self.slice_synced = Some(key);
                 let has_planar = p.preview.as_ref().is_some_and(|pv| pv.modes.iter().any(|m| m.mode == 8));
-                slice.view(cx, ids!(slice_compare.compare_controls)).set_visible(cx, p.compare.is_some() || has_planar);
-                slice.view(cx, ids!(slice_compare.compare_controls.compare_box)).set_visible(cx, p.compare.is_some());
-                slice.label(cx, ids!(slice_compare.compare_controls.compare_box.compare_label))
-                    .set_text(cx, if p.showing_b { "Modes off" } else { "Modes on" });
-                let planar = slice.check_box(cx, ids!(slice_compare.compare_controls.compare_planar));
-                planar.set_visible(cx, has_planar);
-                planar.set_active(cx, p.play.compare_planar, Animate::No);
-                let stats = slice.label(cx, ids!(slice_compare.mode_stats));
-                stats.set_visible(cx, !p.mode_stats.is_empty());
-                stats.set_text(cx, &p.mode_stats);
-                slice.widget(cx, ids!(slice_compare)).set_visible(cx, p.compare.is_some() || has_planar || !p.mode_stats.is_empty());
+                let (compare, stats) = (p.compare.is_some(), !p.mode_stats.is_empty());
+                let ui = &mut slice.ui(cx);
+                ui.show(id!(slice_compare), compare || has_planar || stats).show(id!(compare_controls), compare || has_planar);
+                ui.show(id!(compare_box), compare).text(id!(compare_label), if p.showing_b { "Modes off" } else { "Modes on" });
+                ui.show(id!(compare_planar), has_planar).active(id!(compare_planar), p.play.compare_planar);
+                ui.text_or_hide(id!(mode_stats), stats.then_some(&p.mode_stats));
             }
             let resin = p.resin_shown().is_some();
-            slice.view(cx, ids!(slice_display.shows_row)).set_visible(cx, !resin);
-            let shows = slice.view(cx, ids!(slice_display.shows_row.shows));
-            shows.radio_button(cx, ids!(show_paths)).set_active(cx, !p.finish, Animate::No);
-            shows.radio_button(cx, ids!(show_surface)).set_active(cx, p.finish, Animate::No);
-            slice.view(cx, ids!(slice_display.colors)).set_visible(cx, !p.finish && !resin);
-            slice.view(cx, ids!(slice_display.colors.color_by)).label(cx, ids!(label)).set_text(cx, p.play.color.label());
-            slice.view(cx, ids!(slice_display.resin)).set_visible(cx, resin);
-            slice.check_box(cx, ids!(slice_display.resin.hang)).set_active(cx, !p.upright, Animate::No);
-            let shading = slice.view(cx, ids!(slice_display.shading_row.shading));
-            shading.radio_button(cx, ids!(ov_none)).set_active(cx, p.overlay == SurfaceOverlay::None, Animate::No);
-            shading.radio_button(cx, ids!(ov_overhangs)).set_active(cx, p.overlay == SurfaceOverlay::Overhangs, Animate::No);
-            shading.radio_button(cx, ids!(ov_thin_walls)).set_active(cx, p.overlay == SurfaceOverlay::ThinWalls, Animate::No);
-            slice.check_box(cx, ids!(slice_display.markers_row.markers)).set_active(cx, !p.hide_markers, Animate::No);
+            let ui = &mut slice.ui(cx);
+            ui.show(id!(shows_row), !resin).choose(&[(id!(show_paths), false), (id!(show_surface), true)], Some(p.finish));
+            ui.show(id!(colors), !p.finish && !resin).text(ids!(color_by.label), p.play.color.label());
+            ui.show(id!(resin), resin).active(id!(hang), !p.upright).active(id!(markers), !p.hide_markers).choose(&OVERLAYS, Some(p.overlay));
             let fixable = fixable_object(state).is_some();
-            slice.button(cx, ids!(slice_printability.fix)).set_visible(cx, fixable);
-            slice.widget(cx, ids!(slice_legend)).set_visible(cx, has);
+            ui.show(id!(fix), fixable).show(id!(slice_legend), has);
             let legend_title = match p.overlay {
                 SurfaceOverlay::Overhangs if !p.play.active => "Overhang",
                 SurfaceOverlay::ThinWalls if !p.play.active => "Thin Walls",
                 _ => p.play.color.label(),
             };
-            slice.label(cx, ids!(slice_legend.legend_parts.key_box_slot.key_box.hdr.title)).set_text(cx, legend_title);
-            slice.widget(cx, ids!(slice_legend.legend_parts.material_box_slot.material_box))
-                .set_visible(cx, has && crate::print::timeline::legend_has_materials(state));
-            slice.widget(cx, ids!(slice_printability)).set_visible(cx, fixable || crate::print::timeline::issues_shown(p));
-            slice.widget(cx, ids!(slice_overhangs)).set_visible(cx, crate::print::support_list::has_lines(p));
+            ui.text(ids!(key_box.hdr.title), legend_title).show(id!(material_box), has && crate::print::timeline::legend_has_materials(state));
+            ui.show(id!(slice_printability), fixable || crate::print::timeline::issues_shown(p));
+            ui.show(id!(slice_overhangs), crate::print::support_list::has_lines(p));
             self.sync_slice_status(cx, p, has);
 
             // ---- Sync Strength ----
             let st_w = self.view.widget(cx, ids!(body.strength_slot.strength));
             let st = &state.ui.strength;
-            st_w.widget(cx, ids!(find)).set_disabled(cx, state.plate.parts.is_empty() || st.busy.is_some());
+
             let said = match st.busy {
                 Some(busy) => busy.to_string(),
                 None if st.stale => format!("{} The plate has changed: Find again.", st.note),
                 None => st.note.clone(),
             };
-            st_w.widget(cx, ids!(strength_note)).set_visible(cx, !said.is_empty());
-            st_w.label(cx, ids!(strength_note)).set_text(cx, &said);
+            let ui = &mut st_w.ui(cx);
+            ui.enable(id!(find), !state.plate.parts.is_empty() && st.busy.is_none());
+            ui.text_or_hide(id!(strength_note), (!said.is_empty()).then_some(said));
             let ticked = st.ticked().len();
-            st_w.widget(cx, ids!(apply_row)).set_visible(cx, st.rows.iter().any(|r| !r.fixes.is_empty()));
-            st_w.widget(cx, ids!(apply)).set_disabled(cx, ticked == 0 || st.busy.is_some() || st.stale);
-            st_w.button(cx, ids!(apply)).set_text(cx, &match ticked {
+            ui.show(id!(apply_row), st.rows.iter().any(|r| !r.fixes.is_empty()));
+            ui.enable(id!(apply), ticked > 0 && st.busy.is_none() && !st.stale).text(id!(apply), match ticked {
                 0 => "Apply".to_string(),
                 1 => "Apply 1 fix".to_string(),
                 count => format!("Apply {count} fixes"),
             });
-            st_w.widget(cx, ids!(strength_after)).set_visible(cx, !st.after.is_empty());
-            st_w.label(cx, ids!(strength_after)).set_text(cx, &st.after.join("\n"));
+            ui.text_or_hide(id!(strength_after), (!st.after.is_empty()).then(|| st.after.join("\n")));
+            ui.selected(id!(goal), st.goal);
             let min_in = st_w.text_input(cx, ids!(min));
             if min_in.text() != st.min_thickness {
                 min_in.set_text(cx, &st.min_thickness);
@@ -748,7 +716,7 @@ impl Widget for FabAnalysisPanel {
             if max_in.text() != st.max_angle {
                 max_in.set_text(cx, &st.max_angle);
             }
-            st_w.drop_down(cx, ids!(goal)).set_selected_item(cx, st.goal);
+
 
             // ---- Sync Force ----
             let f_w = self.view.widget(cx, ids!(body.force_slot.force));
@@ -759,22 +727,18 @@ impl Widget for FabAnalysisPanel {
                 (true, true) => f.part.clone(),
                 (true, false) => format!("{} · {}", f.part, f.material),
             };
-            let part_lbl = f_w.label(cx, ids!(part));
-            part_lbl.set_visible(cx, !head.is_empty());
-            part_lbl.set_text(cx, &head);
-            f_w.widget(cx, ids!(to_job)).set_visible(cx, named && !f.material.is_empty());
-            f_w.view(cx, ids!(study_as_row)).set_visible(cx, f.strengthless.is_some());
             let picked = f.study_as.and_then(|i| f.filaments.get(i)).map_or("Pick one", |n| n.as_str());
-            f_w.view(cx, ids!(study_as)).label(cx, ids!(label)).set_text(cx, picked);
-            f_w.check_box(cx, ids!(solid)).set_active(cx, !f.as_printed, Animate::No);
+            let ui = &mut f_w.ui(cx);
+            ui.text_or_hide(id!(part), (!head.is_empty()).then_some(head)).show(id!(to_job), named && !f.material.is_empty());
+            ui.show(id!(study_as_row), f.strengthless.is_some()).text(ids!(study_as.label), picked).active(id!(solid), !f.as_printed);
+            for (id, field) in [id!(f_vm), id!(f_p1), id!(f_sf), id!(f_u)].into_iter().zip(ForceField::ALL) { ui.active(id, field == f.field); }
             if !f.as_printed {
                 let opts = f_w.widget(cx, ids!(force_subs.force_options));
                 if !opts.as_prop_section().is_open(cx) {
                     opts.as_prop_section().set_is_open(cx, true, Animate::No);
                 }
             }
-            let fields_host = f_w.view(cx, ids!(force_subs.force_display.fields));
-            self.sync_radios(cx, &fields_host, &[ids!(f_vm), ids!(f_p1), ids!(f_sf), ids!(f_u)], ForceField::ALL.iter().position(|x| *x == f.field));
+
             let (headline, rest) = match &f.refine {
                 Some(_) => ("Not converged".to_string(), f.status.as_str()),
                 None => (f.headline(), f.status.split_once(": ").map_or("", |(_, rest)| rest)),
@@ -793,41 +757,30 @@ impl Widget for FabAnalysisPanel {
             tip.extend((!f.print.is_empty()).then(|| f.print.clone()));
             tip.extend(f.how.iter().map(|(k, v)| format!("{k}: {v}")));
             f_w.fab_busy_line(cx, ids!(busy)).set(cx, f.busy, &headline, &tip.join("\n"), act);
-            let status_lbl = f_w.label(cx, ids!(force_status));
-            status_lbl.set_visible(cx, !rest.is_empty());
-            status_lbl.set_text(cx, rest);
+            let ui = &mut f_w.ui(cx);
+            ui.text_or_hide(id!(force_status), (!rest.is_empty()).then_some(rest));
             for (rows, ids) in [(&f.stats, &STATS[..]), (&f.floor.rows, &FLOOR[..])] {
                 for (i, id) in ids.iter().enumerate() {
-                    let row = f_w.view(cx, id);
-                    row.set_visible(cx, i < rows.len());
+                    ui.show(*id, i < rows.len());
                     if let Some((name, value)) = rows.get(i) {
-                        row.label(cx, ids!(stat)).set_text(cx, name);
-                        row.label(cx, ids!(value)).set_text(cx, value);
+                        ui.within(*id).text(id!(stat), name).text(id!(value), value);
                     }
                 }
             }
-            f_w.widget(cx, ids!(find_floor)).set_visible(cx, !f.floor.running);
-            let floor_lbl = f_w.label(cx, ids!(floor_status));
-            floor_lbl.set_visible(cx, !f.floor.status.is_empty());
-            floor_lbl.set_text(cx, &f.floor.status);
+            ui.show(id!(find_floor), !f.floor.running).text_or_hide(id!(floor_status), (!f.floor.status.is_empty()).then_some(&f.floor.status));
             let deform_in = f_w.value_input(cx, ids!(deform));
             if !deform_in.is_interacting() && deform_in.value() != f.deform {
                 deform_in.set_value(cx, f.deform);
             }
-            let note = match f.scene.as_ref().filter(|s| s.answer.is_some()) {
-                Some(s) => format!("x{}", round_factor(magnify(s, f.deform))),
-                None => String::new(),
-            };
-            f_w.label(cx, ids!(deform_note)).set_text(cx, &note);
+            let note = f.scene.as_ref().filter(|s| s.answer.is_some()).map(|s| format!("x{}", round_factor(magnify(s, f.deform))));
+            f_w.ui(cx).text(id!(deform_note), note.unwrap_or_default());
 
             // ---- Sync Mechanics ----
             let m_w = self.view.widget(cx, ids!(body.mechanics_slot.mechanics));
             let m = &state.mech;
             let c = &m.check;
-            m_w.widget(cx, ids!(mech_subs.mech_check)).set_visible(cx, c.joints > 0);
             m_w.fab_busy_line(cx, ids!(mech_subs.mech_check.check)).set(cx, c.job, &check_line(c), CHECK_TIP, Some("Check joints"));
-            m_w.label(cx, ids!(mech_subs.mech_check.check_rows)).set_visible(cx, c.joints > 0 && !c.rows.is_empty());
-            m_w.label(cx, ids!(mech_subs.mech_check.check_rows)).set_text(cx, &c.rows.join("\n"));
+
             let m_status = if m.ready {
                 let mut status = format!("{:.2} s", m.time);
                 if m.lead.is_some() {
@@ -841,12 +794,11 @@ impl Widget for FabAnalysisPanel {
             };
             let m_status = if m.ready && !m.pinned.is_empty() { format!("{m_status}  {} pinned", m.pinned.len()) } else { m_status };
             let m_status = if m.ready && !m.status.is_empty() { format!("{m_status}  {}", m.status) } else { m_status };
-            m_w.label(cx, ids!(mech_status)).set_text(cx, &m_status);
-            m_w.label(cx, ids!(verdict)).set_visible(cx, !m.verdict.is_empty());
-            m_w.label(cx, ids!(verdict)).set_text(cx, &m.verdict);
-            m_w.label(cx, ids!(joints)).set_visible(cx, !m.joints.is_empty() || !m.strings.is_empty());
-            m_w.label(cx, ids!(joints)).set_text(cx, &joint_lines(m));
-            m_w.widget(cx, ids!(mech_subs.mech_motors)).set_visible(cx, m.joints.iter().any(|j| j.motor.is_some()));
+            let ui = &mut m_w.ui(cx);
+            ui.show(id!(mech_check), c.joints > 0).text_or_hide(id!(check_rows), (c.joints > 0 && !c.rows.is_empty()).then(|| c.rows.join("\n")));
+            ui.text(id!(mech_status), m_status).text_or_hide(id!(verdict), (!m.verdict.is_empty()).then_some(&m.verdict));
+            ui.text_or_hide(id!(joints), (!m.joints.is_empty() || !m.strings.is_empty()).then(|| joint_lines(m)));
+            ui.show(id!(mech_motors), m.joints.iter().any(|j| j.motor.is_some()));
         }
 
         // Toolbar search filters across all four analysis sections.

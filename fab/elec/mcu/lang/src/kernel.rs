@@ -239,8 +239,7 @@ fn rewrite(items: Vec<Item>) -> Result<Vec<Item>, ShaderError> {
 /// items cannot redeclare them.
 pub fn compile_kernel(source: &str, profile: &Profile, lines: &rt::KernelLines, consts: &[(&str, i32)]) -> Result<Compiled, Vec<ShaderError>> {
     let error = |e| vec![e];
-    let tokens = parse::lex(source).map_err(error)?;
-    let items = parse::Parser::new(&tokens).items().map_err(error)?;
+    let items = parse::parse(source).map_err(error)?;
     let mut prelude = makepad_script_compute::parse_prelude(PRELUDE, source.len());
     let own: HashSet<String> = items.iter().map(|i| i.name().to_owned()).collect();
     // Unlike ordinary prelude helpers, layout names cannot be shadowed by

@@ -59,7 +59,7 @@ script_mod! {
                         Label{text: "Robot" draw_text +: {color: #xf5f5e9 text_style: theme.font_bold{font_size: 21}}}
                         Caption{text: "UFACTORY 850"}
                         View{width: Fill height: 1}
-                        flange_mode := DropDown{visible: false width: 175 height: 34 labels: ["Flange: Hold to move" "Flange: A-B loop" "Flange: Off"] selected_item: 0}
+                        flange_mode := DropDown{visible: false width: 175 height: 34 labels: ["Flange: A-B loop" "Flange: Hold to move" "Flange: Off"] selected_item: 0}
                         link_badge := Caption{text: "Offline preview"}
                         quick_stop := DangerAction{visible: false width: 82 height: 34 text: "STOP"}
                     }

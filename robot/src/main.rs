@@ -830,6 +830,21 @@ impl App {
         }
     }
 
+    fn enter_free_drive_for_ab(&mut self) {
+        self.model.preview_target = false;
+        self.model.pending_loop_waypoints = None;
+        match self.controller.enter_manual_from_button() {
+            Ok(()) => {
+                self.model.button_teach = ButtonTeachPhase::WaitingPosA;
+                self.model.notice = ENTERING_FREE_DRIVE_AB.into();
+            }
+            Err(e) => {
+                self.model.button_teach = ButtonTeachPhase::Idle;
+                self.model.notice = format!("Could not enter Free-drive: {e}");
+            }
+        }
+    }
+
     fn advance_button_teach(&mut self, live: Option<&Sample>) {
         let Some(s) = live else {
             self.model.notice = "Connect to the UF850 first.".into();
@@ -845,16 +860,7 @@ impl App {
         //   captures Point A so the workflow is a clean 2-push teach (Point A -> Point B & loop).
         let reinit = should_enter_free_drive(self.model.button_teach, s.in_free_drive());
         if reinit {
-            match self.controller.enter_manual_from_button() {
-                Ok(()) => {
-                    self.model.button_teach = ButtonTeachPhase::WaitingPosA;
-                    self.model.notice = ENTERING_FREE_DRIVE_AB.into();
-                }
-                Err(e) => {
-                    self.model.button_teach = ButtonTeachPhase::Idle;
-                    self.model.notice = format!("Could not enter Free-drive: {e}");
-                }
-            }
+            self.enter_free_drive_for_ab();
             eprintln!(
                 "[robot] button_teach: {prev_phase:?} -> {:?} (reinit, mode={} state={} err={})",
                 self.model.button_teach, s.mode, s.state, s.error
@@ -895,9 +901,18 @@ impl App {
             _ => None,
         };
         let flange_mode = self.controller.flange_mode();
-        let flange_presses = self.controller.take_flange_presses();
-        if flange_presses > 0 && flange_mode == FlangeButtonMode::AbLoop {
-            self.advance_button_teach(live);
+        if flange_mode == FlangeButtonMode::AbLoop {
+            if live.is_some() {
+                if self.controller.take_flange_presses() > 0 {
+                    self.advance_button_teach(live);
+                }
+            } else if self.controller.is_looping() {
+                if self.controller.take_flange_presses() > 0 {
+                    self.enter_free_drive_for_ab();
+                }
+            } else if !matches!(link, Link::Connecting) {
+                let _ = self.controller.take_flange_presses();
+            }
         }
         // A rejected command replaces whatever hopeful notice the UI showed when queuing it.
         if let Some(failure) = self.controller.take_failure() {

@@ -51,18 +51,18 @@ const SERVO_DIAG_INTERVAL: Duration = Duration::from_secs(1);
 /// What the physical end-flange button does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FlangeButtonMode {
-    /// Holding the button free-drives the arm; releasing it locks the arm in Position mode.
-    #[default]
-    HoldToMove,
     /// Presses teach Point A and Point B, then the arm loops between them.
+    #[default]
     AbLoop,
+    /// Holding the button free-drives the arm; releasing it locks the arm in Position mode.
+    HoldToMove,
     /// The button is ignored and its register is not polled.
     Off,
 }
 
 impl FlangeButtonMode {
     /// Choices in the order of the toolbar drop-down.
-    pub const ALL: [Self; 3] = [Self::HoldToMove, Self::AbLoop, Self::Off];
+    pub const ALL: [Self; 3] = [Self::AbLoop, Self::HoldToMove, Self::Off];
 
     pub fn polls_button(self) -> bool {
         self != Self::Off
@@ -3172,13 +3172,14 @@ mod tests {
     }
 
     #[test]
-    fn hold_to_move_is_default_frees_on_press_and_locks_on_release() {
-        assert_eq!(FlangeButtonMode::default(), FlangeButtonMode::HoldToMove);
-        assert_eq!(FlangeButtonMode::ALL[0], FlangeButtonMode::HoldToMove);
-        assert_eq!(Controller::default().flange_mode(), FlangeButtonMode::HoldToMove);
+    fn ab_loop_is_default_and_hold_to_move_frees_on_press_and_locks_on_release() {
+        assert_eq!(FlangeButtonMode::default(), FlangeButtonMode::AbLoop);
+        assert_eq!(FlangeButtonMode::ALL[0], FlangeButtonMode::AbLoop);
+        assert_eq!(Controller::default().flange_mode(), FlangeButtonMode::AbLoop);
         let at = Instant::now();
         let ms = |n| at + Duration::from_millis(n);
         let mut feed = position_ready_feed(at);
+        feed.flange_mode = FlangeButtonMode::HoldToMove;
         let (tx, rx) = mpsc::sync_channel(1);
         let mut button = FlangeButton::new(at, feed.flange_mode);
         button.sample(&mut feed, &tx, ms(0), true);
@@ -3255,6 +3256,7 @@ mod tests {
             clock: Some(at),
             rich: Some((at, metadata(&rich).unwrap())),
             prev_actual_mode: Some(0),
+            flange_mode: FlangeButtonMode::HoldToMove,
             ..Default::default()
         };
         assert!(idle.on_measurement(at, measured(&actual_frame(16_000, 0.2)).unwrap()).is_none());

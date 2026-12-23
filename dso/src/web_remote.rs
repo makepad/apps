@@ -215,10 +215,23 @@ impl Remote {
     pub(crate) fn link(&self) -> Option<LinkState> { self.link.lock().unwrap().as_ref().map(RtcHost::state) }
 }
 
-/// This computer's own address on its network. The instrument's network service knows the
-/// instrument's.
+#[cfg(any(makepad_os, test))]
+fn usable_lan_ipv4(ip: Ipv4Addr) -> Option<Ipv4Addr> {
+    (!ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() && !ip.is_broadcast()).then_some(ip)
+}
+
+/// This computer's own address on its network. On MakepadOS, connecting a UDP socket to the mDNS
+/// multicast address resolves the bound physical LAN IPv4 without sending any packet or taking a
+/// WireGuard tunnel route.
 #[cfg(makepad_os)]
-pub(crate) fn lan_address() -> Option<Ipv4Addr> { None }
+pub(crate) fn lan_address() -> Option<Ipv4Addr> {
+    let sock = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    sock.connect((Ipv4Addr::new(224, 0, 0, 251), 5353)).ok()?;
+    match sock.local_addr().ok()? {
+        std::net::SocketAddr::V4(v4) => usable_lan_ipv4(*v4.ip()),
+        std::net::SocketAddr::V6(_) => None,
+    }
+}
 
 #[cfg(not(makepad_os))]
 pub(crate) fn lan_address() -> Option<Ipv4Addr> {
@@ -315,5 +328,14 @@ pub(crate) mod tests {
     fn a_link_fits_its_code() {
         let link = format!("{PEER_PAGE}?abcd#{}", "x".repeat(83));
         assert!(makepad_qr::Qr::encode(link.as_bytes()).unwrap().size <= 45);
+    }
+
+    #[test]
+    fn usable_lan_ipv4_rejects_non_host_addresses() {
+        assert_eq!(usable_lan_ipv4(Ipv4Addr::UNSPECIFIED), None);
+        assert_eq!(usable_lan_ipv4(Ipv4Addr::LOCALHOST), None);
+        assert_eq!(usable_lan_ipv4(Ipv4Addr::BROADCAST), None);
+        assert_eq!(usable_lan_ipv4(Ipv4Addr::new(224, 0, 0, 251)), None);
+        assert_eq!(usable_lan_ipv4(Ipv4Addr::new(192, 0, 2, 7)), Some(Ipv4Addr::new(192, 0, 2, 7)));
     }
 }

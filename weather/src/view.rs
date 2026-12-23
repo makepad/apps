@@ -358,7 +358,7 @@ impl WeatherLocations {
         list.set_item_range(cx, 0, rows.len());
         while let Some(i) = list.next_visible_item(cx) {
             let Some(city) = rows.get(i) else { continue };
-            let row = list.item(cx, i, live_id!(Location));
+            let row = list.item(cx, i, id!(Location));
             row.label(cx, ids!(city)).set_text(cx, city.name);
             if self.searching {
                 row.label(cx, ids!(country)).set_text(cx, &format!("{} · {:.2}°, {:.2}°", city.country, city.lat, city.lon));
@@ -749,7 +749,7 @@ impl WeatherView {
         let uv_bar = self.view.view(cx, ids!(uv_bar));
         uv_bar.set_visible(cx, uv.is_some());
         let level = (uv.unwrap_or(0.0) / 11.0).clamp(0.0, 1.0) as f32;
-        uv_bar.set_uniform(cx, live_id!(level), &[level]);
+        uv_bar.set_uniform(cx, id!(level), &[level]);
 
         let today = days.first();
         let (rise, set) = today.map(|d| (d.sunrise.clone(), d.sunset.clone())).unwrap_or((None, None));
@@ -887,7 +887,7 @@ impl WeatherView {
         self.view.widget(cx, ids!(header)).set_visible(cx, shown);
         if shown {
             let alpha = t as f32;
-            self.view.view(cx, ids!(header.scrim)).set_uniform(cx, live_id!(pin), &[alpha]);
+            self.view.view(cx, ids!(header.scrim)).set_uniform(cx, id!(pin), &[alpha]);
             let c = vec4(1.0, 1.0, 1.0, alpha);
             for id in [ids!(header_city), ids!(header_line)] {
                 self.view.label(cx, id).set_text_color(cx, c);

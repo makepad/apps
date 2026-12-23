@@ -923,18 +923,18 @@ impl App {
     fn update_prewarm_strip(&mut self, cx: &mut Cx) {
         let strip = self.model.view_sample().and_then(|s| s.makepados.as_ref()).map(|t| makepados::prewarm_strip(&t.jit));
         let shown = strip.is_some() && self.density != Density::Small;
-        self.set_visible(cx, live_id!(o3_wrap), ids!(o3_wrap), shown);
-        self.set_visible(cx, live_id!(rule_o3), ids!(rule_o3), shown);
+        self.set_visible(cx, id!(o3_wrap), ids!(o3_wrap), shown);
+        self.set_visible(cx, id!(rule_o3), ids!(rule_o3), shown);
         let Some(strip) = strip else { return };
         self.ui.label(cx, ids!(o3_text)).set_text(cx, &strip.text);
         // Only the newest sample's state can be acted on.
         self.prewarm_action = strip.action.filter(|_| self.model.live);
         let has_action = self.prewarm_action.is_some();
-        self.set_visible(cx, live_id!(o3_button), ids!(o3_button), has_action);
+        self.set_visible(cx, id!(o3_button), ids!(o3_button), has_action);
         if let Some(action) = self.prewarm_action {
             self.ui.button(cx, ids!(o3_button)).set_text(cx, action.label());
             let look = if action == makepados::PrewarmAction::Resume { Look::On } else { Look::Plain };
-            self.style_button(cx, live_id!(o3_button), ids!(o3_button), look);
+            self.style_button(cx, id!(o3_button), ids!(o3_button), look);
         }
     }
 
@@ -970,22 +970,22 @@ impl App {
             }
         };
         self.ui.label(cx, ids!(time_label)).set_text(cx, &time_text);
-        if self.styled.get(&live_id!(time_label)) != Some(&if live { Look::Plain } else { Look::On }) {
-            self.styled.insert(live_id!(time_label), if live { Look::Plain } else { Look::On });
+        if self.styled.get(&id!(time_label)) != Some(&if live { Look::Plain } else { Look::On }) {
+            self.styled.insert(id!(time_label), if live { Look::Plain } else { Look::On });
             let ink = if live { self.model.theme.secondary() } else { self.model.theme.accent };
             let mut label = self.ui.label(cx, ids!(time_label));
             script_apply_eval!(cx, label, {draw_text +: {color: #(ink)}});
         }
-        self.style_button(cx, live_id!(live_button), ids!(live_button), if live { Look::On } else { Look::Plain });
-        self.style_button(cx, live_id!(step_back), ids!(step_back), Look::Plain);
-        self.style_button(cx, live_id!(step_forward), ids!(step_forward), Look::Plain);
+        self.style_button(cx, id!(live_button), ids!(live_button), if live { Look::On } else { Look::Plain });
+        self.style_button(cx, id!(step_back), ids!(step_back), Look::Plain);
+        self.style_button(cx, id!(step_forward), ids!(step_forward), Look::Plain);
         let freeze = if self.model.freeze { Look::On } else { Look::Plain };
-        self.style_button(cx, live_id!(freeze_toggle), ids!(freeze_toggle), freeze);
-        self.style_button(cx, live_id!(freeze_toggle_more), ids!(freeze_toggle_more), freeze);
+        self.style_button(cx, id!(freeze_toggle), ids!(freeze_toggle), freeze);
+        self.style_button(cx, id!(freeze_toggle_more), ids!(freeze_toggle_more), freeze);
         let inspector = if self.model.inspector_open { Look::On } else { Look::Plain };
-        self.style_button(cx, live_id!(inspector_toggle), ids!(inspector_toggle), inspector);
-        self.style_button(cx, live_id!(inspector_toggle_more), ids!(inspector_toggle_more), inspector);
-        self.style_button(cx, live_id!(close_inspector), ids!(close_inspector), Look::Plain);
+        self.style_button(cx, id!(inspector_toggle), ids!(inspector_toggle), inspector);
+        self.style_button(cx, id!(inspector_toggle_more), ids!(inspector_toggle_more), inspector);
+        self.style_button(cx, id!(close_inspector), ids!(close_inspector), Look::Plain);
         let segments = (self.model.apps_only, self.model.tree);
         if self.segments != Some(segments) {
             self.segments = Some(segments);
@@ -1007,16 +1007,16 @@ impl App {
             button.set_text(cx, if armed && !cfg!(windows) { "Force stop" } else { "End process" });
             button.set_enabled(cx, killable);
         }
-        self.style_button(cx, live_id!(kill_button), ids!(kill_button), if killable { Look::Danger } else { Look::DangerOff });
+        self.style_button(cx, id!(kill_button), ids!(kill_button), if killable { Look::Danger } else { Look::DangerOff });
 
         let focusable = self.focus_domain().is_some();
-        self.set_visible(cx, live_id!(focus_button), ids!(focus_button), focusable);
-        self.style_button(cx, live_id!(focus_button), ids!(focus_button), Look::Plain);
+        self.set_visible(cx, id!(focus_button), ids!(focus_button), focusable);
+        self.style_button(cx, id!(focus_button), ids!(focus_button), Look::Plain);
         self.update_prewarm_strip(cx);
 
         let show_pins = !self.model.pins.is_empty() && self.density != Density::Small;
-        self.set_visible(cx, live_id!(pinned_wrap), ids!(pinned_wrap), show_pins);
-        self.set_visible(cx, live_id!(rule_pinned), ids!(rule_pinned), show_pins);
+        self.set_visible(cx, id!(pinned_wrap), ids!(pinned_wrap), show_pins);
+        self.set_visible(cx, id!(rule_pinned), ids!(rule_pinned), show_pins);
 
         // Status: what is shown on the left, the machine and the recording
         // on the right.
@@ -1150,20 +1150,20 @@ impl App {
         // toolbar's second row; nothing is hidden.
         let wrap = size.x < 1000.0;
         for (id, path, visible) in [
-            (live_id!(toolbar), ids!(toolbar), !small),
-            (live_id!(rule_toolbar), ids!(rule_toolbar), !small),
-            (live_id!(metric_wrap), ids!(metric_wrap), roomy),
-            (live_id!(rule_metrics), ids!(rule_metrics), roomy),
-            (live_id!(rule_band), ids!(rule_band), !small),
-            (live_id!(body_split), ids!(body_split), !small),
-            (live_id!(status_bar), ids!(status_bar), !small),
-            (live_id!(rule_status), ids!(rule_status), !small),
-            (live_id!(inspector_toggle), ids!(inspector_toggle), !narrow),
-            (live_id!(freeze_toggle), ids!(freeze_toggle), !wrap),
-            (live_id!(refresh_wrap), ids!(refresh_wrap), !wrap),
-            (live_id!(history_wrap), ids!(history_wrap), !wrap),
-            (live_id!(tool_row_more), ids!(tool_row_more), wrap),
-            (live_id!(inspector_toggle_more), ids!(inspector_toggle_more), narrow),
+            (id!(toolbar), ids!(toolbar), !small),
+            (id!(rule_toolbar), ids!(rule_toolbar), !small),
+            (id!(metric_wrap), ids!(metric_wrap), roomy),
+            (id!(rule_metrics), ids!(rule_metrics), roomy),
+            (id!(rule_band), ids!(rule_band), !small),
+            (id!(body_split), ids!(body_split), !small),
+            (id!(status_bar), ids!(status_bar), !small),
+            (id!(rule_status), ids!(rule_status), !small),
+            (id!(inspector_toggle), ids!(inspector_toggle), !narrow),
+            (id!(freeze_toggle), ids!(freeze_toggle), !wrap),
+            (id!(refresh_wrap), ids!(refresh_wrap), !wrap),
+            (id!(history_wrap), ids!(history_wrap), !wrap),
+            (id!(tool_row_more), ids!(tool_row_more), wrap),
+            (id!(inspector_toggle_more), ids!(inspector_toggle_more), narrow),
         ] {
             self.set_visible(cx, id, path, visible);
         }
@@ -1264,14 +1264,14 @@ enum Look {
 }
 
 const TAB_IDS: [(LiveId, &[LiveId]); 8] = [
-    (live_id!(tab_info), ids!(tab_info)),
-    (live_id!(tab_activity), ids!(tab_activity)),
-    (live_id!(tab_history), ids!(tab_history)),
-    (live_id!(tab_threads), ids!(tab_threads)),
-    (live_id!(tab_memory), ids!(tab_memory)),
-    (live_id!(tab_files), ids!(tab_files)),
-    (live_id!(tab_ports), ids!(tab_ports)),
-    (live_id!(tab_libraries), ids!(tab_libraries)),
+    (id!(tab_info), ids!(tab_info)),
+    (id!(tab_activity), ids!(tab_activity)),
+    (id!(tab_history), ids!(tab_history)),
+    (id!(tab_threads), ids!(tab_threads)),
+    (id!(tab_memory), ids!(tab_memory)),
+    (id!(tab_files), ids!(tab_files)),
+    (id!(tab_ports), ids!(tab_ports)),
+    (id!(tab_libraries), ids!(tab_libraries)),
 ];
 
 impl MatchEvent for App {

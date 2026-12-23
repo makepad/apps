@@ -168,7 +168,7 @@ impl Widget for DocsPanel {
                 list.set_item_range(cx, 0, rows.len() + 1);
                 while let Some(item_id) = list.next_visible_item(cx) {
                     if item_id == 0 {
-                        let head = list.item(cx, item_id, live_id!(Head));
+                        let head = list.item(cx, item_id, id!(Head));
                         head.markdown(cx, ids!(doc)).set_text(cx, &self.head_doc);
                         head.label(cx, ids!(added)).set_text(cx, &self.head_added);
                         head.label(cx, ids!(props_title)).set_text(cx, &self.head_title);
@@ -182,7 +182,7 @@ impl Widget for DocsPanel {
                     let Some(prop) = rows.get(item_id - 1) else {
                         continue;
                     };
-                    let item = list.item(cx, item_id, live_id!(Row));
+                    let item = list.item(cx, item_id, id!(Row));
                     item.label(cx, ids!(name)).set_text(cx, &prop.name);
                     item.label(cx, ids!(value)).set_text(cx, &clip(&prop.value, 24));
                     item.label(cx, ids!(doc)).set_text(cx, &clip(&prop.doc, 90));

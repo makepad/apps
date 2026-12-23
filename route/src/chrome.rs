@@ -644,13 +644,13 @@ impl TiltShiftLayer {
                     draw.empty_texture(slot);
                 }
             }
-            draw.set_uniform(cx, live_id!(source_y_flip), &[snapshot.source_y_flip]);
-            draw.set_uniform(cx, live_id!(has_gauss), &[1.0]);
+            draw.set_uniform(cx, id!(source_y_flip), &[snapshot.source_y_flip]);
+            draw.set_uniform(cx, id!(has_gauss), &[1.0]);
         } else {
             for slot in 0..=GAUSS_VIEW_LEVELS {
                 draw.empty_texture(slot);
             }
-            draw.set_uniform(cx, live_id!(has_gauss), &[0.0]);
+            draw.set_uniform(cx, id!(has_gauss), &[0.0]);
         }
     }
 }
@@ -684,7 +684,7 @@ impl Widget for TiltShiftLayer {
             self.bind_snapshot(cx, snapshot);
             self.draw_bg
                 .draw_vars
-                .set_uniform(cx, live_id!(strength), &[strength]);
+                .set_uniform(cx, id!(strength), &[strength]);
             self.draw_bg.draw_abs(cx, rect);
         }
         cx.end_turtle();

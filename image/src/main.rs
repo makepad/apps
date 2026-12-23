@@ -14,7 +14,7 @@ use makepad_widgets::makepad_platform::file_dialogs::{FileDialog, FileDialogActi
 use makepad_print_ui::{is_print_shortcut, PrintRequest, PrintSheetWidgetRefExt};
 use std::path::Path;
 
-const PICK_PICTURE: LiveId = live_id!(pick_picture);
+const PICK_PICTURE: LiveId = id!(pick_picture);
 
 app_main!(App);
 

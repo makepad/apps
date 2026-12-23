@@ -1884,7 +1884,7 @@ impl MotionDraw {
         self.flush_vector(cx);
         let ev = &mut self.draws.vector_emit;
         ev.begin();
-        ev.draw_vars.set_uniform(cx.cx, live_id!(gain), &[1.0]);
+        ev.draw_vars.set_uniform(cx.cx, id!(gain), &[1.0]);
         ev.clear();
         ev.rect(0.0, 0.0, 1.0, 1.0);
         ev.set_color(0.0, 0.0, 0.0, 0.0);
@@ -2572,7 +2572,7 @@ impl MotionDraw {
             if item.feather() > 0.0 {
                 ev.set_feather((item.feather() * 0.5 * m.mean_scale()) as f32, feather_side(item.feather_side()));
             }
-            ev.draw_vars.set_uniform(_cx.cx, live_id!(gain), &[k as f32]);
+            ev.draw_vars.set_uniform(_cx.cx, id!(gain), &[k as f32]);
             if let Some(c) = fill {
                 ev.path = path.clone();
                 ev.set_color(c[0] as f32, c[1] as f32, c[2] as f32, (c[3] * opacity) as f32);

@@ -112,7 +112,7 @@ pub fn named_pin(circuit: &Circuit, net: &str, name: &str) -> Option<String> {
 }
 
 /// The internal id every probe drag carries. A pane takes a drag only when one of its items has it.
-pub const PROBE_DRAG: LiveId = live_id!(elec_probe);
+pub const PROBE_DRAG: LiveId = id!(elec_probe);
 
 /// The drag item the bench starts a probe drag with.
 pub fn probe_drag_item() -> DragItem {

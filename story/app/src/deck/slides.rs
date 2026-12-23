@@ -43,7 +43,7 @@ impl DeckPage {
                 if let Some(nav) = Nav::ALL.get(index) { self.set_nav(cx, ui, *nav); }
             }
         }
-        for (toggle, library) in [(live_id!(deck_toggle_library), true), (live_id!(deck_toggle_sorter), false)] {
+        for (toggle, library) in [(id!(deck_toggle_library), true), (id!(deck_toggle_sorter), false)] {
             if !ui.button(cx, &[toggle]).clicked(actions) { continue; }
             let strip = ui.widget(cx, ids!(deck_strip));
             let showing = strip.visible() && (self.nav == Nav::Library) == library;
@@ -59,12 +59,12 @@ impl DeckPage {
 
     pub(super) fn close_slide_menus(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         let menu = ui.menu_layer(cx, ids!(menus));
-        if matches!(menu.open_owner(), Some(owner) if owner == live_id!(deck_slide_menu) || owner == live_id!(deck_add_menu)) { menu.close(cx); }
+        if matches!(menu.open_owner(), Some(owner) if owner == id!(deck_slide_menu) || owner == id!(deck_add_menu)) { menu.close(cx); }
         self.slide_menu = None;
     }
 
     pub(super) fn slide_menu_open(&self, cx: &mut Cx, ui: &WidgetRef) -> bool {
-        matches!(ui.menu_layer(cx, ids!(menus)).open_owner(), Some(owner) if owner == live_id!(deck_slide_menu) || owner == live_id!(deck_add_menu))
+        matches!(ui.menu_layer(cx, ids!(menus)).open_owner(), Some(owner) if owner == id!(deck_slide_menu) || owner == id!(deck_add_menu))
     }
 
     /// A slide row right-clicked at `abs`: what can be done to that slide.
@@ -77,23 +77,23 @@ impl DeckPage {
         self.close_slide_menus(cx, ui);
         let sketch = index < slides && self.doc.as_ref().is_some_and(|doc| doc.slides.get(index).is_some_and(|slide| slide.sketch.is_some()));
         let mut rows = vec![
-            MenuRow::new(live_id!(deck_slide_new), "New slide"),
-            MenuRow::new(live_id!(deck_slide_new_app), "New app slide…"),
+            MenuRow::new(id!(deck_slide_new), "New slide"),
+            MenuRow::new(id!(deck_slide_new_app), "New app slide…"),
         ];
-        if sketch { rows.push(MenuRow::new(live_id!(deck_slide_fancy), "Fancy it up")); }
+        if sketch { rows.push(MenuRow::new(id!(deck_slide_fancy), "Fancy it up")); }
         if index < slides {
             rows.extend([
                 MenuRow::separator(),
-                MenuRow::new(live_id!(deck_slide_duplicate), "Duplicate"),
-                MenuRow::new(live_id!(deck_slide_up), "Move up").enabled(index > 0),
-                MenuRow::new(live_id!(deck_slide_down), "Move down").enabled(index + 1 < slides),
+                MenuRow::new(id!(deck_slide_duplicate), "Duplicate"),
+                MenuRow::new(id!(deck_slide_up), "Move up").enabled(index > 0),
+                MenuRow::new(id!(deck_slide_down), "Move down").enabled(index + 1 < slides),
                 MenuRow::separator(),
-                MenuRow::new(live_id!(deck_slide_delete), "Delete").enabled(slides > 1).danger(true),
+                MenuRow::new(id!(deck_slide_delete), "Delete").enabled(slides > 1).danger(true),
             ]);
         }
         self.slide_menu = Some(index);
         self.add_anchor = Rect { pos: abs, size: dvec2(0.0, 0.0) };
-        ui.menu_layer(cx, ids!(menus)).open(cx, live_id!(deck_slide_menu), rows, Rect { pos: abs, size: dvec2(0.0, 0.0) }, MenuPlace::At);
+        ui.menu_layer(cx, ids!(menus)).open(cx, id!(deck_slide_menu), rows, Rect { pos: abs, size: dvec2(0.0, 0.0) }, MenuPlace::At);
     }
 
     /// "New app slide…": the apps to put on a new slide (after `add_after`).
@@ -102,13 +102,13 @@ impl DeckPage {
         self.close_slide_menus(cx, ui);
         let rows: Vec<MenuRow> = app_choices().map(|entry| MenuRow::new(add_app_id(entry.id), &format!("App: {}", entry.label))).collect();
         let anchor = self.add_anchor;
-        ui.menu_layer(cx, ids!(menus)).open(cx, live_id!(deck_add_menu), rows, anchor, MenuPlace::Below);
+        ui.menu_layer(cx, ids!(menus)).open(cx, id!(deck_add_menu), rows, anchor, MenuPlace::Below);
     }
 
     pub(super) fn slide_actions(&mut self, cx: &mut Cx, ui: &WidgetRef, actions: &Actions) {
         let slides = self.doc.as_ref().map_or(0, |doc| doc.slides.len());
         let current = ui.widget(cx, ids!(deck_view)).borrow::<DeckView>().and_then(|view| view.current());
-        if let Some(id) = makepad_widgets::menu::menu_picked(actions, live_id!(deck_add_menu)) {
+        if let Some(id) = makepad_widgets::menu::menu_picked(actions, id!(deck_add_menu)) {
             let cut = app_choices().find(|entry| add_app_id(entry.id) == id)
                 .map(|entry| NewCut::App { app: entry.id.to_string(), size: makepad_story_deck::AppDecl::DEFAULT_SIZE, demo: Vec::new() });
             if let Some(cut) = cut {
@@ -125,25 +125,25 @@ impl DeckPage {
                 }
             }
         }
-        if let Some(id) = makepad_widgets::menu::menu_picked(actions, live_id!(deck_slide_menu)) {
+        if let Some(id) = makepad_widgets::menu::menu_picked(actions, id!(deck_slide_menu)) {
             // New slides: after the slide under the pointer, or after the
             // last from the background below the list.
             let at = self.slide_menu;
             let after = at.filter(|index| *index < slides).or(slides.checked_sub(1));
-            if id == live_id!(deck_slide_new) {
+            if id == id!(deck_slide_new) {
                 // A sketch slide, typed on at once (the first line its title).
                 self.slide_menu = None;
                 if let Err(error) = self.add_sketch_slide(cx, ui, after.unwrap_or(0)) { self.load_error = error; }
                 return;
             }
-            if id == live_id!(deck_slide_new_app) {
+            if id == id!(deck_slide_new_app) {
                 self.slide_menu = None;
                 self.add_after = Some(after);
                 return self.open_add_menu(cx, ui);
             }
             if let Some(index) = self.slide_menu.take().filter(|index| *index < slides) {
                 let made = match id {
-                    id if id == live_id!(deck_slide_fancy) => Some(self.fancy_up(cx, ui, index)),
+                    id if id == id!(deck_slide_fancy) => Some(self.fancy_up(cx, ui, index)),
                     _ => None,
                 };
                 if let Some(made) = made {
@@ -151,10 +151,10 @@ impl DeckPage {
                     return;
                 }
                 let (op, select) = match id {
-                    id if id == live_id!(deck_slide_duplicate) => (DeckOp::DuplicateSlide { index, name: None }, index + 1),
-                    id if id == live_id!(deck_slide_up) && index > 0 => (DeckOp::MoveSlide { from: index, to: index - 1 }, index - 1),
-                    id if id == live_id!(deck_slide_down) && index + 1 < slides => (DeckOp::MoveSlide { from: index, to: index + 1 }, index + 1),
-                    id if id == live_id!(deck_slide_delete) && slides > 1 => (DeckOp::DeleteSlide { index }, index.min(slides - 2)),
+                    id if id == id!(deck_slide_duplicate) => (DeckOp::DuplicateSlide { index, name: None }, index + 1),
+                    id if id == id!(deck_slide_up) && index > 0 => (DeckOp::MoveSlide { from: index, to: index - 1 }, index - 1),
+                    id if id == id!(deck_slide_down) && index + 1 < slides => (DeckOp::MoveSlide { from: index, to: index + 1 }, index + 1),
+                    id if id == id!(deck_slide_delete) && slides > 1 => (DeckOp::DeleteSlide { index }, index.min(slides - 2)),
                     _ => return,
                 };
                 match self.submit_op(cx, op) {

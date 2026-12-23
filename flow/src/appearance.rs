@@ -74,7 +74,7 @@ pub fn current(cx: &mut Cx) -> Rc<Appearance> {
 /// from its root prototype down, later levels overriding. Strings, text
 /// styles and insets belong to their heap and are left to the theme phase.
 fn theme_tokens(vm: &mut ScriptVm) -> Vec<(LiveId, ScriptValue)> {
-    let theme = vm.module(live_id!(theme));
+    let theme = vm.module(id!(theme));
     let mut chain = vec![theme];
     while let Some(proto) = vm.bx.heap_ref().proto(*chain.last().unwrap()).as_object() {
         if chain.len() >= 16 || chain.contains(&proto) {
@@ -136,7 +136,7 @@ pub fn prepare_isolate(vm: &mut ScriptVm, appearance: &Appearance, force: bool) 
             return Err(errors.join("\n"));
         }
     }
-    let theme = vm.module(live_id!(theme));
+    let theme = vm.module(id!(theme));
     for (id, value) in &appearance.tokens {
         vm.bx.heap_mut().set_value_def(theme, (*id).into(), *value);
     }
@@ -191,7 +191,7 @@ pub fn isolate_ui(appearance: Rc<Appearance>, errors: Rc<std::cell::RefCell<Vec<
             desktop_style::apply_theme(vm);
             out.extend(vm.take_errors());
         }
-        let theme = vm.module(live_id!(theme));
+        let theme = vm.module(id!(theme));
         for (id, value) in &appearance.tokens {
             vm.bx.heap_mut().set_value_def(theme, (*id).into(), *value);
         }
@@ -219,7 +219,7 @@ fn needs_apply(vm: &mut ScriptVm, appearance: &Appearance) -> bool {
     if appearance.sheet.is_some() || desktop_style::current_name(vm).is_some() || appearance.base != BaseTheme::Dark {
         return true;
     }
-    let theme = vm.module(live_id!(theme));
+    let theme = vm.module(id!(theme));
     appearance
         .tokens
         .iter()
@@ -287,17 +287,17 @@ const CLONE_LIMIT: usize = 50_000;
 pub(crate) fn index_prototypes(vm: &mut ScriptVm) -> ProtoIndex {
     let mut index = ProtoIndex::new();
     for path in [
-        vec![live_id!(widgets)],
-        vec![live_id!(theme)],
-        vec![live_id!(themes)],
-        vec![live_id!(flow), live_id!(ui)],
-        vec![live_id!(draw)],
-        vec![live_id!(turtle)],
-        vec![live_id!(animator)],
-        vec![live_id!(sdf)],
-        vec![live_id!(shader)],
-        vec![live_id!(geometry)],
-        vec![live_id!(text)],
+        vec![id!(widgets)],
+        vec![id!(theme)],
+        vec![id!(themes)],
+        vec![id!(flow), id!(ui)],
+        vec![id!(draw)],
+        vec![id!(turtle)],
+        vec![id!(animator)],
+        vec![id!(sdf)],
+        vec![id!(shader)],
+        vec![id!(geometry)],
+        vec![id!(text)],
     ] {
         let Some(root) = resolve_path(vm, &path) else { continue };
         index_from(vm, root, &path, 0, &mut index);
@@ -357,7 +357,7 @@ impl Rebase {
 /// copied as they are, whatever they hold.
 fn is_binding_key(key: ScriptValue) -> bool {
     key.as_id().is_some_and(|id| {
-        [live_id!(bind), live_id!(show), live_id!(param), live_id!(param_bind)].contains(&id)
+        [id!(bind), id!(show), id!(param), id!(param_bind)].contains(&id)
     })
 }
 

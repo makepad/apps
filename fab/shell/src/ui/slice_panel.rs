@@ -10,7 +10,7 @@ use fab_printability::SurfaceOverlay;
 use crate::ui::popover::{dropdown_clicked, menu_picked, open_menu, MenuItem, MenuPlace};
 use makepad_widgets_core::*;
 
-const COLOR_MENU: LiveId = live_id!(fab_slice_color);
+const COLOR_MENU: LiveId = id!(fab_slice_color);
 
 script_mod! {
     use mod.prelude.widgets_internal.*
@@ -214,7 +214,7 @@ impl FabSlicePanel {
         let (text, error) = line.unwrap_or_default();
         none.set_text(cx, &text);
         if let Some(mut label) = none.borrow_mut() {
-            label.draw_text.set_dyn_instance(cx, live_id!(error), &[if error { 1.0 } else { 0.0 }]);
+            label.draw_text.set_dyn_instance(cx, id!(error), &[if error { 1.0 } else { 0.0 }]);
         };
     }
 }
@@ -234,13 +234,13 @@ impl Widget for FabSlicePanel {
         // a section held by its grip moves with the pointer, the others sliding aside
         // (`section_reorder`): first, and with its animation's frames too
         if matches!(event, Event::MouseDown(_) | Event::MouseMove(_) | Event::MouseUp(_) | Event::NextFrame(_)) {
-            let order: Vec<(LiveId, WidgetRef, WidgetRef)> = [(live_id!(display_slot), live_id!(display)), (live_id!(compare_slot), live_id!(compare)), (live_id!(legend_box_slot), live_id!(legend_box)), (live_id!(printability_slot), live_id!(printability)), (live_id!(overhang_list_slot), live_id!(overhang_list))]
+            let order: Vec<(LiveId, WidgetRef, WidgetRef)> = [(id!(display_slot), id!(display)), (id!(compare_slot), id!(compare)), (id!(legend_box_slot), id!(legend_box)), (id!(printability_slot), id!(printability)), (id!(overhang_list_slot), id!(overhang_list))]
                 .into_iter().map(|(slot, id)| (slot, self.view.widget(cx, &[id]), self.view.widget(cx, &[slot]))).collect();
-            crate::ui::widgets::section_reorder(cx, event, live_id!(slice_sections), &order, self.view.area());
+            crate::ui::widgets::section_reorder(cx, event, id!(slice_sections), &order, self.view.area());
             // and the Legend's own, which move within it
-            let nested: Vec<(LiveId, WidgetRef, WidgetRef)> = [(live_id!(key_box_slot), live_id!(key_box)), (live_id!(material_box_slot), live_id!(material_box))]
+            let nested: Vec<(LiveId, WidgetRef, WidgetRef)> = [(id!(key_box_slot), id!(key_box)), (id!(material_box_slot), id!(material_box))]
                 .into_iter().map(|(slot, id)| (slot, self.view.widget(cx, &[id]), self.view.widget(cx, &[slot]))).collect();
-            crate::ui::widgets::section_reorder(cx, event, live_id!(slice_legend_parts), &nested, self.view.area());
+            crate::ui::widgets::section_reorder(cx, event, id!(slice_legend_parts), &nested, self.view.area());
         }
         // the sections' headers first (their hover, and a drag across them folding them all)
         if matches!(event, Event::MouseMove(_) | Event::MouseDown(_) | Event::MouseUp(_) | Event::MouseLeave(_) | Event::ClearHover) {
@@ -301,9 +301,9 @@ impl Widget for FabSlicePanel {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         // the sections in the order they were dragged into
         let body = self.view.widget(cx, ids!(body));
-        crate::ui::widgets::apply_section_order(cx, live_id!(slice_sections), &body);
+        crate::ui::widgets::apply_section_order(cx, id!(slice_sections), &body);
         let legend_parts = self.view.widget(cx, ids!(legend_parts));
-        crate::ui::widgets::apply_section_order(cx, live_id!(slice_legend_parts), &legend_parts);
+        crate::ui::widgets::apply_section_order(cx, id!(slice_legend_parts), &legend_parts);
         if let Some(state) = scope.data.get::<AppState>() {
             let p = &state.print;
             let b = self.view.view(cx, ids!(body));
@@ -359,7 +359,7 @@ impl Widget for FabSlicePanel {
         // the toolbar's search filters the sections' rows (`filter_sections`)
         let query = self.view.text_input(cx, ids!(editor_bar.search.row.input)).text();
         let sections = [ids!(display), ids!(compare), ids!(legend_box), ids!(printability), ids!(overhang_list)].map(|path| self.view.widget(cx, path));
-        crate::ui::widgets::filter_sections(cx, live_id!(slice_sections), &query, &sections);
+        crate::ui::widgets::filter_sections(cx, id!(slice_sections), &query, &sections);
         self.view.draw_walk(cx, scope, walk)
     }
 }

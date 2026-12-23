@@ -1081,7 +1081,7 @@ impl Widget for FabCodePanel {
             let rect = self.view.widget(cx, ids!(editor_bar.tab_strip)).area().rect(cx);
             self.tabs.begin(cx, active, true, Walk::abs_rect(rect));
             for tab in &state.source.tabs {
-                self.tabs.draw_tab(cx, LiveId::from_str(&tab.file), &tab.name, live_id!(PermanentTab));
+                self.tabs.draw_tab(cx, LiveId::from_str(&tab.file), &tab.name, id!(PermanentTab));
             }
             self.tabs.end(cx);
         }
@@ -1611,13 +1611,13 @@ impl FabFeatureTree {
         let can = note.is_none();
         let mut items = Vec::new();
         if let Some(note) = note {
-            items.push(MenuItem::new(live_id!(role_note), &note).disabled());
+            items.push(MenuItem::new(id!(role_note), &note).disabled());
             items.push(MenuItem::sep());
         }
         items.extend([
-            MenuItem::new(live_id!(role_join), if smooth { "Join smoothly (+)" } else { "Join (+)" }).checked(hit.role == "+").enabled_if(can),
-            MenuItem::new(live_id!(role_cut), if smooth { "Cut away smoothly (−)" } else { "Cut away (−)" }).checked(hit.role == "-").enabled_if(can),
-            MenuItem::new(live_id!(role_intersect), if smooth { "Intersect (not with a smooth edge)" } else { "Intersect (∩)" }).checked(hit.role == "&").enabled_if(can && !smooth),
+            MenuItem::new(id!(role_join), if smooth { "Join smoothly (+)" } else { "Join (+)" }).checked(hit.role == "+").enabled_if(can),
+            MenuItem::new(id!(role_cut), if smooth { "Cut away smoothly (−)" } else { "Cut away (−)" }).checked(hit.role == "-").enabled_if(can),
+            MenuItem::new(id!(role_intersect), if smooth { "Intersect (not with a smooth edge)" } else { "Intersect (∩)" }).checked(hit.role == "&").enabled_if(can && !smooth),
         ]);
         open_menu(cx, self.role_menu_id(), items, under, MenuPlace::Below);
     }
@@ -1626,12 +1626,12 @@ impl FabFeatureTree {
     fn open_row_menu(&mut self, cx: &mut Cx, hit: &FeatureHit, at: DVec2) {
         self.menu_row = Some(hit.id.clone());
         let items = vec![
-            MenuItem::new(live_id!(feature_rename), "Rename").enabled_if(hit.editable),
+            MenuItem::new(id!(feature_rename), "Rename").enabled_if(hit.editable),
             MenuItem::sep(),
-            MenuItem::new(live_id!(feature_up), "Move up (built earlier)").enabled_if(hit.editable),
-            MenuItem::new(live_id!(feature_down), "Move down (built later)").enabled_if(hit.editable),
+            MenuItem::new(id!(feature_up), "Move up (built earlier)").enabled_if(hit.editable),
+            MenuItem::new(id!(feature_down), "Move down (built later)").enabled_if(hit.editable),
             MenuItem::sep(),
-            MenuItem::new(live_id!(feature_remove), "Delete").enabled_if(hit.editable),
+            MenuItem::new(id!(feature_remove), "Delete").enabled_if(hit.editable),
         ];
         open_menu(cx, self.menu_id(), items, Rect { pos: at, size: dvec2(0.0, 0.0) }, MenuPlace::At);
     }
@@ -1902,15 +1902,15 @@ impl Widget for FabFeatureTree {
             }
             // (the row is let go only by this menu's own pick)
             if let Some((pick, id)) = menu_picked(actions, self.role_menu_id()).and_then(|pick| Some((pick, self.menu_row.take()?))) {
-                let role = if pick == live_id!(role_join) { "+" } else if pick == live_id!(role_cut) { "-" } else { "&" };
+                let role = if pick == id!(role_join) { "+" } else if pick == id!(role_cut) { "-" } else { "&" };
                 self.act(cx, SourceAction::SetRole { id, role });
             }
             if let Some((pick, id)) = menu_picked(actions, self.menu_id()).and_then(|pick| Some((pick, self.menu_row.take()?))) {
-                if pick == live_id!(feature_rename) {
+                if pick == id!(feature_rename) {
                     self.begin_rename(cx, id);
-                } else if pick == live_id!(feature_up) || pick == live_id!(feature_down) {
-                    self.act(cx, SourceAction::Move { id, up: pick == live_id!(feature_up) });
-                } else if pick == live_id!(feature_remove) {
+                } else if pick == id!(feature_up) || pick == id!(feature_down) {
+                    self.act(cx, SourceAction::Move { id, up: pick == id!(feature_up) });
+                } else if pick == id!(feature_remove) {
                     self.act(cx, SourceAction::Remove(id));
                 }
             }

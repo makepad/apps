@@ -216,7 +216,7 @@ impl DeckStrip {
         if bounds_changed {
             // The same normalized travel can mean a different time after
             // replacing a track. Refresh even when set_value did not move it.
-            for id in [live_id!(cue_at), live_id!(loop_in), live_id!(loop_out)] {
+            for id in [id!(cue_at), id!(loop_in), id!(loop_out)] {
                 if let Some(mut slider) = self.slider(cx, &[id]).borrow_mut() {
                     slider.update_text_input(cx);
                 }

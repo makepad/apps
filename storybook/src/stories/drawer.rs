@@ -127,7 +127,7 @@ fn drawer_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
         root.label(cx, ids!(filters_answer)).set_text(cx, said);
     }
     if root.button(cx, ids!(under)).clicked(actions) {
-        let n = crate::stories::bump(live_id!(drawer_under));
+        let n = crate::stories::bump(id!(drawer_under));
         root.label(cx, ids!(under_note)).set_text(cx, &format!("pressed {n} times"));
     }
 

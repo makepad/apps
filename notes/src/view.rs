@@ -698,14 +698,14 @@ impl NotesView {
             return;
         }
         let result = match command {
-            live_id!(purge) if self.overlay == OverlayKind::Purge(id) =>
+            id!(purge) if self.overlay == OverlayKind::Purge(id) =>
                 engine::purge_note(&mut self.doc, &mut self.ui, id),
-            live_id!(pin) => engine::pin_toggle(&mut self.doc, id).map(|_| ()),
-            live_id!(delete) => engine::delete_note(&mut self.doc, &mut self.ui, id, now_ms()),
-            live_id!(restore) => engine::restore_note(&mut self.doc, &mut self.ui, id),
-            live_id!(notes) => engine::move_note(&mut self.doc, id, FolderId::Notes),
-            live_id!(work) => engine::move_note(&mut self.doc, id, FolderId::Work),
-            live_id!(personal) => engine::move_note(&mut self.doc, id, FolderId::Personal),
+            id!(pin) => engine::pin_toggle(&mut self.doc, id).map(|_| ()),
+            id!(delete) => engine::delete_note(&mut self.doc, &mut self.ui, id, now_ms()),
+            id!(restore) => engine::restore_note(&mut self.doc, &mut self.ui, id),
+            id!(notes) => engine::move_note(&mut self.doc, id, FolderId::Notes),
+            id!(work) => engine::move_note(&mut self.doc, id, FolderId::Work),
+            id!(personal) => engine::move_note(&mut self.doc, id, FolderId::Personal),
             _ => return,
         };
         match result {
@@ -812,11 +812,11 @@ impl NotesView {
     }
     fn configure_folders(&mut self, cx: &mut Cx, parent: WidgetRef, compact: bool, overlay: bool) {
         for (index, (name, count)) in [
-            live_id!(all),
-            live_id!(notes),
-            live_id!(work),
-            live_id!(personal),
-            live_id!(trash),
+            id!(all),
+            id!(notes),
+            id!(work),
+            id!(personal),
+            id!(trash),
         ]
         .into_iter()
         .zip(self.list_cache.iter().flat_map(|c| &c.folders))
@@ -992,13 +992,13 @@ impl NotesView {
                     .widget(cx, ids!(dock))
                     .set_visible(cx, !deleted && has_note);
                 let tools = editor.widget(cx, ids!(dock.tools));
-                for id in [live_id!(bold), live_id!(italic)] {
+                for id in [id!(bold), id!(italic)] {
                     tools.widget(cx, &[id]).set_visible(cx, selection);
                 }
                 tools.widget(cx, ids!(compose)).set_visible(cx, !selection);
                 for (id, on) in [
-                    (live_id!(bold), marks.bold),
-                    (live_id!(italic), marks.italic),
+                    (id!(bold), marks.bold),
+                    (id!(italic), marks.italic),
                 ] {
                     if let Some(mut t) = tools.widget(cx, &[id]).borrow_mut::<NotesTap>() {
                         t.set_selected(cx, on);
@@ -1006,10 +1006,10 @@ impl NotesView {
                 }
             } else {
                 for id in [
-                    live_id!(format),
-                    live_id!(checklist),
-                    live_id!(undo),
-                    live_id!(redo),
+                    id!(format),
+                    id!(checklist),
+                    id!(undo),
+                    id!(redo),
                 ] {
                     toolbar
                         .widget(cx, &[id])
@@ -1049,24 +1049,24 @@ impl NotesView {
         } else { "Discard Edits" });
         panel.widget(cx, ids!(rows.cancel)).set_visible(cx, moving || confirming);
         for id in [
-            live_id!(pin),
-            live_id!(move),
-            live_id!(delete),
-            live_id!(separator),
-            live_id!(undo),
-            live_id!(redo),
+            id!(pin),
+            id!(move),
+            id!(delete),
+            id!(separator),
+            id!(undo),
+            id!(redo),
         ] {
             panel
-                .widget(cx, &[live_id!(rows), id])
+                .widget(cx, &[id!(rows), id])
                 .set_visible(cx, more);
         }
         for id in [
-            live_id!(notes),
-            live_id!(work),
-            live_id!(personal),
+            id!(notes),
+            id!(work),
+            id!(personal),
         ] {
             panel
-                .widget(cx, &[live_id!(rows), id])
+                .widget(cx, &[id!(rows), id])
                 .set_visible(cx, moving);
         }
         if let Some(note) = self.ui.selected.and_then(|id| self.doc.note(id)) {
@@ -1074,12 +1074,12 @@ impl NotesView {
                 .widget(cx, ids!(rows.pin.caption))
                 .set_text(cx, if note.pinned { "Unpin" } else { "Pin" });
             for (id, folder) in [
-                (live_id!(notes), FolderId::Notes),
-                (live_id!(work), FolderId::Work),
-                (live_id!(personal), FolderId::Personal),
+                (id!(notes), FolderId::Notes),
+                (id!(work), FolderId::Work),
+                (id!(personal), FolderId::Personal),
             ] {
                 panel
-                    .widget(cx, &[live_id!(rows), id, live_id!(current)])
+                    .widget(cx, &[id!(rows), id, id!(current)])
                     .set_visible(cx, note.folder == folder);
             }
         }
@@ -1093,14 +1093,14 @@ impl NotesView {
                 .map(|s| (s.active_marks(), s.active_block()))
                 .unwrap_or_default();
             for (id, selected) in [
-                (live_id!(style_title), style == ParagraphStyle::Title),
-                (live_id!(style_heading), style == ParagraphStyle::Heading),
-                (live_id!(style_body), style == ParagraphStyle::Body),
-                (live_id!(bold), marks.bold),
-                (live_id!(italic), marks.italic),
-                (live_id!(bullets), style == ParagraphStyle::Bullet),
+                (id!(style_title), style == ParagraphStyle::Title),
+                (id!(style_heading), style == ParagraphStyle::Heading),
+                (id!(style_body), style == ParagraphStyle::Body),
+                (id!(bold), marks.bold),
+                (id!(italic), marks.italic),
+                (id!(bullets), style == ParagraphStyle::Bullet),
                 (
-                    live_id!(numbers),
+                    id!(numbers),
                     matches!(style, ParagraphStyle::Number(_)),
                 ),
             ] {
@@ -1192,8 +1192,8 @@ impl NotesView {
             surface.invalidate_layout();
         }
         let duration = if self.reduced_motion { 0.0 } else { 0.26 };
-        for id in [live_id!(list_view), live_id!(editor_view)] {
-            let mut page = self.view.widget(cx, &[live_id!(compact), id]);
+        for id in [id!(list_view), id!(editor_view)] {
+            let mut page = self.view.widget(cx, &[id!(compact), id]);
             script_apply_eval!(cx,page,{use mod.prelude.widgets.* animator +: {slide: {hide: {from:{all:Play.Forward{duration:#(duration)}}} show:{from:{all:Play.Forward{duration:#(duration)}}}}}});
         }
         if old.family != decision.family {
@@ -1226,7 +1226,7 @@ impl NotesView {
             return;
         }
         match desired {
-            Some(id) if nav.current_view() == Some(live_id!(editor_view)) => {
+            Some(id) if nav.current_view() == Some(id!(editor_view)) => {
                 nav.pop_to_view(cx, id)
             }
             Some(id) => nav.push(cx, id),
@@ -1248,7 +1248,7 @@ impl NotesView {
         list.set_item_range(cx, 0, self.list_rows.len().max(1));
         while let Some(index) = list.next_visible_item(cx) {
             if self.list_rows.is_empty() {
-                let item = list.item(cx, index, live_id!(Empty));
+                let item = list.item(cx, index, id!(Empty));
                 item.widget(cx, ids!(title)).set_text(
                     cx,
                     if self.ui.query.is_empty() {
@@ -1277,7 +1277,7 @@ impl NotesView {
             };
             match row {
                 ListRow::Section(section) => {
-                    let mut item = list.item(cx, *section as usize, live_id!(Section));
+                    let mut item = list.item(cx, *section as usize, id!(Section));
                     item.set_text(cx, section.label());
                     let h = if self.layout.is_compact() {
                         32.0
@@ -1296,7 +1296,7 @@ impl NotesView {
                     let Some(index) = self.list_cache.as_ref().and_then(|cache| cache.positions.get(&hit.id))
                         else { continue };
                     let stable_id = 16 + *index;
-                    let mut item = list.item(cx, stable_id, live_id!(Item));
+                    let mut item = list.item(cx, stable_id, id!(Item));
                     let h = if self.layout.is_compact() {
                         88.0
                     } else if self.layout.short_chrome {
@@ -1436,16 +1436,16 @@ impl NotesView {
     fn folder_actions(&mut self, cx: &mut Cx, actions: &Actions, parent: &[LiveId]) -> bool {
         let parent = self.view.widget(cx, parent);
         for (name, collection) in [
-            live_id!(all),
-            live_id!(notes),
-            live_id!(work),
-            live_id!(personal),
-            live_id!(trash),
+            id!(all),
+            id!(notes),
+            id!(work),
+            id!(personal),
+            id!(trash),
         ]
         .into_iter()
         .zip(Collection::ALL)
         {
-            let uid = parent.widget(cx, &[name, live_id!(tap)]).widget_uid();
+            let uid = parent.widget(cx, &[name, id!(tap)]).widget_uid();
             if matches!(actions.find_widget_action(uid).cast(), TapAction::Activated) {
                 self.open_collection(cx, collection);
                 return true;
@@ -1546,7 +1546,7 @@ impl NotesView {
                         && self.activated(cx, actions, ids!(overlay.panel.rows.confirm))
                     {
                         if self.overlay == OverlayKind::Purge(id) {
-                            self.selected_mutation(cx, live_id!(purge));
+                            self.selected_mutation(cx, id!(purge));
                         } else {
                             self.drafts.remove(&id);
                             self.clear_recovery_if_saved(cx);
@@ -1563,16 +1563,16 @@ impl NotesView {
                 }
                 OverlayKind::More | OverlayKind::Move => {
                     for command in [
-                        live_id!(pin),
-                        live_id!(delete),
-                        live_id!(notes),
-                        live_id!(work),
-                        live_id!(personal),
+                        id!(pin),
+                        id!(delete),
+                        id!(notes),
+                        id!(work),
+                        id!(personal),
                     ] {
                         if self.activated(
                             cx,
                             actions,
-                            &[live_id!(overlay), live_id!(panel), live_id!(rows), command],
+                            &[id!(overlay), id!(panel), id!(rows), command],
                         ) {
                             self.selected_mutation(cx, command);
                             return;
@@ -1586,11 +1586,11 @@ impl NotesView {
                     if self.activated(cx, actions, ids!(overlay.panel.rows.cancel)) {
                         self.dismiss_overlay(cx);
                     }
-                    for (id, redo) in [(live_id!(undo), false), (live_id!(redo), true)] {
+                    for (id, redo) in [(id!(undo), false), (id!(redo), true)] {
                         if self.activated(
                             cx,
                             actions,
-                            &[live_id!(overlay), live_id!(panel), live_id!(rows), id],
+                            &[id!(overlay), id!(panel), id!(rows), id],
                         ) {
                             self.undo_edit(cx, redo);
                             self.dismiss_overlay(cx);
@@ -1599,28 +1599,28 @@ impl NotesView {
                 }
                 OverlayKind::Format => {
                     for (id, style) in [
-                        (live_id!(style_title), BlockStyle::Title),
-                        (live_id!(style_heading), BlockStyle::Heading),
-                        (live_id!(style_body), BlockStyle::Body),
-                        (live_id!(bullets), BlockStyle::Bullets),
-                        (live_id!(numbers), BlockStyle::Numbers),
+                        (id!(style_title), BlockStyle::Title),
+                        (id!(style_heading), BlockStyle::Heading),
+                        (id!(style_body), BlockStyle::Body),
+                        (id!(bullets), BlockStyle::Bullets),
+                        (id!(numbers), BlockStyle::Numbers),
                     ] {
                         if self.activated(
                             cx,
                             actions,
-                            &[live_id!(overlay), live_id!(panel), live_id!(formatting), id],
+                            &[id!(overlay), id!(panel), id!(formatting), id],
                         ) {
                             self.apply_block(cx, style);
                         }
                     }
                     for (id, style) in [
-                        (live_id!(bold), InlineStyle::Bold),
-                        (live_id!(italic), InlineStyle::Italic),
+                        (id!(bold), InlineStyle::Bold),
+                        (id!(italic), InlineStyle::Italic),
                     ] {
                         if self.activated(
                             cx,
                             actions,
-                            &[live_id!(overlay), live_id!(panel), live_id!(formatting), id],
+                            &[id!(overlay), id!(panel), id!(formatting), id],
                         ) {
                             self.apply_inline(cx, style);
                         }
@@ -1671,7 +1671,7 @@ impl NotesView {
             }
             // Empty-state controls belong to this explicit presenter too.
             if self.list_rows.is_empty() {
-                let empty = self.list(cx).as_portal_list().item(cx, 0, live_id!(Empty));
+                let empty = self.list(cx).as_portal_list().item(cx, 0, id!(Empty));
                 if matches!(
                     actions
                         .find_widget_action(empty.widget(cx, ids!(compose)).widget_uid())
@@ -1746,7 +1746,7 @@ impl NotesView {
                     TapAction::Activated
                 )
             };
-            if activated(cx, &toolbar, live_id!(back)) {
+            if activated(cx, &toolbar, id!(back)) {
                 if !compact && self.ui.collection == Collection::RecentlyDeleted {
                     self.open_collection(cx, Collection::All);
                 } else {
@@ -1754,18 +1754,18 @@ impl NotesView {
                 }
                 return;
             }
-            if activated(cx, &toolbar, live_id!(purge)) {
+            if activated(cx, &toolbar, id!(purge)) {
                 if let Some(id) = self.ui.selected.filter(|_| self.selected_is_deleted()) {
                     let invoker = toolbar.widget(cx, ids!(purge));
                     self.open_overlay(cx, OverlayKind::Purge(id), invoker);
                 }
                 return;
             }
-            if activated(cx, &toolbar, live_id!(restore)) {
-                self.selected_mutation(cx, live_id!(restore));
+            if activated(cx, &toolbar, id!(restore)) {
+                self.selected_mutation(cx, id!(restore));
                 return;
             }
-            if activated(cx, &toolbar, live_id!(done)) {
+            if activated(cx, &toolbar, id!(done)) {
                 self.flush_editor(cx);
                 if let Some(mut surface) = self.surface(cx).borrow_mut::<NotesTextSurface>() {
                     surface.finish(cx);
@@ -1774,7 +1774,7 @@ impl NotesView {
                 self.redraw(cx);
                 return;
             }
-            if activated(cx, &toolbar, live_id!(more)) {
+            if activated(cx, &toolbar, id!(more)) {
                 let invoker = toolbar.widget(cx, ids!(more));
                 self.open_overlay(cx, OverlayKind::More, invoker);
                 return;
@@ -1787,28 +1787,28 @@ impl NotesView {
             } else {
                 toolbar
             };
-            if activated(cx, &tools, live_id!(format)) {
+            if activated(cx, &tools, id!(format)) {
                 let invoker = tools.widget(cx, ids!(format));
                 self.open_overlay(cx, OverlayKind::Format, invoker);
                 return;
             }
-            if activated(cx, &tools, live_id!(compose))
-                || activated(cx, &editor.widget(cx, ids!(empty)), live_id!(compose))
+            if activated(cx, &tools, id!(compose))
+                || activated(cx, &editor.widget(cx, ids!(empty)), id!(compose))
             {
                 self.new_note(cx);
                 return;
             }
-            if activated(cx, &tools, live_id!(checklist)) {
+            if activated(cx, &tools, id!(checklist)) {
                 self.apply_block(cx, BlockStyle::Checklist);
             }
-            for (id, redo) in [(live_id!(undo), false), (live_id!(redo), true)] {
+            for (id, redo) in [(id!(undo), false), (id!(redo), true)] {
                 if activated(cx, &tools, id) {
                     self.undo_edit(cx, redo);
                 }
             }
             for (id, style) in [
-                (live_id!(bold), InlineStyle::Bold),
-                (live_id!(italic), InlineStyle::Italic),
+                (id!(bold), InlineStyle::Bold),
+                (id!(italic), InlineStyle::Italic),
             ] {
                 if activated(cx, &tools, id) {
                     self.apply_inline(cx, style);
@@ -1821,8 +1821,8 @@ impl NotesView {
 fn stack_view_id(screen: Screen) -> Option<LiveId> {
     match screen {
         Screen::Folders => None,
-        Screen::List => Some(live_id!(list_view)),
-        Screen::Editor => Some(live_id!(editor_view)),
+        Screen::List => Some(id!(list_view)),
+        Screen::Editor => Some(id!(editor_view)),
     }
 }
 fn set_control_motion(widget: &WidgetRef, reduced_motion: bool) {
@@ -2247,8 +2247,8 @@ mod tests {
                 .area()
                 .rect(&cx);
             if view.layout.is_three() {
-                for column in [live_id!(folders), live_id!(notes_list)] {
-                    let header = view.view.widget(&cx, &[live_id!(wide), column, live_id!(header_row)]);
+                for column in [id!(folders), id!(notes_list)] {
+                    let header = view.view.widget(&cx, &[id!(wide), column, id!(header_row)]);
                     let row = header.area().rect(&cx);
                     let label = header.widget(&cx, ids!(header)).area().rect(&cx);
                     assert!(label.size.y > 0.0 && label.size.y < row.size.y);
@@ -2268,7 +2268,7 @@ mod tests {
             for (_, _, id) in &view.rendered_rows {
                 if Some(*id) == view.ui.selected { continue; }
                 let stable = 16 + view.doc.notes.iter().position(|n| n.id == *id).unwrap();
-                let item = presenter.item(&mut cx, stable, live_id!(Item));
+                let item = presenter.item(&mut cx, stable, id!(Item));
                 let row = item.area().rect(&cx);
                 let rule = item.widget(&mut cx, ids!(rule)).area().rect(&cx);
                 assert!(rule.pos.x >= row.pos.x + 20.0, "{row:?} {rule:?}");
@@ -2319,9 +2319,9 @@ mod tests {
             .rect(&cx);
         assert_eq!(folders.size, size);
         assert!(root.widget(&mut cx, ids!(compact_host)).visible());
-        for id in [live_id!(all), live_id!(notes), live_id!(work), live_id!(personal)] {
-            let item = root.widget(&mut cx, &[live_id!(compact), live_id!(root_view),
-                live_id!(folder_scroll), live_id!(group), live_id!(rows), id]);
+        for id in [id!(all), id!(notes), id!(work), id!(personal)] {
+            let item = root.widget(&mut cx, &[id!(compact), id!(root_view),
+                id!(folder_scroll), id!(group), id!(rows), id]);
             let row = item.area().rect(&cx);
             let rule = item.widget(&mut cx, ids!(rule)).area().rect(&cx);
             assert_eq!(row.size.y, 56.0);
@@ -2377,20 +2377,20 @@ mod tests {
             assert_eq!(view.revealed_screen, None);
             assert!(!view.pending_nav);
         }
-        assert_eq!(nav.current_view(), Some(live_id!(editor_view)));
+        assert_eq!(nav.current_view(), Some(id!(editor_view)));
         assert!(!nav.is_transitioning());
 
         // Going back takes us to the list while the stack finishes popping there by itself,
         // which a timed pop stands in for here.
         send(&mut cx, StackNavigationTransitionAction::InteractivePopStarted);
-        nav.pop_to_view(&mut cx, live_id!(list_view));
+        nav.pop_to_view(&mut cx, id!(list_view));
         send(&mut cx, StackNavigationTransitionAction::InteractivePopCommitted);
         let route = root.borrow::<NotesView>().unwrap().ui.route.clone();
         assert_eq!(route, vec![Screen::Folders, Screen::List]);
-        assert_eq!(nav.current_view(), Some(live_id!(editor_view)), "the stack is still popping");
+        assert_eq!(nav.current_view(), Some(id!(editor_view)), "the stack is still popping");
         let hide_end = StackNavigationTransitionAction::HideEnd(nav_uid);
         send_action(&mut cx, &root, editor_page.widget_uid(), hide_end);
-        assert_eq!(nav.current_view(), Some(live_id!(list_view)));
+        assert_eq!(nav.current_view(), Some(id!(list_view)));
         assert!(!nav.is_transitioning(), "nothing pushes the editor back");
         assert!(!root.borrow::<NotesView>().unwrap().pending_nav);
     }

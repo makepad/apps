@@ -195,17 +195,17 @@ const TINT_SPACE: TargetId = TargetId(2);
 /// The first dot's target; dot `i` is `DOT0 + i`.
 const DOT0: u32 = 16;
 
-const ALPHA: PropKey = prop(live_id!(alpha));
-const LIFT: PropKey = prop(live_id!(lift));
-const SCALE: PropKey = prop(live_id!(scale));
-const TINT: PropKey = prop(live_id!(tint));
+const ALPHA: PropKey = prop(id!(alpha));
+const LIFT: PropKey = prop(id!(lift));
+const SCALE: PropKey = prop(id!(scale));
+const TINT: PropKey = prop(id!(tint));
 
-const TL: Tag = tag(live_id!(tl));
-const INTRO: Tag = tag(live_id!(intro));
-const GRID: Tag = tag(live_id!(grid));
-const OUTRO: Tag = tag(live_id!(outro));
-const GRID_DONE: Tag = tag(live_id!(grid_done));
-const GRID_PAUSE: Tag = tag(live_id!(grid_pause));
+const TL: Tag = tag(id!(tl));
+const INTRO: Tag = tag(id!(intro));
+const GRID: Tag = tag(id!(grid));
+const OUTRO: Tag = tag(id!(outro));
+const GRID_DONE: Tag = tag(id!(grid_done));
+const GRID_PAUSE: Tag = tag(id!(grid_pause));
 
 const TAG_NAMES: &[(Tag, &str)] = &[
     (TL, "tl"),

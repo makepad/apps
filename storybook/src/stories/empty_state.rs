@@ -164,7 +164,7 @@ fn empty_state_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
     // The slots are children under their own names, so the host reaches the
     // buttons through the state rather than through a shared event.
     if root.button(cx, ids!(retry.action)).clicked(actions) {
-        let n = crate::stories::bump(live_id!(empty_state_tries));
+        let n = crate::stories::bump(id!(empty_state_tries));
         root.label(cx, ids!(answer))
             .set_text(cx, &format!("tried again {n} times"));
     }

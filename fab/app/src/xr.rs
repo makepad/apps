@@ -2009,10 +2009,10 @@ impl FabXr {
                     travel_count: 0,
                     uniforms: [
                         // its tiles whole, whenever their beads print
-                        (live_id!(u_now), [1e9, 0.0, 0.0, 0.0]),
-                        (live_id!(u_layers), [0.0, lit, lit + 1.0, 0.0]),
-                        (live_id!(u_mode), [mode, pv.speed_range[0], pv.speed_range[1], pv.max_layer() as f32]),
-                        (live_id!(u_live), [1e9, 0.0, 0.0, 0.0]),
+                        (id!(u_now), [1e9, 0.0, 0.0, 0.0]),
+                        (id!(u_layers), [0.0, lit, lit + 1.0, 0.0]),
+                        (id!(u_mode), [mode, pv.speed_range[0], pv.speed_range[1], pv.max_layer() as f32]),
+                        (id!(u_live), [1e9, 0.0, 0.0, 0.0]),
                     ],
                     heads: Vec::new(),
                     show_markers: false,

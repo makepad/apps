@@ -49,7 +49,7 @@ impl DeckPage {
 
     pub(super) fn close_file_menu(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         let menu = ui.menu_layer(cx, ids!(menus));
-        if menu.open_owner() == Some(live_id!(deck_file_menu)) { menu.close(cx); }
+        if menu.open_owner() == Some(id!(deck_file_menu)) { menu.close(cx); }
         ui.popover(cx, ids!(deck_file_prompt)).close(cx);
         self.file_menu = None;
         self.file_prompt = None;
@@ -59,16 +59,16 @@ impl DeckPage {
         let Some(tree) = self.session.as_ref().and_then(|session| session.tree.as_ref()) else { return };
         let file = tree.files.contains_key(&path);
         let rows = vec![
-            MenuRow::new(live_id!(deck_new_slide), "New slide"),
-            MenuRow::new(live_id!(deck_rename_file), "Rename").enabled(file),
-            MenuRow::new(live_id!(deck_delete_file), "Delete").enabled(file && path != tree.root.1).danger(true),
+            MenuRow::new(id!(deck_new_slide), "New slide"),
+            MenuRow::new(id!(deck_rename_file), "Rename").enabled(file),
+            MenuRow::new(id!(deck_delete_file), "Delete").enabled(file && path != tree.root.1).danger(true),
             MenuRow::separator(),
-            MenuRow::new(live_id!(deck_reveal_file), "Reveal").enabled(file),
+            MenuRow::new(id!(deck_reveal_file), "Reveal").enabled(file),
         ];
         self.close_file_menu(cx, ui);
         let anchor = Rect { pos: abs, size: dvec2(0.0, 0.0) };
         self.file_menu = Some((path, anchor));
-        ui.menu_layer(cx, ids!(menus)).open(cx, live_id!(deck_file_menu), rows, anchor, MenuPlace::At);
+        ui.menu_layer(cx, ids!(menus)).open(cx, id!(deck_file_menu), rows, anchor, MenuPlace::At);
     }
 
     fn file_change_ready(&self, path: &str, delete: bool) -> Result<(), String> {
@@ -173,10 +173,10 @@ impl DeckPage {
         for action in actions.filter_widget_actions(files).filter_map(|action| action.action.downcast_ref::<StructureContextAction>()) {
             self.file_context_menu(cx, ui, action.path.clone(), action.abs);
         }
-        if let Some(id) = makepad_widgets::menu::menu_picked(actions, live_id!(deck_file_menu)) {
+        if let Some(id) = makepad_widgets::menu::menu_picked(actions, id!(deck_file_menu)) {
             if let Some((path, anchor)) = self.file_menu.take() {
                 match id {
-                    id if id == live_id!(deck_new_slide) => {
+                    id if id == id!(deck_new_slide) => {
                         let after = self.session.as_ref().and_then(|session| session.doc.slides.iter().position(|slide| slide.graphic.as_deref() == Some(path.as_str())))
                             .or_else(|| ui.widget(cx, ids!(deck_view)).borrow::<DeckView>().and_then(|view| view.current()));
                         let index = after.map_or_else(|| self.doc.as_ref().map_or(0, |doc| doc.slides.len()), |index| index + 1);
@@ -185,9 +185,9 @@ impl DeckPage {
                             Err(error) => self.load_error = error,
                         }
                     }
-                    id if id == live_id!(deck_rename_file) => self.prompt_file_change(cx, ui, path, anchor, false),
-                    id if id == live_id!(deck_delete_file) => self.prompt_file_change(cx, ui, path, anchor, true),
-                    id if id == live_id!(deck_reveal_file) => {
+                    id if id == id!(deck_rename_file) => self.prompt_file_change(cx, ui, path, anchor, false),
+                    id if id == id!(deck_delete_file) => self.prompt_file_change(cx, ui, path, anchor, true),
+                    id if id == id!(deck_reveal_file) => {
                         if let Err(error) = self.reveal_file(cx, ui, &path) { self.load_error = error; }
                     }
                     _ => {}
@@ -202,7 +202,7 @@ impl DeckPage {
             || content.text_input(cx, ids!(name)).returned(actions).is_some()) {
             if let Err(error) = self.accept_file_change(cx, ui) { content.label(cx, ids!(note)).set_text(cx, &error); }
         }
-        if ui.menu_layer(cx, ids!(menus)).open_owner() != Some(live_id!(deck_file_menu)) {
+        if ui.menu_layer(cx, ids!(menus)).open_owner() != Some(id!(deck_file_menu)) {
             self.file_menu = None;
         }
     }
@@ -244,7 +244,7 @@ impl DeckPage {
             let kind = if self.active_file == deck { DocKind::Deck } else if file.kind == AssetKind::Cut { DocKind::Cut } else { DocKind::Motion };
             // The deck's code view has no change-history bar: a change the AI
             // or a tool wrote shows as one chip.
-            self.source = Some(SourcePane::new(kind, live_id!(deck_source), &self.active_file).compact().live());
+            self.source = Some(SourcePane::new(kind, id!(deck_source), &self.active_file).compact().live());
         }
         self.pump_live_write(cx, ui, &tree);
         let Some(pane) = self.source.as_mut() else { return };

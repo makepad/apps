@@ -144,11 +144,11 @@ fn popover_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
 
 fn nesting_rows() -> Vec<MenuRow> {
     vec![
-        MenuRow::new(live_id!(one), "The third level"),
-        MenuRow::new(live_id!(two), "Also the third level"),
+        MenuRow::new(id!(one), "The third level"),
+        MenuRow::new(id!(two), "Also the third level"),
         MenuRow::separator(),
-        MenuRow::new(live_id!(deeper), "Deeper still").submenu(vec![
-            MenuRow::new(live_id!(fourth), "The fourth"),
+        MenuRow::new(id!(deeper), "Deeper still").submenu(vec![
+            MenuRow::new(id!(fourth), "The fourth"),
         ]),
     ]
 }
@@ -161,13 +161,13 @@ fn nesting_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
     let menu_btn = root.button(cx, ids!(menu_btn));
     if menu_btn.clicked(actions) {
         let anchor = menu_btn.area().rect(cx);
-        layer.open(cx, live_id!(nesting), nesting_rows(), anchor, MenuPlace::Below);
+        layer.open(cx, id!(nesting), nesting_rows(), anchor, MenuPlace::Below);
     }
     if root.button(cx, ids!(behind)).clicked(actions) {
         // A count, not a flag: the question is whether a press that
         // dismissed an overlay ALSO reached the button, and a flag that is
         // already set cannot answer it.
-        let n = crate::stories::bump(live_id!(overlay_behind));
+        let n = crate::stories::bump(id!(overlay_behind));
         root.label(cx, ids!(behind_note)).set_text(cx, &format!("pressed {n} times"));
     }
 

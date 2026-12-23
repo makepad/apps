@@ -185,7 +185,7 @@ impl FabJobRow {
         self.shown = row.shown;
         self.view.label(cx, ids!(title)).set_text(cx, &self.name);
         self.view.label(cx, ids!(detail)).set_text(cx, &row.detail);
-        self.view.draw_bg.set_dyn_instance(cx, live_id!(selected), &[if row.shown { 1.0 } else { 0.0 }]);
+        self.view.draw_bg.set_dyn_instance(cx, id!(selected), &[if row.shown { 1.0 } else { 0.0 }]);
     }
 
     fn press(&self, cx: &mut Cx, scope: &mut Scope) {
@@ -222,12 +222,12 @@ impl Widget for FabJobRow {
             Hit::KeyDown(e) if matches!(e.key_code, KeyCode::ReturnKey | KeyCode::Space) => self.press(cx, scope),
             Hit::FingerHoverIn(_) => {
                 cx.set_cursor(MouseCursor::Hand);
-                self.view.draw_bg.set_dyn_instance(cx, live_id!(hover), &[1.0]);
+                self.view.draw_bg.set_dyn_instance(cx, id!(hover), &[1.0]);
                 self.view.redraw(cx);
             }
             Hit::FingerHoverOver(_) => cx.set_cursor(MouseCursor::Hand),
             Hit::FingerHoverOut(_) => {
-                self.view.draw_bg.set_dyn_instance(cx, live_id!(hover), &[0.0]);
+                self.view.draw_bg.set_dyn_instance(cx, id!(hover), &[0.0]);
                 self.view.redraw(cx);
             }
             _ => {}
@@ -280,7 +280,7 @@ impl Widget for FabJobList {
                 let Some(state) = scope.data.get::<AppState>() else { continue };
                 let f = &state.print.follow;
                 let row = row(&f.jobs[job_index], &state.print, shown.as_deref());
-                let item = list.item(cx, index, live_id!(Row));
+                let item = list.item(cx, index, id!(Row));
                 if let Some(mut widget) = item.borrow_mut::<FabJobRow>() {
                     widget.sync(cx, &row);
                 }
@@ -439,7 +439,7 @@ impl ScriptHook for FabJobRows {
             }
         }
         if apply.is_reload() {
-            if let Some(template) = self.templates.get(&live_id!(Row)) {
+            if let Some(template) = self.templates.get(&id!(Row)) {
                 let v: ScriptValue = template.as_object().into();
                 for (_, w) in self.items.iter_mut() {
                     w.script_apply(vm, apply, scope, v);
@@ -454,7 +454,7 @@ impl FabJobRows {
         if let Some(w) = self.items.get(&id) {
             return Some(w.clone());
         }
-        let value: ScriptValue = self.templates.get(&live_id!(Row))?.as_object().into();
+        let value: ScriptValue = self.templates.get(&id!(Row))?.as_object().into();
         let w = cx.with_vm(|vm| WidgetRef::script_from_value(vm, value));
         cx.widget_tree_insert_child(self.uid, id, w.clone());
         self.items.insert(id, w.clone());

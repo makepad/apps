@@ -224,9 +224,9 @@ impl App {
                 }
                 consumed && ev.touches.len() == 1
             }
-            Event::MouseDown(e) if e.button.is_primary() => self.page_pointer(cx,live_id!(mouse).into(),TouchState::Start,e.abs,e.time),
-            Event::MouseMove(e) if self.settings_swipe.is_some() => self.page_pointer(cx,live_id!(mouse).into(),TouchState::Move,e.abs,e.time),
-            Event::MouseUp(e) if e.button.is_primary() => self.page_pointer(cx,live_id!(mouse).into(),TouchState::Stop,e.abs,e.time),
+            Event::MouseDown(e) if e.button.is_primary() => self.page_pointer(cx,id!(mouse).into(),TouchState::Start,e.abs,e.time),
+            Event::MouseMove(e) if self.settings_swipe.is_some() => self.page_pointer(cx,id!(mouse).into(),TouchState::Move,e.abs,e.time),
+            Event::MouseUp(e) if e.button.is_primary() => self.page_pointer(cx,id!(mouse).into(),TouchState::Stop,e.abs,e.time),
             Event::WindowLostFocus(_) => { self.settings_swipe = None; false }
             _ => false,
         }
@@ -251,7 +251,7 @@ mod tests {
     #[test]
     fn horizontal_settings_swipes_require_intent_and_never_wrap_or_leave_confirmation() {
         let origin = dvec2(200., 140.);
-        let swipe = || PageSwipe::new(live_id!(mouse).into(),Page::Channel(Channel::Ch1),origin,0.,860.,false);
+        let swipe = || PageSwipe::new(id!(mouse).into(),Page::Channel(Channel::Ch1),origin,0.,860.,false);
         let mut slow = swipe();
         slow.observe(origin+dvec2(-60.,5.),0.8);
         assert_eq!(slow.target(origin+dvec2(-60.,5.),1.0),None);

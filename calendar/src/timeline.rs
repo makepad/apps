@@ -419,7 +419,7 @@ impl Widget for CalendarAllDayBand {
             .view
             .children
             .iter()
-            .find(|(id, _)| *id == live_id!(caption))
+            .find(|(id, _)| *id == id!(caption))
         {
             children.push(caption.clone());
         }

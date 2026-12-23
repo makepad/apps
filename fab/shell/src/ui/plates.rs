@@ -22,7 +22,7 @@ use makepad_widgets_core::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-const PLATE_MENU: LiveId = live_id!(fab_plates_context);
+const PLATE_MENU: LiveId = id!(fab_plates_context);
 
 /// One line of the list.
 #[derive(Clone, Debug, PartialEq)]
@@ -594,12 +594,12 @@ impl FabPlatesPanel {
             "Move to Trash…".to_string()
         };
         let items = vec![
-            MenuItem::new(live_id!(plate_open), "Open"),
-            MenuItem::new(live_id!(plate_duplicate), "Duplicate"),
-            MenuItem::new(live_id!(plate_rename), "Rename"),
+            MenuItem::new(id!(plate_open), "Open"),
+            MenuItem::new(id!(plate_duplicate), "Duplicate"),
+            MenuItem::new(id!(plate_rename), "Rename"),
             MenuItem::sep(),
-            MenuItem::new(live_id!(plate_remove), "Remove from List"),
-            MenuItem::new(live_id!(plate_delete), &trash_label),
+            MenuItem::new(id!(plate_remove), "Remove from List"),
+            MenuItem::new(id!(plate_delete), &trash_label),
         ];
         open_menu(cx, PLATE_MENU, items, anchor, MenuPlace::At);
     }
@@ -682,16 +682,16 @@ impl FabPlatesPanel {
 
     fn picked(&mut self, cx: &mut Cx, id: LiveId) {
         let Some(plate) = self.menu_for.take() else { return };
-        if id == live_id!(plate_open) {
+        if id == id!(plate_open) {
             cx.action(ShellAction::OpenPlate(plate));
             cx.action(ShellAction::ClosePlates);
-        } else if id == live_id!(plate_duplicate) {
+        } else if id == id!(plate_duplicate) {
             cx.action(ShellAction::DuplicatePlate(plate));
-        } else if id == live_id!(plate_rename) {
+        } else if id == id!(plate_rename) {
             self.rename = Some((plate, true));
-        } else if id == live_id!(plate_remove) {
+        } else if id == id!(plate_remove) {
             cx.action(ShellAction::RemovePlate(plate));
-        } else if id == live_id!(plate_delete) {
+        } else if id == id!(plate_delete) {
             self.rename = None;
             // a marked card's Trash takes every marked plate with it
             let plates = if self.marked.contains(&plate) && self.marked.len() > 1 {
@@ -916,17 +916,17 @@ impl Widget for FabPlatesPanel {
                         self.visible.push(l);
                         match self.lines.get(l).cloned() {
                             Some(Line::Head(title)) => {
-                                let item = list.item(cx, pos, live_id!(Head));
+                                let item = list.item(cx, pos, id!(Head));
                                 item.label(cx, ids!(title)).set_text(cx, title);
                                 item.draw_all(cx, &mut Scope::empty());
                             }
                             Some(Line::Group(title)) => {
-                                let item = list.item(cx, pos, live_id!(Group));
+                                let item = list.item(cx, pos, id!(Group));
                                 item.label(cx, ids!(title)).set_text(cx, &title);
                                 item.draw_all(cx, &mut Scope::empty());
                             }
                             Some(Line::Note(text)) => {
-                                let item = list.item(cx, pos, live_id!(Note));
+                                let item = list.item(cx, pos, id!(Note));
                                 item.label(cx, ids!(text)).set_text(cx, text);
                                 item.draw_all(cx, &mut Scope::empty());
                             }
@@ -934,7 +934,7 @@ impl Widget for FabPlatesPanel {
                         }
                     }
                     Disp::Cards(ls) => {
-                        let row = list.item(cx, pos, live_id!(Grid));
+                        let row = list.item(cx, pos, id!(Grid));
                         let mut focus_line = None;
                         for k in 0..SLOTS {
                             let item = row.widget(cx, slot(k));
@@ -954,8 +954,8 @@ impl Widget for FabPlatesPanel {
                             }
                             let on_bed = bed.0.as_deref() == Some(card.id.as_str()) && bed.1 == card.demo;
                             if let Some(mut view) = item.borrow_mut::<View>() {
-                                view.draw_bg.set_dyn_instance(cx, live_id!(selected), &[if on_bed { 1.0 } else { 0.0 }]);
-                                view.draw_bg.set_dyn_instance(cx, live_id!(marked), &[if self.marked.contains(&card.id) && !card.demo { 1.0 } else { 0.0 }]);
+                                view.draw_bg.set_dyn_instance(cx, id!(selected), &[if on_bed { 1.0 } else { 0.0 }]);
+                                view.draw_bg.set_dyn_instance(cx, id!(marked), &[if self.marked.contains(&card.id) && !card.demo { 1.0 } else { 0.0 }]);
                             }
                             item.label(cx, ids!(name)).set_text(cx, &card.title());
                             item.label(cx, ids!(info)).set_text(cx, &info(card));

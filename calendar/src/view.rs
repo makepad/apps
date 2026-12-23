@@ -451,10 +451,10 @@ fn toolbar_widths(main_width: f64) -> (f64, f64) {
 }
 fn overlay_page(kind: OverlayKind) -> Option<(LiveId, &'static str)> {
     match kind {
-        OverlayKind::Detail => Some((live_id!(detail_page), "Event")),
-        OverlayKind::Search => Some((live_id!(search_page), "Search")),
-        OverlayKind::Calendars => Some((live_id!(calendars_page), "Calendars")),
-        OverlayKind::Agenda => Some((live_id!(agenda_page), "Agenda")),
+        OverlayKind::Detail => Some((id!(detail_page), "Event")),
+        OverlayKind::Search => Some((id!(search_page), "Search")),
+        OverlayKind::Calendars => Some((id!(calendars_page), "Calendars")),
+        OverlayKind::Agenda => Some((id!(agenda_page), "Agenda")),
         _ => None,
     }
 }
@@ -712,11 +712,11 @@ impl CalendarView {
         let push = if self.reduced_motion { 0.0 } else { 0.24 };
         let pop = if self.reduced_motion { 0.0 } else { 0.20 };
         for id in [
-            live_id!(day_page),
-            live_id!(agenda_page),
-            live_id!(detail_page),
-            live_id!(calendars_page),
-            live_id!(search_page),
+            id!(day_page),
+            id!(agenda_page),
+            id!(detail_page),
+            id!(calendars_page),
+            id!(search_page),
         ] {
             let mut page = self.stack(cx).view_by_id(cx, id);
             script_apply_eval!(cx,page,{animator +: {slide +: {hide +: {from:{all:mod.prelude.widgets_internal.Play.Forward{duration:#(pop)}}} show +: {from:{all:mod.prelude.widgets_internal.Play.Forward{duration:#(push)}}}}}});
@@ -883,13 +883,13 @@ impl CalendarView {
                     self.push_page(cx, id, title);
                 }
             } else if let Some(id) = self.pages.last().copied() {
-                let kind = if id == live_id!(detail_page) {
+                let kind = if id == id!(detail_page) {
                     OverlayKind::Detail
-                } else if id == live_id!(search_page) {
+                } else if id == id!(search_page) {
                     OverlayKind::Search
-                } else if id == live_id!(calendars_page) {
+                } else if id == id!(calendars_page) {
                     OverlayKind::Calendars
-                } else if id == live_id!(agenda_page) {
+                } else if id == id!(agenda_page) {
                     OverlayKind::Agenda
                 } else {
                     OverlayKind::None
@@ -980,9 +980,9 @@ impl CalendarView {
                 },
             );
         let id = match self.mode {
-            CalendarMode::Month => live_id!(month),
-            CalendarMode::Week => live_id!(week),
-            CalendarMode::Day => live_id!(day),
+            CalendarMode::Month => id!(month),
+            CalendarMode::Week => id!(week),
+            CalendarMode::Day => id!(day),
         };
         for path in [path!(wide.body), path!(landscape.short_body)] {
             if let Some(mut deck) = self.view.widget(cx, path).borrow_mut::<CalendarBodyDeck>() {
@@ -1047,7 +1047,7 @@ impl CalendarView {
         self.selected = day;
         self.displayed = civil::month_start(day);
         self.month_anchor_dom = civil::to_ymd(day).2;
-        self.stack(cx).set_title(cx, live_id!(day_page), &format_heading_compact_day(day));
+        self.stack(cx).set_title(cx, id!(day_page), &format_heading_compact_day(day));
         self.view.redraw(cx);
     }
     fn shift_period(&mut self, cx: &mut Cx, dir: i32) {
@@ -1093,7 +1093,7 @@ impl CalendarView {
         self.select_day(cx, day);
         if self.layout.kind == LayoutKind::Compact {
             self.phone_mode = PhoneMode::Day;
-            self.push_page(cx, live_id!(day_page), &format_heading_compact_day(day));
+            self.push_page(cx, id!(day_page), &format_heading_compact_day(day));
         } else {
             self.set_mode(cx, CalendarMode::Day);
         }
@@ -1103,7 +1103,7 @@ impl CalendarView {
         self.select_day(cx, day);
         if self.layout.kind == LayoutKind::Compact && upcoming {
             self.phone_mode = PhoneMode::Agenda;
-            self.push_page(cx, live_id!(agenda_page), "Agenda");
+            self.push_page(cx, id!(agenda_page), "Agenda");
         } else if self.layout.kind == LayoutKind::Compact {
             self.phone_mode = PhoneMode::MonthList;
             self.settle_stack(cx);
@@ -1118,7 +1118,7 @@ impl CalendarView {
     fn open_detail(&mut self, cx: &mut Cx, key: OccurrenceKey) {
         self.selected_occ = Some(key);
         if self.layout.kind == LayoutKind::Compact {
-            self.push_page(cx, live_id!(detail_page), "Event");
+            self.push_page(cx, id!(detail_page), "Event");
         } else {
             self.show_overlay(cx, OverlayKind::Detail);
         }
@@ -1126,7 +1126,7 @@ impl CalendarView {
     }
     fn open_search(&mut self, cx: &mut Cx) {
         if self.layout.kind == LayoutKind::Compact {
-            self.push_page(cx, live_id!(search_page), "Search");
+            self.push_page(cx, id!(search_page), "Search");
         } else {
             self.show_overlay(cx, OverlayKind::Search);
         }
@@ -1134,7 +1134,7 @@ impl CalendarView {
     }
     fn open_calendars(&mut self, cx: &mut Cx) {
         if self.layout.kind == LayoutKind::Compact {
-            self.push_page(cx, live_id!(calendars_page), "Calendars");
+            self.push_page(cx, id!(calendars_page), "Calendars");
         } else {
             self.show_overlay(cx, OverlayKind::Calendars);
         }
@@ -1702,9 +1702,9 @@ impl CalendarView {
         // Move the same editor, including selection, IME and undo state, between hosts.
         for path in [path!(search_page.search_query), path!(search_panel.search_query)] {
             if let Some(mut host) = self.view.widget(cx, path).borrow_mut::<View>() {
-                host.children.retain(|(id, _)| *id != live_id!(query));
+                host.children.retain(|(id, _)| *id != id!(query));
                 if path == active {
-                    add_child(&mut host, cx, live_id!(query), self.query_editor.clone());
+                    add_child(&mut host, cx, id!(query), self.query_editor.clone());
                 } else {
                     cx.widget_tree_mark_dirty(host.widget_uid());
                 }
@@ -2248,15 +2248,15 @@ impl CalendarView {
                 }
             }
             for id in [
-                live_id!(day_page),
-                live_id!(agenda_page),
-                live_id!(detail_page),
-                live_id!(calendars_page),
-                live_id!(search_page),
+                id!(day_page),
+                id!(agenda_page),
+                id!(detail_page),
+                id!(calendars_page),
+                id!(search_page),
             ] {
                 let page = self.stack(cx).view_by_id(cx, id);
                 if page.button(cx, path!(header_action)).clicked(actions) {
-                    if id == live_id!(detail_page) {
+                    if id == id!(detail_page) {
                         if let Some(k) = self.selected_occ {
                             self.open_editor(cx, Some(k.event_id), None);
                         }
@@ -2562,7 +2562,7 @@ impl Widget for CalendarView {
             let all = std::mem::take(&mut self.view.children);
             self.view.children.extend(
                 all.iter()
-                    .filter(|(id, _)| *id == live_id!(overlays) || *id == live_id!(storage_notice))
+                    .filter(|(id, _)| *id == id!(overlays) || *id == id!(storage_notice))
                     .cloned(),
             );
             let result = self.view.draw_walk(cx, scope, walk);
@@ -3032,14 +3032,14 @@ mod tests {
         view.open_day(&mut cx,day);
         view.open_calendars(&mut cx);
         view.back(&mut cx);
-        assert_eq!(view.pages,vec![live_id!(day_page)]);
+        assert_eq!(view.pages,vec![id!(day_page)]);
         assert_eq!(view.phone_mode,PhoneMode::Day);
         view.select_day(&mut cx,day+1);
-        assert_eq!(view.stack(&mut cx).view_by_id(&mut cx,live_id!(day_page))
+        assert_eq!(view.stack(&mut cx).view_by_id(&mut cx,id!(day_page))
             .label(&mut cx,path!(header.content.title_container.title)).text(),format_heading_compact_day(day+1));
         view.open_search(&mut cx);view.back(&mut cx);
         assert_eq!(view.selected,day+1);
-        assert_eq!(view.pages,vec![live_id!(day_page)]);
+        assert_eq!(view.pages,vec![id!(day_page)]);
     }
 
     #[test]

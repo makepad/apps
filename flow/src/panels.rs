@@ -1107,23 +1107,23 @@ enum Row {
 impl Row {
     fn template(&self) -> LiveId {
         match self {
-            Row::Head { .. } => live_id!(Head),
-            Row::Empty(_) => live_id!(Empty),
-            Row::Section(_) => live_id!(Section),
-            Row::Text { .. } => live_id!(Text),
-            Row::Multiline { .. } => live_id!(Multiline),
-            Row::Number { .. } => live_id!(Number),
-            Row::Seed { .. } => live_id!(Seed),
-            Row::Choice { .. } => live_id!(Choice),
-            Row::Bool { .. } => live_id!(Bool),
-            Row::Color { .. } => live_id!(Color),
-            Row::Edge { .. } => live_id!(Edge),
-            Row::SelectedEdge { .. } => live_id!(SelectedEdge),
-            Row::Port { .. } => live_id!(Port),
-            Row::Result { .. } => live_id!(Result),
-            Row::Advanced => live_id!(Advanced),
-            Row::FaceSource(_) => live_id!(FaceSource),
-            Row::RawSource(_) => live_id!(RawSource),
+            Row::Head { .. } => id!(Head),
+            Row::Empty(_) => id!(Empty),
+            Row::Section(_) => id!(Section),
+            Row::Text { .. } => id!(Text),
+            Row::Multiline { .. } => id!(Multiline),
+            Row::Number { .. } => id!(Number),
+            Row::Seed { .. } => id!(Seed),
+            Row::Choice { .. } => id!(Choice),
+            Row::Bool { .. } => id!(Bool),
+            Row::Color { .. } => id!(Color),
+            Row::Edge { .. } => id!(Edge),
+            Row::SelectedEdge { .. } => id!(SelectedEdge),
+            Row::Port { .. } => id!(Port),
+            Row::Result { .. } => id!(Result),
+            Row::Advanced => id!(Advanced),
+            Row::FaceSource(_) => id!(FaceSource),
+            Row::RawSource(_) => id!(RawSource),
         }
     }
 }
@@ -2866,13 +2866,13 @@ pub struct Palette {
 
 fn kind_template(kind: &str) -> LiveId {
     match kind {
-        "input" => live_id!(CardInput),
-        "output" => live_id!(CardOutput),
-        "chat" => live_id!(CardChat),
-        "fn" => live_id!(CardFn),
-        "http" => live_id!(CardHttp),
-        "ask" => live_id!(CardAsk),
-        _ => live_id!(CardGen),
+        "input" => id!(CardInput),
+        "output" => id!(CardOutput),
+        "chat" => id!(CardChat),
+        "fn" => id!(CardFn),
+        "http" => id!(CardHttp),
+        "ask" => id!(CardAsk),
+        _ => id!(CardGen),
     }
 }
 

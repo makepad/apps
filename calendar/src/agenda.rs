@@ -120,7 +120,7 @@ impl CalendarAgendaList {
             children.push((id, row));
         }
         if self.frame.events.is_empty() {
-            let id = live_id!(empty_state);
+            let id = id!(empty_state);
             let row=self.rows.entry(id).or_insert_with(||cx.with_vm(|vm|{
                 let v=script_eval!(vm,{use mod.prelude.widgets_internal.* use mod.widgets.* use mod.calendar.* Plain{height:120 flow:Down padding:20 spacing:12
                     empty_title := Ink{width:Fill height:Fit flow:Right{wrap:true} max_lines:0 draw_text.text_style:theme.font_regular{font_size:12.75}}

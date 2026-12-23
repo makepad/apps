@@ -75,12 +75,12 @@ script_mod! {
 /// The rows: the SoundFont, the song library, its research extras, the SID
 /// collection.
 const ROWS: [LiveId; 6] = [
-    live_id!(resources_gm),
-    live_id!(resources_midi),
-    live_id!(resources_research),
-    live_id!(resources_sid),
-    live_id!(resources_patches),
-    live_id!(resources_patches_old),
+    id!(resources_gm),
+    id!(resources_midi),
+    id!(resources_research),
+    id!(resources_sid),
+    id!(resources_patches),
+    id!(resources_patches_old),
 ];
 const GM_ROW: usize = 0;
 const MIDI: usize = 1;

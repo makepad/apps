@@ -866,18 +866,18 @@ impl Widget for FoundationsFileTree {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         while self.file_tree.draw_walk(cx, scope, walk).is_step() {
             let tree = &mut self.file_tree;
-            tree.set_folder_is_open(cx, live_id!(foundations_src), true, Animate::No);
-            tree.set_folder_is_open(cx, live_id!(foundations_resources), true, Animate::No);
-            if tree.begin_folder(cx, live_id!(foundations_src), "src").is_ok() {
-                tree.file(cx, live_id!(foundations_main), "main.rs");
-                tree.file(cx, live_id!(foundations_theme), "theme.rs");
+            tree.set_folder_is_open(cx, id!(foundations_src), true, Animate::No);
+            tree.set_folder_is_open(cx, id!(foundations_resources), true, Animate::No);
+            if tree.begin_folder(cx, id!(foundations_src), "src").is_ok() {
+                tree.file(cx, id!(foundations_main), "main.rs");
+                tree.file(cx, id!(foundations_theme), "theme.rs");
                 tree.end_folder();
             }
-            if tree.begin_folder(cx, live_id!(foundations_resources), "resources").is_ok() {
-                tree.file(cx, live_id!(foundations_photo), "photo.jpg");
+            if tree.begin_folder(cx, id!(foundations_resources), "resources").is_ok() {
+                tree.file(cx, id!(foundations_photo), "photo.jpg");
                 tree.end_folder();
             }
-            tree.file(cx, live_id!(foundations_readme), "README.md");
+            tree.file(cx, id!(foundations_readme), "README.md");
         }
         DrawStep::done()
     }

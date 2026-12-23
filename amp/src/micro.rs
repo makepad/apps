@@ -185,8 +185,8 @@ impl Widget for HwClock {
         };
         let clock = [position.unwrap_or(0) as f32, length as f32, if playing { 1.0 } else { 0.0 }, 0.0];
         if let Some(mut face) = self.view.relief_view(cx, ids!(face)).borrow_mut() {
-            face.view.draw_bg.set_uniform(cx, live_id!(digits), &digits);
-            face.view.draw_bg.set_uniform(cx, live_id!(clock), &clock);
+            face.view.draw_bg.set_uniform(cx, id!(digits), &digits);
+            face.view.draw_bg.set_uniform(cx, id!(clock), &clock);
             face.lit = if position.is_some() { if playing { 1.0 } else { 0.5 } } else { 0.0 };
         }
         self.view.draw_walk(cx, scope, walk)

@@ -962,12 +962,12 @@ impl AppMain for App {
                 return;
             }
             // the menu bar's File → New Window (Cmd-N) and the Dock icon's New Window
-            Event::MacosMenuCommand(id) if *id == live_id!(new_window) => {
+            Event::MacosMenuCommand(id) if *id == id!(new_window) => {
                 self.new_window(cx, None, None);
                 return;
             }
             // File → Close Window (Cmd-W): the focused window
-            Event::MacosMenuCommand(id) if *id == live_id!(close_window) => {
+            Event::MacosMenuCommand(id) if *id == id!(close_window) => {
                 let vi = self.focused.min(self.viewers.len() - 1);
                 self.do_shortcut(cx, vi, Shortcut::CloseWindow);
                 return;

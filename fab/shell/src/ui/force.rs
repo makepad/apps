@@ -93,7 +93,7 @@ script_mod! {
 /// How many result rows the panel has.
 pub const STAT_ROWS: usize = 7;
 /// The "Study as" menu.
-const STUDY_AS_MENU: LiveId = live_id!(fab_force_study_as);
+const STUDY_AS_MENU: LiveId = id!(fab_force_study_as);
 
 const STATS: [&[LiveId]; STAT_ROWS] = [ids!(r0), ids!(r1), ids!(r2), ids!(r3), ids!(r4), ids!(r5), ids!(r6)];
 /// The busy line's tip while the study is not converged: what Refine does.

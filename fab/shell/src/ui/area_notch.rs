@@ -452,7 +452,7 @@ impl ScriptHook for FabAreaNotches {
                 }
             }
             for (_, (w, restore)) in self.maxes.iter_mut() {
-                let id = if *restore { live_id!(RestoreArea) } else { live_id!(MaximizeArea) };
+                let id = if *restore { id!(RestoreArea) } else { id!(MaximizeArea) };
                 if let Some(template) = self.templates.get(&id) {
                     let v: ScriptValue = template.as_object().into();
                     w.script_apply(vm, apply, scope, v);
@@ -514,7 +514,7 @@ impl FabAreaNotches {
             cx.redraw_all();
         }
         if !SHOW_AREA_NOTICES { return; }
-        let Some(template) = self.templates.get(&live_id!(Notice)) else { return };
+        let Some(template) = self.templates.get(&id!(Notice)) else { return };
         for area in &self.areas {
             let notice = notice_view(area.kind).filter(|view| *view != NoticeView::Plate).and_then(|view| notices.get(view));
             let Some(notice) = notice else {
@@ -712,7 +712,7 @@ impl FabAreaNotches {
         if let Some(w) = self.adds.get(&tab) {
             return Some(w.clone());
         }
-        let value: ScriptValue = self.templates.get(&live_id!(AddTab))?.as_object().into();
+        let value: ScriptValue = self.templates.get(&id!(AddTab))?.as_object().into();
         let w = cx.with_vm(|vm| WidgetRef::script_from_value(vm, value));
         cx.widget_tree_insert_child(self.uid, LiveId::from_str(&format!("add:{}", tab.0)), w.clone());
         self.adds.insert(tab, w.clone());
@@ -726,7 +726,7 @@ impl FabAreaNotches {
                 return Some(w.clone());
             }
         }
-        let template_id = if restore { live_id!(RestoreArea) } else { live_id!(MaximizeArea) };
+        let template_id = if restore { id!(RestoreArea) } else { id!(MaximizeArea) };
         let value: ScriptValue = self.templates.get(&template_id)?.as_object().into();
         let w = cx.with_vm(|vm| WidgetRef::script_from_value(vm, value));
         cx.widget_tree_insert_child(self.uid, LiveId::from_str(&format!("max:{}", tab.0)), w.clone());

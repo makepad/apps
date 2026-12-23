@@ -2,7 +2,7 @@
 //! In particular, scripts, event handlers and arbitrary CSS never reach output.
 use crate::doc::*;
 use makepad_html::{parse_html, HtmlWalker};
-use makepad_live_id::{live_id, InternLiveId, LiveId};
+use makepad_live_id::{id, InternLiveId, LiveId};
 use std::fmt::Write;
 
 pub(super) fn safe_url(value: &str) -> Option<&str> {
@@ -239,14 +239,14 @@ fn color(value: &str) -> Option<u32> {
 }
 
 fn css_property<'a>(node: &HtmlWalker<'a>, name: &str) -> Option<&'a str> {
-    node.find_attr_lc(live_id!(style))?.split(';').rev().find_map(|property| {
+    node.find_attr_lc(id!(style))?.split(';').rev().find_map(|property| {
         let (key, value) = property.split_once(':')?;
         key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
     })
 }
 
 fn alignment(node: &HtmlWalker<'_>) -> TextAlign {
-    match css_property(node, "text-align").or_else(|| node.find_attr_lc(live_id!(align))) {
+    match css_property(node, "text-align").or_else(|| node.find_attr_lc(id!(align))) {
         Some("center") => TextAlign::Center,
         Some("right") => TextAlign::Right,
         Some("justify") => TextAlign::Justify,
@@ -255,7 +255,7 @@ fn alignment(node: &HtmlWalker<'_>) -> TextAlign {
 }
 
 fn fraction(node: &HtmlWalker<'_>) -> Option<f32> {
-    node.find_attr_lc(live_id!(data-frac)).and_then(|s| s.parse::<f32>().ok())
+    node.find_attr_lc(id!(data-frac)).and_then(|s| s.parse::<f32>().ok())
         .or_else(|| Some(css_property(node, "width")?.strip_suffix('%')?.parse::<f32>().ok()? / 100.0))
         .filter(|value| value.is_finite() && *value > 0.0 && *value <= 1.0)
 }
@@ -275,16 +275,16 @@ fn page_setup(value: &str) -> Option<PageSetup> {
 
 pub(super) fn inline_style(node: &HtmlWalker<'_>, style: &mut RunStyle) {
     match node.open_tag_lc() {
-        Some(live_id!(strong) | live_id!(b)) => style.bold = true,
-        Some(live_id!(em) | live_id!(i)) => style.italic = true,
-        Some(live_id!(u)) => style.underline = true,
-        Some(live_id!(s) | live_id!(strike) | live_id!(del)) => style.strike = true,
-        Some(live_id!(code)) => style.code = true,
-        Some(live_id!(mark)) => style.highlight = Some(0xffff00ff),
-        Some(live_id!(a)) => style.link = node.find_attr_lc(live_id!(href)).and_then(safe_url).map(String::from),
+        Some(id!(strong) | id!(b)) => style.bold = true,
+        Some(id!(em) | id!(i)) => style.italic = true,
+        Some(id!(u)) => style.underline = true,
+        Some(id!(s) | id!(strike) | id!(del)) => style.strike = true,
+        Some(id!(code)) => style.code = true,
+        Some(id!(mark)) => style.highlight = Some(0xffff00ff),
+        Some(id!(a)) => style.link = node.find_attr_lc(id!(href)).and_then(safe_url).map(String::from),
         _ => {}
     }
-    let Some(css) = node.find_attr_lc(live_id!(style)) else { return };
+    let Some(css) = node.find_attr_lc(id!(style)) else { return };
     for part in css.split(';') {
         let Some((key, raw)) = part.split_once(':') else { continue };
         let value = raw.trim().to_ascii_lowercase();
@@ -318,8 +318,8 @@ pub(super) fn inline_style(node: &HtmlWalker<'_>, style: &mut RunStyle) {
 
 fn read_image(node: &HtmlWalker<'_>) -> ImageBlock {
     ImageBlock {
-        src: node.find_attr_lc(live_id!(src)).and_then(safe_url).unwrap_or_default().into(),
-        alt: node.find_attr_lc(live_id!(alt)).unwrap_or_default().into(),
+        src: node.find_attr_lc(id!(src)).and_then(safe_url).unwrap_or_default().into(),
+        alt: node.find_attr_lc(id!(alt)).unwrap_or_default().into(),
         width_frac: fraction(node).unwrap_or(1.0).max(0.15),
         caption: Vec::new(),
     }
@@ -340,12 +340,12 @@ fn read_runs(mut node: HtmlWalker<'_>, end: usize, mut style: RunStyle) -> Vec<R
             }
         }
         let text = match node.open_tag_lc() {
-            Some(live_id!(style) | live_id!(script) | live_id!(template)) => {
+            Some(id!(style) | id!(script) | id!(template)) => {
                 node.index = node.end_index().unwrap_or(end);
                 continue;
             }
-            Some(live_id!(br)) => Some("\n"),
-            Some(live_id!(img)) => node.find_attr_lc(live_id!(alt)),
+            Some(id!(br)) => Some("\n"),
+            Some(id!(img)) => node.find_attr_lc(id!(alt)),
             Some(_) => {
                 stack.push((node.end_index().unwrap_or(end), style.clone()));
                 inline_style(&node, &mut style);
@@ -365,19 +365,19 @@ fn read_table(mut node: HtmlWalker<'_>, end: usize) -> TableData {
     let mut table = TableData::default();
     while node.index() < end {
         match node.open_tag_lc() {
-            Some(live_id!(col)) => {
+            Some(id!(col)) => {
                 if let Some(width) = fraction(&node) {
                     table.col_widths_frac.push(width);
                 }
             }
-            Some(live_id!(tr)) => {
+            Some(id!(tr)) => {
                 let mut row = Vec::new();
                 let mut header = false;
                 let row_end = node.end_index().unwrap_or(end);
                 node.walk();
                 while node.index() < row_end {
-                    if let Some(tag @ (live_id!(th) | live_id!(td))) = node.open_tag_lc() {
-                        header |= tag == live_id!(th);
+                    if let Some(tag @ (id!(th) | id!(td))) = node.open_tag_lc() {
+                        header |= tag == id!(th);
                         let mut style = RunStyle::default();
                         inline_style(&node, &mut style);
                         let cell_end = node.end_index().unwrap_or(row_end);
@@ -429,17 +429,17 @@ pub fn decode(input: &str) -> WriteDoc {
         let next = node.index() + 1;
         let mut block = Block::default();
         match node.open_tag_lc() {
-            Some(live_id!(head) | live_id!(script) | live_id!(style) | live_id!(template)) => {
+            Some(id!(head) | id!(script) | id!(style) | id!(template)) => {
                 node.index = end;
                 continue;
             }
-            Some(live_id!(body)) => {
-                if let Some(setup) = node.find_attr_lc(live_id!(data-page)).and_then(page_setup) {
+            Some(id!(body)) => {
+                if let Some(setup) = node.find_attr_lc(id!(data-page)).and_then(page_setup) {
                     page = setup;
                 }
             }
-            Some(tag @ (live_id!(ul) | live_id!(ol))) => lists.push((tag, end)),
-            Some(live_id!(blockquote)) => {
+            Some(tag @ (id!(ul) | id!(ol))) => lists.push((tag, end)),
+            Some(id!(blockquote)) => {
                 quote_end = end;
                 // Quoted paragraphs are separate blocks, plain quoted text is one.
                 let mut child = node.at(node.index());
@@ -447,7 +447,7 @@ pub fn decode(input: &str) -> WriteDoc {
                 while child.index() < end && child.text_is_all_ws() {
                     child.walk();
                 }
-                if !matches!(child.open_tag_lc(), Some(live_id!(p) | live_id!(blockquote))) {
+                if !matches!(child.open_tag_lc(), Some(id!(p) | id!(blockquote))) {
                     block.kind = BlockKind::Blockquote;
                     block.align = alignment(&node);
                     block.runs = read_runs(node.at(next), end, RunStyle::default());
@@ -456,21 +456,21 @@ pub fn decode(input: &str) -> WriteDoc {
                     continue;
                 }
             }
-            Some(live_id!(table)) => {
+            Some(id!(table)) => {
                 block.kind = BlockKind::Table(read_table(node.at(next), end));
                 block.align = alignment(&node);
                 blocks.push(block);
                 node.index = end;
                 continue;
             }
-            Some(live_id!(figure)) => {
+            Some(id!(figure)) => {
                 let mut image = ImageBlock::default();
                 block.align = alignment(&node);
                 node.walk();
                 while node.index() < end {
                     match node.open_tag_lc() {
-                        Some(live_id!(img)) => image = read_image(&node),
-                        Some(live_id!(figcaption)) => {
+                        Some(id!(img)) => image = read_image(&node),
+                        Some(id!(figcaption)) => {
                             let until = node.end_index().unwrap_or(end);
                             image.caption = read_runs(node.at(node.index() + 1), until, RunStyle::default());
                             node.index = until;
@@ -484,31 +484,31 @@ pub fn decode(input: &str) -> WriteDoc {
                 blocks.push(block);
                 continue;
             }
-            Some(live_id!(img)) => {
+            Some(id!(img)) => {
                 block.kind = BlockKind::Image(read_image(&node));
                 blocks.push(block);
             }
-            Some(live_id!(hr)) => {
+            Some(id!(hr)) => {
                 block.kind = BlockKind::HorizontalRule;
                 block.align = alignment(&node);
                 blocks.push(block);
             }
-            Some(tag @ (live_id!(p) | live_id!(li) | live_id!(pre) | live_id!(h1)
-                | live_id!(h2) | live_id!(h3) | live_id!(h4) | live_id!(h5) | live_id!(h6))) => {
+            Some(tag @ (id!(p) | id!(li) | id!(pre) | id!(h1)
+                | id!(h2) | id!(h3) | id!(h4) | id!(h5) | id!(h6))) => {
                 block.kind = match tag {
-                    live_id!(h1) => BlockKind::Heading(1),
-                    live_id!(h2) => BlockKind::Heading(2),
-                    live_id!(h3) => BlockKind::Heading(3),
-                    live_id!(h4) | live_id!(h5) | live_id!(h6) => BlockKind::Heading(4),
-                    live_id!(pre) => BlockKind::CodeBlock {
-                        lang: node.find_attr_lc(live_id!(data-lang)).unwrap_or_default().into(),
+                    id!(h1) => BlockKind::Heading(1),
+                    id!(h2) => BlockKind::Heading(2),
+                    id!(h3) => BlockKind::Heading(3),
+                    id!(h4) | id!(h5) | id!(h6) => BlockKind::Heading(4),
+                    id!(pre) => BlockKind::CodeBlock {
+                        lang: node.find_attr_lc(id!(data-lang)).unwrap_or_default().into(),
                     },
-                    live_id!(li) => {
-                        let indent = node.find_attr_lc(live_id!(data-indent)).and_then(|v| v.parse().ok())
+                    id!(li) => {
+                        let indent = node.find_attr_lc(id!(data-indent)).and_then(|v| v.parse().ok())
                             .unwrap_or(lists.len().saturating_sub(1).min(u8::MAX as usize) as u8);
-                        if let Some(value) = node.find_attr_lc(live_id!(data-checked)) {
+                        if let Some(value) = node.find_attr_lc(id!(data-checked)) {
                             BlockKind::Checklist { checked: value == "true", indent }
-                        } else if matches!(lists.last(), Some(&(live_id!(ol), _))) {
+                        } else if matches!(lists.last(), Some(&(id!(ol), _))) {
                             BlockKind::NumberedList { indent }
                         } else {
                             BlockKind::BulletList { indent }
@@ -521,23 +521,23 @@ pub fn decode(input: &str) -> WriteDoc {
                 let mut style = RunStyle::default();
                 inline_style(&node, &mut style);
                 let mut start = next;
-                if tag == live_id!(li) || tag == live_id!(p) {
+                if tag == id!(li) || tag == id!(p) {
                     let mut child = node.at(next);
                     while child.index() < end {
                         match child.open_tag_lc() {
-                            Some(live_id!(ul) | live_id!(ol)) => break,
-                            Some(live_id!(script) | live_id!(style) | live_id!(template)) => {
+                            Some(id!(ul) | id!(ol)) => break,
+                            Some(id!(script) | id!(style) | id!(template)) => {
                                 child.index = child.end_index().unwrap_or(end);
                                 continue;
                             }
-                            Some(live_id!(input)) if child.find_attr_lc(live_id!(type)) == Some("checkbox") => {
+                            Some(id!(input)) if child.find_attr_lc(id!(type)) == Some("checkbox") => {
                                 if let BlockKind::BulletList { indent } = block.kind {
                                     block.kind = BlockKind::Checklist {
-                                        checked: child.find_attr_lc(live_id!(checked)).is_some(), indent,
+                                        checked: child.find_attr_lc(id!(checked)).is_some(), indent,
                                     };
                                 }
                             }
-                            Some(live_id!(img)) => {
+                            Some(id!(img)) => {
                                 block.runs = read_runs(node.at(start), child.index(), style.clone());
                                 if !block.runs.is_empty() {
                                     blocks.push(block.clone());

@@ -1676,7 +1676,7 @@ object(pa, name: "Probe")
 
         let (items, names) = panel::machine_menu(&state);
         assert_eq!(&*names, &[first.clone(), WIDE_MACHINE.into()], "the selected second preset must keep its place in the picker");
-        let automatic = items.into_iter().find(|item| item.id == live_id!(automatic_machine)).unwrap();
+        let automatic = items.into_iter().find(|item| item.id == id!(automatic_machine)).unwrap();
         assert_eq!((automatic.label, automatic.icon), (format!("Automatic ({WIDE_MACHINE})"), fab::ui::popover::MenuIcon::Check),
             "the checked Automatic item must name the installed selection");
         let owner = EditOwner::new(PrinterScope::Target, &state);

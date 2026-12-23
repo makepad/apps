@@ -255,7 +255,7 @@ pub fn open_source(page: &mut VideoCut, cx: &mut Cx, ui: &WidgetRef, source: Str
     desk.changed_at = None;
     desk.save_error = None;
     desk.saved_at = None;
-    let pane = desk.source.get_or_insert_with(|| super::SourcePane::new(DocKind::Motion, live_id!(m_source_pane), "motion.splash"));
+    let pane = desk.source.get_or_insert_with(|| super::SourcePane::new(DocKind::Motion, id!(m_source_pane), "motion.splash"));
     pane.reset(cx, ui, "motion.splash");
     page.motion.desk.repaint = true;
     page.repaint = true;
@@ -1325,7 +1325,7 @@ pub fn pump(page: &mut VideoCut, cx: &mut Cx, ui: &WidgetRef, shown: bool) {
             page.status = error.clone();
         }
         page.motion.desk.store = Some(store);
-        page.motion.desk.source.get_or_insert_with(|| super::SourcePane::new(DocKind::Motion, live_id!(m_source_pane), "motion.splash"));
+        page.motion.desk.source.get_or_insert_with(|| super::SourcePane::new(DocKind::Motion, id!(m_source_pane), "motion.splash"));
         if let Ok(path) = std::env::var("STAGE_OPEN_MOTION") {
             // A document from disk (an agent's or a person's): opened as a
             // new graphic, saved to the library on its first change.

@@ -243,7 +243,7 @@ impl WidgetNode for SurfaceView {
     /// and by-path lookups reach the surface's controls.
     fn children(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) {
         if let Some(root) = self.host.as_ref().and_then(FaceHost::surface_root) {
-            visit(live_id!(surface), root);
+            visit(id!(surface), root);
         }
     }
 
@@ -270,7 +270,7 @@ impl Widget for SurfaceView {
             let pulses = host.pulse_changes(actions);
             let run = host.surface_run_clicked(actions);
             let run_binding = host.flow_face.as_ref().and_then(|face| {
-                let button = face.root.child(live_id!(run_button));
+                let button = face.root.child(id!(run_button));
                 face.binds.iter().find(|bind| bind.widget == button)
                     .map(|bind| (bind.node.clone(), bind.port.clone()))
             });

@@ -654,15 +654,15 @@ pub fn beats_label(beats: f64) -> String {
 fn mark_ids(deck: usize) -> ([LiveId; HOT_CUES], [LiveId; LOOP_SLOTS], LiveId, LiveId, LiveId, LiveId) {
     if deck == 0 {
         (
-            [live_id!(deck_a_hot_0), live_id!(deck_a_hot_1), live_id!(deck_a_hot_2), live_id!(deck_a_hot_3), live_id!(deck_a_hot_4), live_id!(deck_a_hot_5), live_id!(deck_a_hot_6), live_id!(deck_a_hot_7)],
-            [live_id!(deck_a_lslot_0), live_id!(deck_a_lslot_1), live_id!(deck_a_lslot_2), live_id!(deck_a_lslot_3)],
-            live_id!(deck_a_mark_del), live_id!(deck_a_loop_shorter), live_id!(deck_a_loop_len), live_id!(deck_a_loop_longer),
+            [id!(deck_a_hot_0), id!(deck_a_hot_1), id!(deck_a_hot_2), id!(deck_a_hot_3), id!(deck_a_hot_4), id!(deck_a_hot_5), id!(deck_a_hot_6), id!(deck_a_hot_7)],
+            [id!(deck_a_lslot_0), id!(deck_a_lslot_1), id!(deck_a_lslot_2), id!(deck_a_lslot_3)],
+            id!(deck_a_mark_del), id!(deck_a_loop_shorter), id!(deck_a_loop_len), id!(deck_a_loop_longer),
         )
     } else {
         (
-            [live_id!(deck_b_hot_0), live_id!(deck_b_hot_1), live_id!(deck_b_hot_2), live_id!(deck_b_hot_3), live_id!(deck_b_hot_4), live_id!(deck_b_hot_5), live_id!(deck_b_hot_6), live_id!(deck_b_hot_7)],
-            [live_id!(deck_b_lslot_0), live_id!(deck_b_lslot_1), live_id!(deck_b_lslot_2), live_id!(deck_b_lslot_3)],
-            live_id!(deck_b_mark_del), live_id!(deck_b_loop_shorter), live_id!(deck_b_loop_len), live_id!(deck_b_loop_longer),
+            [id!(deck_b_hot_0), id!(deck_b_hot_1), id!(deck_b_hot_2), id!(deck_b_hot_3), id!(deck_b_hot_4), id!(deck_b_hot_5), id!(deck_b_hot_6), id!(deck_b_hot_7)],
+            [id!(deck_b_lslot_0), id!(deck_b_lslot_1), id!(deck_b_lslot_2), id!(deck_b_lslot_3)],
+            id!(deck_b_mark_del), id!(deck_b_loop_shorter), id!(deck_b_loop_len), id!(deck_b_loop_longer),
         )
     }
 }
@@ -673,9 +673,9 @@ fn mark_ids(deck: usize) -> ([LiveId; HOT_CUES], [LiveId; LOOP_SLOTS], LiveId, L
 fn track_controls(deck: usize) -> Vec<LiveId> {
     let (hot, loops, del, shorter, len, longer) = mark_ids(deck);
     let own = if deck == 0 {
-        [live_id!(deck_a_sync), live_id!(deck_a_nudge_back), live_id!(deck_a_nudge_fwd), live_id!(deck_a_phase)]
+        [id!(deck_a_sync), id!(deck_a_nudge_back), id!(deck_a_nudge_fwd), id!(deck_a_phase)]
     } else {
-        [live_id!(deck_b_sync), live_id!(deck_b_nudge_back), live_id!(deck_b_nudge_fwd), live_id!(deck_b_phase)]
+        [id!(deck_b_sync), id!(deck_b_nudge_back), id!(deck_b_nudge_fwd), id!(deck_b_phase)]
     };
     hot.into_iter().chain(loops).chain([del, shorter, len, longer]).chain(own).collect()
 }
@@ -703,19 +703,19 @@ struct DeckIds {
 fn deck_ids(deck: usize) -> DeckIds {
     if deck == 0 {
         DeckIds {
-            eject: live_id!(deck_a_eject), title: live_id!(deck_a_title), pitch: live_id!(deck_a_pitch), time: live_id!(deck_a_time),
-            overview: live_id!(deck_a_overview), lane: live_id!(deck_a_lane), lane_note: live_id!(deck_a_lane_note), karaoke: live_id!(deck_a_karaoke), video: live_id!(deck_a_video),
-            tempo: live_id!(deck_a_tempo), tempo_reset: live_id!(deck_a_tempo_reset),
-            play: live_id!(deck_a_play), cue: live_id!(deck_a_cue), loop_toggle: live_id!(deck_a_loop),
-            loop_in: live_id!(deck_a_loop_in), loop_out: live_id!(deck_a_loop_out),
+            eject: id!(deck_a_eject), title: id!(deck_a_title), pitch: id!(deck_a_pitch), time: id!(deck_a_time),
+            overview: id!(deck_a_overview), lane: id!(deck_a_lane), lane_note: id!(deck_a_lane_note), karaoke: id!(deck_a_karaoke), video: id!(deck_a_video),
+            tempo: id!(deck_a_tempo), tempo_reset: id!(deck_a_tempo_reset),
+            play: id!(deck_a_play), cue: id!(deck_a_cue), loop_toggle: id!(deck_a_loop),
+            loop_in: id!(deck_a_loop_in), loop_out: id!(deck_a_loop_out),
         }
     } else {
         DeckIds {
-            eject: live_id!(deck_b_eject), title: live_id!(deck_b_title), pitch: live_id!(deck_b_pitch), time: live_id!(deck_b_time),
-            overview: live_id!(deck_b_overview), lane: live_id!(deck_b_lane), lane_note: live_id!(deck_b_lane_note), karaoke: live_id!(deck_b_karaoke), video: live_id!(deck_b_video),
-            tempo: live_id!(deck_b_tempo), tempo_reset: live_id!(deck_b_tempo_reset),
-            play: live_id!(deck_b_play), cue: live_id!(deck_b_cue), loop_toggle: live_id!(deck_b_loop),
-            loop_in: live_id!(deck_b_loop_in), loop_out: live_id!(deck_b_loop_out),
+            eject: id!(deck_b_eject), title: id!(deck_b_title), pitch: id!(deck_b_pitch), time: id!(deck_b_time),
+            overview: id!(deck_b_overview), lane: id!(deck_b_lane), lane_note: id!(deck_b_lane_note), karaoke: id!(deck_b_karaoke), video: id!(deck_b_video),
+            tempo: id!(deck_b_tempo), tempo_reset: id!(deck_b_tempo_reset),
+            play: id!(deck_b_play), cue: id!(deck_b_cue), loop_toggle: id!(deck_b_loop),
+            loop_in: id!(deck_b_loop_in), loop_out: id!(deck_b_loop_out),
         }
     }
 }
@@ -811,9 +811,9 @@ impl MusicSurface {
         self.keys[deck] = Some(view);
         let p = makepad_look::palette::get(cx);
         let (lock, slip, quant, phase) = if deck == 0 {
-            (live_id!(deck_a_keylock), live_id!(deck_a_slip), live_id!(quant_a), live_id!(deck_a_phase))
+            (id!(deck_a_keylock), id!(deck_a_slip), id!(quant_a), id!(deck_a_phase))
         } else {
-            (live_id!(deck_b_keylock), live_id!(deck_b_slip), live_id!(quant_b), live_id!(deck_b_phase))
+            (id!(deck_b_keylock), id!(deck_b_slip), id!(quant_b), id!(deck_b_phase))
         };
         let text = if view.key == 0 { "KEY".to_string() } else { format!("{:+}", view.key) };
         let unit = if view.quant == 0 { "—".to_string() } else { view.quant.to_string() };
@@ -842,7 +842,7 @@ impl MusicSurface {
             }
             self.headphones[deck] = Some(on);
             changed = true;
-            let id = if deck == 0 { live_id!(deck_a_hp) } else { live_id!(deck_b_hp) };
+            let id = if deck == 0 { id!(deck_a_hp) } else { id!(deck_b_hp) };
             if let Some(mut button) = self.button(cx, &[id]).borrow_mut() {
                 button.draw_icon.color = Vec4f::from_u32(if on { palette.accent } else { palette.label });
             }
@@ -1091,7 +1091,7 @@ impl MusicSurface {
         let (min, max, label) = RANGES[selected];
         let mut slider = self.widget(cx, &[deck_ids(deck).tempo]);
         script_apply_eval!(cx, slider, { min: #(min) max: #(max) });
-        let range_id = if deck == 0 { live_id!(deck_a_range) } else { live_id!(deck_b_range) };
+        let range_id = if deck == 0 { id!(deck_a_range) } else { id!(deck_b_range) };
         self.button(cx, &[range_id]).set_text(cx, label);
         self.pitch_applied[deck] = Some(selected);
         slider.redraw(cx);
@@ -1103,9 +1103,9 @@ impl MusicSurface {
         let peak = peak.filter(|value| value.is_finite()).map(|value| value.max(0.0));
         if self.deck_peaks[deck] == Some(peak) { return; }
         let (meter_id, tip_id) = if deck == 0 {
-            (live_id!(deck_a_vu), live_id!(deck_a_vu_tip))
+            (id!(deck_a_vu), id!(deck_a_vu_tip))
         } else {
-            (live_id!(deck_b_vu), live_id!(deck_b_vu_tip))
+            (id!(deck_b_vu), id!(deck_b_vu_tip))
         };
         let level = peak.unwrap_or(0.0).min(1.0) as f32;
         let mut meter = self.widget(cx, &[meter_id]);
@@ -1285,7 +1285,7 @@ impl MusicSurface {
     /// whether the graph has the fade gains at all.
     pub fn set_crossfade(&mut self, cx: &mut Cx, value: f64, enabled: bool) {
         if self.crossfade_enabled != Some(enabled) {
-            for id in [live_id!(crossfader), live_id!(xfade_to_a), live_id!(xfade_to_b)] {
+            for id in [id!(crossfader), id!(xfade_to_a), id!(xfade_to_b)] {
                 self.widget(cx, &[id]).set_disabled(cx, !enabled);
             }
             self.crossfade_enabled = Some(enabled);
@@ -1303,7 +1303,7 @@ impl MusicSurface {
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
         let uid = self.widget_uid();
         for deck in 0..2 {
-            let range_id = if deck == 0 { live_id!(deck_a_range) } else { live_id!(deck_b_range) };
+            let range_id = if deck == 0 { id!(deck_a_range) } else { id!(deck_b_range) };
             if self.button(cx, &[range_id]).clicked(actions) {
                 self.pitch_ranges[deck] = (self.pitch_ranges[deck] + 1) % 4;
                 let speed = self.decks[deck].as_ref().map_or(1.0, |state| state.speed);
@@ -1342,7 +1342,7 @@ impl MusicSurface {
                 emit(cx, DeckStripAction::Speed(1.0));
             }
             self.handle_mark_actions(cx, actions, deck, transport);
-            let hp = if deck == 0 { live_id!(deck_a_hp) } else { live_id!(deck_b_hp) };
+            let hp = if deck == 0 { id!(deck_a_hp) } else { id!(deck_b_hp) };
             if self.button(cx, &[hp]).clicked(actions) {
                 cx.widget_action(uid, MusicSurfaceAction::Headphones(deck));
             }
@@ -1695,9 +1695,9 @@ fn clock(seconds: f64) -> String {
 
 fn stem_columns(deck: usize) -> [LiveId; 4] {
     if deck == 0 {
-        [live_id!(deck_a_stem_vocals), live_id!(deck_a_stem_drums), live_id!(deck_a_stem_bass), live_id!(deck_a_stem_other)]
+        [id!(deck_a_stem_vocals), id!(deck_a_stem_drums), id!(deck_a_stem_bass), id!(deck_a_stem_other)]
     } else {
-        [live_id!(deck_b_stem_vocals), live_id!(deck_b_stem_drums), live_id!(deck_b_stem_bass), live_id!(deck_b_stem_other)]
+        [id!(deck_b_stem_vocals), id!(deck_b_stem_drums), id!(deck_b_stem_bass), id!(deck_b_stem_other)]
     }
 }
 
@@ -2031,7 +2031,7 @@ mod track_control_tests {
         let (a, b) = (track_controls(0), track_controls(1));
         assert_eq!((a.len(), b.len()), (20, 20));
         assert!(a.iter().all(|id| !b.contains(id)), "a control is shared by both decks");
-        assert!(a.contains(&live_id!(deck_a_hot_7)) && a.contains(&live_id!(deck_a_nudge_fwd)));
-        assert!(b.contains(&live_id!(deck_b_lslot_3)) && b.contains(&live_id!(deck_b_sync)));
+        assert!(a.contains(&id!(deck_a_hot_7)) && a.contains(&id!(deck_a_nudge_fwd)));
+        assert!(b.contains(&id!(deck_b_lslot_3)) && b.contains(&id!(deck_b_sync)));
     }
 }

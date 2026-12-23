@@ -207,21 +207,21 @@ impl DrawFlowWave {
                 (atlas.columns,atlas.rows,atlas.columns,[*row as f32,atlas.columns as f32,1.0,0.0],[*row as f32,atlas.columns as f32,1.0,0.0],false,true)
             }
         };
-        self.draw_vars.set_uniform(cx, live_id!(size), &[width as f32,height as f32,cols as f32,0.0]);
-        self.draw_vars.set_uniform(cx, live_id!(lo), &lo);
-        self.draw_vars.set_uniform(cx, live_id!(hi), &hi);
+        self.draw_vars.set_uniform(cx, id!(size), &[width as f32,height as f32,cols as f32,0.0]);
+        self.draw_vars.set_uniform(cx, id!(lo), &lo);
+        self.draw_vars.set_uniform(cx, id!(hi), &hi);
         let finite = |v:f32| if v.is_finite() {v.clamp(0.0, 8.0)} else {0.0};
-        self.draw_vars.set_uniform(cx, live_id!(gains), &material.gains.map(finite));
-        self.draw_vars.set_uniform(cx, live_id!(state), &[finite(material.gain),has_layers as u8 as f32,snapshot as u8 as f32,(material.position * material.columns_per_second()) as f32]);
+        self.draw_vars.set_uniform(cx, id!(gains), &material.gains.map(finite));
+        self.draw_vars.set_uniform(cx, id!(state), &[finite(material.gain),has_layers as u8 as f32,snapshot as u8 as f32,(material.position * material.columns_per_second()) as f32]);
         let palette = makepad_look::palette::get(cx);
         let color = if snapshot { makepad_look::palette::on_wave(cx, material.color.to_u32()) } else if palette.wave_is_light() { palette.wave_muted } else { material.color.to_u32() };
-        for (id, rgba) in [(live_id!(color), color), (live_id!(c0), palette.wave_vocals), (live_id!(c1), palette.wave_drums), (live_id!(c2), palette.wave_bass), (live_id!(c3), palette.wave_other)] {
+        for (id, rgba) in [(id!(color), color), (id!(c0), palette.wave_vocals), (id!(c1), palette.wave_drums), (id!(c2), palette.wave_bass), (id!(c3), palette.wave_other)] {
             let color = Vec4f::from_u32(rgba);
             self.draw_vars.set_uniform(cx, id, &[color.x,color.y,color.z,color.w]);
         }
-        self.draw_vars.set_uniform(cx, live_id!(light_theme), &[palette.wave_is_light() as u8 as f32]);
-        self.draw_vars.set_uniform(cx, live_id!(active), &[if material.playing {1.0} else {0.55}]);
-        self.draw_vars.set_uniform(cx, live_id!(opacity), &[1.0]);
+        self.draw_vars.set_uniform(cx, id!(light_theme), &[palette.wave_is_light() as u8 as f32]);
+        self.draw_vars.set_uniform(cx, id!(active), &[if material.playing {1.0} else {0.55}]);
+        self.draw_vars.set_uniform(cx, id!(opacity), &[1.0]);
     }
 
     fn segment(&mut self, cx: &mut Cx2d, a: DVec2, b: DVec2, from_column: f64, to_column: f64, radius: f64) {

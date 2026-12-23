@@ -22,7 +22,7 @@ use std::sync::Arc;
 use symbol::{Mark, SymbolIcon, SymbolIconWidgetRefExt};
 
 /// Internal drag item identifying a catalog definition, encoded as `"<lib>\n<name>"`.
-pub const LIBRARY_ENTRY: LiveId = live_id!(fab_elec_library_entry);
+pub const LIBRARY_ENTRY: LiveId = id!(fab_elec_library_entry);
 
 /// A definition's identity within the project's catalog.
 #[derive(Clone, Debug, PartialEq, Eq)]

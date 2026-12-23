@@ -477,8 +477,8 @@ impl Widget for PopoutPicture {
         let blit = &mut self.draw_blit;
         blit.draw_vars.set_texture(0, &a);
         blit.draw_vars.set_texture(1, &b);
-        blit.draw_vars.set_uniform(cx, live_id!(u_mix), &[mix, 0.0, 0.0, 0.0]);
-        blit.draw_vars.set_uniform(cx, live_id!(u_uv), &cover_uv(shape, rect.size.x / rect.size.y));
+        blit.draw_vars.set_uniform(cx, id!(u_mix), &[mix, 0.0, 0.0, 0.0]);
+        blit.draw_vars.set_uniform(cx, id!(u_uv), &cover_uv(shape, rect.size.x / rect.size.y));
         blit.draw_abs(cx, rect);
         DrawStep::done()
     }

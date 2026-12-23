@@ -730,10 +730,10 @@ pub fn register(vm: &mut ScriptVm) {
 /// The page's splitters and their default positions (design §3.1): the
 /// timeline's height, the left column's width, the sidebar's width.
 const SPLITS: [(LiveId, bool, f64); 4] = [
-    (live_id!(cut_split), false, 404.0),
-    (live_id!(cut_panel_split), true, 440.0),
-    (live_id!(cut_side_split), false, 360.0),
-    (live_id!(chat_split), false, 360.0),
+    (id!(cut_split), false, 404.0),
+    (id!(cut_panel_split), true, 440.0),
+    (id!(cut_side_split), false, 360.0),
+    (id!(chat_split), false, 360.0),
 ];
 
 /// Every docked splitter whose place is remembered, by the name the layout
@@ -741,19 +741,19 @@ const SPLITS: [(LiveId, bool, f64); 4] = [
 /// and the DECK page's code editor and navigation column. Each is `(name, id, from
 /// the first pane, default size)`.
 const LAYOUT: [(&str, LiveId, bool, f64); 6] = [
-    ("cut_split", live_id!(cut_split), false, 404.0),
-    ("cut_panel_split", live_id!(cut_panel_split), true, 440.0),
-    ("cut_side_split", live_id!(cut_side_split), false, 360.0),
-    ("chat_split", live_id!(chat_split), false, 360.0),
-    ("deck_code_split", live_id!(deck_code_split), false, 300.0),
-    ("deck_nav_split", live_id!(deck_nav_split), true, 280.0),
+    ("cut_split", id!(cut_split), false, 404.0),
+    ("cut_panel_split", id!(cut_panel_split), true, 440.0),
+    ("cut_side_split", id!(cut_side_split), false, 360.0),
+    ("chat_split", id!(chat_split), false, 360.0),
+    ("deck_code_split", id!(deck_code_split), false, 300.0),
+    ("deck_nav_split", id!(deck_nav_split), true, 280.0),
 ];
 
 /// The deck's left column (library, slides, files), picture and presenter visibility.
 pub(crate) const DECK_COLUMNS: [(&str, LiveId); 3] = [
-    ("deck_strip", live_id!(deck_strip)),
-    ("deck_centre", live_id!(deck_centre)),
-    ("deck_side", live_id!(deck_side)),
+    ("deck_strip", id!(deck_strip)),
+    ("deck_centre", id!(deck_centre)),
+    ("deck_side", id!(deck_side)),
 ];
 
 /// The saved layout: one record of `name=size` words, and `name.fold=A|B` for
@@ -842,17 +842,17 @@ fn split_align(from_a: bool, size: f64) -> SplitterAlign {
 
 /// New ▾'s rows: size and aspect name.
 const NEW_FORMATS: [(LiveId, (u32, u32, &str)); 4] = [
-    (live_id!(cut_new_wide), (1920, 1080, "16:9")),
-    (live_id!(cut_new_tall), (1080, 1920, "9:16")),
-    (live_id!(cut_new_square), (1080, 1080, "1:1")),
-    (live_id!(cut_new_portrait), (1080, 1350, "4:5")),
+    (id!(cut_new_wide), (1920, 1080, "16:9")),
+    (id!(cut_new_tall), (1080, 1920, "9:16")),
+    (id!(cut_new_square), (1080, 1080, "1:1")),
+    (id!(cut_new_portrait), (1080, 1350, "4:5")),
 ];
 /// The blank page's tiles: size and aspect name.
 const BLANK_FORMATS: [(LiveId, (u32, u32, &str)); 4] = [
-    (live_id!(cut_blank_wide), (1920, 1080, "16:9")),
-    (live_id!(cut_blank_tall), (1080, 1920, "9:16")),
-    (live_id!(cut_blank_square), (1080, 1080, "1:1")),
-    (live_id!(cut_blank_portrait), (1080, 1350, "4:5")),
+    (id!(cut_blank_wide), (1920, 1080, "16:9")),
+    (id!(cut_blank_tall), (1080, 1920, "9:16")),
+    (id!(cut_blank_square), (1080, 1080, "1:1")),
+    (id!(cut_blank_portrait), (1080, 1350, "4:5")),
 ];
 
 /// A format name's size: 16:9, 9:16, 1:1 or 4:5.
@@ -861,29 +861,29 @@ fn format_size(aspect: &str) -> Option<(u32, u32)> {
 }
 
 const LANE_LABELS: [(LiveId, &str); 10] = [
-    (live_id!(cut_lane_video), "Video"),
-    (live_id!(cut_lane_web), "Web"),
-    (live_id!(cut_lane_image), "Images"),
-    (live_id!(cut_lane_audio), "Audio"),
-    (live_id!(cut_lane_scores), "Scores"),
-    (live_id!(cut_lane_edits), "Cuts"),
-    (live_id!(cut_lane_runs), "App runs"),
-    (live_id!(cut_lane_decks), "Decks"),
-    (live_id!(cut_lane_fx), "Effects"),
-    (live_id!(cut_lane_trans), "Transitions"),
+    (id!(cut_lane_video), "Video"),
+    (id!(cut_lane_web), "Web"),
+    (id!(cut_lane_image), "Images"),
+    (id!(cut_lane_audio), "Audio"),
+    (id!(cut_lane_scores), "Scores"),
+    (id!(cut_lane_edits), "Cuts"),
+    (id!(cut_lane_runs), "App runs"),
+    (id!(cut_lane_decks), "Decks"),
+    (id!(cut_lane_fx), "Effects"),
+    (id!(cut_lane_trans), "Transitions"),
 ];
 
 const LANES: [(LiveId, PageLane); 10] = [
-    (live_id!(cut_lane_video), PageLane::Store(LibLane::Video)),
-    (live_id!(cut_lane_web), PageLane::Web),
-    (live_id!(cut_lane_image), PageLane::Store(LibLane::Image)),
-    (live_id!(cut_lane_audio), PageLane::Store(LibLane::Audio)),
-    (live_id!(cut_lane_scores), PageLane::Store(LibLane::Scores)),
-    (live_id!(cut_lane_edits), PageLane::Store(LibLane::Cuts)),
-    (live_id!(cut_lane_runs), PageLane::Store(LibLane::AppRuns)),
-    (live_id!(cut_lane_decks), PageLane::Store(LibLane::Decks)),
-    (live_id!(cut_lane_fx), PageLane::Effects),
-    (live_id!(cut_lane_trans), PageLane::Transitions),
+    (id!(cut_lane_video), PageLane::Store(LibLane::Video)),
+    (id!(cut_lane_web), PageLane::Web),
+    (id!(cut_lane_image), PageLane::Store(LibLane::Image)),
+    (id!(cut_lane_audio), PageLane::Store(LibLane::Audio)),
+    (id!(cut_lane_scores), PageLane::Store(LibLane::Scores)),
+    (id!(cut_lane_edits), PageLane::Store(LibLane::Cuts)),
+    (id!(cut_lane_runs), PageLane::Store(LibLane::AppRuns)),
+    (id!(cut_lane_decks), PageLane::Store(LibLane::Decks)),
+    (id!(cut_lane_fx), PageLane::Effects),
+    (id!(cut_lane_trans), PageLane::Transitions),
 ];
 
 /// A new cut: one picture stack and the output.
@@ -1264,7 +1264,7 @@ fn slider_to_zoom(value: f64) -> f64 {
 impl VideoCut {
     fn start(&mut self, cx: &mut Cx) {
         self.started = true;
-        self.lib.attach(cx, live_id!(cut_surface));
+        self.lib.attach(cx, id!(cut_surface));
         self.worker = Some(CutWorker::new(cx));
         self.media = Some(MediaWorker::new(cx));
         match RenderRunner::new(cx) {
@@ -1955,7 +1955,7 @@ impl VideoCut {
                     self.layout = DockLayout::parse(&text);
                     self.deck_layout_applied = false;
                     if self.deck_layout_suspended {
-                        self.layout.apply(cx, ui, &[live_id!(cut_split), live_id!(cut_panel_split), live_id!(cut_side_split)]);
+                        self.layout.apply(cx, ui, &[id!(cut_split), id!(cut_panel_split), id!(cut_side_split)]);
                     } else {
                         self.layout.apply(cx, ui, &[]);
                     }
@@ -2932,7 +2932,7 @@ impl VideoCut {
             // The project's settings are the inspector with nothing selected.
             self.selected = None;
             self.also.clear();
-            self.sections.insert(live_id!(cut_h_project), true);
+            self.sections.insert(id!(cut_h_project), true);
             self.inspected = None;
             self.status = "Project settings are in the inspector".into();
             self.repaint = true;
@@ -2946,7 +2946,7 @@ impl VideoCut {
             self.repaint = true;
         }
         for (id, format) in NEW_FORMATS {
-            if ui.button(cx, &[id, live_id!(row)]).clicked(actions) {
+            if ui.button(cx, &[id, id!(row)]).clicked(actions) {
                 self.new_menu = false;
                 self.new_cut(format);
             }
@@ -3129,7 +3129,7 @@ impl VideoCut {
             self.fit_after_paint(cx, ui);
         }
         // The two tabbed columns.
-        for (id, right) in [(live_id!(cut_left_tabs), false), (live_id!(cut_side_tabs), true)] {
+        for (id, right) in [(id!(cut_left_tabs), false), (id!(cut_side_tabs), true)] {
             let tabs = ui.widget(cx, &[id]);
             for action in actions.filter_widget_actions_cast::<controls::SegmentAction>(tabs.widget_uid()) {
                 if let controls::SegmentAction::Selected(index) = action {
@@ -3325,7 +3325,7 @@ impl VideoCut {
         ui.widget(cx, ids!(cut_left_editor)).set_visible(cx, self.left_editor);
         ui.widget(cx, ids!(cut_side_edit)).set_visible(cx, self.session.is_some() && !self.side_tree);
         ui.widget(cx, ids!(cut_side_tree)).set_visible(cx, self.side_tree);
-        for (id, index) in [(live_id!(cut_left_tabs), self.left_editor as usize), (live_id!(cut_side_tabs), self.side_tree as usize)] {
+        for (id, index) in [(id!(cut_left_tabs), self.left_editor as usize), (id!(cut_side_tabs), self.side_tree as usize)] {
             if let Some(mut tabs) = ui.widget(cx, &[id]).borrow_mut::<controls::CutSegmented>() {
                 tabs.set_active(cx, index);
             }
@@ -3352,8 +3352,8 @@ impl VideoCut {
         if !self.deck_layout_applied && self.started && !self.deck_layout_suspended {
             self.deck_layout_applied = true;
             self.layout.apply(cx, ui, &[
-                live_id!(deck_code_split), live_id!(deck_nav_split),
-                live_id!(deck_strip), live_id!(deck_centre), live_id!(deck_side),
+                id!(deck_code_split), id!(deck_nav_split),
+                id!(deck_strip), id!(deck_centre), id!(deck_side),
             ]);
         }
     }
@@ -3375,8 +3375,8 @@ impl VideoCut {
             changed = true;
         }
         for (toggle, column) in [
-            (live_id!(deck_toggle_view), live_id!(deck_centre)),
-            (live_id!(deck_toggle_side), live_id!(deck_side)),
+            (id!(deck_toggle_view), id!(deck_centre)),
+            (id!(deck_toggle_side), id!(deck_side)),
         ] {
             if ui.button(cx, &[toggle]).clicked(actions) {
                 let column = ui.widget(cx, &[column]);
@@ -3394,14 +3394,14 @@ impl VideoCut {
         if changed {
             // When only code is open it gets the whole desk. Bringing any
             // column back restores the remembered code height.
-            let any_column = [live_id!(deck_centre), live_id!(deck_side)].iter().any(|id| ui.widget(cx, &[*id]).visible());
+            let any_column = [id!(deck_centre), id!(deck_side)].iter().any(|id| ui.widget(cx, &[*id]).visible());
             let split = ui.splitter(cx, ids!(deck_code_split));
             if split.collapse() != SplitterCollapse::B {
                 split.set_collapse(cx, if any_column { SplitterCollapse::None } else { SplitterCollapse::A });
             }
             ui.redraw(cx);
         }
-        let moved = [live_id!(deck_code_split), live_id!(deck_nav_split)].into_iter().any(|id| {
+        let moved = [id!(deck_code_split), id!(deck_nav_split)].into_iter().any(|id| {
             let split = ui.splitter(cx, &[id]);
             split.settled(actions).is_some() || split.collapsed(actions).is_some()
         });
@@ -3834,16 +3834,16 @@ impl VideoCut {
         };
         ui.view(cx, ids!(cut_ro_compact)).set_visible(cx, !some && !compact.is_empty());
         ui.label(cx, ids!(cut_ro_compact_text)).set_text(cx, &compact);
-        for (id, set) in [(live_id!(cut_mark_in), self.marks.0.is_some()), (live_id!(cut_mark_out), self.marks.1.is_some()), (live_id!(cut_mark_dur), duration.is_some())] {
+        for (id, set) in [(id!(cut_mark_in), self.marks.0.is_some()), (id!(cut_mark_out), self.marks.1.is_some()), (id!(cut_mark_dur), duration.is_some())] {
             let mut label = ui.widget(cx, &[id]);
             let ink = Vec4f::from_u32(if set { p.text } else { p.dim });
             script_apply_eval!(cx, label, {draw_text +: {color: #(ink)}});
         }
         // Toggles.
-        Self::lit(cx, ui, live_id!(cut_safe), self.safe_zones);
-        Self::lit(cx, ui, live_id!(cut_loop), self.loop_on);
-        Self::lit(cx, ui, live_id!(cut_snap), !self.snap_off);
-        Self::lit(cx, ui, live_id!(cut_skim), !self.skim_off);
+        Self::lit(cx, ui, id!(cut_safe), self.safe_zones);
+        Self::lit(cx, ui, id!(cut_loop), self.loop_on);
+        Self::lit(cx, ui, id!(cut_snap), !self.snap_off);
+        Self::lit(cx, ui, id!(cut_skim), !self.skim_off);
         // The sidebar, the toggles, the search hint and the caption: the explorer's.
         let used = self.lib.rows.iter().filter(|row| self.used_ranges(&row.reference.asset_id.to_string(), row.seconds).len() > 0).count();
         self.lib.paint_chrome(cx, ui, &LANES, self.compact, used);
@@ -3856,7 +3856,7 @@ impl VideoCut {
             let width = if compact { 44.0 } else { 128.0 };
             script_apply_eval!(cx, sidebar, {width: #(width)});
             for (id, label) in LANE_LABELS {
-                ui.button(cx, &[id, live_id!(lane)]).set_text(cx, if compact { "" } else { label });
+                ui.button(cx, &[id, id!(lane)]).set_text(cx, if compact { "" } else { label });
             }
             ui.label(cx, ids!(cut_caps_looks)).set_text(cx, if compact { "" } else { "LOOKS" });
         }
@@ -4111,11 +4111,11 @@ impl VideoCut {
         let revision = row.reference.revision.to_string();
         let short = if revision.len() > 18 { format!("{}…{}", &revision[..9], &revision[revision.len() - 4..]) } else { revision };
         ui.label(cx, ids!(cut_lib_rev)).set_text(cx, &short);
-        for (index, id) in [live_id!(cut_tag_0), live_id!(cut_tag_1), live_id!(cut_tag_2), live_id!(cut_tag_3), live_id!(cut_tag_4), live_id!(cut_tag_5)].into_iter().enumerate() {
+        for (index, id) in [id!(cut_tag_0), id!(cut_tag_1), id!(cut_tag_2), id!(cut_tag_3), id!(cut_tag_4), id!(cut_tag_5)].into_iter().enumerate() {
             let tag = details.tags.get(index);
             ui.view(cx, &[id]).set_visible(cx, tag.is_some());
             if let Some(tag) = tag {
-                ui.label(cx, &[id, live_id!(label)]).set_text(cx, tag);
+                ui.label(cx, &[id, id!(label)]).set_text(cx, tag);
             }
         }
         ui.view(cx, ids!(cut_lib_tags)).set_visible(cx, !details.tags.is_empty());

@@ -58,15 +58,15 @@ pub enum StoryPage {
 impl ProductPage for StoryPage {
     fn tab(self) -> LiveId {
         match self {
-            StoryPage::Cut => live_id!(tab_cut),
-            StoryPage::Deck => live_id!(tab_deck),
+            StoryPage::Cut => id!(tab_cut),
+            StoryPage::Deck => id!(tab_deck),
         }
     }
 
     fn id(self) -> LiveId {
         match self {
-            StoryPage::Cut => live_id!(cut_page),
-            StoryPage::Deck => live_id!(deck_page),
+            StoryPage::Cut => id!(cut_page),
+            StoryPage::Deck => id!(deck_page),
         }
     }
 }
@@ -371,14 +371,14 @@ impl StoryApp {
             return;
         }
         let menu = self.ui.menu_bar(cx, ids!(file_menu)).selected(actions);
-        if self.ui.button(cx, ids!(open_output)).clicked(actions) || menu == Some(live_id!(output_window)) {
+        if self.ui.button(cx, ids!(open_output)).clicked(actions) || menu == Some(id!(output_window)) {
             self.sync_output_feed(cx);
             if let Err(error) = self.output.toggle(cx) {
                 log!("story: output window: {error}");
             }
             self.paint_navigation(cx);
         }
-        if menu == Some(live_id!(export_web_page)) {
+        if menu == Some(id!(export_web_page)) {
             self.open_web_page_export(cx);
         }
         if self.ui.button(cx, ids!(theme_btn)).clicked(actions) {
@@ -406,7 +406,7 @@ impl StoryApp {
             requests.open.unwrap_or(requests.is_open)
         };
         let tabs: Vec<(LiveId, bool)> = StoryPage::BUILD_ORDER.iter().map(|page| (page.tab(), self.page == *page)).collect();
-        let toggles = [(live_id!(toggle_gen), gen_open), (live_id!(open_output), self.output.is_open()), (live_id!(utility_mute), sound::muted()), (live_id!(theme_btn), false)];
+        let toggles = [(id!(toggle_gen), gen_open), (id!(open_output), self.output.is_open()), (id!(utility_mute), sound::muted()), (id!(theme_btn), false)];
         pages::paint_header(cx, &self.ui, &palette, &tabs, &toggles);
     }
 

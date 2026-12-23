@@ -232,7 +232,7 @@ impl LibraryBrowser {
 
     /// The card list.
     pub fn list(&self, cx: &mut Cx, ui: &WidgetRef) -> WidgetRef {
-        self.widget(cx, ui, live_id!(lib_list))
+        self.widget(cx, ui, id!(lib_list))
     }
 
     /// A job for the asset worker; held until its queue has room.
@@ -361,23 +361,23 @@ impl LibraryBrowser {
     pub fn handle_actions(&mut self, cx: &mut Cx, ui: &WidgetRef, actions: &Actions, lanes: &[(LiveId, PageLane)]) -> bool {
         let mut changed = false;
         for (id, lane) in lanes {
-            if ui.button(cx, &[*id, live_id!(lane)]).clicked(actions) {
+            if ui.button(cx, &[*id, id!(lane)]).clicked(actions) {
                 changed |= self.set_lane(*lane);
             }
         }
-        for (id, list) in [(live_id!(lib_grid), false), (live_id!(lib_list_mode), true)] {
+        for (id, list) in [(id!(lib_grid), false), (id!(lib_list_mode), true)] {
             if self.widget(cx, ui, id).as_button().clicked(actions) {
                 self.list_mode = list;
                 changed = true;
             }
         }
-        if let Some(item) = self.widget(cx, ui, live_id!(lib_tag)).as_drop_down().changed(actions) {
+        if let Some(item) = self.widget(cx, ui, id!(lib_tag)).as_drop_down().changed(actions) {
             self.tag = (item > 0).then(|| self.tags.get(item - 1).map(|(tag, _)| tag.clone())).flatten();
             self.list_selected = None;
             self.query();
             changed = true;
         }
-        if let Some(item) = self.widget(cx, ui, live_id!(lib_sort)).as_drop_down().changed(actions) {
+        if let Some(item) = self.widget(cx, ui, id!(lib_sort)).as_drop_down().changed(actions) {
             self.az = item == 1;
             self.list_selected = None;
             self.query();
@@ -389,7 +389,7 @@ impl LibraryBrowser {
 
     /// Only the search field (DECK's Library has no other control here).
     pub fn handle_search(&mut self, cx: &mut Cx, ui: &WidgetRef, actions: &Actions) -> bool {
-        let Some(text) = self.widget(cx, ui, live_id!(lib_search)).as_text_input().changed(actions) else { return false };
+        let Some(text) = self.widget(cx, ui, id!(lib_search)).as_text_input().changed(actions) else { return false };
         self.search = text;
         self.list_selected = None;
         self.query();
@@ -408,7 +408,7 @@ impl LibraryBrowser {
     pub fn paint_chrome(&mut self, cx: &mut Cx, ui: &WidgetRef, lanes: &[(LiveId, PageLane)], compact: bool, used: usize) {
         let p = makepad_look::palette::get(cx);
         self.painted_lane = self.lane;
-        for (id, on) in [(live_id!(lib_grid), !self.list_mode), (live_id!(lib_list_mode), self.list_mode)] {
+        for (id, on) in [(id!(lib_grid), !self.list_mode), (id!(lib_list_mode), self.list_mode)] {
             let mut button = self.widget(cx, ui, id);
             let (bg, hover, icon) = if on { (p.accent_wash, p.accent_wash, p.accent) } else { (p.control, p.control_hover, p.label) };
             let (bg, hover, icon) = (Vec4f::from_u32(bg), Vec4f::from_u32(hover), Vec4f::from_u32(icon));
@@ -419,7 +419,7 @@ impl LibraryBrowser {
         }
         for (id, lane) in lanes {
             let selected = self.lane == Some(*lane);
-            let mut button = ui.widget(cx, &[*id, live_id!(lane)]);
+            let mut button = ui.widget(cx, &[*id, id!(lane)]);
             let bg = Vec4f::from_u32(if selected { p.accent_wash } else { p.panel });
             let hover = Vec4f::from_u32(if selected { p.accent_wash } else { p.control_hover });
             let ink = Vec4f::from_u32(if selected { p.text_hi } else { p.label });
@@ -429,15 +429,15 @@ impl LibraryBrowser {
                 draw_text +: {color: #(ink) color_focus: #(ink) color_hover: #(ink)}
                 draw_icon +: {color: #(icon) color_focus: #(icon) color_hover: #(icon)}
             });
-            ui.widget(cx, &[*id, live_id!(bar)]).set_visible(cx, selected);
+            ui.widget(cx, &[*id, id!(bar)]).set_visible(cx, selected);
             let count = match lane {
                 PageLane::Store(lane) => self.counts.get(lane).map(|count| count.to_string()).unwrap_or_default(),
                 _ => String::new(),
             };
-            ui.label(cx, &[*id, live_id!(count)]).set_text(cx, if compact { "" } else { &count });
+            ui.label(cx, &[*id, id!(count)]).set_text(cx, if compact { "" } else { &count });
         }
         let lane_name = lane_name(self.lane);
-        self.widget(cx, ui, live_id!(lib_search)).as_text_input().set_empty_text(cx, format!("Search {lane_name}"));
+        self.widget(cx, ui, id!(lib_search)).as_text_input().set_empty_text(cx, format!("Search {lane_name}"));
         let caption = match self.lane {
             Some(PageLane::Store(lane)) if !self.rows.is_empty() => {
                 let noun = match (lane, self.rows.len() == 1) {
@@ -458,19 +458,19 @@ impl LibraryBrowser {
             }
             _ => String::new(),
         };
-        self.widget(cx, ui, live_id!(lib_caption)).as_label().set_text(cx, &caption);
+        self.widget(cx, ui, id!(lib_caption)).as_label().set_text(cx, &caption);
     }
 
     /// The head's tag labels and order, for the store's lanes.
     pub fn paint_head(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         let store = matches!(self.lane, Some(PageLane::Store(_) | PageLane::Web));
-        self.widget(cx, ui, live_id!(lib_head)).set_visible(cx, store);
+        self.widget(cx, ui, id!(lib_head)).set_visible(cx, store);
         let mut labels = vec!["All tags".to_string()];
         labels.extend(self.tags.iter().map(|(tag, count)| format!("{tag} ({count})")));
         let picked = self.tag.as_ref().and_then(|tag| self.tags.iter().position(|(t, _)| t == tag)).map_or(0, |index| index + 1);
-        let tag = self.widget(cx, ui, live_id!(lib_tag)).as_drop_down();
+        let tag = self.widget(cx, ui, id!(lib_tag)).as_drop_down();
         tag.set_labels(cx, labels);
         tag.set_selected_item(cx, picked);
-        self.widget(cx, ui, live_id!(lib_sort)).as_drop_down().set_selected_item(cx, usize::from(self.az));
+        self.widget(cx, ui, id!(lib_sort)).as_drop_down().set_selected_item(cx, usize::from(self.az));
     }
 }

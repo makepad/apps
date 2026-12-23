@@ -600,8 +600,8 @@ fn entry_is_baking(entry: &GridEntry) -> bool {
 /// top of that, at the display's rate.
 fn set_busy(cx: &Cx, busy: &ViewRef, now: f64, failed: bool) {
     if let Some(mut busy) = busy.borrow_mut() {
-        busy.draw_bg.set_dyn_instance(cx, live_id!(spin), &[busy_spin(now)]);
-        busy.draw_bg.set_dyn_instance(cx, live_id!(failed), &[f32::from(u8::from(failed))]);
+        busy.draw_bg.set_dyn_instance(cx, id!(spin), &[busy_spin(now)]);
+        busy.draw_bg.set_dyn_instance(cx, id!(failed), &[f32::from(u8::from(failed))]);
     }
 }
 
@@ -999,9 +999,9 @@ impl Widget for VjTileGrid {
                     thumb.set_visible(cx, frame.is_some());
                     thumb.set_texture(cx, frame);
                     if let Some(mut thumb) = thumb.borrow_mut() {
-                        thumb.draw_bg.set_dyn_instance(cx, live_id!(fill), &[fill]);
-                        thumb.draw_bg.set_dyn_instance(cx, live_id!(img_aspect), &[aspect]);
-                        thumb.draw_bg.set_dyn_instance(cx, live_id!(selected), &[selected]);
+                        thumb.draw_bg.set_dyn_instance(cx, id!(fill), &[fill]);
+                        thumb.draw_bg.set_dyn_instance(cx, id!(img_aspect), &[aspect]);
+                        thumb.draw_bg.set_dyn_instance(cx, id!(selected), &[selected]);
                     }
                     // The click's own feedback: spinner while the cue loads,
                     // a still red ring if it failed — and an effect tile
@@ -1013,8 +1013,8 @@ impl Widget for VjTileGrid {
                         set_busy(cx, &busy, now, entry.failed);
                     }
                     if let Some(mut cell) = cell.borrow_mut() {
-                        cell.draw_bg.set_dyn_instance(cx, live_id!(selected), &[selected]);
-                        cell.draw_bg.set_dyn_instance(cx, live_id!(has_thumb), &[has_thumb]);
+                        cell.draw_bg.set_dyn_instance(cx, id!(selected), &[selected]);
+                        cell.draw_bg.set_dyn_instance(cx, id!(has_thumb), &[has_thumb]);
                     };
                 }
                 item.draw_all(cx, &mut Scope::empty());

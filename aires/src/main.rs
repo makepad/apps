@@ -17,7 +17,7 @@ use view::{Clearing, Inbox, InboxAction, Model};
 
 app_main!(App);
 
-const TRAY: LiveId = live_id!(aires);
+const TRAY: LiveId = id!(aires);
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -90,12 +90,12 @@ impl App {
         let waiting = self.previews.borrow().waiting();
         if self.tray_key == Some((count, new, login, waiting)) { return; }
         self.tray_key = Some((count, new, login, waiting));
-        let mut menu = vec![TrayMenuItem::item(live_id!(open), "Open")];
+        let mut menu = vec![TrayMenuItem::item(id!(open), "Open")];
         let design = match waiting { 0 => "Design previews".to_string(), n => format!("Design previews ({n})") };
-        menu.push(TrayMenuItem::item(live_id!(previews), &design));
-        if let Some(on) = login { menu.push(TrayMenuItem::check(live_id!(login), "Open at login", on)); }
+        menu.push(TrayMenuItem::item(id!(previews), &design));
+        if let Some(on) = login { menu.push(TrayMenuItem::check(id!(login), "Open at login", on)); }
         menu.push(TrayMenuItem::Line);
-        menu.push(TrayMenuItem::item(live_id!(quit), "Quit"));
+        menu.push(TrayMenuItem::item(id!(quit), "Quit"));
         cx.set_tray(TrayIcon {
             id: TRAY,
             dropdown: true,
@@ -403,14 +403,14 @@ impl AppMain for App {
             }
             Event::TrayMenu(e) if e.tray == TRAY => {
                 match e.item {
-                    id if id == live_id!(open) => self.open(cx),
-                    id if id == live_id!(previews) => self.open_previews(cx, None),
-                    id if id == live_id!(login) => {
+                    id if id == id!(open) => self.open(cx),
+                    id if id == id!(previews) => self.open_previews(cx, None),
+                    id if id == id!(login) => {
                         if let Some(on) = login::state() {
                             if let Err(error) = login::set(!on) { log!("aires: open at login: {error}"); }
                         }
                     }
-                    id if id == live_id!(quit) => return self.quit(cx),
+                    id if id == id!(quit) => return self.quit(cx),
                     _ => {}
                 }
                 self.refresh_tray(cx);

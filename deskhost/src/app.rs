@@ -43,9 +43,9 @@ script_mod! {
     }
 }
 
-pub const TRAY: LiveId = live_id!(deskhost_tray);
-const SERVING: LiveId = live_id!(serving);
-const QUIT: LiveId = live_id!(quit_deskhost);
+pub const TRAY: LiveId = id!(deskhost_tray);
+const SERVING: LiveId = id!(serving);
+const QUIT: LiveId = id!(quit_deskhost);
 const DROPDOWN_W: f64 = 420.0;
 const NAME: &str = "deskhost";
 
@@ -147,7 +147,7 @@ impl App {
         if key != self.tray_key {
             self.tray_key = key;
             let menu = vec![
-                TrayMenuItem::Item { id: live_id!(status), label: status.clone(), enabled: false, checked: None },
+                TrayMenuItem::Item { id: id!(status), label: status.clone(), enabled: false, checked: None },
                 TrayMenuItem::Line,
                 TrayMenuItem::check(SERVING, "Serving", enabled),
                 TrayMenuItem::Line,

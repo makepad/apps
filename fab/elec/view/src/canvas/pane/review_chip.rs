@@ -34,7 +34,7 @@ pub(crate) fn back(cx: &mut Cx, event: &Event, scope: &mut Scope, chip: &WidgetR
 }
 
 pub(crate) fn draw(cx: &mut Cx2d, scope: &mut Scope, uid: WidgetUid, chip: &WidgetRef, rect: Rect) {
-    cx.widget_tree_insert_child(uid, live_id!(review_chip), chip.clone());
+    cx.widget_tree_insert_child(uid, id!(review_chip), chip.clone());
     let mut walk = chip.walk(cx).with_abs_pos(rect.pos + dvec2(STRIP_INSET, STRIP_TOP));
     let room = (rect.size.x - 2.0 * STRIP_INSET).max(0.0);
     let fit = makepad_widgets_core::width_override::WidthOverride {

@@ -399,23 +399,23 @@ impl App {
         };
         let mut rows = Vec::new();
         match link {
-            Link::Off => rows.push(MenuRow::new(live_id!(conn_menu_connect), "Connect")),
+            Link::Off => rows.push(MenuRow::new(id!(conn_menu_connect), "Connect")),
             Link::NeedsPermission => {
-                rows.push(MenuRow::new(live_id!(conn_menu_settings), "Open System Settings"));
-                rows.push(MenuRow::new(live_id!(conn_menu_connect), "Try again"));
+                rows.push(MenuRow::new(id!(conn_menu_settings), "Open System Settings"));
+                rows.push(MenuRow::new(id!(conn_menu_connect), "Try again"));
             }
-            _ => rows.push(MenuRow::new(live_id!(conn_menu_disconnect), "Disconnect")),
+            _ => rows.push(MenuRow::new(id!(conn_menu_disconnect), "Disconnect")),
         }
-        Some(MenuRow::new(live_id!(conn_menu), &format!("Spotify · {}", link.status())).swatch(dot, dot).submenu(rows))
+        Some(MenuRow::new(id!(conn_menu), &format!("Spotify · {}", link.status())).swatch(dot, dot).submenu(rows))
     }
 
     /// A pick in that submenu; `true` when it was one.
     pub(crate) fn connection_menu_pick(&mut self, cx: &mut Cx, id: LiveId) -> bool {
-        if id == live_id!(conn_menu_connect) {
+        if id == id!(conn_menu_connect) {
             self.connect(cx);
-        } else if id == live_id!(conn_menu_disconnect) {
+        } else if id == id!(conn_menu_disconnect) {
             self.disconnect(cx);
-        } else if id == live_id!(conn_menu_settings) {
+        } else if id == id!(conn_menu_settings) {
             cx.open_url(SETTINGS_URL, OpenUrlInPlace::No);
         } else {
             return false;

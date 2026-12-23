@@ -798,7 +798,7 @@ pub struct SongDesk {
     dismissed: bool,
 }
 
-const SONG_DIALOG: LiveId = live_id!(cut_example_song);
+const SONG_DIALOG: LiveId = id!(cut_example_song);
 
 fn megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_000_000.0)

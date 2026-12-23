@@ -289,7 +289,7 @@ fn tray_groups(s: &fab_printer_link::model::PrinterState) -> Vec<(LiveId, String
         }
         if !s.external.is_empty() {
             let name = if s.external.len() > 1 { "External spools".to_string() } else { "External spool".to_string() };
-            out.push((live_id!(external), name, TraySource::External, s.external.len()));
+            out.push((id!(external), name, TraySource::External, s.external.len()));
         }
     }
     out
@@ -515,7 +515,7 @@ impl ScriptHook for FabTrayGrid {
                 vm.vec_with(obj, |vm, vec| {
                     for kv in vec {
                         if let (Some(id), Some(t)) = (kv.key.as_id(), kv.value.as_object()) {
-                            if id == live_id!(Group) {
+                            if id == id!(Group) {
                                 self.templates.insert(id, vm.new_object_ref(t));
                             }
                         }
@@ -524,7 +524,7 @@ impl ScriptHook for FabTrayGrid {
             }
         }
         if apply.is_reload() {
-            if let Some(template) = self.templates.get(&live_id!(Group)) {
+            if let Some(template) = self.templates.get(&id!(Group)) {
                 let v: ScriptValue = template.as_object().into();
                 for (_, w) in self.items.iter_mut() {
                     w.script_apply(vm, apply, scope, v);
@@ -547,7 +547,7 @@ impl FabTrayGrid {
         if let Some(w) = self.items.get(&id) {
             return Some(w.clone());
         }
-        let value: ScriptValue = self.templates.get(&live_id!(Group))?.as_object().into();
+        let value: ScriptValue = self.templates.get(&id!(Group))?.as_object().into();
         let w = cx.with_vm(|vm| WidgetRef::script_from_value(vm, value));
         cx.widget_tree_insert_child(self.uid, id, w.clone());
         w.as_prop_section().set_is_open(cx, true, Animate::No);

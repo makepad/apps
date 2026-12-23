@@ -569,9 +569,9 @@ impl Widget for StoryPressLens {
 /// `press_demo` and opens and closes through it, so that a close puts the
 /// press state to rest along with the popup.
 const SHEETS: &[(LiveId, LiveId, LiveId)] = &[
-    (live_id!(open_blur_sheet), live_id!(close_blur_popup), live_id!(blur_popup)),
-    (live_id!(open_lens_sheet), live_id!(close_lens_popup), live_id!(lens_popup)),
-    (live_id!(open_gradient_sheet), live_id!(close_gradient_popup), live_id!(gradient_popup)),
+    (id!(open_blur_sheet), id!(close_blur_popup), id!(blur_popup)),
+    (id!(open_lens_sheet), id!(close_lens_popup), id!(lens_popup)),
+    (id!(open_gradient_sheet), id!(close_gradient_popup), id!(gradient_popup)),
 ];
 
 fn glass_popups_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
@@ -679,7 +679,7 @@ fn glass_floating_surface_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actio
         surface.close(cx);
     }
     if root.button(cx, ids!(inside)).clicked(actions) {
-        let n = crate::stories::bump(live_id!(glass_surface_inside));
+        let n = crate::stories::bump(id!(glass_surface_inside));
         root.button(cx, ids!(inside))
             .set_text(cx, &format!("pressed {n} times"));
     }
@@ -945,14 +945,14 @@ mod tests {
     fn the_overview_row_band_still_flows_right() {
         let mut cx = shell();
         let page = build(&mut cx, "GlassSurfacesOverview");
-        let stage = page.widget(&cx, &[live_id!(rounded)]);
+        let stage = page.widget(&cx, &[id!(rounded)]);
         assert!(!stage.is_empty(), "the last band is named on the page");
         let slot = stage
             .borrow::<View>()
             .expect("a stage is a View")
             .children
             .iter()
-            .find(|(id, _)| *id == live_id!(body))
+            .find(|(id, _)| *id == id!(body))
             .map(|(_, w)| w.clone())
             .expect("the stage has a body");
         assert!(
@@ -985,7 +985,7 @@ mod tests {
                 "no widget at {id}"
             );
         }
-        let demo = page.widget(&cx, &[live_id!(press_demo)]);
+        let demo = page.widget(&cx, &[id!(press_demo)]);
         assert!(
             demo.borrow::<StoryPressLens>().is_some(),
             "press_demo does not borrow as a StoryPressLens"
@@ -1000,7 +1000,7 @@ mod tests {
     fn a_click_closes_the_sheet_once_the_rebound_has_played() {
         let mut cx = shell();
         let page = build(&mut cx, "GlassSurfacesPopups");
-        let demo_ref = page.widget(&cx, &[live_id!(press_demo)]);
+        let demo_ref = page.widget(&cx, &[id!(press_demo)]);
         let mut demo = demo_ref.borrow_mut::<StoryPressLens>().expect("press_demo is the host");
         let open = |demo: &StoryPressLens, cx: &Cx| demo.view.popup_notification(cx, ids!(press_lens_popup)).is_open();
 

@@ -110,7 +110,7 @@ fn made_up_message(n: usize) -> (LogLevel, String) {
 fn log_list_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
     let pane = root.log_list(cx, ids!(live_pane));
     if root.button(cx, ids!(one_more)).clicked(actions) {
-        let n = crate::stories::bump(live_id!(log_list_line));
+        let n = crate::stories::bump(id!(log_list_line));
         let (level, text) = made_up_message(n);
         pane.push(cx, level, &text);
     }
@@ -118,7 +118,7 @@ fn log_list_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
         // A burst, the way a log arrives: one redraw for the lot, which is
         // what `extend` is for.
         let burst: Vec<(LogLevel, String)> = (0..50)
-            .map(|_| made_up_message(crate::stories::bump(live_id!(log_list_line))))
+            .map(|_| made_up_message(crate::stories::bump(id!(log_list_line))))
             .collect();
         pane.extend(cx, burst.iter().map(|(level, text)| (*level, text.as_str())));
     }
@@ -147,7 +147,7 @@ fn log_list_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
             pane.held(),
         ),
     );
-    for id in [live_id!(live_pane), live_id!(marks), live_id!(refs)] {
+    for id in [id!(live_pane), id!(marks), id!(refs)] {
         let Some(reference) = root.log_list(cx, &[id]).reference_pressed(actions) else {
             continue;
         };

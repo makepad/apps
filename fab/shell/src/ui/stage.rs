@@ -39,7 +39,7 @@ use makepad_widgets_core::event::TouchState;
 use makepad_widgets_core::tip::TipWidgetRefExt;
 use makepad_widgets_core::*;
 
-const SPEED_MENU: LiveId = live_id!(fab_stage_speed);
+const SPEED_MENU: LiveId = id!(fab_stage_speed);
 const SCULPT_BRUSHES: &[(&[LiveId], StrokeOp)] = &[
     (ids!(s_clay_add), StrokeOp::ClayAdd),
     (ids!(s_clay_carve), StrokeOp::ClayCarve),
@@ -78,10 +78,10 @@ fn select_sculpt_brush(cx: &mut Cx, bar: &WidgetRef, op: StrokeOp) {
     }
 }
 
-const CONTEXT_MENU: LiveId = live_id!(fab_stage_context);
-const POSE_JOINTS_MENU: LiveId = live_id!(fab_pose_joints);
-const TEXT_FONT_MENU: LiveId = live_id!(fab_text_font);
-const TEXT_CUT_MENU: LiveId = live_id!(fab_text_cut);
+const CONTEXT_MENU: LiveId = id!(fab_stage_context);
+const POSE_JOINTS_MENU: LiveId = id!(fab_pose_joints);
+const TEXT_FONT_MENU: LiveId = id!(fab_text_font);
+const TEXT_CUT_MENU: LiveId = id!(fab_text_cut);
 
 fn truncate_toolbar_label(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
@@ -4426,18 +4426,18 @@ impl FabStage {
     fn view_option(cx: &mut Cx, state: &AppState, pick: LiveId) {
         let p = &state.print;
         match pick {
-            id if id == live_id!(vo_ortho) => cx.action(ShellAction::ToggleOrtho),
-            id if id == live_id!(vo_xray) => cx.action(ShellAction::ToggleXray),
-            id if id == live_id!(vo_frame_all) => cx.action(ShellAction::FrameAll),
-            id if id == live_id!(vo_frame_sel) => cx.action(ShellAction::FrameSelected),
-            id if id == live_id!(vo_colours) => {
+            id if id == id!(vo_ortho) => cx.action(ShellAction::ToggleOrtho),
+            id if id == id!(vo_xray) => cx.action(ShellAction::ToggleXray),
+            id if id == id!(vo_frame_all) => cx.action(ShellAction::FrameAll),
+            id if id == id!(vo_frame_sel) => cx.action(ShellAction::FrameSelected),
+            id if id == id!(vo_colours) => {
                 let on = state.view.colours == fab_plate::ColourMode::Material;
                 cx.action(ShellAction::SetColourMode(if on { fab_plate::ColourMode::Model } else { fab_plate::ColourMode::Material }));
             }
-            id if id == live_id!(vo_supports) => cx.action(PrintAction::ShowSupports(!p.play.supports)),
-            id if id == live_id!(vo_travel) => cx.action(PrintAction::ShowTravel(!p.play.travel)),
-            id if id == live_id!(vo_parts) => cx.action(PrintAction::ShowModel(!p.play.show_model)),
-            id if id == live_id!(vo_board) => {
+            id if id == id!(vo_supports) => cx.action(PrintAction::ShowSupports(!p.play.supports)),
+            id if id == id!(vo_travel) => cx.action(PrintAction::ShowTravel(!p.play.travel)),
+            id if id == id!(vo_parts) => cx.action(PrintAction::ShowModel(!p.play.show_model)),
+            id if id == id!(vo_board) => {
                 if let Some(shown) = state.board_shown() {
                     cx.action(ShellAction::ShowBoard(!shown));
                 }
@@ -4681,34 +4681,34 @@ impl FabStage {
         let has = active_part(state).is_some();
         // A branch of the Sliced view's supports under the click (or picked): Delete takes it out.
         let tree = (branch || state.print.picked_branch().is_some())
-            .then(|| MenuItem::new(live_id!(ctx_delete_branch), "Delete branch").key(&keymap::shortcut(Key::Delete)));
+            .then(|| MenuItem::new(id!(ctx_delete_branch), "Delete branch").key(&keymap::shortcut(Key::Delete)));
         // A marked area under the click: its statement goes, the trees replan or the plate reslices.
         let what = match area {
             Some(AreaKind::NoTrees) => Some("Delete no-trees area"),
             Some(AreaKind::Settings) => Some("Delete settings volume"),
             None => None,
         };
-        let tree = tree.or_else(|| what.map(|w| MenuItem::new(live_id!(ctx_delete_area), w).key(&keymap::shortcut(Key::Delete))));
+        let tree = tree.or_else(|| what.map(|w| MenuItem::new(id!(ctx_delete_area), w).key(&keymap::shortcut(Key::Delete))));
         // a volume over the part under the click (or picked; none, it is off); from a slice
         // another workspace shows, it goes back to Design's to make it
-        let settings = MenuItem::new(live_id!(ctx_settings_here), crate::ui::code::SETTINGS_HERE).enabled_if(over_part || has);
-        let test_cube = MenuItem::new(live_id!(ctx_test_cube), "Test cube").enabled_if(
+        let settings = MenuItem::new(id!(ctx_settings_here), crate::ui::code::SETTINGS_HERE).enabled_if(over_part || has);
+        let test_cube = MenuItem::new(id!(ctx_test_cube), "Test cube").enabled_if(
             state.steps.shown.is_none() && (over_part || crate::ui::test_prints::target_part(state, None).is_some()));
         // the feature under the click: a volume that follows it
-        let override_feature = feature.map(|f| MenuItem::new(live_id!(ctx_override_feature), &format!("Override settings: {}", f.split_once('/').map_or(f, |(_, n)| n))));
+        let override_feature = feature.map(|f| MenuItem::new(id!(ctx_override_feature), &format!("Override settings: {}", f.split_once('/').map_or(f, |(_, n)| n))));
         if state.slice_blocks_edits() {
             // Keep Delete discoverable; the app explains that editing needs Design.
             let part = if tree.is_some() { "Delete part" } else { "Delete" };
-            let copy = MenuItem::new(live_id!(part_copy), "Copy").key(&keymap::shortcut(Key::Copy)).enabled_if(has || !crate::tools::sketch::selected(state).is_empty());
-            return tree.into_iter().chain([settings, test_cube, copy, MenuItem::new(live_id!(part_delete), part).key(&keymap::shortcut(Key::Delete)).enabled_if(has)]).collect();
+            let copy = MenuItem::new(id!(part_copy), "Copy").key(&keymap::shortcut(Key::Copy)).enabled_if(has || !crate::tools::sketch::selected(state).is_empty());
+            return tree.into_iter().chain([settings, test_cube, copy, MenuItem::new(id!(part_delete), part).key(&keymap::shortcut(Key::Delete)).enabled_if(has)]).collect();
         }
         let mut items: Vec<MenuItem> = tree.into_iter().collect();
         let can_merge = crate::tools::merge::overlapping_selection(state).len() >= 2;
         if can_merge {
-            items.push(MenuItem::new(live_id!(ctx_merge), "Merge overlapping objects"));
+            items.push(MenuItem::new(id!(ctx_merge), "Merge overlapping objects"));
         }
         if convertible_extrusion(state).is_some() {
-            items.push(MenuItem::new(live_id!(ctx_extrude_to_spline), "Convert extruded end to spline"));
+            items.push(MenuItem::new(id!(ctx_extrude_to_spline), "Convert extruded end to spline"));
         }
         let open_sel = crate::tools::sketch::selected(state);
         if open_sel.iter().any(|s| !s.closed && s.points.len() >= 3) {
@@ -4717,18 +4717,18 @@ impl FabStage {
             } else {
                 "Close spline"
             };
-            items.push(MenuItem::new(live_id!(ctx_close_spline), label));
+            items.push(MenuItem::new(id!(ctx_close_spline), label));
         }
         if !open_sel.is_empty() {
             let slice_lbl = if crate::tools::sketch::slice_ready(state) { "Slice 3D object" } else { "Slice 3D object…" };
-            items.push(MenuItem::new(live_id!(ctx_slice_spline), slice_lbl));
-            items.push(MenuItem::new(live_id!(ctx_project_spline), "Project onto 3D object…"));
+            items.push(MenuItem::new(id!(ctx_slice_spline), slice_lbl));
+            items.push(MenuItem::new(id!(ctx_project_spline), "Project onto 3D object…"));
             if open_sel.iter().any(|s| s.project.is_some()) {
-                items.push(MenuItem::new(live_id!(ctx_unproject_spline), "Unproject from 3D object"));
+                items.push(MenuItem::new(id!(ctx_unproject_spline), "Unproject from 3D object"));
             }
         }
         if state.print_mode() {
-            items.push(MenuItem::new(live_id!(ctx_drop), "Drop to plate").enabled_if(has));
+            items.push(MenuItem::new(id!(ctx_drop), "Drop to plate").enabled_if(has));
         }
         items.extend(override_feature);
         items.push(settings);
@@ -4736,16 +4736,16 @@ impl FabStage {
         items.extend(crate::ui::parts::part_menu(state, &Self::selected_objects(state), has));
         items.extend([
             MenuItem::sep(),
-            MenuItem::new(live_id!(ctx_frame_sel), "Frame selection").key(&keymap::shortcut(Key::FrameSelected)).enabled_if(has || state.selection_bounds().is_some()),
-            MenuItem::new(live_id!(ctx_frame_all), "Frame plate").key(&keymap::shortcut(Key::FrameAll)),
+            MenuItem::new(id!(ctx_frame_sel), "Frame selection").key(&keymap::shortcut(Key::FrameSelected)).enabled_if(has || state.selection_bounds().is_some()),
+            MenuItem::new(id!(ctx_frame_all), "Frame plate").key(&keymap::shortcut(Key::FrameAll)),
             MenuItem::sep(),
         ]);
         if state.print_mode() {
-            items.push(MenuItem::new(live_id!(ctx_arrange), "Arrange plate"));
+            items.push(MenuItem::new(id!(ctx_arrange), "Arrange plate"));
         }
         items.extend([
-            MenuItem::new(live_id!(ctx_add_box), "Add box"),
-            MenuItem::new(live_id!(ctx_add_cyl), "Add cylinder"),
+            MenuItem::new(id!(ctx_add_box), "Add box"),
+            MenuItem::new(id!(ctx_add_cyl), "Add cylinder"),
         ]);
         items
     }
@@ -5503,7 +5503,7 @@ impl Widget for FabStage {
             crate::ui::mechanics::handle_tools(cx, &tools, actions);
         }
         // View options: its button opens and closes the flyout; a tile acts as its option
-        if dropdown_clicked(actions, live_id!(fab_view_options)).is_some() {
+        if dropdown_clicked(actions, id!(fab_view_options)).is_some() {
             self.options_open = !self.options_open;
             cx.redraw_area(v.area());
             crate::ui::redraw(cx, &[ids!(area_nubs)]);
@@ -5535,14 +5535,14 @@ impl Widget for FabStage {
             }
         }
         for (path, pick) in [
-            (ids!(o_ortho), live_id!(vo_ortho)), (ids!(o_xray), live_id!(vo_xray)), (ids!(o_frame_all), live_id!(vo_frame_all)),
-            (ids!(o_frame_sel), live_id!(vo_frame_sel)), (ids!(o_colours), live_id!(vo_colours)), (ids!(o_supports), live_id!(vo_supports)),
-            (ids!(o_travel), live_id!(vo_travel)), (ids!(o_parts), live_id!(vo_parts)), (ids!(o_board), live_id!(vo_board)),
+            (ids!(o_ortho), id!(vo_ortho)), (ids!(o_xray), id!(vo_xray)), (ids!(o_frame_all), id!(vo_frame_all)),
+            (ids!(o_frame_sel), id!(vo_frame_sel)), (ids!(o_colours), id!(vo_colours)), (ids!(o_supports), id!(vo_supports)),
+            (ids!(o_travel), id!(vo_travel)), (ids!(o_parts), id!(vo_parts)), (ids!(o_board), id!(vo_board)),
         ] {
             let tile = card.radio_button(cx, path);
             if tile.clicked(actions) {
                 // (a framing tile is an action: it does not stay lit)
-                if matches!(pick, p if p == live_id!(vo_frame_all) || p == live_id!(vo_frame_sel)) {
+                if matches!(pick, p if p == id!(vo_frame_all) || p == id!(vo_frame_sel)) {
                     tile.set_active(cx, false, Animate::No);
                 }
                 Self::view_option(cx, state, pick);
@@ -7492,23 +7492,23 @@ impl Widget for FabStage {
             }
         }
         // the render mode's flyout: Normal, Sliced (Print only), and Force on Design's plate
-        if let Some(anchor) = dropdown_clicked(actions, live_id!(fab_render_mode)) {
+        if let Some(anchor) = dropdown_clicked(actions, id!(fab_render_mode)) {
             let mode = state.render_mode();
             let normal = !matches!(mode, RenderMode::Slice | RenderMode::Force);
-            let mut items = vec![MenuItem::new(live_id!(rm_normal), "Normal").radio(normal).key(&keymap::shortcut(Key::SliceView))];
+            let mut items = vec![MenuItem::new(id!(rm_normal), "Normal").radio(normal).key(&keymap::shortcut(Key::SliceView))];
             // (Design models and Product previews: nothing is sliced there)
             if state.print_mode() {
-                items.push(MenuItem::new(live_id!(rm_slice), "Sliced").radio(mode == RenderMode::Slice).key(&keymap::shortcut(Key::SliceView)));
+                items.push(MenuItem::new(id!(rm_slice), "Sliced").radio(mode == RenderMode::Slice).key(&keymap::shortcut(Key::SliceView)));
             }
             if state.ui.in_mode(PlateMode::Design) {
-                items.push(MenuItem::new(live_id!(rm_force), "Force").radio(mode == RenderMode::Force));
+                items.push(MenuItem::new(id!(rm_force), "Force").radio(mode == RenderMode::Force));
             }
-            open_menu(cx, live_id!(fab_render_mode), items, anchor, MenuPlace::Below);
+            open_menu(cx, id!(fab_render_mode), items, anchor, MenuPlace::Below);
         }
-        match menu_picked(actions, live_id!(fab_render_mode)) {
-            Some(id) if id == live_id!(rm_normal) => cx.action(ShellAction::SetRenderMode(state.normal_mode())),
-            Some(id) if id == live_id!(rm_slice) => cx.action(ShellAction::SetRenderMode(RenderMode::Slice)),
-            Some(id) if id == live_id!(rm_force) => cx.action(ShellAction::SetRenderMode(RenderMode::Force)),
+        match menu_picked(actions, id!(fab_render_mode)) {
+            Some(id) if id == id!(rm_normal) => cx.action(ShellAction::SetRenderMode(state.normal_mode())),
+            Some(id) if id == id!(rm_slice) => cx.action(ShellAction::SetRenderMode(RenderMode::Slice)),
+            Some(id) if id == id!(rm_force) => cx.action(ShellAction::SetRenderMode(RenderMode::Force)),
             _ => {}
         }
         // ---- slice view ----
@@ -7554,56 +7554,56 @@ impl Widget for FabStage {
             let objects = Self::selected_objects(state);
             crate::ui::parts::part_menu_action(cx, state, &objects, pick);
             match pick {
-                id if id == live_id!(ctx_merge) => {
+                id if id == id!(ctx_merge) => {
                     let merge_objs = crate::tools::merge::overlapping_selection(state);
                     if merge_objs.len() >= 2 {
                         cx.action(PartAction::Merge { objects: merge_objs });
                     }
                 }
-                id if id == live_id!(ctx_extrude_to_spline) => {
+                id if id == id!(ctx_extrude_to_spline) => {
                     if let Some((instance, name)) = convertible_extrusion(state) {
                         cx.action(PartAction::SketchExtrudeToLoft { instance, name });
                     }
                 }
-                id if id == live_id!(ctx_close_spline) => {
+                id if id == id!(ctx_close_spline) => {
                     crate::tools::sketch::close_selected(cx, state);
                 }
-                id if id == live_id!(ctx_slice_spline) => {
+                id if id == id!(ctx_slice_spline) => {
                     crate::tools::sketch::trigger_slice(cx, state);
                 }
-                id if id == live_id!(ctx_project_spline) => {
+                id if id == id!(ctx_project_spline) => {
                     crate::tools::sketch::start_project_pick(cx, state);
                 }
-                id if id == live_id!(ctx_unproject_spline) => {
+                id if id == id!(ctx_unproject_spline) => {
                     crate::tools::sketch::unproject_selected(cx, state);
                 }
-                id if id == live_id!(ctx_drop) => objects.into_iter().for_each(|object| cx.action(PartAction::Drop { object })),
-                id if id == live_id!(ctx_frame_sel) => cx.action(ShellAction::FrameSelected),
-                id if id == live_id!(ctx_frame_all) => cx.action(ShellAction::FrameAll),
-                id if id == live_id!(ctx_arrange) && state.print_mode() => cx.action(PartAction::Arrange),
-                id if id == live_id!(ctx_add_box) => {
+                id if id == id!(ctx_drop) => objects.into_iter().for_each(|object| cx.action(PartAction::Drop { object })),
+                id if id == id!(ctx_frame_sel) => cx.action(ShellAction::FrameSelected),
+                id if id == id!(ctx_frame_all) => cx.action(ShellAction::FrameAll),
+                id if id == id!(ctx_arrange) && state.print_mode() => cx.action(PartAction::Arrange),
+                id if id == id!(ctx_add_box) => {
                     self.sketch_menu.prim_kind = Some(PrimitiveKind::Box);
                     self.sketch_menu.prim_active = true;
                     cx.action(ShellAction::SetTool(Tool::Primitive(PrimitiveKind::Box)));
                 }
-                id if id == live_id!(ctx_add_cyl) => {
+                id if id == id!(ctx_add_cyl) => {
                     self.sketch_menu.prim_kind = Some(PrimitiveKind::Cylinder);
                     self.sketch_menu.prim_active = true;
                     cx.action(ShellAction::SetTool(Tool::Primitive(PrimitiveKind::Cylinder)));
                 }
-                id if id == live_id!(ctx_settings_here) => settings_here(cx, state, self.menu_part.take()),
-                id if id == live_id!(ctx_test_cube) => crate::ui::test_prints::add(cx, state, self.menu_part.take()),
-                id if id == live_id!(ctx_override_feature) => {
+                id if id == id!(ctx_settings_here) => settings_here(cx, state, self.menu_part.take()),
+                id if id == id!(ctx_test_cube) => crate::ui::test_prints::add(cx, state, self.menu_part.take()),
+                id if id == id!(ctx_override_feature) => {
                     if let Some(feature) = self.menu_feature.take() {
                         add_volume(cx, state, self.menu_part.take(), Some(feature), "follows");
                     }
                 }
-                id if id == live_id!(ctx_delete_area) => {
+                id if id == id!(ctx_delete_area) => {
                     if let Some(object) = self.menu_area.take() {
                         cx.action(PartAction::DeleteArea { object });
                     }
                 }
-                id if id == live_id!(ctx_delete_branch) => {
+                id if id == id!(ctx_delete_branch) => {
                     if let (Some(_), Some((object, tips))) = (state.print.picked_branch(), state.print.picked_branch.clone()) {
                         cx.action(PrintAction::PickBranch(None));
                         cx.action(PartAction::DeleteTree { object, tips });
@@ -9450,12 +9450,12 @@ impl Widget for FabStage {
                     while let Some(i) = list.next_visible_item(cx) {
                         let Some(family) = self.font_filtered.get(i) else { continue };
                         self.font_visible_rows.push(i);
-                        let item = list.item(cx, i, live_id!(FontRow));
+                        let item = list.item(cx, i, id!(FontRow));
                         let is_sel = family.eq_ignore_ascii_case(&active_family);
                         item.label(cx, ids!(name)).set_text(cx, family);
                         item.widget(cx, ids!(check_slot.check)).set_visible(cx, is_sel);
                         if let Some(mut v) = item.as_view().borrow_mut() {
-                            v.draw_bg.set_dyn_instance(cx, live_id!(selected), &[if is_sel { 1.0 } else { 0.0 }]);
+                            v.draw_bg.set_dyn_instance(cx, id!(selected), &[if is_sel { 1.0 } else { 0.0 }]);
                         }
                         item.draw_all(cx, &mut Scope::empty());
                     }
@@ -12737,10 +12737,10 @@ mod tests {
         // 3. Import Meshes lives in the File application menu and emits ShellAction::ImportDialog.
         let st = test.state.borrow();
         let file = crate::ui::menus::file_menu(&st);
-        let item = file.iter().find(|row| row.id == live_id!(file_import)).expect("Import Meshes in File menu");
+        let item = file.iter().find(|row| row.id == id!(file_import)).expect("Import Meshes in File menu");
         assert_eq!(item.label, "Import Meshes…");
         assert_eq!(item.shortcut, keymap::shortcut(Key::Import));
-        assert!(matches!(crate::ui::menus::action_for(&st, live_id!(file_import)), Some(ShellAction::ImportDialog)));
+        assert!(matches!(crate::ui::menus::action_for(&st, id!(file_import)), Some(ShellAction::ImportDialog)));
     }
 
     #[test]
@@ -13793,8 +13793,8 @@ mod tests {
         // 1. Scrub `Intersection bevel` in the Part sidebar past the panel's right edge while live
         //    preview updates `state.params.parts`; releasing must emit `ParamAction::Commit`.
         let param_panel = part.widget(&test.cx, ids!(body.rest.params_slot.params.panel));
-        let param_row_id = live_id!(param).str_append("merge1/merged_seam");
-        let num_w = param_panel.widget(&test.cx, &[param_row_id, live_id!(num)]);
+        let param_row_id = id!(param).str_append("merge1/merged_seam");
+        let num_w = param_panel.widget(&test.cx, &[param_row_id, id!(num)]);
         let p_clip = num_w.area().clipped_rect(&test.cx);
         assert!(p_clip.size.x > 20.0 && p_clip.size.y > 10.0, "Intersection bevel input should be laid out: {p_clip:?}");
         let p_start = p_clip.pos + p_clip.size * 0.5;
@@ -14058,7 +14058,7 @@ mod tests {
         let aa_btn = test.root.radio_button(&test.cx, ids!(render_row.modes_row.auto_arrange_toggle));
         assert!(!aa_tip.visible(), "Auto-arrange toggle hidden in Design mode even if plate has unplaced parts");
         assert!(
-            !FabStage::context_menu(&test.state.borrow(), false, None, false, None).iter().any(|i| i.id == live_id!(ctx_arrange)),
+            !FabStage::context_menu(&test.state.borrow(), false, None, false, None).iter().any(|i| i.id == id!(ctx_arrange)),
             "Arrange plate omitted from viewport context menu in Design mode"
         );
 
@@ -14068,7 +14068,7 @@ mod tests {
         assert!(aa_tip.visible(), "Auto-arrange toggle visible in Print mode");
         assert!(aa_btn.active(&test.cx), "Auto-arrange toggle encodes active state when parts are auto-arranged");
         assert!(
-            FabStage::context_menu(&test.state.borrow(), false, None, false, None).iter().any(|i| i.id == live_id!(ctx_arrange)),
+            FabStage::context_menu(&test.state.borrow(), false, None, false, None).iter().any(|i| i.id == id!(ctx_arrange)),
             "Arrange plate present in viewport context menu in Print mode"
         );
 

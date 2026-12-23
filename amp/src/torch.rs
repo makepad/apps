@@ -422,12 +422,12 @@ impl App {
                 })
                 .collect();
             rows.push(MenuRow::separator());
-            rows.push(MenuRow::new(live_id!(torch_off), "Put the torch away").key("⇧⌘L"));
+            rows.push(MenuRow::new(id!(torch_off), "Put the torch away").key("⇧⌘L"));
             let anchor = Rect { pos: at, size: dvec2(0.0, 0.0) };
-            self.ui.menu_layer(cx, ids!(menus)).open(cx, live_id!(torch_menu), rows, anchor, MenuPlace::At);
+            self.ui.menu_layer(cx, ids!(menus)).open(cx, id!(torch_menu), rows, anchor, MenuPlace::At);
         }
-        if let Some(id) = menu_picked(actions, live_id!(torch_menu)) {
-            if id == live_id!(torch_off) {
+        if let Some(id) = menu_picked(actions, id!(torch_menu)) {
+            if id == id!(torch_off) {
                 self.toggle_torch(cx);
             } else if let Some((cid, _, _)) = COLOURS.iter().find(|(cid, _, _)| LiveId::from_str(&format!("torch:{cid}")) == id) {
                 self.torch_settings().colour = cid.to_string();

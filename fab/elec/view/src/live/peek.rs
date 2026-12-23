@@ -4,7 +4,7 @@ use makepad_widgets_core::{*, makepad_platform::event::TouchState, widget::Widge
 pub use super::peek_scope::{PeekScope, PeekScopeRef, PeekScopeWidgetRefExt};
 
 /// The internal id of a net carried from a peek.
-pub const PEEK_DRAG: LiveId = live_id!(elec_peek);
+pub const PEEK_DRAG: LiveId = id!(elec_peek);
 
 pub fn peek_drag_item(net: &str) -> DragItem {
     DragItem::String { value: net.into(), internal_id: Some(PEEK_DRAG) }

@@ -1667,13 +1667,13 @@ impl TranslatorView {
                 continue;
             }
             if self.rows.is_empty() {
-                let item = list.item(cx, index, live_id!(Empty));
+                let item = list.item(cx, index, id!(Empty));
                 item.set_text(cx, if self.favourites_only { "No favourites yet" } else { "Your translations appear here" });
                 item.draw_all(cx, &mut Scope::empty());
                 continue;
             }
             let entry = &self.rows[index];
-            let item = list.item(cx, index, live_id!(Row));
+            let item = list.item(cx, index, id!(Row));
             let one_line = |s: &str| s.lines().next().unwrap_or("").to_string();
             item.label(cx, ids!(open.texts.src)).set_text(cx, &one_line(&entry.source));
             item.label(cx, ids!(open.texts.dst)).set_text(cx, &entry.target.replace('\n', " "));
@@ -2098,7 +2098,7 @@ impl TranslatorView {
         };
         let (w, h) = (rect.size.x, rect.size.y);
         for i in 0..10usize {
-            let path = [live_id!(camera), live_id!(frame), LiveId::from_str(&format!("ov{i}"))];
+            let path = [id!(camera), id!(frame), LiveId::from_str(&format!("ov{i}"))];
             let mut card = self.view.widget(cx, &path);
             let lines = if self.cam.lines.is_empty() { &self.cam.partial_lines } else { &self.cam.lines };
             let shown = match (self.cam.boxes.get(i), lines.get(i)) {
@@ -2128,7 +2128,7 @@ impl TranslatorView {
             .join("\n\n");
         let _ = list;
         for i in 0..12usize {
-            let row = self.view.widget(cx, &[live_id!(camera), live_id!(cam_list), LiveId::from_str(&format!("l{i}"))]);
+            let row = self.view.widget(cx, &[id!(camera), id!(cam_list), LiveId::from_str(&format!("l{i}"))]);
             match (self.cam.boxes.get(i), self.cam.lines.get(i)) {
                 (Some(b), Some(line)) if !line.is_empty() && b.w <= 0.0 => {
                     row.label(cx, ids!(trans)).set_text(cx, line);
@@ -2402,7 +2402,7 @@ impl TranslatorView {
         let mut star: Option<u64> = None;
         if let Some(mut list) = self.view.widget(cx, ids!(main.history_panel.rows)).borrow_mut::<PortalList>() {
             for (index, entry) in self.rows.iter().enumerate() {
-                let item = list.item(cx, index, live_id!(Row));
+                let item = list.item(cx, index, id!(Row));
                 if item.button(cx, ids!(open.hit)).clicked(actions) {
                     open = Some(entry.clone());
                     break;

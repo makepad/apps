@@ -594,7 +594,7 @@ impl ScriptHook for FabStrengthList {
         }
         if apply.is_reload() {
             for w in self.items.values_mut() {
-                if let Some(t) = self.templates.get(&live_id!(Row)) {
+                if let Some(t) = self.templates.get(&id!(Row)) {
                     let v: ScriptValue = t.as_object().into();
                     w.script_apply(vm, apply, scope, v);
                 }
@@ -609,7 +609,7 @@ impl FabStrengthList {
         if let Some(w) = self.items.get(&id) {
             return Some(w.clone());
         }
-        let value: ScriptValue = self.templates.get(&live_id!(Row))?.as_object().into();
+        let value: ScriptValue = self.templates.get(&id!(Row))?.as_object().into();
         let w = cx.with_vm(|vm| WidgetRef::script_from_value(vm, value));
         cx.widget_tree_insert_child(self.uid, id, w.clone());
         self.items.insert(id, w.clone());

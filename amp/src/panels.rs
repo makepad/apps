@@ -180,7 +180,7 @@ impl App {
         if band {
             self.set_visible(cx, ids!(eq_auto_cap), true);
             let on = self.model.eq.on;
-            self.set_label(cx, live_id!(eq_power), ids!(eq_power), if on { "ON" } else { "OFF" });
+            self.set_label(cx, id!(eq_power), ids!(eq_power), if on { "ON" } else { "OFF" });
         }
         let s = state(cx);
         if s.class != Some(class) {
@@ -302,9 +302,9 @@ impl App {
         self.set_visible(cx, ids!(info_kbps_well), !kbps.is_empty());
         self.set_visible(cx, ids!(info_khz_well), !khz.is_empty());
         self.set_visible(cx, ids!(info_ch_well), !ch.is_empty());
-        self.set_label(cx, live_id!(info_kbps), ids!(info_kbps), &kbps);
-        self.set_label(cx, live_id!(info_khz), ids!(info_khz), &khz);
-        self.set_label(cx, live_id!(info_ch), ids!(info_ch), &ch);
+        self.set_label(cx, id!(info_kbps), ids!(info_kbps), &kbps);
+        self.set_label(cx, id!(info_khz), ids!(info_khz), &khz);
+        self.set_label(cx, id!(info_ch), ids!(info_ch), &ch);
         // The list's name on its chooser, and its total time.
         let (title, _) = self.model.heading();
         let total_ms: u64 = self
@@ -318,7 +318,7 @@ impl App {
             .sum();
         let _ = title;
         let total = if total_ms > 0 { format!("{} · {}", crate::widgets::tracks_word(self.model.rows.len() as u64), crate::model::duration(total_ms)) } else { String::new() };
-        self.set_label(cx, live_id!(pl_total), ids!(pl_total), &total);
+        self.set_label(cx, id!(pl_total), ids!(pl_total), &total);
     }
 
     fn show_pl_lists(&mut self, cx: &mut Cx, on: bool) {

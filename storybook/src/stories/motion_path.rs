@@ -168,9 +168,9 @@ const TRAIL_TARGETS: Targets<'static> = Targets::Range {
 /// Seconds between the lead and the first trail dot, and between the dots.
 const TRAIL_EACH: f64 = 0.08;
 
-const PX: PropKey = prop(live_id!(px));
-const PY: PropKey = prop(live_id!(py));
-const PR: PropKey = prop(live_id!(pr));
+const PX: PropKey = prop(id!(px));
+const PY: PropKey = prop(id!(py));
+const PR: PropKey = prop(id!(pr));
 
 /// The design box every shape is drawn in; the canvas centres it.
 const BOX: [f64; 2] = [600.0, 200.0];

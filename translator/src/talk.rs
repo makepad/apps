@@ -1389,9 +1389,9 @@ impl TranslatorView {
             self.talk.pending.clear();
             self.refresh_talk(cx);
         }
-        for (lang, row) in [(Lang::En, live_id!(voice_en_row)), (Lang::Zh, live_id!(voice_zh_row))] {
-            for (button, delta) in [(live_id!(prev), -1isize), (live_id!(name), 0), (live_id!(next), 1)] {
-                if self.view.button(cx, &[live_id!(settings), row, button]).clicked(actions) {
+        for (lang, row) in [(Lang::En, id!(voice_en_row)), (Lang::Zh, id!(voice_zh_row))] {
+            for (button, delta) in [(id!(prev), -1isize), (id!(name), 0), (id!(next), 1)] {
+                if self.view.button(cx, &[id!(settings), row, button]).clicked(actions) {
                     self.ensure_voice(cx);
                     self.step_voice(cx, lang, delta);
                 }

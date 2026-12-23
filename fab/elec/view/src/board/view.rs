@@ -1877,7 +1877,7 @@ impl BoardPane {
         if let Some(lines) = self.st.place_preview.as_mut().and_then(|p| p.lines.as_mut()) {
             let stroke = &mut self.draw_stroke.draw_vars;
             let mut ink = [0.0; 4];
-            stroke.get_uniform(cx, live_id!(fresh_ink), &mut ink);
+            stroke.get_uniform(cx, id!(fresh_ink), &mut ink);
             let u = BoardUniforms { cam: base.cam, clip: base.clip, thin_alpha: 1.0, layer_ink: ink, ..BoardUniforms::default() };
             lines.draw(cx, stroke, &BoardTextures::default(), &u);
         }
@@ -3845,7 +3845,7 @@ impl BoardPane {
             if let Some(glows) = self.st.glows.as_mut() {
                 let u = BoardUniforms { live_on: 1.0, ..base };
                 glows.draw_with(cx, &mut self.draw_glow.draw_vars, &tex, &u, &[
-                    (live_id!(glow_drag_item), &[item]), (live_id!(glow_drag_at), &at),
+                    (id!(glow_drag_item), &[item]), (id!(glow_drag_at), &at),
                 ]);
                 lists += 1;
             }

@@ -325,7 +325,7 @@ impl Widget for FabMechMotors {
         let names = rows.iter().fold(0.0_f64, |w, (_, _, scale, _)| w.max(self.width_of(cx, &scale.label)));
         let room = cx.turtle().inner_width();
         let beside = room.is_nan() || names + MOTOR_NAME_GAP + MOTOR_TRACK_MIN <= room;
-        let (template, name_width) = if beside { (live_id!(Row), names) } else { (live_id!(Stacked), 0.0) };
+        let (template, name_width) = if beside { (id!(Row), names) } else { (id!(Stacked), 0.0) };
         self.shown = rows.iter().map(|(k, id, scale, _)| (*k, (*id, template), scale.clone())).collect();
         // another piece's motors go
         let shown: Vec<LiveId> = rows.iter().map(|r| r.1).collect();

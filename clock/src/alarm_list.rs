@@ -179,7 +179,7 @@ impl AlarmList {
 
     fn rounded(&mut self, cx: &mut Cx2d, r: Rect, radius: f32, color: Vec4f) {
         self.shape.color = color;
-        self.shape.draw_vars.set_dyn_instance(cx, live_id!(radius), &[radius]);
+        self.shape.draw_vars.set_dyn_instance(cx, id!(radius), &[radius]);
         self.shape.draw_abs(cx, r);
     }
 }

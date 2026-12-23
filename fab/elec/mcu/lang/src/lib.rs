@@ -531,8 +531,7 @@ fn eeprom_costs(lowered: &mut EventLowered, profile: &Profile) -> bool {
 /// All overrides are validated together before lowering or module compilation.
 pub fn compile_with(source: &str, profile: &Profile, pins: &[(&str, u32)], consts: &[(&str, f64)], assets: &[(&str, &[u8])]) -> Result<Compiled, CompileError> {
     let source_error = |e| CompileError::Source(vec![e]);
-    let toks = parse::lex(source).map_err(source_error)?;
-    let mut items = parse::Parser::new(&toks).items().map_err(source_error)?;
+    let mut items = parse::parse(source).map_err(source_error)?;
     override_consts(&mut items, consts)?;
     let mut others = Vec::new();
     let mut images = assets::decode(assets, &mut others).map_err(source_error)?;

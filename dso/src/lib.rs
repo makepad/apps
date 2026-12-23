@@ -722,7 +722,7 @@ impl AppMain for App {
                 _ => {}
             }
             if matches!(event,Event::Shutdown){
-                let s=inst(cx);s.fixture.stop();if let Some(c)=&s.capture{c.fixture_authority.shutdown();}
+                let s=inst(cx);s.fixture.stop();if let Some(c)=&s.capture{c.end();}
                 // On the scope the process goes on, with another run of the app: a thread that
                 // stays keeps this run's memory.
                 #[cfg(not(target_arch = "wasm32"))]

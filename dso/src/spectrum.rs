@@ -372,16 +372,19 @@ impl SpectrumWorker {
     fn latest(&self) -> Option<Arc<Spectrum>> {
         self.shared.0.lock().unwrap().completed.back().cloned()
     }
+
+    /// Its thread leaves after the analysis in hand.
+    pub fn stop(&self) {
+        let mut m = self.shared.0.lock().unwrap();
+        m.stopping = true;
+        m.pending = None;
+        self.shared.1.notify_one();
+    }
 }
 
 impl Drop for SpectrumWorker {
     fn drop(&mut self) {
-        {
-            let mut m = self.shared.0.lock().unwrap();
-            m.stopping = true;
-            m.pending = None;
-            self.shared.1.notify_one();
-        }
+        self.stop();
         if let Driver::Thread(thread) = &mut self.driver {
             if let Some(thread) = thread.take() { let _ = thread.join(); }
         }

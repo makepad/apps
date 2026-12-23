@@ -1268,14 +1268,18 @@ impl Capture {
             }
         }
     }
-}
 
-impl Drop for Capture {
-    fn drop(&mut self) {
+    /// The app shuts down: its threads leave, whoever still holds it.
+    pub fn end(&self) {
         self.fixture_authority.shutdown();
         self.shared.stopping.store(true, Ordering::Release);
         self.worker.unpark();
+        for worker in self.shared.spectra.iter().filter_map(OnceLock::get) { worker.stop(); }
     }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) { self.end(); }
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {

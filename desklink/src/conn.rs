@@ -522,7 +522,12 @@ impl Net {
             last_read = Instant::now();
             match read {
                 Ok(0) => break Err("the desktop closed the connection".into()),
-                Ok(n) => inbox.feed(&buf[..n]),
+                // Part of a message is a sign of life too: a large picture takes a slow link
+                // longer than the silence limit, and the pong waits behind it.
+                Ok(n) => {
+                    last_heard = last_read;
+                    inbox.feed(&buf[..n]);
+                }
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
                 Err(e) => break Err(format!("read: {e}")),
             }
@@ -542,7 +547,6 @@ impl Net {
                         break;
                     }
                 };
-                last_heard = Instant::now();
                 match msg {
                     ServerMsg::DesktopCaps { caps } => desktop_caps |= caps,
                     ServerMsg::Welcome { screens, screen, stream: size, input, input_note, server, .. } => {

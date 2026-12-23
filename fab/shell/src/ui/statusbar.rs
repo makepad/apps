@@ -143,19 +143,19 @@ impl FabStatusBar {
         }
         let is_warn = said.severity == NoticeSeverity::Warning && !said.message.is_empty();
         let is_err = said.severity == NoticeSeverity::Error && !said.message.is_empty();
-        self.view.draw_bg.set_dyn_instance(cx, live_id!(err), &[if is_err { 1.0 } else { 0.0 }]);
+        self.view.draw_bg.set_dyn_instance(cx, id!(err), &[if is_err { 1.0 } else { 0.0 }]);
         let badge = self.view.view(cx, ids!(message_tip.message_row.badge));
         badge.set_visible(cx, is_warn || is_err);
         if is_warn || is_err {
             if let Some(mut b) = badge.borrow_mut() {
-                b.draw_bg.set_dyn_instance(cx, live_id!(err), &[if is_err { 1.0 } else { 0.0 }]);
+                b.draw_bg.set_dyn_instance(cx, id!(err), &[if is_err { 1.0 } else { 0.0 }]);
             }
         }
         let message = self.view.label(cx, ids!(message_tip.message_row.message));
         message.set_text(cx, &said.message);
         if let Some(mut label) = message.borrow_mut() {
-            label.draw_text.set_dyn_instance(cx, live_id!(warn), &[if is_warn { 1.0 } else { 0.0 }]);
-            label.draw_text.set_dyn_instance(cx, live_id!(err), &[if is_err { 1.0 } else { 0.0 }]);
+            label.draw_text.set_dyn_instance(cx, id!(warn), &[if is_warn { 1.0 } else { 0.0 }]);
+            label.draw_text.set_dyn_instance(cx, id!(err), &[if is_err { 1.0 } else { 0.0 }]);
         }
         let tip = self.view.widget(cx, ids!(message_tip));
         let tip_text = if is_err || is_warn { said.message.as_str() } else { "" };
@@ -177,7 +177,7 @@ impl FabStatusBar {
             bar.set_visible(cx, progress.is_some());
             if let Some(f) = progress {
                 if let Some(mut bar) = bar.borrow_mut() {
-                    bar.draw_bg.set_dyn_instance(cx, live_id!(progress), &[*f]);
+                    bar.draw_bg.set_dyn_instance(cx, id!(progress), &[*f]);
                 }
             }
         }

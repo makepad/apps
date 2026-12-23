@@ -129,10 +129,10 @@ fn editor_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
     // The notes field is the `notes` focus scope; tying it to its area
     // every pass keeps the area current.
     let notes = root.widget(cx, ids!(notes)).area();
-    Hotkeys::set_scope_area_in(cx, live_id!(notes), notes);
+    Hotkeys::set_scope_area_in(cx, id!(notes), notes);
 
     if root.button(cx, ids!(bind_save)).clicked(actions) {
-        editor.start_capture(cx, live_id!(save));
+        editor.start_capture(cx, id!(save));
     }
     for (id, chord) in editor.changes(actions) {
         let label = label_of(cx, id);

@@ -955,22 +955,22 @@ impl Widget for HwEqGraph {
 
         // The grid and the sound, behind the bank.
         let dv = &mut self.draw_grid.draw_vars;
-        dv.set_uniform(cx, live_id!(ink_text), &text);
-        dv.set_uniform(cx, live_id!(ink_accent), &accent);
-        dv.set_uniform(cx, live_id!(db_step), &[6.0 / SPAN_DB]);
-        dv.set_uniform(cx, live_id!(bands), &[BANDS as f32]);
+        dv.set_uniform(cx, id!(ink_text), &text);
+        dv.set_uniform(cx, id!(ink_accent), &accent);
+        dv.set_uniform(cx, id!(db_step), &[6.0 / SPAN_DB]);
+        dv.set_uniform(cx, id!(bands), &[BANDS as f32]);
         self.draw_grid.draw_abs(cx, geo.plot);
         let dv = &mut self.draw_spectrum.draw_vars;
         theme.picture.set_uniforms(cx, dv);
-        dv.set_uniform(cx, live_id!(count), &[CURVE_POINTS as f32]);
-        dv.set_uniform(cx, live_id!(spec_count), &[SPEC_BANDS as f32]);
+        dv.set_uniform(cx, id!(count), &[CURVE_POINTS as f32]);
+        dv.set_uniform(cx, id!(spec_count), &[SPEC_BANDS as f32]);
         self.draw_spectrum.draw_abs(cx, geo.plot);
 
         // The faders: the preamp, then the bands.
         let dv = &mut self.draw_fader.draw_vars;
-        dv.set_uniform(cx, live_id!(ink_text), &text);
-        dv.set_uniform(cx, live_id!(ink_accent), &accent);
-        dv.set_uniform(cx, live_id!(scale), &[if compact { 0.7 } else { 1.0 }]);
+        dv.set_uniform(cx, id!(ink_text), &text);
+        dv.set_uniform(cx, id!(ink_accent), &accent);
+        dv.set_uniform(cx, id!(scale), &[if compact { 0.7 } else { 1.0 }]);
         let top = geo.y_of(geq::RANGE_DB) - geo.plot.pos.y;
         let bottom = geo.y_of(-geq::RANGE_DB) - geo.plot.pos.y;
         let dragging = self.drag.map(|d| d.fader);
@@ -999,9 +999,9 @@ impl Widget for HwEqGraph {
 
         // The curve over it all.
         let dv = &mut self.draw_curve.draw_vars;
-        dv.set_uniform(cx, live_id!(ink_accent), &accent);
-        dv.set_uniform(cx, live_id!(count), &[CURVE_POINTS as f32]);
-        dv.set_uniform(cx, live_id!(lit), &[if on { 1.0 } else { 0.0 }]);
+        dv.set_uniform(cx, id!(ink_accent), &accent);
+        dv.set_uniform(cx, id!(count), &[CURVE_POINTS as f32]);
+        dv.set_uniform(cx, id!(lit), &[if on { 1.0 } else { 0.0 }]);
         self.draw_curve.draw_abs(cx, geo.plot);
 
         // The names under the faders, the scale beside the bank.
@@ -1232,9 +1232,9 @@ impl App {
                 .map(|(at, name)| MenuRow::new(LiveId::from_str(&format!("eqp:{at}")), name).radio(*name == presets.current))
                 .collect();
             let anchor = self.ui.widget(cx, ids!(eq_presets_cap)).area().rect(cx);
-            self.ui.menu_layer(cx, ids!(menus)).open(cx, live_id!(eq_preset_menu), rows, anchor, MenuPlace::Below);
+            self.ui.menu_layer(cx, ids!(menus)).open(cx, id!(eq_preset_menu), rows, anchor, MenuPlace::Below);
         }
-        let menu_pick = menu_picked(actions, live_id!(eq_preset_menu))
+        let menu_pick = menu_picked(actions, id!(eq_preset_menu))
             .and_then(|id| (0..Self::eq_presets(cx).names().len()).find(|at| LiveId::from_str(&format!("eqp:{at}")) == id));
         if let Some(at) = self.ui.drop_down(cx, ids!(eq_presets)).selected(actions).or(menu_pick) {
             let presets = Self::eq_presets(cx);

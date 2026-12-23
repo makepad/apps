@@ -275,7 +275,7 @@ impl Default for MotionEdit {
             mode: ViewMode::Timeline,
             checker: None,
             serial: 0,
-            cut_source: SourcePane::new(DocKind::Cut, live_id!(cut_source_pane), "cut.splash"),
+            cut_source: SourcePane::new(DocKind::Cut, id!(cut_source_pane), "cut.splash"),
             active_file: "cut.splash".into(),
             file_sources: Default::default(),
             files_seen: None,
@@ -358,7 +358,7 @@ pub(super) fn restore_draft(page: &mut VideoCut, cx: &mut Cx, ui: &WidgetRef, dr
             page.motion.recovered.push(source);
             continue;
         }
-        let mut pane = SourcePane::new(DocKind::Cut, live_id!(cut_source_pane), &source.path);
+        let mut pane = SourcePane::new(DocKind::Cut, id!(cut_source_pane), &source.path);
         pane.tree = Some(draft.draft.clone());
         if let Ok(text) = draft.draft.text(&source.path) { pane.sync_detached(text, "Recovered draft"); }
         pane.restore_draft(source.text, source.base);
@@ -407,7 +407,7 @@ pub(super) fn open_file(page: &mut VideoCut, cx: &mut Cx, ui: &WidgetRef, path: 
     if file.kind == makepad_asset_data::AssetKind::Motion && !makepad_motion::modules::is_module(file.text()?) { return desk::open_tree_file(page, path, None); }
     if page.motion.active_file != path {
         let kind = if file.kind == makepad_asset_data::AssetKind::Deck { DocKind::Deck } else { DocKind::Cut };
-        let pane = page.motion.file_sources.remove(path).unwrap_or_else(|| SourcePane::new(kind, live_id!(cut_source_pane), path));
+        let pane = page.motion.file_sources.remove(path).unwrap_or_else(|| SourcePane::new(kind, id!(cut_source_pane), path));
         let mut old = std::mem::replace(&mut page.motion.cut_source, pane);
         old.suspend();
         page.motion.file_sources.insert(std::mem::replace(&mut page.motion.active_file, path.into()), old);

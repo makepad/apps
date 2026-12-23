@@ -108,7 +108,7 @@ pub fn draw_bar(cx: &mut Cx2d, scope: &mut Scope, pane: WidgetUid, bar: &WidgetR
     if !bar.visible() {
         return 0.0;
     }
-    cx.widget_tree_insert_child(pane, live_id!(status), bar.clone());
+    cx.widget_tree_insert_child(pane, id!(status), bar.clone());
     let mut walk = bar.walk(cx);
     let height = match walk.height { Size::Fixed(height) => height, _ => 0.0 };
     walk = walk.with_abs_pos(rect.pos + dvec2(0.0, rect.size.y - height));
@@ -138,7 +138,7 @@ pub fn draw_strip(cx: &mut Cx2d, scope: &mut Scope, pane: WidgetUid, tools: &Wid
     if !tools.visible() {
         return Rect::default();
     }
-    cx.widget_tree_insert_child(pane, live_id!(tools), tools.clone());
+    cx.widget_tree_insert_child(pane, id!(tools), tools.clone());
     let mut walk = tools.walk(cx).with_abs_pos(rect.pos + dvec2(STRIP_INSET, STRIP_TOP));
     if walk.height.is_fill() {
         walk.height = Size::Fixed((rect.size.y - STRIP_TOP - STRIP_INSET).max(0.0));

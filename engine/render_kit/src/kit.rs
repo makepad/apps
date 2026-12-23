@@ -377,8 +377,8 @@ impl RenderKit {
         self.run(cx, size, "kit_copy", |cx, draws, rect| {
             let d = &mut draws.copy;
             reset(d);
-            d.set_f32(cx, live_id!(opacity), 1.0);
-            d.set_vec4(cx, live_id!(src_rect), vec4(0.0, 0.0, 1.0, 1.0));
+            d.set_f32(cx, id!(opacity), 1.0);
+            d.set_vec4(cx, id!(src_rect), vec4(0.0, 0.0, 1.0, 1.0));
             Self::quad(cx, d, &[input], rect);
         })
     }
@@ -389,8 +389,8 @@ impl RenderKit {
         self.run(cx, size, "kit_composite", |cx, draws, rect| {
             let d = &mut draws.composite;
             reset(d);
-            d.set_f32(cx, live_id!(opacity), opacity as f32);
-            d.set_f32(cx, live_id!(clip), if clip { 1.0 } else { 0.0 });
+            d.set_f32(cx, id!(opacity), opacity as f32);
+            d.set_f32(cx, id!(clip), if clip { 1.0 } else { 0.0 });
             d.blend = mode;
             Self::quad(cx, d, &[below, layer], rect);
         })
@@ -521,9 +521,9 @@ impl RenderKit {
                     for (i, (_, weight)) in group.iter().enumerate() {
                         w[i] = if mode == 0.0 { (weight / total.max(1e-12)) as f32 } else { *weight as f32 };
                     }
-                    d.set_vec4(cx, live_id!(weights_lo), vec4(w[0], w[1], w[2], w[3]));
-                    d.set_vec4(cx, live_id!(weights_hi), vec4(w[4], w[5], w[6], w[7]));
-                    d.set_f32(cx, live_id!(mode), mode);
+                    d.set_vec4(cx, id!(weights_lo), vec4(w[0], w[1], w[2], w[3]));
+                    d.set_vec4(cx, id!(weights_hi), vec4(w[4], w[5], w[6], w[7]));
+                    d.set_f32(cx, id!(mode), mode);
                     for i in 0..8 {
                         d.draw_vars.set_texture(i, &group.get(i).unwrap_or(&group[0]).0);
                     }
@@ -549,11 +549,11 @@ impl RenderKit {
         self.run(cx, size, "kit_velocity", |cx, draws, r| {
             let d = &mut draws.velocity;
             reset(d);
-            d.set_vec4(cx, live_id!(map_open), vec4(m0[0] as f32, m0[1] as f32, m0[2] as f32, m0[3] as f32));
-            d.set_vec2(cx, live_id!(map_open_t), [m0[4] as f32, m0[5] as f32]);
-            d.set_f32(cx, live_id!(taps), taps);
-            d.set_vec4(cx, live_id!(map_close), vec4(m1[0] as f32, m1[1] as f32, m1[2] as f32, m1[3] as f32));
-            d.set_vec2(cx, live_id!(map_close_t), [m1[4] as f32, m1[5] as f32]);
+            d.set_vec4(cx, id!(map_open), vec4(m0[0] as f32, m0[1] as f32, m0[2] as f32, m0[3] as f32));
+            d.set_vec2(cx, id!(map_open_t), [m0[4] as f32, m0[5] as f32]);
+            d.set_f32(cx, id!(taps), taps);
+            d.set_vec4(cx, id!(map_close), vec4(m1[0] as f32, m1[1] as f32, m1[2] as f32, m1[3] as f32));
+            d.set_vec2(cx, id!(map_close_t), [m1[4] as f32, m1[5] as f32]);
             Self::quad(cx, d, &[frame], r);
         })
     }
@@ -616,9 +616,9 @@ impl RenderKit {
             current = self.run(cx, size, "kit_gauss", |cx, draws, rect| {
                 let d = &mut draws.gauss;
                 reset(d);
-                d.set_vec2(cx, live_id!(axis), [dir.0, dir.1]);
-                d.set_f32(cx, live_id!(sigma), s as f32);
-                d.set_f32(cx, live_id!(edge), edge);
+                d.set_vec2(cx, id!(axis), [dir.0, dir.1]);
+                d.set_f32(cx, id!(sigma), s as f32);
+                d.set_f32(cx, id!(edge), edge);
                 Self::quad(cx, d, &[&src], rect);
             });
         }
@@ -644,7 +644,7 @@ impl RenderKit {
         self.run(cx, size, "kit_mix", |cx, draws, rect| {
             let d = &mut draws.mix;
             reset(d);
-            d.set_f32(cx, live_id!(amount), amount as f32);
+            d.set_f32(cx, id!(amount), amount as f32);
             Self::quad(cx, d, &[input, &result], rect);
         })
     }
@@ -750,12 +750,12 @@ impl RenderKit {
                         let part = amount * per.powi(j) / total;
                         let src = current.clone();
                         current = self.one(cx, size, "kit_line_blur", |d| &mut d.line_blur, &[&src], |cx, d| {
-                            d.set_f32(cx, live_id!(mode), mode);
-                            d.set_f32(cx, live_id!(taps), per as f32);
-                            d.set_f32(cx, live_id!(amount), part as f32);
-                            d.set_f32(cx, live_id!(edge), 0.0);
-                            d.set_vec2(cx, live_id!(center), [center[0] as f32, center[1] as f32]);
-                            d.set_vec2(cx, live_id!(axis), [dir[0] as f32, dir[1] as f32]);
+                            d.set_f32(cx, id!(mode), mode);
+                            d.set_f32(cx, id!(taps), per as f32);
+                            d.set_f32(cx, id!(amount), part as f32);
+                            d.set_f32(cx, id!(edge), 0.0);
+                            d.set_vec2(cx, id!(center), [center[0] as f32, center[1] as f32]);
+                            d.set_vec2(cx, id!(axis), [dir[0] as f32, dir[1] as f32]);
                         });
                     }
                     current
@@ -765,22 +765,22 @@ impl RenderKit {
                 let (tint, intensity) = if e.kind == Glow { (e.color("color"), e.num("intensity")) } else { (e.color("color"), e.num("amount")) };
                 let knee = if e.kind == Glow { e.num("knee") } else { 0.15 };
                 let bright = self.one(cx, size, "kit_threshold", |d| &mut d.threshold, &[input], |cx, d| {
-                    d.set_f32(cx, live_id!(threshold), e.f("threshold"));
-                    d.set_f32(cx, live_id!(knee), knee as f32);
-                    d.set_vec4(cx, live_id!(tint), v4(tint));
+                    d.set_f32(cx, id!(threshold), e.f("threshold"));
+                    d.set_f32(cx, id!(knee), knee as f32);
+                    d.set_vec4(cx, id!(tint), v4(tint));
                 });
                 let glow = self.soft(cx, &bright, size, e.num("radius"), 0.0, preview_levels);
                 let t = self.transparent.clone();
                 self.one(cx, size, "kit_add_light", |d| &mut d.add_light, &[input, &glow, &t, &t, &t], |cx, d| {
-                    d.set_vec4(cx, live_id!(weights), vec4(intensity as f32, 0.0, 0.0, 0.0));
-                    d.set_f32(cx, live_id!(screen), 0.0);
+                    d.set_vec4(cx, id!(weights), vec4(intensity as f32, 0.0, 0.0, 0.0));
+                    d.set_f32(cx, id!(screen), 0.0);
                 })
             }
             Bloom => {
                 let bright = self.one(cx, size, "kit_threshold", |d| &mut d.threshold, &[input], |cx, d| {
-                    d.set_f32(cx, live_id!(threshold), e.f("threshold"));
-                    d.set_f32(cx, live_id!(knee), e.f("knee"));
-                    d.set_vec4(cx, live_id!(tint), v4(e.color("tint")));
+                    d.set_f32(cx, id!(threshold), e.f("threshold"));
+                    d.set_f32(cx, id!(knee), e.f("knee"));
+                    d.set_vec4(cx, id!(tint), v4(e.color("tint")));
                 });
                 // Four scales, each blurred from the one before at its own
                 // resolution (gaussians compose: sigma² adds).
@@ -797,8 +797,8 @@ impl RenderKit {
                 }
                 let k = e.num("intensity") as f32;
                 self.one(cx, size, "kit_add_light", |d| &mut d.add_light, &[input, &levels[0], &levels[1], &levels[2], &levels[3]], |cx, d| {
-                    d.set_vec4(cx, live_id!(weights), vec4(0.35 * k, 0.3 * k, 0.2 * k, 0.15 * k));
-                    d.set_f32(cx, live_id!(screen), 0.0);
+                    d.set_vec4(cx, id!(weights), vec4(0.35 * k, 0.3 * k, 0.2 * k, 0.15 * k));
+                    d.set_f32(cx, id!(screen), 0.0);
                 })
             }
             DropShadow | InnerShadow => {
@@ -806,14 +806,14 @@ impl RenderKit {
                 let offset = shadow_offset(e.num("angle"), e.num("distance"));
                 let spread = if inner { e.num("choke") } else { e.num("spread") };
                 let shape = self.one(cx, size, "kit_shadow", |d| &mut d.shadow_mask, &[input], |cx, d| {
-                    d.set_vec2(cx, live_id!(offset), [offset[0] as f32, offset[1] as f32]);
-                    d.set_f32(cx, live_id!(spread), spread as f32);
-                    d.set_f32(cx, live_id!(invert), if inner { 1.0 } else { 0.0 });
-                    d.set_vec4(cx, live_id!(tint), premul(e.color("color"), e.num("opacity")));
+                    d.set_vec2(cx, id!(offset), [offset[0] as f32, offset[1] as f32]);
+                    d.set_f32(cx, id!(spread), spread as f32);
+                    d.set_f32(cx, id!(invert), if inner { 1.0 } else { 0.0 });
+                    d.set_vec4(cx, id!(tint), premul(e.color("color"), e.num("opacity")));
                 });
                 let soft = self.soft(cx, &shape, size, e.num("radius"), if inner { 1.0 } else { 0.0 }, preview_levels);
                 let mode = if inner { 2.0 } else if e.flag("shadow_only") { 1.0 } else { 0.0 };
-                self.one(cx, size, "kit_shadow_comp", |d| &mut d.shadow_comp, &[input, &soft], |cx, d| d.set_f32(cx, live_id!(mode), mode))
+                self.one(cx, size, "kit_shadow_comp", |d| &mut d.shadow_comp, &[input, &soft], |cx, d| d.set_f32(cx, id!(mode), mode))
             }
             Stroke => {
                 let width = e.num("width");
@@ -825,9 +825,9 @@ impl RenderKit {
                     let inside = self.flood(cx, input, size, 0.0, reach);
                     let outside = if position > 0.5 { self.flood(cx, input, size, 1.0, reach) } else { inside.clone() };
                     self.one(cx, size, "kit_stroke", |d| &mut d.stroke_comp, &[input, &inside, &outside], |cx, d| {
-                        d.set_f32(cx, live_id!(width), width as f32);
-                        d.set_f32(cx, live_id!(position), position);
-                        d.set_vec4(cx, live_id!(tint), premul(e.color("color"), e.num("opacity")));
+                        d.set_f32(cx, id!(width), width as f32);
+                        d.set_f32(cx, id!(position), position);
+                        d.set_vec4(cx, id!(tint), premul(e.color("color"), e.num("opacity")));
                     })
                 }
             }
@@ -837,44 +837,44 @@ impl RenderKit {
                 let (az, el) = (e.num("angle").to_radians(), e.num("altitude").to_radians());
                 let light = [az.cos() * el.cos(), -az.sin() * el.cos(), el.sin()];
                 self.one(cx, size, "kit_bevel", |d| &mut d.bevel, &[input, &height], |cx, d| {
-                    d.set_f32(cx, live_id!(depth), e.f("depth"));
-                    d.set_vec3(cx, live_id!(light_dir), [light[0] as f32, light[1] as f32, light[2] as f32]);
-                    d.set_vec4(cx, live_id!(highlight), premul(e.color("highlight"), e.num("highlight_opacity")));
-                    d.set_vec4(cx, live_id!(shadow), premul(e.color("shadow"), e.num("shadow_opacity")));
-                    d.set_f32(cx, live_id!(extent), size_px as f32);
+                    d.set_f32(cx, id!(depth), e.f("depth"));
+                    d.set_vec3(cx, id!(light_dir), [light[0] as f32, light[1] as f32, light[2] as f32]);
+                    d.set_vec4(cx, id!(highlight), premul(e.color("highlight"), e.num("highlight_opacity")));
+                    d.set_vec4(cx, id!(shadow), premul(e.color("shadow"), e.num("shadow_opacity")));
+                    d.set_f32(cx, id!(extent), size_px as f32);
                 })
             }
             Fill => {
-                let solid = self.one(cx, size, "kit_solid", |d| &mut d.solid, &[], |cx, d| d.set_vec4(cx, live_id!(fill), premul(e.color("color"), 1.0)));
+                let solid = self.one(cx, size, "kit_solid", |d| &mut d.solid, &[], |cx, d| d.set_vec4(cx, id!(fill), premul(e.color("color"), 1.0)));
                 self.composite(cx, input, &solid, KitBlend::from_name(e.choice("blend")), e.num("opacity"), e.flag("clip"), size)
             }
             Gradient => {
                 let ramp = self.ramp(cx, e.stops("stops"));
                 let (s, en) = (e.vec2("start"), e.vec2("end"));
                 let layer = self.one(cx, size, "kit_gradient", |d| &mut d.gradient, &[input, &ramp], |cx, d| {
-                    d.set_f32(cx, live_id!(kind), e.choice_index("kind") as f32);
-                    d.set_f32(cx, live_id!(wrap), e.choice_index("repeat") as f32);
-                    d.set_f32(cx, live_id!(dither), 1.0);
-                    d.set_vec2(cx, live_id!(start_px), [(s[0] * w) as f32, (s[1] * h) as f32]);
-                    d.set_vec2(cx, live_id!(end_px), [(en[0] * w) as f32, (en[1] * h) as f32]);
+                    d.set_f32(cx, id!(kind), e.choice_index("kind") as f32);
+                    d.set_f32(cx, id!(wrap), e.choice_index("repeat") as f32);
+                    d.set_f32(cx, id!(dither), 1.0);
+                    d.set_vec2(cx, id!(start_px), [(s[0] * w) as f32, (s[1] * h) as f32]);
+                    d.set_vec2(cx, id!(end_px), [(en[0] * w) as f32, (en[1] * h) as f32]);
                 });
                 self.composite(cx, input, &layer, KitBlend::from_name(e.choice("blend")), e.num("opacity"), e.flag("clip"), size)
             }
             Noise => {
                 let offset = e.vec2("offset");
                 let layer = self.one(cx, size, "kit_noise", |d| &mut d.noise_gen, &[], |cx, d| {
-                    d.set_f32(cx, live_id!(kind), e.choice_index("kind") as f32);
-                    d.set_f32(cx, live_id!(scale), e.f("scale"));
-                    d.set_f32(cx, live_id!(evolve), (ctx.t * e.num("evolution")) as f32);
-                    d.set_f32(cx, live_id!(seed), e.f("seed"));
-                    d.set_f32(cx, live_id!(octaves), e.f("octaves"));
-                    d.set_f32(cx, live_id!(lacunarity), e.f("lacunarity"));
-                    d.set_f32(cx, live_id!(gain), e.f("gain"));
-                    d.set_f32(cx, live_id!(contrast), e.f("contrast"));
-                    d.set_f32(cx, live_id!(brightness), e.f("brightness"));
-                    d.set_vec2(cx, live_id!(offset), [offset[0] as f32, offset[1] as f32]);
-                    d.set_vec4(cx, live_id!(color_a), v4(e.color("color_a")));
-                    d.set_vec4(cx, live_id!(color_b), v4(e.color("color_b")));
+                    d.set_f32(cx, id!(kind), e.choice_index("kind") as f32);
+                    d.set_f32(cx, id!(scale), e.f("scale"));
+                    d.set_f32(cx, id!(evolve), (ctx.t * e.num("evolution")) as f32);
+                    d.set_f32(cx, id!(seed), e.f("seed"));
+                    d.set_f32(cx, id!(octaves), e.f("octaves"));
+                    d.set_f32(cx, id!(lacunarity), e.f("lacunarity"));
+                    d.set_f32(cx, id!(gain), e.f("gain"));
+                    d.set_f32(cx, id!(contrast), e.f("contrast"));
+                    d.set_f32(cx, id!(brightness), e.f("brightness"));
+                    d.set_vec2(cx, id!(offset), [offset[0] as f32, offset[1] as f32]);
+                    d.set_vec4(cx, id!(color_a), v4(e.color("color_a")));
+                    d.set_vec4(cx, id!(color_b), v4(e.color("color_b")));
                 });
                 self.composite(cx, input, &layer, KitBlend::from_name(e.choice("blend")), e.num("opacity"), e.flag("clip"), size)
             }
@@ -884,10 +884,10 @@ impl RenderKit {
                 let map = self.layer_ref(ctx, e.choice("map"), "displace").unwrap_or_else(|| input.clone());
                 let amount = e.vec2("amount");
                 self.one(cx, size, "kit_displace", |d| &mut d.displace, &[input, &map], |cx, d| {
-                    d.set_vec2(cx, live_id!(amount), [amount[0] as f32, amount[1] as f32]);
-                    d.set_f32(cx, live_id!(channel_x), e.choice_index("channel_x") as f32);
-                    d.set_f32(cx, live_id!(channel_y), e.choice_index("channel_y") as f32);
-                    d.set_f32(cx, live_id!(edge), e.choice_index("edge") as f32);
+                    d.set_vec2(cx, id!(amount), [amount[0] as f32, amount[1] as f32]);
+                    d.set_f32(cx, id!(channel_x), e.choice_index("channel_x") as f32);
+                    d.set_f32(cx, id!(channel_y), e.choice_index("channel_y") as f32);
+                    d.set_f32(cx, id!(edge), e.choice_index("edge") as f32);
                 })
             }
             Slices => {
@@ -900,34 +900,34 @@ impl RenderKit {
                     d => d as f64,
                 };
                 self.one(cx, size, "kit_slices", |d| &mut d.slices, &[input], |cx, d| {
-                    d.set_f32(cx, live_id!(phase), (ph - wave) as f32);
-                    d.set_f32(cx, live_id!(axis), dir as f32);
-                    d.set_f32(cx, live_id!(wave), wave as f32);
-                    d.set_f32(cx, live_id!(count), e.num("count").round() as f32);
-                    d.set_f32(cx, live_id!(amp), e.f("amp"));
-                    d.set_f32(cx, live_id!(spread), e.f("spread"));
-                    d.set_f32(cx, live_id!(strip_len), e.f("length"));
-                    d.set_f32(cx, live_id!(seed), e.f("seed"));
-                    d.set_f32(cx, live_id!(edge), e.choice_index("edge") as f32);
+                    d.set_f32(cx, id!(phase), (ph - wave) as f32);
+                    d.set_f32(cx, id!(axis), dir as f32);
+                    d.set_f32(cx, id!(wave), wave as f32);
+                    d.set_f32(cx, id!(count), e.num("count").round() as f32);
+                    d.set_f32(cx, id!(amp), e.f("amp"));
+                    d.set_f32(cx, id!(spread), e.f("spread"));
+                    d.set_f32(cx, id!(strip_len), e.f("length"));
+                    d.set_f32(cx, id!(seed), e.f("seed"));
+                    d.set_f32(cx, id!(edge), e.choice_index("edge") as f32);
                 })
             }
             Turbulence => self.one(cx, size, "kit_turbulence", |d| &mut d.turbulence, &[input], |cx, d| {
-                d.set_f32(cx, live_id!(amount), e.f("amount"));
-                d.set_f32(cx, live_id!(cell), e.f("size"));
-                d.set_f32(cx, live_id!(octaves), e.f("octaves"));
-                d.set_f32(cx, live_id!(clock), (ctx.t * e.num("evolution")) as f32);
-                d.set_f32(cx, live_id!(seed), e.f("seed"));
-                d.set_f32(cx, live_id!(edge), e.choice_index("edge") as f32);
+                d.set_f32(cx, id!(amount), e.f("amount"));
+                d.set_f32(cx, id!(cell), e.f("size"));
+                d.set_f32(cx, id!(octaves), e.f("octaves"));
+                d.set_f32(cx, id!(clock), (ctx.t * e.num("evolution")) as f32);
+                d.set_f32(cx, id!(seed), e.f("seed"));
+                d.set_f32(cx, id!(edge), e.choice_index("edge") as f32);
             }),
             Ripple => {
                 let c = e.vec2("center");
                 self.one(cx, size, "kit_ripple", |d| &mut d.ripple, &[input], |cx, d| {
-                    d.set_vec2(cx, live_id!(center), [(c[0] * w) as f32, (c[1] * h) as f32]);
-                    d.set_f32(cx, live_id!(wavelength), e.f("wavelength"));
-                    d.set_f32(cx, live_id!(amplitude), e.f("amplitude"));
-                    d.set_f32(cx, live_id!(phase), (e.num("speed") * ctx.t) as f32);
-                    d.set_f32(cx, live_id!(decay), e.f("decay"));
-                    d.set_f32(cx, live_id!(edge), e.choice_index("edge") as f32);
+                    d.set_vec2(cx, id!(center), [(c[0] * w) as f32, (c[1] * h) as f32]);
+                    d.set_f32(cx, id!(wavelength), e.f("wavelength"));
+                    d.set_f32(cx, id!(amplitude), e.f("amplitude"));
+                    d.set_f32(cx, id!(phase), (e.num("speed") * ctx.t) as f32);
+                    d.set_f32(cx, id!(decay), e.f("decay"));
+                    d.set_f32(cx, id!(edge), e.choice_index("edge") as f32);
                 })
             }
             Blend => match self.layer_ref(ctx, e.choice("layer"), "blend") {
@@ -945,23 +945,23 @@ impl RenderKit {
             Mask => {
                 let (c, s) = (e.vec2("center"), e.vec2("size"));
                 self.one(cx, size, "kit_mask", |d| &mut d.shape_mask, &[input], |cx, d| {
-                    d.set_f32(cx, live_id!(shape), e.choice_index("shape") as f32);
-                    d.set_vec2(cx, live_id!(center), [(c[0] * w) as f32, (c[1] * h) as f32]);
-                    d.set_f32(cx, live_id!(rotation), e.num("rotation").to_radians() as f32);
-                    d.set_vec2(cx, live_id!(half_size), [(s[0] * w * 0.5) as f32, (s[1] * h * 0.5) as f32]);
-                    d.set_f32(cx, live_id!(radius), e.f("radius"));
-                    d.set_f32(cx, live_id!(feather), e.f("feather"));
-                    d.set_f32(cx, live_id!(expand), e.f("expand"));
-                    d.set_f32(cx, live_id!(invert), if e.flag("invert") { 1.0 } else { 0.0 });
-                    d.set_f32(cx, live_id!(opacity), e.f("opacity"));
+                    d.set_f32(cx, id!(shape), e.choice_index("shape") as f32);
+                    d.set_vec2(cx, id!(center), [(c[0] * w) as f32, (c[1] * h) as f32]);
+                    d.set_f32(cx, id!(rotation), e.num("rotation").to_radians() as f32);
+                    d.set_vec2(cx, id!(half_size), [(s[0] * w * 0.5) as f32, (s[1] * h * 0.5) as f32]);
+                    d.set_f32(cx, id!(radius), e.f("radius"));
+                    d.set_f32(cx, id!(feather), e.f("feather"));
+                    d.set_f32(cx, id!(expand), e.f("expand"));
+                    d.set_f32(cx, id!(invert), if e.flag("invert") { 1.0 } else { 0.0 });
+                    d.set_f32(cx, id!(opacity), e.f("opacity"));
                 })
             }
             Matte => match self.layer_ref(ctx, e.choice("layer"), "matte") {
                 Some(matte) => {
                     let matte = self.soft(cx, &matte, size, e.num("feather"), 1.0, preview_levels);
                     self.one(cx, size, "kit_matte", |d| &mut d.matte, &[input, &matte], |cx, d| {
-                        d.set_f32(cx, live_id!(mode), e.choice_index("mode") as f32);
-                        d.set_f32(cx, live_id!(invert), if e.flag("invert") { 1.0 } else { 0.0 });
+                        d.set_f32(cx, id!(mode), e.choice_index("mode") as f32);
+                        d.set_f32(cx, id!(invert), if e.flag("invert") { 1.0 } else { 0.0 });
                     })
                 }
                 None => input.clone(),
@@ -984,7 +984,7 @@ impl RenderKit {
 
     /// Jump flooding: each pixel learns its nearest seed within `reach`.
     fn flood(&mut self, cx: &mut Cx2d, input: &Texture, size: (u32, u32), outside: f32, reach: f64) -> Texture {
-        let mut field = self.one(cx, size, "kit_jfa_seed", |d| &mut d.jfa_seed, &[input], |cx, d| d.set_f32(cx, live_id!(outside), outside));
+        let mut field = self.one(cx, size, "kit_jfa_seed", |d| &mut d.jfa_seed, &[input], |cx, d| d.set_f32(cx, id!(outside), outside));
         let mut step = (reach.max(1.0)).log2().ceil().exp2();
         // Jump flooding plus one extra unit step (JFA+1) for exactness.
         let mut steps = Vec::new();
@@ -995,7 +995,7 @@ impl RenderKit {
         steps.push(1.0);
         for s in steps {
             let src = field.clone();
-            field = self.one(cx, size, "kit_jfa_step", |d| &mut d.jfa_step, &[&src], |cx, d| d.set_f32(cx, live_id!(jump), s as f32));
+            field = self.one(cx, size, "kit_jfa_step", |d| &mut d.jfa_step, &[&src], |cx, d| d.set_f32(cx, id!(jump), s as f32));
         }
         field
     }
@@ -1020,16 +1020,16 @@ impl RenderKit {
         let stroke = self.run(cx, size, "kit_stroke_path", |cx, draws, _| {
             let d = &mut draws.segment;
             reset(d);
-            d.set_vec4(cx, live_id!(fill), color);
+            d.set_vec4(cx, id!(fill), color);
             for s in &segments {
                 let r = s.ra.max(s.rb) + 1.0;
                 let (x0, y0) = (s.a[0].min(s.b[0]) - r, s.a[1].min(s.b[1]) - r);
                 let (x1, y1) = (s.a[0].max(s.b[0]) + r, s.a[1].max(s.b[1]) + r);
-                d.set_vec2(cx, live_id!(seg_a), [s.a[0] as f32, s.a[1] as f32]);
-                d.set_vec2(cx, live_id!(seg_b), [s.b[0] as f32, s.b[1] as f32]);
-                d.set_f32(cx, live_id!(radius_a), s.ra as f32);
-                d.set_f32(cx, live_id!(radius_b), s.rb as f32);
-                d.set_f32(cx, live_id!(butt), if butt { 1.0 } else { 0.0 });
+                d.set_vec2(cx, id!(seg_a), [s.a[0] as f32, s.a[1] as f32]);
+                d.set_vec2(cx, id!(seg_b), [s.b[0] as f32, s.b[1] as f32]);
+                d.set_f32(cx, id!(radius_a), s.ra as f32);
+                d.set_f32(cx, id!(radius_b), s.rb as f32);
+                d.set_f32(cx, id!(butt), if butt { 1.0 } else { 0.0 });
                 d.draw_abs(cx, Rect { pos: dvec2(x0, y0), size: dvec2(x1 - x0, y1 - y0) });
             }
         });
@@ -1055,20 +1055,20 @@ impl RenderKit {
             let d = &mut draws.particle;
             reset(d);
             d.draw_vars.set_texture(0, &emitter);
-            d.set_vec2(cx, live_id!(frame), [size.0 as f32, size.1 as f32]);
+            d.set_vec2(cx, id!(frame), [size.0 as f32, size.1 as f32]);
             for p in &list {
                 // Sparks stretch along their velocity: a bigger quad.
                 let speed = (p.velocity[0].powi(2) + p.velocity[1].powi(2)).sqrt();
                 let half = if shape == 2.0 { (p.size * 0.5).max(speed * 0.03) + 1.0 } else { p.size * 0.5 + 1.0 };
-                d.set_vec2(cx, live_id!(center), [p.pos[0] as f32, p.pos[1] as f32]);
-                d.set_f32(cx, live_id!(diameter), p.size as f32);
-                d.set_f32(cx, live_id!(rotation), p.rotation as f32);
-                d.set_vec4(cx, live_id!(tint), v4(p.color));
-                d.set_vec2(cx, live_id!(velocity), [p.velocity[0] as f32, p.velocity[1] as f32]);
-                d.set_f32(cx, live_id!(shape), shape);
-                d.set_f32(cx, live_id!(additive), if additive { 1.0 } else { 0.0 });
-                d.set_vec2(cx, live_id!(birth), [p.birth[0] as f32, p.birth[1] as f32]);
-                d.set_f32(cx, live_id!(check), if check { 1.0 } else { 0.0 });
+                d.set_vec2(cx, id!(center), [p.pos[0] as f32, p.pos[1] as f32]);
+                d.set_f32(cx, id!(diameter), p.size as f32);
+                d.set_f32(cx, id!(rotation), p.rotation as f32);
+                d.set_vec4(cx, id!(tint), v4(p.color));
+                d.set_vec2(cx, id!(velocity), [p.velocity[0] as f32, p.velocity[1] as f32]);
+                d.set_f32(cx, id!(shape), shape);
+                d.set_f32(cx, id!(additive), if additive { 1.0 } else { 0.0 });
+                d.set_vec2(cx, id!(birth), [p.birth[0] as f32, p.birth[1] as f32]);
+                d.set_f32(cx, id!(check), if check { 1.0 } else { 0.0 });
                 d.draw_abs(cx, Rect { pos: dvec2(p.pos[0] - half, p.pos[1] - half), size: dvec2(half * 2.0, half * 2.0) });
             }
         });
@@ -1079,14 +1079,14 @@ impl RenderKit {
             if e.choice("layer") == "under" {
                 // Light under the layer: the layer over the lit backdrop.
                 let lit = self.one(cx, size, "kit_add_light", |d| &mut d.add_light, &[&t, &layer, &t, &t, &t], |cx, d| {
-                    d.set_vec4(cx, live_id!(weights), vec4(1.0, 0.0, 0.0, 0.0));
-                    d.set_f32(cx, live_id!(screen), 0.0);
+                    d.set_vec4(cx, id!(weights), vec4(1.0, 0.0, 0.0, 0.0));
+                    d.set_f32(cx, id!(screen), 0.0);
                 });
                 return self.composite(cx, &lit, input, KitBlend::Normal, 1.0, false, size);
             }
             self.one(cx, size, "kit_add_light", |d| &mut d.add_light, &[&base, &layer, &t, &t, &t], |cx, d| {
-                d.set_vec4(cx, live_id!(weights), vec4(1.0, 0.0, 0.0, 0.0));
-                d.set_f32(cx, live_id!(screen), screen);
+                d.set_vec4(cx, id!(weights), vec4(1.0, 0.0, 0.0, 0.0));
+                d.set_f32(cx, id!(screen), screen);
             })
         } else {
             match e.choice("layer") {
@@ -1113,9 +1113,9 @@ impl RenderKit {
         let m = projection.inverse;
         let row = |r: [f64; 3]| [r[0] as f32, r[1] as f32, r[2] as f32];
         let flat = self.one(cx, size, "kit_plane", |d| &mut d.plane, &[input], |cx, d| {
-            d.set_vec3(cx, live_id!(row_a), row(m[0]));
-            d.set_vec3(cx, live_id!(row_b), row(m[1]));
-            d.set_vec3(cx, live_id!(row_c), row(m[2]));
+            d.set_vec3(cx, id!(row_a), row(m[0]));
+            d.set_vec3(cx, id!(row_b), row(m[1]));
+            d.set_vec3(cx, id!(row_c), row(m[2]));
         });
         let max_sigma = projection.coc[1] * 0.5;
         if !e.flag("dof") || camera.aperture <= 0.0 || max_sigma < 0.3 {
@@ -1127,12 +1127,12 @@ impl RenderKit {
         let l3 = self.blur_low(cx, &l2, (sigmas[2].powi(2) - sigmas[1].powi(2)).sqrt(), 0, 0.0, 0, false);
         let (l1, l2, l3) = (l1.texture, l2.texture, l3.texture);
         self.one(cx, size, "kit_dof", |d| &mut d.dof, &[&flat, &l1, &l2, &l3], |cx, d| {
-            d.set_vec3(cx, live_id!(row_c), row(m[2]));
-            d.set_f32(cx, live_id!(sigma_1), sigmas[0] as f32);
-            d.set_f32(cx, live_id!(sigma_2), sigmas[1] as f32);
-            d.set_f32(cx, live_id!(sigma_3), sigmas[2] as f32);
-            d.set_f32(cx, live_id!(aperture), camera.aperture as f32);
-            d.set_f32(cx, live_id!(focus), camera.focus as f32);
+            d.set_vec3(cx, id!(row_c), row(m[2]));
+            d.set_f32(cx, id!(sigma_1), sigmas[0] as f32);
+            d.set_f32(cx, id!(sigma_2), sigmas[1] as f32);
+            d.set_f32(cx, id!(sigma_3), sigmas[2] as f32);
+            d.set_f32(cx, id!(aperture), camera.aperture as f32);
+            d.set_f32(cx, id!(focus), camera.focus as f32);
         })
     }
 
@@ -1148,8 +1148,8 @@ impl RenderKit {
         let half = halved(size);
         let threshold = e.num("threshold");
         let bright = self.one(cx, half, "kit_bright_pass", |d| &mut d.bright_pass, &[input], |cx, d| {
-            d.set_f32(cx, live_id!(threshold), threshold as f32);
-            d.set_f32(cx, live_id!(knee), (threshold * 0.5).max(0.05) as f32);
+            d.set_f32(cx, id!(threshold), threshold as f32);
+            d.set_f32(cx, id!(knee), (threshold * 0.5).max(0.05) as f32);
         });
         let streak = e.num("streak");
         let mut levels: Vec<Texture> = Vec::with_capacity(3);
@@ -1162,18 +1162,18 @@ impl RenderKit {
             width = width.div_ceil(2).max(1);
             let from = src.clone();
             src = self.one(cx, (width, half.1), "kit_anamorphic_streak", |d| &mut d.anamorphic_streak_h, &[&from], |cx, d| {
-                d.set_f32(cx, live_id!(reach), reach as f32);
+                d.set_f32(cx, id!(reach), reach as f32);
             });
             levels.push(src.clone());
             texel *= 2.0;
         }
         self.one(cx, size, "kit_anamorphic_composite", |d| &mut d.anamorphic_composite, &[input, &levels[0], &levels[1], &levels[2], &bright], |cx, d| {
-            d.set_f32(cx, live_id!(intensity), e.f("intensity"));
-            d.set_vec4(cx, live_id!(tint), premul(e.color("tint"), 1.0));
-            d.set_f32(cx, live_id!(ghosts), e.f("ghosts"));
-            d.set_f32(cx, live_id!(starburst), e.f("starburst"));
+            d.set_f32(cx, id!(intensity), e.f("intensity"));
+            d.set_vec4(cx, id!(tint), premul(e.color("tint"), 1.0));
+            d.set_f32(cx, id!(ghosts), e.f("ghosts"));
+            d.set_f32(cx, id!(starburst), e.f("starburst"));
             // Spikes a third of the streak long, in bright-pass texels.
-            d.set_f32(cx, live_id!(spike), (streak * 0.35 / 2.0) as f32);
+            d.set_f32(cx, id!(spike), (streak * 0.35 / 2.0) as f32);
         })
     }
 
@@ -1191,18 +1191,18 @@ impl RenderKit {
         let feather = (e.num("feather") * h) as f32;
         let full = if e.num("focus_radius") <= 0.0 { 1.0 } else { 0.0 };
         let zone = move |cx: &Cx, d: &mut DrawKit| {
-            d.set_f32(cx, live_id!(radius), radius as f32);
-            d.set_vec2(cx, live_id!(focus), focus);
-            d.set_f32(cx, live_id!(focus_r), focus_r);
-            d.set_f32(cx, live_id!(feather), feather);
-            d.set_f32(cx, live_id!(full), full);
+            d.set_f32(cx, id!(radius), radius as f32);
+            d.set_vec2(cx, id!(focus), focus);
+            d.set_f32(cx, id!(focus_r), focus_r);
+            d.set_f32(cx, id!(feather), feather);
+            d.set_f32(cx, id!(full), full);
         };
         let gather = self.one(cx, size, "kit_bokeh_gather", |d| &mut d.bokeh_gather, &[input], |cx, d| {
             zone(cx, d);
-            d.set_f32(cx, live_id!(blades), e.num("blades").round() as f32);
-            d.set_f32(cx, live_id!(highlight), e.f("highlight"));
-            d.set_f32(cx, live_id!(catseye), e.f("catseye"));
-            d.set_f32(cx, live_id!(fringe), e.f("fringe"));
+            d.set_f32(cx, id!(blades), e.num("blades").round() as f32);
+            d.set_f32(cx, id!(highlight), e.f("highlight"));
+            d.set_f32(cx, id!(catseye), e.f("catseye"));
+            d.set_f32(cx, id!(fringe), e.f("fringe"));
         });
         self.one(cx, size, "kit_bokeh_resolve", |d| &mut d.bokeh_resolve, &[input, &gather], |cx, d| zone(cx, d))
     }
@@ -1220,13 +1220,13 @@ impl RenderKit {
             for k in 0..levels {
                 let (src, at) = chain[k].clone();
                 let next = halved(at);
-                let down = self.one(cx, next, "kit_kawase_down", |d| &mut d.kawase_down, &[&src], |cx, d| d.set_f32(cx, live_id!(offset), offset));
+                let down = self.one(cx, next, "kit_kawase_down", |d| &mut d.kawase_down, &[&src], |cx, d| d.set_f32(cx, id!(offset), offset));
                 chain.push((down, next));
             }
             let mut current = chain[levels].0.clone();
             for k in (1..levels).rev() {
                 let src = current.clone();
-                current = self.one(cx, chain[k].1, "kit_kawase_up", |d| &mut d.kawase_up, &[&src], |cx, d| d.set_f32(cx, live_id!(offset), offset));
+                current = self.one(cx, chain[k].1, "kit_kawase_up", |d| &mut d.kawase_up, &[&src], |cx, d| d.set_f32(cx, id!(offset), offset));
             }
             current
         } else {
@@ -1235,14 +1235,14 @@ impl RenderKit {
         let panel = vec4((e.num("rect_x") * w) as f32, (e.num("rect_y") * h) as f32, (e.num("rect_w") * w) as f32, (e.num("rect_h") * h) as f32);
         let a = e.num("sheen_angle").to_radians();
         self.one(cx, size, "kit_liquid_glass", |d| &mut d.liquid_glass_composite, &[input, &frosted], |cx, d| {
-            d.set_vec4(cx, live_id!(panel), panel);
-            d.set_f32(cx, live_id!(radius), e.f("radius"));
-            d.set_f32(cx, live_id!(refract), e.f("refract"));
-            d.set_f32(cx, live_id!(dispersion), e.f("dispersion"));
-            d.set_f32(cx, live_id!(rim), e.f("rim"));
+            d.set_vec4(cx, id!(panel), panel);
+            d.set_f32(cx, id!(radius), e.f("radius"));
+            d.set_f32(cx, id!(refract), e.f("refract"));
+            d.set_f32(cx, id!(dispersion), e.f("dispersion"));
+            d.set_f32(cx, id!(rim), e.f("rim"));
             // Toward the light, y down.
-            d.set_vec2(cx, live_id!(sheen), [a.cos() as f32, -a.sin() as f32]);
-            d.set_vec4(cx, live_id!(tint), v4(e.color("tint")));
+            d.set_vec2(cx, id!(sheen), [a.cos() as f32, -a.sin() as f32]);
+            d.set_vec4(cx, id!(tint), v4(e.color("tint")));
         })
     }
 
@@ -1259,14 +1259,14 @@ impl RenderKit {
         let extent = 0.5 * (dir[0].abs() * w + dir[1].abs() * h);
         let beam = -extent + e.num("progress") * 2.0 * extent;
         self.one(cx, size, "kit_laser_wipe", |d| &mut d.laser_wipe_pass, &[input, &second], |cx, d| {
-            d.set_f32(cx, live_id!(has_second), has_second);
-            d.set_vec2(cx, live_id!(dir), [dir[0] as f32, dir[1] as f32]);
-            d.set_f32(cx, live_id!(beam), beam as f32);
-            d.set_f32(cx, live_id!(beam_width), e.f("beam_width"));
-            d.set_vec4(cx, live_id!(beam_color), v4(e.color("color")));
-            d.set_f32(cx, live_id!(glow), e.f("glow"));
-            d.set_f32(cx, live_id!(scanlines), e.f("scanlines"));
-            d.set_f32(cx, live_id!(chromatic), e.f("chromatic"));
+            d.set_f32(cx, id!(has_second), has_second);
+            d.set_vec2(cx, id!(dir), [dir[0] as f32, dir[1] as f32]);
+            d.set_f32(cx, id!(beam), beam as f32);
+            d.set_f32(cx, id!(beam_width), e.f("beam_width"));
+            d.set_vec4(cx, id!(beam_color), v4(e.color("color")));
+            d.set_f32(cx, id!(glow), e.f("glow"));
+            d.set_f32(cx, id!(scanlines), e.f("scanlines"));
+            d.set_f32(cx, id!(chromatic), e.f("chromatic"));
         })
     }
 
@@ -1290,16 +1290,16 @@ impl RenderKit {
         let axis = if len > 1e-3 { [tx / len, ty / len] } else { [1.0, 0.0] };
         let f3 = |v: [f64; 3]| [v[0] as f32, v[1] as f32, v[2] as f32];
         self.one(cx, size, "kit_mesh_warp", |d| &mut d.mesh_warp_pass, &[input], |cx, d| {
-            d.set_f32(cx, live_id!(mode), e.choice_index("mode") as f32);
-            d.set_f32(cx, live_id!(amount), amount as f32);
-            d.set_vec2(cx, live_id!(center), [(c[0] * w) as f32, (c[1] * h) as f32]);
-            d.set_vec2(cx, live_id!(axis), [axis[0] as f32, axis[1] as f32]);
-            d.set_vec2(cx, live_id!(wave_freq), [(3.0 + 6.0 * tx.abs()) as f32, (3.0 + 6.0 * ty.abs()) as f32]);
-            d.set_f32(cx, live_id!(clock), (ctx.t * 3.0) as f32);
-            d.set_f32(cx, live_id!(focal), focal as f32);
-            d.set_vec3(cx, live_id!(ex), f3(ex));
-            d.set_vec3(cx, live_id!(ey), f3(ey));
-            d.set_vec3(cx, live_id!(nrm), f3(nrm));
+            d.set_f32(cx, id!(mode), e.choice_index("mode") as f32);
+            d.set_f32(cx, id!(amount), amount as f32);
+            d.set_vec2(cx, id!(center), [(c[0] * w) as f32, (c[1] * h) as f32]);
+            d.set_vec2(cx, id!(axis), [axis[0] as f32, axis[1] as f32]);
+            d.set_vec2(cx, id!(wave_freq), [(3.0 + 6.0 * tx.abs()) as f32, (3.0 + 6.0 * ty.abs()) as f32]);
+            d.set_f32(cx, id!(clock), (ctx.t * 3.0) as f32);
+            d.set_f32(cx, id!(focal), focal as f32);
+            d.set_vec3(cx, id!(ex), f3(ex));
+            d.set_vec3(cx, id!(ey), f3(ey));
+            d.set_vec3(cx, id!(nrm), f3(nrm));
         })
     }
 
@@ -1315,12 +1315,12 @@ impl RenderKit {
             let eighth = halved(quarter);
             // Highlights: display-encoded values, or linear light in HDR.
             let threshold = if self.hdr { 0.9 } else { 0.62 };
-            let hal = self.one(cx, half, "kit_film_halation", |d| &mut d.film_halation, &[input], |cx, d| d.set_f32(cx, live_id!(threshold), threshold));
+            let hal = self.one(cx, half, "kit_film_halation", |d| &mut d.film_halation, &[input], |cx, d| d.set_f32(cx, id!(threshold), threshold));
             let kawase = |kit: &mut Self, cx: &mut Cx2d, at: (u32, u32), src: &Texture, up: bool, offset: f32| {
                 if up {
-                    kit.one(cx, at, "kit_kawase_up", |d| &mut d.kawase_up, &[src], |cx, d| d.set_f32(cx, live_id!(offset), offset))
+                    kit.one(cx, at, "kit_kawase_up", |d| &mut d.kawase_up, &[src], |cx, d| d.set_f32(cx, id!(offset), offset))
                 } else {
-                    kit.one(cx, at, "kit_kawase_down", |d| &mut d.kawase_down, &[src], |cx, d| d.set_f32(cx, live_id!(offset), offset))
+                    kit.one(cx, at, "kit_kawase_down", |d| &mut d.kawase_down, &[src], |cx, d| d.set_f32(cx, id!(offset), offset))
                 }
             };
             let d1 = kawase(self, cx, quarter, &hal, false, 1.0);
@@ -1336,17 +1336,17 @@ impl RenderKit {
         let fps = if ctx.fps > 0.0 { ctx.fps } else { 24.0 };
         let seed = (ctx.t * fps + 1e-6).floor().rem_euclid(4096.0);
         self.one(cx, size, "kit_film_finish", |d| &mut d.film_finish, &[input, &tight, &wide], |cx, d| {
-            d.set_f32(cx, live_id!(amount), e.f("mix"));
-            d.set_f32(cx, live_id!(tonemap), e.choice_index("tonemap") as f32);
-            d.set_f32(cx, live_id!(preset), e.choice_index("preset") as f32);
-            d.set_f32(cx, live_id!(halation), e.f("halation"));
-            d.set_f32(cx, live_id!(grain), e.f("grain"));
-            d.set_f32(cx, live_id!(distortion), e.f("distortion"));
-            d.set_f32(cx, live_id!(contrast), e.f("contrast"));
-            d.set_f32(cx, live_id!(saturation), e.f("saturation"));
-            d.set_f32(cx, live_id!(vignette), e.f("vignette"));
-            d.set_f32(cx, live_id!(seed), seed as f32);
-            d.set_f32(cx, live_id!(linear), linear);
+            d.set_f32(cx, id!(amount), e.f("mix"));
+            d.set_f32(cx, id!(tonemap), e.choice_index("tonemap") as f32);
+            d.set_f32(cx, id!(preset), e.choice_index("preset") as f32);
+            d.set_f32(cx, id!(halation), e.f("halation"));
+            d.set_f32(cx, id!(grain), e.f("grain"));
+            d.set_f32(cx, id!(distortion), e.f("distortion"));
+            d.set_f32(cx, id!(contrast), e.f("contrast"));
+            d.set_f32(cx, id!(saturation), e.f("saturation"));
+            d.set_f32(cx, id!(vignette), e.f("vignette"));
+            d.set_f32(cx, id!(seed), seed as f32);
+            d.set_f32(cx, id!(linear), linear);
         })
     }
 
@@ -1364,71 +1364,71 @@ impl RenderKit {
                     _ => [1.0, 1.0, 1.0],
                 };
                 self.one(cx, size, "kit_levels", |d| &mut d.levels, &[input, &t], |cx, d| {
-                    d.set_f32(cx, live_id!(amount), mix);
-                    d.set_f32(cx, live_id!(in_black), e.f("in_black"));
-                    d.set_f32(cx, live_id!(in_white), e.f("in_white"));
-                    d.set_f32(cx, live_id!(gamma), e.f("gamma"));
-                    d.set_f32(cx, live_id!(out_black), e.f("out_black"));
-                    d.set_f32(cx, live_id!(out_white), e.f("out_white"));
-                    d.set_vec3(cx, live_id!(channels), mask);
+                    d.set_f32(cx, id!(amount), mix);
+                    d.set_f32(cx, id!(in_black), e.f("in_black"));
+                    d.set_f32(cx, id!(in_white), e.f("in_white"));
+                    d.set_f32(cx, id!(gamma), e.f("gamma"));
+                    d.set_f32(cx, id!(out_black), e.f("out_black"));
+                    d.set_f32(cx, id!(out_white), e.f("out_white"));
+                    d.set_vec3(cx, id!(channels), mask);
                 })
             }
             HueSaturation => self.one(cx, size, "kit_hue_saturation", |d| &mut d.hue_saturation, &[input, &t], |cx, d| {
-                d.set_f32(cx, live_id!(amount), mix);
-                d.set_f32(cx, live_id!(hue), (e.num("hue") / 360.0) as f32);
-                d.set_f32(cx, live_id!(saturation), (1.0 + e.num("saturation")) as f32);
-                d.set_f32(cx, live_id!(lightness), e.f("lightness"));
-                d.set_f32(cx, live_id!(colorize), if e.flag("colorize") { 1.0 } else { 0.0 });
-                d.set_f32(cx, live_id!(colorize_hue), (e.num("colorize_hue") / 360.0) as f32);
-                d.set_f32(cx, live_id!(colorize_sat), e.f("colorize_saturation"));
+                d.set_f32(cx, id!(amount), mix);
+                d.set_f32(cx, id!(hue), (e.num("hue") / 360.0) as f32);
+                d.set_f32(cx, id!(saturation), (1.0 + e.num("saturation")) as f32);
+                d.set_f32(cx, id!(lightness), e.f("lightness"));
+                d.set_f32(cx, id!(colorize), if e.flag("colorize") { 1.0 } else { 0.0 });
+                d.set_f32(cx, id!(colorize_hue), (e.num("colorize_hue") / 360.0) as f32);
+                d.set_f32(cx, id!(colorize_sat), e.f("colorize_saturation"));
             }),
             WhiteBalance => {
                 let g = color::white_balance_gains(e.num("temperature"), e.num("tint"));
                 self.one(cx, size, "kit_gains", |d| &mut d.gains, &[input, &t], |cx, d| {
-                    d.set_f32(cx, live_id!(amount), mix);
-                    d.set_vec3(cx, live_id!(gains), [g[0] as f32, g[1] as f32, g[2] as f32]);
+                    d.set_f32(cx, id!(amount), mix);
+                    d.set_vec3(cx, id!(gains), [g[0] as f32, g[1] as f32, g[2] as f32]);
                 })
             }
             Exposure => self.one(cx, size, "kit_exposure", |d| &mut d.exposure, &[input, &t], |cx, d| {
-                d.set_f32(cx, live_id!(amount), mix);
-                d.set_f32(cx, live_id!(scale), e.num("exposure").exp2() as f32);
-                d.set_f32(cx, live_id!(offset), e.f("offset"));
-                d.set_f32(cx, live_id!(power), (1.0 / e.num("gamma")) as f32);
+                d.set_f32(cx, id!(amount), mix);
+                d.set_f32(cx, id!(scale), e.num("exposure").exp2() as f32);
+                d.set_f32(cx, id!(offset), e.f("offset"));
+                d.set_f32(cx, id!(power), (1.0 / e.num("gamma")) as f32);
             }),
             BrightnessContrast => self.one(cx, size, "kit_brightness_contrast", |d| &mut d.brightness_contrast, &[input, &t], |cx, d| {
-                d.set_f32(cx, live_id!(amount), mix);
-                d.set_f32(cx, live_id!(brightness), e.f("brightness"));
-                d.set_f32(cx, live_id!(contrast), e.f("contrast"));
+                d.set_f32(cx, id!(amount), mix);
+                d.set_f32(cx, id!(brightness), e.f("brightness"));
+                d.set_f32(cx, id!(contrast), e.f("contrast"));
             }),
             Tint => {
                 let (b, wh) = (e.color("black"), e.color("white"));
                 self.one(cx, size, "kit_tint", |d| &mut d.tint, &[input, &t], |cx, d| {
-                    d.set_f32(cx, live_id!(amount), mix);
-                    d.set_vec4(cx, live_id!(black), v4(b));
-                    d.set_vec4(cx, live_id!(white), v4(wh));
-                    d.set_f32(cx, live_id!(strength), e.f("amount"));
+                    d.set_f32(cx, id!(amount), mix);
+                    d.set_vec4(cx, id!(black), v4(b));
+                    d.set_vec4(cx, id!(white), v4(wh));
+                    d.set_f32(cx, id!(strength), e.f("amount"));
                 })
             }
             Invert => self.one(cx, size, "kit_invert", |d| &mut d.invert, &[input, &t], |cx, d| {
-                d.set_f32(cx, live_id!(amount), mix);
+                d.set_f32(cx, id!(amount), mix);
             }),
             Vignette => self.one(cx, size, "kit_vignette", |d| &mut d.vignette, &[input, &t], |cx, d| {
-                d.set_f32(cx, live_id!(amount), mix);
-                d.set_f32(cx, live_id!(strength), e.f("amount"));
-                d.set_f32(cx, live_id!(midpoint), e.f("midpoint"));
-                d.set_f32(cx, live_id!(roundness), e.f("roundness"));
-                d.set_f32(cx, live_id!(feather), e.f("feather"));
-                d.set_vec4(cx, live_id!(edge_color), v4(e.color("color")));
+                d.set_f32(cx, id!(amount), mix);
+                d.set_f32(cx, id!(strength), e.f("amount"));
+                d.set_f32(cx, id!(midpoint), e.f("midpoint"));
+                d.set_f32(cx, id!(roundness), e.f("roundness"));
+                d.set_f32(cx, id!(feather), e.f("feather"));
+                d.set_vec4(cx, id!(edge_color), v4(e.color("color")));
             }),
             Grain => {
                 let frame = if e.num("rate") > 0.0 { (ctx.t * e.num("rate") + 1e-6).floor() } else { 0.0 };
                 let seed = (frame + e.num("seed") * 7.13).rem_euclid(4096.0);
                 self.one(cx, size, "kit_grain", |d| &mut d.grain, &[input, &t], |cx, d| {
-                    d.set_f32(cx, live_id!(amount), mix);
-                    d.set_f32(cx, live_id!(strength), e.f("amount"));
-                    d.set_f32(cx, live_id!(grain_size), e.f("size"));
-                    d.set_f32(cx, live_id!(colored), if e.flag("color") { 1.0 } else { 0.0 });
-                    d.set_f32(cx, live_id!(seed), seed as f32);
+                    d.set_f32(cx, id!(amount), mix);
+                    d.set_f32(cx, id!(strength), e.f("amount"));
+                    d.set_f32(cx, id!(grain_size), e.f("size"));
+                    d.set_f32(cx, id!(colored), if e.flag("color") { 1.0 } else { 0.0 });
+                    d.set_f32(cx, id!(seed), seed as f32);
                 })
             }
             ChromaticAberration => {
@@ -1437,25 +1437,25 @@ impl RenderKit {
                 let corner = ((w * 0.5).powi(2) + (h * 0.5).powi(2)).sqrt();
                 let linear = if e.choice("mode") == "linear" { 1.0 } else { 0.0 };
                 self.one(cx, size, "kit_chroma", |d| &mut d.chroma, &[input, &t], |cx, d| {
-                    d.set_f32(cx, live_id!(amount), mix);
-                    d.set_f32(cx, live_id!(strength), e.f("amount"));
-                    d.set_vec2(cx, live_id!(center), [(c[0] * w) as f32, (c[1] * h) as f32]);
-                    d.set_f32(cx, live_id!(linear), linear);
-                    d.set_vec2(cx, live_id!(axis), [a.cos() as f32, -a.sin() as f32]);
-                    d.set_f32(cx, live_id!(corner), corner as f32);
+                    d.set_f32(cx, id!(amount), mix);
+                    d.set_f32(cx, id!(strength), e.f("amount"));
+                    d.set_vec2(cx, id!(center), [(c[0] * w) as f32, (c[1] * h) as f32]);
+                    d.set_f32(cx, id!(linear), linear);
+                    d.set_vec2(cx, id!(axis), [a.cos() as f32, -a.sin() as f32]);
+                    d.set_f32(cx, id!(corner), corner as f32);
                 })
             }
             Curves => {
                 let aux = self.table(cx, color::curves_texture(e.points("master"), e.points("red"), e.points("green"), e.points("blue")));
                 self.one(cx, size, "kit_curves", |d| &mut d.curves, &[input, &aux], |cx, d| {
-                    d.set_f32(cx, live_id!(amount), mix);
+                    d.set_f32(cx, id!(amount), mix);
                 })
             }
             Lut => match self.lut(cx, e.choice("file")) {
                 Ok((aux, n)) => self.one(cx, size, "kit_lut", |d| &mut d.lut, &[input, &aux], |cx, d| {
-                    d.set_f32(cx, live_id!(amount), mix);
-                    d.set_f32(cx, live_id!(lut_size), n as f32);
-                    d.set_f32(cx, live_id!(strength), e.f("intensity"));
+                    d.set_f32(cx, id!(amount), mix);
+                    d.set_f32(cx, id!(lut_size), n as f32);
+                    d.set_f32(cx, id!(strength), e.f("intensity"));
                 }),
                 Err(error) => {
                     self.log_once(format!("lut: {error}"));

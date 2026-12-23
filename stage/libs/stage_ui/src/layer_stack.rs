@@ -536,7 +536,7 @@ impl Widget for LayerStackView {
                 list.set_item_range(cx, 0, self.rows.len());
                 while let Some(index) = list.next_visible_item(cx) {
                     let Some(row) = self.rows.get(index) else { continue };
-                    let template = if row.adjust { live_id!(AdjustRow) } else { live_id!(LayerRow) };
+                    let template = if row.adjust { id!(AdjustRow) } else { id!(LayerRow) };
                     let (item, existed) = list.item_with_existed(cx, index, template);
                     Self::fill_row(cx, &item, row, index, self.overlays);
                     let border = Self::border(&palette, row);

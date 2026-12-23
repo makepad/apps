@@ -955,7 +955,7 @@ impl CalcPlot {
         list.set_item_range(cx, 0, self.curves.len());
         while let Some(i) = list.next_visible_item(cx) {
             let Some(curve) = self.curves.get(i) else { continue; };
-            let item = list.item(cx, i, live_id!(Item));
+            let item = list.item(cx, i, id!(Item));
             let swatch = item.label(cx, ids!(swatch));
             swatch.set_text_color(cx, curve.ink());
             swatch.set_text(cx, match (i == self.selected, curve.visible) {
@@ -1044,14 +1044,14 @@ impl CalcPlot {
         });
         cx.push_clip_rect(rect);
         for draw in [&mut self.draw_plot.draw_super, &mut self.draw_seg.draw_super] {
-            draw.set_uniform(cx, live_id!(camera), &camera);
-            draw.set_uniform(cx, live_id!(params), &params);
+            draw.set_uniform(cx, id!(camera), &camera);
+            draw.set_uniform(cx, id!(params), &params);
         }
         let (paper, ink) = (self.paper, self.ink);
-        self.draw_plot.set_uniform(cx, live_id!(paper), &[paper.x, paper.y, paper.z, paper.w]);
-        self.draw_plot.set_uniform(cx, live_id!(ink), &[ink.x, ink.y, ink.z, ink.w]);
-        self.draw_plot.set_uniform(cx, live_id!(grid), &[spacing as f32, self.polar as u8 as f32, 0.0, 0.0]);
-        self.draw_plot.set_uniform(cx, live_id!(bounds), &bounds);
+        self.draw_plot.set_uniform(cx, id!(paper), &[paper.x, paper.y, paper.z, paper.w]);
+        self.draw_plot.set_uniform(cx, id!(ink), &[ink.x, ink.y, ink.z, ink.w]);
+        self.draw_plot.set_uniform(cx, id!(grid), &[spacing as f32, self.polar as u8 as f32, 0.0, 0.0]);
+        self.draw_plot.set_uniform(cx, id!(bounds), &bounds);
         self.draw_plot.draw_abs(cx, rect);
 
         let trace = self.trace();

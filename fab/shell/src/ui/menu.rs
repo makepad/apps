@@ -79,7 +79,7 @@ const MORPH: f64 = 0.22;
 /// The id of the row a grid menu shows above a group's tiles: it slides back to the tiles the
 /// group was picked from (`FabMenuLayer::back`).
 fn back_id() -> LiveId {
-    live_id!(fab_menu_back)
+    id!(fab_menu_back)
 }
 
 /// True when the list draws as tiles: every row carries an icon and none is a heading or
@@ -1308,7 +1308,7 @@ impl ScriptHook for FabMenuLayer {
             if let Some(obj) = value.as_object() {
                 vm.vec_with(obj, |vm, vec| {
                     for kv in vec {
-                        if kv.key.as_id() == Some(live_id!(TileIcon)) {
+                        if kv.key.as_id() == Some(id!(TileIcon)) {
                             if let Some(t) = kv.value.as_object() {
                                 self.tile_template = Some(vm.new_object_ref(t));
                             }
@@ -1956,7 +1956,7 @@ impl Widget for FabMenuLayer {
         let faded = |c: Vec4f| vec4(c.x, c.y, c.z, c.w * a);
         let (label_on, label_hot, label_active, side_on, disabled) = (faded(label_on), faded(label_hot), faded(label_active), faded(side_on), faded(disabled));
         self.draw_row.fade = a;
-        self.draw_bg.set_dyn_instance(cx, live_id!(fade), &[a]);
+        self.draw_bg.set_dyn_instance(cx, id!(fade), &[a]);
         self.draw_sep.color = faded(base_sep);
         for level in levels {
             let rect = level.rect;

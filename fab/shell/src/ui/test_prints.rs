@@ -595,14 +595,14 @@ impl Widget for FabTestSections {
             let pick_changed = picked_name != self.picked.as_deref();
             if pick_changed { self.picked = picked_name.map(str::to_owned); }
             if state.test_prints.is_empty() {
-                if let Some(w) = self.item(cx, live_id!(empty), live_id!(Empty)) {
+                if let Some(w) = self.item(cx, id!(empty), id!(Empty)) {
                     w.draw_all(cx, &mut Scope::empty());
                 }
             }
             let count = state.test_prints.len() as u32;
             for (pos, t) in state.test_prints.iter().enumerate() {
                 let id = test_id(&t.name);
-                let Some(w) = self.item(cx, id, live_id!(Test)) else { continue };
+                let Some(w) = self.item(cx, id, id!(Test)) else { continue };
                 if let Some(mut s) = w.borrow_mut::<FabTestSection>() {
                     let selected = picked_name == Some(t.name.as_str());
                     let new = !self.open.contains_key(&id);

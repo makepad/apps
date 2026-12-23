@@ -252,7 +252,7 @@ fn toolbar_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
     // The slots are children under their own names, so a button dropped into
     // one is reachable by the id it was written with.
     if root.button(cx, ids!(bar_share)).clicked(actions) {
-        let n = crate::stories::bump(live_id!(toolbar_share));
+        let n = crate::stories::bump(id!(toolbar_share));
         root.label(cx, ids!(bar_note))
             .set_text(cx, &format!("shared {n} times"));
     }

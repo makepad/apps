@@ -148,7 +148,7 @@ pub fn viewport_of(cx: &Cx, root: &WidgetRef, pane: crate::api::PaneId) -> Widge
 pub fn redraw_now(cx: &mut Cx, root: &WidgetRef, paths: &[&[LiveId]]) {
     let frozen = XrDesktopFreeze::active(cx);
     for &path in paths {
-        if frozen && !matches!(path, [id] if *id == live_id!(xr) || *id == live_id!(viewport)) {
+        if frozen && !matches!(path, [id] if *id == id!(xr) || *id == id!(viewport)) {
             continue;
         }
         if let Some(editor) = editors::Editor::all().find(|editor| path.len() == 1 && editor.tab() == path[0]) {
@@ -198,10 +198,10 @@ pub fn redraw_plates(cx: &mut Cx, root: &WidgetRef, paths: &[&[LiveId]]) {
         dock.items().values().filter(|(kind, _)| *kind == plate).map(|(_, body)| body.clone()).collect()
     }).unwrap_or_default();
     for &path in paths {
-        if frozen && !matches!(path, [id] if *id == live_id!(xr) || *id == live_id!(viewport)) {
+        if frozen && !matches!(path, [id] if *id == id!(xr) || *id == id!(viewport)) {
             continue;
         }
-        if matches!(path, [id] if *id == live_id!(xr)) {
+        if matches!(path, [id] if *id == id!(xr)) {
             root.widget(cx, path).redraw(cx);
             continue;
         }

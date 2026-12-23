@@ -33,10 +33,10 @@ use makepad_widgets_core::*;
 /// The caption's menus: owner id, title and items.
 fn menus() -> [(LiveId, &'static str, fn(&AppState) -> Vec<MenuItem>); 4] {
     [
-        (live_id!(fab_menu_file), "File", file_menu),
-        (live_id!(fab_menu_edit), "Edit", edit_menu),
-        (live_id!(fab_menu_view), "View", view_menu),
-        (live_id!(fab_menu_help), "Help", |_| help_menu()),
+        (id!(fab_menu_file), "File", file_menu),
+        (id!(fab_menu_edit), "Edit", edit_menu),
+        (id!(fab_menu_view), "View", view_menu),
+        (id!(fab_menu_help), "Help", |_| help_menu()),
     ]
 }
 
@@ -315,17 +315,17 @@ pub fn handle_actions(cx: &mut Cx, bar: &WidgetRef, actions: &Actions, state: &A
     if let Some(pick) = menu_picked(actions, SETTINGS_MENU) {
         if let Some(scheme) = NavScheme::ALL.into_iter().find(|s| nav_row(*s) == pick) {
             cx.action(crate::ui::stage::StageAction::Nav(scheme));
-        } else if pick == live_id!(modelling_fast) {
+        } else if pick == id!(modelling_fast) {
             cx.action(crate::ui::stage::StageAction::Modelling(Modelling::Fast));
-        } else if pick == live_id!(modelling_exact) {
+        } else if pick == id!(modelling_exact) {
             cx.action(crate::ui::stage::StageAction::Modelling(Modelling::Exact));
-        } else if pick == live_id!(settings_invert_wheel) {
+        } else if pick == id!(settings_invert_wheel) {
             cx.action(crate::ui::stage::StageAction::InvertWheel(!state.ui.invert_wheel));
         }
     }
     for action in ui_actions(actions) {
         if let FabUiAction::MenuBarOpen { owner, anchor, press } = action {
-            let items = if *owner == live_id!(fab_menu_all) {
+            let items = if *owner == id!(fab_menu_all) {
                 menus().into_iter().map(|(id, title, build)| MenuItem::new(id, title).flyout(build(state))).collect()
             } else if let Some((_, _, build)) = menus().into_iter().find(|(id, _, _)| id == owner) {
                 build(state)
@@ -335,7 +335,7 @@ pub fn handle_actions(cx: &mut Cx, bar: &WidgetRef, actions: &Actions, state: &A
             cx.action(FabUiAction::OpenMenu { owner: *owner, items, anchor: *anchor, place: MenuPlace::Below, menu_bar: true, press: *press });
         }
     }
-    for owner in menus().map(|(id, _, _)| id).into_iter().chain([live_id!(fab_menu_all)]) {
+    for owner in menus().map(|(id, _, _)| id).into_iter().chain([id!(fab_menu_all)]) {
         if let Some(action) = menu_picked(actions, owner).and_then(|pick| menu_action_for(state, pick)) {
             cx.action(action);
         }
@@ -343,7 +343,7 @@ pub fn handle_actions(cx: &mut Cx, bar: &WidgetRef, actions: &Actions, state: &A
 }
 
 /// The owner of the caption's Settings flyout.
-const SETTINGS_MENU: LiveId = live_id!(fab_settings);
+const SETTINGS_MENU: LiveId = id!(fab_settings);
 
 /// A 3D navigation scheme's row in Settings.
 fn nav_row(scheme: NavScheme) -> LiveId {
@@ -356,18 +356,18 @@ fn settings_menu(state: &AppState) -> Vec<MenuItem> {
     let mut items = vec![MenuItem::heading("3D navigation")];
     items.extend(NavScheme::ALL.into_iter().map(|s| MenuItem::new(nav_row(s), s.name()).radio(state.ui.nav == s).note(s.summary())));
     items.push(MenuItem::sep());
-    items.push(MenuItem::new(live_id!(settings_invert_wheel), "Invert zoom wheel").checked(state.ui.invert_wheel));
+    items.push(MenuItem::new(id!(settings_invert_wheel), "Invert zoom wheel").checked(state.ui.invert_wheel));
     items.push(MenuItem::sep());
     items.push(MenuItem::heading("Modelling"));
-    items.push(MenuItem::new(live_id!(modelling_fast), "Fast").radio(state.ui.modelling == Modelling::Fast));
-    items.push(MenuItem::new(live_id!(modelling_exact), "Exact").radio(state.ui.modelling == Modelling::Exact).note("Exact checks every surface exactly; slower"));
+    items.push(MenuItem::new(id!(modelling_fast), "Fast").radio(state.ui.modelling == Modelling::Fast));
+    items.push(MenuItem::new(id!(modelling_exact), "Exact").radio(state.ui.modelling == Modelling::Exact).note("Exact checks every surface exactly; slower"));
     items
 }
 
 /// The owners of the workspaces' menus: a tab's, `+`'s and `⌄`'s.
-const TAB_MENU: LiveId = live_id!(fab_ws_tab_menu);
-const ADD_MENU: LiveId = live_id!(fab_ws_add_menu);
-const ALL_MENU: LiveId = live_id!(fab_ws_all_menu);
+const TAB_MENU: LiveId = id!(fab_ws_tab_menu);
+const ADD_MENU: LiveId = id!(fab_ws_add_menu);
+const ALL_MENU: LiveId = id!(fab_ws_all_menu);
 /// A tab menu's rows carry the workspace in the id's low half, their command in the high.
 const ROW_RENAME: u64 = 0x7773_7231_0000_0000;
 const ROW_DUPLICATE: u64 = 0x7773_7232_0000_0000;

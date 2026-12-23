@@ -2383,7 +2383,7 @@ impl FabViewport {
     fn draw_aux_pass(&mut self, cx: &mut Cx3d, scene_state: SceneState3D, state: &AppState, ghost: bool) {
         let scene = self.scene().clone();
         let scene = scene.borrow();
-        self.draw_aux.draw_vars.set_uniform(cx.cx, live_id!(ghost_ctl), &[if ghost { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
+        self.draw_aux.draw_vars.set_uniform(cx.cx, id!(ghost_ctl), &[if ghost { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
         cx.begin_scene_3d(scene_state);
         let previous = cx.set_scene_world_transform_3d(Mat4f::identity());
         for (i, _batch) in state.scene.batches.iter().enumerate() {
@@ -2604,7 +2604,7 @@ impl FabViewport {
         // Fab parts are single-sided closed solids; match Realtime's back-face
         // culling in Solid mode so smooth silhouettes never invert normals.
         self.draw_models.draw_vars.options.cull_mode = CullMode::Back;
-        self.draw_models.draw_vars.set_uniform(cx.cx, live_id!(double_sided), &[0.0]);
+        self.draw_models.draw_vars.set_uniform(cx.cx, id!(double_sided), &[0.0]);
         let stats = Self::pane_renderer(scene.host == Some(self.pane), &mut scene.renderer, &mut self.review, &scene.model_id).draw_scene_full(
             cx,
             &mut self.lit_list,
@@ -2722,7 +2722,7 @@ impl FabViewport {
         }
         comp.set_uniform(
             cx.cx,
-            live_id!(u_mode),
+            id!(u_mode),
             &[
                 realtime,
                 if vs.xray { 1.0 } else { 0.0 },
@@ -2731,17 +2731,17 @@ impl FabViewport {
             ],
         );
         let cast_shadows = stage::StudioSet::casts_shadows(state, self.pane);
-        comp.set_uniform(cx.cx, live_id!(u_flags), &[flags[0], if self.debug_off as u32 & 128 == 0 { flags[1] } else { 0.0 }, if !cast_shadows || self.debug_off as u32 & 8 != 0 { 1.0 } else { 0.0 }, realtime_edge_light(vs)]);
-        comp.set_uniform(cx.cx, live_id!(u_hover), &[hover, 0.0, 0.0, 0.0]);
+        comp.set_uniform(cx.cx, id!(u_flags), &[flags[0], if self.debug_off as u32 & 128 == 0 { flags[1] } else { 0.0 }, if !cast_shadows || self.debug_off as u32 & 8 != 0 { 1.0 } else { 0.0 }, realtime_edge_light(vs)]);
+        comp.set_uniform(cx.cx, id!(u_hover), &[hover, 0.0, 0.0, 0.0]);
         // about 2 px at the display's scale; searched for only while something can be selected
         let can_select = !state.scene_state.selection.is_empty() || state.print.play.active || !state.elec_selected.is_empty();
-        comp.set_uniform(cx.cx, live_id!(u_ring), &[(2.0 * rig_mark_dpi(dpi)).clamp(1.0, 4.5), if can_select { 1.0 } else { 0.0 }, 0.0, 0.0]);
+        comp.set_uniform(cx.cx, id!(u_ring), &[(2.0 * rig_mark_dpi(dpi)).clamp(1.0, 4.5), if can_select { 1.0 } else { 0.0 }, 0.0, 0.0]);
         comp.set_uniform(
             cx.cx,
-            live_id!(u_texel),
+            id!(u_texel),
             &[1.0 / px.x, 1.0 / px.y, px.x, px.y],
         );
-        comp.set_uniform(cx.cx, live_id!(elem_ctl), &[lw, lh, STRIDE as f32, lut_on]);
+        comp.set_uniform(cx.cx, id!(elem_ctl), &[lw, lh, STRIDE as f32, lut_on]);
         let custom_matcap_tex = if let Some(img) = state.view.custom_matcap.as_ref() {
             if self.matcap_texture.as_ref().is_none_or(|(rev, _)| *rev != img.rev) {
                 self.matcap_texture = Some((img.rev, img.to_texture(cx.cx)));
@@ -2755,30 +2755,30 @@ impl FabViewport {
         comp.ensure_compiled(cx);
         if let Some(shader) = comp.draw_shader_id {
             let slot_of = |id: LiveId| cx.cx.draw_shaders[shader.index].mapping.textures.iter().position(|t| t.id == id);
-            if let Some(slot) = slot_of(live_id!(ghost_aux)) {
+            if let Some(slot) = slot_of(id!(ghost_aux)) {
                 comp.set_texture(slot, if self.ghost_on { &self.ghost_texture } else { &self.aux_texture });
             }
-            if let Some(slot) = slot_of(live_id!(ssao_tex)) {
+            if let Some(slot) = slot_of(id!(ssao_tex)) {
                 comp.set_texture(slot, ssao.unwrap_or(&self.aux_texture));
             }
-            if let Some(slot) = slot_of(live_id!(matcap_tex)) {
+            if let Some(slot) = slot_of(id!(matcap_tex)) {
                 comp.set_texture(slot, custom_matcap_tex.unwrap_or(&self.aux_texture));
             }
         }
         // the screen AO's two terms, as the renderer's model lanes weigh an AO
         let ao = if ssao.is_some() { [PLATE_AO_STRENGTH, ao_direct_weight(self.hdr)] } else { [0.0; 2] };
-        comp.set_uniform(cx.cx, live_id!(u_ao), &[ao[0], ao[1], 0.0, 0.0]);
-        comp.set_uniform(cx.cx, live_id!(u_ghost), &[if self.ghost_on { 1.0 } else { 0.0 }, AppState::GHOST_ALPHA, GHOST_TIE, AppState::ARRIVING_ALPHA]);
+        comp.set_uniform(cx.cx, id!(u_ao), &[ao[0], ao[1], 0.0, 0.0]);
+        comp.set_uniform(cx.cx, id!(u_ghost), &[if self.ghost_on { 1.0 } else { 0.0 }, AppState::GHOST_ALPHA, GHOST_TIE, AppState::ARRIVING_ALPHA]);
         Self::pane_renderer(scene.host == Some(self.pane), &mut scene.renderer, &mut self.review, &scene.model_id).bind_sun_cascades(cx.cx, comp);
-        comp.set_uniform(cx.cx, live_id!(u_inv_proj), &fab_inv_proj.v);
-        comp.set_uniform(cx.cx, live_id!(u_inv_view), &fab_inv_view.v);
-        comp.set_uniform(cx.cx, live_id!(u_sun_dir), &light.dir);
-        comp.set_uniform(cx.cx, live_id!(u_key), &[luminance(light.color), (luminance(light.sky) + luminance(light.ground)) * 0.5, 0.0, 0.0]);
-        comp.set_uniform(cx.cx, live_id!(u_plate), &[scene.plate_index.unwrap().1, PLATE_LINE_MINOR, PLATE_LINE_MAJOR, 0.0]);
+        comp.set_uniform(cx.cx, id!(u_inv_proj), &fab_inv_proj.v);
+        comp.set_uniform(cx.cx, id!(u_inv_view), &fab_inv_view.v);
+        comp.set_uniform(cx.cx, id!(u_sun_dir), &light.dir);
+        comp.set_uniform(cx.cx, id!(u_key), &[luminance(light.color), (luminance(light.sky) + luminance(light.ground)) * 0.5, 0.0, 0.0]);
+        comp.set_uniform(cx.cx, id!(u_plate), &[scene.plate_index.unwrap().1, PLATE_LINE_MINOR, PLATE_LINE_MAJOR, 0.0]);
         // Viewport matcap (applies in both Realtime and Solid shading)
         let matcap = state.view.matcap.index();
         let has_custom = if custom_matcap_tex.is_some() { 1.0 } else { 0.0 };
-        comp.set_uniform(cx.cx, live_id!(u_matcap), &[matcap, has_custom, 0.0, 0.0]);
+        comp.set_uniform(cx.cx, id!(u_matcap), &[matcap, has_custom, 0.0, 0.0]);
         // Design's ground grid: XY floor normally (0), switching to axis-locked XY (3), XZ (1),
         // or YZ (2) whenever the view is aligned/locked to a cardinal world axis.
         let modeling = state.modeling();
@@ -2792,13 +2792,13 @@ impl FabViewport {
         } else {
             0.0
         };
-        comp.set_uniform(cx.cx, live_id!(u_ground), &[
+        comp.set_uniform(cx.cx, id!(u_ground), &[
             if modeling { 1.0 } else { 0.0 },
             ((state.plate.bed_min[0] + state.plate.bed_max[0]) * 0.0005) as f32,
             ((state.plate.bed_min[1] + state.plate.bed_max[1]) * 0.0005) as f32,
             grid_plane,
         ]);
-        comp.set_uniform(cx.cx, live_id!(u_plate_rect), &[
+        comp.set_uniform(cx.cx, id!(u_plate_rect), &[
             (state.plate.bed_min[0] * 0.001) as f32,
             (state.plate.bed_min[1] * 0.001) as f32,
             (state.plate.bed_max[0] * 0.001) as f32,
@@ -2860,7 +2860,7 @@ impl FabViewport {
             self.draw_grid.draw_vars.set_texture(0, &self.aux_texture);
             self.draw_grid.draw_vars.set_uniform(
                 cx.cx,
-                live_id!(u_grid_flags),
+                id!(u_grid_flags),
                 &[
                     if show_axes { 1.0 } else { 0.0 },
                     if show_grid { 1.0 } else { 0.0 },
@@ -2893,8 +2893,8 @@ impl FabViewport {
                     [0.545_f32, 0.863, 0.0, 1.0],
                 )
             };
-            self.draw_grid.draw_vars.set_uniform(cx.cx, live_id!(u_axis_x), &ax_col);
-            self.draw_grid.draw_vars.set_uniform(cx.cx, live_id!(u_axis_y), &ay_col);
+            self.draw_grid.draw_vars.set_uniform(cx.cx, id!(u_axis_x), &ax_col);
+            self.draw_grid.draw_vars.set_uniform(cx.cx, id!(u_axis_y), &ay_col);
             self.draw_grid.transform = transform;
             let base_fade = (radius * 14.0).max(120.0);
             self.draw_grid.fade_far = if c.ortho { base_fade } else { base_fade.min((c.far * 0.90).max(1.0)) };
@@ -2909,7 +2909,7 @@ impl FabViewport {
             let gid = self.volume_geometry.as_ref().unwrap().1.geometry_id();
             self.draw_volume.draw_vars.set_texture(0, &self.aux_texture);
             // A line one point wide.
-            self.draw_volume.draw_vars.set_uniform(cx.cx, live_id!(u_px), &[px[0], px[1], 0.5 * px[2], 0.0]);
+            self.draw_volume.draw_vars.set_uniform(cx.cx, id!(u_px), &[px[0], px[1], 0.5 * px[2], 0.0]);
             self.draw_volume.draw_geometry(cx.cx, gid);
             self.draw_calls += 1;
         }
@@ -2921,8 +2921,8 @@ impl FabViewport {
             let gid = self.resin_quad.as_ref().unwrap().2.geometry_id();
             self.draw_resin_layer.lift = crate::tools::transform::mm_to_world([0.0, 0.0, show.top_of(image.layer)]).z;
             let vars = &mut self.draw_resin_layer.draw_vars;
-            set_texture_named(vars, cx.cx, live_id!(aux), &self.aux_texture);
-            set_texture_named(vars, cx.cx, live_id!(layer), texture);
+            set_texture_named(vars, cx.cx, id!(aux), &self.aux_texture);
+            set_texture_named(vars, cx.cx, id!(layer), texture);
             self.draw_resin_layer.draw_geometry(cx.cx, gid);
             self.draw_calls += 1;
         }
@@ -2946,7 +2946,7 @@ impl FabViewport {
             let gid = self.outline_geometry.as_ref().unwrap().2.geometry_id();
             self.draw_outline.draw_vars.set_texture(0, &self.aux_texture);
             // A line a point and a half wide.
-            self.draw_outline.draw_vars.set_uniform(cx.cx, live_id!(u_px), &[px[0], px[1], 0.75 * px[2], 1.0]);
+            self.draw_outline.draw_vars.set_uniform(cx.cx, id!(u_px), &[px[0], px[1], 0.75 * px[2], 1.0]);
             self.draw_outline.draw_geometry(cx.cx, gid);
             self.draw_calls += 1;
         }
@@ -2973,7 +2973,7 @@ impl FabViewport {
             let gid = self.head_ring.as_ref().unwrap().1.geometry_id();
             self.draw_head_ring.draw_vars.set_texture(0, &self.aux_texture);
             // A line two points wide, one through its joints.
-            self.draw_head_ring.draw_vars.set_uniform(cx.cx, live_id!(u_px), &[px[0], px[1], px[2], 1.0]);
+            self.draw_head_ring.draw_vars.set_uniform(cx.cx, id!(u_px), &[px[0], px[1], px[2], 1.0]);
             self.draw_head_ring.draw_geometry(cx.cx, gid);
             self.draw_calls += 1;
         }
@@ -3037,8 +3037,8 @@ impl FabViewport {
                 _ => (&mut self.draw_pick_lit, 3.2, 0.5),
             };
             draw.draw_vars.set_texture(0, &self.aux_texture);
-            draw.draw_vars.set_uniform(cx.cx, live_id!(u_px), &[px[0], px[1], 0.5 * width * px[2], px[2]]);
-            draw.draw_vars.set_uniform(cx.cx, live_id!(u_hidden), &[7.0 * px[2], hidden_alpha, 0.0, 0.0]);
+            draw.draw_vars.set_uniform(cx.cx, id!(u_px), &[px[0], px[1], 0.5 * width * px[2], px[2]]);
+            draw.draw_vars.set_uniform(cx.cx, id!(u_hidden), &[7.0 * px[2], hidden_alpha, 0.0, 0.0]);
             draw.draw_geometry(cx.cx, gid);
             self.draw_calls += 1;
         }
@@ -3064,13 +3064,13 @@ impl FabViewport {
         cx.begin_scene_3d(scene_state);
         let previous = cx.set_scene_world_transform_3d(Mat4f::identity());
         let vars = &mut self.draw_see.draw_vars;
-        set_texture_named(vars, cx.cx, live_id!(aux), &self.aux_texture);
-        set_texture_named(vars, cx.cx, live_id!(atlas), atlas);
-        set_texture_named(vars, cx.cx, live_id!(occ_map), occ);
-        set_texture_named(vars, cx.cx, live_id!(index_map), index);
-        vars.set_uniform(cx.cx, live_id!(u_see), &[state.view.see.opacity, if state.view.camera(self.pane).ortho { 1.0 } else { 0.0 }, px[0], px[1]]);
-        vars.set_uniform(cx.cx, live_id!(u_glow), &[state.view.see.glow, 0.0, 0.0, 0.0]);
-        vars.set_uniform(cx.cx, live_id!(u_sizes), &scene.see.sizes());
+        set_texture_named(vars, cx.cx, id!(aux), &self.aux_texture);
+        set_texture_named(vars, cx.cx, id!(atlas), atlas);
+        set_texture_named(vars, cx.cx, id!(occ_map), occ);
+        set_texture_named(vars, cx.cx, id!(index_map), index);
+        vars.set_uniform(cx.cx, id!(u_see), &[state.view.see.opacity, if state.view.camera(self.pane).ortho { 1.0 } else { 0.0 }, px[0], px[1]]);
+        vars.set_uniform(cx.cx, id!(u_glow), &[state.view.see.glow, 0.0, 0.0, 0.0]);
+        vars.set_uniform(cx.cx, id!(u_sizes), &scene.see.sizes());
         for d in drawn {
             self.draw_see.world_from_lattice = d.world_from_lattice;
             let [x, y, z] = d.lattice_from_world;
@@ -3119,9 +3119,9 @@ impl FabViewport {
     fn draw_see_up(&mut self, cx: &mut Cx2d, rect: Rect) {
         let dpi = cx.current_dpi_factor() * 0.5;
         let vars = &mut self.draw_see_up.draw_super.draw_vars;
-        set_texture_named(vars, cx.cx, live_id!(see_map), &self.see_texture);
-        set_texture_named(vars, cx.cx, live_id!(aux), &self.aux_texture);
-        vars.set_uniform(cx.cx, live_id!(u_half), &[(rect.size.x * dpi).floor().max(1.0) as f32, (rect.size.y * dpi).floor().max(1.0) as f32, 0.0, 0.0]);
+        set_texture_named(vars, cx.cx, id!(see_map), &self.see_texture);
+        set_texture_named(vars, cx.cx, id!(aux), &self.aux_texture);
+        vars.set_uniform(cx.cx, id!(u_half), &[(rect.size.x * dpi).floor().max(1.0) as f32, (rect.size.y * dpi).floor().max(1.0) as f32, 0.0, 0.0]);
         self.draw_see_up.draw_super.draw_abs(cx, Rect { pos: dvec2(0.0, 0.0), size: rect.size });
         self.draw_calls += 1;
     }
@@ -3140,8 +3140,8 @@ impl FabViewport {
         let (exposure, balance, contrast) = display_transform(renderer, &state.view, studio_set, studio_sun, exposure_ev, self.hdr);
         let exposure = [exposure, if self.hdr { 1.0 } else { 0.0 }, contrast, if self.debug_off as u32 & 512 != 0 { 1.0 } else { 0.0 }];
         for vars in [&mut self.draw_comp.draw_super.draw_vars, &mut self.draw_glow_over.draw_super.draw_vars, &mut self.draw_far_aux.draw_vars, &mut self.draw_glass.draw_vars] {
-            vars.set_uniform(cx, live_id!(u_exposure), &exposure);
-            vars.set_uniform(cx, live_id!(u_balance), &balance);
+            vars.set_uniform(cx, id!(u_exposure), &exposure);
+            vars.set_uniform(cx, id!(u_balance), &balance);
         }
     }
 
@@ -3170,24 +3170,24 @@ impl FabViewport {
         Self::pane_renderer(scene.host == Some(self.pane), &mut scene.renderer, &mut self.review, &scene.model_id).set_element_lookup(self.elem_lut.texture().cloned().map(|t| (t, [lw, lh, STRIDE as f32, on])), self.elem_lut.casters());
         self.draw_aux
             .draw_vars
-            .set_uniform(cx, live_id!(elem_ctl), &[lw, lh, STRIDE as f32, on]);
+            .set_uniform(cx, id!(elem_ctl), &[lw, lh, STRIDE as f32, on]);
         self.draw_models
             .draw_vars
-            .set_uniform(cx, live_id!(elem_ctl), &[lw, lh, STRIDE as f32, on]);
+            .set_uniform(cx, id!(elem_ctl), &[lw, lh, STRIDE as f32, on]);
 
         self.draw_aux
             .draw_vars
-            .set_uniform(cx, live_id!(clip_ctl), &[count, 0.0, 0.0, 0.0]);
+            .set_uniform(cx, id!(clip_ctl), &[count, 0.0, 0.0, 0.0]);
         self.draw_models
             .draw_vars
-            .set_uniform(cx, live_id!(clip_ctl), &[count, 0.0, 0.0, 0.0]);
+            .set_uniform(cx, id!(clip_ctl), &[count, 0.0, 0.0, 0.0]);
         const NAMES: [LiveId; 6] = [
-            live_id!(clip0),
-            live_id!(clip1),
-            live_id!(clip2),
-            live_id!(clip3),
-            live_id!(clip4),
-            live_id!(clip5),
+            id!(clip0),
+            id!(clip1),
+            id!(clip2),
+            id!(clip3),
+            id!(clip4),
+            id!(clip5),
         ];
         for i in 0..6 {
             let p = planes.get(i).copied().unwrap_or([0.0, 0.0, 0.0, 0.0]);
@@ -3206,15 +3206,15 @@ impl FabViewport {
     /// renderer's.
     fn bind_cut(&mut self, cx: &mut Cx, cut: Option<[f32; 4]>) {
         let (fab, render) = cut_planes(cut);
-        self.draw_aux.draw_vars.set_uniform(cx, live_id!(clip_cut), &fab);
-        self.sdf_tile.draw_vars.set_uniform(cx, live_id!(clip_cut), &fab);
-        self.sdf_tile_lit.draw_vars.set_uniform(cx, live_id!(clip_cut), &render);
-        self.draw_board_aux.draw_vars.set_uniform(cx, live_id!(clip_cut), &fab);
-        self.draw_glass.draw_vars.set_uniform(cx, live_id!(clip_cut), &fab);
-        self.draw_xray.draw_vars.set_uniform(cx, live_id!(clip_cut), &fab);
-        self.draw_board.draw_vars.set_uniform(cx, live_id!(clip_cut), &render);
-        self.draw_body_aux.draw_vars.set_uniform(cx, live_id!(clip_cut), &fab);
-        self.draw_body.draw_vars.set_uniform(cx, live_id!(clip_cut), &render);
+        self.draw_aux.draw_vars.set_uniform(cx, id!(clip_cut), &fab);
+        self.sdf_tile.draw_vars.set_uniform(cx, id!(clip_cut), &fab);
+        self.sdf_tile_lit.draw_vars.set_uniform(cx, id!(clip_cut), &render);
+        self.draw_board_aux.draw_vars.set_uniform(cx, id!(clip_cut), &fab);
+        self.draw_glass.draw_vars.set_uniform(cx, id!(clip_cut), &fab);
+        self.draw_xray.draw_vars.set_uniform(cx, id!(clip_cut), &fab);
+        self.draw_board.draw_vars.set_uniform(cx, id!(clip_cut), &render);
+        self.draw_body_aux.draw_vars.set_uniform(cx, id!(clip_cut), &fab);
+        self.draw_body.draw_vars.set_uniform(cx, id!(clip_cut), &render);
         {
             let scene = self.scene().clone();
             let mut scene = scene.borrow_mut();
@@ -3230,16 +3230,16 @@ impl FabViewport {
         let (fab, render) = cut_planes(cut);
         let list = |l: &DrawList| Area::Rect(RectArea { draw_list_id: l.id(), rect_id: 0, redraw_id: 0 });
         for l in [&self.aux_list, &self.ghost_list] {
-            self.draw_aux.draw_vars.set_uniform_on_draw_list(cx, list(l), live_id!(clip_cut), &fab);
-            self.sdf_tile.draw_vars.set_uniform_on_draw_list(cx, list(l), live_id!(clip_cut), &fab);
+            self.draw_aux.draw_vars.set_uniform_on_draw_list(cx, list(l), id!(clip_cut), &fab);
+            self.sdf_tile.draw_vars.set_uniform_on_draw_list(cx, list(l), id!(clip_cut), &fab);
         }
-        self.sdf_tile_lit.draw_vars.set_uniform_on_draw_list(cx, list(&self.print_list), live_id!(clip_cut), &render);
-        self.draw_board_aux.draw_vars.set_uniform_on_draw_list(cx, list(&self.aux_list), live_id!(clip_cut), &fab);
-        self.draw_glass.draw_vars.set_uniform_on_draw_list(cx, list(&self.comp_list), live_id!(clip_cut), &fab);
-        self.draw_xray.draw_vars.set_uniform_on_draw_list(cx, list(&self.comp_list), live_id!(clip_cut), &fab);
-        self.draw_board.draw_vars.set_uniform_on_draw_list(cx, list(&self.print_list), live_id!(clip_cut), &render);
-        self.draw_body_aux.draw_vars.set_uniform_on_draw_list(cx, list(&self.aux_list), live_id!(clip_cut), &fab);
-        self.draw_body.draw_vars.set_uniform_on_draw_list(cx, list(&self.print_list), live_id!(clip_cut), &render);
+        self.sdf_tile_lit.draw_vars.set_uniform_on_draw_list(cx, list(&self.print_list), id!(clip_cut), &render);
+        self.draw_board_aux.draw_vars.set_uniform_on_draw_list(cx, list(&self.aux_list), id!(clip_cut), &fab);
+        self.draw_glass.draw_vars.set_uniform_on_draw_list(cx, list(&self.comp_list), id!(clip_cut), &fab);
+        self.draw_xray.draw_vars.set_uniform_on_draw_list(cx, list(&self.comp_list), id!(clip_cut), &fab);
+        self.draw_board.draw_vars.set_uniform_on_draw_list(cx, list(&self.print_list), id!(clip_cut), &render);
+        self.draw_body_aux.draw_vars.set_uniform_on_draw_list(cx, list(&self.aux_list), id!(clip_cut), &fab);
+        self.draw_body.draw_vars.set_uniform_on_draw_list(cx, list(&self.print_list), id!(clip_cut), &render);
         if cut.is_some() {
             let scene = self.scene().clone();
             let mut scene = scene.borrow_mut();
@@ -3431,7 +3431,7 @@ impl FabViewport {
             cx.begin_root_turtle(pass_size, Layout::flow_overlay());
             // (a test print's ghost is the plate it is cut from, whole)
             let ghost_planes = if state.test_cut_shown() { &[][..] } else { planes };
-            self.draw_aux.draw_vars.set_uniform(cx.cx, live_id!(clip_ctl), &[ghost_planes.len() as f32, 0.0, 0.0, 0.0]);
+            self.draw_aux.draw_vars.set_uniform(cx.cx, id!(clip_ctl), &[ghost_planes.len() as f32, 0.0, 0.0, 0.0]);
             {
                 let cx3d = &mut Cx3d::new(cx.cx);
                 if scene_ghosts { self.draw_aux_pass(cx3d, fab_state, state, true); }
@@ -3439,10 +3439,10 @@ impl FabViewport {
                     // The fitted copy has its own pose baked on the worker. The element lookup
                     // would apply the source's move a second time or hide a field part's mesh.
                     cx3d.begin_scene_3d(fab_state);
-                    self.draw_aux.draw_vars.set_uniform(cx3d.cx, live_id!(elem_ctl), &[0.0; 4]);
+                    self.draw_aux.draw_vars.set_uniform(cx3d.cx, id!(elem_ctl), &[0.0; 4]);
                     self.draw_aux.draw_geometry(cx3d.cx, copy.geometry);
                     let (w, h) = self.elem_lut.size();
-                    self.draw_aux.draw_vars.set_uniform(cx3d.cx, live_id!(elem_ctl), &[w, h, STRIDE as f32, 1.0]);
+                    self.draw_aux.draw_vars.set_uniform(cx3d.cx, id!(elem_ctl), &[w, h, STRIDE as f32, 1.0]);
                     cx3d.end_scene_3d();
                     self.draw_calls += 1;
                 }
@@ -3482,9 +3482,9 @@ impl FabViewport {
                 let cortao_from_aux = Mat4f::mul(&Mat4f { v: camera.view_from_world }, &fab_state.view.invert());
                 let prepass = self.ssao.prepass_draw_mut().unwrap();
                 let vars = &mut prepass.draw_super.draw_vars;
-                set_texture_named(vars, cx.cx, live_id!(depth_tex), &self.aux_texture);
-                vars.set_uniform(cx.cx, live_id!(u_aux_inv_projection), &fab_state.projection.invert().v);
-                vars.set_uniform(cx.cx, live_id!(u_cortao_from_aux), &cortao_from_aux.v);
+                set_texture_named(vars, cx.cx, id!(depth_tex), &self.aux_texture);
+                vars.set_uniform(cx.cx, id!(u_aux_inv_projection), &fab_state.projection.invert().v);
+                vars.set_uniform(cx.cx, id!(u_cortao_from_aux), &cortao_from_aux.v);
                 let table = self.ssao_table.get_or_insert_with(|| CortaoTable::new(cx.cx, CortaoTier::High.rays()));
                 let reset = self.ssao_reset || self.ssao_ortho != Some(camera.ortho) || self.ssao_floor != Some(min_occluder);
                 if reset {
@@ -3649,13 +3649,13 @@ impl FabViewport {
                 // This is the display target: glass uses the opaque quad's exact exposure
                 // and balance, and samples aux rather than feeding its depth or AO.
                 let comp = &self.draw_comp.draw_super.draw_vars;
-                for name in [live_id!(u_exposure), live_id!(u_balance)] {
+                for name in [id!(u_exposure), id!(u_balance)] {
                     if let Some((at, len)) = comp.uniform_range(cx.cx, name) {
                         self.draw_glass.draw_vars.set_uniform(cx.cx, name, &comp.dyn_uniforms[at..at + len]);
                     }
                 }
                 let (cut, _) = cut_planes(layer_cut(state));
-                self.draw_glass.draw_vars.set_uniform(cx.cx, live_id!(clip_cut), &cut);
+                self.draw_glass.draw_vars.set_uniform(cx.cx, id!(clip_cut), &cut);
                 let camera = state.view.camera(self.pane);
                 scene.glass_layer.order(camera.eye, camera.forward(), state, poses, self.pane);
                 let renderer = Self::pane_renderer(scene.host == Some(self.pane), &mut scene.renderer, &mut self.review, &scene.model_id);
@@ -3668,7 +3668,7 @@ impl FabViewport {
             }
             if scene.xray_layer.shown_under(state, poses) > 0 {
                 let (cut, _) = cut_planes(layer_cut(state));
-                self.draw_xray.draw_vars.set_uniform(cx.cx, live_id!(clip_cut), &cut);
+                self.draw_xray.draw_vars.set_uniform(cx.cx, id!(clip_cut), &cut);
                 let camera = state.view.camera(self.pane);
                 let hovered = self.comp_key.and_then(|(element, _, _, _, _)| element);
                 scene.xray_layer.order(camera.eye, camera.forward(), state, poses, self.pane, hovered);
@@ -5924,7 +5924,7 @@ impl Widget for FabViewport {
 
         // ---- back into the 2D pass ----------------------------------------
         let ao_debug = self.debug_view as u32 == 3 && self.ssao_on && self.ssao_texture.is_some();
-        self.draw_bg.draw_super.draw_vars.set_uniform(cx.cx, live_id!(u_ao_debug), &[if ao_debug { 1.0 } else { 0.0 }]);
+        self.draw_bg.draw_super.draw_vars.set_uniform(cx.cx, id!(u_ao_debug), &[if ao_debug { 1.0 } else { 0.0 }]);
         let normal_view = match self.debug_view as u32 {
             1 | 21..=26 => { self.draw_bg.set_scene_texture(&self.lit_texture); false }
             2 => { self.draw_bg.set_scene_texture(&self.aux_texture); false }
@@ -5953,15 +5953,15 @@ impl Widget for FabViewport {
             cx.make_child_pass_id(self.bloom.last_pass_id().unwrap_or_else(|| self.glow_pass.draw_pass_id()));
             let halo = self.bloom.bloom().filter(|_| self.bloom.levels() > 0);
             let vars = &mut self.draw_glow_over.draw_super.draw_vars;
-            set_texture_named(vars, cx.cx, live_id!(picture), self.still_aa.output().unwrap_or(&self.comp_texture));
-            set_texture_named(vars, cx.cx, live_id!(lit), &self.lit_texture);
-            set_texture_named(vars, cx.cx, live_id!(glow), &self.glow_texture);
-            set_texture_named(vars, cx.cx, live_id!(halo), halo.unwrap_or(&self.glow_texture));
+            set_texture_named(vars, cx.cx, id!(picture), self.still_aa.output().unwrap_or(&self.comp_texture));
+            set_texture_named(vars, cx.cx, id!(lit), &self.lit_texture);
+            set_texture_named(vars, cx.cx, id!(glow), &self.glow_texture);
+            set_texture_named(vars, cx.cx, id!(halo), halo.unwrap_or(&self.glow_texture));
             let f = if halo.is_some() { GLARE_FRACTION } else { 0.0 };
-            vars.set_uniform(cx.cx, live_id!(u_glow), &[f, f / self.bloom.levels().max(1) as f32, self.glow_white, 0.0]);
+            vars.set_uniform(cx.cx, id!(u_glow), &[f, f / self.bloom.levels().max(1) as f32, self.glow_white, 0.0]);
             let dpi = cx.current_dpi_factor() as f32;
             let px = vec2((rect.size.x as f32 * dpi).max(1.0), (rect.size.y as f32 * dpi).max(1.0));
-            vars.set_uniform(cx.cx, live_id!(u_texel), &[1.0 / px.x, 1.0 / px.y, px.x, px.y]);
+            vars.set_uniform(cx.cx, id!(u_texel), &[1.0 / px.x, 1.0 / px.y, px.x, px.y]);
             self.draw_glow_over.mirror_x = self.draw_bg.mirror_x;
             self.draw_glow_over.draw_abs(cx, rect);
         }
@@ -5970,8 +5970,8 @@ impl Widget for FabViewport {
         if let Some((fx, span)) = self.rebuild_uniforms(cx, rect, state) {
             let v = &mut self.draw_rebuild.draw_super.draw_vars;
             v.set_texture(0, &self.aux_texture);
-            v.set_uniform(cx.cx, live_id!(u_rebuild), &fx);
-            v.set_uniform(cx.cx, live_id!(u_rebuild_span), &span);
+            v.set_uniform(cx.cx, id!(u_rebuild), &fx);
+            v.set_uniform(cx.cx, id!(u_rebuild_span), &span);
             // Masked by the aux ids of the same picture: mirrored with it in a Through pane.
             self.draw_rebuild.mirror_x = self.draw_bg.mirror_x;
             self.draw_rebuild.draw_abs(cx, rect);

@@ -20,8 +20,8 @@ use makepad_widgets_core::*;
 use makepad_widgets_core::event::ScrollPhase;
 use makepad_widgets_core::scroll_bar::{ScrollAxis, ScrollBar, ScrollBarAction};
 
-const PART_MENU: LiveId = live_id!(fab_parts_context);
-const SWATCH_TRAY_MENU: LiveId = live_id!(fab_parts_swatch_tray);
+const PART_MENU: LiveId = id!(fab_parts_context);
+const SWATCH_TRAY_MENU: LiveId = id!(fab_parts_swatch_tray);
 const ORIGIN_FIELD_MAX: f64 = 400.0;
 /// How far a row of the parts tree sits in per level.
 const TREE_STEP: f64 = 12.0;
@@ -278,8 +278,8 @@ pub fn tree_rows(plate: &PlateInfo, annotations: &[AnnotationGroup]) -> Vec<Row>
 
 pub(crate) fn duplicate_menu(has: bool) -> Vec<MenuItem> {
     vec![
-        MenuItem::new(live_id!(part_duplicate_linked), "Duplicate (linked)").key(&keymap::shortcut(Key::DuplicateLinked)).enabled_if(has),
-        MenuItem::new(live_id!(part_duplicate_copy), "Duplicate as copy").key(&keymap::shortcut(Key::DuplicateCopy)).enabled_if(has),
+        MenuItem::new(id!(part_duplicate_linked), "Duplicate (linked)").key(&keymap::shortcut(Key::DuplicateLinked)).enabled_if(has),
+        MenuItem::new(id!(part_duplicate_copy), "Duplicate as copy").key(&keymap::shortcut(Key::DuplicateCopy)).enabled_if(has),
     ]
 }
 
@@ -293,7 +293,7 @@ pub(crate) fn material_menu(state: &AppState, objects: &[String]) -> MenuItem {
         if pos.all(|p| p == first) { first } else { None }
     };
     let has = !objects.is_empty() && !state.slice_blocks_edits() && !state.ui.in_mode(PlateMode::Mechanics);
-    MenuItem::new(live_id!(part_material), "Material").flyout(crate::print::colours::tray_menu(m, current)).enabled_if(has)
+    MenuItem::new(id!(part_material), "Material").flyout(crate::print::colours::tray_menu(m, current)).enabled_if(has)
 }
 
 pub(crate) fn part_menu(state: &AppState, objects: &[String], has: bool) -> Vec<MenuItem> {
@@ -306,24 +306,24 @@ pub(crate) fn part_menu(state: &AppState, objects: &[String], has: bool) -> Vec<
     let inserts: Vec<&PlatePart> = objects.iter().filter_map(|o| state.plate.parts.iter().find(|p| p.object == *o)).collect();
     if !inserts.is_empty() && inserts.iter().all(|p| p.insert && p.melt.is_empty()) {
         let on = inserts.iter().all(|p| p.embed);
-        items.push(MenuItem::new(live_id!(part_embed), "Print into its part (pause to place)").checked(on).enabled_if(has && !state.slice_blocks_edits()));
+        items.push(MenuItem::new(id!(part_embed), "Print into its part (pause to place)").checked(on).enabled_if(has && !state.slice_blocks_edits()));
         items.push(MenuItem::sep());
     }
     items.extend([
-        MenuItem::new(live_id!(part_cut), "Cut").key(&keymap::shortcut(Key::Cut)).enabled_if(has_any && can_edit),
-        MenuItem::new(live_id!(part_copy), "Copy").key(&keymap::shortcut(Key::Copy)).enabled_if(has_any && !in_mechanics),
-        MenuItem::new(live_id!(part_paste), "Paste").key(&keymap::shortcut(Key::Paste)).enabled_if(state.ui.has_clipboard && can_edit),
+        MenuItem::new(id!(part_cut), "Cut").key(&keymap::shortcut(Key::Cut)).enabled_if(has_any && can_edit),
+        MenuItem::new(id!(part_copy), "Copy").key(&keymap::shortcut(Key::Copy)).enabled_if(has_any && !in_mechanics),
+        MenuItem::new(id!(part_paste), "Paste").key(&keymap::shortcut(Key::Paste)).enabled_if(state.ui.has_clipboard && can_edit),
         MenuItem::sep(),
     ]);
     items.extend(duplicate_menu(has));
     let has_linked = !selected_linked_objects(state).is_empty()
         || objects.iter().any(|o| state.plate.parts.iter().find(|p| p.object == *o).is_some_and(|p| is_linked_instance(state, p)));
     if has_linked {
-        items.push(MenuItem::new(live_id!(part_make_real), "Make real").enabled_if(has && can_edit));
+        items.push(MenuItem::new(id!(part_make_real), "Make real").enabled_if(has && can_edit));
     }
     items.extend([
-        MenuItem::new(live_id!(part_delete), "Delete").key(&keymap::shortcut(Key::Delete)).enabled_if(has),
-        MenuItem::new(live_id!(part_delete_script), "Delete script (all linked instances)").enabled_if(has),
+        MenuItem::new(id!(part_delete), "Delete").key(&keymap::shortcut(Key::Delete)).enabled_if(has),
+        MenuItem::new(id!(part_delete_script), "Delete script (all linked instances)").enabled_if(has),
     ]);
     items
 }
@@ -339,13 +339,13 @@ pub(crate) fn assign_tray(state: &AppState, objects: Vec<String>, pos: crate::pr
 /// Clone/copy each selected placement once, even when a script emits several parts.
 pub fn duplicate_selected(cx: &mut Cx, state: &AppState, copy: bool) {
     let objects = selected_parts(state).into_iter().map(|i| state.plate.parts[i].object.clone()).collect::<Vec<_>>();
-    part_menu_action(cx, state, &objects, if copy { live_id!(part_duplicate_copy) } else { live_id!(part_duplicate_linked) });
+    part_menu_action(cx, state, &objects, if copy { id!(part_duplicate_copy) } else { id!(part_duplicate_linked) });
 }
 
 /// One selection, one action and one undo step; the worker resolves and orders placements.
 pub fn delete_selected(cx: &mut Cx, state: &AppState) {
     let objects = selected_parts(state).into_iter().map(|i| state.plate.parts[i].object.clone()).collect::<Vec<_>>();
-    part_menu_action(cx, state, &objects, live_id!(part_delete));
+    part_menu_action(cx, state, &objects, id!(part_delete));
 }
 
 pub(crate) fn part_menu_action(cx: &mut Cx, state: &AppState, objects: &[String], pick: LiveId) -> bool {
@@ -355,7 +355,7 @@ pub(crate) fn part_menu_action(cx: &mut Cx, state: &AppState, objects: &[String]
         }
         return true;
     }
-    if pick == live_id!(part_embed) {
+    if pick == id!(part_embed) {
         let inserts: Vec<&PlatePart> = objects.iter().filter_map(|o| state.plate.parts.iter().find(|p| p.object == *o && p.insert && p.melt.is_empty())).collect();
         if !inserts.is_empty() && !state.slice_blocks_edits() {
             let embed = !inserts.iter().all(|p| p.embed);
@@ -363,14 +363,14 @@ pub(crate) fn part_menu_action(cx: &mut Cx, state: &AppState, objects: &[String]
         }
         return true;
     }
-    if pick == live_id!(part_cut) || pick == live_id!(part_copy) || pick == live_id!(part_paste) {
+    if pick == id!(part_cut) || pick == id!(part_copy) || pick == id!(part_paste) {
         if !state.ui.in_mode(PlateMode::Mechanics) {
-            let cmd = if pick == live_id!(part_cut) { "cut" } else if pick == live_id!(part_copy) { "copy" } else { "paste" };
+            let cmd = if pick == id!(part_cut) { "cut" } else if pick == id!(part_copy) { "copy" } else { "paste" };
             cx.action(ShellAction::Command(cmd.into()));
         }
         return true;
     }
-    if pick == live_id!(part_make_real) {
+    if pick == id!(part_make_real) {
         if !state.ui.in_mode(PlateMode::Mechanics) && !state.slice_blocks_edits() {
             let linked: Vec<String> = objects
                 .iter()
@@ -383,10 +383,10 @@ pub(crate) fn part_menu_action(cx: &mut Cx, state: &AppState, objects: &[String]
         }
         return true;
     }
-    let linked = pick == live_id!(part_duplicate_linked);
-    let copy = pick == live_id!(part_duplicate_copy);
-    let delete = pick == live_id!(part_delete);
-    let script = pick == live_id!(part_delete_script);
+    let linked = pick == id!(part_duplicate_linked);
+    let copy = pick == id!(part_duplicate_copy);
+    let delete = pick == id!(part_delete);
+    let script = pick == id!(part_delete_script);
     if !(linked || copy || delete || script) { return false; }
     if state.ui.in_mode(PlateMode::Mechanics) { return true; }
     // Deletion stays available in a slice; the app explains a read-only Monitor view.
@@ -1461,8 +1461,8 @@ impl FabPartsPanel {
         if let RowKind::Measurement(index) = row.kind {
             let has = index < state.measurements.len() && !state.slice_blocks_edits() && !state.ui.in_mode(PlateMode::Mechanics);
             let items = vec![
-                MenuItem::new(live_id!(part_rename), "Rename").key(&keymap::shortcut(Key::Rename)).enabled_if(has),
-                MenuItem::new(live_id!(annotation_delete), "Delete").key(&keymap::shortcut(Key::Delete)).enabled_if(has),
+                MenuItem::new(id!(part_rename), "Rename").key(&keymap::shortcut(Key::Rename)).enabled_if(has),
+                MenuItem::new(id!(annotation_delete), "Delete").key(&keymap::shortcut(Key::Delete)).enabled_if(has),
             ];
             self.context_objects.clear();
             self.context_row = Some(row.key);
@@ -1480,7 +1480,7 @@ impl FabPartsPanel {
         let has = !self.context_objects.is_empty() && !state.ui.in_mode(PlateMode::Mechanics);
         let mut items = part_menu(state, &self.context_objects, has);
         items.push(MenuItem::sep());
-        items.push(MenuItem::new(live_id!(part_rename), "Rename").key(&keymap::shortcut(Key::Rename)).enabled_if(has && !state.slice_blocks_edits()));
+        items.push(MenuItem::new(id!(part_rename), "Rename").key(&keymap::shortcut(Key::Rename)).enabled_if(has && !state.slice_blocks_edits()));
         if !selected_row { self.select_row(cx, scope, row, false); }
         else { self.focus_row(cx, scope, row.key); }
         self.context_row = Some(row.key);
@@ -1883,11 +1883,11 @@ impl Widget for FabPartsPanel {
             }
         }
         if let Some(pick) = menu_picked(actions, PART_MENU) {
-            if pick == live_id!(part_rename) {
+            if pick == id!(part_rename) {
                 if let Some(row) = self.tree.iter().find(|r| Some(r.key) == self.context_row).cloned() {
                     self.begin_rename(cx, scope, &row);
                 }
-            } else if pick == live_id!(annotation_delete) {
+            } else if pick == id!(annotation_delete) {
                 if let Some(state) = scope.data.get::<AppState>() {
                     if !state.slice_blocks_edits() && !state.ui.in_mode(PlateMode::Mechanics) {
                         if let Some(action) = self.tree.iter().find(|r| Some(r.key) == self.context_row).and_then(|row| row.measurement_action(RowCommand::Delete)) {
@@ -2192,7 +2192,7 @@ impl Widget for FabPartsPanel {
                 if tree {
                     // under its part's text: the row's indent, past the swatch
                     let indent = 10.0 + TREE_STEP * depth(&self.tree, &self.tree[i]) as f64 + 14.0;
-                    let item = list.item(cx, pos, live_id!(Features));
+                    let item = list.item(cx, pos, id!(Features));
                     let key = self.tree[i].key;
                     let open = self.reveal.get(&key).map_or(if self.closed_trees.contains(&key) { 0.0 } else { 1.0 }, |(now, _)| *now);
                     if let (Some(instance), Some(mut t)) = (self.tree_of.get(&key), item.borrow_mut::<crate::ui::code::FabFeatureTree>()) {
@@ -2211,11 +2211,11 @@ impl Widget for FabPartsPanel {
                     continue;
                 }
                 let (row, shown) = (&self.tree[i], &mut self.rows[i]);
-                let item = list.item(cx, pos, live_id!(Row));
+                let item = list.item(cx, pos, id!(Row));
                 let sel = if shown.selected { 1.0 } else { 0.0 };
                 let indent = 6.0 + TREE_STEP * depth(&self.tree, row) as f64;
                 if let Some(mut view) = item.as_view().borrow_mut() {
-                    view.draw_bg.set_dyn_instance(cx, live_id!(selected), &[sel]);
+                    view.draw_bg.set_dyn_instance(cx, id!(selected), &[sel]);
                 }
                 if let Some(mut clip) = item.view(cx, ids!(content_clip)).borrow_mut() {
                     clip.layout.padding.left = indent;
@@ -2229,7 +2229,7 @@ impl Widget for FabPartsPanel {
                 let sw = item.view(cx, ids!(swatch));
                 sw.set_visible(cx, row.is_part());
                 if let Some(mut sw) = sw.borrow_mut() {
-                    sw.draw_bg.set_dyn_instance(cx, live_id!(color), &[r, g, b, 1.0]);
+                    sw.draw_bg.set_dyn_instance(cx, id!(color), &[r, g, b, 1.0]);
                 }
                 item.label(cx, ids!(swatch.slot)).set_text(cx, &shown.slot);
                 let engine_tip_w = item.widget(cx, ids!(text.title.title_row.engine_tip));
@@ -2248,7 +2248,7 @@ impl Widget for FabPartsPanel {
             ids!(text.size).as_slice(),
         ] {
                     if let Some(mut label) = item.label(cx, path).borrow_mut() {
-                        label.draw_text.set_dyn_instance(cx, live_id!(row_alpha), &[alpha]);
+                        label.draw_text.set_dyn_instance(cx, id!(row_alpha), &[alpha]);
                     }
                 }
                 item.label(cx, ids!(text.title.title_row.name)).set_text(cx, &row.name);
@@ -2435,7 +2435,7 @@ impl ScriptHook for FabColorRows {
             if let Some(obj) = value.as_object() {
                 vm.vec_with(obj, |vm, vec| {
                     for kv in vec {
-                        if kv.key.as_id() == Some(live_id!(Row)) {
+                        if kv.key.as_id() == Some(id!(Row)) {
                             if let Some(row) = kv.value.as_object() { self.template = Some(vm.new_object_ref(row)); }
                         }
                     }
@@ -2477,7 +2477,7 @@ impl Widget for FabColorRows {
         };
         cx.begin_turtle(walk, self.layout);
         self.rows.sync(cx, self.uid, self.template.as_ref(), colours.iter().map(|(row, _)| {
-            let role = if row.name == base { live_id!(base) } else { live_id!(paint) };
+            let role = if row.name == base { id!(base) } else { id!(paint) };
             role.bytes_append(row.name.as_bytes())
         }));
         for ((row, paint), w) in colours.into_iter().zip(self.rows.iter()) {
@@ -3206,9 +3206,9 @@ impl Widget for FabPartPanel {
         // (`section_reorder`): first, and with its animation's frames too. `body.rest` has
         // `new_batch: true`, so redrawing `self.view` alone skips re-recording the sections.
         if matches!(event, Event::MouseDown(_) | Event::MouseMove(_) | Event::MouseUp(_) | Event::NextFrame(_)) {
-            let order: Vec<(LiveId, WidgetRef, WidgetRef)> = [(live_id!(transform_slot), live_id!(transform)), (live_id!(params_slot), live_id!(params)), (live_id!(colours_slot), live_id!(colours)), (live_id!(issues_slot), live_id!(issues))]
+            let order: Vec<(LiveId, WidgetRef, WidgetRef)> = [(id!(transform_slot), id!(transform)), (id!(params_slot), id!(params)), (id!(colours_slot), id!(colours)), (id!(issues_slot), id!(issues))]
                 .into_iter().map(|(slot, id)| (slot, self.view.widget(cx, &[id]), self.view.widget(cx, &[slot]))).collect();
-            if crate::ui::widgets::section_reorder(cx, event, live_id!(part_sections), &order, self.view.area()) {
+            if crate::ui::widgets::section_reorder(cx, event, id!(part_sections), &order, self.view.area()) {
                 self.view.view(cx, ids!(body.rest)).redraw(cx);
             }
         }
@@ -3333,7 +3333,7 @@ impl Widget for FabPartPanel {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         // the sections in the order they were dragged into
         let rest = self.view.widget(cx, ids!(rest));
-        crate::ui::widgets::apply_section_order(cx, live_id!(part_sections), &rest);
+        crate::ui::widgets::apply_section_order(cx, id!(part_sections), &rest);
         if let Some(state) = scope.data.get::<AppState>() {
             // As it shows now: a part being placed reads where it is, not where it was.
             let part = active_part(state).map(|i| (i, shown_part(state, &state.plate.parts[i])));
@@ -3468,7 +3468,7 @@ mod tree_tests {
         let objects = vec!["bracket/body".into(), "bracket~1/body".into()];
         // Keep the action visible to the app so Monitor can explain the restriction.
         let actions = cx.capture_actions(|cx| {
-            assert!(part_menu_action(cx, &state, &objects, live_id!(part_delete)));
+            assert!(part_menu_action(cx, &state, &objects, id!(part_delete)));
         });
         let deletions: Vec<_> = actions.iter().filter_map(|a| a.downcast_ref::<PartAction>()).collect();
         assert_eq!(deletions, [&PartAction::DeleteParts { objects }]);

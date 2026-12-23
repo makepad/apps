@@ -202,8 +202,8 @@ mod tests {
         let subject = page.widget(&cx, &id_path("subject"));
         let bar = subject.borrow::<PillNav>().expect("the subject is a PillNav");
         let ids: Vec<LiveId> = bar.items().iter().map(|item| item.id).collect();
-        assert_eq!(ids, vec![live_id!(overview), live_id!(build), live_id!(learn), live_id!(pricing), live_id!(contact)]);
-        assert_eq!(bar.current(), Some(live_id!(overview)));
+        assert_eq!(ids, vec![id!(overview), id!(build), id!(learn), id!(pricing), id!(contact)]);
+        assert_eq!(bar.current(), Some(id!(overview)));
         let build = &bar.items()[1];
         assert_eq!(build.links.len(), 5);
         assert_eq!(build.links.iter().filter(|link| link.group == "Ship").count(), 2, "Build has two columns");
@@ -217,7 +217,7 @@ mod tests {
         let folded = folded.borrow::<PillNav>().expect("folded is a PillNav");
         assert!(folded.compact, "the folded bar is folded");
         assert_eq!(folded.items().len(), 4);
-        assert_eq!(folded.current(), Some(live_id!(overview)), "the folded pill says where you are");
+        assert_eq!(folded.current(), Some(id!(overview)), "the folded pill says where you are");
         assert_eq!(Widget::text(&*folded), "Overview", "and its word is the current item, not Menu");
         drop(folded);
 

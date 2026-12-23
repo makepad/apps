@@ -1135,31 +1135,31 @@ impl App {
             return true;
         }
         if let ShellAction::ColourPictureDialog = action {
-            let dialog = FileDialog::new().set_title("Print a picture in colour".into()).set_id(live_id!(fab_colour_picture))
+            let dialog = FileDialog::new().set_title("Print a picture in colour".into()).set_id(id!(fab_colour_picture))
                 .add_filter("Pictures".into(), img2mesh::PICTURE_EXTENSIONS.iter().map(|e| e.to_string()).collect());
             cx.open_select_file_dialog(dialog);
             return true;
         }
         if let ShellAction::LoadMatcapDialog = action {
-            let dialog = FileDialog::new().set_title("Load a matcap image".into()).set_id(live_id!(fab_load_matcap))
+            let dialog = FileDialog::new().set_title("Load a matcap image".into()).set_id(id!(fab_load_matcap))
                 .add_filter("Matcap images".into(), fab::matcap::MATCAP_EXTENSIONS.iter().map(|e| e.to_string()).collect());
             cx.open_select_file_dialog(dialog);
             return true;
         }
         if let ShellAction::LoadEnvironmentExrDialog = action {
-            let dialog = FileDialog::new().set_title("Load OpenEXR HDRI environment".into()).set_id(live_id!(fab_load_hdri_exr))
+            let dialog = FileDialog::new().set_title("Load OpenEXR HDRI environment".into()).set_id(id!(fab_load_hdri_exr))
                 .add_filter("OpenEXR HDRI".into(), vec!["exr".into()]);
             cx.open_select_file_dialog(dialog);
             return true;
         }
         if let ShellAction::ExportRenderExrDialog = action {
-            let dialog = FileDialog::new().set_title("Export HDR OpenEXR (+ AOVs)".into()).set_id(live_id!(fab_export_exr))
+            let dialog = FileDialog::new().set_title("Export HDR OpenEXR (+ AOVs)".into()).set_id(id!(fab_export_exr))
                 .add_filter("OpenEXR".into(), vec!["exr".into()]);
             cx.open_save_file_dialog(dialog);
             return true;
         }
         if let ShellAction::ExportRenderPngDialog = action {
-            let dialog = FileDialog::new().set_title("Export Product Shot PNG".into()).set_id(live_id!(fab_export_png))
+            let dialog = FileDialog::new().set_title("Export Product Shot PNG".into()).set_id(id!(fab_export_png))
                 .add_filter("PNG image".into(), vec!["png".into()]);
             cx.open_save_file_dialog(dialog);
             return true;
@@ -1304,7 +1304,7 @@ impl App {
         }
         if previous_workspace != self.state.ui.workspaces.current && !self.state.ui.shows(Family::Plate) {
             // The old dock still has the stage here. Once the new layout loads it gets no draw.
-            let plate = self.ui.dock(cx, ids!(dock)).item(live_id!(tab_viewport));
+            let plate = self.ui.dock(cx, ids!(dock)).item(id!(tab_viewport));
             if let Some(mut stage) = plate.borrow_mut::<fab::ui::stage::FabStage>() {
                 stage.park(cx, &mut self.state);
             };
@@ -3083,7 +3083,7 @@ impl App {
     /// a `FileDialogAction` (see `handle_actions`). Mesh files open a new plate.
     fn open_dialog(&mut self, cx: &mut Cx) {
         let kinds = |d: FileDialog, label: &str, ext: &[&str]| d.add_filter(label.into(), ext.iter().map(|e| e.to_string()).collect());
-        let dialog = FileDialog::new().set_title("Open a model".into()).set_id(live_id!(fab_open));
+        let dialog = FileDialog::new().set_title("Open a model".into()).set_id(id!(fab_open));
         let dialog = kinds(dialog, "Fab plates and scripts", &["splash"]);
         let dialog = kinds(dialog, "Meshes and plates", &["stl", "obj", "glb", "gltf", "3mf"]);
         let dialog = kinds(dialog, "Pictures (made into a part by the AI hub)", img2mesh::PICTURE_EXTENSIONS);
@@ -3104,7 +3104,7 @@ impl App {
             n => n.to_string(),
         };
         let stem = name.split('.').next().unwrap_or(&name).to_string();
-        let dialog = FileDialog::new().set_title("Save plate as".into()).set_id(live_id!(fab_save_as))
+        let dialog = FileDialog::new().set_title("Save plate as".into()).set_id(id!(fab_save_as))
             .set_filename(format!("{stem}.fab.splash"))
             .add_filter("Fab plates".into(), vec!["splash".into()]);
         let folder = self.status.path.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()))
@@ -3118,13 +3118,13 @@ impl App {
     }
 
     fn import_dialog(&mut self, cx: &mut Cx) {
-        let dialog = FileDialog::new().set_title("Import meshes".into()).set_id(live_id!(fab_import))
+        let dialog = FileDialog::new().set_title("Import meshes".into()).set_id(id!(fab_import))
             .add_filter("Meshes and plates".into(), fab_ai::import::EXTENSIONS.iter().map(|e| e.to_string()).collect());
         cx.open_select_file_dialog(dialog);
     }
 
     fn import_profiles_dialog(&mut self, cx: &mut Cx) {
-        let dialog = FileDialog::new().set_title("Import printer profiles".into()).set_id(live_id!(fab_import_profiles))
+        let dialog = FileDialog::new().set_title("Import printer profiles".into()).set_id(id!(fab_import_profiles))
             .add_filter("Printer profiles".into(), PROFILE_EXTENSIONS.iter().map(|e| e.to_string()).collect());
         cx.open_select_file_dialog(dialog);
     }
@@ -3134,7 +3134,7 @@ impl App {
     }
 
     fn image_to_part_dialog(&mut self, cx: &mut Cx) {
-        let dialog = FileDialog::new().set_title("Make a part from an image".into()).set_id(live_id!(fab_image_to_part))
+        let dialog = FileDialog::new().set_title("Make a part from an image".into()).set_id(id!(fab_image_to_part))
             .add_filter("Pictures".into(), img2mesh::PICTURE_EXTENSIONS.iter().map(|e| e.to_string()).collect());
         cx.open_select_file_dialog(dialog);
     }
@@ -9171,48 +9171,48 @@ impl MatchEvent for App {
             follow |= action.downcast_ref::<fab::print::PrintAction>().is_some_and(|a|
                 !matches!(a, fab::print::PrintAction::StartJob { ticket, .. } if ticket.printer != self.state.print.links.picked));
             if let Some(FileDialogAction::SaveFileSelected { id, path }) = action.downcast_ref::<FileDialogAction>() {
-                if *id == live_id!(fab_save_as) {
+                if *id == id!(fab_save_as) {
                     self.model_command("save", &[("path", json::s(path.to_string_lossy()))], false);
                 }
-                if *id == live_id!(fab_export_exr) {
+                if *id == id!(fab_export_exr) {
                     let mut p = path.clone();
                     if p.extension().is_none() { p.set_extension("exr"); }
                     cx.action(ShellAction::ExportRenderToPath { path: p, exr: true });
                 }
-                if *id == live_id!(fab_export_png) {
+                if *id == id!(fab_export_png) {
                     let mut p = path.clone();
                     if p.extension().is_none() { p.set_extension("png"); }
                     cx.action(ShellAction::ExportRenderToPath { path: p, exr: false });
                 }
             }
             if let Some(FileDialogAction::FileSelected { id, paths }) = action.downcast_ref::<FileDialogAction>() {
-                if *id == live_id!(fab_import) {
+                if *id == id!(fab_import) {
                     for path in paths { cx.action(ShellAction::ImportFile(path.clone())); }
                 }
-                if *id == live_id!(fab_open) {
+                if *id == id!(fab_open) {
                     for path in paths {
                         cx.action(ShellAction::OpenFile(path.clone()));
                     }
                 }
-                if *id == live_id!(fab_import_profiles) {
+                if *id == id!(fab_import_profiles) {
                     for path in paths {
                         self.import_profiles(path.clone());
                         changed = true;
                     }
                 }
-                if *id == live_id!(fab_image_to_part) {
+                if *id == id!(fab_image_to_part) {
                     for path in paths {
                         self.image_to_part(path.clone());
                         changed = true;
                     }
                 }
-                if *id == live_id!(fab_colour_picture) {
+                if *id == id!(fab_colour_picture) {
                     for path in paths {
                         self.colour_picture(path.clone());
                         changed = true;
                     }
                 }
-                if *id == live_id!(fab_load_hdri_exr) {
+                if *id == id!(fab_load_hdri_exr) {
                     if let Some(path) = paths.first() {
                         match fab::api::load_environment_exr(path) {
                             Ok(light) => {
@@ -9227,7 +9227,7 @@ impl MatchEvent for App {
                         }
                     }
                 }
-                if *id == live_id!(fab_load_matcap) {
+                if *id == id!(fab_load_matcap) {
                     if let Some(path) = paths.first() {
                         match fab::matcap::MatcapImage::from_file(path) {
                             Ok(img) => {
@@ -9921,7 +9921,7 @@ impl MatchEvent for App {
         let caption = self.ui.widget(cx, ids!(caption_label.caption));
         fab::ui::topbar::handle_actions(cx, &caption, actions, &self.state);
         // Modify: a feature, a shape edit or a print settings box on the selected part (3D bar).
-        let modify = live_id!(fab_modify);
+        let modify = id!(fab_modify);
         if let Some(anchor) = fab::ui::popover::dropdown_clicked(actions, modify) {
             let has_part = fab::ui::parts::active_part(&self.state).is_some();
             fab::ui::popover::open_menu(cx, modify, code_edit::modify_menu(has_part), anchor, fab::ui::popover::MenuPlace::Below);

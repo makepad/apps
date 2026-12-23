@@ -921,7 +921,7 @@ impl CalculatorView {
     /// It won't push or pop mid-swipe, so we end any swipe first.
     fn sync_navigation(&mut self, cx: &mut Cx) {
         let navigation = self.stack_navigation(cx, ids!(navigation));
-        let page = (self.ui.route == Route::History).then_some(live_id!(history_page));
+        let page = (self.ui.route == Route::History).then_some(id!(history_page));
         if navigation.destination_view() == page {
             return;
         }
@@ -1403,7 +1403,7 @@ impl CalculatorView {
             if index >= n {
                 continue;
             }
-            let item = list.item(cx, index, live_id!(Item));
+            let item = list.item(cx, index, id!(Item));
             let entry = &self.doc.history[index];
             item.label(cx, ids!(expression))
                 .set_text(cx, &display_expression(&entry.source));
@@ -1846,10 +1846,10 @@ mod tests {
     fn open_history(cx: &mut Cx, view: &mut CalculatorView) -> StackNavigationRef {
         view.dispatch(cx, Command::OpenHistory);
         let navigation = view.stack_navigation(cx, ids!(navigation));
-        let page = navigation.view_by_id(cx, live_id!(history_page));
+        let page = navigation.view_by_id(cx, id!(history_page));
         let actions = cx.capture_actions(|cx| cx.widget_action(page.widget_uid(), StackNavigationTransitionAction::ShowDone));
         view.handle_event(cx, &Event::Actions(actions), &mut Scope::empty());
-        assert_eq!(navigation.current_view(), Some(live_id!(history_page)));
+        assert_eq!(navigation.current_view(), Some(id!(history_page)));
         assert!(!navigation.is_transitioning());
         navigation
     }

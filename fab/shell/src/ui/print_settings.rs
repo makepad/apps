@@ -17,7 +17,7 @@ use makepad_widgets_core::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-const COPY_MENU: LiveId = live_id!(fab_slicer_copy);
+const COPY_MENU: LiveId = id!(fab_slicer_copy);
 const COPY_TO_OTHERS: LiveId = LiveId(u64::MAX);
 
 /// Choices up to this many sit as tabs in the row; more open a menu.
@@ -190,7 +190,7 @@ fn setting_ids() -> &'static [SettingIds] {
 }
 
 /// The Slicer's key in the sections' order (`widgets::section_reorder`).
-const SLICER_ORDER: LiveId = live_id!(slicer_sections);
+const SLICER_ORDER: LiveId = id!(slicer_sections);
 
 /// The setting groups in the order the person dragged them into (the table's order before any
 /// drag, and for any group never moved).
@@ -907,7 +907,7 @@ impl FabSlicerRows {
 
     fn head(&mut self, cx: &mut Cx, group: SettingGroup, overrides: usize) -> Option<WidgetRef> {
         let id = head_id(group);
-        let w = self.item(cx, id, live_id!(Head))?;
+        let w = self.item(cx, id, id!(Head))?;
         w.label(cx, ids!(hdr.title)).set_text(cx, group.title());
         let count = if overrides == 0 { String::new() } else { plural(overrides, "override") };
         w.label(cx, ids!(hdr.count)).set_text(cx, &count);
@@ -1019,7 +1019,7 @@ impl FabSlicerRows {
                 let ids = &setting_ids()[index];
                 if let Some(mode) = ids.mode {
                     if s.label != s.mode {
-                        if let Some(w) = self.item(cx, mode, live_id!(Mode)) {
+                        if let Some(w) = self.item(cx, mode, id!(Mode)) {
                             w.set_visible(cx, true);
                             w.label(cx, ids!(value.title)).set_text(cx, s.mode);
                             self.rows.push((mode, None));
@@ -1027,11 +1027,11 @@ impl FabSlicerRows {
                     }
                 }
                 let template = match s.kind {
-                    SettingKind::Bool => live_id!(Bool),
-                    SettingKind::Number { .. } => live_id!(Num),
-                    SettingKind::Choice(c) if c.len() <= TAB_CHOICES && s.common.is_empty() => live_id!(Choice),
-                    SettingKind::Choice(_) if !s.common.is_empty() => live_id!(PickNotes),
-                    SettingKind::Choice(_) => live_id!(Pick),
+                    SettingKind::Bool => id!(Bool),
+                    SettingKind::Number { .. } => id!(Num),
+                    SettingKind::Choice(c) if c.len() <= TAB_CHOICES && s.common.is_empty() => id!(Choice),
+                    SettingKind::Choice(_) if !s.common.is_empty() => id!(PickNotes),
+                    SettingKind::Choice(_) => id!(Pick),
                 };
                 let Some(w) = self.item(cx, ids.row, template) else { continue };
                 w.set_visible(cx, true);
@@ -1104,7 +1104,7 @@ impl Widget for FabSlicerRows {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        crate::ui::widgets::section_headers(cx, event, self.items.iter().filter(|(_, (_, t))| *t == live_id!(Head)).map(|(_, (w, _))| w));
+        crate::ui::widgets::section_headers(cx, event, self.items.iter().filter(|(_, (_, t))| *t == id!(Head)).map(|(_, (w, _))| w));
         let claimed_before = event.pointer_claimed_area();
         for group in SettingGroup::ALL {
             if let Some((w, _)) = self.items.get(&head_id(group)) {

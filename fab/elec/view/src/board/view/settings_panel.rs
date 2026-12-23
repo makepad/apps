@@ -286,7 +286,7 @@ impl BoardPane {
         let height = self.settings.area().rect(cx).size.y.max(298.0);
         let x = (anchor.pos.x + anchor.size.x + 8.0).min(pane.pos.x + pane.size.x - width - 4.0).max(pane.pos.x);
         let y = anchor.pos.y.min(pane.pos.y + pane.size.y - height - 4.0).max(pane.pos.y);
-        cx.widget_tree_insert_child(self.uid, live_id!(settings), self.settings.clone());
+        cx.widget_tree_insert_child(self.uid, id!(settings), self.settings.clone());
         let mut walk = self.settings.walk(cx).with_abs_pos(dvec2(x, y));
         walk.width = Size::Fixed(width);
         self.settings.draw_walk_all(cx, scope, walk);

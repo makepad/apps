@@ -1347,7 +1347,7 @@ struct AnswerDrag {
     outside: bool,
 }
 
-const ANSWER_DRAG: LiveId = live_id!(elec_answer);
+const ANSWER_DRAG: LiveId = id!(elec_answer);
 
 pub(super) const PAD: f64 = 8.0;
 pub(super) const GAP: f64 = 4.0;

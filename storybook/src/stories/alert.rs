@@ -125,7 +125,7 @@ fn overview_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
     for path in closables {
         let alert = root.alert(cx, path);
         if alert.closed(actions) {
-            let n = crate::stories::bump(live_id!(alert_overview_closed));
+            let n = crate::stories::bump(id!(alert_overview_closed));
             let key = alert.dismissed(actions).unwrap_or_default();
             let text = if key.is_empty() {
                 format!("closed {n}")

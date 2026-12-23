@@ -509,9 +509,9 @@ pub fn dropdown_clicked(actions: &Actions, tag: LiveId) -> Option<Rect> {
 mod tests {
     use super::*;
 
-    const A: LiveId = live_id!(popup_a);
-    const B: LiveId = live_id!(popup_b);
-    const C: LiveId = live_id!(popup_c);
+    const A: LiveId = id!(popup_a);
+    const B: LiveId = id!(popup_b);
+    const C: LiveId = id!(popup_c);
 
     /// The shell's popup state and its buttons, wired the way `FabMenuLayer`
     /// and `FabDropdownButton` wire them: the layer is the only writer, each

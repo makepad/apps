@@ -50,7 +50,7 @@ fn floating_panel_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
         panel.open(cx);
     }
     if root.button(cx, ids!(underneath)).clicked(actions) {
-        let n = crate::stories::bump(live_id!(floating_under));
+        let n = crate::stories::bump(id!(floating_under));
         root.label(cx, ids!(under_note))
             .set_text(cx, &format!("pressed {n} times"));
     }

@@ -574,7 +574,7 @@ impl ScriptHook for FabPrinterJobs {
             }
         }
         if apply.is_reload() {
-            if let Some(template) = self.templates.get(&live_id!(Printer)) {
+            if let Some(template) = self.templates.get(&id!(Printer)) {
                 let v: ScriptValue = template.as_object().into();
                 for (_, w) in self.items.iter_mut() {
                     w.script_apply(vm, apply, scope, v);
@@ -594,7 +594,7 @@ impl FabPrinterJobs {
         if let Some(w) = self.items.get(&id) {
             return Some(w.clone());
         }
-        let value: ScriptValue = self.templates.get(&live_id!(Printer))?.as_object().into();
+        let value: ScriptValue = self.templates.get(&id!(Printer))?.as_object().into();
         let w = cx.with_vm(|vm| WidgetRef::script_from_value(vm, value));
         cx.widget_tree_insert_child(self.uid, id, w.clone());
         // open at first: the printer in use, and one with a job on its way or printing
@@ -649,7 +649,7 @@ impl Widget for FabPrinterJobs {
             // jobs of printers no longer set up: last, after every printer
             let others = JobsOf::Others(ids);
             if (self.part == 1 || at.is_none()) && jobs_count(p, &others).0 > 0 && shows(&self.query, "Other printers") {
-                sections.push((live_id!(other_printers), "Other printers".to_string(), others, false));
+                sections.push((id!(other_printers), "Other printers".to_string(), others, false));
             }
             for (id, title, of, usable) in sections {
                 let (count, active) = jobs_count(p, &of);
@@ -668,7 +668,7 @@ impl Widget for FabPrinterJobs {
             };
             let pill = w.view(cx, ids!(pill));
             if let Some(mut pill) = pill.borrow_mut() {
-                pill.draw_bg.set_dyn_instance(cx, live_id!(state), &[dot as f32]);
+                pill.draw_bg.set_dyn_instance(cx, id!(state), &[dot as f32]);
             }
             pill.label(cx, ids!(text)).set_text(cx, &text);
             w.label(cx, ids!(none)).set_visible(cx, count == 0);
@@ -728,7 +728,7 @@ impl ScriptHook for FabPrinterSections {
             }
         }
         if apply.is_reload() {
-            if let Some(template) = self.templates.get(&live_id!(Printer)) {
+            if let Some(template) = self.templates.get(&id!(Printer)) {
                 let v: ScriptValue = template.as_object().into();
                 for (_, w) in self.items.iter_mut() {
                     w.script_apply(vm, apply, scope, v);
@@ -748,7 +748,7 @@ impl FabPrinterSections {
         if let Some(w) = self.items.get(&id) {
             return Some(w.clone());
         }
-        let value: ScriptValue = self.templates.get(&live_id!(Printer))?.as_object().into();
+        let value: ScriptValue = self.templates.get(&id!(Printer))?.as_object().into();
         let w = cx.with_vm(|vm| WidgetRef::script_from_value(vm, value));
         cx.widget_tree_insert_child(self.uid, id, w.clone());
         // a printer not in use starts folded: its header says how it is
@@ -805,7 +805,7 @@ impl Widget for FabPrinterSections {
                 };
                 let pill = w.view(cx, ids!(pill));
                 if let Some(mut pill) = pill.borrow_mut() {
-                    pill.draw_bg.set_dyn_instance(cx, live_id!(state), &[state_n as f32]);
+                    pill.draw_bg.set_dyn_instance(cx, id!(state), &[state_n as f32]);
                 }
                 pill.label(cx, ids!(text)).set_text(cx, &status);
                 w.label(cx, ids!(summary)).set_text(cx, &summary);
@@ -1007,7 +1007,7 @@ fn set_status_rows(cx: &mut Cx, card: &WidgetRef, rows: &[(String, String)]) {
         let row = card.widget(cx, path);
         row.set_visible(cx, i < rows.len());
         if let Some(mut view) = row.borrow_mut::<View>() {
-            view.draw_bg.set_dyn_instance(cx, live_id!(last), &[u8::from(i + 1 == shown) as f32]);
+            view.draw_bg.set_dyn_instance(cx, id!(last), &[u8::from(i + 1 == shown) as f32]);
         }
         match (&spill, rows.get(i)) {
             (Some(rest), Some(_)) if i == last => {
@@ -1211,7 +1211,7 @@ pub fn machine_menu(p: &PrintState) -> (Vec<MenuItem>, Arc<[String]>) {
     let binding = p.printers.binding(&p.links.picked).map(Arc::as_ref);
     let editable = matches!(p.links.picked, PrinterChoice::Real(_)) && !p.links.disconnected;
     if let Some(MachineBinding::Available { machine, automatic, explicit, choices }) = binding {
-        let auto = MenuItem::new(live_id!(automatic_machine), &format!("Automatic ({})", automatic.geometry.name)).checked(explicit.is_none());
+        let auto = MenuItem::new(id!(automatic_machine), &format!("Automatic ({})", automatic.geometry.name)).checked(explicit.is_none());
         items.push(if editable { auto } else { auto.disabled() });
         if editable {
             if let Some(missing) = binding.and_then(missing_machine) {
@@ -1226,7 +1226,7 @@ pub fn machine_menu(p: &PrintState) -> (Vec<MenuItem>, Arc<[String]>) {
         }
         items.push(MenuItem::new(LiveId(0), &machine.geometry.name).disabled());
     } else {
-        let auto = MenuItem::new(live_id!(automatic_machine), "Automatic");
+        let auto = MenuItem::new(id!(automatic_machine), "Automatic");
         items.push(if editable { auto } else { auto.disabled() });
         if let Some(missing) = binding.and_then(missing_machine) {
             items.push(MenuItem::new(LiveId(0), &format!("{missing} (missing)")).checked(true).disabled());
@@ -1247,20 +1247,20 @@ fn machine_note(p: &PrintState) -> Option<String> {
 impl FabSettingsPanel {
     fn open(&mut self, cx: &mut Cx, tag: LiveId, anchor: Rect, state: &AppState) {
         let p = &state.print;
-        let items = if tag == live_id!(print_source) {
-            let mut v = vec![MenuItem::new(live_id!(installed), "Installed profiles").checked(p.settings.use_installed)];
+        let items = if tag == id!(print_source) {
+            let mut v = vec![MenuItem::new(id!(installed), "Installed profiles").checked(p.settings.use_installed)];
             if !p.profiles.available {
                 v[0] = v[0].clone().disabled();
             }
-            v.push(MenuItem::new(live_id!(defaults), "Fab defaults").checked(!p.settings.use_installed));
+            v.push(MenuItem::new(id!(defaults), "Fab defaults").checked(!p.settings.use_installed));
             v
-        } else if tag == live_id!(print_machine) {
+        } else if tag == id!(print_machine) {
             let (items, names) = machine_menu(p);
             self.machine_menu = Some((EditOwner::new(PrinterScope::Target, p), names));
             items
-        } else if tag == live_id!(print_plate) {
+        } else if tag == id!(print_plate) {
             names_menu(&p.profiles.plates, &p.settings.plate)
-        } else if tag == live_id!(print_process) {
+        } else if tag == id!(print_process) {
             names_menu(&p.profiles.processes, &p.settings.process)
         } else {
             return;
@@ -1272,22 +1272,22 @@ impl FabSettingsPanel {
 
     fn picks(&mut self, cx: &mut Cx, actions: &Actions, state: &AppState) {
         let p = &state.print;
-        if let Some(id) = menu_picked(actions, live_id!(print_source)) {
-            cx.action(PrintAction::UseInstalled(id == live_id!(installed)));
+        if let Some(id) = menu_picked(actions, id!(print_source)) {
+            cx.action(PrintAction::UseInstalled(id == id!(installed)));
         }
-        if let Some(id) = menu_picked(actions, live_id!(print_machine)) {
+        if let Some(id) = menu_picked(actions, id!(print_machine)) {
             if let Some((owner, names)) = self.machine_menu.take() {
-                if id == live_id!(automatic_machine) {
+                if id == id!(automatic_machine) {
                     cx.action(PrintAction::SetMachine(owner, None));
                 } else if let Some(name) = picked_name(&names, id) {
                     cx.action(PrintAction::SetMachine(owner, Some(name)));
                 }
             }
         }
-        if let Some(n) = menu_picked(actions, live_id!(print_plate)).and_then(|id| picked_name(&p.profiles.plates, id)) {
+        if let Some(n) = menu_picked(actions, id!(print_plate)).and_then(|id| picked_name(&p.profiles.plates, id)) {
             cx.action(PrintAction::SetPlate(n));
         }
-        if let Some(n) = menu_picked(actions, live_id!(print_process)).and_then(|id| picked_name(&p.profiles.processes, id)) {
+        if let Some(n) = menu_picked(actions, id!(print_process)).and_then(|id| picked_name(&p.profiles.processes, id)) {
             cx.action(PrintAction::SetProcess(n));
         }
     }
@@ -1413,7 +1413,7 @@ pub struct FabPrinterPanel {
 }
 
 fn choice_id(choice: &PrinterChoice) -> LiveId {
-    choice.id().map_or(live_id!(no_printer), |id| LiveId::from_str(&id))
+    choice.id().map_or(id!(no_printer), |id| LiveId::from_str(&id))
 }
 
 fn twin_id(preset: &str) -> LiveId { LiveId::from_str(&format!("twin:{preset}")) }
@@ -1469,11 +1469,11 @@ impl FabPrinterPanel {
         }
         for action in ui_actions(actions) {
             let FabUiAction::DropdownClicked { tag, anchor } = action else { continue };
-            let items = if *tag == live_id!(virtual_kind) {
+            let items = if *tag == id!(virtual_kind) {
                 let Some(layout) = links.layout else { continue };
-                vec![MenuItem::new(live_id!(nozzles), "Nozzles").checked(layout.kind == VirtualKind::Nozzles),
-                     MenuItem::new(live_id!(toolchanger), "Toolchanger").checked(layout.kind == VirtualKind::Toolchanger)]
-            } else if *tag == live_id!(virtual_reset) {
+                vec![MenuItem::new(id!(nozzles), "Nozzles").checked(layout.kind == VirtualKind::Nozzles),
+                     MenuItem::new(id!(toolchanger), "Toolchanger").checked(layout.kind == VirtualKind::Toolchanger)]
+            } else if *tag == id!(virtual_reset) {
                 links.presets.iter().map(|(name, title)| MenuItem::new(LiveId::from_str(name), title)).collect()
             } else { continue };
             self.menu_edit = Some((self.edit_owner.clone(), self.layout));
@@ -1485,25 +1485,25 @@ impl FabPrinterPanel {
             let twins: Vec<MenuItem> = links.twin_presets.iter().map(|preset| MenuItem::new(twin_id(preset), preset)).collect();
             let mut items = Vec::new();
             if twins.is_empty() {
-                items.push(MenuItem::new(live_id!(make_twin), "Virtual twin of…").disabled());
+                items.push(MenuItem::new(id!(make_twin), "Virtual twin of…").disabled());
             } else {
-                items.push(MenuItem::new(live_id!(make_twin), "Virtual twin of…").flyout(twins));
+                items.push(MenuItem::new(id!(make_twin), "Virtual twin of…").flyout(twins));
             }
             items.push(MenuItem::sep());
-            items.push(MenuItem::new(live_id!(network_printer), "Network printer: its address and access code in ~/.makepad/fab/printers").disabled());
+            items.push(MenuItem::new(id!(network_printer), "Network printer: its address and access code in ~/.makepad/fab/printers").disabled());
             self.menu_edit = Some((self.edit_owner.clone(), self.layout));
-            open_menu(cx, live_id!(add_printer), items, anchor, MenuPlace::Below);
+            open_menu(cx, id!(add_printer), items, anchor, MenuPlace::Below);
         }
-        if let Some(preset) = menu_picked(actions, live_id!(add_printer)).and_then(|id| links.twin_presets.iter().find(|preset| twin_id(preset) == id)) {
+        if let Some(preset) = menu_picked(actions, id!(add_printer)).and_then(|id| links.twin_presets.iter().find(|preset| twin_id(preset) == id)) {
             if let Some((owner, _)) = self.menu_edit.take() { cx.action(PrintAction::MakeTwin(owner, preset.clone())); }
         }
-        if let Some(id) = menu_picked(actions, live_id!(virtual_reset)) {
+        if let Some(id) = menu_picked(actions, id!(virtual_reset)) {
             if let Some((name, _)) = links.presets.iter().find(|(n, _)| LiveId::from_str(n) == id) {
                 if let Some((owner, _)) = self.menu_edit.take() { cx.action(PrintAction::ResetVirtual(owner, name.clone())); }
             }
             return;
         }
-        let kind_pick = menu_picked(actions, live_id!(virtual_kind));
+        let kind_pick = menu_picked(actions, id!(virtual_kind));
         let (owner, layout) = if kind_pick.is_some() {
             let Some(menu) = self.menu_edit.as_ref() else { return };
             (&menu.0, menu.1)
@@ -1511,7 +1511,7 @@ impl FabPrinterPanel {
         let Some(mut l) = layout else { return };
         let card = self.view.view(cx, ids!(body.active.virtual_card));
         if let Some(id) = kind_pick {
-            let kind = if id == live_id!(nozzles) { VirtualKind::Nozzles } else { VirtualKind::Toolchanger };
+            let kind = if id == id!(nozzles) { VirtualKind::Nozzles } else { VirtualKind::Toolchanger };
             if l.kind == kind { return; }
             l.kind = kind;
             if kind == VirtualKind::Nozzles { l.heads = l.heads.min(2); l.trays = 1; }
@@ -1734,7 +1734,7 @@ impl FabPrinterPanel {
         };
         let pill = active.view(cx, ids!(pill));
         if let Some(mut pill) = pill.borrow_mut() {
-            pill.draw_bg.set_dyn_instance(cx, live_id!(state), &[dot as f32]);
+            pill.draw_bg.set_dyn_instance(cx, id!(state), &[dot as f32]);
         }
         pill.label(cx, ids!(text)).set_text(cx, &text);
         active.label(cx, ids!(sent_none)).set_visible(cx, count == 0);
@@ -1747,7 +1747,7 @@ impl FabPrinterPanel {
     fn set_pill(&self, cx: &mut Cx, state: f64, text: &str) {
         let pill = self.view.view(cx, ids!(body.active.pill));
         if let Some(mut pill) = pill.borrow_mut() {
-            pill.draw_bg.set_dyn_instance(cx, live_id!(state), &[state as f32]);
+            pill.draw_bg.set_dyn_instance(cx, id!(state), &[state as f32]);
         }
         pill.label(cx, ids!(text)).set_text(cx, text);
     }
@@ -1943,14 +1943,14 @@ impl Widget for FabPrinterPanel {
         if let Some(resin::Sticks::Found(found)) = state.print.resin.as_ref().map(|r| &r.sticks) {
             for a in ui_actions(actions) {
                 if let FabUiAction::DropdownClicked { tag, anchor } = a {
-                    if *tag == live_id!(resin_stick) {
+                    if *tag == id!(resin_stick) {
                         let picked = state.print.resin.as_ref().and_then(|r| r.picked_stick()).map(|s| s.root.clone());
                         let items = found.iter().map(|s| MenuItem::new(LiveId::from_str(&s.root.to_string_lossy()), &s.name).checked(Some(&s.root) == picked.as_ref())).collect();
                         open_menu(cx, *tag, items, *anchor, MenuPlace::Below);
                     }
                 }
             }
-            if let Some(s) = menu_picked(actions, live_id!(resin_stick)).and_then(|id| found.iter().find(|s| LiveId::from_str(&s.root.to_string_lossy()) == id)) {
+            if let Some(s) = menu_picked(actions, id!(resin_stick)).and_then(|id| found.iter().find(|s| LiveId::from_str(&s.root.to_string_lossy()) == id)) {
                 cx.action(PrintAction::PickStick(s.root.clone()));
             }
         }
@@ -2397,9 +2397,9 @@ pub(crate) mod tests {
         let settings_hdr = printer.root.widget(&printer.cx, ids!(body.active.settings_box.hdr)).area().rect(&printer.cx);
         let cal_hdr = printer.root.widget(&printer.cx, ids!(body.active.calibrate_part.hdr)).area().rect(&printer.cx);
         let sub_gap = cal_hdr.pos.y - (settings_hdr.pos.y + settings_hdr.size.y);
-        let step1_hdr = steps.widget(&printer.cx, &[LiveId(1), live_id!(hdr)]).area().rect(&printer.cx);
-        let step2_hdr = steps.widget(&printer.cx, &[LiveId(2), live_id!(hdr)]).area().rect(&printer.cx);
-        let step3_hdr = steps.widget(&printer.cx, &[LiveId(3), live_id!(hdr)]).area().rect(&printer.cx);
+        let step1_hdr = steps.widget(&printer.cx, &[LiveId(1), id!(hdr)]).area().rect(&printer.cx);
+        let step2_hdr = steps.widget(&printer.cx, &[LiveId(2), id!(hdr)]).area().rect(&printer.cx);
+        let step3_hdr = steps.widget(&printer.cx, &[LiveId(3), id!(hdr)]).area().rect(&printer.cx);
         let step_gap_12 = step2_hdr.pos.y - (step1_hdr.pos.y + step1_hdr.size.y);
         let step_gap_23 = step3_hdr.pos.y - (step2_hdr.pos.y + step2_hdr.size.y);
         assert!((sub_gap - 4.0).abs() < 0.5, "Sub accordion gap ({sub_gap}) must be 4 px");

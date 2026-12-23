@@ -238,9 +238,9 @@ impl Instrument {
 // Only update instances when the panel or the selected theme changes.
 fn theme_controls(cx: &mut Cx, widget: &WidgetRef, surface: &[f32; 4], accent: &[f32; 4], glass: &[f32; 4]) {
     let apply = |vars: &mut DrawVars| {
-        vars.set_dyn_instance(cx, live_id!(theme_surface), surface);
-        vars.set_dyn_instance(cx, live_id!(theme_accent), accent);
-        vars.set_dyn_instance(cx, live_id!(theme_glass), glass);
+        vars.set_dyn_instance(cx, id!(theme_surface), surface);
+        vars.set_dyn_instance(cx, id!(theme_accent), accent);
+        vars.set_dyn_instance(cx, id!(theme_glass), glass);
     };
     if let Some(mut button) = widget.borrow_mut::<Button>() {
         apply(&mut button.draw_bg.draw_vars);
@@ -280,9 +280,9 @@ impl App {
             let swatch = choice.palette();
             if let Some(mut button) = root.widget(cx, choice.entry().button).borrow_mut::<Button>() {
                 let vars = &mut button.draw_bg.draw_vars;
-                vars.set_dyn_instance(cx, live_id!(swatch_base), &rgb(swatch.surface, 1.));
-                vars.set_dyn_instance(cx, live_id!(swatch_tail), &rgb(swatch.tail, 1.));
-                vars.set_dyn_instance(cx, live_id!(swatch_peak), &rgb(swatch.ch1, 1.));
+                vars.set_dyn_instance(cx, id!(swatch_base), &rgb(swatch.surface, 1.));
+                vars.set_dyn_instance(cx, id!(swatch_tail), &rgb(swatch.tail, 1.));
+                vars.set_dyn_instance(cx, id!(swatch_peak), &rgb(swatch.ch1, 1.));
             }
         }
     }

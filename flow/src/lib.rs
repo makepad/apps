@@ -147,14 +147,14 @@ fn grouped_new_menu_templates(mut templates: Vec<TemplateSummary>) -> Vec<Templa
 
 fn set_wire_menu_checks(menus: &mut [MenuDef], mode: WireMode) {
     for entry in menus.iter_mut().flat_map(|menu| &mut menu.items) {
-        if entry.id == live_id!(wires_routed) {
+        if entry.id == id!(wires_routed) {
             entry.label = if mode == WireMode::Routed {
                 "  ✓ Routed"
             } else {
                 "    Routed"
             }
             .to_string();
-        } else if entry.id == live_id!(wires_bezier) {
+        } else if entry.id == id!(wires_bezier) {
             entry.label = if mode == WireMode::Bezier {
                 "  ✓ Bezier"
             } else {
@@ -4577,7 +4577,7 @@ impl App {
                 faces
                     .flow_face
                     .iter()
-                    .map(|face| (live_id!(flow_face), face.root.clone())),
+                    .map(|face| (id!(flow_face), face.root.clone())),
             )
             .filter(|(_, root)| !root.is_empty())
             .collect();
@@ -4720,15 +4720,15 @@ impl App {
         self.menu_state_initialized = true;
         self.menu_state = next;
         let menu = self.ui.menu_bar(cx, ids!(menu_bar));
-        menu.set_enabled(cx, live_id!(cancel), running);
-        menu.set_enabled(cx, live_id!(clear_outputs), has_instance);
-        menu.set_enabled(cx, live_id!(delete_selection), has_selection);
-        menu.set_enabled(cx, live_id!(duplicate), has_selected_node);
-        menu.set_enabled(cx, live_id!(flip_card), can_flip);
-        menu.set_enabled(cx, live_id!(run_to_node), has_selected_node);
-        menu.set_enabled(cx, live_id!(undo), can_undo);
-        menu.set_enabled(cx, live_id!(redo), can_redo);
-        menu.set_enabled(cx, live_id!(revert), can_undo);
+        menu.set_enabled(cx, id!(cancel), running);
+        menu.set_enabled(cx, id!(clear_outputs), has_instance);
+        menu.set_enabled(cx, id!(delete_selection), has_selection);
+        menu.set_enabled(cx, id!(duplicate), has_selected_node);
+        menu.set_enabled(cx, id!(flip_card), can_flip);
+        menu.set_enabled(cx, id!(run_to_node), has_selected_node);
+        menu.set_enabled(cx, id!(undo), can_undo);
+        menu.set_enabled(cx, id!(redo), can_redo);
+        menu.set_enabled(cx, id!(revert), can_undo);
         self.ui.button(cx, ids!(cancel_btn)).set_visible(cx, running);
         self.ui.button(cx, ids!(clear_btn)).set_enabled(cx, has_instance);
     }
@@ -6079,15 +6079,15 @@ impl App {
 
     fn handle_menu(&mut self, cx: &mut Cx, id: LiveId) {
         if self.nested_selection.is_some()
-            && [live_id!(delete_selection), live_id!(duplicate)].contains(&id)
+            && [id!(delete_selection), id!(duplicate)].contains(&id)
         {
             self.set_error(cx, "this component is imported; edit its module and repin the package");
             return;
         }
         match id {
-            id if id == live_id!(new_from_template) => self.show_templates(cx, true),
-            id if id == live_id!(open_flow) => self.open_next_flow(cx),
-            id if id == live_id!(save) => {
+            id if id == id!(new_from_template) => self.show_templates(cx, true),
+            id if id == id!(open_flow) => self.open_next_flow(cx),
+            id if id == id!(save) => {
                 if let Some(name) = self.selected.clone() {
                     let source = self.ui.widget(cx, ids!(source)).text();
                     if self.source_mode && !source.is_empty() {
@@ -6095,11 +6095,11 @@ impl App {
                     }
                 }
             }
-            id if id == live_id!(revert) || id == live_id!(undo) => self.undo(cx),
-            id if id == live_id!(redo) => self.redo(cx),
-            id if id == live_id!(delete_flow) => self.delete_flow(cx),
-            id if id == live_id!(quit) => cx.quit(),
-            id if id == live_id!(delete_selection) => {
+            id if id == id!(revert) || id == id!(undo) => self.undo(cx),
+            id if id == id!(redo) => self.redo(cx),
+            id if id == id!(delete_flow) => self.delete_flow(cx),
+            id if id == id!(quit) => cx.quit(),
+            id if id == id!(delete_selection) => {
                 let selection = self
                     .ui
                     .widget(cx, ids!(canvas))
@@ -6122,7 +6122,7 @@ impl App {
                     self.update_menu_state(cx);
                 }
             }
-            id if id == live_id!(select_all) => {
+            id if id == id!(select_all) => {
                 // One selection at a time: the first node stands for all.
                 let first = self
                     .current_graph()
@@ -6133,72 +6133,72 @@ impl App {
                 self.selected_node = first;
                 self.refresh_inspector(cx);
             }
-            id if id == live_id!(duplicate) => self.duplicate_selected(cx),
-            id if id == live_id!(wires_routed) => self.set_wire_mode(cx, WireMode::Routed),
-            id if id == live_id!(wires_bezier) => self.set_wire_mode(cx, WireMode::Bezier),
-            id if id == live_id!(view_studio) => self.show_studio(cx, true),
-            id if id == live_id!(view_graphs) => self.show_studio(cx, false),
-            id if id == live_id!(view_source) => {
+            id if id == id!(duplicate) => self.duplicate_selected(cx),
+            id if id == id!(wires_routed) => self.set_wire_mode(cx, WireMode::Routed),
+            id if id == id!(wires_bezier) => self.set_wire_mode(cx, WireMode::Bezier),
+            id if id == id!(view_studio) => self.show_studio(cx, true),
+            id if id == id!(view_graphs) => self.show_studio(cx, false),
+            id if id == id!(view_source) => {
                 self.source_mode = true;
                 self.set_modes(cx);
             }
-            id if id == live_id!(view_inspector) => {
+            id if id == id!(view_inspector) => {
                 self.source_mode = false;
                 self.inspector_hidden = !self.inspector_hidden;
                 self.set_modes(cx);
             }
-            id if id == live_id!(flip_card) => {
+            id if id == id!(flip_card) => {
                 if let Some((path, Selection::Node(node))) = self.nested_selection.clone() {
                     self.apply_component_layout(cx, path, CanvasEdit::Flip { node });
                 } else if let Some(node) = self.selected_node.clone() {
                     self.apply_edit(cx, CanvasEdit::Flip { node });
                 }
             }
-            id if id == live_id!(toggle_left) => {
+            id if id == id!(toggle_left) => {
                 self.left_hidden = !self.left_hidden;
                 self.set_modes(cx);
             }
-            id if id == live_id!(mode_app) => {
+            id if id == id!(mode_app) => {
                 self.shell_mode = ShellMode::App;
                 self.set_modes(cx);
             }
-            id if id == live_id!(mode_split) => {
+            id if id == id!(mode_split) => {
                 self.shell_mode = ShellMode::Split;
                 self.set_modes(cx);
             }
-            id if id == live_id!(mode_graph) => {
+            id if id == id!(mode_graph) => {
                 self.shell_mode = ShellMode::Graph;
                 self.set_modes(cx);
             }
-            id if id == live_id!(leave_container) => self.leave_container(cx),
-            id if id == live_id!(open_package) => {
+            id if id == id!(leave_container) => self.leave_container(cx),
+            id if id == id!(open_package) => {
                 use makepad_widgets::makepad_platform::file_dialogs::FileDialog;
                 self.package_dialog_open = true;
                 cx.open_select_folder_dialog(FileDialog::new().set_title("Open a Flow package".to_string()));
             }
-            id if id == live_id!(reload_package) => {
+            id if id == id!(reload_package) => {
                 if let Some(root) = self.package.as_ref().map(|session| session.package.root.clone()) {
                     self.open_package(cx, root);
                 }
             }
-            id if id == live_id!(close_package) => self.close_package(cx),
-            id if id == live_id!(zoom_in) => self.with_canvas(cx, |cx, canvas| canvas.zoom_by(cx, 1.25)),
-            id if id == live_id!(zoom_out) => self.with_canvas(cx, |cx, canvas| canvas.zoom_by(cx, 0.8)),
-            id if id == live_id!(zoom_fit) => self.with_canvas(cx, |cx, canvas| canvas.fit(cx)),
-            id if id == live_id!(zoom_100) => self.with_canvas(cx, |cx, canvas| canvas.zoom_reset(cx)),
-            id if id == live_id!(run) => self.start_run(None),
-            id if id == live_id!(cancel) => self.cancel_run(),
-            id if id == live_id!(clear_outputs) => self.clear_instance(cx),
-            id if id == live_id!(run_to_node) => {
+            id if id == id!(close_package) => self.close_package(cx),
+            id if id == id!(zoom_in) => self.with_canvas(cx, |cx, canvas| canvas.zoom_by(cx, 1.25)),
+            id if id == id!(zoom_out) => self.with_canvas(cx, |cx, canvas| canvas.zoom_by(cx, 0.8)),
+            id if id == id!(zoom_fit) => self.with_canvas(cx, |cx, canvas| canvas.fit(cx)),
+            id if id == id!(zoom_100) => self.with_canvas(cx, |cx, canvas| canvas.zoom_reset(cx)),
+            id if id == id!(run) => self.start_run(None),
+            id if id == id!(cancel) => self.cancel_run(),
+            id if id == id!(clear_outputs) => self.clear_instance(cx),
+            id if id == id!(run_to_node) => {
                 if let Some(node) = self.selected_node.clone() {
                     self.start_run(Some(vec![node]));
                 }
             }
-            id if id == live_id!(help_shortcuts) => self.show_help(cx, "Keyboard shortcuts", HELP_SHORTCUTS),
-            id if id == live_id!(help_language) => {
+            id if id == id!(help_shortcuts) => self.show_help(cx, "Keyboard shortcuts", HELP_SHORTCUTS),
+            id if id == id!(help_language) => {
                 self.show_help(cx, "The flow language", makepad_flow::AUTHORING_BRIEF)
             }
-            id if id == live_id!(help_about) => self.show_help(cx, "About Flow", HELP_ABOUT),
+            id if id == id!(help_about) => self.show_help(cx, "About Flow", HELP_ABOUT),
             id => {
                 let template = self
                     .templates
@@ -7092,7 +7092,7 @@ impl App {
         self.save_dialog_bytes = Some(bytes);
         cx.open_save_file_dialog(
             makepad_widgets::makepad_platform::file_dialogs::FileDialog::new()
-                .set_id(live_id!(save_flow_value))
+                .set_id(id!(save_flow_value))
                 .set_title("Save flow output".into())
                 .set_filename(format!("{stem}.{extension}"))
                 .add_filter(format!("{extension} file"), vec![extension.into()]),
@@ -7107,7 +7107,7 @@ impl App {
         use makepad_widgets::makepad_platform::file_dialogs::FileDialogAction;
         match action {
             FileDialogAction::SaveFileSelected { id, path }
-                if *id == live_id!(save_flow_value) =>
+                if *id == id!(save_flow_value) =>
             {
                 let Some(value) = self.save_dialog_bytes.take() else {
                     return;
@@ -7126,7 +7126,7 @@ impl App {
                     Err(error) => self.set_error(cx, &format!("could not queue save: {error}")),
                 }
             }
-            FileDialogAction::SaveFileCancelled { id } if *id == live_id!(save_flow_value) => {
+            FileDialogAction::SaveFileCancelled { id } if *id == id!(save_flow_value) => {
                 self.save_dialog_bytes = None;
             }
             _ => {}
@@ -8632,7 +8632,7 @@ mod layout_tests {
             .any(|action| matches!(action, InspectorAction::RefreshAssets)));
 
         let asset_list = app.ui.portal_list(&cx, ids!(inspector.assets_view.asset_list));
-        let (asset_item, _) = asset_list.item_with_existed(&mut cx, 0, live_id!(Asset));
+        let (asset_item, _) = asset_list.item_with_existed(&mut cx, 0, id!(Asset));
         let asset_actions: ActionsBuf = vec![Box::new(WidgetAction {
             data: None,
             action: Box::new(ViewAction::FingerUp(FingerUpEvent {
@@ -8674,7 +8674,7 @@ mod layout_tests {
             .unwrap()
             .show_node(&mut cx, Some(&graph), &catalog, Some("text"), Some("text"), &[], &[], Some(source));
         let inspector_list = app.ui.portal_list(&cx, ids!(inspector.inspector_view.list));
-        let head = inspector_list.item(&mut cx, 0, live_id!(Head));
+        let head = inspector_list.item(&mut cx, 0, id!(Head));
         let node_id = head.text_input(&mut cx, ids!(node_id));
         let edit_actions: ActionsBuf = vec![Box::new(WidgetAction {
             data: None,
@@ -8858,11 +8858,11 @@ mod layout_tests {
         let mut app = cx.with_vm(|vm| App::from_script_mod(vm, <App as AppMain>::script_mod));
 
         assert_eq!(app.wire_mode, WireMode::Routed);
-        assert!(menu_label(&app, &cx, live_id!(wires_routed)).contains('✓'));
-        app.handle_menu(&mut cx, live_id!(wires_bezier));
+        assert!(menu_label(&app, &cx, id!(wires_routed)).contains('✓'));
+        app.handle_menu(&mut cx, id!(wires_bezier));
         assert_eq!(app.wire_mode, WireMode::Bezier);
-        assert!(menu_label(&app, &cx, live_id!(wires_bezier)).contains('✓'));
-        assert!(!menu_label(&app, &cx, live_id!(wires_routed)).contains('✓'));
+        assert!(menu_label(&app, &cx, id!(wires_bezier)).contains('✓'));
+        assert!(!menu_label(&app, &cx, id!(wires_routed)).contains('✓'));
         assert_eq!(
             app.ui
                 .widget(&cx, ids!(canvas))
@@ -8872,9 +8872,9 @@ mod layout_tests {
             WireMode::Bezier
         );
 
-        app.handle_menu(&mut cx, live_id!(wires_routed));
+        app.handle_menu(&mut cx, id!(wires_routed));
         assert_eq!(app.wire_mode, WireMode::Routed);
-        assert!(menu_label(&app, &cx, live_id!(wires_routed)).contains('✓'));
+        assert!(menu_label(&app, &cx, id!(wires_routed)).contains('✓'));
     }
 
     #[test]

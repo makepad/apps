@@ -30,33 +30,33 @@ use makepad_widgets::*;
 
 /// Sections: container, header, body, open at first.
 const SECTIONS: [(LiveId, LiveId, LiveId, bool); 9] = [
-    (live_id!(cut_s_project), live_id!(cut_h_project), live_id!(cut_b_project), true),
-    (live_id!(cut_s_summary), live_id!(cut_h_summary), live_id!(cut_b_summary), true),
-    (live_id!(cut_s_voice), live_id!(cut_h_voice), live_id!(cut_b_voice), true),
-    (live_id!(cut_s_speak), live_id!(cut_h_speak), live_id!(cut_b_speak), true),
-    (live_id!(cut_s_timing), live_id!(cut_h_timing), live_id!(cut_b_timing), true),
-    (live_id!(cut_s_look), live_id!(cut_h_look), live_id!(cut_b_look), true),
-    (live_id!(cut_s_audio), live_id!(cut_h_audio), live_id!(cut_b_audio), true),
-    (live_id!(cut_s_keys), live_id!(cut_h_keys), live_id!(cut_b_keys), false),
-    (live_id!(cut_s_source), live_id!(cut_h_source), live_id!(cut_b_source), false),
+    (id!(cut_s_project), id!(cut_h_project), id!(cut_b_project), true),
+    (id!(cut_s_summary), id!(cut_h_summary), id!(cut_b_summary), true),
+    (id!(cut_s_voice), id!(cut_h_voice), id!(cut_b_voice), true),
+    (id!(cut_s_speak), id!(cut_h_speak), id!(cut_b_speak), true),
+    (id!(cut_s_timing), id!(cut_h_timing), id!(cut_b_timing), true),
+    (id!(cut_s_look), id!(cut_h_look), id!(cut_b_look), true),
+    (id!(cut_s_audio), id!(cut_h_audio), id!(cut_b_audio), true),
+    (id!(cut_s_keys), id!(cut_h_keys), id!(cut_b_keys), false),
+    (id!(cut_s_source), id!(cut_h_source), id!(cut_b_source), false),
 ];
 
 /// Parameter rows: row, name, value, key navigation. Rows 0–3 are LOOK's,
 /// 4–5 AUDIO's.
 const ROWS: [(LiveId, LiveId, LiveId, LiveId); 6] = [
-    (live_id!(cut_r0), live_id!(cut_n0), live_id!(cut_v0), live_id!(cut_k0)),
-    (live_id!(cut_r1), live_id!(cut_n1), live_id!(cut_v1), live_id!(cut_k1)),
-    (live_id!(cut_r2), live_id!(cut_n2), live_id!(cut_v2), live_id!(cut_k2)),
-    (live_id!(cut_r3), live_id!(cut_n3), live_id!(cut_v3), live_id!(cut_k3)),
-    (live_id!(cut_r4), live_id!(cut_n4), live_id!(cut_v4), live_id!(cut_k4)),
-    (live_id!(cut_r5), live_id!(cut_n5), live_id!(cut_v5), live_id!(cut_k5)),
+    (id!(cut_r0), id!(cut_n0), id!(cut_v0), id!(cut_k0)),
+    (id!(cut_r1), id!(cut_n1), id!(cut_v1), id!(cut_k1)),
+    (id!(cut_r2), id!(cut_n2), id!(cut_v2), id!(cut_k2)),
+    (id!(cut_r3), id!(cut_n3), id!(cut_v3), id!(cut_k3)),
+    (id!(cut_r4), id!(cut_n4), id!(cut_v4), id!(cut_k4)),
+    (id!(cut_r5), id!(cut_n5), id!(cut_v5), id!(cut_k5)),
 ];
 
-const TIMING_FIELDS: [LiveId; 4] = [live_id!(cut_start), live_id!(cut_length), live_id!(cut_in), live_id!(cut_track)];
+const TIMING_FIELDS: [LiveId; 4] = [id!(cut_start), id!(cut_length), id!(cut_in), id!(cut_track)];
 
 const ROLE_ICONS: [LiveId; 10] = [
-    live_id!(cut_role_video), live_id!(cut_role_image), live_id!(cut_role_app), live_id!(cut_role_title), live_id!(cut_role_fx),
-    live_id!(cut_role_trans), live_id!(cut_role_audio), live_id!(cut_role_voice), live_id!(cut_role_caps), live_id!(cut_role_project),
+    id!(cut_role_video), id!(cut_role_image), id!(cut_role_app), id!(cut_role_title), id!(cut_role_fx),
+    id!(cut_role_trans), id!(cut_role_audio), id!(cut_role_voice), id!(cut_role_caps), id!(cut_role_project),
 ];
 
 const SAFE_ZONES: [SafeZone; 4] = [SafeZone::None, SafeZone::Reels, SafeZone::TikTok, SafeZone::Shorts];
@@ -181,7 +181,7 @@ impl VideoCut {
     /// name, and the kind line.
     fn header(&self, cx: &mut Cx, ui: &WidgetRef, role: Option<(LiveId, u32)>, name: &str, kind: &str) {
         let p = makepad_look::palette::get(cx);
-        let (icon, strip) = role.unwrap_or((live_id!(cut_role_project), p.raised));
+        let (icon, strip) = role.unwrap_or((id!(cut_role_project), p.raised));
         for id in ROLE_ICONS {
             ui.widget(cx, &[id]).set_visible(cx, id == icon);
         }
@@ -200,8 +200,8 @@ impl VideoCut {
             let open = self.sections.get(&head).copied().unwrap_or(true);
             ui.view(cx, &[container]).set_visible(cx, shown.contains(&container));
             ui.view(cx, &[body]).set_visible(cx, open);
-            ui.view(cx, &[head, live_id!(open)]).set_visible(cx, open);
-            ui.view(cx, &[head, live_id!(closed)]).set_visible(cx, !open);
+            ui.view(cx, &[head, id!(open)]).set_visible(cx, open);
+            ui.view(cx, &[head, id!(closed)]).set_visible(cx, !open);
         }
     }
 
@@ -212,7 +212,7 @@ impl VideoCut {
         let fps = session.doc.output.fps;
         let duration = session.doc.duration;
         let label = self.projection.blocks.iter().find(|block| block.node == graphic.id).map_or_else(|| graphic.id.clone(), |block| block.label.clone());
-        self.header(cx, ui, Some((live_id!(cut_role_title), CutRole::TITLE.strip)), &label, &format!("Graphic · V{}", graphic.track + 1));
+        self.header(cx, ui, Some((id!(cut_role_title), CutRole::TITLE.strip)), &label, &format!("Graphic · V{}", graphic.track + 1));
         let span = graphic.span.unwrap_or(makepad_story_cut::Span { start: 0.0, length: duration });
         scrub(cx, ui, ids!(cut_start), Format::Time { fps }, 0.0, 3600.0, span.start);
         scrub(cx, ui, ids!(cut_length), Format::Time { fps }, 1.0 / fps.max(1.0), 3600.0, span.length);
@@ -234,9 +234,9 @@ impl VideoCut {
         ui.button(cx, ids!(cut_reveal)).set_text(cx, "Open graphic");
         let mut shown = Vec::new();
         if graphic.span.is_some() {
-            shown.push(live_id!(cut_s_timing));
+            shown.push(id!(cut_s_timing));
         }
-        shown.push(live_id!(cut_s_source));
+        shown.push(id!(cut_s_source));
         self.show_sections(cx, ui, &shown);
     }
 
@@ -321,20 +321,20 @@ impl VideoCut {
         if !pairs.is_empty() {
             pairs.push(("Length".into(), timecode_full(doc.duration, fps)));
         }
-        const SUM_ROWS: [LiveId; 13] = [live_id!(cut_sum_0), live_id!(cut_sum_1), live_id!(cut_sum_2), live_id!(cut_sum_3), live_id!(cut_sum_4), live_id!(cut_sum_5), live_id!(cut_sum_6), live_id!(cut_sum_7), live_id!(cut_sum_8), live_id!(cut_sum_9), live_id!(cut_sum_10), live_id!(cut_sum_11), live_id!(cut_sum_12)];
+        const SUM_ROWS: [LiveId; 13] = [id!(cut_sum_0), id!(cut_sum_1), id!(cut_sum_2), id!(cut_sum_3), id!(cut_sum_4), id!(cut_sum_5), id!(cut_sum_6), id!(cut_sum_7), id!(cut_sum_8), id!(cut_sum_9), id!(cut_sum_10), id!(cut_sum_11), id!(cut_sum_12)];
         for (index, id) in SUM_ROWS.into_iter().enumerate() {
             let pair = pairs.get(index);
             ui.view(cx, &[id]).set_visible(cx, pair.is_some());
             if let Some((key, value)) = pair {
-                ui.label(cx, &[id, live_id!(key)]).set_text(cx, key);
-                ui.label(cx, &[id, live_id!(value)]).set_text(cx, value);
+                ui.label(cx, &[id, id!(key)]).set_text(cx, key);
+                ui.label(cx, &[id, id!(value)]).set_text(cx, value);
             }
         }
         ui.label(cx, ids!(cut_summary)).set_visible(cx, pairs.is_empty());
         ui.label(cx, ids!(cut_summary)).set_text(cx, "Nothing on the timeline yet");
         ui.button(cx, ids!(cut_summary_stale)).set_visible(cx, !stale.is_empty());
         ui.button(cx, ids!(cut_summary_stale)).set_text(cx, &stale.join("  "));
-        self.show_sections(cx, ui, &[live_id!(cut_s_project), live_id!(cut_s_summary)]);
+        self.show_sections(cx, ui, &[id!(cut_s_project), id!(cut_s_summary)]);
     }
 
     pub(super) fn inspector(&mut self, cx: &mut Cx, ui: &WidgetRef) {
@@ -372,27 +372,27 @@ impl VideoCut {
         // The header.
         let caption = selected.as_deref().and_then(|id| split_selection(id).1).filter(|_| matches!(node.kind, CutNodeKind::Subtitles { .. }));
         let (role, title, kind) = match &node.kind {
-            CutNodeKind::Clip { src: MediaRef::Run(_), .. } => ((live_id!(cut_role_app), CutRole::APP_RUN.strip), super::project::media_label(match &node.kind { CutNodeKind::Clip { src, .. } => src, _ => unreachable!() }, &self.titles), format!("Clip · App run · {}", lane_row(node.track, 'V'))),
-            CutNodeKind::Clip { src, nested: true, .. } => ((live_id!(cut_role_project), CutRole::VIDEO.strip), super::project::media_label(src, &self.titles), format!("Compound · Edit · {}", lane_row(node.track, 'V'))),
-            CutNodeKind::Clip { src, .. } => ((live_id!(cut_role_video), CutRole::VIDEO.strip), super::project::media_label(src, &self.titles), format!("Clip · Video · {}", lane_row(node.track, 'V'))),
-            CutNodeKind::Still { src, .. } => ((live_id!(cut_role_image), CutRole::VIDEO.strip), super::project::media_label(src, &self.titles), format!("Still · Image · {}", lane_row(node.track, 'V'))),
-            CutNodeKind::AudioClip { src, .. } => ((live_id!(cut_role_audio), CutRole::AUDIO.strip), super::project::media_label(src, &self.titles), format!("Audio · {}", lane_row(node.track, 'A'))),
-            CutNodeKind::Fx { effect, .. } => ((live_id!(cut_role_fx), CutRole::EFFECT.strip), super::project::effect_label(effect), format!("Fx · {}", super::project::effect_label(effect))),
-            CutNodeKind::Transition { effect, .. } => ((live_id!(cut_role_trans), CutRole::TRANSITION.strip), preset_label(effect), "Transition".to_string()),
-            CutNodeKind::Title { text, .. } => ((live_id!(cut_role_title), CutRole::TITLE.strip), text.clone(), format!("Title · {}", lane_row(node.track, 'V'))),
+            CutNodeKind::Clip { src: MediaRef::Run(_), .. } => ((id!(cut_role_app), CutRole::APP_RUN.strip), super::project::media_label(match &node.kind { CutNodeKind::Clip { src, .. } => src, _ => unreachable!() }, &self.titles), format!("Clip · App run · {}", lane_row(node.track, 'V'))),
+            CutNodeKind::Clip { src, nested: true, .. } => ((id!(cut_role_project), CutRole::VIDEO.strip), super::project::media_label(src, &self.titles), format!("Compound · Edit · {}", lane_row(node.track, 'V'))),
+            CutNodeKind::Clip { src, .. } => ((id!(cut_role_video), CutRole::VIDEO.strip), super::project::media_label(src, &self.titles), format!("Clip · Video · {}", lane_row(node.track, 'V'))),
+            CutNodeKind::Still { src, .. } => ((id!(cut_role_image), CutRole::VIDEO.strip), super::project::media_label(src, &self.titles), format!("Still · Image · {}", lane_row(node.track, 'V'))),
+            CutNodeKind::AudioClip { src, .. } => ((id!(cut_role_audio), CutRole::AUDIO.strip), super::project::media_label(src, &self.titles), format!("Audio · {}", lane_row(node.track, 'A'))),
+            CutNodeKind::Fx { effect, .. } => ((id!(cut_role_fx), CutRole::EFFECT.strip), super::project::effect_label(effect), format!("Fx · {}", super::project::effect_label(effect))),
+            CutNodeKind::Transition { effect, .. } => ((id!(cut_role_trans), CutRole::TRANSITION.strip), preset_label(effect), "Transition".to_string()),
+            CutNodeKind::Title { text, .. } => ((id!(cut_role_title), CutRole::TITLE.strip), text.clone(), format!("Title · {}", lane_row(node.track, 'V'))),
             CutNodeKind::VoiceOver { lines, .. } => match &line {
-                Some((_, index)) => ((live_id!(cut_role_voice), CutRole::VOICE.strip), lines.get(*index).map(|line| line.text.clone()).unwrap_or_default(), format!("VoiceOver line {} of {} · VO", index + 1, lines.len())),
-                None => ((live_id!(cut_role_voice), CutRole::VOICE.strip), "Voiceover".to_string(), format!("VoiceOver · {} lines · VO", lines.len())),
+                Some((_, index)) => ((id!(cut_role_voice), CutRole::VOICE.strip), lines.get(*index).map(|line| line.text.clone()).unwrap_or_default(), format!("VoiceOver line {} of {} · VO", index + 1, lines.len())),
+                None => ((id!(cut_role_voice), CutRole::VOICE.strip), "Voiceover".to_string(), format!("VoiceOver · {} lines · VO", lines.len())),
             },
             CutNodeKind::Subtitles { .. } => {
                 let count = self.projection.blocks.iter().filter(|block| block.owner == node.id).count();
                 let words = caption.and_then(|index| self.projection.blocks.iter().find(|block| block.node == format!("{}#{index}", node.id)).map(|block| block.label.clone()));
-                ((live_id!(cut_role_caps), CutRole::CAPTION.wash), words.unwrap_or_else(|| "Subtitles".into()), match caption {
+                ((id!(cut_role_caps), CutRole::CAPTION.wash), words.unwrap_or_else(|| "Subtitles".into()), match caption {
                     Some(index) => format!("Caption {} of {count} · CC", index + 1),
                     None => format!("Subtitles · {count} captions · CC"),
                 })
             }
-            _ => ((live_id!(cut_role_project), 0), node.id.clone(), node.kind.type_name().to_string()),
+            _ => ((id!(cut_role_project), 0), node.id.clone(), node.kind.type_name().to_string()),
         };
         self.header(cx, ui, Some(role), &title, &kind);
 
@@ -437,13 +437,13 @@ impl VideoCut {
             let before = points.as_ref().is_some_and(|points| points.iter().any(|point| point.0 < local - half));
             let after = points.as_ref().is_some_and(|points| points.iter().any(|point| point.0 > local + half));
             let (on, keyed) = (if on { 1.0 } else { 0.0 }, if points.is_some() { 1.0 } else { 0.0 });
-            let mut diamond = ui.widget(cx, &[key_id, live_id!(key)]);
+            let mut diamond = ui.widget(cx, &[key_id, id!(key)]);
             script_apply_eval!(cx, diamond, {draw_bg +: {on: #(on) keyed: #(keyed)}});
             diamond.redraw(cx);
-            ui.widget(cx, &[key_id, live_id!(prev)]).set_visible(cx, points.is_some());
-            ui.widget(cx, &[key_id, live_id!(next)]).set_visible(cx, points.is_some());
-            ui.button(cx, &[key_id, live_id!(prev)]).set_enabled(cx, before);
-            ui.button(cx, &[key_id, live_id!(next)]).set_enabled(cx, after);
+            ui.widget(cx, &[key_id, id!(prev)]).set_visible(cx, points.is_some());
+            ui.widget(cx, &[key_id, id!(next)]).set_visible(cx, points.is_some());
+            ui.button(cx, &[key_id, id!(prev)]).set_enabled(cx, before);
+            ui.button(cx, &[key_id, id!(next)]).set_enabled(cx, after);
         }
         let (value_name, value) = match &node.kind {
             CutNodeKind::Fx { effect, .. } => (Some("Preset"), match effect {
@@ -576,22 +576,22 @@ impl VideoCut {
         // Which sections show, in the fixed order of the page.
         let mut shown = Vec::new();
         if line.is_some() {
-            shown.extend([live_id!(cut_s_voice), live_id!(cut_s_speak)]);
+            shown.extend([id!(cut_s_voice), id!(cut_s_speak)]);
         }
         if timed {
-            shown.push(live_id!(cut_s_timing));
+            shown.push(id!(cut_s_timing));
         }
         if look && line.is_none() {
-            shown.push(live_id!(cut_s_look));
+            shown.push(id!(cut_s_look));
         }
         if shape.is_some() || rows[4].is_some() {
-            shown.push(live_id!(cut_s_audio));
+            shown.push(id!(cut_s_audio));
         }
         if !keyed.is_empty() {
-            shown.push(live_id!(cut_s_keys));
+            shown.push(id!(cut_s_keys));
         }
         if media.is_some() {
-            shown.push(live_id!(cut_s_source));
+            shown.push(id!(cut_s_source));
         }
         self.show_sections(cx, ui, &shown);
         ui.redraw(cx);
@@ -672,11 +672,11 @@ impl VideoCut {
         let Some(session) = &self.session else { return };
         if let Some(graphic) = self.selected.as_ref().and_then(|id| session.doc.graphic(split_selection(id).0)).cloned() {
             let Some(span) = graphic.span else { return };
-            let op = if field == live_id!(cut_start) {
+            let op = if field == id!(cut_start) {
                 CutOp::Move { node: graphic.id, start: value.max(0.0), track: graphic.track }
-            } else if field == live_id!(cut_track) {
+            } else if field == id!(cut_track) {
                 CutOp::Move { node: graphic.id, start: span.start, track: value.round().max(0.0) as u32 }
-            } else if field == live_id!(cut_length) {
+            } else if field == id!(cut_length) {
                 CutOp::Trim { node: graphic.id, start: span.start, length: value }
             } else {
                 return;
@@ -687,16 +687,16 @@ impl VideoCut {
         let Some(node) = self.selected.as_ref().and_then(|id| session.doc.node(split_selection(id).0)).cloned() else { return };
         let Some(span) = node.span else { return };
         // A transition keeps its centre and its clips round it.
-        if matches!(node.kind, CutNodeKind::Transition { .. }) && field == live_id!(cut_length) {
+        if matches!(node.kind, CutNodeKind::Transition { .. }) && field == id!(cut_length) {
             let centre = span.start + span.length * 0.5;
             self.retime_transition(&node.id, centre - value * 0.5, value);
             return;
         }
-        let op = if field == live_id!(cut_start) {
+        let op = if field == id!(cut_start) {
             CutOp::Move { node: node.id, start: value.max(0.0), track: node.track }
-        } else if field == live_id!(cut_track) {
+        } else if field == id!(cut_track) {
             CutOp::Move { node: node.id, start: span.start, track: value.round().max(0.0) as u32 }
-        } else if field == live_id!(cut_length) {
+        } else if field == id!(cut_length) {
             CutOp::Param { node: node.id, key: "span".into(), value: Value::span(span.start, value.max(1.0 / session.doc.output.fps)) }
         } else {
             CutOp::Param { node: node.id, key: "in".into(), value: Value::num(value.max(0.0)) }
@@ -716,7 +716,7 @@ impl VideoCut {
             _ => return,
         };
         self.lib.search.clear();
-        self.lib.widget(cx, ui, live_id!(lib_search)).as_text_input().set_text(cx, "");
+        self.lib.widget(cx, ui, id!(lib_search)).as_text_input().set_text(cx, "");
         self.reveal = Some(media);
         if self.lib.lane == Some(PageLane::Store(lane)) {
             self.query();
@@ -735,7 +735,7 @@ impl VideoCut {
 
     pub(super) fn inspector_actions(&mut self, cx: &mut Cx, ui: &WidgetRef, actions: &Actions) {
         for (_, head, _, _) in SECTIONS {
-            if ui.button(cx, &[head, live_id!(head)]).clicked(actions) {
+            if ui.button(cx, &[head, id!(head)]).clicked(actions) {
                 let open = self.sections.entry(head).or_insert(true);
                 *open = !*open;
                 self.inspected = None;
@@ -809,13 +809,13 @@ impl VideoCut {
             if let Some(value) = scrub_commits(cx, ui, &[value_id], actions) {
                 self.set_param(index, value);
             }
-            if ui.button(cx, &[key_id, live_id!(key)]).clicked(actions) {
+            if ui.button(cx, &[key_id, id!(key)]).clicked(actions) {
                 self.toggle_key(index);
             }
-            if ui.button(cx, &[key_id, live_id!(prev)]).clicked(actions) {
+            if ui.button(cx, &[key_id, id!(prev)]).clicked(actions) {
                 self.seek_key(index, false);
             }
-            if ui.button(cx, &[key_id, live_id!(next)]).clicked(actions) {
+            if ui.button(cx, &[key_id, id!(next)]).clicked(actions) {
                 self.seek_key(index, true);
             }
         }
@@ -843,7 +843,7 @@ impl VideoCut {
             CutNodeKind::Clip { shape, .. } | CutNodeKind::AudioClip { shape, .. } | CutNodeKind::VoiceOver { shape, .. } => Some(shape.clone()),
             _ => None,
         });
-        for (field, fade_in) in [(live_id!(cut_fade_in), true), (live_id!(cut_fade_out), false)] {
+        for (field, fade_in) in [(id!(cut_fade_in), true), (id!(cut_fade_out), false)] {
             if let (Some(value), Some(node)) = (scrub_commits(cx, ui, &[field], actions), node.clone()) {
                 if let Some(shape) = shape_of(self, &node) {
                     let (fade_in, fade_out) = if fade_in { (value, shape.fade_out) } else { (shape.fade_in, value) };

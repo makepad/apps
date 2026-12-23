@@ -116,19 +116,19 @@ script_mod! {
 
 fn share_rows() -> Vec<MenuRow> {
     vec![
-        MenuRow::new(live_id!(save_copy), "Save a copy"),
-        MenuRow::new(live_id!(save_all), "Save all").key("Ctrl+Alt+S"),
+        MenuRow::new(id!(save_copy), "Save a copy"),
+        MenuRow::new(id!(save_all), "Save all").key("Ctrl+Alt+S"),
         MenuRow::separator(),
-        MenuRow::new(live_id!(revert), "Revert").danger(true),
+        MenuRow::new(id!(revert), "Revert").danger(true),
     ]
 }
 
 fn action_rows() -> Vec<MenuRow> {
     vec![
-        MenuRow::new(live_id!(duplicate), "Duplicate"),
-        MenuRow::new(live_id!(rename), "Rename…"),
+        MenuRow::new(id!(duplicate), "Duplicate"),
+        MenuRow::new(id!(rename), "Rename…"),
         MenuRow::separator(),
-        MenuRow::new(live_id!(archive), "Archive"),
+        MenuRow::new(id!(archive), "Archive"),
     ]
 }
 

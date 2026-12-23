@@ -231,7 +231,7 @@ impl ScriptHook for FabColorLink {
             if let Some(obj) = value.as_object() {
                 vm.vec_with(obj, |vm, vec| {
                     for kv in vec {
-                        if kv.key.as_id() == Some(live_id!(Editor)) {
+                        if kv.key.as_id() == Some(id!(Editor)) {
                             if let Some(t) = kv.value.as_object() {
                                 self.template = Some(vm.new_object_ref(t));
                             }
@@ -414,7 +414,7 @@ impl FabColorLink {
             let template = self.template.as_ref()?;
             let value = template.as_object().into();
             let w = cx.with_vm(|vm| WidgetRef::script_from_value(vm, value));
-            cx.widget_tree_insert_child(self.uid, live_id!(editor), w.clone());
+            cx.widget_tree_insert_child(self.uid, id!(editor), w.clone());
             self.editor = Some(w);
         }
         self.editor.clone()
@@ -585,7 +585,7 @@ impl Widget for FabColorLink {
 
     fn visit_cancel(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) -> bool {
         if let Some(e) = &self.editor {
-            visit(live_id!(editor), e.clone());
+            visit(id!(editor), e.clone());
         }
         true
     }
@@ -925,7 +925,7 @@ impl ScriptHook for FabColorMap {
             if let Some(obj) = value.as_object() {
                 vm.vec_with(obj, |vm, vec| {
                     for kv in vec {
-                        if kv.key.as_id() == Some(live_id!(Row)) {
+                        if kv.key.as_id() == Some(id!(Row)) {
                             if let Some(t) = kv.value.as_object() {
                                 self.template = Some(vm.new_object_ref(t));
                             }

@@ -133,22 +133,22 @@ struct Template {
 }
 
 const COMMON: [(LiveId, usize); 9] = [
-    (live_id!(pose_a), 4),
-    (live_id!(pose_b), 4),
-    (live_id!(span), 2),
-    (live_id!(item), 1),
-    (live_id!(look), 1),
-    (live_id!(ink), 4),
-    (live_id!(live_net), 1),
-    (live_id!(live_seg), 1),
-    (live_id!(live_part), 1),
+    (id!(pose_a), 4),
+    (id!(pose_b), 4),
+    (id!(span), 2),
+    (id!(item), 1),
+    (id!(look), 1),
+    (id!(ink), 4),
+    (id!(live_net), 1),
+    (id!(live_seg), 1),
+    (id!(live_part), 1),
 ];
 /// After the shape fields: the board net.
-const TAIL: [(LiveId, usize); 1] = [(live_id!(net), 1)];
-const STROKE: [(LiveId, usize); 4] = [(live_id!(seg), 4), (live_id!(sag), 1), (live_id!(width), 1), (live_id!(along0), 1)];
+const TAIL: [(LiveId, usize); 1] = [(id!(net), 1)];
+const STROKE: [(LiveId, usize); 4] = [(id!(seg), 4), (id!(sag), 1), (id!(width), 1), (id!(along0), 1)];
 const PAD: [(LiveId, usize); 5] =
-    [(live_id!(rect), 4), (live_id!(rot), 1), (live_id!(corner), 1), (live_id!(hole), 4), (live_id!(hole_rot), 1)];
-const TRI: [(LiveId, usize); 2] = [(live_id!(tri_ab), 4), (live_id!(tri_c), 2)];
+    [(id!(rect), 4), (id!(rot), 1), (id!(corner), 1), (id!(hole), 4), (id!(hole_rot), 1)];
+const TRI: [(LiveId, usize); 2] = [(id!(tri_ab), 4), (id!(tri_c), 2)];
 
 impl Template {
     /// Reads the compiled shader's instance mapping (as Scope's arc template does). None, with

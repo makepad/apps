@@ -79,13 +79,13 @@ script_mod! {
 
 fn overview_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
     if root.button(cx, ids!(pageflipbutton_a)).clicked(actions) {
-        root.page_flip(cx, ids!(page_flip)).set_active_page(cx, live_id!(page_a));
+        root.page_flip(cx, ids!(page_flip)).set_active_page(cx, id!(page_a));
     }
     if root.button(cx, ids!(pageflipbutton_b)).clicked(actions) {
-        root.page_flip(cx, ids!(page_flip)).set_active_page(cx, live_id!(page_b));
+        root.page_flip(cx, ids!(page_flip)).set_active_page(cx, id!(page_b));
     }
     if root.button(cx, ids!(pageflipbutton_c)).clicked(actions) {
-        root.page_flip(cx, ids!(page_flip)).set_active_page(cx, live_id!(page_c));
+        root.page_flip(cx, ids!(page_flip)).set_active_page(cx, id!(page_c));
     }
 }
 

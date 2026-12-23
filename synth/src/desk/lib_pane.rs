@@ -12,10 +12,10 @@ use makepad_widgets::makepad_platform::file_dialogs::{FileDialog, FileDialogActi
 use makepad_widgets::*;
 use std::path::PathBuf;
 
-const ADD_SAMPLES: LiveId = live_id!(synth_add_samples);
-const OPEN_FILE: LiveId = live_id!(synth_open_file);
-const SAVE_AS: LiveId = live_id!(synth_save_as);
-const EXPORT_WAV: LiveId = live_id!(synth_export_wav);
+const ADD_SAMPLES: LiveId = id!(synth_add_samples);
+const OPEN_FILE: LiveId = id!(synth_open_file);
+const SAVE_AS: LiveId = id!(synth_save_as);
+const EXPORT_WAV: LiveId = id!(synth_export_wav);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Lane {

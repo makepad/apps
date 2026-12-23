@@ -9,7 +9,7 @@ use makepad_widgets::*;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
-const PICK_STATEMENT: LiveId = live_id!(finance_pick_statement);
+const PICK_STATEMENT: LiveId = id!(finance_pick_statement);
 
 #[derive(Default)]
 pub(crate) struct Backend {

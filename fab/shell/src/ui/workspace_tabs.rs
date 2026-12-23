@@ -204,7 +204,7 @@ pub struct FabWorkspaceTabs {
 
 /// A workspace tab's part key.
 fn tab_key(id: WorkspaceId) -> u64 {
-    live_id!(fab_workspace).0 ^ (id.0 as u64 + 1)
+    id!(fab_workspace).0 ^ (id.0 as u64 + 1)
 }
 
 fn ai_ink(cx: &mut Cx) -> Vec4f {
@@ -683,27 +683,27 @@ impl Widget for FabWorkspaceTabs {
             let (Some((id, name)), Some(r)) = (self.tabs.get(i), self.tab_rect(cx, i)) else { continue };
             button(tab_key(*id), r, name.clone(), *id == self.current);
         }
-        button(live_id!(fab_workspace_add).0, self.on_screen(cx, self.add), "New workspace".into(), false);
+        button(id!(fab_workspace_add).0, self.on_screen(cx, self.add), "New workspace".into(), false);
         if let Some(rect) = self.more {
-            button(live_id!(fab_workspace_all).0, self.on_screen(cx, rect), "All workspaces".into(), false);
+            button(id!(fab_workspace_all).0, self.on_screen(cx, rect), "All workspaces".into(), false);
         }
         if let Some(temp) = &self.temp {
-            button(live_id!(fab_workspace_temp).0, self.on_screen(cx, self.temp_rect), format!("Temporary layout: {}", temp.title), self.current == temp.id);
-            button(live_id!(fab_workspace_temp_close).0, self.on_screen(cx, self.temp_close), "Back".into(), false);
+            button(id!(fab_workspace_temp).0, self.on_screen(cx, self.temp_rect), format!("Temporary layout: {}", temp.title), self.current == temp.id);
+            button(id!(fab_workspace_temp_close).0, self.on_screen(cx, self.temp_close), "Back".into(), false);
         }
     }
 
     fn semantics_part_area(&self, key: u64) -> Area {
-        if key == live_id!(fab_workspace_add).0 {
+        if key == id!(fab_workspace_add).0 {
             return self.add_area;
         }
-        if key == live_id!(fab_workspace_all).0 {
+        if key == id!(fab_workspace_all).0 {
             return self.more_area;
         }
-        if key == live_id!(fab_workspace_temp).0 {
+        if key == id!(fab_workspace_temp).0 {
             return self.temp_area;
         }
-        if key == live_id!(fab_workspace_temp_close).0 {
+        if key == id!(fab_workspace_temp_close).0 {
             return self.temp_close_area;
         }
         self.tabs.iter().position(|(id, _)| tab_key(*id) == key).and_then(|i| self.part_areas.get(i).copied()).unwrap_or(Area::Empty)
@@ -714,13 +714,13 @@ impl Widget for FabWorkspaceTabs {
         if request.action != a11y_tree::Actions::PRESS {
             return a11y_tree::ActionResult::Unsupported;
         }
-        if key == live_id!(fab_workspace_add).0 {
+        if key == id!(fab_workspace_add).0 {
             cx.action(WorkspaceTabAction::Add(self.on_screen(cx, self.add)));
-        } else if let (true, Some(more)) = (key == live_id!(fab_workspace_all).0, self.more) {
+        } else if let (true, Some(more)) = (key == id!(fab_workspace_all).0, self.more) {
             cx.action(WorkspaceTabAction::All(self.on_screen(cx, more)));
-        } else if let (true, Some(temp)) = (key == live_id!(fab_workspace_temp).0, &self.temp) {
+        } else if let (true, Some(temp)) = (key == id!(fab_workspace_temp).0, &self.temp) {
             cx.action(WorkspaceTabAction::Pick(temp.id));
-        } else if key == live_id!(fab_workspace_temp_close).0 && self.temp.is_some() {
+        } else if key == id!(fab_workspace_temp_close).0 && self.temp.is_some() {
             cx.action(WorkspaceTabAction::Dismiss);
         } else if let Some((id, _)) = self.tabs.iter().find(|(id, _)| tab_key(*id) == key) {
             cx.action(WorkspaceTabAction::Pick(*id));

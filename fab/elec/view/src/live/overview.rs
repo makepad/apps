@@ -425,7 +425,7 @@ impl Widget for ElecOverview {
     fn semantics_parts(&self, cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
         if self.axis.1 <= self.axis.0 || self.bar.size.x <= 0.0 { return; }
         let rect = Rect { pos: self.bar.pos + self.area.rect(cx).pos - self.drawn_at, ..self.bar };
-        out.push((live_id!(take_bar).0, None, a11y_tree::Node {
+        out.push((id!(take_bar).0, None, a11y_tree::Node {
             name: "take bar".to_owned(),
             role: a11y_tree::Role::Slider,
             bounds: makepad_platform::a11y::semantic_rect(rect),

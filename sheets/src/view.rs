@@ -1720,7 +1720,7 @@ impl MpSheets {
             return;
         }
         let mut dialog = FileDialog::new()
-            .set_id(live_id!(sheets_export_pdf))
+            .set_id(id!(sheets_export_pdf))
             .add_filter("PDF".into(), vec!["pdf".into()])
             .set_filename(name);
         if let Some(folder) = self.document.path.as_deref().and_then(|p| std::path::Path::new(p).parent()) {
@@ -1979,7 +1979,7 @@ impl Widget for MpSheets {
                     list.set_item_range(cx, 0, self.tabs.len());
                     while let Some(ordinal) = list.next_visible_item(cx) {
                         let Some(&index) = self.tabs.get(ordinal) else { continue };
-                        let template = if index == self.wb.active { live_id!(Active) } else { live_id!(Tab) };
+                        let template = if index == self.wb.active { id!(Active) } else { id!(Tab) };
                         let item = list.item(cx, ordinal, template);
                         item.set_text(cx, &self.wb.sheets[index].name);
                         item.draw_all(cx, &mut Scope::empty());
@@ -1995,9 +1995,9 @@ impl Widget for MpSheets {
                         continue;
                     };
                     let (template, text) = match *row {
-                        MoreRow::Command(command) => (live_id!(Row), command.to_string()),
-                        MoreRow::Header => (live_id!(Header), "Insert function".to_string()),
-                        MoreRow::Function(f) => (live_id!(Row), format!("{}( )", FUNCTIONS[f].0)),
+                        MoreRow::Command(command) => (id!(Row), command.to_string()),
+                        MoreRow::Header => (id!(Header), "Insert function".to_string()),
+                        MoreRow::Function(f) => (id!(Row), format!("{}( )", FUNCTIONS[f].0)),
                     };
                     let item = list.item(cx, index, template);
                     item.set_text(cx, &text);
@@ -2354,7 +2354,7 @@ impl Widget for MpSheets {
         // file
         for action in actions {
             if let Some(FileDialogAction::SaveFileSelected { id, path }) = action.downcast_ref::<FileDialogAction>() {
-                if *id == live_id!(sheets_export_pdf) {
+                if *id == id!(sheets_export_pdf) {
                     let mut path = path.clone();
                     if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf")) {
                         path.set_extension("pdf");

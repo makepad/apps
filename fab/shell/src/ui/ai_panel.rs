@@ -9,7 +9,7 @@ use makepad_app_aichat::AiChatPanel;
 use makepad_widgets_core::*;
 
 /// Owner id for the AI model / provider selector popover menu.
-const MODEL_MENU: LiveId = live_id!(fab_ai_model);
+const MODEL_MENU: LiveId = id!(fab_ai_model);
 const MODEL_ROW_TAG: u64 = 0x6169_6d64_0000_0000;
 
 fn model_row_id(index: usize) -> LiveId {

@@ -122,7 +122,7 @@ pub(super) fn register(vm: &mut ScriptVm) {
     script_mod(vm);
 }
 
-const TILE_IDS: [LiveId; TILES] = [live_id!(gs_t0), live_id!(gs_t1), live_id!(gs_t2), live_id!(gs_t3), live_id!(gs_t4), live_id!(gs_t5)];
+const TILE_IDS: [LiveId; TILES] = [id!(gs_t0), id!(gs_t1), id!(gs_t2), id!(gs_t3), id!(gs_t4), id!(gs_t5)];
 
 // ------------------------------------------------------------------ state
 
@@ -1661,9 +1661,9 @@ pub(super) fn update(page: &mut VideoCut, cx: &mut Cx, ui: &WidgetRef) {
         };
         tile_ref.set_visible(cx, true);
         let chosen = gen.as_ref().is_some_and(|gen| gen.take == index);
-        ui.button(cx, &[*tile, live_id!(pick)]).set_text(cx, &format!("{}{} · seed {}", if chosen { "● " } else { "" }, index + 1, take.seed));
+        ui.button(cx, &[*tile, id!(pick)]).set_text(cx, &format!("{}{} · seed {}", if chosen { "● " } else { "" }, index + 1, take.seed));
         match page.lib.thumbs.get(&take.video.id) {
-            Some((_, texture)) => ui.image(cx, &[*tile, live_id!(poster)]).set_texture(cx, Some(texture.clone())),
+            Some((_, texture)) => ui.image(cx, &[*tile, id!(poster)]).set_texture(cx, Some(texture.clone())),
             None => {
                 if let Ok(reference) = exact(&take.video) {
                     if page.requested.insert(take.video.id.clone()) {
@@ -1685,7 +1685,7 @@ pub(super) fn handle_actions(page: &mut VideoCut, cx: &mut Cx, ui: &WidgetRef, a
     let gen = generate_for(&doc, page.selected.as_deref(), page.playhead).cloned();
     let Some(gen) = gen else { return };
     for (index, tile) in TILE_IDS.iter().enumerate() {
-        if ui.button(cx, &[*tile, live_id!(pick)]).clicked(actions) && index < gen.takes.len() && index != gen.take {
+        if ui.button(cx, &[*tile, id!(pick)]).clicked(actions) && index < gen.takes.len() && index != gen.take {
             page.pick_take(&gen.id, index);
         }
     }

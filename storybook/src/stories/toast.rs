@@ -92,12 +92,12 @@ fn toast_story_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
     }
 
     if root.button(cx, ids!(say_saved)).clicked(actions) {
-        toaster.show(cx, Toast::new(live_id!(saved), "Saved").intent(BadgeIntent::Success));
+        toaster.show(cx, Toast::new(id!(saved), "Saved").intent(BadgeIntent::Success));
     }
     if root.button(cx, ids!(say_undo)).clicked(actions) {
         toaster.show(
             cx,
-            Toast::new(live_id!(moved), "Moved to Archive")
+            Toast::new(id!(moved), "Moved to Archive")
                 .action("Undo")
                 .life(ToastLife::Long),
         );
@@ -105,7 +105,7 @@ fn toast_story_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
     if root.button(cx, ids!(say_error)).clicked(actions) {
         toaster.show(
             cx,
-            Toast::new(live_id!(failed), "Could not reach the server")
+            Toast::new(id!(failed), "Could not reach the server")
                 .body("The last change is still on this machine.")
                 .intent(BadgeIntent::Error)
                 .action("Retry"),
@@ -114,7 +114,7 @@ fn toast_story_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
     if root.button(cx, ids!(say_long)).clicked(actions) {
         toaster.show(
             cx,
-            Toast::new(live_id!(export), "Export finished")
+            Toast::new(id!(export), "Export finished")
                 .body("42 files written to the chosen folder.")
                 .intent(BadgeIntent::Info)
                 .life(ToastLife::Long),
@@ -122,11 +122,11 @@ fn toast_story_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
     }
     if root.button(cx, ids!(say_five)).clicked(actions) {
         for (i, id) in [
-            live_id!(one),
-            live_id!(two),
-            live_id!(three),
-            live_id!(four),
-            live_id!(five),
+            id!(one),
+            id!(two),
+            id!(three),
+            id!(four),
+            id!(five),
         ]
         .into_iter()
         .enumerate()
@@ -138,7 +138,7 @@ fn toast_story_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
         toaster.dismiss_all(cx);
     }
     if root.button(cx, ids!(under)).clicked(actions) {
-        let n = crate::stories::bump(live_id!(toast_under));
+        let n = crate::stories::bump(id!(toast_under));
         root.label(cx, ids!(under_note)).set_text(cx, &format!("pressed {n} times"));
     }
 

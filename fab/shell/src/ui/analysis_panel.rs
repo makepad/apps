@@ -19,8 +19,8 @@ use crate::ui::strength::StrengthAction;
 use fab_printability::SurfaceOverlay;
 use makepad_widgets_core::*;
 
-const COLOR_MENU: LiveId = live_id!(fab_analysis_slice_color);
-const STUDY_AS_MENU: LiveId = live_id!(fab_analysis_force_study_as);
+const COLOR_MENU: LiveId = id!(fab_analysis_slice_color);
+const STUDY_AS_MENU: LiveId = id!(fab_analysis_force_study_as);
 
 const STATS: [&[LiveId]; STAT_ROWS] = [ids!(r0), ids!(r1), ids!(r2), ids!(r3), ids!(r4), ids!(r5), ids!(r6)];
 const FLOOR: [&[LiveId]; FLOOR_ROWS] = [ids!(q0), ids!(q1), ids!(q2), ids!(q3), ids!(q4)];
@@ -463,7 +463,7 @@ impl FabAnalysisPanel {
         let (text, error) = line.unwrap_or_default();
         label.set_text(cx, &text);
         if let Some(mut lbl) = label.borrow_mut() {
-            lbl.draw_text.set_dyn_instance(cx, live_id!(error), &[if error { 1.0 } else { 0.0 }]);
+            lbl.draw_text.set_dyn_instance(cx, id!(error), &[if error { 1.0 } else { 0.0 }]);
         };
     }
 
@@ -516,24 +516,24 @@ impl Widget for FabAnalysisPanel {
         // Drag-reorder top-level analysis sections and nested legend parts.
         if matches!(event, Event::MouseDown(_) | Event::MouseMove(_) | Event::MouseUp(_) | Event::NextFrame(_)) {
             let order: Vec<(LiveId, WidgetRef, WidgetRef)> = [
-                (live_id!(slice_slot), live_id!(slice)),
-                (live_id!(strength_slot), live_id!(strength)),
-                (live_id!(force_slot), live_id!(force)),
-                (live_id!(mechanics_slot), live_id!(mechanics)),
+                (id!(slice_slot), id!(slice)),
+                (id!(strength_slot), id!(strength)),
+                (id!(force_slot), id!(force)),
+                (id!(mechanics_slot), id!(mechanics)),
             ]
             .into_iter()
             .map(|(slot, id)| (slot, self.view.widget(cx, &[id]), self.view.widget(cx, &[slot])))
             .collect();
-            crate::ui::widgets::section_reorder(cx, event, live_id!(analysis_sections), &order, self.view.area());
+            crate::ui::widgets::section_reorder(cx, event, id!(analysis_sections), &order, self.view.area());
 
             let nested: Vec<(LiveId, WidgetRef, WidgetRef)> = [
-                (live_id!(key_box_slot), live_id!(key_box)),
-                (live_id!(material_box_slot), live_id!(material_box)),
+                (id!(key_box_slot), id!(key_box)),
+                (id!(material_box_slot), id!(material_box)),
             ]
             .into_iter()
             .map(|(slot, id)| (slot, self.view.widget(cx, &[id]), self.view.widget(cx, &[slot])))
             .collect();
-            crate::ui::widgets::section_reorder(cx, event, live_id!(analysis_legend_parts), &nested, self.view.area());
+            crate::ui::widgets::section_reorder(cx, event, id!(analysis_legend_parts), &nested, self.view.area());
         }
         // Section header hover and swipe-fold across every top-level and nested section.
         if matches!(event, Event::MouseMove(_) | Event::MouseDown(_) | Event::MouseUp(_) | Event::MouseLeave(_) | Event::ClearHover) {
@@ -650,9 +650,9 @@ impl Widget for FabAnalysisPanel {
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         let body = self.view.widget(cx, ids!(body));
-        crate::ui::widgets::apply_section_order(cx, live_id!(analysis_sections), &body);
+        crate::ui::widgets::apply_section_order(cx, id!(analysis_sections), &body);
         let legend_parts = self.view.widget(cx, ids!(body.slice_slot.slice.slice_legend.legend_parts));
-        crate::ui::widgets::apply_section_order(cx, live_id!(analysis_legend_parts), &legend_parts);
+        crate::ui::widgets::apply_section_order(cx, id!(analysis_legend_parts), &legend_parts);
 
         if let Some(state) = scope.data.get::<AppState>() {
             self.init_folds(cx, state);
@@ -858,7 +858,7 @@ impl Widget for FabAnalysisPanel {
             ids!(body.mechanics_slot.mechanics),
         ]
         .map(|path| self.view.widget(cx, path));
-        crate::ui::widgets::filter_sections(cx, live_id!(analysis_sections), &query, &top_sections);
+        crate::ui::widgets::filter_sections(cx, id!(analysis_sections), &query, &top_sections);
         self.view.draw_walk(cx, scope, walk)
     }
 }

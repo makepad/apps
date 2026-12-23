@@ -1361,20 +1361,20 @@ impl LineTemplate {
     /// Capture and validate the compiled shader's common and shape fields.
     pub fn capture(cx: &mut Cx, d: &mut DrawCanvasLine) -> Option<Self> {
         let fields = [
-            (live_id!(pose_a), 4),
-            (live_id!(pose_b), 4),
-            (live_id!(span), 2),
-            (live_id!(item), 1),
-            (live_id!(look), 1),
-            (live_id!(ink), 4),
-            (live_id!(live_ix), 4),
-            (live_id!(seg), 4),
-            (live_id!(along0), 1),
-            (live_id!(width), 2),
-            (live_id!(dash), 2),
-            (live_id!(cap), 1),
-            (live_id!(follow), 2),
-            (live_id!(press), 4),
+            (id!(pose_a), 4),
+            (id!(pose_b), 4),
+            (id!(span), 2),
+            (id!(item), 1),
+            (id!(look), 1),
+            (id!(ink), 4),
+            (id!(live_ix), 4),
+            (id!(seg), 4),
+            (id!(along0), 1),
+            (id!(width), 2),
+            (id!(dash), 2),
+            (id!(cap), 1),
+            (id!(follow), 2),
+            (id!(press), 4),
         ];
         Template::capture(cx, &mut d.draw_vars, &fields).map(Self)
     }
@@ -1405,17 +1405,17 @@ impl BoxTemplate {
     /// Capture and validate the compiled shader's common and shape fields.
     pub fn capture(cx: &mut Cx, d: &mut DrawCanvasBox) -> Option<Self> {
         let fields = [
-            (live_id!(pose_a), 4),
-            (live_id!(pose_b), 4),
-            (live_id!(span), 2),
-            (live_id!(item), 1),
-            (live_id!(look), 1),
-            (live_id!(ink), 4),
-            (live_id!(live_ix), 4),
-            (live_id!(rect), 4),
-            (live_id!(corner), 1),
-            (live_id!(stroke), 2),
-            (live_id!(fill), 4),
+            (id!(pose_a), 4),
+            (id!(pose_b), 4),
+            (id!(span), 2),
+            (id!(item), 1),
+            (id!(look), 1),
+            (id!(ink), 4),
+            (id!(live_ix), 4),
+            (id!(rect), 4),
+            (id!(corner), 1),
+            (id!(stroke), 2),
+            (id!(fill), 4),
         ];
         Template::capture(cx, &mut d.draw_vars, &fields).map(Self)
     }
@@ -1443,17 +1443,17 @@ impl PinTemplate {
     /// Capture and validate the compiled shader's common and shape fields.
     pub fn capture(cx: &mut Cx, d: &mut DrawCanvasPin) -> Option<Self> {
         let fields = [
-            (live_id!(pose_a), 4),
-            (live_id!(pose_b), 4),
-            (live_id!(span), 2),
-            (live_id!(item), 1),
-            (live_id!(look), 1),
-            (live_id!(ink), 4),
-            (live_id!(live_ix), 4),
-            (live_id!(at), 2),
-            (live_id!(dir), 2),
-            (live_id!(size), 1),
-            (live_id!(live_pin), 1),
+            (id!(pose_a), 4),
+            (id!(pose_b), 4),
+            (id!(span), 2),
+            (id!(item), 1),
+            (id!(look), 1),
+            (id!(ink), 4),
+            (id!(live_ix), 4),
+            (id!(at), 2),
+            (id!(dir), 2),
+            (id!(size), 1),
+            (id!(live_pin), 1),
         ];
         Template::capture(cx, &mut d.draw_vars, &fields).map(Self)
     }
@@ -1481,17 +1481,17 @@ impl MiniTemplate {
     /// Capture and validate the compiled shader's common and shape fields.
     pub fn capture(cx: &mut Cx, d: &mut DrawCanvasMini) -> Option<Self> {
         let fields = [
-            (live_id!(pose_a), 4),
-            (live_id!(pose_b), 4),
-            (live_id!(span), 2),
-            (live_id!(item), 1),
-            (live_id!(look), 1),
-            (live_id!(ink), 4),
-            (live_id!(live_ix), 4),
-            (live_id!(rect), 4),
-            (live_id!(mini_slot), 1),
-            (live_id!(stroke), 2),
-            (live_id!(fill), 4),
+            (id!(pose_a), 4),
+            (id!(pose_b), 4),
+            (id!(span), 2),
+            (id!(item), 1),
+            (id!(look), 1),
+            (id!(ink), 4),
+            (id!(live_ix), 4),
+            (id!(rect), 4),
+            (id!(mini_slot), 1),
+            (id!(stroke), 2),
+            (id!(fill), 4),
         ];
         Template::capture(cx, &mut d.draw_vars, &fields).map(Self)
     }
@@ -1519,18 +1519,18 @@ impl ArcTemplate {
     /// Capture and validate the compiled shader's common and shape fields.
     pub fn capture(cx: &mut Cx, d: &mut DrawCanvasArc) -> Option<Self> {
         let fields = [
-            (live_id!(pose_a), 4),
-            (live_id!(pose_b), 4),
-            (live_id!(span), 2),
-            (live_id!(item), 1),
-            (live_id!(look), 1),
-            (live_id!(ink), 4),
-            (live_id!(live_ix), 4),
-            (live_id!(circle), 4),
-            (live_id!(sweep), 2),
-            (live_id!(along0), 1),
-            (live_id!(stroke), 2),
-            (live_id!(fill), 4),
+            (id!(pose_a), 4),
+            (id!(pose_b), 4),
+            (id!(span), 2),
+            (id!(item), 1),
+            (id!(look), 1),
+            (id!(ink), 4),
+            (id!(live_ix), 4),
+            (id!(circle), 4),
+            (id!(sweep), 2),
+            (id!(along0), 1),
+            (id!(stroke), 2),
+            (id!(fill), 4),
         ];
         Template::capture(cx, &mut d.draw_vars, &fields).map(Self)
     }
@@ -1559,19 +1559,19 @@ impl BridgeTemplate {
     /// Capture and validate the compiled shader's common and shape fields.
     pub fn capture(cx: &mut Cx, d: &mut DrawCanvasBridge) -> Option<Self> {
         let fields = [
-            (live_id!(pose_a), 4),
-            (live_id!(pose_b), 4),
-            (live_id!(span), 2),
-            (live_id!(item), 1),
-            (live_id!(look), 1),
-            (live_id!(ink), 4),
-            (live_id!(live_ix), 4),
-            (live_id!(ends), 4),
-            (live_id!(b_pose), 4),
-            (live_id!(b_span), 2),
-            (live_id!(bend), 1),
-            (live_id!(stroke), 2),
-            (live_id!(fade), 4),
+            (id!(pose_a), 4),
+            (id!(pose_b), 4),
+            (id!(span), 2),
+            (id!(item), 1),
+            (id!(look), 1),
+            (id!(ink), 4),
+            (id!(live_ix), 4),
+            (id!(ends), 4),
+            (id!(b_pose), 4),
+            (id!(b_span), 2),
+            (id!(bend), 1),
+            (id!(stroke), 2),
+            (id!(fade), 4),
         ];
         Template::capture(cx, &mut d.draw_vars, &fields).map(Self)
     }
@@ -1705,7 +1705,7 @@ impl CanvasLayer {
     pub fn draw(&mut self, cx: &mut Cx2d, draw_vars: &mut DrawVars, uniforms: &[(LiveId, &[f32])], live: &CanvasLive) {
         if self.count == 0
             || uniforms.iter()
-                .find(|(id, _)| *id == live_id!(layer_alpha))
+                .find(|(id, _)| *id == id!(layer_alpha))
                 .and_then(|(_, value)| value.first())
                 .is_some_and(|alpha| *alpha < 0.004)
         {
@@ -1749,8 +1749,8 @@ impl CanvasLayer {
             for &(name, value) in uniforms {
                 cx.set_draw_item_uniform(list.id(), item, name, value);
             }
-            cx.set_draw_item_uniform(list.id(), item, live_id!(item_states_on), std::slice::from_ref(&item_states_on));
-            cx.set_draw_item_uniform(list.id(), item, live_id!(pane_states_on), std::slice::from_ref(&pane_states_on));
+            cx.set_draw_item_uniform(list.id(), item, id!(item_states_on), std::slice::from_ref(&item_states_on));
+            cx.set_draw_item_uniform(list.id(), item, id!(pane_states_on), std::slice::from_ref(&pane_states_on));
         }
     }
 }
@@ -1792,22 +1792,22 @@ impl CanvasUniforms {
     pub fn with<R>(&self, tokens: &crate::canvas::looks::Tokens, f: impl FnOnce(&[(LiveId, &[f32])]) -> R) -> R {
         let live_light = if self.light { 1.0 } else { 0.0 };
         let values: [(LiveId, &[f32]); Self::COUNT] = [
-            (live_id!(cam), &self.cam),
-            (live_id!(motion_t), std::slice::from_ref(&self.motion_t)),
-            (live_id!(hover_item), std::slice::from_ref(&self.hover_item)),
-            (live_id!(hover_mix), std::slice::from_ref(&self.hover_mix)),
-            (live_id!(drag_item), std::slice::from_ref(&self.drag_item)),
-            (live_id!(drag_offset), &self.drag_offset),
-            (live_id!(layer_alpha), std::slice::from_ref(&self.layer_alpha)),
-            (live_id!(time), std::slice::from_ref(&self.time)),
-            (live_id!(live_time), std::slice::from_ref(&self.live_time)),
-            (live_id!(live_light), std::slice::from_ref(&live_light)),
-            (live_id!(clip), &self.clip),
-            (live_id!(accent_hover), &tokens.hover),
-            (live_id!(accent_focus), &tokens.selection),
-            (live_id!(accent_ai), &tokens.ai),
-            (live_id!(violation), &tokens.violation),
-            (live_id!(stale), &tokens.stale),
+            (id!(cam), &self.cam),
+            (id!(motion_t), std::slice::from_ref(&self.motion_t)),
+            (id!(hover_item), std::slice::from_ref(&self.hover_item)),
+            (id!(hover_mix), std::slice::from_ref(&self.hover_mix)),
+            (id!(drag_item), std::slice::from_ref(&self.drag_item)),
+            (id!(drag_offset), &self.drag_offset),
+            (id!(layer_alpha), std::slice::from_ref(&self.layer_alpha)),
+            (id!(time), std::slice::from_ref(&self.time)),
+            (id!(live_time), std::slice::from_ref(&self.live_time)),
+            (id!(live_light), std::slice::from_ref(&live_light)),
+            (id!(clip), &self.clip),
+            (id!(accent_hover), &tokens.hover),
+            (id!(accent_focus), &tokens.selection),
+            (id!(accent_ai), &tokens.ai),
+            (id!(violation), &tokens.violation),
+            (id!(stale), &tokens.stale),
         ];
         f(&values)
     }

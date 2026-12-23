@@ -489,7 +489,7 @@ impl Widget for FabJournalPanel {
         while let Some(step) = self.view.draw_walk(cx, scope, walk).step() {
             if let Some(mut list) = step.borrow_mut::<FlatList>() {
                 for diff in diffs.iter() {
-                    let Some(item) = list.item(cx, diff.item, live_id!(Document)) else { continue };
+                    let Some(item) = list.item(cx, diff.item, id!(Document)) else { continue };
                     item.label(cx, ids!(name)).set_text(cx, &diff.label);
                     let editor = item.widget(cx, ids!(editor));
                     editor.set_visible(cx, diff.text.is_some());
@@ -502,7 +502,7 @@ impl Widget for FabJournalPanel {
             list.set_item_range(cx, 0, rows.len());
             while let Some(i) = list.next_visible_item(cx) {
                 let Some((title, context)) = rows.labels(i) else { continue };
-                let item = list.item(cx, i, live_id!(Row));
+                let item = list.item(cx, i, id!(Row));
                 if let Some(mut widget) = item.borrow_mut::<JournalItem>() {
                     widget.view.layout.flow = if compact { Flow::Down } else { Flow::right() };
                     if !widget.bound.as_ref().is_some_and(|(bound, index)| bound.same(&rows) && *index == i) {
@@ -512,7 +512,7 @@ impl Widget for FabJournalPanel {
                     }
                     widget.selected = matches!(&rows, Items::Records(records) if records[i].key.between(anchor.as_ref(), through.as_ref()));
                     let selected = widget.selected as u8 as f32;
-                    widget.view.draw_bg.set_dyn_instance(cx, live_id!(selected), &[selected]);
+                    widget.view.draw_bg.set_dyn_instance(cx, id!(selected), &[selected]);
                 }
                 item.draw_all(cx, &mut Scope::empty());
             }

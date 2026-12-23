@@ -143,7 +143,7 @@ impl Picture {
         {
             let dv = &mut draw.draw_super.draw_vars;
             dv.set_texture(0, comp);
-            dv.set_uniform(cx.cx, live_id!(u_size), &[sw as f32, sh as f32, w as f32, h as f32]);
+            dv.set_uniform(cx.cx, id!(u_size), &[sw as f32, sh as f32, w as f32, h as f32]);
         }
         let (pass, list, target) = self.pass.as_mut().unwrap();
         pass.insert_after(cx.cx, comp_pass.draw_pass_id());

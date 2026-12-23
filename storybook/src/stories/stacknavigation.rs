@@ -139,19 +139,19 @@ fn overview_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
     let stack_nav = root.stack_navigation(cx, ids!(stack_nav_demo));
 
     if root.button(cx, ids!(push_view_a)).clicked(actions) {
-        stack_nav.push(cx, live_id!(stack_view_a));
+        stack_nav.push(cx, id!(stack_view_a));
     }
     if root.button(cx, ids!(push_view_b)).clicked(actions) {
-        stack_nav.push(cx, live_id!(stack_view_b));
+        stack_nav.push(cx, id!(stack_view_b));
     }
     if root.button(cx, ids!(push_view_c)).clicked(actions) {
-        stack_nav.push(cx, live_id!(stack_view_c));
+        stack_nav.push(cx, id!(stack_view_c));
     }
     if root.button(cx, ids!(push_nested_from_a)).clicked(actions) {
-        stack_nav.push(cx, live_id!(stack_view_b));
+        stack_nav.push(cx, id!(stack_view_b));
     }
     if root.button(cx, ids!(push_nested_from_b)).clicked(actions) {
-        stack_nav.push(cx, live_id!(stack_view_c));
+        stack_nav.push(cx, id!(stack_view_c));
     }
     if root.button(cx, ids!(pop_to_root_btn)).clicked(actions) {
         stack_nav.pop_to_root(cx);

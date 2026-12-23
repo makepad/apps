@@ -1081,7 +1081,7 @@ impl Widget for CanvasBar {
                 if let Shape::Mini(slot) = item.shape { slot as f32 } else { -1.0 }
             })];
             let mut mini_uniforms = u.to_vec();
-            mini_uniforms.push((live_id!(mini_hover), &mini_hover));
+            mini_uniforms.push((id!(mini_hover), &mini_hover));
             self.minis.draw(cx, &mut self.draw_mini.draw_vars, &mini_uniforms, &live);
             self.pins.draw(cx, &mut self.draw_pin.draw_vars, u, &live);
             self.arcs.draw(cx, &mut self.draw_arc.draw_vars, u, &live);

@@ -1144,7 +1144,7 @@ impl AgentView {
         let mut walk = self.at_popup.walk(cx);
         walk.width = Size::Fixed(width);
         walk.abs_pos = Some(dvec2(x, y));
-        cx.widget_tree_insert_child(self.widget_uid(), live_id!(at_popup), self.at_popup.clone());
+        cx.widget_tree_insert_child(self.widget_uid(), id!(at_popup), self.at_popup.clone());
         let _ = self.at_popup.draw_walk(cx, scope, walk);
         list.end(cx);
         self.at_list = Some(list);

@@ -447,22 +447,22 @@ impl Widget for CalendarDateMark {
         };
         self.draw_mark.draw_vars.set_dyn_instance(
             cx,
-            live_id!(checked),
+            id!(checked),
             &[if self.checked { 1.0 } else { 0.0 }],
         );
         self.draw_mark.draw_vars.set_dyn_instance(
             cx,
-            live_id!(ring),
+            id!(ring),
             &[if self.ring { 1.0 } else { 0.0 }],
         );
         self.draw_mark.draw_vars.set_dyn_instance(
             cx,
-            live_id!(focus),
+            id!(focus),
             &[if self.focused { 1.0 } else { 0.0 }],
         );
         self.draw_mark.draw_vars.set_dyn_instance(
             cx,
-            live_id!(check_color),
+            id!(check_color),
             &[check.x, check.y, check.z, check.w],
         );
         self.draw_mark.draw_abs(cx, cx.turtle().rect());

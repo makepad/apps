@@ -762,18 +762,18 @@ impl RemindersView {
                 self.visual_route = next;
             }
             Some((CompactNavOp::PushList, next)) => {
-                nav.push(cx, live_id!(list_view));
+                nav.push(cx, id!(list_view));
                 self.visual_route = next;
                 if next != want {
                     self.queued_nav = true;
                 }
             }
             Some((CompactNavOp::PushDetail, next)) => {
-                nav.push(cx, live_id!(detail_view));
+                nav.push(cx, id!(detail_view));
                 self.visual_route = next;
             }
             Some((CompactNavOp::PopToList, next)) => {
-                nav.pop_to_view(cx, live_id!(list_view));
+                nav.pop_to_view(cx, id!(list_view));
                 self.visual_route = next;
             }
         }
@@ -781,7 +781,7 @@ impl RemindersView {
 
     fn get_route_shown_by(&self, stack_view: Option<LiveId>) -> Route {
         match stack_view {
-            Some(live_id!(detail_view)) => Route::Detail,
+            Some(id!(detail_view)) => Route::Detail,
             Some(_) => Route::List(self.nav.filter),
             None => Route::Home,
         }
@@ -1530,7 +1530,7 @@ impl RemindersView {
                 for (index, row) in self.list_rows.iter().enumerate() {
                     match row {
                         ListRow::Item(item) => {
-                            let widget = portal.item(cx, index, live_id!(Item));
+                            let widget = portal.item(cx, index, id!(Item));
                             if widget.button(cx, ids!(complete.hit)).clicked(actions) {
                                 let id = item.id;
                                 let completed = !item.completed;
@@ -1551,7 +1551,7 @@ impl RemindersView {
                             }
                         }
                         ListRow::CompletedSummary { expanded, .. } => {
-                            let widget = portal.item(cx, index, live_id!(CompletedSection));
+                            let widget = portal.item(cx, index, id!(CompletedSection));
                             if widget.button(cx, &[]).clicked(actions) {
                                 let show = !*expanded;
                                 drop(portal);
@@ -1931,7 +1931,7 @@ impl RemindersView {
             }
             match &self.list_rows[index] {
                 ListRow::Section(text) => {
-                    let item = list.item(cx, index, live_id!(Section));
+                    let item = list.item(cx, index, id!(Section));
                     item.set_text(cx, text);
                     if let Some(mut label) = item.borrow_mut::<Label>() {
                         label.draw_text.text_style.font_size =
@@ -1940,12 +1940,12 @@ impl RemindersView {
                     item.draw_all(cx, &mut Scope::empty());
                 }
                 ListRow::Empty(text) => {
-                    let item = list.item(cx, index, live_id!(Empty));
+                    let item = list.item(cx, index, id!(Empty));
                     item.set_text(cx, text);
                     item.draw_all(cx, &mut Scope::empty());
                 }
                 ListRow::CompletedSummary { count, expanded } => {
-                    let item = list.item(cx, index, live_id!(CompletedSection));
+                    let item = list.item(cx, index, id!(CompletedSection));
                     let label = if *expanded {
                         format!("{count} completed · Hide")
                     } else {
@@ -1955,7 +1955,7 @@ impl RemindersView {
                     item.draw_all(cx, &mut Scope::empty());
                 }
                 ListRow::Item(item) => {
-                    let widget = list.item(cx, index, live_id!(Item));
+                    let widget = list.item(cx, index, id!(Item));
                     widget.label(cx, ids!(text.title)).set_text(cx, &item.title);
                     widget
                         .label(cx, ids!(text.notes))
@@ -2035,7 +2035,7 @@ impl Widget for RemindersView {
         // pops to the screen we go back to, not to its root.
         if let Event::Actions(actions) = event {
             let nav = self.view.stack_navigation(cx, ids!(compact.nav));
-            for view_id in [live_id!(list_view), live_id!(detail_view)] {
+            for view_id in [id!(list_view), id!(detail_view)] {
                 let view_uid = nav.view_by_id(cx, view_id).widget_uid();
                 if actions
                     .filter_widget_actions_cast::<StackNavigationAction>(view_uid)
@@ -2050,7 +2050,7 @@ impl Widget for RemindersView {
                     StackNavigationTransitionAction::InteractivePopStarted if is_on_popped_screen => {
                         // Home is the stack's root, which it shows beneath a list by itself.
                         if self.nav.current() == Route::Detail {
-                            nav.set_interactive_pop_view(cx, Some(live_id!(list_view)));
+                            nav.set_interactive_pop_view(cx, Some(id!(list_view)));
                         }
                     }
                     StackNavigationTransitionAction::InteractivePopStarted => nav.cancel_interactive_pop(cx),

@@ -2225,16 +2225,16 @@ script_mod! {
 /// asks for a redraw, and one asked while drawing draws the next frame too, and so on for ever.
 pub fn set_progress(cx: &Cx, bar: &ViewRef, fraction: f32) {
     if let Some(mut bar) = bar.borrow_mut() {
-        bar.draw_bg.set_dyn_instance(cx, live_id!(progress), &[fraction]);
+        bar.draw_bg.set_dyn_instance(cx, id!(progress), &[fraction]);
     }
 }
 
 /// Point a panel's chevron down (open) or right (closed).
 pub fn set_panel_chevron(view: &View, cx: &mut Cx, panel: &[LiveId], open: bool) {
     let mut path = panel.to_vec();
-    path.push(live_id!(hdr));
-    path.push(live_id!(tri_slot));
-    path.push(live_id!(tri));
+    path.push(id!(hdr));
+    path.push(id!(tri_slot));
+    path.push(id!(tri));
     let mut tri = view.widget(cx, &path);
     if tri.is_empty() {
         return;
@@ -2643,7 +2643,7 @@ pub(crate) fn draw_scroll_shade(cx: &mut Cx2d, draw: &mut DrawQuad, rect: Rect, 
     if weight <= 0.0 || rect.size.x <= 0.0 {
         return;
     }
-    draw.set_dyn_instance(cx, live_id!(weight), &[weight]);
+    draw.set_dyn_instance(cx, id!(weight), &[weight]);
     draw.draw_abs(cx, Rect { pos: rect.pos, size: dvec2(rect.size.x, SCROLL_SHADE_H) });
 }
 
@@ -2706,7 +2706,7 @@ fn filter_tree(cx: &mut Cx, w: &WidgetRef, words: &[String], whole: bool, was: &
         return any || whole;
     }
     // a row: a box whose name is its `label` or `name` label
-    let name = children.iter().find(|(id, c)| (*id == live_id!(label) || *id == live_id!(name)) && c.borrow::<Label>().is_some()).map(|(_, c)| c.text());
+    let name = children.iter().find(|(id, c)| (*id == id!(label) || *id == id!(name)) && c.borrow::<Label>().is_some()).map(|(_, c)| c.text());
     if let Some(name) = name {
         if !shown(w) { return false; }
         let keep = whole || holds(&name);
@@ -2751,7 +2751,7 @@ impl FabButtonGroupBranch {
     pub fn set_expanded(&mut self, cx: &mut Cx, expanded: bool) {
         let changed = self.expanded != expanded;
         self.expanded = expanded;
-        self.view.draw_bg.set_dyn_instance(cx, live_id!(expanded), &[if expanded { 1.0 } else { 0.0 }]);
+        self.view.draw_bg.set_dyn_instance(cx, id!(expanded), &[if expanded { 1.0 } else { 0.0 }]);
         self.view.widget(cx, ids!(sub)).set_visible(cx, expanded);
         if changed {
             self.view.redraw(cx);
@@ -2765,7 +2765,7 @@ impl Widget for FabButtonGroupBranch {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        self.view.draw_bg.set_dyn_instance(cx.cx, live_id!(expanded), &[if self.expanded { 1.0 } else { 0.0 }]);
+        self.view.draw_bg.set_dyn_instance(cx.cx, id!(expanded), &[if self.expanded { 1.0 } else { 0.0 }]);
         self.view.draw_walk(cx, scope, walk)
     }
 }
@@ -2814,7 +2814,7 @@ fn is_empty_toolbar_spacer(id: LiveId, view: &View) -> bool {
     !view.show_bg
         && view.children.is_empty()
         && matches!(view.walk.width, Size::Fill { .. })
-        && id != live_id!(tab_strip)
+        && id != id!(tab_strip)
 }
 
 fn is_transparent_toolbar_wrapper(view: &View) -> bool {
@@ -2831,7 +2831,7 @@ fn collect_toolbar_spans(
     out: &mut Vec<(f64, f64)>,
 ) {
     for (id, child) in children {
-        if skip_rule && *id == live_id!(rule) {
+        if skip_rule && *id == id!(rule) {
             continue;
         }
         if !child.visible() {
@@ -2939,7 +2939,7 @@ impl FabToolScroll {
             .is_some_and(|&(x0, _)| x0 - pill_pad <= slot_end + MERGE_GAP + 14.0);
         let show_rule = has_left_control || overflowing;
         let mut rule_changed = false;
-        if let Some((_, rule)) = self.view.children.iter().find(|(id, _)| *id == live_id!(rule)) {
+        if let Some((_, rule)) = self.view.children.iter().find(|(id, _)| *id == id!(rule)) {
             if rule.visible() != show_rule {
                 rule.set_visible(cx, show_rule);
                 rule_changed = true;
@@ -3083,8 +3083,8 @@ impl Widget for FabToolScroll {
             ] {
                 if w > 0.0 {
                     if self.segmented {
-                        self.draw_mask.set_dyn_instance(cx.cx, live_id!(bar_offset_x), &[off_x as f32]);
-                        self.draw_mask.set_dyn_instance(cx.cx, live_id!(bar_width), &[rect.size.x as f32]);
+                        self.draw_mask.set_dyn_instance(cx.cx, id!(bar_offset_x), &[off_x as f32]);
+                        self.draw_mask.set_dyn_instance(cx.cx, id!(bar_width), &[rect.size.x as f32]);
                     }
                     self.draw_mask.draw_abs(cx, Rect { pos: dvec2(x, rect.pos.y), size: dvec2(w, h) });
                 }

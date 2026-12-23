@@ -754,14 +754,14 @@ script_mod! {
 const RECORDER_H: f64 = 55.0;
 
 /// The owner id of an area's menu, and its rows past the editors.
-const AREA_MENU: LiveId = live_id!(area_menu);
+const AREA_MENU: LiveId = id!(area_menu);
 /// The owner id of a tab bar's new-tab menu (the editors, by group).
-const ADD_MENU: LiveId = live_id!(area_add_menu);
-const VIEW_DESIGN: LiveId = live_id!(area_view_design);
-const VIEW_PRINT: LiveId = live_id!(area_view_print);
-const VIEW_ANALYSIS: LiveId = live_id!(area_view_analysis);
-const VIEW_PRODUCT: LiveId = live_id!(area_view_product);
-const TOOLS: LiveId = live_id!(area_tools);
+const ADD_MENU: LiveId = id!(area_add_menu);
+const VIEW_DESIGN: LiveId = id!(area_view_design);
+const VIEW_PRINT: LiveId = id!(area_view_print);
+const VIEW_ANALYSIS: LiveId = id!(area_view_analysis);
+const VIEW_PRODUCT: LiveId = id!(area_view_product);
+const TOOLS: LiveId = id!(area_tools);
 
 /// Top-level 3D viewport modes offered under "3D views" in the editor browser flyout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -839,12 +839,12 @@ impl ViewportMenuMode {
         }
     }
 }
-const SPLIT_RIGHT: LiveId = live_id!(area_split_right);
-const SPLIT_DOWN: LiveId = live_id!(area_split_down);
-const MAXIMIZE: LiveId = live_id!(area_maximize);
-const RESTORE: LiveId = live_id!(area_restore);
-const CLOSE_TAB: LiveId = live_id!(area_close_tab);
-const CLOSE_AREA: LiveId = live_id!(area_close);
+const SPLIT_RIGHT: LiveId = id!(area_split_right);
+const SPLIT_DOWN: LiveId = id!(area_split_down);
+const MAXIMIZE: LiveId = id!(area_maximize);
+const RESTORE: LiveId = id!(area_restore);
+const CLOSE_TAB: LiveId = id!(area_close_tab);
+const CLOSE_AREA: LiveId = id!(area_close);
 /// A Swap row's id: the other area's id mixed with this.
 const SWAP_ROW: u64 = 0x5357_4150_524f_5753;
 /// An Areas here row's id (a phone's area menu): the area's id mixed with this.
@@ -1503,14 +1503,14 @@ impl FabShell {
                     .map(|(i, (name, note))| MenuItem::new(LiveId(i as u64 + 1), name).note(note)).collect();
                 if *has_power_flag {
                     if !items.is_empty() { items.push(MenuItem::sep()); }
-                    items.push(MenuItem::new(live_id!(circuit_power_flag), "Power flag").note("supply from off the board"));
+                    items.push(MenuItem::new(id!(circuit_power_flag), "Power flag").note("supply from off the board"));
                 }
                 let at = Rect { pos: dvec2(anchor.pos.x + anchor.size.x + 4.0, anchor.pos.y), size: dvec2(0.0, 0.0) };
-                open_menu(cx, live_id!(circuit_power), items, at, MenuPlace::At);
+                open_menu(cx, id!(circuit_power), items, at, MenuPlace::At);
             }
         }
-        if let Some(row) = menu_picked(actions, live_id!(circuit_power)) {
-            if row == live_id!(circuit_power_flag) {
+        if let Some(row) = menu_picked(actions, id!(circuit_power)) {
+            if row == id!(circuit_power_flag) {
                 cx.action(StripAction::PowerFlag);
             } else if let Some(name) = (row.0 as usize).checked_sub(1).and_then(|i| self.power_rails.get(i)) {
                 cx.action(StripAction::Rail(name.clone()));
@@ -1526,25 +1526,25 @@ impl FabShell {
                 BoardStripAction::MethodMenu { rows, anchor } => {
                     let items = rows.iter().enumerate()
                         .map(|(i, (name, on))| MenuItem::new(LiveId(i as u64 + 1), *name).radio(*on)).collect();
-                    (live_id!(board_route_method), items, anchor)
+                    (id!(board_route_method), items, anchor)
                 }
                 BoardStripAction::ArrangeMenu { pane, unit, enabled, anchor } => {
                     self.arrange_from = Some((*pane, *unit));
                     let items = ARRANGEMENTS.iter().enumerate()
                         .map(|(i, (name, _))| MenuItem::new(LiveId(i as u64 + 1), *name).enabled_if(enabled[i])).collect();
-                    (live_id!(board_arrange), items, anchor)
+                    (id!(board_arrange), items, anchor)
                 }
                 _ => continue,
             };
             let at = Rect { pos: dvec2(anchor.pos.x + anchor.size.x + 4.0, anchor.pos.y), size: dvec2(0.0, 0.0) };
             open_menu(cx, owner, items, at, MenuPlace::At);
         }
-        if let Some(LiveId(row)) = menu_picked(actions, live_id!(board_route_method)) {
+        if let Some(LiveId(row)) = menu_picked(actions, id!(board_route_method)) {
             if let Some(i) = (row as usize).checked_sub(1) {
                 cx.action(BoardStripAction::Method(i));
             }
         }
-        if let Some(LiveId(row)) = menu_picked(actions, live_id!(board_arrange)) {
+        if let Some(LiveId(row)) = menu_picked(actions, id!(board_arrange)) {
             if let (Some((pane, unit)), Some((_, command))) = (self.arrange_from.take(), (row as usize).checked_sub(1).and_then(|i| ARRANGEMENTS.get(i))) {
                 cx.action(BoardStripAction::Arrange { pane, unit, command: *command });
             }
@@ -1921,7 +1921,7 @@ impl FabShell {
             }
         }
         if let Some(area) = new_host {
-            let set = if self.alone(&tree) == Some(area) || tree.id() == area { live_id!(root) } else { area.area_live_id() };
+            let set = if self.alone(&tree) == Some(area) || tree.id() == area { id!(root) } else { area.area_live_id() };
             if let Some(DockItem::Tabs { tabs, selected, hide_tab_bar, .. }) = self.layout.get_mut(&set) {
                 let after = match editor {
                     Editor::Parts => tabs.iter().position(|t| *t == Editor::Plates.tab()),
@@ -1930,7 +1930,7 @@ impl FabShell {
                 };
                 let at = after.map_or(tabs.len(), |k| k + 1);
                 let kind = editor.kind();
-                let template = live_id!(PermanentTab);
+                let template = id!(PermanentTab);
                 let name = editor.name().to_owned();
                 dock.create_tab(cx, set, tab, kind, name.clone(), template, after);
                 tabs.insert(at, tab);
@@ -2575,13 +2575,13 @@ impl FabShell {
 
     /// The dock's id of a split in the tree being presented, including a preview tree.
     fn split_dock_id(tree: &AreaTree, split: AreaId) -> LiveId {
-        if tree.id() == split { live_id!(root) } else { split.split_live_id() }
+        if tree.id() == split { id!(root) } else { split.split_live_id() }
     }
 
     /// The area the dock's tab set `set` shows (its root: the area shown alone, or the only one).
     fn area_of_set(&self, set: LiveId) -> Option<AreaId> {
         let tree = self.areas.as_ref()?;
-        if let (Some(area), true) = (self.alone(tree), set == live_id!(root)) {
+        if let (Some(area), true) = (self.alone(tree), set == id!(root)) {
             return Some(area);
         }
         tree.area_of_live_id(set)
@@ -3200,7 +3200,7 @@ impl FabShell {
     /// (`shown`, a preview when `preview`): its tab sets and splits are base's but for the drag's
     /// own ghost (`ghost`), and over the ghost the target stays.
     fn aim(&self, base: &AreaTree, shown: &AreaTree, preview: bool, ghost: &[Instance], pos: DropPosition) -> Aim {
-        let root = live_id!(root);
+        let root = id!(root);
         // the preview's ghost: a new area (or split) whose id may be one the drag left
         let ghostly = |node: AreaId| preview && shown.stack_of(node).is_some_and(|(tabs, _)| tabs.iter().any(|i| ghost.contains(i)));
         match pos.part() {

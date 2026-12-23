@@ -685,19 +685,19 @@ impl StoryDataGridList {
     /// about it, for the log line.
     fn menu_chosen(&mut self, id: LiveId) -> Option<String> {
         self.order();
-        if id == live_id!(to_top) || id == live_id!(to_bottom) {
+        if id == id!(to_top) || id == id!(to_bottom) {
             let item = self.menu_item.take()?;
-            let to_top = id == live_id!(to_top);
+            let to_top = id == id!(to_top);
             move_to_end(&mut self.order, item, to_top);
             let end = if to_top { "top" } else { "bottom" };
             Some(format!("moved {} to the {end}", SEEDS[item][0]))
-        } else if id == live_id!(pick_all) {
+        } else if id == id!(pick_all) {
             self.picks.items = self.order.iter().copied().collect();
             Some("picked every row".to_string())
-        } else if id == live_id!(pick_none) {
+        } else if id == id!(pick_none) {
             self.picks.items.clear();
             Some("picked no rows".to_string())
-        } else if id == live_id!(columns_back) {
+        } else if id == id!(columns_back) {
             self.columns.put_back();
             Some(self.columns.said())
         } else {
@@ -858,11 +858,11 @@ fn data_grid_list_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
                 if let Some(name) = name {
                     let rows = vec![
                         MenuRow::section(name),
-                        MenuRow::new(live_id!(to_top), "Move to the top"),
-                        MenuRow::new(live_id!(to_bottom), "Move to the bottom"),
+                        MenuRow::new(id!(to_top), "Move to the top"),
+                        MenuRow::new(id!(to_bottom), "Move to the bottom"),
                     ];
                     let at = Rect { pos: abs, size: dvec2(0.0, 0.0) };
-                    root.menu_layer(cx, ids!(menus)).open(cx, live_id!(seed_row), rows, at, MenuPlace::At);
+                    root.menu_layer(cx, ids!(menus)).open(cx, id!(seed_row), rows, at, MenuPlace::At);
                     root.label(cx, ids!(list.log)).set_text(cx, &format!("menu on row {row}"));
                 }
             }
@@ -870,12 +870,12 @@ fn data_grid_list_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
                 let name = SEED_COLUMNS.get(col).copied().unwrap_or("?");
                 let rows = vec![
                     MenuRow::section(name),
-                    MenuRow::new(live_id!(pick_all), "Pick every row"),
-                    MenuRow::new(live_id!(pick_none), "Pick no rows"),
-                    MenuRow::new(live_id!(columns_back), "Put the columns back"),
+                    MenuRow::new(id!(pick_all), "Pick every row"),
+                    MenuRow::new(id!(pick_none), "Pick no rows"),
+                    MenuRow::new(id!(columns_back), "Put the columns back"),
                 ];
                 let at = Rect { pos: abs, size: dvec2(0.0, 0.0) };
-                root.menu_layer(cx, ids!(menus)).open(cx, live_id!(seed_heading), rows, at, MenuPlace::At);
+                root.menu_layer(cx, ids!(menus)).open(cx, id!(seed_heading), rows, at, MenuPlace::At);
                 root.label(cx, ids!(list.log)).set_text(cx, &format!("menu on the {name} heading"));
             }
             _ => {}
@@ -885,14 +885,14 @@ fn data_grid_list_actions(cx: &mut Cx, root: &WidgetRef, actions: &Actions) {
         let MenuAction::Picked { owner, id } = action else {
             continue;
         };
-        if *owner != live_id!(seed_row) && *owner != live_id!(seed_heading) {
+        if *owner != id!(seed_row) && *owner != id!(seed_heading) {
             continue;
         }
         let said = host
             .borrow_mut::<StoryDataGridList>()
             .and_then(|mut inner| inner.menu_chosen(*id).map(|said| (said, inner.picks_said())));
         if let Some((said, picked)) = said {
-            if *owner == live_id!(seed_row) {
+            if *owner == id!(seed_row) {
                 grid.set_sort_indicator(None);
             }
             host.redraw(cx);

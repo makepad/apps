@@ -599,7 +599,7 @@ impl ScriptHook for FabKeymapSections {
 }
 
 /// The filter and section-order key of the keymap's sections.
-const KEYMAP_KEY: LiveId = live_id!(keymap_sections);
+const KEYMAP_KEY: LiveId = id!(keymap_sections);
 
 fn row_id(id: ShortcutId) -> LiveId {
     LiveId::from_str(&format!("key:{}", entry(id).name))
@@ -626,12 +626,12 @@ impl FabKeymapSections {
         }
         for context in contexts {
             let sid = LiveId::from_str(&format!("context:{context}"));
-            let Some(section) = self.item(cx, sid, live_id!(Section)) else { continue };
+            let Some(section) = self.item(cx, sid, id!(Section)) else { continue };
             section.label(cx, ids!(hdr.title)).set_text(cx, context);
             let mut rows = Vec::new();
             for e in KEYMAP.iter().filter(|e| e.context == context) {
                 let rid = row_id(e.id);
-                let Some(row) = self.item(cx, rid, live_id!(Row)) else { continue };
+                let Some(row) = self.item(cx, rid, id!(Row)) else { continue };
                 row.label(cx, ids!(name)).set_text(cx, e.action);
                 let cap = if self.listening == Some(e.id) { "Press keys…".to_string() } else { shortcut(e.id) };
                 row.label(cx, ids!(cap.cap)).set_text(cx, &cap);

@@ -63,6 +63,15 @@ impl Inspector {
         self.inputs = pair;
         Ok(())
     }
+    /// Moves the excitation (0) or response (1) to the next input the other does not use.
+    fn next_input(&mut self, i: usize) -> Result<(), String> {
+        let mut pair = self.inputs;
+        pair[i] = cycle(&CHANNELS, pair[i]);
+        if pair[0] == pair[1] {
+            pair[i] = cycle(&CHANNELS, pair[i]);
+        }
+        self.inputs(pair)
+    }
     pub fn select(&mut self, index: usize) -> Result<(), String> {
         if index >= self.points().len() {
             return Err("Choose a captured frequency point".into());
@@ -219,112 +228,61 @@ impl Instrument {
 }
 impl App {
     pub fn show_fra(&self, cx: &mut Cx) {
-        let s = &cx.get_global::<Instrument>().fra;
-        let pair = s.inputs;
-        let index = s.selected();
-        let points = s.points();
-        let count = points.len();
-        let current = points.get(index).copied();
-        let record = current.map_or_else(
-            || "No captured points".into(),
-            |p| {
-                format!(
-                    "Stored point {} / {count}   ·   Record {}",
-                    index + 1,
-                    p.record
-                )
-            },
-        );
-        let status = if s.message().is_empty() && current.is_none() {
-            "Capture a stable sine tone on both inputs"
-        } else {
-            s.message()
+        let s = &inst(cx).fra;
+        let [input, output] = s.inputs.map(Channel::number);
+        let (index, count) = (s.selected(), s.points().len());
+        let current = s.points().get(index).copied();
+        let status = match s.message() {
+            "" if current.is_none() => "Capture a stable sine tone on both inputs",
+            message => message,
         }
         .to_owned();
-        let panel = &self.panel;
-        let label = |cx: &mut Cx, k: &[LiveId], v: &str| panel.widget(cx, k).set_text(cx, v);
-        label(
-            cx,
-            ids!(fra_input),
-            &format!("Excitation   CH{}   ›", pair[0].number()),
-        );
-        label(
-            cx,
-            ids!(fra_output),
-            &format!("Response   CH{}   ›", pair[1].number()),
-        );
-        label(cx, ids!(fra_status), &status);
-        label(cx, ids!(fra_record), &record);
-        label(
-            cx,
-            ids!(fra_frequency),
-            &current.map_or_else(
-                || "— Hz".into(),
-                |p| quantity(p.frequency, 4, "Hz", &[(1e6, "M"), (1e3, "k"), (1., "")]),
-            ),
-        );
-        label(
-            cx,
-            ids!(fra_gain),
-            &current.map_or_else(|| "— dB".into(), |p| format!("{:+.2} dB", p.gain_db)),
-        );
-        label(
-            cx,
-            ids!(fra_phase),
-            &current.map_or_else(|| "—°".into(), |p| format!("{:+.2}°", p.phase_deg)),
-        );
+        let ui = &mut self.panel.ui(cx);
+        ui.text(id!(fra_input), format_args!("Excitation   CH{input}   ›"))
+            .text(id!(fra_output), format_args!("Response   CH{output}   ›"))
+            .text(id!(fra_status), status);
+        match current {
+            Some(p) => ui
+                .text(id!(fra_record), format_args!("Stored point {} / {count}   ·   Record {}", index + 1, p.record))
+                .text(id!(fra_frequency), quantity(p.frequency, 4, "Hz", &[(1e6, "M"), (1e3, "k"), (1., "")]))
+                .text(id!(fra_gain), format_args!("{:+.2} dB", p.gain_db))
+                .text(id!(fra_phase), format_args!("{:+.2}°", p.phase_deg)),
+            None => ui
+                .text(id!(fra_record), "No captured points")
+                .text(id!(fra_frequency), "— Hz")
+                .text(id!(fra_gain), "— dB")
+                .text(id!(fra_phase), "—°"),
+        };
     }
     pub fn handle_fra(&mut self, cx: &mut Cx, actions: &Actions) {
-        let panel = self.panel.clone();
-        let tap = |cx: &mut Cx, id: &[LiveId]| panel.button(cx, id).clicked(actions);
-        if tap(cx, ids!(fra_open)) {
-            cx.get_global::<Instrument>().set_fra_menu(true);
-            return;
-        }
-        if !cx.get_global::<Instrument>().fra.open {
-            return;
-        }
-        if tap(cx, ids!(fra_back)) {
-            cx.get_global::<Instrument>().set_fra_menu(false);
-            return;
-        }
-        let pool = cx.task_pool();
-        let input = tap(cx, ids!(fra_input));
-        let output = tap(cx, ids!(fra_output));
-        let r = if input || output {
-            let s = &mut cx.get_global::<Instrument>().fra;
-            let mut pair = s.inputs;
-            let i = usize::from(output);
-            for _ in 0..4 {
-                pair[i] = CHANNELS[(pair[i].index() + 1) % 4];
-                if pair[i] != pair[1 - i] {
-                    break;
+        for id in self.panel.clicks(cx, actions) {
+            let pool = cx.task_pool();
+            let s = inst(cx);
+            if id == id!(fra_open) {
+                s.set_fra_menu(true);
+            }
+            if !s.fra.open {
+                continue;
+            }
+            let at = s.fra.selected();
+            let result = match id {
+                id!(fra_back) => {
+                    s.set_fra_menu(false);
+                    Ok(())
                 }
+                id!(fra_input) => s.fra.next_input(0),
+                id!(fra_output) => s.fra.next_input(1),
+                id!(fra_capture) => s.capture_tone(&pool),
+                id!(fra_export) => s.fra.export(&pool),
+                id!(fra_clear) => s.fra.clear(),
+                id!(fra_next) => s.fra.select((at + 1).min(s.fra.points().len().saturating_sub(1))),
+                id!(fra_prev) => s.fra.select(at.saturating_sub(1)),
+                _ => continue,
+            };
+            if let Err(e) = result {
+                s.fra.notice(e)
             }
-            s.inputs(pair)
-        } else if tap(cx, ids!(fra_capture)) {
-            cx.get_global::<Instrument>().capture_tone(&pool)
-        } else if tap(cx, ids!(fra_export)) {
-            cx.get_global::<Instrument>().fra.export(&pool)
-        } else if tap(cx, ids!(fra_clear)) {
-            cx.get_global::<Instrument>().fra.clear()
-        } else {
-            let next = tap(cx, ids!(fra_next));
-            if !next && !tap(cx, ids!(fra_prev)) {
-                return;
-            }
-            let s = &mut cx.get_global::<Instrument>().fra;
-            let index = s.selected();
-            s.select(if next {
-                (index + 1).min(s.points().len().saturating_sub(1))
-            } else {
-                index.saturating_sub(1)
-            })
-        };
-        let s = cx.get_global::<Instrument>();
-        if let Err(e) = r {
-            s.fra.notice(e)
+            s.dirty = true;
         }
-        s.dirty = true;
     }
 }

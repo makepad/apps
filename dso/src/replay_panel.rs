@@ -7,11 +7,9 @@ use makepad_widgets::makepad_platform::thread::{Class, FrameJob, TaskPool};
 use std::sync::Arc;
 
 const PREVIEW_SECONDS: f64 = 4.;
-const SOURCE_KEYS: [&[LiveId]; 4] = [
-    ids!(replay_ch1),
-    ids!(replay_ch2),
-    ids!(replay_ch3),
-    ids!(replay_ch4),
+const SOURCE_KEYS: [(LiveId, Channel); 4] = [
+    (id!(replay_ch1), Channel::Ch1), (id!(replay_ch2), Channel::Ch2),
+    (id!(replay_ch3), Channel::Ch3), (id!(replay_ch4), Channel::Ch4),
 ];
 #[derive(Clone, Copy, PartialEq)]
 enum Confirm {
@@ -24,38 +22,6 @@ pub(super) enum FileOp {
     Save(bool),
     Export,
 }
-#[derive(Clone, Copy)]
-enum Action {
-    Capture,
-    Rewind,
-    Play,
-    Slot,
-    Save,
-    Load,
-    Export,
-    Prepare,
-    Arm,
-    Stop,
-    ReplaceSlot,
-    ReplaceArb,
-    Cancel,
-}
-const ACTIONS: [(&[LiveId], Action); 14] = [
-    (ids!(replay_capture), Action::Capture),
-    (ids!(replay_rewind), Action::Rewind),
-    (ids!(replay_play), Action::Play),
-    (ids!(replay_slot), Action::Slot),
-    (ids!(replay_save), Action::Save),
-    (ids!(replay_load), Action::Load),
-    (ids!(replay_export), Action::Export),
-    (ids!(replay_prepare), Action::Prepare),
-    (ids!(replay_arm), Action::Arm),
-    (ids!(replay_stop), Action::Stop),
-    (ids!(replay_replace_slot), Action::ReplaceSlot),
-    (ids!(replay_replace_arb), Action::ReplaceArb),
-    (ids!(replay_cancel_slot), Action::Cancel),
-    (ids!(replay_cancel_arb), Action::Cancel),
-];
 enum Finished {
     Loaded(Record, std::path::PathBuf),
     Saved(String, std::path::PathBuf),
@@ -305,83 +271,21 @@ impl Instrument {
 }
 impl App {
     pub(super) fn tick_replay(&self, cx: &mut Cx) {
-        if cx.get_global::<Instrument>().replay.tick() {
+        if inst(cx).replay.tick() {
             self.panel.widget(cx, ids!(replay_plot)).redraw(cx);
         }
     }
     pub(super) fn show_replay(&self, cx: &mut Cx) {
-        let s = cx.get_global::<Instrument>();
+        let s = inst(cx);
         let p = &s.replay;
         let (stage, drive_text) = p.driver.status();
-        let record = p.record.clone();
-        let index = p.index();
-        let slot = p.slot + 1;
-        let channel = p.channel;
-        let pending = p.confirmation;
-        let message = p.message.clone();
-        let playing = p.playing.is_some();
-        let editable = p.editable();
-        let io = p.task.is_none();
-        let available = s
-            .capture
-            .as_ref()
-            .and_then(Capture::fixture_route)
-            .is_some();
+        let (record, index, message) = (p.record.clone(), p.index(), p.message.clone());
+        let (slot, channel, pending) = (p.slot + 1, p.channel, p.confirmation);
+        let (playing, editable, io) = (p.playing.is_some(), p.editable(), p.task.is_none());
+        let available = s.capture.as_ref().and_then(Capture::fixture_route).is_some();
         let plan = p.plan.as_ref().err().cloned();
         let valid = plan.is_none();
-        let mut texts = vec![
-            (ids!(replay_slot), format!("Slot {slot}   ›")),
-            (
-                ids!(replay_play),
-                if playing {
-                    "Pause cursor".into()
-                } else {
-                    "Play · 4 s".into()
-                },
-            ),
-            (ids!(replay_message), message),
-        ];
-        if let Some(r) = record.as_ref() {
-            texts.push((
-                ids!(replay_meta),
-                format!(
-                    "CH{} · {} · #{} · {} samples · Δt {} · {}",
-                    r.channel.number(),
-                    r.source(),
-                    r.id,
-                    r.data.samples.len(),
-                    seconds(r.data.x_increment, 4),
-                    r.coupling.token()
-                ),
-            ));
-            texts.push((
-                ids!(replay_cursor),
-                format!(
-                    "#{}   {}   {}",
-                    index + 1,
-                    seconds(r.time(index), 5),
-                    volts(f64::from(r.data.samples[index]), 5)
-                ),
-            ));
-            texts.push((
-                ids!(replay_levels),
-                format!(
-                    "Loop {}   ·   {} Vpp   ·   Offset {}",
-                    quantity(
-                        r.repeat_hz(),
-                        4,
-                        "Hz",
-                        &[(1e6, "M"), (1e3, "k"), (1., ""), (1e-3, "m")]
-                    ),
-                    quantity(r.max - r.min, 4, "", &[(1., "")]).trim(),
-                    volts((r.max + r.min) * 0.5, 4)
-                ),
-            ));
-        } else {
-            texts.push((ids!(replay_meta), "No recording selected".into()));
-            texts.push((ids!(replay_cursor), "—".into()));
-            texts.push((ids!(replay_levels), String::new()));
-        }
+        let has = record.is_some();
         let stage_name = match stage {
             Stage::Idle => "Idle",
             Stage::Loading => "Loading",
@@ -391,118 +295,105 @@ impl App {
             Stage::Stopping => "Stopping",
             Stage::Error => "Error",
         };
-        let detail = if stage == Stage::Error {
-            drive_text
-        } else if stage == Stage::Idle && !valid {
-            plan.unwrap_or_default()
-        } else if !available {
-            "Scope output control unavailable".into()
-        } else {
-            drive_text
+        let detail = match plan {
+            Some(reason) if stage == Stage::Idle => reason,
+            _ if stage != Stage::Error && !available => "Scope output control unavailable".into(),
+            _ => drive_text,
         };
-        texts.push((
-            ids!(replay_drive_status),
-            format!("{stage_name}   ·   {detail}"),
-        ));
-        let has = record.is_some();
-        for (id, text) in texts {
-            self.panel.widget(cx, id).set_text(cx, &text);
+        let ui = &mut self.panel.ui(cx);
+        match &record {
+            Some(r) => {
+                let (dt, coupling) = (seconds(r.data.x_increment, 4), r.coupling.token());
+                let (at, level) = (seconds(r.time(index), 5), volts(f64::from(r.data.samples[index]), 5));
+                let hz = quantity(r.repeat_hz(), 4, "Hz", &[(1e6, "M"), (1e3, "k"), (1., ""), (1e-3, "m")]);
+                let vpp = quantity(r.max - r.min, 4, "", &[(1., "")]);
+                let offset = volts((r.max + r.min) * 0.5, 4);
+                ui.text(id!(replay_meta), format_args!("CH{} · {} · #{} · {} samples · Δt {dt} · {coupling}",
+                        r.channel.number(), r.source(), r.id, r.data.samples.len()))
+                    .text(id!(replay_cursor), format_args!("#{}   {at}   {level}", index + 1))
+                    .text(id!(replay_levels), format_args!("Loop {hz}   ·   {} Vpp   ·   Offset {offset}", vpp.trim()))
+            }
+            None => ui.text(id!(replay_meta), "No recording selected")
+                .text(id!(replay_cursor), "—")
+                .text(id!(replay_levels), ""),
+        };
+        for (id, _) in SOURCE_KEYS {
+            ui.enable(id, editable);
         }
-        for (i, id) in SOURCE_KEYS.iter().enumerate() {
-            highlight_button(cx, &self.panel, id, i == channel.index());
-            self.panel.button(cx, id).set_enabled(cx, editable);
-        }
-        for (id, on) in [
-            (ids!(replay_capture), editable),
-            (ids!(replay_slot), io),
-            (ids!(replay_save), has && io),
-            (ids!(replay_load), editable),
-            (ids!(replay_export), has && io),
-            (ids!(replay_play), has),
-            (ids!(replay_rewind), has),
-            (ids!(replay_prepare), available && editable && valid),
-            (ids!(replay_arm), stage == Stage::Loaded),
-            (
-                ids!(replay_stop),
-                matches!(
-                    stage,
-                    Stage::Loading | Stage::Loaded | Stage::Active | Stage::Arming
-                ),
-            ),
-        ] {
-            self.panel.button(cx, id).set_enabled(cx, on);
-        }
-        self.panel
-            .widget(cx, ids!(replay_slot_confirm))
-            .set_visible(cx, pending == Confirm::ReplaceSlot);
-        self.panel
-            .widget(cx, ids!(replay_arb_confirm))
-            .set_visible(cx, pending == Confirm::ReplaceArb);
+        ui.choose(&SOURCE_KEYS, Some(channel))
+            .text(id!(replay_slot), format_args!("Slot {slot}   ›"))
+            .text(id!(replay_play), if playing { "Pause cursor" } else { "Play · 4 s" })
+            .text(id!(replay_message), message)
+            .text(id!(replay_drive_status), format_args!("{stage_name}   ·   {detail}"))
+            .enable(id!(replay_capture), editable)
+            .enable(id!(replay_slot), io)
+            .enable(id!(replay_save), has && io)
+            .enable(id!(replay_load), editable)
+            .enable(id!(replay_export), has && io)
+            .enable(id!(replay_play), has)
+            .enable(id!(replay_rewind), has)
+            .enable(id!(replay_prepare), available && editable && valid)
+            .enable(id!(replay_arm), stage == Stage::Loaded)
+            .enable(id!(replay_stop), matches!(stage, Stage::Loading | Stage::Loaded | Stage::Active | Stage::Arming))
+            .show(id!(replay_slot_confirm), pending == Confirm::ReplaceSlot)
+            .show(id!(replay_arb_confirm), pending == Confirm::ReplaceArb);
     }
     pub(super) fn handle_replay(&self, cx: &mut Cx, actions: &Actions) {
-        let clicked = |cx: &mut Cx, id: &[LiveId]| self.panel.button(cx, id).clicked(actions);
-        if clicked(cx, ids!(replay_open)) {
-            cx.get_global::<Instrument>().set_replay_menu(true);
-            return;
+        for id in self.panel.clicks(cx, actions) {
+            let pool = cx.task_pool();
+            let s = inst(cx);
+            if id == id!(replay_open) {
+                s.set_replay_menu(true);
+            }
+            if !s.replay.open {
+                continue;
+            }
+            let p = &mut s.replay;
+            let result = match id {
+                id!(replay_back) => {
+                    s.set_replay_menu(false);
+                    Ok(())
+                }
+                id!(replay_capture) => s.capture_replay(None),
+                id!(replay_rewind) => p.preview(0.),
+                id!(replay_play) => p.set_playing(p.playing.is_none()),
+                id!(replay_slot) => p.select_slot((p.slot + 1) % storage::SLOTS),
+                id!(replay_save) => p.file(&pool, FileOp::Save(false)),
+                id!(replay_load) => p.file(&pool, FileOp::Load),
+                id!(replay_export) => p.file(&pool, FileOp::Export),
+                id!(replay_prepare) => {
+                    p.confirmation = Confirm::ReplaceArb;
+                    Ok(())
+                }
+                id!(replay_arm) => p.driver.arm(),
+                id!(replay_stop) => {
+                    p.driver.stop();
+                    Ok(())
+                }
+                id!(replay_replace_slot) if p.confirmation == Confirm::ReplaceSlot => p.file(&pool, FileOp::Save(true)),
+                id!(replay_replace_arb) if p.confirmation == Confirm::ReplaceArb => {
+                    p.confirmation = Confirm::None;
+                    s.capture
+                        .as_ref()
+                        .ok_or_else(|| "No scope connection".to_string())
+                        .and_then(|capture| p.driver.load(capture, p.plan.clone()?, true))
+                }
+                id!(replay_replace_slot) | id!(replay_replace_arb) | id!(replay_cancel_slot) | id!(replay_cancel_arb) => {
+                    p.confirmation = Confirm::None;
+                    p.message.clear();
+                    Ok(())
+                }
+                _ => {
+                    let Some(channel) = choice_of(&SOURCE_KEYS, id) else { continue };
+                    p.channel = channel;
+                    p.confirmation = Confirm::None;
+                    Ok(())
+                }
+            };
+            if let Err(e) = result {
+                s.replay.message = e;
+            }
+            s.dirty = true;
         }
-        if !cx.get_global::<Instrument>().replay.open {
-            return;
-        }
-        if clicked(cx, ids!(replay_back)) {
-            cx.get_global::<Instrument>().set_replay_menu(false);
-            return;
-        }
-        let pool = cx.task_pool();
-        for (i, id) in SOURCE_KEYS.iter().enumerate() {
-            if clicked(cx, id) {
-                let s = cx.get_global::<Instrument>();
-                s.replay.channel = CHANNELS[i];
-                s.replay.confirmation = Confirm::None;
-                s.dirty = true;
-                return;
-            }
-        }
-        let Some((_, action)) = ACTIONS.iter().find(|(id, _)| clicked(cx, id)) else {
-            return;
-        };
-        let s = cx.get_global::<Instrument>();
-        let p = &mut s.replay;
-        let result = match action {
-            Action::Capture => s.capture_replay(None),
-            Action::Rewind => p.preview(0.),
-            Action::Play => p.set_playing(p.playing.is_none()),
-            Action::Slot => p.select_slot((p.slot + 1) % storage::SLOTS),
-            Action::Save => p.file(&pool, FileOp::Save(false)),
-            Action::Load => p.file(&pool, FileOp::Load),
-            Action::Export => p.file(&pool, FileOp::Export),
-            Action::Prepare => {
-                p.confirmation = Confirm::ReplaceArb;
-                Ok(())
-            }
-            Action::Arm => p.driver.arm(),
-            Action::Stop => {
-                p.driver.stop();
-                Ok(())
-            }
-            Action::ReplaceSlot if p.confirmation == Confirm::ReplaceSlot => {
-                p.file(&pool, FileOp::Save(true))
-            }
-            Action::ReplaceArb if p.confirmation == Confirm::ReplaceArb => {
-                p.confirmation = Confirm::None;
-                s.capture
-                    .as_ref()
-                    .ok_or_else(|| "No scope connection".to_string())
-                    .and_then(|capture| p.driver.load(capture, p.plan.clone()?, true))
-            }
-            _ => {
-                p.confirmation = Confirm::None;
-                p.message.clear();
-                Ok(())
-            }
-        };
-        if let Err(e) = result {
-            s.replay.message = e;
-        }
-        s.dirty = true;
     }
 }

@@ -444,14 +444,14 @@ impl App {
         self.stage_pairing(cx);
         self.tick_browser(cx);
         let active = {
-            let n = &cx.get_global::<Instrument>().network;
+            let n = &inst(cx).network;
             n.open || n.task.is_some() || n.pairing_busy()
         };
         if !active {
             return;
         }
         let pool = cx.task_pool();
-        let s = cx.get_global::<Instrument>();
+        let s = inst(cx);
         let (key, route, local) = Panel::route(s);
         let p = &mut s.network;
         p.select_target(key, local);
@@ -464,9 +464,9 @@ impl App {
             p.read(&pool, route);
         }
     }
-    fn accepts_network_tap(&self, cx: &mut Cx, id: &[LiveId]) -> bool {
-        let rect = self.panel.button(cx, id).area().clipped_rect(cx);
-        cx.get_global::<Instrument>()
+    fn accepts_network_tap(&self, cx: &mut Cx, id: LiveId) -> bool {
+        let rect = self.panel.button(cx, &[id]).area().clipped_rect(cx);
+        inst(cx)
             .network
             .draft
             .ticket
@@ -479,7 +479,7 @@ impl App {
             })
     }
     pub(super) fn network_touch(&self, cx: &mut Cx, event: &Event) -> bool {
-        let s = cx.get_global::<Instrument>();
+        let s = inst(cx);
         let p = &mut s.network;
         if !p.open {
             return false;
@@ -505,7 +505,7 @@ impl App {
             .clipped_rect(cx);
         let seq = local_sequence(cx);
         let pool = cx.task_pool();
-        let s = cx.get_global::<Instrument>();
+        let s = inst(cx);
         let p = &mut s.network;
         if !authorized || touch.touches.len() != 1 {
             p.draft.hold = None;
@@ -565,7 +565,7 @@ impl App {
         }
     }
     pub(super) fn show_network(&self, cx: &mut Cx) {
-        let s = cx.get_global::<Instrument>();
+        let s = inst(cx);
         let p = &s.network;
         let verified = s.capture.as_ref().and_then(Capture::verified_endpoint);
         let scope_ip = s.snapshot.as_ref().and_then(|v| v.ethernet_ip).or_else(|| {
@@ -575,48 +575,13 @@ impl App {
             })
         });
         let info = p.data.as_ref();
-        let host_ip = info
-            .and_then(|v| {
-                v.addresses.iter().find_map(|a| {
-                    a.split('/')
-                        .next()?
-                        .parse::<Ipv4Addr>()
-                        .ok()
-                        .filter(|a| !a.is_loopback())
-                })
-            })
-            .or(scope_ip);
-        let login = host_ip.map_or_else(
-            || "Ethernet address unavailable".into(),
-            |v| format!("ssh root@{v}"),
-        );
-        let link = match info {
-            Some(s) => {
-                let state = match s.link {
-                    Some(true) => "link up",
-                    Some(false) => "link down",
-                    None => "link unknown",
-                };
-                format!(
-                    "{}   ·   {state}{}   ·   Gateway {}",
-                    s.interface,
-                    s.speed_mbps
-                        .map_or_else(String::new, |n| format!("   ·   {n} Mbit/s")),
-                    s.gateway.as_deref().unwrap_or("unavailable")
-                )
-            }
-            None => "Ethernet link speed and gateway unavailable".into(),
+        let address = |a: &String| a.split('/').next()?.parse::<Ipv4Addr>().ok().filter(|a| !a.is_loopback());
+        let host_ip = info.and_then(|v| v.addresses.iter().find_map(address)).or(scope_ip);
+        let mut transport = match verified {
+            Some((a, serial)) => format!("SCPI {a}   ·   DHO924S {serial}"),
+            None if s.viewer => "Waveform stream".into(),
+            None => s.status().into(),
         };
-        let mut transport = verified.map_or_else(
-            || {
-                if s.viewer {
-                    "Waveform stream".into()
-                } else {
-                    s.status().into()
-                }
-            },
-            |(a, serial)| format!("SCPI {a}   ·   DHO924S {serial}"),
-        );
         if info.is_some() && !p.error.is_empty() {
             transport.push_str("   ·   Last known host details");
         }
@@ -630,267 +595,173 @@ impl App {
         let idle = p.task.is_none();
         let editing = p.draft.lan.is_some();
         let picking = !p.draft.keys.is_empty();
-        let review = p.draft.review.clone();
+        let review = p.draft.review.is_some();
         let policy = info.map(|v| (v.policy.ssh, v.policy.password_auth));
         let draft = p.draft.ssh.or(policy);
         let ssh_changed = draft != policy;
         let mut labels = vec![
-            (ids!(network_login), login),
-            (ids!(network_link), link),
-            (ids!(network_route), transport),
-            (ids!(network_owner), authority.into()),
+            (id!(network_login), host_ip.map_or_else(|| "Ethernet address unavailable".into(), |v| format!("ssh root@{v}"))),
+            (id!(network_route), transport),
+            (id!(network_owner), authority.into()),
         ];
-        let (ssh, fp, keys, lan, pending) = match info {
+        match info {
             Some(v) => {
-                let pw = v
-                    .password_auth_active
-                    .map_or_else(|| "unreported".into(), |b| on(b).to_string());
+                let state = match v.link {
+                    Some(true) => "link up",
+                    Some(false) => "link down",
+                    None => "link unknown",
+                };
+                let speed = v.speed_mbps.map_or_else(String::new, |n| format!("   ·   {n} Mbit/s"));
+                let gateway = v.gateway.as_deref().unwrap_or("unavailable");
+                let pw = v.password_auth_active.map_or("unreported", on);
                 let running = if v.ssh_running { "running" } else { "stopped" };
-                let fw = if v.firewall_active {
-                    "active"
-                } else {
-                    "inactive"
-                };
-                let extra = if v.other_acl.is_empty() {
-                    String::new()
-                } else {
-                    format!("   ·   Other rules {}", v.other_acl.join(", "))
-                };
-                (
-                    format!("SSH {running}   ·   Password login {pw}"),
-                    format!(
-                        "Host key   {}",
-                        v.fingerprint.as_deref().unwrap_or("unavailable")
-                    ),
-                    v.trusted_keys.map_or_else(
-                        || "Trusted keys   unavailable".into(),
-                        |n| format!("Trusted keys   {n}"),
-                    ),
-                    format!("This boot   {}{extra}", prefixes(&v.policy.allowed_ipv4)),
-                    format!(
-                        "Next boot   {}   ·   Firewall {fw}",
-                        v.pending_ipv4
-                            .as_ref()
-                            .map_or_else(|| "unchanged".into(), |v| prefixes(v))
-                    ),
-                )
+                let fw = if v.firewall_active { "active" } else { "inactive" };
+                let extra = if v.other_acl.is_empty() { String::new() } else { format!("   ·   Other rules {}", v.other_acl.join(", ")) };
+                let keys = v.trusted_keys.map_or_else(|| "unavailable".into(), |n| n.to_string());
+                let next = v.pending_ipv4.as_ref().map_or_else(|| "unchanged".into(), |v| prefixes(v));
+                labels.extend([
+                    (id!(network_link), format!("{}   ·   {state}{speed}   ·   Gateway {gateway}", v.interface)),
+                    (id!(network_ssh_state), format!("SSH {running}   ·   Password login {pw}")),
+                    (id!(network_fingerprint), format!("Host key   {}", v.fingerprint.as_deref().unwrap_or("unavailable"))),
+                    (id!(network_keys), format!("Trusted keys   {keys}")),
+                    (id!(network_lan), format!("This boot   {}{extra}", prefixes(&v.policy.allowed_ipv4))),
+                    (id!(network_pending), format!("Next boot   {next}   ·   Firewall {fw}")),
+                ]);
             }
-            None => (
-                "SSH policy unavailable".into(),
-                "Host key   unavailable".into(),
-                "Trusted keys   unavailable".into(),
-                "Trusted IPv4 prefixes unavailable".into(),
-                String::new(),
-            ),
-        };
-        labels.extend([
-            (ids!(network_ssh_state), ssh),
-            (ids!(network_fingerprint), fp),
-            (ids!(network_keys), keys),
-            (ids!(network_lan), lan),
-            (ids!(network_pending), pending),
-        ]);
+            None => labels.extend([
+                (id!(network_link), "Ethernet link speed and gateway unavailable".into()),
+                (id!(network_ssh_state), "SSH policy unavailable".into()),
+                (id!(network_fingerprint), "Host key   unavailable".into()),
+                (id!(network_keys), "Trusted keys   unavailable".into()),
+                (id!(network_lan), "Trusted IPv4 prefixes unavailable".into()),
+                (id!(network_pending), String::new()),
+            ]),
+        }
         if let Some((ssh, pw)) = draft {
-            labels.push((ids!(network_ssh), format!("SSH   {}", on(ssh))));
-            labels.push((
-                ids!(network_password),
-                format!("Password login   {}", on(pw)),
-            ));
+            labels.push((id!(network_ssh), format!("SSH   {}", on(ssh))));
+            labels.push((id!(network_password), format!("Password login   {}", on(pw))));
         }
-        let chosen = p.draft.keys.get(p.draft.key).cloned();
-        if let Some(k) = &chosen {
-            labels.push((
-                ids!(network_candidate),
-                format!(
-                    "{}   ·   {} of {}{}\n{}",
-                    k.filename,
-                    p.draft.key + 1,
-                    p.draft.keys.len(),
-                    if k.enrolled {
-                        "   ·   Already trusted"
-                    } else {
-                        ""
-                    },
-                    k.fingerprint
-                ),
-            ));
+        let chosen = p.draft.keys.get(p.draft.key);
+        let new_key = chosen.is_some_and(|k| !k.enrolled);
+        let key_count = p.draft.keys.len();
+        if let Some(k) = chosen {
+            let known = if k.enrolled { "   ·   Already trusted" } else { "" };
+            labels.push((id!(network_candidate), format!("{}   ·   {} of {key_count}{known}\n{}", k.filename, p.draft.key + 1, k.fingerprint)));
         }
-        if let Some(list) = &p.draft.lan {
-            labels.push((
-                ids!(network_list),
-                format!("Next boot   {}", prefixes(list)),
-            ));
-            labels.push((
-                ids!(network_pick),
-                list.get(p.draft.index)
-                    .map_or_else(|| "Empty list".into(), |x| format!("{x}   ›")),
-            ));
-            labels.push((
-                ids!(network_entry),
-                if p.draft.entry.is_empty() {
-                    "Enter network / prefix".into()
-                } else {
-                    p.draft.entry.clone()
-                },
-            ));
+        let list = p.draft.lan.as_deref().unwrap_or_default();
+        if editing {
+            let pick = list.get(p.draft.index).map_or_else(|| "Empty list".into(), |x| format!("{x}   ›"));
+            let entry = if p.draft.entry.is_empty() { "Enter network / prefix" } else { &p.draft.entry };
+            labels.push((id!(network_list), format!("Next boot   {}", prefixes(list))));
+            labels.push((id!(network_pick), pick));
+            labels.push((id!(network_entry), entry.into()));
         }
-        let note = if !p.error.is_empty() {
-            if p.error == "pending" {
-                "Reading the instrument’s network settings…".into()
-            } else {
-                p.error.clone()
-            }
-        } else {
-            p.notice.clone()
-        };
-        if let Some(r) = &review {
-            labels.push((ids!(network_summary), r.change.describe()));
+        if let Some(r) = &p.draft.review {
+            labels.push((id!(network_summary), r.change.describe()));
             let action = match r.change {
                 Change::Key(..) => "Trust this key",
                 Change::Ssh(..) => "Apply SSH settings",
                 Change::Lan(..) => "Save for next boot",
             };
-            labels.push((ids!(network_confirm), action.into()));
+            labels.push((id!(network_confirm), action.into()));
         }
-        labels.push((ids!(network_notice), note.clone()));
+        let note = match p.error.as_str() {
+            "" => p.notice.clone(),
+            "pending" => "Reading the instrument’s network settings…".into(),
+            error => error.into(),
+        };
         let can_edit_lan = info.is_some_and(|v| v.allowlist_editable);
-        let list = p.draft.lan.as_ref();
-        let lan_changed = info
-            .zip(list)
-            .is_some_and(|(s, v)| v != s.pending_ipv4.as_ref().unwrap_or(&s.policy.allowed_ipv4));
-        let has_subnet = list.is_some_and(|l| !l.is_empty());
+        let lan_changed = editing && info.is_some_and(|s| list != s.pending_ipv4.as_deref().unwrap_or(&s.policy.allowed_ipv4));
+        let subnets = list.len();
         let has_info = info.is_some();
-        let multiple_subnets = list.is_some_and(|l| l.len() > 1);
         let add_ready = !p.draft.entry.is_empty();
-        let key_count = p.draft.keys.len();
-        for (id, t) in labels {
-            self.panel.widget(cx, id).set_text(cx, &t);
+        let ui = &mut self.panel.ui(cx);
+        for (id, text) in labels {
+            ui.text(id, text);
         }
-        for (id, v) in [
-            (ids!(network_main), review.is_none() && !editing && !picking),
-            (ids!(network_editor), review.is_none() && editing),
-            (ids!(network_key_picker), review.is_none() && picking),
-            (ids!(network_review), review.is_some()),
-            (ids!(network_notice), !note.is_empty()),
-            (ids!(network_ssh_actions), !remote && has_info),
-            (ids!(network_ssh_review), !remote && ssh_changed),
-            (ids!(network_usb), !remote),
-            (ids!(network_edit), !remote && can_edit_lan),
-        ] {
-            self.panel.widget(cx, id).set_visible(cx, v);
-        }
-        for (id, v) in [
-            (ids!(network_ssh), writable),
-            (ids!(network_password), writable),
-            (ids!(network_usb), writable && idle),
-            (ids!(network_edit), writable),
-            (ids!(network_confirm), writable && idle),
-            (
-                ids!(network_key_review),
-                writable && chosen.is_some_and(|k| !k.enrolled),
-            ),
-            (ids!(network_key_next), key_count > 1),
-            (ids!(network_pick), multiple_subnets),
-            (ids!(network_remove), has_subnet),
-            (ids!(network_add), add_ready),
-            (ids!(network_lan_review), writable && lan_changed),
-            (ids!(network_refresh), idle),
-        ] {
-            self.panel.button(cx, id).set_enabled(cx, v);
-        }
+        ui.show(id!(network_main), !review && !editing && !picking)
+            .show(id!(network_editor), !review && editing)
+            .show(id!(network_key_picker), !review && picking)
+            .show(id!(network_review), review)
+            .show(id!(network_notice), !note.is_empty())
+            .text(id!(network_notice), note)
+            .show(id!(network_ssh_actions), !remote && has_info)
+            .show(id!(network_ssh_review), !remote && ssh_changed)
+            .show(id!(network_usb), !remote)
+            .show(id!(network_edit), !remote && can_edit_lan)
+            .enable(id!(network_ssh), writable)
+            .enable(id!(network_password), writable)
+            .enable(id!(network_usb), writable && idle)
+            .enable(id!(network_edit), writable)
+            .enable(id!(network_confirm), writable && idle)
+            .enable(id!(network_key_review), writable && new_key)
+            .enable(id!(network_key_next), key_count > 1)
+            .enable(id!(network_pick), subnets > 1)
+            .enable(id!(network_remove), subnets > 0)
+            .enable(id!(network_add), add_ready)
+            .enable(id!(network_lan_review), writable && lan_changed)
+            .enable(id!(network_refresh), idle);
         self.show_pairing(cx, host_ip, !remote);
         self.show_browser(cx, host_ip);
     }
     pub(super) fn handle_network(&self, cx: &mut Cx, actions: &Actions) {
-        let clicked = |cx: &mut Cx, id: &[LiveId]| self.panel.button(cx, id).clicked(actions);
-        if clicked(cx, ids!(network_open)) {
-            cx.get_global::<Instrument>().network_menu(true);
+        for id in self.panel.clicks(cx, actions) {
+            self.network_click(cx, id);
+        }
+    }
+    fn network_click(&self, cx: &mut Cx, id: LiveId) {
+        if id == id!(network_open) {
+            inst(cx).network_menu(true);
             return;
         }
-        if !cx.get_global::<Instrument>().network.open {
+        if !inst(cx).network.open {
             return;
         }
-        if clicked(cx, ids!(network_back)) {
-            cx.get_global::<Instrument>().network_menu(false);
+        match id {
+            id!(network_back) => return inst(cx).network_menu(false),
+            id!(network_refresh) => {
+                inst(cx).network.next = None;
+                return;
+            }
+            _ => {}
+        }
+        if self.pairing_click(cx, id) || self.browser_click(cx, id) || !inst(cx).network.writable() {
             return;
         }
-        if clicked(cx, ids!(network_refresh)) {
-            let p = &mut cx.get_global::<Instrument>().network;
-            p.next = None;
-            return;
-        }
-        if self.handle_pairing(cx, actions) || self.handle_browser(cx, actions) {
-            return;
-        }
-        if !cx.get_global::<Instrument>().network.writable() {
+        if !self.accepts_network_tap(cx, id) {
             return;
         }
         let pool = cx.task_pool();
-        if let Some((id, key)) = KEYPAD.iter().find(|(id, _)| clicked(cx, id)) {
-            if !self.accepts_network_tap(cx, id) {
-                return;
-            }
-            let s = cx.get_global::<Instrument>();
-            let p = &mut s.network;
+        let s = inst(cx);
+        let p = &mut s.network;
+        if let Some(key) = choice_of(&KEYPAD, id) {
             if p.draft.lan.is_some() && p.draft.review.is_none() {
                 if p.draft.entry.len() < 18 {
-                    p.draft.entry.push(*key);
+                    p.draft.entry.push(key);
                 }
                 p.notice.clear();
                 s.dirty = true;
             }
             return;
         }
-        let actions = [
-            (ids!(network_ssh), Action::Ssh),
-            (ids!(network_password), Action::Password),
-            (ids!(network_ssh_review), Action::ReviewSsh),
-            (ids!(network_usb), Action::Usb),
-            (ids!(network_edit), Action::Edit),
-            (ids!(network_key_back), Action::BackKey),
-            (ids!(network_key_next), Action::NextKey),
-            (ids!(network_key_review), Action::ReviewKey),
-            (ids!(network_pick), Action::Pick),
-            (ids!(network_remove), Action::Remove),
-            (ids!(net_clear), Action::Clear),
-            (ids!(net_del), Action::Delete),
-            (ids!(network_add), Action::Add),
-            (ids!(network_cancel_edit), Action::Discard),
-            (ids!(network_lan_review), Action::ReviewLan),
-            (ids!(network_cancel), Action::Cancel),
-        ];
-        let Some((id, action)) = actions.into_iter().find(|(id, _)| clicked(cx, *id)) else {
-            return;
-        };
-        if !self.accepts_network_tap(cx, id) {
-            return;
-        }
-        let s = cx.get_global::<Instrument>();
-        let p = &mut s.network;
         let Some(info) = p.data.as_ref() else {
             return;
         };
         let mut top = false;
-        match action {
-            Action::Cancel => {
+        match id {
+            id!(network_cancel) => {
                 p.draft.review = None;
                 p.draft.hold = None;
                 p.notice.clear();
                 top = true;
             }
             _ if p.draft.review.is_some() => return,
-            Action::Ssh | Action::Password => {
-                let (ssh, pw) = p
-                    .draft
-                    .ssh
-                    .get_or_insert((info.policy.ssh, info.policy.password_auth));
-                if action == Action::Ssh {
-                    *ssh = !*ssh;
-                } else {
-                    *pw = !*pw;
-                }
+            id!(network_ssh) | id!(network_password) => {
+                let (ssh, pw) = p.draft.ssh.get_or_insert((info.policy.ssh, info.policy.password_auth));
+                let flag = if id == id!(network_ssh) { ssh } else { pw };
+                *flag = !*flag;
             }
-            Action::ReviewSsh => {
+            id!(network_ssh_review) => {
                 if let Some((ssh, password_auth)) = p.draft.ssh {
                     p.review(Change::Ssh(Policy {
                         ssh,
@@ -900,54 +771,48 @@ impl App {
                     top = true;
                 }
             }
-            Action::Usb => {
+            id!(network_usb) => {
                 p.notice = "Reading public keys in USB OOS/…".into();
                 if let Err(e) = p.start(&pool, true, || admin::usb_keys().map(Done::Keys)) {
                     p.notice = e;
                 }
                 top = true;
             }
-            Action::NextKey if !p.draft.keys.is_empty() => {
+            id!(network_key_next) if !p.draft.keys.is_empty() => {
                 p.draft.key = (p.draft.key + 1) % p.draft.keys.len();
             }
-            Action::BackKey => {
+            id!(network_key_back) => {
                 p.draft.keys.clear();
                 p.notice.clear();
                 top = true;
             }
-            Action::ReviewKey => {
+            id!(network_key_review) => {
                 if let Some(key) = p.draft.keys.get(p.draft.key).filter(|k| !k.enrolled) {
                     p.review(Change::Key(key.filename.clone(), key.fingerprint.clone()));
                     top = true;
                 }
             }
-            Action::Edit if info.allowlist_editable => {
-                p.draft.lan = Some(
-                    info.pending_ipv4
-                        .clone()
-                        .unwrap_or_else(|| info.policy.allowed_ipv4.clone()),
-                );
+            id!(network_edit) if info.allowlist_editable => {
+                p.draft.lan = Some(info.pending_ipv4.as_ref().unwrap_or(&info.policy.allowed_ipv4).clone());
                 p.draft.index = 0;
                 p.draft.entry.clear();
                 p.notice.clear();
                 top = true;
             }
-            Action::Pick => {
+            id!(network_pick) => {
                 if let Some(l) = p.draft.lan.as_ref().filter(|v| !v.is_empty()) {
                     p.draft.index = (p.draft.index + 1) % l.len();
                 }
             }
-            Action::Remove => {
+            id!(network_remove) => {
                 if let Some(l) = p.draft.lan.as_mut().filter(|l| !l.is_empty()) {
                     l.remove(p.draft.index);
                     p.draft.index = p.draft.index.min(l.len().saturating_sub(1));
                 }
             }
-            Action::Clear => p.draft.entry.clear(),
-            Action::Delete => {
-                p.draft.entry.pop();
-            }
-            Action::Add => {
+            id!(net_clear) => p.draft.entry.clear(),
+            id!(net_del) => _ = p.draft.entry.pop(),
+            id!(network_add) => {
                 if let Some(l) = &mut p.draft.lan {
                     match canonical_cidr(&p.draft.entry) {
                         Ok(_) if l.len() >= 32 => {
@@ -964,13 +829,13 @@ impl App {
                     }
                 }
             }
-            Action::Discard => {
+            id!(network_cancel_edit) => {
                 p.draft.lan = None;
                 p.draft.entry.clear();
                 p.notice.clear();
                 top = true;
             }
-            Action::ReviewLan => {
+            id!(network_lan_review) => {
                 if let Some(list) = &p.draft.lan {
                     if list.is_empty() {
                         p.notice = "Add at least one trusted IPv4 network".into();
@@ -982,48 +847,27 @@ impl App {
                     }
                 }
             }
-            _ => (),
+            _ => return,
         }
         s.dirty = true;
         if top {
-            self.panel
-                .view(cx, ids!(network_panel))
-                .set_scroll_pos(cx, dvec2(0., 0.));
+            self.panel.view(cx, ids!(network_panel)).set_scroll_pos(cx, dvec2(0., 0.));
         }
     }
 }
-#[derive(PartialEq)]
-enum Action {
-    Ssh,
-    Password,
-    ReviewSsh,
-    Usb,
-    Edit,
-    NextKey,
-    BackKey,
-    ReviewKey,
-    Pick,
-    Remove,
-    Clear,
-    Delete,
-    Add,
-    Discard,
-    ReviewLan,
-    Cancel,
-}
-const KEYPAD: [(&[LiveId], char); 12] = [
-    (ids!(net_0), '0'),
-    (ids!(net_1), '1'),
-    (ids!(net_2), '2'),
-    (ids!(net_3), '3'),
-    (ids!(net_4), '4'),
-    (ids!(net_5), '5'),
-    (ids!(net_6), '6'),
-    (ids!(net_7), '7'),
-    (ids!(net_8), '8'),
-    (ids!(net_9), '9'),
-    (ids!(net_slash), '/'),
-    (ids!(net_dot), '.'),
+const KEYPAD: [(LiveId, char); 12] = [
+    (id!(net_0), '0'),
+    (id!(net_1), '1'),
+    (id!(net_2), '2'),
+    (id!(net_3), '3'),
+    (id!(net_4), '4'),
+    (id!(net_5), '5'),
+    (id!(net_6), '6'),
+    (id!(net_7), '7'),
+    (id!(net_8), '8'),
+    (id!(net_9), '9'),
+    (id!(net_slash), '/'),
+    (id!(net_dot), '.'),
 ];
 
 pub(super) fn install(vm: &mut ScriptVm, module: ScriptObject) {
@@ -1035,7 +879,7 @@ pub(super) fn install(vm: &mut ScriptVm, module: ScriptObject) {
             let Some(open) = vm.value(args, id!(open)).as_bool() else {
                 return script_err_invalid_args!(vm.trap(), "Expected network page visibility");
             };
-            vm.with_cx_mut(|cx| cx.get_global::<Instrument>().network_menu(open));
+            vm.with_cx_mut(|cx| inst(cx).network_menu(open));
             TRUE
         },
     );
@@ -1054,7 +898,7 @@ pub(super) fn install(vm: &mut ScriptVm, module: ScriptObject) {
             };
             let wire = vm.with_cx_mut(|cx| {
                 let pool = cx.task_pool();
-                let s = cx.get_global::<Instrument>();
+                let s = inst(cx);
                 let (key, route, local) = Panel::route(s);
                 if !local
                     || !serial.is_empty()

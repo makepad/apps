@@ -2,31 +2,30 @@ use super::*;
 
 impl App {
     pub(super) fn handle_logic_actions(&mut self, cx: &mut Cx, actions: &Actions) {
-        let Some(logic) = cx.get_global::<Instrument>().capture.as_ref().map(|c| c.logic()) else { return; };
-        let mut command = None;
-        for (n, id) in LOGIC_LINES.into_iter().enumerate() {
-            if self.panel.button(cx, id).clicked(actions) {
-                command = Some(Control::LogicLine(n as u8, logic.lines & (1 << n) == 0));
-            }
-        }
-        if let Some(thresholds) = logic.thresholds {
-            for (id, pod, step) in [(ids!(logic_p1_less), 0,-0.1), (ids!(logic_p1_more),0,0.1),
-                (ids!(logic_p2_less),1,-0.1), (ids!(logic_p2_more),1,0.1)] {
-                if self.panel.button(cx,id).clicked(actions) {
-                    let value = ((thresholds[pod] + step) * 10.).round() / 10.;
-                    command = Some(Control::LogicThreshold(pod as u8 + 1, value.clamp(-15.,15.)));
-                }
-            }
-        }
-        if let Some(c) = command {
-            if let Err(err) = cx.get_global::<Instrument>().set(c) { self.last_error = Some((Instant::now(), err)); }
+        let Some(logic) = inst(cx).capture.as_ref().map(|c| c.logic()) else { return; };
+        for id in self.panel.clicks(cx, actions) {
+            let command = if let Some(n) = LOGIC_LINES.iter().position(|line| *line == id) {
+                Control::LogicLine(n as u8, logic.lines & (1 << n) == 0)
+            } else {
+                let (pod, step) = match id {
+                    id!(logic_p1_less) => (0, -0.1),
+                    id!(logic_p1_more) => (0, 0.1),
+                    id!(logic_p2_less) => (1, -0.1),
+                    id!(logic_p2_more) => (1, 0.1),
+                    _ => continue,
+                };
+                let Some(thresholds) = logic.thresholds else { continue };
+                let value = ((thresholds[pod] + step) * 10.).round() / 10.;
+                Control::LogicThreshold(pod as u8 + 1, value.clamp(-15.,15.))
+            };
+            self.report(inst(cx).set(command));
         }
     }
 
     pub(super) fn tick_logic(&mut self, cx: &mut Cx, logic_page: bool, menu_open: bool, any_analog: bool, force: bool) {
-        let instrument = cx.get_global::<Instrument>();
+        let instrument = inst(cx);
         let Some(capture) = &instrument.capture else {
-            if menu_open && force { show_input_switch(cx, &self.panel, ids!(enable_logic), None); }
+            if menu_open && force { show_input_switch(cx, &self.panel, id!(enable_logic), None); }
             return;
         };
         let family=instrument.snapshot.as_ref().and_then(|s|s.setup.trigger_family.family);
@@ -55,18 +54,18 @@ impl App {
             }
             self.logic_view_stamp = Some(stamp);
             if self.has_logic_pane {
-                self.panel.widget(cx, ids!(logic_pane)).set_visible(cx, on);
-                self.panel.widget(cx, ids!(scope_panel)).set_visible(cx, any_analog || !on);
-                self.panel.widget(cx, ids!(logic_plot)).redraw(cx);
+                let ui = &mut self.panel.ui(cx);
+                ui.show(id!(logic_pane), on).show(id!(scope_panel), any_analog || !on);
+                ui.at(id!(logic_plot)).redraw(ui.cx);
             }
             if menu_open {
                 // A new sample block refreshes the plot independently of the controls.
                 if force || previous.is_none_or(|last| last.0 != logic.enabled) {
-                    show_input_switch(cx, &self.panel, ids!(enable_logic), logic.enabled);
+                    show_input_switch(cx, &self.panel, id!(enable_logic), logic.enabled);
                 }
                 if logic_page && (force || previous.is_none_or(|last| last.2 != logic.lines)) {
                     for (line,id) in LOGIC_LINES.into_iter().enumerate() {
-                        highlight_button(cx,&self.panel,id,logic.lines & (1<<line) != 0);
+                        self.panel.ui(cx).active(id, logic.lines & (1<<line) != 0);
                     }
                 }
             }
@@ -94,13 +93,13 @@ impl App {
     #[cfg(target_arch = "wasm32")]
     pub(super) fn serve_host_page(&mut self, cx: &mut Cx, event: &Event) {
         const LINES: u32 = 2;
-        let Some(capture) = &cx.get_global::<Instrument>().capture else { return };
+        let Some(capture) = &inst(cx).capture else { return };
         if let Event::WebHostBytes(message) = event { capture.host_bytes(message.channel, &message.bytes); }
         if let Some(lines) = capture.host_lines() { cx.send_web_host_bytes(LINES, lines); }
     }
 
     pub(super) fn tick_screenshot(&mut self, cx: &mut Cx) {
-        if std::mem::take(&mut cx.get_global::<Instrument>().save_picture) && self.pending_picture.is_none() {
+        if std::mem::take(&mut inst(cx).save_picture) && self.pending_picture.is_none() {
             match capture_directory("Pictures").and_then(|dir| std::fs::create_dir_all(&dir).map(|()| dir)) {
                 Ok(directory) => {
                     let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
@@ -188,7 +187,7 @@ impl App {
         self.has_reset_confirm = !self.panel.widget(cx, ids!(reset_confirm)).is_empty();
         self.has_channel_tabs = !self.panel.widget(cx, ids!(tab_ch1)).is_empty();
         self.panel.widget(cx, ids!(desktop_navigation_hint)).set_visible(cx, matches!(cx.os_type(), OsType::Macos | OsType::Windows | OsType::LinuxWindow(_)));
-        self.preview_tiles = PREVIEWS.iter().map(|path| self.panel.widget(cx, path)).filter(|w| !w.is_empty()).collect();
+        self.preview_tiles = PREVIEWS.iter().map(|id| self.panel.widget(cx, &[*id])).filter(|w| !w.is_empty()).collect();
         self.preview_layer = self.panel.widget(cx, ids!(preview_layer));
         if let Some(mut layer) = self.preview_layer.borrow_mut::<plot::DsoPreviewLayer>() {
             layer.bind(&self.preview_tiles);
@@ -196,8 +195,8 @@ impl App {
     }
 
     pub(super) fn swap_layout(&mut self, cx: &mut Cx) {
-        if let Some(panel) = cx.get_global::<Instrument>().pending_layout.take() {
-            cx.get_global::<Instrument>().network.layout_changed();
+        if let Some(panel) = inst(cx).pending_layout.take() {
+            inst(cx).network.layout_changed();
             let host = self.ui.widget(cx, ids!(instrument_host));
             if let Some(mut view) = host.borrow_mut::<View>() {
                 view.children.clear();
@@ -225,7 +224,7 @@ impl App {
                 let region = (!handle.is_empty()).then(|| (handle, Vec::new()));
                 self.ui.window(cx, ids!(main_window)).set_drag_region(cx, region);
             }
-            cx.get_global::<Instrument>().dirty = true;
+            inst(cx).dirty = true;
             self.drawn_waveforms = Default::default();
             self.drawn_fps = None;
             self.drawn_channels = None;
@@ -235,14 +234,14 @@ impl App {
     }
 
     pub(super) fn pane_accepts_input(&self, cx: &mut Cx, pos: Vec2d) -> bool {
-        if cx.get_global::<Instrument>().raw.source.is_some() { return false; }
-        if self.has_settings_modal && (!cx.get_global::<Instrument>().focus || self.settings_motion.amount > 0.0) {
+        if inst(cx).raw.source.is_some() { return false; }
+        if self.has_settings_modal && (!inst(cx).focus || self.settings_motion.amount > 0.0) {
             return false;
         }
         if matches!(cx.os_type(), OsType::Macos) && self.panel.widget(cx, ids!(caption_handle)).area().rect(cx).contains(pos) {
             return false;
         }
-        if !cx.get_global::<Instrument>().focus && self.panel.widget(cx, ids!(controls_drawer)).area().rect(cx).contains(pos) {
+        if !inst(cx).focus && self.panel.widget(cx, ids!(controls_drawer)).area().rect(cx).contains(pos) {
             return false;
         }
         let key = self.panel.widget(cx, ids!(controls_toggle));
@@ -258,7 +257,7 @@ impl App {
         if !open && !moved { return; }
         let size = self.ui.window(cx, ids!(main_window)).get_inner_size(cx);
         let resized = size != motion.window_size;
-        let transparency = cx.get_global::<Instrument>().appearance.transparency;
+        let transparency = inst(cx).appearance.transparency;
         if !moved && !resized && motion.transparency == Some(transparency) { return; }
         let modal = self.panel.view(cx, ids!(settings_modal));
         let flat = self.panel.view(cx, ids!(settings_flat_backdrop));
@@ -366,14 +365,14 @@ impl App {
         let held = requested && self.panel_has_scanout;
         #[cfg(all(target_os = "linux", not(makepad_os)))]
         let held = {
-            let view = cx.get_global::<Instrument>();
+            let view = inst(cx);
             let share = view.viewer && view.screen_sync_enabled && view.focus && !view.network.open
                 && !view.replay.open && !view.fixture.open && !view.audio.open && !view.usb_gadget.open
                 && self.settings_motion.amount == 0.0 && !self.theme_palette_open;
             held || (view.viewer && worker_display::held(share))
         };
-        if held == cx.get_global::<Instrument>().panel_render_held { return; }
-        let state = cx.get_global::<Instrument>();
+        if held == inst(cx).panel_render_held { return; }
+        let state = inst(cx);
         state.panel_render_held = held;
         state.presentation_sample = None;
         state.display_fps = 0.;
@@ -394,7 +393,7 @@ impl App {
             display_lease::ready();
         }
         self.sync_screen(cx);
-        let state = cx.get_global::<Instrument>();
+        let state = inst(cx);
         state.finish_download();
         state.finish_event_work();
         state.dirty |= state.fra.poll();
@@ -404,33 +403,33 @@ impl App {
         if state.audio.open {
             let frames = state.channel_frames();
             let pool = cx.task_pool();
-            let audio = &mut cx.get_global::<Instrument>().audio;
+            let audio = &mut inst(cx).audio;
             audio.worker.poll(&pool, &frames, audio.reference);
         }
         self.tick_fixture(cx);
         self.tick_grid_meters(cx);
         self.tick_replay(cx);
         self.tick_network(cx);
-        let menu_open = !cx.get_global::<Instrument>().focus;
+        let menu_open = !inst(cx).focus;
         self.tick_logic(cx, false, menu_open, false, false);
     }
 
     pub(super) fn tick(&mut self, cx: &mut Cx, force: bool) {
-        if cx.get_global::<Instrument>().focus { self.theme_palette_open = false; }
+        if inst(cx).focus { self.theme_palette_open = false; }
         self.sync_screen(cx);
         self.tick_network(cx);
-        if force || cx.get_global::<Instrument>().dirty { self.load_visible_panels(cx); }
+        if force || inst(cx).dirty { self.load_visible_panels(cx); }
         self.sync_theme(cx);
-        if self.has_settings_modal && !cx.get_global::<Instrument>().focus { self.sync_settings_overflow(cx); }
-        cx.get_global::<Instrument>().finish_download();
-        cx.get_global::<Instrument>().finish_event_work();
-        if let Some(capture) = &cx.get_global::<Instrument>().capture { capture.step_spectra(); }
-        let state=cx.get_global::<Instrument>(); state.dirty |= state.fra.poll();
+        if self.has_settings_modal && !inst(cx).focus { self.sync_settings_overflow(cx); }
+        inst(cx).finish_download();
+        inst(cx).finish_event_work();
+        if let Some(capture) = &inst(cx).capture { capture.step_spectra(); }
+        let state=inst(cx); state.dirty |= state.fra.poll();
         #[cfg(target_os = "macos")]
         self.logger.tick(cx, &self.ui, &self.panel);
         self.tick_screenshot(cx);
         if self.tick_usb_gadget(cx) || self.tick_audio(cx) { return; }
-        let state = cx.get_global::<Instrument>();
+        let state = inst(cx);
         if std::mem::take(&mut state.needs_display_clear) {
             for widget in std::iter::once(self.panel.widget(cx, ids!(plot))).chain(self.preview_tiles.iter().cloned()) {
                 if let Some(mut plot) = widget.borrow_mut::<plot::DsoPlot>() {
@@ -439,11 +438,11 @@ impl App {
                 widget.redraw(cx);
             }
         }
-        let has_meter_workspace = cx.get_global::<Instrument>().fixture.open && !self.panel.widget(cx, ids!(fixture_workspace)).is_empty();
-        let state = cx.get_global::<Instrument>();
+        let has_meter_workspace = inst(cx).fixture.open && !self.panel.widget(cx, ids!(fixture_workspace)).is_empty();
+        let state = inst(cx);
         let open = !state.focus && !(has_meter_workspace && state.fixture.open);
         self.tick_settings_modal(cx, open);
-        let state = cx.get_global::<Instrument>();
+        let state = inst(cx);
         state.update_display_fps();
         state.dirty |= state.bus.drain();
         let display_fps = state.display_fps;
@@ -454,12 +453,12 @@ impl App {
         let plot_widget = self.panel.widget(cx, ids!(plot));
         let (native_plot, moving) = plot_widget.borrow_mut::<plot::DsoPlot>()
             .map_or((false, false), |mut plot| (true, plot.tick_swipe(cx)));
-        let state = cx.get_global::<Instrument>();
+        let state = inst(cx);
         let f = state.frame();
-        let edit = if self.has_channel_tabs { self.settings_channel.unwrap_or(Channel::Ch1) } else { state.selected_channel() };
-        if self.channel_page == ChannelPage::Statistics { state.start_statistics(edit); }
-        let mode = state.channel_modes[edit.index()];
-        let edit_meter = state.channel_meters[edit.index()];
+        let ch = if self.has_channel_tabs { self.settings_channel.unwrap_or(Channel::Ch1) } else { state.selected_channel() };
+        if self.channel_page == ChannelPage::Statistics { state.start_statistics(ch); }
+        let mode = state.channel_modes[ch.index()];
+        let edit_meter = state.channel_meters[ch.index()];
         let active_channel = state.active_channel();
         let confirmed_enabled = state.snapshot.as_ref().and_then(|s| s.channel_enabled);
         let enabled = confirmed_enabled.unwrap_or([false; 4]);
@@ -526,9 +525,9 @@ impl App {
         let generator = state.snapshot.as_ref().and_then(|s|s.setup.generator);
         let menu = state.trigger_menu;
         let trigger = state.trigger();
-        let options = state.snapshot.as_ref().map_or_else(Default::default, |s| s.setup.options[edit.index()]);
-        let options_changed = self.shown_options != Some((edit, options));
-        self.shown_options = Some((edit, options));
+        let options = state.snapshot.as_ref().map_or_else(Default::default, |s| s.setup.options[ch.index()]);
+        let options_changed = self.shown_options != Some((ch, options));
+        self.shown_options = Some((ch, options));
         let dirty = std::mem::take(&mut state.dirty) || force || channels_changed || options_changed;
         let hide_hint = self.controls_hint_until.is_some_and(|until| Instant::now() >= until);
         if hide_hint { self.controls_hint_until = None; }
@@ -545,7 +544,7 @@ impl App {
             let controls_toggle = self.panel.widget(cx, ids!(controls_toggle));
             self.panel.widget(cx, ids!(fps_badge)).set_visible(cx, fps_visible);
             controls_toggle.set_text(cx, if focus { "Settings" } else { "Close" });
-            let show_settings = cx.get_global::<Instrument>().raw.source.is_none();
+            let show_settings = inst(cx).raw.source.is_none();
             controls_toggle.set_visible(cx, show_settings && (!self.has_settings_modal || focus) &&
                 (!focus || overlays_visible && (cfg!(target_os="macos") || meter || self.controls_hint_until.is_some())));
             if let Some(mut plot) = self.panel.widget(cx, ids!(plot)).borrow_mut::<plot::DsoPlot>() {
@@ -566,130 +565,114 @@ impl App {
         }
         if dirty {
             self.sync_raw_controls(cx);
-            self.panel.widget(cx, ids!(fixture_workspace)).set_visible(cx, full_meter);
-            self.panel.widget(cx, ids!(instrument_workspace)).set_visible(cx, !full_meter);
-            self.panel.widget(cx, ids!(fixture_panel)).set_visible(cx, full_meter || system_page && fixture_open && !confirming);
-            let voltage = full_meter && cx.get_global::<Instrument>().fixture.voltage_input.is_some();
-            self.panel.widget(cx, ids!(fixture_history)).set_visible(cx, voltage);
-            self.panel.widget(cx, ids!(scope_panel)).set_visible(cx, !meter);
-            self.panel.widget(cx, ids!(dc_summary)).set_visible(cx, !meter);
-            self.panel.widget(cx, ids!(meter_panel)).set_visible(cx, meter);
+            let voltage = full_meter && inst(cx).fixture.voltage_input.is_some();
+            self.panel.ui(cx)
+                .show(id!(fixture_workspace), full_meter)
+                .show(id!(instrument_workspace), !full_meter)
+                .show(id!(fixture_panel), full_meter || system_page && fixture_open && !confirming)
+                .show(id!(fixture_history), voltage)
+                .show(id!(scope_panel), !meter)
+                .show(id!(dc_summary), !meter)
+                .show(id!(meter_panel), meter);
         }
         if dirty && (!focus || self.custom_layout) && !full_meter {
-            let state = cx.get_global::<Instrument>();
+            self.sync_appearance(cx);
+            let state = inst(cx);
             let depth = state.waterfall_depth;
             let groups = state.view_groups;
             let zoomed = state.wave_zoom;
-            let phase_axes = state.phase_inputs[edit.index()];
-            let show_peaks = state.fft_markers[edit.index()];
-            let comparison = state.fft_comparison[edit.index()];
-            self.sync_appearance(cx);
-            let sync = cx.get_global::<Instrument>().screen_sync_enabled;
-            self.panel.widget(cx, ids!(screen_sync_toggle)).set_text(cx, if sync { "Screen sync   On" } else { "Screen sync   Off" });
-            highlight_button(cx, &self.panel, ids!(screen_sync_toggle), sync);
-            self.panel.widget(cx, ids!(reset_confirm)).set_visible(cx, confirming);
-            self.panel.widget(cx, ids!(logic_inputs)).set_visible(cx,!self.settings_bus);
-            self.panel.widget(cx, ids!(bus_panel)).set_visible(cx,self.settings_bus);
-            self.panel.widget(cx, ids!(logic_settings)).set_visible(cx, logic_page && !confirming);
-            show_input_tab(cx, &self.panel, ids!(tab_logic), ids!(logic_tile), logic_page);
-            let pen = cx.get_global::<Instrument>().trace_weight;
-            for (id, weight) in [(ids!(weight_fine),1.),(ids!(weight_normal),2.5),(ids!(weight_bold),4.),(ids!(weight_max),6.)] {
-                highlight_button(cx,&self.panel,id,(weight-pen).abs()<0.01);
-            }
-            highlight_button(cx, &self.panel, ids!(wave_zoom), zoomed);
-            self.panel.widget(cx, ids!(touch_lock_toggle)).set_text(cx, if touch_locked { "Unlock touch" } else { "Lock touch" });
-            let group_target = if self.has_channel_tabs { Some(edit).filter(|c| enabled[c.index()]) } else { active_channel };
-            if !self.has_settings_modal { self.panel.widget(cx, ids!(controls_drawer)).set_visible(cx, !focus); }
-            self.panel.widget(cx, ids!(render_settings)).set_visible(cx, !meter);
-            self.panel.widget(cx, ids!(depth_controls)).set_visible(cx, waterfall && !meter);
-            for (id, choice) in LAYOUT_KEYS {
-                highlight_button(cx, &self.panel, id, layout == choice);
-            }
+            let phase_axes = state.phase_inputs[ch.index()];
+            let show_peaks = state.fft_markers[ch.index()];
+            let comparison = state.fft_comparison[ch.index()];
+            let sync = state.screen_sync_enabled;
+            let pen = state.trace_weight;
+            let ui = &mut self.panel.ui(cx);
+            ui.text(id!(screen_sync_toggle), if sync { "Screen sync   On" } else { "Screen sync   Off" })
+                .active(id!(screen_sync_toggle), sync)
+                .show(id!(reset_confirm), confirming)
+                .show(id!(logic_inputs), !self.settings_bus)
+                .show(id!(bus_panel), self.settings_bus)
+                .show(id!(logic_settings), logic_page && !confirming)
+                .active(id!(wave_zoom), zoomed)
+                .text(id!(touch_lock_toggle), if touch_locked { "Unlock touch" } else { "Lock touch" })
+                .show(id!(render_settings), !meter)
+                .show(id!(depth_controls), waterfall && !meter)
+                .choose(&LAYOUT_KEYS, Some(layout));
+            for (id, weight) in WEIGHT_KEYS { ui.active(id, (weight-pen).abs()<0.01); }
+            show_input_tab(ui, id!(tab_logic), id!(logic_tile), logic_page);
+            if !self.has_settings_modal { ui.show(id!(controls_drawer), !focus); }
             if !focus {
                 let mut show_group = false;
+                let group_target = if self.has_channel_tabs { Some(ch).filter(|c| enabled[c.index()]) } else { active_channel };
                 if let Some(ch) = group_target {
                     let group = groups[ch.index()];
                     let members: Vec<_> = CHANNELS.into_iter().filter(|member| groups[member.index()] == group)
                         .map(|member| format!("CH{}", member.number())).collect();
-                    let separate = self.panel.widget(cx, ids!(unmerge_channel));
-                    separate.set_text(cx, &format!("Separate CH{}", ch.number()));
-                    separate.set_visible(cx, members.len() > 1);
                     show_group = members.len() > 1;
+                    ui.text(id!(unmerge_channel), format_args!("Separate CH{}", ch.number()))
+                        .show(id!(unmerge_channel), show_group)
+                        .text(id!(pane_members), format_args!("PANE   {}", members.join(" + ")));
                     for (i, id) in MERGE_KEYS.into_iter().enumerate() {
                         let available = enabled[i] && groups[i] != group;
-                        self.panel.widget(cx, id).set_visible(cx, available);
+                        ui.show(id, available);
                         show_group |= available;
                     }
-                    let title = format!("PANE   {}", members.join(" + "));
-                    self.panel.label(cx, ids!(pane_members)).set_text(cx, &title);
                 }
-                self.panel.widget(cx, ids!(group_controls)).set_visible(cx, show_group);
+                ui.show(id!(group_controls), show_group);
             }
             if channel_page && (self.custom_layout || self.channel_page == ChannelPage::Input) {
-                for (id, on) in [(ids!(probe_1), options.probe_ratio == Some(1.0)),
-                    (ids!(probe_10), options.probe_ratio == Some(10.0)),
-                    (ids!(bw_full), options.bandwidth == Some(input_options::Bandwidth::Full)),
-                    (ids!(bw_20), options.bandwidth == Some(input_options::Bandwidth::Megahertz(20))),
-                    (ids!(bw_auto), options.bandwidth == Some(input_options::Bandwidth::Auto))] {
-                    highlight_button(cx, &self.panel, id, on);
-                }
-                let ratio = options.probe_ratio.map_or_else(|| "—".into(), |value| format!("{value}×"));
-                let band = options.bandwidth.map_or_else(|| "—".into(), |b| b.label());
-                self.panel.label(cx, ids!(probe_label)).set_text(cx, &format!("PROBE   {ratio}"));
-                self.panel.label(cx, ids!(bandwidth_label)).set_text(cx, &format!("BANDWIDTH   {band}"));
+                ui.choose(&PROBE_KEYS, options.probe_ratio)
+                    .choose(&BANDWIDTH_KEYS, options.bandwidth)
+                    .text(id!(probe_label), format_args!("PROBE   {}", OrDash(options.probe_ratio.map(|value| format!("{value}×")))))
+                    .text(id!(bandwidth_label), format_args!("BANDWIDTH   {}", OrDash(options.bandwidth.map(|b| b.label()))));
             }
-            let trace_width = self.panel.widget(cx, ids!(channel_trace_width));
-            trace_width.set_visible(cx, channel_page && self.channel_page == ChannelPage::Views && !edit_meter && matches!(mode, RenderMode::Trace | RenderMode::Phosphor));
-            for id in [ids!(channel_trace_width), ids!(plot_trace_width)] {
-                let slider = self.panel.slider(cx, id);
-                if slider.value().is_some_and(|width| width != pen) { slider.set_value(cx, pen); }
+            let wave = channel_page && !edit_meter;
+            ui.show(id!(channel_trace_width), wave && self.channel_page == ChannelPage::Views && matches!(mode, RenderMode::Trace | RenderMode::Phosphor));
+            for id in [id!(channel_trace_width), id!(plot_trace_width)] {
+                if ui.at(id).as_slider().value().is_some_and(|width| width != pen) { ui.value(id, pen); }
             }
-            let phase = channel_page && mode == RenderMode::Phase && !edit_meter;
-            self.panel.widget(cx, ids!(fft_marker_controls)).set_visible(cx, channel_page && mode.is_spectrum() && !edit_meter);
-            highlight_button(cx, &self.panel, ids!(fft_marker_toggle), show_peaks);
-            self.panel.widget(cx, ids!(fft_marker_toggle)).set_text(cx, if show_peaks { "Peak markers   On" } else { "Peak markers   Off" });
-            self.panel.widget(cx, ids!(fft_compare_mode)).set_text(cx, &format!("FFT trace   {}   ›", comparison.label()));
-            highlight_button(cx, &self.panel, ids!(fft_compare_mode), comparison != spectrum::CompareMode::Live);
-            self.panel.view(cx, ids!(phase_source_controls)).set_visible(cx, phase);
+            let phase = wave && mode == RenderMode::Phase;
+            ui.show(id!(fft_marker_controls), wave && mode.is_spectrum())
+                .active(id!(fft_marker_toggle), show_peaks)
+                .text(id!(fft_marker_toggle), if show_peaks { "Peak markers   On" } else { "Peak markers   Off" })
+                .active(id!(fft_compare_mode), comparison != spectrum::CompareMode::Live)
+                .text(id!(fft_compare_mode), format_args!("FFT trace   {}   ›", comparison.label()))
+                .show(id!(phase_source_controls), phase);
             if phase {
-                for (axis, keys) in PHASE_SOURCE_KEYS.iter().enumerate() {
-                    for (i, id) in keys.iter().enumerate() {
-                        highlight_button(cx, &self.panel, id, phase_axes[axis].index() == i);
-                    }
+                for (keys, source) in PHASE_SOURCE_KEYS.iter().zip(phase_axes) {
+                    for (id, ch) in keys.iter().zip(CHANNELS) { ui.active(*id, ch == source); }
                 }
             }
-            for (id, choice) in RENDER_CHOICES {
-                highlight_button(cx, &self.panel, id, mode == choice && !edit_meter);
+            for (i, (tab, tile)) in EDIT_TABS.into_iter().zip(EDIT_TILES).enumerate() {
+                show_input_tab(ui, tab, tile, channel_page && ch.index() == i);
             }
-            self.panel.label(cx, ids!(depth_label)).set_text(cx, &format!("Depth   {:.0}%", depth * 100.0));
-            let examples = confirmed_enabled.is_some_and(|mask| !mask[edit.index()]);
-            self.panel.widget(cx, ids!(preview_example_note)).set_visible(cx, examples);
-            self.panel.label(cx, ids!(editor_title)).set_text(cx, &format!("CH{} views", edit.number()));
-            for (i, id) in EDIT_TABS.into_iter().enumerate() {
-                show_input_tab(cx, &self.panel, id, EDIT_TILES[i], channel_page && edit.index() == i);
-            }
-            for (id, on) in [(ids!(system_tab), system_page), (ids!(mode_meter), edit_meter)] {
-                highlight_button(cx, &self.panel, id, on);
-            }
-            highlight_button(cx, &self.panel, ids!(scope_tab), !active_meter);
-            highlight_button(cx, &self.panel, ids!(meter_tab), active_meter);
-            highlight_button(cx, &self.panel, ids!(trigger_tab), menu);
-            self.panel.widget(cx, ids!(drawer_settings)).set_visible(cx, channel_page);
-            self.panel.widget(cx, ids!(settings_body_row)).set_visible(cx, !confirming);
-            self.panel.widget(cx, ids!(settings_page_content)).set_visible(cx, !self.theme_palette_open);
-            self.panel.widget(cx, ids!(theme_controls)).set_visible(cx, self.theme_palette_open);
-            self.panel.widget(cx, ids!(channel_input_page)).set_visible(cx, self.channel_page == ChannelPage::Input);
-            self.panel.widget(cx, ids!(input_title)).set_text(cx, &format!("CH{} analog input", edit.number()));
-            self.panel.widget(cx, ids!(settings_columns)).set_visible(cx, self.channel_page == ChannelPage::Views);
-            self.panel.widget(cx, ids!(timing_panel)).set_visible(cx, self.channel_page == ChannelPage::Measurements);
-            self.panel.widget(cx, ids!(statistics_panel)).set_visible(cx, self.channel_page == ChannelPage::Statistics);
-            self.panel.widget(cx, ids!(system_panel)).set_visible(cx, system_page && !fra_open && !generator_open && !fixture_open && !replay_open && !network_open && !confirming);
-            self.panel.widget(cx,ids!(network_panel)).set_visible(cx,system_page && network_open && !confirming);
-            self.panel.widget(cx,ids!(replay_panel)).set_visible(cx,system_page && replay_open && !confirming);
-            self.panel.widget(cx, ids!(fixture_meter_open)).set_visible(cx,channel_page && edit_meter);
-            self.panel.widget(cx, ids!(fra_panel)).set_visible(cx, system_page && fra_open && !confirming);
-            self.panel.widget(cx, ids!(generator_panel)).set_visible(cx, system_page && generator_open && !confirming);
-            self.panel.widget(cx, ids!(trigger_panel)).set_visible(cx, menu && !confirming);
+            let system = system_page && !confirming;
+            let home = !fra_open && !generator_open && !fixture_open && !replay_open && !network_open;
+            ui.choose(&RENDER_CHOICES, (!edit_meter).then_some(mode))
+                .active(id!(mode_meter), edit_meter)
+                .text(id!(depth_label), format_args!("Depth   {:.0}%", depth * 100.0))
+                .show(id!(preview_example_note), confirmed_enabled.is_some_and(|mask| !mask[ch.index()]))
+                .text(id!(editor_title), format_args!("CH{} views", ch.number()))
+                .active(id!(system_tab), system_page)
+                .active(id!(scope_tab), !active_meter)
+                .active(id!(meter_tab), active_meter)
+                .active(id!(trigger_tab), menu)
+                .show(id!(drawer_settings), channel_page)
+                .show(id!(settings_body_row), !confirming)
+                .show(id!(settings_page_content), !self.theme_palette_open)
+                .show(id!(theme_controls), self.theme_palette_open)
+                .text(id!(input_title), format_args!("CH{} analog input", ch.number()))
+                .show(id!(channel_input_page), self.channel_page == ChannelPage::Input)
+                .show(id!(settings_columns), self.channel_page == ChannelPage::Views)
+                .show(id!(timing_panel), self.channel_page == ChannelPage::Measurements)
+                .show(id!(statistics_panel), self.channel_page == ChannelPage::Statistics)
+                .show(id!(system_panel), system && home)
+                .show(id!(network_panel), system && network_open)
+                .show(id!(replay_panel), system && replay_open)
+                .show(id!(fra_panel), system && fra_open)
+                .show(id!(generator_panel), system && generator_open)
+                .show(id!(fixture_meter_open), channel_page && edit_meter)
+                .show(id!(trigger_panel), menu && !confirming);
         }
         if !cfg!(target_os="macos") && !dirty && hide_hint && focus && !meter {
             self.panel.widget(cx, ids!(controls_toggle)).set_visible(cx, false);
@@ -697,6 +680,7 @@ impl App {
         let selection = trigger.map(|t| (t.sweep, t.source, t.slope));
         if menu && (dirty || selection != self.trigger_selection) {
             self.trigger_selection = selection;
+            let ui = &mut self.panel.ui(cx);
             for (id, command) in TRIGGER_CHOICES {
                 let selected = trigger.is_some_and(|t| match command {
                     Control::TriggerSweep(v) => v == t.sweep,
@@ -704,19 +688,19 @@ impl App {
                     Control::TriggerSlope(v) => v == t.slope,
                     _ => false,
                 });
-                highlight_button(cx, &self.panel, id, selected);
+                ui.active(id, selected);
             }
         }
         // Repeated reads of one acquisition add nothing to either history.
         // Time-dependent shaders keep animating with the cached draw list.
         if (dirty || channels_changed) && !focus {
-            for (i, (toggle, select)) in CHANNEL_KEYS.iter().enumerate() {
+            for (i, (toggle, select)) in CHANNEL_KEYS.into_iter().enumerate() {
                 if self.has_channel_tabs {
                     show_input_switch(cx, &self.panel, toggle, confirmed_enabled.map(|mask| mask[i]));
                 } else {
-                    highlight_button(cx, &self.panel, toggle, enabled[i]);
+                    self.panel.ui(cx).active(toggle, enabled[i]);
                 }
-                highlight_button(cx, &self.panel, select, active_channel == Some(CHANNELS[i]));
+                self.panel.ui(cx).active(select, active_channel == Some(CHANNELS[i]));
             }
         }
         self.drawn_channels = Some((confirmed_enabled, active_channel));
@@ -739,12 +723,12 @@ impl App {
         let gallery = !self.theme_palette_open && channel_page && self.channel_page == ChannelPage::Views
             && (!focus || self.settings_motion.amount > 0.0) && !full_meter;
         if let Some(mut layer) = self.preview_layer.borrow_mut::<plot::DsoPreviewLayer>() {
-            if layer.sync(cx, gallery, edit, self.settings_motion.amount as f32, dirty || channels_changed) {
+            if layer.sync(cx, gallery, ch, self.settings_motion.amount as f32, dirty || channels_changed) {
                 layer.redraw(cx);
             }
         } else if gallery && (dirty || samples_changed) {
             for tile in &self.preview_tiles {
-                if let Some(mut p) = tile.borrow_mut::<plot::DsoPlot>() { p.set_preview_channel(edit); }
+                if let Some(mut p) = tile.borrow_mut::<plot::DsoPlot>() { p.set_preview_channel(ch); }
                 tile.redraw(cx);
             }
         }
@@ -755,18 +739,18 @@ impl App {
         self.last_labels = Some(Instant::now());
         let panel = &self.panel;
         let f = f.as_deref();
-        let horizontal = cx.get_global::<Instrument>().snapshot.as_ref().and_then(|s| s.setup.horizontal)
+        let horizontal = inst(cx).snapshot.as_ref().and_then(|s| s.setup.horizontal)
             .or_else(|| f.map(|f| (f.seconds_per_div, f.delay_seconds)));
         sync_label(cx, panel, ids!(time_div), |_| horizontal.map(|(scale, _)| seconds(scale, 2)).unwrap_or_else(|| "—".into()));
         sync_label(cx, panel, ids!(delay_value), |_| horizontal.map(|(_, delay)| seconds(delay, 3)).unwrap_or_else(|| "—".into()));
         sync_label(cx, panel, ids!(ethernet_ip), |cx| {
-            let state = cx.get_global::<Instrument>();
+            let state = inst(cx);
             state.snapshot.as_ref().and_then(|s| s.ethernet_ip).or_else(|| state.network.verified_ipv4())
                 .map_or_else(|| "Unavailable".to_owned(), |ip| ip.to_string())
         });
         sync_label(cx, panel, ids!(link_state), |cx| {
             self.last_error.as_ref().filter(|(t, _)| t.elapsed().as_secs() < 4)
-                .map_or_else(|| cx.get_global::<Instrument>().status().to_owned(), |(_, err)| err.clone())
+                .map_or_else(|| inst(cx).status().to_owned(), |(_, err)| err.clone())
         });
         // The stock gallery has no periodic readouts beyond the shared footer.
         if gallery && !meter && !self.custom_layout { return; }
@@ -791,11 +775,11 @@ impl App {
         if network_open && (shown(cx, ids!(network_panel)) || shown(cx, ids!(pair_stage))) { self.show_network(cx); }
         if generator_open && shown(cx, ids!(generator_panel)) { self.show_generator(cx, generator); }
         sync_label(cx, panel, ids!(cursor_label), |cx| {
-            let state = cx.get_global::<Instrument>();
+            let state = inst(cx);
             format!("CH{} cursors  ·  {}", state.selected_channel().number(), state.cursors.mode_name())
         });
         sync_label(cx, panel, ids!(history_label), |cx| {
-            cx.get_global::<Instrument>().history_record().map_or_else(|| "Live".to_owned(), |id| format!("Record {id}"))
+            inst(cx).history_record().map_or_else(|| "Live".to_owned(), |id| format!("Record {id}"))
         });
         let channel = || active_channel.map(|ch| format!("CH{}", ch.number())).unwrap_or_else(|| "INPUT".into());
         sync_label(cx, panel, ids!(channel_tag), |_| channel());
@@ -833,14 +817,14 @@ impl App {
             });
         }
         dc_labels(cx, ids!(meter_digits), ids!(meter_note), f);
-        let f = if self.has_channel_tabs && channel_page { reading(edit.index()) } else { f };
+        let f = if self.has_channel_tabs && channel_page { reading(ch.index()) } else { f };
         if channel_page && self.channel_page == ChannelPage::Statistics && shown(cx, ids!(statistics_panel)) {
-            self.show_statistics(cx, edit, enabled[edit.index()], f.is_some());
+            self.show_statistics(cx, ch, enabled[ch.index()], f.is_some());
         }
         if channel_page && self.channel_page == ChannelPage::Measurements && shown(cx, ids!(timing_panel)) {
-            let result = f.map(Frame::timing).unwrap_or(Err(if enabled[edit.index()] { "Waiting for waveform" } else { "Input off" }));
+            let result = f.map(Frame::timing).unwrap_or(Err(if enabled[ch.index()] { "Waiting for waveform" } else { "Input off" }));
             let reading = result.ok();
-            sync_label(cx, panel, ids!(timing_title), |_| format!("CH{} measurements", edit.number()));
+            sync_label(cx, panel, ids!(timing_title), |_| format!("CH{} measurements", ch.number()));
             sync_label(cx, panel, ids!(timing_frequency), |_| reading.map_or_else(|| "—".into(), |r| quantity(r.frequency_hz, 4, "Hz",
                 &[(1e9, "G"), (1e6, "M"), (1e3, "k"), (1., ""), (0.001, "m")])));
             sync_label(cx, panel, ids!(timing_period), |_| reading.map_or_else(|| "—".into(), |r| seconds(r.period_seconds, 4)));
@@ -859,19 +843,17 @@ impl App {
         stat(cx, ids!(stat_max), f.map(|f| f.max_volts));
         stat(cx, ids!(stat_p2p), f.map(|f| f.max_volts - f.min_volts));
         stat(cx, ids!(stat_rms), f.map(|f| f.rms_volts));
-        let input_setup = if self.has_channel_tabs { cx.get_global::<Instrument>().channel_setup(edit) } else {
+        let input_setup = if self.has_channel_tabs { inst(cx).channel_setup(ch) } else {
             f.map(|f| (f.volts_per_div, f.offset_volts, f.coupling))
         };
         sync_label(cx, panel, ids!(volts_div), |_| input_setup.map(|v| format!("{}/div", volts(v.0, 2))).unwrap_or_else(|| "— /div".into()));
         sync_label(cx, panel, ids!(offset), |_| input_setup.map(|v| volts(v.1, 3)).unwrap_or_else(|| "— V".into()));
         let coupling = input_setup.map(|v| v.2);
-        if self.has_channel_tabs && channel_page && shown(cx, ids!(channel_input_page)) && (dirty || self.shown_coupling != Some((edit, coupling))) {
+        if self.has_channel_tabs && channel_page && shown(cx, ids!(channel_input_page)) && (dirty || self.shown_coupling != Some((ch, coupling))) {
             let title = match coupling { Some(Coupling::DC50) => "COUPLING   DC · 50 Ω", None => "COUPLING   —", _ => "COUPLING" };
             sync_label(cx, panel, ids!(coupling_label), |_| title);
-            self.shown_coupling = Some((edit, coupling));
-            for (id, coupling) in COUPLING_KEYS {
-                highlight_button(cx, panel, id, input_setup.is_some_and(|v| v.2 == coupling));
-            }
+            self.shown_coupling = Some((ch, coupling));
+            panel.ui(cx).choose(&COUPLING_KEYS, coupling);
         }
         sync_label(cx, panel, ids!(sampling), |_| f.map(|f| format!("{} POINTS", f.samples.len())).unwrap_or_else(|| "AWAITING DATA".into()));
         sync_label(cx, panel, ids!(sample_rate), |_| f.map(|f| {

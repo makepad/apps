@@ -91,7 +91,7 @@ impl App {
     pub(super) fn open_channel_page(&mut self, cx: &mut Cx, page: ChannelPage) {
         self.channel_page = page;
         self.panel.view(cx, ids!(drawer_settings)).set_scroll_pos(cx, dvec2(0., 0.));
-        cx.get_global::<Instrument>().dirty = true;
+        inst(cx).dirty = true;
     }
 
     pub(super) fn open_trigger_page(&mut self, cx: &mut Cx, page: TriggerPage) {
@@ -99,15 +99,13 @@ impl App {
         self.trigger_secondary_open = false;
         self.window_rails_open = false;
         self.panel.view(cx, ids!(trigger_panel)).set_scroll_pos(cx, dvec2(0., 0.));
-        let s = cx.get_global::<Instrument>();
-        s.trigger_path_open = false;
-        s.dirty = true;
+        edit(cx).trigger_path_open = false;
     }
 
     fn settings_back(&mut self, cx: &mut Cx, page: Page) -> bool {
         if self.theme_palette_open {
             self.theme_palette_open = false;
-            cx.get_global::<Instrument>().dirty = true;
+            inst(cx).dirty = true;
             return true;
         }
         match page {
@@ -115,13 +113,13 @@ impl App {
                 let parent = if self.channel_page == ChannelPage::Statistics { ChannelPage::Measurements } else { ChannelPage::Views };
                 self.open_channel_page(cx, parent);
             }
-            Page::Trigger if self.trigger_page != TriggerPage::Main || cx.get_global::<Instrument>().trigger_path_open =>
+            Page::Trigger if self.trigger_page != TriggerPage::Main || inst(cx).trigger_path_open =>
                 self.open_trigger_page(cx, TriggerPage::Main),
-            Page::System if self.scroll_body(cx.get_global::<Instrument>()) == Some(ids!(system_panel)) => {
+            Page::System if self.scroll_body(inst(cx)) == Some(ids!(system_panel)) => {
                 let Some(parent) = self.appearance_page.parent() else { return false; };
                 self.appearance_page = parent;
                 self.panel.view(cx, ids!(system_panel)).set_scroll_pos(cx, dvec2(0., 0.));
-                cx.get_global::<Instrument>().dirty = true;
+                inst(cx).dirty = true;
             }
             _ => return false,
         }
@@ -129,7 +127,7 @@ impl App {
     }
 
     fn overflow_page(&self, cx: &mut Cx) -> Option<(ViewRef, ScrollPages)> {
-        let id = self.scroll_body(cx.get_global::<Instrument>())?;
+        let id = self.scroll_body(inst(cx))?;
         if id == ids!(audio_help) || id == ids!(fixture_body) || !self.has_settings_modal { return None; }
         let view = self.panel.view(cx, id);
         let ext = view.scroll_extent()?;
@@ -141,11 +139,11 @@ impl App {
             p.offset <= 0.5, p.offset >= p.max - 0.5));
         if self.settings_overflow == state { return; }
         self.settings_overflow = state;
-        self.panel.widget(cx, ids!(settings_pager)).set_visible(cx, state.is_some());
+        let ui = &mut self.panel.ui(cx);
+        ui.show(id!(settings_pager), state.is_some());
         if let Some((index, count, first, last)) = state {
-            self.panel.label(cx, ids!(settings_position)).set_text(cx, &format!("{index}/{count}"));
-            self.panel.button(cx, ids!(settings_prev)).set_disabled(cx, first);
-            self.panel.button(cx, ids!(settings_next)).set_disabled(cx, last);
+            ui.text(id!(settings_position), format_args!("{index}/{count}"))
+                .enable(id!(settings_prev), !first).enable(id!(settings_next), !last);
         }
     }
 
@@ -165,13 +163,11 @@ impl App {
         if let Page::Channel(ch) = page { self.settings_channel = Some(ch); self.open_channel_page(cx, ChannelPage::Views); }
         self.settings_logic = page == Page::Logic;
         self.settings_system = page == Page::System;
-        let state = cx.get_global::<Instrument>();
-        state.set_trigger_menu(page == Page::Trigger);
-        state.dirty = true;
+        edit(cx).set_trigger_menu(page == Page::Trigger);
     }
 
     fn page_pointer(&mut self, cx: &mut Cx, digit: DigitId, phase: TouchState, at: Vec2d, time: f64) -> bool {
-        let state = cx.get_global::<Instrument>();
+        let state = inst(cx);
         let page = self.current_settings_page(state);
         let open = !state.focus && !state.fixture.open && self.has_channel_tabs && self.has_settings_modal;
         let confirming = self.has_reset_confirm && state.confirm_default;

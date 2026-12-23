@@ -25,6 +25,6 @@ mod.dso.panels.settings_quickbar = Row{spacing: 16
             view_columns := Choice{width: 66 text: "Columns" a11y_name: "Arrange panes in columns"}
             view_grid := Choice{width: 46 text: "Grid" a11y_name: "Arrange panes in a grid"}
         }
-        themes_open := Tab{width: 134 padding: 0 text: "Theme" a11y_name: "Choose display theme"}
+        themes_open := Tab{width: 160 padding: 0 text: "Theme" a11y_name: "Choose display theme"}
     }
 }

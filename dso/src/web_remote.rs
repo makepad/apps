@@ -179,6 +179,13 @@ pub(crate) fn serve(port: u16) {
     if let Err(error) = started { log!("DSO web panel: {error}"); }
 }
 
+/// The app shuts down: nothing is served any more.
+pub(crate) fn end() {
+    let Some(remote) = REMOTE.get() else { return };
+    let ended = (remote.server.lock().unwrap().take(), remote.link.lock().unwrap().take());
+    drop(ended);
+}
+
 impl Remote {
     fn listen(&self, port: u16) -> io::Result<()> {
         let server = WebServer::start(self.host.clone(), browsers(), "dso", port)?;

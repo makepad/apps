@@ -723,9 +723,10 @@ impl AppMain for App {
             }
             if matches!(event,Event::Shutdown){
                 let s=inst(cx);s.fixture.stop();if let Some(c)=&s.capture{c.fixture_authority.shutdown();}
-                // On the scope the process goes on, with another run of the app on this port.
+                // On the scope the process goes on, with another run of the app: a thread that
+                // stays keeps this run's memory.
                 #[cfg(not(target_arch = "wasm32"))]
-                lan_api::address(None);
+                if cfg!(makepad_os) { lan_api::address(None); screen_link::end(); stream::end(); web_remote::end(); }
             }
             self.sync_display_lease(cx);
             if self.display_service_timer.is_event(event).is_some() {

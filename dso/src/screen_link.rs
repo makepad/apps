@@ -52,6 +52,8 @@ struct Peer {
 struct State {
     role: Role,
     enabled: bool,
+    /// The app shuts down.
+    ended: bool,
     generation: u64,
     endpoint: Option<SocketAddr>,
     serial: String,
@@ -71,6 +73,7 @@ impl Default for State {
         Self {
             role: Role::Offline,
             enabled: true,
+            ended: false,
             generation: 0,
             endpoint: None,
             serial: String::new(),
@@ -325,6 +328,18 @@ pub(crate) fn lost() {
     }
 }
 
+/// The app shuts down: the link's threads leave.
+pub(crate) fn end() { global().end(); }
+
+impl Link {
+    fn end(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.ended = true;
+        s.reset();
+        self.wake.notify_all();
+    }
+}
+
 fn valid_serial(serial: &[u8]) -> bool {
     !serial.is_empty()
         && serial != b"0"
@@ -355,6 +370,7 @@ fn supervise(link: Arc<Link>) {
         let (generation, path, serial) = {
             let mut s = link.state.lock().unwrap();
             loop {
+                if s.ended { return; }
                 if let Some(path) = route(&s) {
                     break (s.generation, path, s.serial.clone());
                 }
@@ -800,6 +816,17 @@ mod tests {
         wait_value(&viewer, b"CH3 grid while disconnected");
         assert!(poll_from(&host).is_none());
         stop(all);
+    }
+
+    #[test]
+    fn the_link_leaves_with_its_app() {
+        for role in [Role::Offline, Role::Scope] {
+            let link = link(role);
+            let link2 = Arc::clone(&link);
+            let work = thread::spawn(move || supervise(link2));
+            link.end();
+            work.join().unwrap();
+        }
     }
 
     fn read_view(socket: &mut Socket) -> (u64, Vec<u8>) {

@@ -138,8 +138,7 @@ fn the_picked_parts_editor_follows_the_plate_width() {
         toggle_code(&app);
         editor(&app, true);
         // Test prints is one of Print's modes, in the 3D editor's toolbar
-        app.locator(Selector::id("plate_mode")).wait_visible().press();
-        app.locator(Selector::role(Role::MenuItem).name("Print")).wait_visible().press();
+        render_mode::pick_print(&app);
         app.locator(Selector::id("pm_tests")).wait_visible().press();
         // Test prints: the tests take the plate's side, so the editor is the Part tab alone. The
         // plate holds the test pieces and keeps the whole plate to restore, so nothing can be

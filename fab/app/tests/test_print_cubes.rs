@@ -294,10 +294,10 @@ fn num_of_figure(n: &syntax::Node, key: &str) -> Option<f64> {
     n.field(key).and_then(|f| num_of(&f.value, "grams"))
 }
 
-/// The Plate mode menu chooses what the Slicer slices.
+/// Print's Plate and Test prints choose what the Slicer slices.
 fn choose(app: &TestApp, tests: bool) {
-    app.locator(Selector::role(Role::Button).name("Plate mode")).wait_visible().press();
-    app.locator(Selector::role(Role::MenuItem).name(if tests { "Test prints" } else { "Design" })).wait_visible().press();
+    render_mode::pick_print(app);
+    app.locator(Selector::role(Role::Radio).name(if tests { "Test prints" } else { "Plate" })).wait_visible().select();
     wait(app, "the choice", || (text_of(&read(app), "slicing") == if tests { "test prints" } else { "whole plate" }).then_some(()));
 }
 
@@ -305,7 +305,9 @@ fn choose(app: &TestApp, tests: bool) {
 fn add_cube_in_test_prints(app: &TestApp) -> Listed {
     choose(app, true);
     wait(app, "the pieces view before Add", || view_pieces(app));
-    app.locator(Selector::id("add_test").name("Add test cube")).wait_visible().press();
+    let add = Selector::id("add_test").name("Add test cube");
+    render_mode::reveal_right(app, add.clone());
+    app.locator(add).press();
     let cube = wait(app, "the cube", || listed(app).into_iter().next());
     choose(app, false);
     cube
@@ -744,6 +746,8 @@ fn test_prints_show_on_the_bed_in_normal_and_whole_plate_brings_the_plate_back(a
     app.locator(Selector::role(Role::MenuItem).name("Frame Selected")).wait_visible().press();
     close_tests_sidebar(&app);
     assert!(view_pieces(&app).is_none(), "Whole plate: the view is the plate's");
+    // The pictures hold the view's toolbar: at its left end, where choosing the plate again leaves it.
+    render_mode::reveal_left(&app, Selector::role(Role::Radio).name("Design"));
     let (x0, y0, x1, y1) = viewport_rect(&app);
     let (w, n, plate, _) = settled_picture(&app);
     let (_, _, again, _) = settled_picture(&app);

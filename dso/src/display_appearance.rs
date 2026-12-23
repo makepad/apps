@@ -143,6 +143,19 @@ pub(super) fn save_numbers(visible: bool) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The USB media deck's macro keys, by name.
+pub(super) fn load_usb_macros() -> String {
+    Theme::file().and_then(|path| std::fs::read_to_string(path.with_file_name("usb-macros")).ok()).unwrap_or_default()
+}
+
+pub(super) fn save_usb_macros(names: &str) {
+    if let Some(path) = Theme::file() {
+        if let Err(e) = save_preference(&path.with_file_name("usb-macros"), names) {
+            error!("USB macro keys were not saved: {e}");
+        }
+    }
+}
+
 /// What the scope's HDMI head shows. The words are the ones MakepadOS persists for
 /// `rk3399_display::multi_head::HdmiOutputMode`, and the default is that type's default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -225,6 +238,16 @@ impl Palette {
     }
 }
 
+impl Theme {
+    /// The glass and signal colours of the controls. The signal's alpha marks the rainbow theme.
+    pub(crate) fn control_colors(self) -> (Vec4f, Vec4f) {
+        let p = self.palette();
+        // Glass stays dark enough for white control labels, including on Paper.
+        let glass = if self == Theme::Paper { Vec4f::from_u32(0x473e30ff) } else { p.grid };
+        (vec4(glass.x, glass.y, glass.z, 1.), vec4(p.tail.x, p.tail.y, p.tail.z, f32::from(self == Theme::Unicorn)))
+    }
+}
+
 impl Instrument {
     pub fn apply_peer_theme(&mut self, theme: Theme) {
         if self.theme != theme { self.theme=theme; self.dirty=true; }
@@ -262,11 +285,10 @@ impl App {
 
     pub(super) fn apply_theme(cx: &mut Cx, root: &WidgetRef) {
         let theme = inst(cx).theme;
-        let p = theme.palette();
-        let rgb = |v: Vec4f, w: f32| [v.x, v.y, v.z, w];
-        // Glass stays dark enough for white control labels, including on Paper.
-        let glass = if theme == Theme::Paper { Vec4f::from_u32(0x473e30ff) } else { p.grid };
-        theme_controls(cx, root, &rgb(p.surface, 1.), &rgb(p.tail, f32::from(theme == Theme::Unicorn)), &rgb(glass, 1.));
+        let (glass, accent) = theme.control_colors();
+        let opaque = |v: Vec4f| [v.x, v.y, v.z, 1.];
+        let accent = [accent.x, accent.y, accent.z, accent.w];
+        theme_controls(cx, root, &opaque(theme.palette().surface), &accent, &opaque(glass));
         let shortcut = root.widget(cx, ids!(themes_open));
         if !shortcut.is_empty() {
             let mut name = root.widget(cx, &[theme.entry().button]).text();
@@ -281,9 +303,9 @@ impl App {
             let swatch = choice.palette();
             if let Some(mut button) = root.widget(cx, &[choice.entry().button]).borrow_mut::<Button>() {
                 let vars = &mut button.draw_bg.draw_vars;
-                vars.set_dyn_instance(cx, id!(swatch_base), &rgb(swatch.surface, 1.));
-                vars.set_dyn_instance(cx, id!(swatch_tail), &rgb(swatch.tail, 1.));
-                vars.set_dyn_instance(cx, id!(swatch_peak), &rgb(swatch.ch1, 1.));
+                vars.set_dyn_instance(cx, id!(swatch_base), &opaque(swatch.surface));
+                vars.set_dyn_instance(cx, id!(swatch_tail), &opaque(swatch.tail));
+                vars.set_dyn_instance(cx, id!(swatch_peak), &opaque(swatch.ch1));
             }
         }
     }

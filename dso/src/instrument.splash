@@ -106,6 +106,7 @@ mod.dso.layout(SolidView{
             fps_value := Caption{text: "— FPS" draw_text.color: #xe9eeef}
         }
         touch_unlock := ControlsKey{visible: false width: 125 text: "Unlock touch"}
+        usb_dev_open := ControlsKey{margin: Inset{right: 6} text: "USB Dev"}
         controls_toggle := ControlsKey{text: "Settings"}
     }
     }

@@ -6,6 +6,11 @@ use std::path::Path;
 
 const FILE: &str = "preferences.json";
 
+/// The reader's header at the default scale: 13, 12 and 15 px (a `font_size` is 3/4 of the pixels).
+pub const READER_FROM_PT: f32 = 9.75;
+pub const READER_META_PT: f32 = 9.0;
+pub const READER_SUBJECT_PT: f32 = 11.25;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReadingFont {
     #[default]
@@ -40,13 +45,19 @@ impl TextScale {
         }
     }
 
-    pub fn body_pt(self) -> f32 {
+    /// The body text in logical pixels, which are macOS points. HTML mail and plain text share it.
+    fn body_px(self) -> u16 {
         match self {
-            Self::Compact => 11.5,
-            Self::Default => 13.0,
-            Self::Large => 15.0,
-            Self::ExtraLarge => 17.0,
+            Self::Compact => 12,
+            Self::Default => 13,
+            Self::Large => 15,
+            Self::ExtraLarge => 17,
         }
+    }
+
+    /// `body_px` as a `font_size`: 96 pixels are 72 of its points.
+    pub fn body_pt(self) -> f32 {
+        f32::from(self.body_px()) * 0.75
     }
 
     /// Scale the list and headers more gently so sender, date and subject still fit.
@@ -139,12 +150,7 @@ impl MailPreferences {
             ReadingFont::Serif => "Georgia, serif",
             ReadingFont::Mono => "'JetBrains Mono', monospace",
         };
-        let px = match self.text_scale {
-            TextScale::Compact => 12,
-            TextScale::Default => 14,
-            TextScale::Large => 16,
-            TextScale::ExtraLarge => 18,
-        };
+        let px = self.text_scale.body_px();
         format!("html{{background:#ffffff;color:#1a1a1a;font-family:{family};font-size:{px}px;line-height:1.5}}\
             body{{margin:0}}a{{color:#0b57d0}}img{{max-width:100%;height:auto}}")
     }
@@ -192,7 +198,7 @@ mod tests {
         prefs.text_scale = prefs.text_scale.smaller();
         assert_eq!(prefs.text_scale.smaller(), TextScale::Compact);
         let mut last_scale = 0.0;
-        for (pt, px) in [(11.5, 12), (13.0, 14), (15.0, 16), (17.0, 18)] {
+        for (pt, px) in [(9.0, 12), (9.75, 13), (11.25, 15), (12.75, 17)] {
             assert_eq!(prefs.text_scale.body_pt(), pt);
             assert!(prefs.text_scale.ui_scale() > last_scale);
             last_scale = prefs.text_scale.ui_scale();

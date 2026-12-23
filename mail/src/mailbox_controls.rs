@@ -271,14 +271,14 @@ impl MailboxView {
 
     pub(super) fn apply_typography(&mut self, cx: &mut Cx) {
         let scale = self.preferences.text_scale.ui_scale();
-        for (path, size) in [(ids!(from), 12.0), (ids!(to), 9.75), (ids!(subject), 16.5)] {
+        for (path, size) in [(ids!(from), READER_FROM_PT), (ids!(to), READER_META_PT), (ids!(subject), READER_SUBJECT_PT)] {
             if let Some(mut html) = self.view.html(cx, path).borrow_mut() {
                 html.text_flow.font_size = size * scale;
             }
         }
         for path in [ids!(reader_date), ids!(reader_date_below)] {
             if let Some(mut label) = self.view.label(cx, path).borrow_mut() {
-                label.draw_text.text_style.font_size = 9.75 * scale;
+                label.draw_text.text_style.font_size = READER_META_PT * scale;
             }
         }
         if let Some(mut html) = self.view.html(cx, ids!(reader.body)).borrow_mut() {

@@ -708,39 +708,12 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::{Mailbox, Snapshot};
-    use std::collections::VecDeque;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     fn test_shared() -> Arc<Shared> {
-        Arc::new(Shared {
-            deep_endpoint: Default::default(),
-            deep_busy: Default::default(),
-            phase_mask: Default::default(),
-            generator_wanted: Default::default(),
-            trigger_path_wanted: Default::default(),
-            session_started: Mutex::new(None),
-            logic: Default::default(),
-            spectra: Default::default(),
-            next_spectrum: Default::default(),
-            stopping: AtomicBool::new(false),
-            mailbox: Mutex::new(Mailbox {
-                latest: Arc::new(Snapshot {
-                    setup: InputSetup::default(),
-                    ethernet_ip: None,
-                    trigger: None,
-                    status: String::new(),
-                    frame: None,
-                    frames: Default::default(),
-                    active_channel: None,
-                    channel_enabled: None,
-                }),
-                online: true,
-                controls: VecDeque::new(),
-                viewer_control_error: None,
-            }),
-        })
+        let shared = Shared::new(String::new(), false);
+        shared.mailbox.lock().unwrap().online = true;
+        Arc::new(shared)
     }
 
     #[test]

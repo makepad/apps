@@ -289,6 +289,12 @@ impl Instrument {
         }
     }
 
+    /// A capture that acquires publishes from its own thread, and a viewer never does. That
+    /// leaves an instrument that could not start: its subscribers hear that there is nothing.
+    pub(super) fn publish_without_capture(&self) {
+        if !self.viewer && self.capture.is_none() { crate::stream::publish(self.snapshot.as_deref()); }
+    }
+
     pub(super) fn accept_snapshot(&mut self, next: Arc<Snapshot>) {
         if !self.snapshot.as_ref().is_some_and(|previous| Arc::ptr_eq(previous, &next)) {
             let session = self.capture.as_ref().and_then(Capture::session_started);

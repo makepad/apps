@@ -848,18 +848,22 @@ struct Shared {
     next_spectrum: std::sync::atomic::AtomicUsize,
     mailbox: Mutex<Mailbox>,
     stopping: AtomicBool,
+    /// This process acquires, so its stream subscribers get each publication at once. Never
+    /// set for a viewer, which would pass on the stream it shows.
+    publish_stream: bool,
 }
 
 impl Shared {
-    fn new(status: String) -> Self {
+    fn new(status: String, publish_stream: bool) -> Self {
         Self {
             deep_endpoint: Default::default(), deep_busy: Default::default(),
             phase_mask: Default::default(), generator_wanted: Default::default(), trigger_path_wanted: Default::default(),
             session_started: Mutex::new(None),
-            logic: Default::default(),
+            logic: Arc::new(logic_capture::LogicBus::new(publish_stream)),
             spectra: Default::default(),
             next_spectrum: Default::default(),
             stopping: AtomicBool::new(false),
+            publish_stream,
             mailbox: Mutex::new(Mailbox {
                 latest: Arc::new(Snapshot {
                     setup: InputSetup::default(),
@@ -926,9 +930,9 @@ impl Shared {
                 channel_enabled,
             }),
         );
-        #[cfg(target_os = "macos")]
         let published = mailbox.latest.clone();
         drop(mailbox);
+        if self.publish_stream { crate::stream::publish(Some(&published)); }
         #[cfg(target_os = "macos")]
         crate::data_log::observe(&published, &self.session_started);
         drop(old);
@@ -938,6 +942,9 @@ impl Shared {
     fn revise_setup(&self, revise: impl FnOnce(&mut InputSetup)) {
         let mut mailbox = self.mailbox.lock().unwrap();
         revise(&mut Arc::make_mut(&mut mailbox.latest).setup);
+        let published = mailbox.latest.clone();
+        drop(mailbox);
+        if self.publish_stream { crate::stream::publish(Some(&published)); }
     }
 }
 
@@ -1116,7 +1123,17 @@ impl Capture {
             #[cfg(any(target_arch = "wasm32", test))]
             Source::HostPage => format!("{} · connecting", remote_capture::HOST_PAGE),
         };
-        let shared = Arc::new(Shared::new(status));
+        let publish_stream = match &source {
+            Source::Scope(_) => true,
+            Source::Viewer(..) => false,
+            #[cfg(makepad_os)]
+            Source::DirectDho900 => true,
+            #[cfg(any(target_arch = "wasm32", test))]
+            Source::HostPage => false,
+        };
+        let shared = Arc::new(Shared::new(status, publish_stream));
+        // Subscribers hear that there is no logic status yet.
+        if publish_stream { shared.logic.reset(); }
         let route = match &source {
             Source::Viewer(remote_capture::Input::Tcp(_, link), _) => Some(remote_capture::ControlRoute::Tcp(link.clone())),
             Source::Viewer(_, path) => path.clone().map(remote_capture::ControlRoute::Socket),
@@ -1961,6 +1978,35 @@ fn run(target: ScopeTarget, shared: Arc<Shared>) {
             }
         }
         if !shared.stopping.load(Ordering::Acquire) { thread::park_timeout(Duration::from_millis(600)); }
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+
+    #[test]
+    fn an_acquiring_source_reaches_stream_subscribers_without_the_ui_and_a_viewer_never_does() {
+        for publish_stream in [true, false] {
+            let shared = Shared::new(String::new(), publish_stream);
+            // Panel tests share this process's stream and can publish in between.
+            let picture = (1..=100).any(|sequence| {
+                let frame = Arc::into_inner(crate::stream::lan_tests::frame(Channel::Ch1, vec![0.5], 1.0, sequence)).unwrap();
+                shared.publish("Connected".into(), Some(frame), Some([true, false, false, false]), None, None);
+                let own = shared.mailbox.lock().unwrap().latest.frame.clone().unwrap();
+                crate::stream::latest_channel(0).is_some_and(|sent| Arc::ptr_eq(&sent, &own))
+            });
+            let setting = (1..=100).any(|n| {
+                let ratio = Some(f64::from(n) + if publish_stream { 0.25 } else { 0.75 });
+                shared.revise_setup(|setup| setup.options[0].probe_ratio = ratio);
+                crate::stream::latest_options()[0].probe_ratio == ratio
+            });
+            let logic = (0..100).any(|_| {
+                shared.logic.publish_remote(LogicSnapshot::default());
+                crate::stream::latest_logic().is_some_and(|sent| Arc::ptr_eq(&sent, &shared.logic.latest()))
+            });
+            assert_eq!([picture, setting, logic], [publish_stream; 3]);
+        }
     }
 }
 

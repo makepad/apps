@@ -329,8 +329,10 @@ pub(crate) fn lost() {
 }
 
 /// The app shuts down: the link's threads leave.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn end() { global().end(); }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Link {
     fn end(&self) {
         let mut s = self.state.lock().unwrap();

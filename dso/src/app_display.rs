@@ -46,7 +46,6 @@ impl App {
         let analysis_mask = enabled.iter().enumerate().fold(0u8, |mask, (i, &on)| mask | (u8::from(on) << i));
         let fixture_mask = if instrument.grid_meter_inputs_needed() || instrument.fixture.open && instrument.fixture.voltage_input.is_none() { 0b11 } else { 0 };
         capture.watch_phase(if stream::phase_requested() { 0x0f } else { analysis_mask | fixture_mask });
-        if !instrument.viewer { stream::publish_logic(logic.clone()); }
         if instrument.panel_render_held { return; }
         let stamp = (logic.enabled, logic.probe, logic.lines, logic.trace.as_ref().map(|r| r.hardware_frames));
         if force || Some(stamp) != self.logic_view_stamp {
@@ -403,7 +402,7 @@ impl App {
         state.dirty |= state.fra.poll();
         state.dirty |= state.bus.drain();
         if let Some(capture) = &state.capture { state.accept_snapshot(capture.latest()); }
-        stream::publish(state.snapshot.as_deref());
+        state.publish_without_capture();
         if state.audio.open {
             let frames = state.channel_frames();
             let pool = cx.task_pool();
@@ -509,7 +508,7 @@ impl App {
             self.drawn_empty_status.clear();
             self.drawn_empty_status.push_str(empty_status);
         }
-        if !state.viewer { stream::publish(state.snapshot.as_deref()); }
+        state.publish_without_capture();
         let active_meter = state.meter();
         let meter = active_meter && !native_plot && enabled.iter().filter(|v| **v).count() <= 1;
         let focus = state.focus;

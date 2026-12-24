@@ -1,11 +1,11 @@
-//! Latest-frame subscribers. The UI publishes a reference; socket and encoding work stays on workers.
+//! Latest-frame subscribers. The acquiring thread publishes a reference; socket and encoding work stays on workers.
 //! On MakepadOS the same records reach LAN subscribers on TCP port 5558, whose
 //! `CTL` request lines carry typed instrument controls, never Splash source. A server in
 //! this process serves the same records and lines through a [`Viewer`].
 use crate::capture::{Channel, Control, Coupling, Frame, Snapshot, TriggerSettings};
 use crate::capture::LogicSnapshot;
 use crate::host::{Instant, UnixStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 #[path = "logic_stream.rs"]
 pub(crate) mod logic_stream;
 #[cfg(not(target_arch = "wasm32"))]
@@ -58,12 +58,17 @@ struct Hub {
     epoch: Instant,
     control: Mutex<Option<ControlSink>>,
     /// The app shuts down.
-    ended: AtomicBool,
+    #[cfg(not(target_arch = "wasm32"))]
+    ended: std::sync::atomic::AtomicBool,
 }
 
 impl Hub {
     fn new() -> Self {
-        Self { latest: Mutex::new(Latest::default()), changed: Condvar::new(), epoch: Instant::now(), control: Mutex::new(None), ended: AtomicBool::new(false) }
+        Self {
+            latest: Mutex::new(Latest::default()), changed: Condvar::new(), epoch: Instant::now(), control: Mutex::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            ended: Default::default(),
+        }
     }
 
     fn publish(&self, snapshot: Option<&Snapshot>) {
@@ -77,7 +82,8 @@ impl Hub {
         let options = snapshot.map_or_else(Default::default, |s| s.setup.options);
         let active = snapshot.and_then(|s| s.active_channel);
         let ethernet_ip = snapshot.and_then(|s| s.ethernet_ip);
-        let Ok(mut latest) = self.latest.try_lock() else { return };
+        // Held only to compare and swap references, here and in every subscriber.
+        let mut latest = self.latest.lock().unwrap();
         if latest.generator==generator && latest.trigger_path==trigger_path && latest.trigger_family == trigger_family && latest.input_options == options && (latest.channels, latest.trigger, latest.active, latest.ethernet_ip) == (channels, trigger, active, ethernet_ip)
             && latest.frames.iter().zip(frames).all(|(previous, next)| match (previous, next) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -111,6 +117,10 @@ pub(crate) fn latest_channel(index: usize) -> Option<Arc<Frame>> {
     let latest = hub.latest.lock().unwrap();
     latest.frames.get(index)?.clone()
 }
+#[cfg(test)]
+pub(crate) fn latest_options() -> crate::input_options::All { hub().latest.lock().unwrap().input_options }
+#[cfg(test)]
+pub(crate) fn latest_logic() -> Option<Arc<LogicSnapshot>> { hub().latest.lock().unwrap().logic.clone() }
 static GENERATOR_CLIENTS: AtomicUsize=AtomicUsize::new(0);
 pub fn generator_requested()->bool{GENERATOR_CLIENTS.load(Ordering::Acquire)!=0}
 static TRIGGER_PATH_CLIENTS: AtomicUsize=AtomicUsize::new(0);
@@ -135,12 +145,13 @@ static LOGIC_CLIENTS: AtomicUsize = AtomicUsize::new(0);
 pub fn logic_requested() -> bool { LOGIC_CLIENTS.load(Ordering::Acquire) != 0 }
 
 pub fn publish_logic(snapshot: Arc<LogicSnapshot>) {
-    let Some(hub) = HUB.get() else { return; };
-    let Ok(mut state) = hub.latest.try_lock() else { return; };
+    let hub = hub();
+    let mut state = hub.latest.lock().unwrap();
     if state.logic.as_ref().is_some_and(|old| Arc::ptr_eq(old, &snapshot)) { return; }
-    state.logic = Some(snapshot);
+    let previous = state.logic.replace(snapshot);
     state.logic_generation = state.logic_generation.wrapping_add(1);
     drop(state);
+    drop(previous);
     hub.changed.notify_all();
 }
 
@@ -165,6 +176,7 @@ fn hub() -> &'static Arc<Hub> {
 }
 
 /// The app shuts down: the LAN listener leaves once its host has closed the socket.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn end() {
     if let Some(hub) = HUB.get() { hub.ended.store(true, Ordering::Release); }
 }
@@ -719,7 +731,7 @@ mod lan {
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
         let socket = stream.try_clone()?;
-        let mut viewer = Viewer::new(hub, seen, Subscription(false, &ATTACHED));
+        let mut viewer = Viewer::new(hub, seen, Subscription(false, &ATTACHED), false);
         let input = viewer.input();
         thread::scope(|scope| {
             thread::Builder::new().name("dso-stream-tcp-rx".into()).spawn_scoped(scope, || read(socket, input))?;
@@ -753,7 +765,7 @@ mod lan {
                     continue;
                 }
                 if !std::mem::take(&mut overlong) {
-                    viewer.0.line(line.strip_suffix(b"\r").unwrap_or(&line));
+                    viewer.0.lines(std::iter::once(line.strip_suffix(b"\r").unwrap_or(&line)));
                 }
                 line.clear();
             }
@@ -808,7 +820,7 @@ mod logic_tests {
 }
 
 #[cfg(test)]
-mod lan_tests {
+pub(crate) mod lan_tests {
     use super::{*, viewer::*};
     use crate::capture::{Capture, TriggerSlope, TriggerSource, TriggerStatus, TriggerSweep};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -819,7 +831,7 @@ mod lan_tests {
         level_volts: 0.25, status: TriggerStatus::Triggered,
     };
 
-    fn frame(channel: Channel, samples: Vec<f32>, volts_per_div: f64, sequence: u64) -> Arc<Frame> {
+    pub(crate) fn frame(channel: Channel, samples: Vec<f32>, volts_per_div: f64, sequence: u64) -> Arc<Frame> {
         Arc::new(Frame {
             timing_cache: Default::default(), synthetic_warmup: false, phase_raw: None, timed_samples: Some(true),
             sequence, channel, channel_enabled: [true, true, false, false], samples,
@@ -995,6 +1007,41 @@ mod lan_tests {
         assert!(viewer.input().is_closed() && closing.elapsed() < WAIT);
         input.line("CTL single");
         assert!(controls.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_browser_gets_no_legacy_record_and_then_the_latest_negotiated_one() {
+        const WAIT: Duration = Duration::from_secs(2);
+        let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        let hub = Arc::new(Hub::new());
+        publish_inputs(&hub, 1);
+        let mut viewer = attach_to(&hub).unwrap();
+        // Neither what is published nor a heartbeat that is due brings a record.
+        viewer.heartbeat = Instant::now();
+        for sequence in 2..=9 {
+            publish_inputs(&hub, sequence);
+            assert_eq!(viewer.next_record(Duration::from_millis(2)), None);
+        }
+        // Half a negotiation asks for nothing yet.
+        viewer.input().line("DSO2\n");
+        let asked = Instant::now();
+        assert_eq!(viewer.next_record(Duration::from_millis(20)), None);
+        assert!(asked.elapsed() >= Duration::from_millis(20), "it waits instead of spinning");
+        viewer.input().line("DSO3\nDSO5\nDSO6\nDSO7\nDSO8\n");
+        let first = viewer.next_record(WAIT).unwrap();
+        assert_eq!((&first.states[..4], &first.picture[..4]), (&b"DSO8"[..], &b"DSO7"[..]));
+        assert_eq!(first.picture[24..32], 9u64.to_le_bytes(), "the newest acquisition");
+        assert_eq!(viewer.next_record(Duration::from_millis(1)), None, "sent once");
+        drop(viewer);
+
+        // The same over a page's WebSocket, whose first message is already a negotiated one.
+        let server = { let hub = hub.clone(); crate::web_remote::tests::serve_viewers(move || attach_to(&hub)) };
+        let mut socket = crate::web_remote::tests::Page::open(server.port());
+        for sequence in 10..=20 { publish_inputs(&hub, sequence); thread::sleep(Duration::from_millis(2)); }
+        socket.lines(b"DSO2\nDSO3\nDSO6\nDSO7\nDSO8\n");
+        let (states, picture) = (socket.message(), socket.message());
+        assert_eq!((states.0, &states.1[..4]), (3, &b"DSO8"[..]));
+        assert_eq!((picture.0, &picture.1[..4], &picture.1[24..32]), (1, &b"DSO3"[..], &20u64.to_le_bytes()[..]));
     }
 
     #[test]

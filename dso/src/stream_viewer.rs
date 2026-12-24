@@ -73,7 +73,7 @@ pub(super) fn decode_control_line(line: &str) -> Option<Control> {
 pub struct Viewer {
     input: ViewerInput,
     subscriber: Subscriber,
-    heartbeat: Instant,
+    pub(super) heartbeat: Instant,
     /// Counts an attached viewer. The stream sockets have their own limit.
     _attached: Subscription,
 }
@@ -96,27 +96,27 @@ pub(super) struct Peer {
     requests: Mutex<Requests>,
     requested: AtomicBool,
     closed: AtomicBool,
+    /// Nothing is sent before the viewer asked for envelopes: it takes no DSO1 or DSO2 records.
+    negotiated: bool,
 }
 
 pub(super) static ATTACHED: AtomicUsize = AtomicUsize::new(0);
 
-/// Attaches a viewer to this process's live stream. None while the most viewers it
-/// serves are attached.
+/// Attaches a viewer to this process's live stream. It gets its first record once its request
+/// lines ask for DSO3 envelopes. None while the most viewers it serves are attached.
 pub fn attach() -> Option<Viewer> { attach_to(hub()) }
 
 pub(super) fn attach_to(hub: &Arc<Hub>) -> Option<Viewer> {
     ATTACHED.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_CLIENTS).then_some(n + 1)).ok()?;
     let seen = hub.latest.lock().unwrap().generation;
-    Some(Viewer::new(hub, seen, Subscription(true, &ATTACHED)))
+    Some(Viewer::new(hub, seen, Subscription(true, &ATTACHED), true))
 }
 
 impl ViewerInput {
-    /// Takes request lines or `CTL` controls. Overlong and unknown lines are ignored.
-    /// Never waits for the instrument.
+    /// Takes request lines or `CTL` controls. Overlong and unknown lines are ignored. The
+    /// requests of one `text` take effect together. Never waits for the instrument.
     pub fn line(&self, text: &str) {
-        for line in text.lines().filter(|line| line.len() <= MAX_REQUEST_LINE) {
-            self.0.line(line.as_bytes());
-        }
+        self.0.lines(text.lines().filter(|line| line.len() <= MAX_REQUEST_LINE).map(str::as_bytes));
     }
 
     /// Ends the viewer. A waiting [`Viewer::next_record`] returns at once.
@@ -129,27 +129,37 @@ impl ViewerInput {
 }
 
 impl Peer {
-    /// Applies a stream request or submits a control. Other lines are ignored, and
+    /// Applies stream requests and submits controls. Other lines are ignored, and
     /// negotiation continues after them.
-    pub(super) fn line(&self, line: &[u8]) {
+    pub(super) fn lines<'a>(&self, lines: impl Iterator<Item = &'a [u8]>) {
         if self.closed.load(Ordering::Acquire) { return; }
-        if line.starts_with(b"CTL ") {
-            if let Some(control) = std::str::from_utf8(line).ok().and_then(decode_control_line) {
-                self.hub.dispatch(control);
+        let mut controls = Vec::new();
+        let requested = {
+            let mut requests = self.requests.lock().unwrap();
+            let mut applied = false;
+            for line in lines {
+                if line.starts_with(b"CTL ") {
+                    controls.extend(std::str::from_utf8(line).ok().and_then(decode_control_line));
+                } else {
+                    applied |= requests.apply(line);
+                }
             }
-        } else if self.requests.lock().unwrap().apply(line) {
+            applied && (!self.negotiated || requests.version >= 3)
+        };
+        if requested {
             self.requested.store(true, Ordering::Release);
             self.hub.wake();
         }
+        for control in controls { self.hub.dispatch(control); }
     }
 }
 
 impl Viewer {
-    pub(super) fn new(hub: &Arc<Hub>, seen: u64, attached: Subscription) -> Self {
+    pub(super) fn new(hub: &Arc<Hub>, seen: u64, attached: Subscription, negotiated: bool) -> Self {
         Self {
             input: ViewerInput(Arc::new(Peer {
                 hub: hub.clone(), requests: Mutex::new(Requests::NONE),
-                requested: AtomicBool::new(false), closed: AtomicBool::new(false),
+                requested: AtomicBool::new(false), closed: AtomicBool::new(false), negotiated,
             })),
             subscriber: Subscriber::new(seen),
             heartbeat: Instant::now() + HEARTBEAT,
@@ -190,13 +200,19 @@ impl Viewer {
 
     fn next(&mut self, deadline: Option<Instant>) -> Option<Published> {
         let Self { input: ViewerInput(peer), subscriber, heartbeat, .. } = self;
-        let until = deadline.map_or(*heartbeat, |deadline| deadline.min(*heartbeat));
+        // Neither publications nor heartbeats are due before the viewer has said what it takes.
+        let silent = peer.negotiated && subscriber.requests.version < 3;
+        let until = match deadline {
+            Some(deadline) if silent => deadline,
+            Some(deadline) => deadline.min(*heartbeat),
+            None => *heartbeat,
+        };
         let latest = peer.hub.latest.lock().unwrap();
         let (latest, wait) = peer.hub.changed.wait_timeout_while(latest, until.saturating_duration_since(Instant::now()), |s| {
-            subscriber.idle(s) && !peer.requested.load(Ordering::Acquire) && !peer.closed.load(Ordering::Acquire)
+            (silent || subscriber.idle(s)) && !peer.requested.load(Ordering::Acquire) && !peer.closed.load(Ordering::Acquire)
         }).unwrap();
         let now = Instant::now();
-        if peer.closed.load(Ordering::Acquire) || wait.timed_out() && now < *heartbeat {
+        if peer.closed.load(Ordering::Acquire) || wait.timed_out() && (silent || now < *heartbeat) {
             return None;
         }
         *heartbeat = now + HEARTBEAT;

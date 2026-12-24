@@ -4,48 +4,50 @@ Primes look like noise. Count them the right way and they make a line that is al
 
 ## Counting primes
 
-$PrimePi[x]$ is how many primes there are up to $x$. It is a staircase with a step at each prime.
+$prime_pi(x)$ is how many primes there are up to $x$. It is a staircase with a step at each prime.
 
-far = 100 from 20 to 1000 step 10
+far = slider(100, 20..1000, 10)
 
-  Plot[{PrimePi[x], x/Log[x]}, {x, 2, far}, GridLines -> True, AspectRatio -> 0.42]
+  plot(|x| [prime_pi(x), x/ln(x)], 2..far, {grid: true, aspect: 0.42})
 
-The second curve is $x/Log[x]$. Logarithms count digits: a number with twice as many digits has twice the logarithm. Among numbers near $x$ about one in $Log[x]$ is prime.
+The second curve is $x/ln(x)$. Logarithms count digits: a number with twice as many digits has twice the logarithm. Among numbers near $x$ about one in $ln(x)$ is prime.
 
 ## A logarithm turns times into plus
 
-> Log[a b] == Log[a] + Log[b]
+> ln(a*b) == ln(a) + ln(b) when a > 0 && b > 0
 
-times = 3 from 1 to 8 step 0.1
+larger = slider(3, 1..8, 0.1)
 
-  Plot[{Log[x], Log[times x]}, {x, 0.2, 12}, PlotRange -> {-1.7, 4.7}, GridLines -> True, AspectRatio -> 0.42]
+  plot(|x| [ln(x), ln(larger*x)], 0.2..12, {range: -1.7..4.7, grid: true, aspect: 0.42})
 
-Making $x$ so many times larger lifts the curve by the same height everywhere, and the height is $Log[times]$.
+Making $x$ so many times larger lifts the curve by the same height everywhere, and the height is $ln(larger)$.
 
 So the primes in a number add up to it. Take 360 apart:
 
-  FactorInteger[360]
+  factor_integer(360)
 
-  N[{3 Log[2] + 2 Log[3] + Log[5], Log[360]}]
+  n([3*ln(2) + 2*ln(3) + ln(5), ln(360)])
 
 ## The straight staircase
 
-Let each prime step up by its own logarithm, $Log[p]$, and each power of it once more by the same. This is Chebyshev's staircase. It follows the straight line $x$.
+Let each prime step up by its own logarithm, $ln(p)$, and each power of it once more by the same. This is Chebyshev's staircase. It follows the straight line $x$.
 
-  Plot[{ChebyshevPsi[x], x}, {x, 1, far}, GridLines -> True, AspectRatio -> 0.42]
+  plot(|x| [chebyshev_psi(x), x], 1..far, {grid: true, aspect: 0.42})
 
 Only the difference is left to explain, and it is small. How small it stays, however far you go, is what the Riemann hypothesis is about.
 
-  Plot[ChebyshevPsi[x] - x, {x, 2, far}, GridLines -> True, AspectRatio -> 0.3]
+  plot(|x| chebyshev_psi(x) - x, 2..far, {grid: true, aspect: 0.3})
 
 ## Euler's golden key
 
 Each whole number is a product of primes in one way only. So multiply $1 + 1/p^s + 1/p^{2 s}$ and so on over all primes $p$, and every $1/n^s$ appears exactly once. The product over primes is the sum over all numbers: zeta.
 
-m = 4 from 1 to 40 step 1
+count = slider(4, 1..40, 1)
 
-  N[{Product[1/(1 - 1/Prime[k]^2), {k, 1, m}], Zeta[2]}]
+euler = |s| product(|k| 1/(1 - 1/prime(k)**s), 1..=count)
 
-  Plot[{Zeta[s], Product[1/(1 - 1/Prime[k]^s), {k, 1, m}]}, {s, 1.05, 4}, PlotRange -> {0, 8}, GridLines -> True, AspectRatio -> 0.4]
+  n([euler(2), zeta(2)])
+
+  plot(|s| [zeta(s), euler(s)], 1.05..4, {range: 0..8, grid: true, aspect: 0.4})
 
 One side knows all whole numbers, the other all primes. Whoever understands zeta understands the primes.

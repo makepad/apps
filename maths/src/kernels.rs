@@ -11,6 +11,7 @@ use makepad_maths_core::expr::Attributes;
 use makepad_maths_core::graphics::{
     Bounds, Color, ColorMap, CurveRun, Directive, Graphic, Graphic2D, Graphic3D, Mesh3D, Node2, Node3, Point2, Point3, Raster, Seg, Size,
 };
+use makepad_maths_core::syntax::names;
 use makepad_maths_core::{Env, Expr, Registry, SymId};
 use makepad_script_compute::kernel::{Engine, KernelRef};
 use makepad_script_compute_sched::kernel::KernelExt;
@@ -151,7 +152,7 @@ struct Sampler {
     params: Vec<f64>,
 }
 
-/// The document's numbers that an expression depends on, also through the functions it calls: sliders, and points as lists.
+/// The document's numbers that an expression depends on: sliders, and points as lists.
 #[derive(Default)]
 struct Numbers {
     seen: Vec<SymId>,
@@ -167,10 +168,10 @@ impl Numbers {
         let mut n = Numbers { seen: own.to_vec(), ..Default::default() };
         n.find(env, e);
         let mut free = env.clone();
-        own.iter().for_each(|x| free.clear_value(*x));
+        own.iter().for_each(|x| free.clear(*x));
         for (name, stand_in) in &n.names {
             match stand_in {
-                None => free.clear_value(*name),
+                None => free.clear(*name),
                 Some(list) => free.define(*name, list.clone()),
             }
         }
@@ -186,7 +187,6 @@ impl Numbers {
             if let Some(value) = env.definition(*s) {
                 self.add(*s, value);
             }
-            env.rules(*s).iter().for_each(|(_, body)| self.find(env, body));
             return;
         }
         if let Expr::Call(head, _) = e {
@@ -225,7 +225,7 @@ impl Sampler {
         }
         // A number may shape the expression (the length of a sum): then it is part of the kernel.
         let mut env = env.clone();
-        variables.iter().for_each(|x| env.clear_value(*x));
+        variables.iter().for_each(|x| env.clear(*x));
         let settled = env.evaluate(e)?;
         Ok(Self::kernel(&settled, variables, &[]).map(|f| Sampler { f, params: Vec::new() }))
     }
@@ -258,7 +258,7 @@ impl Sampler {
     }
 }
 
-/// `{x, from, to}` of a plot, with the ends evaluated.
+/// `[x, from, to]` of a plot, with the ends evaluated.
 fn range_of(env: &mut Env, spec: &Expr) -> Option<(SymId, f64, f64)> {
     let [Expr::Sym(x), from, to] = spec.args_of("List")? else { return None };
     let mut end = |e: &Expr| env.evaluate(e).ok().as_ref().and_then(to_real);
@@ -289,13 +289,13 @@ fn finite_range(values: impl Iterator<Item = f64>) -> Option<[f64; 2]> {
 type Plot = fn(&mut Env, &[Expr]) -> Result<Option<Graphic>>;
 
 const PLOTS: &[(&str, &str, Plot)] = &[
-    ("Plot", "Plot[f, {x, a, b}], Plot[{f, g, ...}, {x, a, b}, options]: curves over x", plot),
-    ("DensityPlot", "DensityPlot[f, {x, a, b}, {y, c, d}, options]: a field as colours", density_plot),
-    ("ComplexPlot", "ComplexPlot[f, {z, corner, corner}, options]: a complex function by its phase and size", complex_plot),
-    ("VectorPlot", "VectorPlot[{u, v}, {x, a, b}, {y, c, d}, options]: a field of arrows", vector_plot),
-    ("Plot3D", "Plot3D[f, {x, a, b}, {y, c, d}, options]: a surface over the plane", plot_3d),
-    ("ComplexPlot3D", "ComplexPlot3D[f, {z, corner, corner}, options]: the size as height, the phase as colour", complex_plot_3d),
-    ("ParametricPlot3D", "ParametricPlot3D[{x, y, z}, {u, a, b}, {v, c, d}, options]: a surface in space", parametric_plot_3d),
+    ("Plot", "plot(|x| f, a..b), plot(|x| [f, g, ...], a..b, options): curves over x", plot),
+    ("DensityPlot", "density_plot(|x, y| f, a..b, c..d, options): a field as colours", density_plot),
+    ("ComplexPlot", "complex_plot(|z| f, corner..corner, options), or a number r for the square around 0: a complex function by its phase and size", complex_plot),
+    ("VectorPlot", "vector_plot(|x, y| [u, v], a..b, c..d, options): a field of arrows", vector_plot),
+    ("Plot3D", "plot_3d(|x, y| f, a..b, c..d, options): a surface over the plane", plot_3d),
+    ("ComplexPlot3D", "complex_plot_3d(|z| f, corner..corner, options): the size as height, the phase as colour", complex_plot_3d),
+    ("ParametricPlot3D", "parametric_plot_3d(|u, v| [x, y, z], a..b, c..d, options): a surface in space", parametric_plot_3d),
 ];
 
 /// The core's functions, with plots that run compiled kernels. What a kernel cannot do goes to the core's own plot of that
@@ -326,7 +326,7 @@ fn compiled(env: &mut Env, which: usize, args: &[Expr]) -> Result<Option<Expr>> 
     match Registry::standard().get(SymId::new(name)).and_then(|b| b.run) {
         Some(run) => run(env, args),
         None => {
-            env.note(format!("{name} needs a real function of its variables, with a value for every other name"));
+            env.note(format!("{name} needs a real function of its variables, with a value for every other name", name = names::of_head(name)));
             Ok(None)
         }
     }
@@ -878,11 +878,13 @@ impl KernelLinker {
 mod tests {
     use super::*;
     use makepad_maths_core::exec::Interpreter;
+    use makepad_maths_core::syntax::formula;
+    use makepad_maths_core::Runtime;
 
     #[test]
     fn machine_code_and_the_interpreter_give_the_same_bits() {
-        let mut env = Env::new();
-        let sources = ["Sin[k x] + Cos[3 x]/2", "Exp[-x^2 k] Sin[9 x]", "(x^2 - k^2)/(x - k)", "Sqrt[x] + Log[x + 2]", "ArcTan[x, k] Tanh[x]", "If[x < k, x^3, Abs[x - 1]]"];
+        let mut env = Runtime::new();
+        let sources = ["sin(k*x) + cos(3*x)/2", "exp(-x**2*k)*sin(9*x)", "(x**2 - k**2)/(x - k)", "sqrt(x) + ln(x + 2)", "atan(x, k)*tanh(x)", "when(x < k, x**3, abs(x - 1))"];
         let exprs: Vec<Expr> = sources.iter().map(|s| env.run(s).unwrap().expr).collect();
         let (x, k) = ([SymId::new("x")], [SymId::new("k")]);
         // Past one chunk of the scheduler, with the points that have no value.
@@ -901,47 +903,46 @@ mod tests {
 
     #[test]
     fn moving_a_number_compiles_nothing() {
-        let mut env = Env::with_registry(registry());
-        env.run("wave(x, y) = Sin[k Sqrt[(x - d)^2 + y^2]] + Sin[k Sqrt[(x + d)^2 + y^2]]").unwrap();
-        let mut picture = |k: f64, d: f64| {
-            env.run(&format!("k = {k}; d = {d}")).unwrap();
-            let made = ["DensityPlot[wave(x, y), {x, -5, 5}, {y, -5, 5}, PlotPoints -> 24]", "Plot[wave(x, 1), {x, -5, 5}]"].map(|s| env.run(s).unwrap().expr);
+        let mut book = Runtime::with_registry(registry());
+        book.run("wave = |x, y| sin(k*sqrt((x - d)**2 + y**2)) + sin(k*sqrt((x + d)**2 + y**2))").unwrap();
+        let mut picture = |k: f64, d: f64, at: [f64; 2]| {
+            book.run_as("numbers", &format!("k = {k}\nd = {d}\np = [{}, {}]", at[0], at[1])).unwrap();
+            let made = ["density_plot(wave, -5..5, -5..5, {points: 24})", "plot(|x| [wave(x, 1), p[0]*x + p[1]], -5..5)", "complex_plot(|z| (z**2 - k)/(z - p[0] - p[1]*i), 2)"].map(|s| book.eval("plot", s).unwrap().expr);
             assert!(made.iter().all(|e| matches!(e, Expr::Graphic(_))), "{made:?}");
             made
         };
-        let first = picture(2.0, 1.0);
-        // Numbers that would simplify the formula are numbers all the same.
-        for (k, d) in [(0.0, 1.0), (1.0, 0.0), (2.5, 1.0)] {
-            assert_ne!(picture(k, d), first);
-        }
-        let mut free = Env::new();
-        free.run("wave(x) = Sin[k x]").unwrap();
-        let body = free.parse("wave(x)").unwrap();
-        let programs: Vec<Sampler> = [0.0, 1.0, 2.0].iter().map(|k| {
-            free.run(&format!("k = {k}")).unwrap();
-            Sampler::new(&mut free, &body, &[SymId::new("x")]).unwrap().unwrap()
+        let first = picture(2.0, 1.0, [0.5, 0.25]);
+        // Other tests compile at the same time, so one quiet step in many tells: a formula with the number in it would be
+        // new in every one of them. A point moves like a number.
+        assert!((1..200).map(|i| f64::from(i) / 128.0).any(|i| {
+            let compiled = stats().compiled;
+            assert_ne!(picture(2.0 + i, 1.0 + i, [i, 1.0 - i]), first);
+            stats().compiled == compiled
+        }));
+
+        let mut env = Env::new();
+        let k = SymId::new("k");
+        let body = formula("sin(k*x)").unwrap();
+        let samplers: Vec<Sampler> = [0, 1, 2].iter().map(|v| {
+            env.define(k, Expr::int(*v));
+            Sampler::new(&mut env, &body, &[SymId::new("x")]).unwrap().unwrap()
         }).collect();
-        assert!(programs.windows(2).all(|w| std::ptr::eq(w[0].f.kernel().unwrap().as_ref(), w[1].f.kernel().unwrap().as_ref())));
-        assert_eq!(programs[1].params, [1.0]);
-        // A point moves like a number.
-        free.run("p = {0, 1}").unwrap();
-        let body = free.parse("x p[[1]] + p[[2]]").unwrap();
-        assert_eq!(Sampler::new(&mut free, &body, &[SymId::new("x")]).unwrap().unwrap().params, [0.0, 1.0]);
+        assert!(samplers.windows(2).all(|w| std::ptr::eq(w[0].f.kernel().unwrap().as_ref(), w[1].f.kernel().unwrap().as_ref())));
+        assert_eq!(samplers[1].params, [1.0]);
     }
 
     #[test]
     fn a_complex_function_has_its_zeros_dark_and_its_poles_light() {
         let mut env = Env::with_registry(registry());
-        env.run("p = 0.5").unwrap();
-        let field = |env: &mut Env, at: [f64; 2]| {
-            let body = env.parse("(z^3 - 1)/(z + p I)").unwrap();
-            let spec = env.parse("{z, -2 - 2 I, 2 + 2 I}").unwrap();
-            complex_field(env, &body, &spec, &|_, axis| vec![at[axis]]).unwrap().unwrap()
-        };
-        assert!(field(&mut env, [1.0, 0.0]).size[0] < 1e-12);
-        assert!(!(field(&mut env, [0.0, -0.5]).size[0] < 1e12));
+        env.define(SymId::new("p"), Expr::Real(0.5));
+        let body = formula("(z**3 - 1)/(z + p*i)").unwrap();
+        let corner = |x: &str| formula(x).unwrap();
+        let spec = Expr::list([Expr::sym("z"), corner("-2 - 2*i"), corner("2 + 2*i")]);
+        let mut field = |at: [f64; 2]| complex_field(&mut env, &body, &spec, &|_, axis| vec![at[axis]]).unwrap().unwrap();
+        assert!(field([1.0, 0.0]).size[0] < 1e-12);
+        assert!(!(field([0.0, -0.5]).size[0] < 1e12));
         // At 2: 7/(2 + i/2).
-        let two = field(&mut env, [2.0, 0.0]);
+        let two = field([2.0, 0.0]);
         assert!((two.size[0] - 7.0 / 4.25f64.sqrt()).abs() < 1e-12);
         assert!((two.phase[0] - (1.0 - (0.25f64).atan() / std::f64::consts::TAU)).abs() < 1e-12);
         assert!(tone(0.0) < 0.1 && tone(1e9) > 0.8);
@@ -949,8 +950,8 @@ mod tests {
 
     #[test]
     fn a_curve_that_leaves_the_frame_costs_the_others_nothing() {
-        let mut env = Env::with_registry(registry());
-        let Expr::Graphic(g) = env.run("Plot[{Sin[x], x^9}, {x, -14, 14}, PlotRange -> {-2, 2}]").unwrap().expr else { panic!() };
+        let mut book = Runtime::with_registry(registry());
+        let Expr::Graphic(g) = book.value_of("plot(|x| [sin(x), x**9], -14..14, {range: -2..2})").unwrap() else { panic!() };
         let Graphic::D2(g) = &*g else { panic!() };
         let mut kept = Vec::new();
         g.walk(&mut |node, _| if let Node2::Curve(run) = node { kept.push(run.segs[0].points.len()) });

@@ -685,10 +685,10 @@ mod tests {
             assert_eq!(short(x), text);
         }
     }
-    use makepad_maths_core::Env;
+    use makepad_maths_core::Runtime;
 
     fn figure(source: &str) -> Figure {
-        match Env::with_registry(crate::kernels::registry()).value_of(source) {
+        match Runtime::with_registry(crate::kernels::registry()).value_of(source) {
             Ok(Expr::Graphic(g)) => Figure::new(g),
             other => panic!("{source}: {other:?}"),
         }
@@ -703,11 +703,11 @@ mod tests {
 
     #[test]
     fn a_raster_keeps_its_rows_the_right_way_up() {
-        let f = figure("Graphics[Raster[{{0, 1}, {1, 1}}, {{0, 0}, {1, 1}}, {0, 1}, {Red, Blue}]]");
+        let f = figure("graphics(raster([[0, 1], [1, 1]], [[0, 0], [1, 1]], [0, 1], [red, blue]))");
         let Panel::Flat(_, images) = &f.panels[0] else { panic!() };
         // The value 0 is at the bottom left; the image starts at the top.
         assert_eq!((images[0].width, &images[0].bgra[..]), (2, &[0xFF0000FF, 0xFF0000FF, 0xFFFF0000, 0xFF0000FF][..]));
-        let f = figure("Graphics[RgbaRaster[{{4278190335, 16711808}, {65535, 4294967040}}, {{0, 0}, {1, 1}}]]");
+        let f = figure("graphics(func(\"RgbaRaster\", [[4278190335, 16711808], [65535, 4294967040]], [[0, 0], [1, 1]]))");
         let Panel::Flat(_, images) = &f.panels[0] else { panic!() };
         assert_eq!((images[0].width, &images[0].bgra[..]), (2, &[0xFF0000FF, 0x00FFFFFF, 0xFFFF0000, 0x8000FF00][..]));
     }
@@ -722,9 +722,9 @@ mod tests {
     #[test]
     fn solids_fill_their_box_with_unit_normals() {
         for source in [
-            "Graphics3D[{Sphere[{0, 0, 0}, 2], Cuboid[{3, 3, 3}, {4, 5, 6}], Cylinder[{{0, 0, 0}, {0, 0, 5}}, 1], Cone[{{1, 1, 1}, {2, 2, 2}}, 1], Tube[{{0, 0, 0}, {1, 1, 0}, {2, 0, 1}}, 0.1], Arrow[{{0, 0, 0}, {1, 2, 3}}], Point[{1, 2, 3}], Polygon[{{0, 0, 0}, {1, 0, 0}, {1, 1, 0}}]}]",
-            "Plot3D[Sin[x] y, {x, -3, 3}, {y, -3, 3}, PlotPoints -> 12]",
-            "ParametricPlot3D[{Cos[u] (3 + Cos[v]), Sin[u] (3 + Cos[v]), Sin[v]}, {u, 0, 2 Pi}, {v, 0, 2 Pi}, PlotPoints -> 16]",
+            "graphics_3d([sphere([0, 0, 0], 2), cuboid([3, 3, 3], [4, 5, 6]), cylinder([[0, 0, 0], [0, 0, 5]], 1), cone([[1, 1, 1], [2, 2, 2]], 1), tube([[0, 0, 0], [1, 1, 0], [2, 0, 1]], 0.1), arrow([[0, 0, 0], [1, 2, 3]]), point([1, 2, 3]), polygon([[0, 0, 0], [1, 0, 0], [1, 1, 0]])])",
+            "plot_3d(|x, y| sin(x)*y, -3..3, -3..3, {points: 12})",
+            "parametric_plot_3d(|u, v| [cos(u)*(3 + cos(v)), sin(u)*(3 + cos(v)), sin(v)], 0..2*pi, 0..2*pi, {points: 16})",
         ] {
             let s = solid(source);
             let made = &s.opaque;
@@ -736,20 +736,20 @@ mod tests {
             }
         }
         // A torus' normals point away from its core.
-        let s = solid("ParametricPlot3D[{Cos[u] (3 + Cos[v]), Sin[u] (3 + Cos[v]), Sin[v]}, {u, 0, 2 Pi}, {v, 0, 2 Pi}, PlotPoints -> 16, Mesh -> 0]");
+        let s = solid("parametric_plot_3d(|u, v| [cos(u)*(3 + cos(v)), sin(u)*(3 + cos(v)), sin(v)], 0..2*pi, 0..2*pi, {points: 16, mesh: 0})");
         let outer = s.opaque.vertices.chunks_exact(8).filter(|v| v[7] == 0.0 && v[0].hypot(v[1]) > 0.49);
         assert!(outer.clone().count() > 0 && outer.clone().all(|v| (v[0] * v[4] + v[1] * v[5]).abs() > 0.4));
     }
 
     #[test]
     fn glass_is_a_layer_of_its_own_drawn_from_behind() {
-        let s = solid("Graphics3D[{Sphere[{0, 0, 0}, 1], Opacity[0.25], Polygon[{{0, -1, -1}, {0, 1, -1}, {0, 1, 1}, {0, -1, 1}}], Polygon[{{1, -1, -1}, {1, 1, -1}, {1, 1, 1}, {1, -1, 1}}], Opacity[0], Cuboid[{0, 0, 0}, {1, 1, 1}]}]");
+        let s = solid("graphics_3d([sphere([0, 0, 0], 1), opacity(0.25), polygon([[0, -1, -1], [0, 1, -1], [0, 1, 1], [0, -1, 1]]), polygon([[1, -1, -1], [1, 1, -1], [1, 1, 1], [1, -1, 1]]), opacity(0), cuboid([0, 0, 0], [1, 1, 1])])");
         assert_eq!((s.glass.count(), s.glass.indices.len()), (8, 12));
         assert!(s.glass.vertices.chunks_exact(8).all(|v| v[7] == -0.25) && s.opaque.vertices.chunks_exact(8).all(|v| v[7] > 0.0));
         let nearest = |eye: V3| s.glass.position(*s.glass.from_behind(eye).last().unwrap())[0];
         assert!(nearest([1.0, 0.0, 0.0]) > nearest([-1.0, 0.0, 0.0]));
         // The lines on a surface keep their own colour, also on a glass one.
-        let Graphic::D3(mut g) = (*figure("ComplexPlot3D[z, {z, -1 - I, 1 + I}, PlotPoints -> 8, Mesh -> {{0}, {}}]").graphic).clone() else { panic!() };
+        let Graphic::D3(mut g) = (*figure("complex_plot_3d(|z| z, 1, {points: 8, mesh: [[0], []]})").graphic).clone() else { panic!() };
         g.nodes.insert(0, Node3::Style(makepad_maths_core::graphics::Directive::Opacity(0.5)));
         let s = Solid::new(&g);
         assert!(s.glass.vertices.chunks_exact(8).any(|v| v[7] == -2.5) && s.glass.vertices.chunks_exact(8).any(|v| v[7] == -0.5));
@@ -757,7 +757,7 @@ mod tests {
 
     #[test]
     fn a_spectrogram_peaks_at_the_tone() {
-        let f = figure("Audio[{Table[Sin[2 Pi 1000 t], {t, 0, 0.5, 1/8000}]}, SampleRate -> 8000, View -> \"Spectrogram\"]");
+        let f = figure("audio([table(|k| sin(2*pi*1000*k/8000), 0..=4000)], {sample_rate: 8000, view: \"spectrogram\"})");
         let Panel::Audio(_, Some(image)) = &f.panels[0] else { panic!() };
         let light = |row: usize| {
             let [_, r, g, b] = image.bgra[row * image.width + image.width / 2].to_be_bytes();

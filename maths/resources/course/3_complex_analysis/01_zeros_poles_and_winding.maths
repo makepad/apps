@@ -6,11 +6,11 @@ A function of a complex number sends a plane to a plane. Colour makes it visible
 
 Each point $z$ gets the colour of the angle of $f(z)$. Around a zero all colours appear once, in order. Around a pole, where $f$ is endless, they run the other way.
 
-Q = {1, 0.5}
+Q = [1, 0.5]
 
-f(z) = (z + 1)/(z - Q[[1]] - Q[[2]] I)
+f = |z| (z + 1)/(z - Q[0] - Q[1]*i)
 
-  Show[ComplexPlot[f(z), {z, -2.4 - 1.6 I, 2.4 + 1.6 I}], Graphics[Locator["Q", Q]]]
+  show(complex_plot(f, (-2.4 - 1.6*i)..(2.4 + 1.6*i)), graphics([locator("Q", Q)]))
 
 Drag the pole onto the zero at $-1$. They cancel, and all colour is gone.
 
@@ -18,32 +18,40 @@ Drag the pole onto the zero at $-1$. They cancel, and all colour is gone.
 
 The height is the size of $f$. A zero is a pit that reaches the floor, a pole a chimney without a top.
 
-  ComplexPlot3D[f(z), {z, -2.4 - 2.4 I, 2.4 + 2.4 I}, PlotPoints -> 140]
+  complex_plot_3d(f, (-2.4 - 2.4*i)..(2.4 + 2.4*i), {points: 140})
 
 ## Near a point it only turns and stretches
 
 A complex slope is one number, and multiplying by a number turns and stretches. So small squares stay squares: right angles survive $z^2$ everywhere but at 0.
 
-bend = 1 from 0 to 1 step 0.01
+bend = slider(1, 0..1, 0.01)
 
-m(z) = (1 - bend) z + bend z^2/2
+warp = |z| (1 - bend)*z + bend*z**2/2
 
-lines = Join[Table[Line[Table[{Re[m(N[x + I y])], Im[m(N[x + I y])]}, {y, 0, 2, 0.1}]], {x, 0, 2, 0.25}], Table[Line[Table[{Re[m(N[x + I y])], Im[m(N[x + I y])]}, {x, 0, 2, 0.1}]], {y, 0, 2, 0.25}]];
+place = |x, y| [re(warp(x + i*y)), im(warp(x + i*y))]
 
-  Graphics[{RGBColor["#4CC9F0"], Thickness[0.003], lines}, PlotRange -> {{-2.4, 2.6}, {-0.3, 4.2}}, Axes -> True, GridLines -> True]
+side = (0..=2).step(0.1)
+
+rungs = (0..=2).step(0.25)
+
+lines = join(table(|x| line(table(|y| place(x, y), side), {color: #4cc9f0}), rungs), table(|y| line(table(|x| place(x, y), side), {color: #4cc9f0}), rungs))
+
+  graphics(lines, {plot_range: [[-2.4, 2.6], [-0.3, 4.2]], axes: true, grid: true})
 
 ## Count by walking
 
 Walk around a circle and watch the angle of $p(z)$. How often it turns is how many zeros are inside, less the poles. The slope of $p$ over $p$ adds up just that.
 
-r = 1.2 from 0.3 to 2.5 step 0.05
+r = slider(1.2, 0.3..2.5, 0.05)
 
-p(z) = (z - 0.8) (z + 1.6) (z - 2 I)
+p = |z| (z - 0.8)*(z + 1.6)*(z - 2*i)
 
-slope = D[p(z), z]
+slope = |z| diff(p(w), w).eval({w: z})
 
-turns = Chop[N[NIntegrate[Evaluate[(slope/p(z) /. z -> r Exp[I a]) I r Exp[I a]], {a, 0, 2 Pi}]/(2 Pi I)]]
+circle_at = |a| r*exp(i*a)
 
-  Show[ComplexPlot[p(z), {z, -3 - 2.4 I, 3 + 2.4 I}], Graphics[{White, Thickness[0.005], Circle[{0, 0}, r]}]]
+turns = chop(n(n_integrate(|a| slope(circle_at(a))/p(circle_at(a))*i*circle_at(a), 0..2*pi)/(2*pi*i)))
+
+  show(complex_plot(p, (-3 - 2.4*i)..(3 + 2.4*i)), graphics([circle([0, 0], r, {color: white, width: 2.5})]))
 
 A number that can only be whole cannot change little by little. That is why counting this way is a proof and not a measurement.

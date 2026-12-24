@@ -6,19 +6,22 @@ Turning a ball is something you can do a little or a lot. Such smooth sets of mo
 
 A tiny turn moves each point sideways, across the line to the middle. As a matrix that is $J$, and all turns come from repeating it.
 
-J = {{0, -1}, {1, 0}}
+J = [[0, -1], [1, 0]]
 
-a = 1 from 0 to 6.28 step 0.02
+a = slider(1, 0..6.28, 0.02)
 
-  MatrixExp[a J]
+  matrix_exp(a*J)
 
-> D[{{Cos[t], -Sin[t]}, {Sin[t], Cos[t]}}, t] == {{0, -1}, {1, 0}} . {{Cos[t], -Sin[t]}, {Sin[t], Cos[t]}} -- to turn on is to push the turn so far
+> diff([[cos(t), -sin(t)], [sin(t), cos(t)]], t) == dot([[0, -1], [1, 0]], [[cos(t), -sin(t)], [sin(t), cos(t)]]) -- to turn on is to push the turn so far
 
-parts = 6 from 1 to 60 step 1
+parts = slider(6, 1..60, 1)
 
-walk = NestList[(IdentityMatrix[2] + a J/parts) . # &, {1.0, 0.0}, parts];
+walk = nest_list(|p| p + dot(J, p)*a/parts, [1.0, 0.0], parts)
 
-  Graphics[{RGBColor["#3A4A5C"], Circle[{0, 0}, 1], RGBColor["#4CC9F0"], Thickness[0.004], Line[walk], RGBColor["#F7B801"], PointSize[0.014], Point[walk]}, PlotRange -> {{-2.4, 2.4}, {-1.7, 1.7}}, Axes -> True, GridLines -> True]
+  graphics([
+    circle([0, 0], 1, {color: #3a4a5c}),
+    line(walk, {color: #4cc9f0, width: 2}),
+    point(walk, {color: #f7b801, size: 7})], {plot_range: [[-2.4, 2.4], [-1.7, 1.7]], axes: true, grid: true})
 
 Few straight pushes leave the circle. Many small ones make an exact turn.
 
@@ -26,40 +29,52 @@ Few straight pushes leave the circle. Many small ones make an exact turn.
 
 In space there are three small pushes, one for each axis. Mix them and you get a turn around any axis you like.
 
-nx = 0.3 from -1 to 1 step 0.05
+nx = slider(0.3, -1..1, 0.05)
 
-nz = 1 from -1 to 1 step 0.05
+nz = slider(1, -1..1, 0.05)
 
-W = {{0, -nz, 0}, {nz, 0, -nx}, {0, nx, 0}}
+W = [[0, -nz, 0], [nz, 0, -nx], [0, nx, 0]]
 
-orbit(p) = Table[MatrixExp[N[s W]] . p, {s, 0, 6.3, 0.1}]
+axis = [nx, 0, nz]
 
-  Graphics3D[{Opacity[0.18], RGBColor["#4CC9F0"], Sphere[{0, 0, 0}, 1], Opacity[1], RGBColor["#F7B801"], AbsoluteThickness[3], Map[Line[orbit(#)] &, N[{{1, 0, 0}, {0, 0.8, 0.6}, {0, -0.6, 0.8}}]], RGBColor["#EF476F"], Line[{-1.3 {nx, 0, nz}, 1.3 {nx, 0, nz}}]}, Boxed -> False]
+ball = sphere([0, 0, 0], 1, {color: #4cc9f0, opacity: 0.18})
+
+orbit = |p| table(|s| dot(matrix_exp(s*W), p), (0..=6.3).step(0.1))
+
+  graphics_3d([
+    ball,
+    [[1, 0, 0], [0, 0.8, 0.6], [0, -0.6, 0.8]].map(|p| line(orbit(p), {color: #f7b801, width: 3})),
+    line([-1.3*axis, 1.3*axis], {color: #ef476f, width: 3})], {boxed: false})
 
 ## Order matters by just a little
 
 Turn about $x$, then about $y$, and undo both. You are not back: a small turn about $z$ is left over. That leftover, the commutator, is what makes the group curved.
 
-X = {{0, 0, 0}, {0, 0, -1}, {0, 1, 0}}
+X = [[0, 0, 0], [0, 0, -1], [0, 1, 0]]
 
-Y = {{0, 0, 1}, {0, 0, 0}, {-1, 0, 0}}
+Y = [[0, 0, 1], [0, 0, 0], [-1, 0, 0]]
 
-  X . Y - Y . X
+  dot(X, Y) - dot(Y, X)
 
-small = 0.5 from 0.05 to 1.2 step 0.01
+small = slider(0.5, 0.05..1.2, 0.01)
 
-leg(m, p) = Table[MatrixExp[N[s m]] . p, {s, 0, small, small/12}]
+leg = |m, p| table(|k| dot(matrix_exp(k*small/12*m), p), 0..=12)
 
-one = leg(X, N[{0.8, 0, 0.6}]);
+one = leg(X, [0.8, 0, 0.6])
 
-two = leg(Y, Last[one]);
+two = leg(Y, last(one))
 
-three = leg(-X, Last[two]);
+three = leg(-X, last(two))
 
-four = leg(-Y, Last[three]);
+four = leg(-Y, last(three))
 
-  Graphics3D[{Opacity[0.18], RGBColor["#4CC9F0"], Sphere[{0, 0, 0}, 1], Opacity[1], AbsoluteThickness[4], RGBColor["#4CC9F0"], Line[one], Line[two], Line[three], Line[four], RGBColor["#EF476F"], Line[{Last[four], First[one]}], RGBColor["#F7B801"], Sphere[First[one], 0.03], RGBColor["#EF476F"], Sphere[Last[four], 0.03]}, Boxed -> False, ViewPoint -> {2.4, -1.2, 1.4}]
+  graphics_3d([
+    ball,
+    [one, two, three, four].map(|path| line(path, {color: #4cc9f0, width: 4})),
+    line([last(four), first(one)], {color: #ef476f, width: 4}),
+    sphere(first(one), 0.03, {color: #f7b801}),
+    sphere(last(four), 0.03, {color: #ef476f})], {boxed: false, view_point: [2.4, -1.2, 1.4]})
 
 Four turns make almost a square on the ball. The red gap shrinks with the area of that square, not with its side.
 
-> {{0, 0, 0}, {0, 0, -1}, {0, 1, 0}} . {{0, 0, 1}, {0, 0, 0}, {-1, 0, 0}} - {{0, 0, 1}, {0, 0, 0}, {-1, 0, 0}} . {{0, 0, 0}, {0, 0, -1}, {0, 1, 0}} == {{0, -1, 0}, {1, 0, 0}, {0, 0, 0}} -- the small push about z
+> dot([[0, 0, 0], [0, 0, -1], [0, 1, 0]], [[0, 0, 1], [0, 0, 0], [-1, 0, 0]]) - dot([[0, 0, 1], [0, 0, 0], [-1, 0, 0]], [[0, 0, 0], [0, 0, -1], [0, 1, 0]]) == [[0, -1, 0], [1, 0, 0], [0, 0, 0]] -- the small push about z

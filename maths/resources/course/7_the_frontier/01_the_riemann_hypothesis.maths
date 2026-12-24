@@ -6,34 +6,42 @@ You have all the parts now: numbers that turn, sums with walls, waves for produc
 
 The strip between 0 and 1, seen from above. Each dark whirl with all colours around it is a zero. The first five stand on the line in the middle.
 
-  Show[ComplexPlot[Zeta[s], {s, -1 + 0 I, 2 + 34 I}, PlotPoints -> {150, 700}, AspectRatio -> 1.2], Graphics[{White, AbsoluteThickness[1.5], Line[{{0.5, 0}, {0.5, 34}}]}]]
+  show(complex_plot(|s| zeta(s), (-1 + 0*i)..(2 + 34*i), {points: [150, 700], aspect: 1.2}), graphics([line([[0.5, 0], [0.5, 34]], {color: white, width: 1.5})]))
 
-heights = N[Table[Im[ZetaZero[k]], {k, 1, 5}]]
+height = |k| n(im(zeta_zero(k)))
+
+heights = table(height, 1..=5)
 
 ## From the side
 
 The same strip as a landscape between 10 and 35. Five pits reach the floor, all on the line.
 
-  Show[ComplexPlot3D[Zeta[s], {s, 0 + 10 I, 1 + 35 I}, PlotPoints -> {70, 240}, Mesh -> {{1/2}, {}}, BoxRatios -> {1, 2.2, 0.7}, ViewPoint -> {2.2, -1.2, 1.5}],
-    Graphics3D[{RGBColor["#F7B801"], AbsoluteThickness[4], Map[Line[{{0.5, #, 0}, {0.5, #, 1.5}}] &, heights], Map[Sphere[{0.5, #, 1.5}, 0.5] &, heights]}]]
+  show(
+    complex_plot_3d(|s| zeta(s), (0 + 10*i)..(1 + 35*i), {points: [70, 240], mesh: [[1/2], []], box_ratios: [1, 2.2, 0.7], view_point: [2.2, -1.2, 1.5]}),
+    graphics_3d([
+      heights.map(|t| line([[0.5, t, 0], [0.5, t, 1.5]], {color: #f7b801, width: 4})),
+      heights.map(|t| sphere([0.5, t, 1.5], 0.5, {color: #f7b801}))]))
 
 ## What a zero elsewhere would do
 
 Each zero $\sigma + i g$ adds a wave to the staircase of primes that grows like $x^\sigma$. On the line that is the root of $x$, as small as it can be. Move one off the line.
 
-sigma = 0.5 from 0.5 to 0.9 step 0.01
+sigma = slider(0.5, 0.5..0.9, 0.01)
 
-  Plot[{ChebyshevPsi[x] - x, ExplicitPsi[x, 40, sigma, 18.0] - x}, {x, 2, 80}, GridLines -> True, AspectRatio -> 0.42]
+  plot(|x| [chebyshev_psi(x) - x, explicit_psi(x, 40, sigma, 18.0) - x], 2..80, {grid: true, aspect: 0.42})
 
 That is what is at stake: whether the primes are as evenly spread as they possibly can be.
 
 ## How they keep apart
 
-gammas = N[Table[Im[ZetaZero[k]], {k, 1, 61}]];
+all = table(height, 1..=61)
 
-gaps = Table[(gammas[[k + 1]] - gammas[[k]]) Log[gammas[[k]]/(2 Pi)]/(2 Pi), {k, 1, 60}];
+gaps = table(|k| n((all[k + 1] - all[k])*ln(all[k]/(2*pi))/(2*pi)), 0..=59)
 
-  Show[Histogram[gaps, 10, "PDF"], Plot[{Exp[-s], (32/Pi^2) s^2 Exp[-4 s^2/Pi]}, {s, 0, 3}], PlotRange -> {{0, 3}, {0, 1.5}}, GridLines -> True, AspectRatio -> 0.45]
+  show(
+    histogram(gaps, 10, "pdf"),
+    plot(|s| [exp(-s), 32/pi**2*s**2*exp(-4*s**2/pi)], 0..3),
+    {plot_range: [[0, 3], [0, 1.5]], grid: true, aspect: 0.45})
 
 Hugh Montgomery showed his formula for the zeros to Freeman Dyson over tea in 1972. Dyson knew it: it was the one for the energies of nuclei. If the zeros are the energies of something, they are real numbers, and the hypothesis is true. Nobody knows of what.
 
@@ -41,6 +49,6 @@ Hugh Montgomery showed his formula for the zeros to Freeman Dyson over tea in 19
 
 More than ten trillion zeros have been checked. More than two fifths of all of them are proved to lie on the line. No zero lies on the edges of the strip, which proves that the primes thin out like $1/\log x$. The rest is open.
 
-> 3 + 4 Cos[t] + Cos[2 t] == 2 (1 + Cos[t])^2 -- never below 0: this line keeps zeros off the edge
+> 3 + 4*cos(t) + cos(2*t) == 2*(1 + cos(t))**2 -- never below 0: this line keeps zeros off the edge
 
-  Plot[{3 + 4 Cos[t] + Cos[2 t], 4 Cos[t], Cos[2 t]}, {t, 0, 12.5}, GridLines -> True, AspectRatio -> 0.36]
+  plot(|t| [3 + 4*cos(t) + cos(2*t), 4*cos(t), cos(2*t)], 0..12.5, {grid: true, aspect: 0.36})

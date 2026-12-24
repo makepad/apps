@@ -6,48 +6,48 @@ A differential equation says how fast something changes, given how it is now. Fr
 
 The rate of cooling is proportional to what is still too warm. Each small line has the slope the equation asks for there, and the solution never crosses one.
 
-rate = 0.6 from 0.1 to 2 step 0.05
+rate = slider(0.6, 0.1..2, 0.05)
 
-begin = 3 from -3 to 3 step 0.1
+begin = slider(3, -3..3, 0.1)
 
-  Show[VectorPlot[{1, -rate y}, {x, 0, 6}, {y, -3, 3}, PlotPoints -> {19, 13}, AspectRatio -> 0.45], Plot[begin Exp[-rate x], {x, 0, 6}]]
+  show(vector_plot(|x, y| [1, -rate*y], 0..6, -3..3, {points: [19, 13], aspect: 0.45}), plot(|x| begin*exp(-rate*x), 0..6))
 
-> D[c Exp[-r t], t] == -r (c Exp[-r t])
+> diff(c*exp(-r*t), t) == -r*(c*exp(-r*t))
 
 ## A spring
 
 What pulls you back is as strong as you are far off. Position and speed chase each other round. With friction the circle becomes a spiral.
 
-friction = 0.2 from 0 to 1.5 step 0.01
+friction = slider(0.2, 0..1.5, 0.01)
 
-swing = NDSolve[{x'[t] == v[t], v'[t] == -x[t] - friction v[t], x[0] == 2, v[0] == 0}, {x, v}, {t, 0, 25}][[1]];
+swing = ndsolve(|t, x, v| [v, -x - friction*v], [2, 0], 0..25)
 
-  Plot[Evaluate[{x[t] /. swing, v[t] /. swing}], {t, 0, 25}, PlotRange -> {-2.2, 2.2}, GridLines -> True, AspectRatio -> 0.36]
+  plot(|t| [swing[0](t), swing[1](t)], 0..25, {range: -2.2..2.2, grid: true, aspect: 0.36})
 
-  ParametricPlot[Evaluate[{x[t], v[t]} /. swing], {t, 0, 25}, PlotRange -> {{-2.4, 2.4}, {-2, 2}}, GridLines -> True, AspectRatio -> 0.7]
+  parametric_plot(|t| [swing[0](t), swing[1](t)], 0..25, {plot_range: [[-2.4, 2.4], [-2, 2]], grid: true, aspect: 0.7})
 
 ## Foxes and rabbits
 
 Rabbits breed, foxes eat them, foxes starve without them. Nobody is in charge and still there is a rhythm.
 
-hunger = 0.6 from 0.2 to 1.5 step 0.01
+hunger = slider(0.6, 0.2..1.5, 0.01)
 
-life = NDSolve[{r'[t] == r[t] (1 - w[t]), w'[t] == hunger w[t] (r[t] - 1), r[0] == 2, w[0] == 1}, {r, w}, {t, 0, 30}][[1]];
+life = ndsolve(|t, rabbits, foxes| [rabbits*(1 - foxes), hunger*foxes*(rabbits - 1)], [2, 1], 0..30)
 
-  Plot[Evaluate[{r[t] /. life, w[t] /. life}], {t, 0, 30}, GridLines -> True, AspectRatio -> 0.36]
+  plot(|t| [life[0](t), life[1](t)], 0..30, {legends: ["rabbits", "foxes"], grid: true, aspect: 0.36})
 
 ## Where prediction ends
 
 Three equations are enough for chaos. Two starts that differ by a thousandth stay together for a while.
 
-push = 28 from 10 to 40 step 0.5
+push = slider(28, 10..40, 0.5)
 
-weather(nudge) = NDSolve[{x'[t] == 10 (y[t] - x[t]), y'[t] == x[t] (push - z[t]) - y[t], z'[t] == x[t] y[t] - 8/3 z[t], x[0] == 1 + nudge, y[0] == 1, z[0] == 20}, {x, y, z}, {t, 0, 25}][[1]]
+weather = |nudge| ndsolve(|t, x, y, z| [10*(y - x), x*(push - z) - y, x*y - 8/3*z], [1 + nudge, 1, 20], 0..25)
 
-one = weather(0);
+one = weather(0)
 
-two = weather(0.001);
+two = weather(0.001)
 
-  Plot[Evaluate[{x[t] /. one, x[t] /. two}], {t, 0, 25}, GridLines -> True, AspectRatio -> 0.36]
+  plot(|t| [one[0](t), two[0](t)], 0..25, {grid: true, aspect: 0.36})
 
 The rule is exact, and the future is still out of reach. Both are true at once.

@@ -6,60 +6,71 @@ Some warps flatten. What is lost, what is left, and what does that say about equ
 
 This matrix has two columns that point the same way while $t$ is 0. The blue points were a grid.
 
-t = 0 from 0 to 1 step 0.01
+t = slider(0, 0..1, 0.01)
 
-M = {{2, 1}, {1, 0.5 + t}}
+M = [[2, 1], [1, 0.5 + t]]
 
-points = Flatten[Table[{x, y}, {x, -2, 2, 0.5}, {y, -2, 2, 0.5}], 1]
+dots = flatten(table(|x, y| [x, y], (-2..=2).step(0.5), (-2..=2).step(0.5)), 1)
 
-  Graphics[{RGBColor["#4CC9F0"], PointSize[0.012], Point[Map[M . # &, points]], RGBColor["#EF476F"], Thickness[0.004], Line[{{1.4, -2.8}, {-1.4, 2.8}}]}, PlotRange -> {{-6.5, 6.5}, {-4, 4}}, Axes -> True, GridLines -> True]
+  graphics([
+    point(dots.map(|p| dot(M, p)), {color: #4cc9f0, size: 6}),
+    line([[1.4, -2.8], [-1.4, 2.8]], {color: #ef476f, width: 2})], {plot_range: [[-6.5, 6.5], [-4, 4]], axes: true, grid: true})
 
 How many directions survive is the rank. Slide $t$ off 0 and the plane opens up again.
 
-  MatrixRank[M]
+  matrix_rank(M)
 
 ## What becomes nothing
 
 The red line holds the points that the flat warp sends to 0: its nullspace. Everything on it is lost.
 
-  NullSpace[{{2, 1}, {1, 1/2}}]
+  null_space([[2, 1], [1, 1/2]])
 
-> {{2, 1}, {1, 1/2}} . {x, -2 x} == {0, 0}
+> dot([[2, 1], [1, 1/2]], [x, -2*x]) == [0, 0]
 
 Take any point $z$ and walk along that direction: the image does not notice.
 
-walked = 0.5 from -1.5 to 1.5 step 0.02
+walked = slider(0.5, -1.5..1.5, 0.02)
 
-  Graphics[{RGBColor["#EF476F"], Thickness[0.004], Line[{{0.8 - 1.5, 0.4 + 3}, {0.8 + 1.5, 0.4 - 3}}], RGBColor["#4CC9F0"], PointSize[0.02], Point[{0.8 + walked, 0.4 - 2 walked}], RGBColor["#F7B801"], Point[{{2, 1}, {1, 1/2}} . {0.8 + walked, 0.4 - 2 walked}], RGBColor["#3A4A5C"], Line[{{-5, -2.5}, {5, 2.5}}]}, PlotRange -> {{-4.4, 4.4}, {-2.8, 3.6}}, Axes -> True, GridLines -> True]
+place = |s| [0.8 + s, 0.4 - 2*s]
+
+  graphics([
+    line([place(-1.5), place(1.5)], {color: #ef476f, width: 2}),
+    line([[-5, -2.5], [5, 2.5]], {color: #3a4a5c}),
+    point(place(walked), {color: #4cc9f0, size: 10}),
+    point(dot([[2, 1], [1, 1/2]], place(walked)), {color: #f7b801, size: 10})], {plot_range: [[-4.4, 4.4], [-2.8, 3.6]], axes: true, grid: true})
 
 Blue walks, its gold image stands still.
 
 What is lost and what is left always add up to the number of columns. Here that is 1 + 1 = 2.
 
-W = {{1, 2, 3, 4}, {2, 4, 6, 8}, {1, 0, 1, 0}}
+W = [[1, 2, 3, 4], [2, 4, 6, 8], [1, 0, 1, 0]]
 
-  {MatrixRank[W], Length[NullSpace[W]]}
+  [matrix_rank(W), length(null_space(W))]
 
 ## Equations are lines that meet
 
-$M . \{x, y\} = v$ asks which point lands on $v$. Each row is a line. Two lines that cross give one answer, two that run side by side none.
+$M \cdot \{x, y\} = v$ asks which point lands on $v$. Each row is a line. Two lines that cross give one answer, two that run side by side none.
 
-tilt = 0.4 from -1 to 2 step 0.05
+tilt = slider(0.4, -1..2, 0.05)
 
-  Plot[{3 - 2 x, 1 + tilt x}, {x, -4, 4}, PlotRange -> {-3, 6}, GridLines -> True, AspectRatio -> 0.45]
+  plot(|x| [3 - 2*x, 1 + tilt*x], -4..4, {range: -3..6, grid: true, aspect: 0.45})
 
-  Solve[{2 x + y == 3, y - tilt x == 1}, {x, y}]
+  solve(|x, y| [2*x + y == 3, y - tilt*x == 1])
 
 ## Row by row
 
 A computer subtracts rows from each other until each unknown stands alone. The last column of what remains is the answer.
 
-  RowReduce[{{2, 1, 3}, {1, -1, 0}}]
+  row_reduce([[2, 1, 3], [1, -1, 0]])
 
-> {{2, 1}, {1, -1}} . {1, 1} == {3, 0}
+> dot([[2, 1], [1, -1]], [1, 1]) == [3, 0]
 
 Each subtraction turns one of the lines around the point where they meet. The answer stays, and in the end one line is upright and the other level.
 
-done = 0 from 0 to 1 step 0.01
+done = slider(0, 0..1, 0.01)
 
-  ContourPlot[{2 x + y == 3, (1 - done) (x - y) + done (y - 1) == 0, (1 - done) (2 x + y - 3) + done (x - 1) == 0}, {x, -2, 4}, {y, -1, 3}, GridLines -> True, AspectRatio -> 0.6]
+  contour_plot(|x, y| [
+    2*x + y == 3,
+    (1 - done)*(x - y) + done*(y - 1) == 0,
+    (1 - done)*(2*x + y - 3) + done*(x - 1) == 0], -2..4, -1..3, {grid: true, aspect: 0.6})

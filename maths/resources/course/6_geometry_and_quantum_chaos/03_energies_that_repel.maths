@@ -6,31 +6,31 @@ The energies of a heavy nucleus are too complicated to calculate. Wigner replace
 
 A Hermitian two by two matrix has the energies $m \pm \sqrt{x^2 + y^2 + z^2}$. For a gap of 0 three numbers must be 0 at once, as rare as hitting one point in space.
 
-x0 = 0.4 from 0 to 2 step 0.01
+x0 = slider(0.4, 0..2, 0.01)
 
-  Plot[{Sqrt[t^2 + x0^2], -Sqrt[t^2 + x0^2]}, {t, -3, 3}, GridLines -> True, AspectRatio -> 0.4]
+  plot(|t| [sqrt(t**2 + x0**2), -sqrt(t**2 + x0**2)], -3..3, {grid: true, aspect: 0.4})
 
 The number of points at the distance $s$ from the middle grows like $s^2$. So does the chance of a gap $s$ while it is small.
 
-> D[4/3 Pi s^3, s] == 4 Pi s^2 -- the surface of a ball
+> diff(4/3*pi*s**3, s) == 4*pi*s**2 -- the surface of a ball
 
 ## A random matrix
 
 Throw all its numbers at random and keep it Hermitian. Here is one, by the size of its numbers, with its eigenvalues.
 
-seed = 4 from 1 to 40 step 1
+seed = slider(4, 1..40, 1)
 
-n = 40 from 8 to 60 step 1
+size = slider(40, 8..60, 1)
 
-noise = Table[N[Sin[seed 12.9898 i + 78.233 j] 43758.5453], {i, n}, {j, n}];
+noise = |j, k| 2*modulo(sin(seed*12.9898*j + 78.233*k)*43758.5453, 1) - 1
 
-M = Map[2 (# - Floor[#]) - 1 &, noise, {2}];
+M = table(noise, 1..=size, 1..=size)
 
-H = (M + Transpose[M])/2;
+H = (M + transpose(M))/2
 
-levels = Sort[Eigenvalues[H]];
+levels = sort(eigenvalues(H))
 
-  GraphicsRow[{ArrayPlot[H, ColorFunction -> "Ocean"], Histogram[levels, 12]}]
+  graphics_row([array_plot(H, {color: "ocean"}), histogram(levels, 12)])
 
 Its eigenvalues fill half an ellipse. That holds for almost any kind of noise.
 
@@ -38,14 +38,14 @@ Its eigenvalues fill half an ellipse. That holds for almost any kind of noise.
 
 Between neighbours there is room. Points thrown down one by one would leave many tiny gaps, as the falling curve says; matrices do not.
 
-  Plot[{Exp[-s], Pi s/2 Exp[-Pi s^2/4], (32/Pi^2) s^2 Exp[-4 s^2/Pi]}, {s, 0, 3.5}, PlotRange -> {0, 1.1}, GridLines -> True, AspectRatio -> 0.42]
+  plot(|s| [exp(-s), pi*s/2*exp(-pi*s**2/4), 32/pi**2*s**2*exp(-4*s**2/pi)], 0..3.5, {range: 0..1.1, grid: true, aspect: 0.42})
 
 The middle curve is for real matrices, where a gap needs two zeros at once, the last one for complex ones, where it needs three.
 
-> Integrate[Pi s/2 Exp[-Pi s^2/4], {s, 0, Infinity}] == 1
+> integrate(|s| pi*s/2*exp(-pi*s**2/4), 0..inf) == 1
 
 ## Why chaos
 
 A ball on a round table repeats itself, and its quantum levels fall at random. A ball on a table shaped like a stadium runs wild, and its levels repel. Keep the last curve in mind: the next stage holds it against the zeros of zeta.
 
-  ListPlot[Table[{levels[[k]], k}, {k, 1, n}], GridLines -> True, AspectRatio -> 0.36]
+  list_plot(table(|k| [levels[k], k + 1], 0..=size - 1), {grid: true, aspect: 0.36})

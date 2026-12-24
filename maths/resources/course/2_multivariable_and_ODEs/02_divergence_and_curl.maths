@@ -6,27 +6,31 @@ Water flows across a table. Two numbers at each place say all there is to say ab
 
 Give each place $\{x, y\}$ a velocity $\{u, v\}$. How much $u$ grows to the right plus how much $v$ grows upwards is the water that comes out of that place: the divergence.
 
-out = 0.6 from -1.5 to 1.5 step 0.05
+out = slider(0.6, -1.5..1.5, 0.05)
 
-spin = 1 from -1.5 to 1.5 step 0.05
+spin = slider(1, -1.5..1.5, 0.05)
 
-u(x, y) = out x - spin y
+u = |x, y| out*x - spin*y
 
-v(x, y) = spin x + out y
+v = |x, y| spin*x + out*y
 
-  StreamPlot[{u(x, y), v(x, y)}, {x, -3, 3}, {y, -2, 2}, AspectRatio -> 0.67]
+  stream_plot(|x, y| [u(x, y), v(x, y)], -3..3, -2..2, {aspect: 0.67})
 
-> D[u(x, y), x] + D[v(x, y), y] == 2 out
+> diff(u(x, y), x) + diff(v(x, y), y) == 2*out
 
 ## A small wheel
 
 Put a paddle wheel into the water. It turns with how much $v$ grows to the right less how much $u$ grows upwards: the curl.
 
-> D[v(x, y), x] - D[u(x, y), y] == 2 spin
+> diff(v(x, y), x) - diff(u(x, y), y) == 2*spin
 
-moment = 0.4 from 0 to 3 step 0.01
+moment = slider(0.4, 0..3, 0.01)
 
-  Show[StreamPlot[{u(x, y), v(x, y)}, {x, -3, 3}, {y, -2, 2}, AspectRatio -> 0.67], Graphics[{RGBColor["#F7B801"], Thickness[0.007], Table[Line[{{0, 0}, 0.6 {Cos[spin moment + q], Sin[spin moment + q]}}], {q, 0, 4.8, Pi/2}], Circle[{0, 0}, 0.6]}]]
+paddle = |a| line([[0, 0], 0.6*[cos(a), sin(a)]], {color: #f7b801, width: 3})
+
+  show(
+    stream_plot(|x, y| [u(x, y), v(x, y)], -3..3, -2..2, {aspect: 0.67}),
+    graphics([table(|k| paddle(spin*moment + k*pi/2), 0..=3), circle([0, 0], 0.6, {color: #f7b801, width: 3})]))
 
 The wheel turns half as fast as the curl.
 
@@ -36,22 +40,24 @@ Set $out$ to 0 and it is all whirl, set $spin$ to 0 and it is all spring.
 
 Around a drain water goes round, yet a small wheel in it hardly turns: what the bend gives, the slowing takes away.
 
-  VectorPlot[{-y, x}/(x^2 + y^2 + 0.05), {x, -2, 2}, {y, -1.4, 1.4}, PlotPoints -> {21, 15}, ColorFunction -> "Inferno", AspectRatio -> 0.7]
+  vector_plot(|x, y| [-y, x]/(x**2 + y**2 + 0.05), -2..2, -1.4..1.4, {points: [21, 15], color: "inferno", aspect: 0.7})
 
-> D[x/(x^2 + y^2), x] - D[-y/(x^2 + y^2), y] == 0 -- everywhere but in the middle
+> diff(x/(x**2 + y**2), x) - diff(-y/(x**2 + y**2), y) == 0 -- everywhere but in the middle
 
 ## Inside is boundary
 
 Cut a region into tiny squares and walk around each. Every inner edge is walked twice, once each way, and cancels. Only the walk around the outside is left. Green's theorem says so: all the curl inside is the flow along the edge.
 
-R = 1.5 from 0.2 to 3 step 0.05
+R = slider(1.5, 0.2..3, 0.05)
 
-inside = Integrate[2 r, {r, 0, R}, {t, 0, 2 Pi}]
+inside = integrate(|r, t| 2*r, 0..R, 0..2*pi)
 
-around = Integrate[R (Cos[t]^2 + Sin[t]^2) R, {t, 0, 2 Pi}]
+around = integrate(|t| R*(cos(t)**2 + sin(t)**2)*R, 0..2*pi)
 
-  N[{inside, around}]
+  n([inside, around])
 
-  Graphics[{RGBColor["#4CC9F0"], Opacity[0.2], Disk[{0, 0}, R], Opacity[1], RGBColor["#F7B801"], Thickness[0.004], Table[Arrow[{R {Cos[a], Sin[a]}, R {Cos[a], Sin[a]} + 0.35 R {-Sin[a], Cos[a]}}], {a, 0, 6.1, Pi/8}]}, PlotRange -> {{-4.8, 4.8}, {-3.2, 3.2}}, Axes -> True, GridLines -> True]
+push = |a| arrow(R*[cos(a), sin(a)], R*[cos(a), sin(a)] + 0.35*R*[-sin(a), cos(a)], {color: #f7b801, width: 2})
+
+  graphics([disk([0, 0], R, {color: #4cc9f0, opacity: 0.2}), table(|k| push(k*pi/8), 0..=15)], {plot_range: [[-4.8, 4.8], [-3.2, 3.2]], axes: true, grid: true})
 
 For the flow $\{-y, x\}$ the curl is 2 everywhere, so both are twice the area of the disk.

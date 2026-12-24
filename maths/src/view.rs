@@ -426,6 +426,9 @@ pub struct BookView {
     pin_first: bool,
     #[rust]
     editing: Option<BlockId>,
+    /// The text being typed: its field goes when it scrolls out of the list.
+    #[rust]
+    draft: String,
     #[rust]
     focus_source: bool,
     /// The block last touched, where new ones go.
@@ -641,6 +644,7 @@ impl BookView {
 
     fn edit(&mut self, cx: &mut Cx, block: BlockId) {
         self.editor.finish();
+        self.draft = self.editor.text(block).unwrap_or("").to_string();
         self.editing = Some(block);
         self.here = Some(block);
         self.focus_source = true;
@@ -836,12 +840,15 @@ impl BookView {
             let Some(block) = row.block() else { continue };
             if let Row::Source(_) = row {
                 let input = item.text_input(cx, ids!(card.input));
+                if let Some(text) = input.changed(actions) {
+                    self.draft = text;
+                }
                 if let Some((text, _)) = input.returned(actions) {
                     self.end_edit(cx, Some(text));
                 } else if input.escaped(actions) {
                     self.end_edit(cx, None);
                 } else if input.key_focus_lost(actions) {
-                    let text = input.text();
+                    let text = std::mem::take(&mut self.draft);
                     self.end_edit(cx, Some(text));
                 }
                 return;
@@ -953,11 +960,11 @@ impl BookView {
                     self.fill_step(cx, &item, *k, &b, shown.as_deref());
                     item
                 }
-                (Row::Source(id), Some(_)) => {
-                    let (item, _) = list.item_with_existed(cx, i, id!(Source));
-                    if std::mem::take(&mut self.focus_source) {
+                (Row::Source(_), Some(_)) => {
+                    let (item, kept) = list.item_with_existed(cx, i, id!(Source));
+                    if std::mem::take(&mut self.focus_source) || !kept {
                         let input = item.text_input(cx, ids!(card.input));
-                        input.set_text(cx, self.editor.text(*id).unwrap_or(""));
+                        input.set_text(cx, &self.draft);
                         // The keys go to an area, which a new field has once it is drawn.
                         item.draw_all(cx, &mut Scope::empty());
                         input.set_key_focus(cx);

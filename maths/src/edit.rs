@@ -108,9 +108,14 @@ impl Editor {
     /// Replaces a block's text; nothing removes the block.
     pub fn rewrite(&mut self, block: BlockId, text: &str) -> bool {
         let Some((at, b)) = self.document.block(block) else { return false };
-        let text = text.trim_end();
+        let mut text = text.trim_end().to_string();
+        // Two spaces make a formula; retyping one without them does not turn it into words, only a `\` does.
+        let words = |text: &str| Document::parse(text).blocks().next().is_some_and(|b| matches!(b.1.kind, BlockKind::Prose { .. }));
+        if matches!(b.kind, BlockKind::Equation(_)) && !text.starts_with('\\') && words(&text) {
+            text = text.lines().map(|l| format!("  {l}\n")).collect::<String>().trim_end().to_string();
+        }
         let end = if text.trim().is_empty() { b.text.len() } else { b.text.trim_end().len() };
-        let change = self.document.edit(at..at + end, if text.trim().is_empty() { "" } else { text });
+        let change = self.document.edit(at..at + end, if text.trim().is_empty() { "" } else { text.as_str() });
         self.change(change, true)
     }
 
@@ -174,6 +179,19 @@ mod tests {
 
     fn ids(e: &Editor) -> Vec<BlockId> {
         e.document.blocks().map(|b| b.1.id).collect()
+    }
+
+    #[test]
+    fn a_retyped_formula_stays_one() {
+        let mut e = Editor::new("  1 + 1\n\nWords\n");
+        let id = ids(&e)[0];
+        assert!(e.rewrite(id, "BarChart[{1, 2},\nChartLabels -> {a, b}]"));
+        assert_eq!(e.document.source(), "  BarChart[{1, 2},\n  ChartLabels -> {a, b}]\n\nWords\n");
+        let id = ids(&e)[0];
+        assert!(e.rewrite(id, "b = 3") && e.document.source().starts_with("b = 3\n"));
+        let mut e = Editor::new("  1 + 1\n");
+        let id = ids(&e)[0];
+        assert!(e.rewrite(id, "\\Only words") && e.document.source().starts_with("\\Only words"));
     }
 
     #[test]

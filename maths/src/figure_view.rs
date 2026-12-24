@@ -1,7 +1,7 @@
 //! Draws any picture of the core: flat scenes, scenes in space, grids, maps, scores and sound, each to be explored in
 //! place. A drag pans or turns, a pinch or the wheel zooms, a double click goes back, a locator's drag is told to the host.
 
-use crate::figure::{short, Figure, Panel, Solid, Texels, LABEL, TITLE};
+use crate::figure::{axis_ticks, image_corners, short, Figure, Panel, Solid, Texels, LABEL, TITLE};
 use crate::land::{LAKES, LAND};
 use makepad_explore_kit::pan_fling::{Fling, VelocityTracker};
 use makepad_explore_kit::wheel_zoom::WHEEL_ZOOM_GAIN;
@@ -725,10 +725,6 @@ impl FigureView {
         self.score.set_score(cx, build_pitched_score(&notes, &options));
     }
 
-    fn mark(&mut self, text: impl Into<String>, at: Vec2d, anchor: Point2, color: Vec4f) {
-        self.marks.push(Mark { text: Expr::string(&text.into()), at, anchor, size: 9.0, color });
-    }
-
     /// Draws a label with the point `anchor` of its box at `at`; a string is text, anything else a formula.
     fn draw_mark(&mut self, cx: &mut Cx2d, scope: &mut Scope, m: &Mark) {
         if let Expr::Str(text) = &m.text {
@@ -797,8 +793,8 @@ impl FigureView {
         (self.panes[i].plot, self.panes[i].shown) = (plot, view);
 
         let mut places = Vec::new();
-        g.walk(&mut |node, _| if let Node2::Raster(r) = node {
-            let (a, b) = (map.to_screen([r.min[0], r.max[1]]), map.to_screen([r.max[0], r.min[1]]));
+        g.walk(&mut |node, _| if let Some([min, max]) = image_corners(node) {
+            let (a, b) = (map.to_screen([min[0], max[1]]), map.to_screen([max[0], min[1]]));
             places.push(Rect { pos: a, size: b - a });
         });
         self.draw_images(cx, i, images, &places);
@@ -831,24 +827,24 @@ impl FigureView {
         let Map { plot, view, scale } = map;
         let (right, bottom) = (plot.pos.x + plot.size.x, plot.pos.y + plot.size.y);
         let values: [[f64; 2]; 2] = std::array::from_fn(|k| view[k].map(|x| scale[k].value(x)));
-        let xs = scale[0].ticks(values[0][0], values[0][1], (plot.size.x / 80.0).max(2.0) as usize);
-        let ys = scale[1].ticks(values[1][0], values[1][1], (plot.size.y / 36.0).max(3.0) as usize);
+        let xs = axis_ticks(&f.x, values[0], (plot.size.x / 80.0).max(2.0) as usize);
+        let ys = axis_ticks(&f.y, values[1], (plot.size.y / 36.0).max(3.0) as usize);
         let (dim, line) = (self.ink_dim, self.line);
-        for x in xs {
+        for (x, text) in xs {
             let at = map.to_screen([x, values[1][0]]).x;
             if !image {
                 stroke(&mut self.draw_vector, &[dvec2(at, plot.pos.y), dvec2(at, bottom)], 1.0, if f.grid || f.axes { line } else { vec4(0.0, 0.0, 0.0, 0.0) });
             }
             stroke(&mut self.draw_vector, &[dvec2(at, bottom), dvec2(at, bottom + 4.0)], 1.0, dim);
-            self.mark(short(x), dvec2(at, bottom + 14.0), [0.0, 0.0], dim);
+            self.marks.push(Mark { text, at: dvec2(at, bottom + 14.0), anchor: [0.0, 0.0], size: 9.0, color: dim });
         }
-        for y in ys {
+        for (y, text) in ys {
             let at = map.to_screen([values[0][0], y]).y;
             if !image {
                 stroke(&mut self.draw_vector, &[dvec2(plot.pos.x, at), dvec2(right, at)], 1.0, if f.grid || f.axes { line } else { vec4(0.0, 0.0, 0.0, 0.0) });
             }
             stroke(&mut self.draw_vector, &[dvec2(plot.pos.x - 4.0, at), dvec2(plot.pos.x, at)], 1.0, dim);
-            self.mark(short(y), dvec2(plot.pos.x - 8.0, at), [1.0, 0.0], dim);
+            self.marks.push(Mark { text, at: dvec2(plot.pos.x - 8.0, at), anchor: [1.0, 0.0], size: 9.0, color: dim });
         }
         let axis = vec4(dim.x, dim.y, dim.z, dim.w * 0.8);
         if f.axes {
@@ -926,7 +922,7 @@ impl FigureView {
             };
             for (t, text) in &solid.ticks[axis] {
                 if let Some(p) = at(place(*t)) {
-                    self.marks.push(Mark { text: Expr::string(text), at: away(p, 15.0), anchor: [0.0, 0.0], size: 8.5, color: dim });
+                    self.marks.push(Mark { text: text.clone(), at: away(p, 15.0), anchor: [0.0, 0.0], size: 8.5, color: dim });
                 }
             }
             if let (Some(label), Some(p)) = (&solid.axis_labels[axis], at(place(0.0))) {

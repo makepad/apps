@@ -1,6 +1,6 @@
 //! Pictures made ready to draw, off the UI thread: texels for fields, triangles for scenes in space, columns for sound.
 
-use makepad_maths_core::graphics::{AudioGraphic, AudioView, Cell, Color, ColorMap, Graphic, Graphic2D, Graphic3D, GraphicGrid, Label, Mesh3D, Node2, Node3, Point3, Raster, Size, Style};
+use makepad_maths_core::graphics::{AudioGraphic, AudioView, Axis, Cell, Color, ColorMap, Graphic, Graphic2D, Graphic3D, GraphicGrid, Label, Mesh3D, Node2, Node3, Point2, Point3, Raster, RgbaRaster, Size, Style};
 use makepad_maths_core::Expr;
 use std::sync::Arc;
 
@@ -15,6 +15,14 @@ pub fn short(x: f64) -> String {
     let digits = (4 - x.abs().log10().floor() as i32).max(0) as usize;
     let text = format!("{x:.digits$}");
     if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_string() } else { text }
+}
+
+/// About `count` round places on an axis from `lo` to `hi`, or the places it names itself, each with what to write there.
+pub fn axis_ticks(axis: &Axis, [lo, hi]: [f64; 2], count: usize) -> Vec<(f64, Expr)> {
+    let number = |x: f64| Expr::string(&short(x));
+    let Some(own) = &axis.ticks else { return axis.scale.ticks(lo, hi, count).into_iter().map(|t| (t, number(t))).collect() };
+    let text = |e: &Expr| if let Expr::Real(x) = e { number(*x) } else if let Expr::Int(_) = e { Expr::string(&e.to_string()) } else { e.clone() };
+    own.iter().filter(|(t, _)| (lo..=hi).contains(t)).map(|(t, e)| (*t, text(e))).collect()
 }
 
 /// An image, its rows from the top down.
@@ -142,8 +150,27 @@ impl Panel {
 
 fn rasters(g: &Graphic2D) -> Vec<Arc<Texels>> {
     let mut out = Vec::new();
-    g.walk(&mut |node, _| if let Node2::Raster(r) = node { out.push(Arc::new(texels(r))) });
+    g.walk(&mut |node, _| match node {
+        Node2::Raster(r) => out.push(Arc::new(texels(r))),
+        Node2::RgbaRaster(r) => out.push(Arc::new(pixels(r))),
+        _ => {}
+    });
     out
+}
+
+/// The corners of the image a node is drawn as, in the order of [`rasters`].
+pub fn image_corners(node: &Node2) -> Option<[Point2; 2]> {
+    match node {
+        Node2::Raster(Raster { min, max, .. }) | Node2::RgbaRaster(RgbaRaster { min, max, .. }) => Some([*min, *max]),
+        _ => None,
+    }
+}
+
+fn pixels(r: &RgbaRaster) -> Texels {
+    let width = r.columns.max(1);
+    let row = |cells: &[u8]| cells.chunks_exact(4).map(|c| u32::from_be_bytes([c[3], c[0], c[1], c[2]])).collect::<Vec<_>>();
+    let bgra: Vec<u32> = r.pixels.chunks_exact(4 * width).rev().flat_map(row).collect();
+    Texels { width, height: bgra.len() / width, bgra }
 }
 
 fn texels(r: &Raster) -> Texels {
@@ -244,7 +271,7 @@ pub struct Solid {
     pub indices: Vec<u32>,
     pub half: [f32; 3],
     /// Where to write which number along each axis.
-    pub ticks: [Vec<(f32, String)>; 3],
+    pub ticks: [Vec<(f32, Expr)>; 3],
     pub labels: Vec<([f32; 3], Label<Point3>)>,
     pub axis_labels: [Option<Expr>; 3],
     pub boxed: bool,
@@ -316,8 +343,8 @@ impl Solid {
         if g.frame.show_axes {
             for i in 0..3 {
                 let count = if s.half[i] > 0.35 { 5 } else { 3 };
-                let ticks = g.frame.axes[i].scale.ticks(ranges[i][0], ranges[i][1], count);
-                s.ticks[i] = ticks.into_iter().map(|t| (((t - s.center[i]) * s.scale[i]) as f32, short(t))).collect();
+                let ticks = axis_ticks(&g.frame.axes[i], ranges[i], count);
+                s.ticks[i] = ticks.into_iter().map(|(t, text)| (((t - s.center[i]) * s.scale[i]) as f32, text)).collect();
             }
         }
         let mut round = 0;
@@ -621,6 +648,16 @@ mod tests {
         let Panel::Flat(_, images) = &f.panels[0] else { panic!() };
         // The value 0 is at the bottom left; the image starts at the top.
         assert_eq!((images[0].width, &images[0].bgra[..]), (2, &[0xFF0000FF, 0xFF0000FF, 0xFFFF0000, 0xFF0000FF][..]));
+        let f = figure("Graphics[RgbaRaster[{{4278190335, 16711808}, {65535, 4294967040}}, {{0, 0}, {1, 1}}]]");
+        let Panel::Flat(_, images) = &f.panels[0] else { panic!() };
+        assert_eq!((images[0].width, &images[0].bgra[..]), (2, &[0xFF0000FF, 0x00FFFFFF, 0xFFFF0000, 0x8000FF00][..]));
+    }
+
+    #[test]
+    fn an_axis_shows_its_own_ticks() {
+        let axis = Axis { ticks: Some(vec![(0.0, Expr::int(0)), (2.0, Expr::string("two")), (9.0, Expr::int(9))]), ..Default::default() };
+        assert_eq!(axis_ticks(&axis, [0.0, 4.0], 4), [(0.0, Expr::string("0")), (2.0, Expr::string("two"))]);
+        assert_eq!(axis_ticks(&Axis::default(), [0.0, 1.0], 2).last(), Some(&(1.0, Expr::string("1"))));
     }
 
     #[test]

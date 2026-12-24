@@ -175,7 +175,7 @@ impl App {
         }
         if panel.name == SYSTEM.name {
             widget.widget(cx, ids!(data_log_open)).set_visible(cx, cfg!(target_os = "macos"));
-            widget.widget(cx, ids!(desktop_navigation_hint)).set_visible(cx, matches!(cx.os_type(), OsType::Macos | OsType::Windows | OsType::LinuxWindow(_)));
+            widget.widget(cx, ids!(desktop_navigation_hint)).set_visible(cx, matches!(cx.os_type(), OsType::Macos | OsType::Windows | OsType::LinuxWindow(_) | OsType::Web(_)));
         }
         if self.has_settings_modal {
             // A page first visited after resize needs its responsive layout too.

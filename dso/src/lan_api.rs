@@ -494,11 +494,8 @@ impl Announcer {
             let Ok((n, from)) = self.socket.recv_from(&mut packet) else {
                 return;
             };
-            let to = if from.port() == dns::MDNS_PORT {
-                SocketAddr::from((dns::MDNS_ADDR, dns::MDNS_PORT))
-            } else {
-                from
-            };
+            let SocketAddr::V4(from) = from else { continue };
+            let to = SocketAddr::from(dns::mdns_reply_to(&packet[..n], (from.ip().octets(), from.port())));
             for reply in self.names.replies(&packet[..n]) {
                 let _ = self.socket.send_to(&reply, to);
             }
@@ -920,6 +917,11 @@ mod tests {
         for name in ["rigol.local", "rigol.local.", "RIGOL.local"] {
             let [reply] = &ask(&names, name, dns::QTYPE_A)[..] else { panic!("{name}") };
             assert_eq!(*reply, dns::encode_mdns_a_response(WEB_NAME, ip.octets(), 120).unwrap(), "{name}");
+        }
+        // Said at once, or a browser waits for them before it opens the page.
+        for qtype in [dns::QTYPE_AAAA, dns::QTYPE_HTTPS] {
+            let [reply] = &ask(&names, WEB_NAME, qtype)[..] else { panic!("{qtype}") };
+            assert_eq!((reply[7], reply[11]), (1, 1), "the denial, and the address along with it");
         }
         assert!(ask(&names, "other.local", dns::QTYPE_A).is_empty());
         // The pairing service keeps the instrument's own name.

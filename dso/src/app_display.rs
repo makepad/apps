@@ -1,5 +1,9 @@
 use super::*;
 
+/// The plot alone still shows its Settings button: in a window or on a web page nothing else
+/// tells of the double tap that opens the controls. On the scope it hides after its hint.
+const KEEPS_SETTINGS_BUTTON: bool = cfg!(any(target_os = "macos", target_arch = "wasm32"));
+
 impl App {
     pub(super) fn handle_logic_actions(&mut self, cx: &mut Cx, actions: &Actions) {
         let Some(logic) = inst(cx).capture.as_ref().map(|c| c.logic()) else { return; };
@@ -186,7 +190,7 @@ impl App {
         self.panel.widget(cx, ids!(data_log_open)).set_visible(cx, cfg!(target_os = "macos"));
         self.has_reset_confirm = !self.panel.widget(cx, ids!(reset_confirm)).is_empty();
         self.has_channel_tabs = !self.panel.widget(cx, ids!(tab_ch1)).is_empty();
-        self.panel.widget(cx, ids!(desktop_navigation_hint)).set_visible(cx, matches!(cx.os_type(), OsType::Macos | OsType::Windows | OsType::LinuxWindow(_)));
+        self.panel.widget(cx, ids!(desktop_navigation_hint)).set_visible(cx, matches!(cx.os_type(), OsType::Macos | OsType::Windows | OsType::LinuxWindow(_) | OsType::Web(_)));
         self.preview_tiles = PREVIEWS.iter().map(|id| self.panel.widget(cx, &[*id])).filter(|w| !w.is_empty()).collect();
         self.preview_layer = self.panel.widget(cx, ids!(preview_layer));
         if let Some(mut layer) = self.preview_layer.borrow_mut::<plot::DsoPreviewLayer>() {
@@ -546,7 +550,7 @@ impl App {
             controls_toggle.set_text(cx, if focus { "Settings" } else { "Close" });
             let show_settings = inst(cx).raw.source.is_none();
             let controls_shown = show_settings && (!self.has_settings_modal || focus) &&
-                (!focus || overlays_visible && (cfg!(target_os="macos") || meter || self.controls_hint_until.is_some()));
+                (!focus || overlays_visible && (KEEPS_SETTINGS_BUTTON || meter || self.controls_hint_until.is_some()));
             controls_toggle.set_visible(cx, controls_shown);
             self.panel.widget(cx, ids!(usb_dev_open)).set_visible(cx, controls_shown && focus && !touch_locked);
             if let Some(mut plot) = self.panel.widget(cx, ids!(plot)).borrow_mut::<plot::DsoPlot>() {
@@ -676,7 +680,7 @@ impl App {
                 .show(id!(fixture_meter_open), channel_page && edit_meter)
                 .show(id!(trigger_panel), menu && !confirming);
         }
-        if !cfg!(target_os="macos") && !dirty && hide_hint && focus && !meter {
+        if !KEEPS_SETTINGS_BUTTON && !dirty && hide_hint && focus && !meter {
             self.panel.widget(cx, ids!(controls_toggle)).set_visible(cx, false);
         }
         let selection = trigger.map(|t| (t.sweep, t.source, t.slope));

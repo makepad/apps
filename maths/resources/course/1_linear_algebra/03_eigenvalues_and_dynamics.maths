@@ -6,54 +6,59 @@ Repeat a warp again and again. Some directions never turn, and they decide every
 
 Most arrows are turned by $A$. Move the blue one until it and its gold image lie on one line.
 
-look = 0.3 from 0 to 6.28 step 0.02
+look = slider(0.3, 0..6.28, 0.02)
 
-A = {{1.5, 0.5}, {0.5, 1}}
+A = [[1.5, 0.5], [0.5, 1]]
 
-v = {Cos[look], Sin[look]}
+v = [cos(look), sin(look)]
 
-  Graphics[{RGBColor["#3A4A5C"], Circle[{0, 0}, 1], RGBColor["#F7B801"], Thickness[0.006], Arrow[{{0, 0}, A . v}], RGBColor["#4CC9F0"], Arrow[{{0, 0}, v}]}, PlotRange -> {{-2.4, 2.4}, {-1.8, 1.8}}, Axes -> True, GridLines -> True]
+  graphics([
+    circle([0, 0], 1, {color: #3a4a5c}),
+    arrow([0, 0], dot(A, v), {color: #f7b801, width: 3}),
+    arrow([0, 0], v, {color: #4cc9f0, width: 3})], {plot_range: [[-2.4, 2.4], [-1.8, 1.8]], axes: true, grid: true})
 
 There it only becomes longer or shorter. That direction is an eigenvector and the factor is its eigenvalue.
 
-  Eigenvalues[A]
+  eigenvalues(A)
 
-  Eigenvectors[A]
+  eigenvectors(A)
 
 ## Finding them
 
 $A \cdot v = k v$ says that $A - k$ sends $v$ to 0: it is flat, so its determinant is 0. For two by two that is a quadratic equation in $k$.
 
-  Factor[Det[{{2, 1}, {1, 2}} - k IdentityMatrix[2]]]
+  factor(det([[2, 1], [1, 2]] - k*identity_matrix(2)))
 
-  Plot[(2 - k)^2 - 1, {k, -0.5, 4.5}, PlotRange -> {-1.6, 4}, GridLines -> True, AspectRatio -> 0.4]
+  plot(|k| (2 - k)**2 - 1, -0.5..4.5, {range: -1.6..4, grid: true, aspect: 0.4})
 
 It is 0 at 1 and at 3: only there is the warp minus $k$ flat.
 
-> Det[{{a, b}, {c, d}} - k IdentityMatrix[2]] == k^2 - (a + d) k + (a d - b c) -- the sum of both eigenvalues, and their product
+> det([[a, b], [c, d]] - k*identity_matrix(2)) == k**2 - (a + d)*k + (a*d - b*c) -- the sum of both eigenvalues, and their product
 
 ## Flow
 
-Let a point move with the velocity $B . \{x, y\}$, so the matrix tells it where to go next. The eigenvalues say how it ends.
+Let a point move with the velocity $B \cdot \{x, y\}$, so the matrix tells it where to go next. The eigenvalues say how it ends.
 
-p = -0.3 from -1.5 to 1.5 step 0.05
+pull = slider(-0.3, -1.5..1.5, 0.05)
 
-q = 1.2 from -2 to 2 step 0.05
+spin = slider(1.2, -2..2, 0.05)
 
-B = {{p + 0.5, -q}, {q, p - 0.5}}
+B = [[pull + 0.5, -spin], [spin, pull - 0.5]]
 
-  StreamPlot[B . {x, y}, {x, -3, 3}, {y, -3, 3}, AspectRatio -> 0.7]
+  stream_plot(|x, y| dot(B, [x, y]), -3..3, -3..3, {aspect: 0.7})
 
-  Eigenvalues[N[B]]
+  n(eigenvalues(B))
 
-With an imaginary part the flow turns, for turning is what $i$ does. A negative real part draws it in, a positive one drives it out. Set $q$ to 0 and see it go in along one axis and out along the other.
+With an imaginary part the flow turns, for turning is what $i$ does. A negative real part draws it in, a positive one drives it out. Set $spin$ to 0 and see it go in along one axis and out along the other.
 
 ## Follow one point
 
-$MatrixExp[t B]$ is the warp that the flow does in time $t$. It is the same endless sum as for a number.
+$\exp(t B)$ is the warp that the flow does in time $t$. It is the same endless sum as for a number.
 
-time = 12 from 0.5 to 20 step 0.1
+time = slider(12, 0.5..20, 0.1)
 
-path = Table[MatrixExp[s N[B]] . {2, 1}, {s, 0, time, 0.05}];
+path = table(|s| dot(matrix_exp(s*B), [2, 1]), (0..=time).step(0.05))
 
-  Graphics[{RGBColor["#4CC9F0"], Thickness[0.005], Line[path], RGBColor["#F7B801"], PointSize[0.022], Point[First[path]], Point[Last[path]]}, PlotRange -> {{-3.6, 3.6}, {-2.5, 2.5}}, Axes -> True, GridLines -> True]
+  graphics([
+    line(path, {color: #4cc9f0, width: 2.5}),
+    point([first(path), last(path)], {color: #f7b801, size: 11})], {plot_range: [[-3.6, 3.6], [-2.5, 2.5]], axes: true, grid: true})

@@ -6,11 +6,11 @@ One throw says nothing. Many throws together obey a law, and it is nearly always
 
 Write one die as $1 + x + x^2 + x^3 + x^4 + x^5$ over 6, a power for each number of eyes above 1. Multiply two of these and the powers add up, just as the eyes do. Do it again and again and a bell appears.
 
-dice = 2 from 1 to 10 step 1
+dice = slider(2, 1..10, 1)
 
-chances = CoefficientList[Expand[(Sum[x^k, {k, 0, 5}]/6)^dice], x]
+chances = coefficient_list(expand((sum(|k| x**k, 0..=5)/6)**dice), x)
 
-  BarChart[N[chances], AspectRatio -> 0.4]
+  bar_chart(n(chances), {aspect: 0.4})
 
 One die is flat, two make a tent, and from four on you cannot tell it from a bell.
 
@@ -18,34 +18,36 @@ One die is flat, two make a tent, and from four on you cannot tell it from a bel
 
 It has two numbers: where the middle is and how wide it is. The area under it is always 1.
 
-mu = 0 from -3 to 3 step 0.1
+mu = slider(0, -3..3, 0.1)
 
-sd = 1 from 0.3 to 2.5 step 0.05
+sd = slider(1, 0.3..2.5, 0.05)
 
-bell = NormalDistribution[mu, sd]
+bell = normal_distribution(mu, sd)
 
-  Plot[{PDF[bell, x], CDF[bell, x]}, {x, -6, 6}, PlotRange -> {0, 1.35}, GridLines -> True, AspectRatio -> 0.42]
+  plot(|x| [pdf(bell, x), cdf(bell, x)], -6..6, {range: 0..1.35, grid: true, aspect: 0.42})
 
 The second curve is the area so far: the chance to find something below $x$. Two thirds of everything lies within one width of the middle.
 
-  N[CDF[NormalDistribution[0, 1], 1] - CDF[NormalDistribution[0, 1], -1]]
+  n(cdf(normal_distribution(0, 1), 1) - cdf(normal_distribution(0, 1), -1))
 
 ## How evidence adds up
 
 A test finds 99 of 100 sick people and is wrong for 5 of 100 healthy ones. If it says "sick", are you? That depends on how many are sick to begin with.
 
-sick = 0.01 from 0.001 to 0.5 step 0.001
+sick = slider(0.01, 0.001..0.5, 0.001)
 
-  0.99 sick/(0.99 sick + 0.05 (1 - sick))
+after = |p| 0.99*p/(0.99*p + 0.05*(1 - p))
 
-  Plot[{0.99 p/(0.99 p + 0.05 (1 - p)), p}, {p, 0, 0.5}, PlotRange -> {0, 1}, GridLines -> True, AspectRatio -> 0.4]
+  after(sick)
+
+  plot(|p| [after(p), p], 0..0.5, {range: 0..1, grid: true, aspect: 0.4})
 
 The gap between the curves is what the test has taught you.
 
 ## Waiting
 
-Things that happen at random, without a memory, leave gaps like $Exp[-s]$: short ones are the most common of all. Remember that curve. The zeros of zeta will refuse to follow it.
+Things that happen at random, without a memory, leave gaps like $exp(-s)$: short ones are the most common of all. Remember that curve. The zeros of zeta will refuse to follow it.
 
-  Plot[Exp[-s], {s, 0, 4}, PlotRange -> {0, 1.1}, GridLines -> True, AspectRatio -> 0.36]
+  plot(|s| exp(-s), 0..4, {range: 0..1.1, grid: true, aspect: 0.36})
 
-> Integrate[Exp[-s], {s, 0, Infinity}] == 1
+> integrate(|s| exp(-s), 0..inf) == 1

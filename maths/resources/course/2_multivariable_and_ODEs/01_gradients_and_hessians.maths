@@ -6,11 +6,13 @@ A function of two numbers is a landscape. Two small calculations tell you where 
 
 The slope along $x$ and the slope along $y$, written as one arrow, are the gradient. It points straight up the hill.
 
-f(x, y) = Sin[x] Cos[y] + 0.1 x
+f = |x, y| sin(x)*cos(y) + 0.1*x
 
-  Grad[f(x, y), {x, y}]
+slopes = |x, y| [cos(x)*cos(y) + 0.1, -sin(x)*sin(y)]
 
-  Show[ContourPlot[f(x, y), {x, -4, 4}, {y, -3, 3}, ColorFunction -> "Ocean", AspectRatio -> 0.7], VectorPlot[{Cos[x] Cos[y] + 0.1, -Sin[x] Sin[y]}, {x, -4, 4}, {y, -3, 3}, PlotPoints -> 15]]
+  grad(f(x, y), [x, y])
+
+  show(contour_plot(f, -4..4, -3..3, {color: "ocean", aspect: 0.7}), vector_plot(slopes, -4..4, -3..3, {points: 15}))
 
 Along a contour the height does not change, so the way up is at a right angle to it.
 
@@ -18,13 +20,15 @@ Along a contour the height does not change, so the way up is at a right angle to
 
 Take small steps against the arrow and you end in a valley. Drag the start.
 
-S = {0.4, 1}
+S = [0.4, 1]
 
-pace = 0.4 from 0.05 to 1.8 step 0.05
+pace = slider(0.4, 0.05..1.8, 0.05)
 
-trail = NestList[{#[[1]] - pace (Cos[#[[1]]] Cos[#[[2]]] + 0.1), #[[2]] + pace Sin[#[[1]]] Sin[#[[2]]]} &, N[S], 40];
+trail = nest_list(|p| n(p - pace*slopes(p[0], p[1])), S, 40)
 
-  Show[DensityPlot[f(x, y), {x, -4, 4}, {y, -3, 3}, ColorFunction -> "Ocean", AspectRatio -> 0.7], Graphics[{White, Thickness[0.004], Line[trail], RGBColor["#F7B801"], PointSize[0.014], Point[trail], Locator["S", S]}]]
+  show(
+    density_plot(f, -4..4, -3..3, {color: "ocean", aspect: 0.7}),
+    graphics([line(trail, {color: white, width: 2}), point(trail, {color: #f7b801, size: 7}), locator("S", S)]))
 
 This is how a neural network learns, with millions of directions in place of two. Too long a step and it jumps across the valley.
 
@@ -32,30 +36,35 @@ This is how a neural network learns, with millions of directions in place of two
 
 Where the gradient is 0 the ground is level. The second slopes, a symmetric matrix called the Hessian, tell what it is.
 
-k = -0.6 from -1 to 1 step 0.05
+k = slider(-0.6, -1..1, 0.05)
 
-g(x, y) = x^2 + k y^2
+g = |x, y| x**2 + k*y**2
 
-  Hessian[g(x, y), {x, y}]
+  hessian(g(x, y), [x, y])
 
-  Plot3D[g(x, y), {x, -1.5, 1.5}, {y, -1.5, 1.5}, BoxRatios -> {1, 1, 0.6}, ColorFunction -> "Viridis"]
+  plot_3d(g, -1.5..1.5, -1.5..1.5, {box_ratios: [1, 1, 0.6], color: "viridis"})
 
 Its eigenvalues are the bends along two upright directions. Both positive is a bowl, both negative a dome, one of each a saddle.
 
-  Eigenvalues[{{2, 0}, {0, 2 k}}]
+  eigenvalues([[2, 0], [0, 2*k]])
 
 ## Warps up close
 
 A map of the plane, looked at from close by, is a matrix: its Jacobian. The determinant says how much area grows there. For polar coordinates that is the radius.
 
-  Jacobian[{r Cos[t], r Sin[t]}, {r, t}]
+  jacobian([r*cos(t), r*sin(t)], [r, t])
 
-> Det[{{Cos[t], -r Sin[t]}, {Sin[t], r Cos[t]}}] == r -- why a circle's area has r dr in it
+> det([[cos(t), -r*sin(t)], [sin(t), r*cos(t)]]) == r -- why a circle's area has r dr in it
 
-radius = 1.5 from 0.3 to 2.5 step 0.02
+radius = slider(1.5, 0.3..2.5, 0.02)
 
-corner(r, t) = {r Cos[t], r Sin[t]}
+corner = |r, t| [r*cos(t), r*sin(t)]
 
-  Graphics[{RGBColor["#3A4A5C"], Table[Circle[{0, 0}, q], {q, 0.5, 3, 0.5}], Table[Line[{{0, 0}, corner(3, q)}], {q, 0, 6, Pi/12}], RGBColor["#F7B801"], Opacity[0.8], Polygon[Join[Table[corner(radius, q), {q, 0.4, 0.8, 0.05}], Table[corner(radius + 0.4, q), {q, 0.8, 0.4, -0.05}]]]}, PlotRange -> {{-4.4, 4.4}, {-3, 3}}, Axes -> True]
+cell = join(table(|a| corner(radius, a), (0.4..=0.8).step(0.05)), reverse(table(|a| corner(radius + 0.4, a), (0.4..=0.8).step(0.05))))
+
+  graphics([
+    table(|r| circle([0, 0], r, {color: #3a4a5c}), (0.5..=3).step(0.5)),
+    table(|a| line([[0, 0], corner(3, a)], {color: #3a4a5c}), (0..=6).step(pi/12)),
+    polygon(cell, {color: #f7b801, opacity: 0.8})], {plot_range: [[-4.4, 4.4], [-3, 3]], axes: true})
 
 The gold cell is always as thick and spans the same angle. Farther out it is wider, by the radius.

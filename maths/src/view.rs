@@ -428,11 +428,11 @@ script_mod! {
 
 /// What the rail puts into the book.
 const INSERTS: [(&str, &str, &str); 6] = [
-    ("Formula", "an answer below it", "  Sin[x]^2 + Cos[x]^2"),
-    ("Plot", "a curve", "  Plot[Sin[x] Exp[-x/6], {x, 0, 20}, GridLines -> True, AspectRatio -> 0.45]"),
-    ("3D Surface", "to turn by hand", "  Plot3D[Sin[x] Cos[y], {x, -4, 4}, {y, -4, 4}, BoxRatios -> {1, 1, 0.4}]"),
-    ("Claim", "proved or refuted", "> (a + b)^2 == a^2 + 2 a b + b^2"),
-    ("Units", "converted", "  60 km/h -> m/s"),
+    ("Formula", "an answer below it", "  simplify(sin(x)**2 + cos(x)**2)"),
+    ("Plot", "a curve", "  plot(|x| sin(x)*exp(-x/6), 0..20, {grid: true, aspect: 0.45})"),
+    ("3D Surface", "to turn by hand", "  plot_3d(|x, y| sin(x)*cos(y), -4..4, -4..4, {box_ratios: [1, 1, 0.4]})"),
+    ("Claim", "proved or refuted", "> (a + b)**2 == a**2 + 2*a*b + b**2"),
+    ("Units", "converted", "  (60*u.km/u.h).to(\"m/s\")"),
     ("Note", "words and formulas", "Words, with a formula like $x^2$ in them."),
 ];
 
@@ -443,7 +443,7 @@ enum Row {
     Prose(BlockId),
     Formula(BlockId),
     Step(BlockId, usize),
-    /// A control of a `Manipulate`.
+    /// A control of a `manipulate`.
     Knob(BlockId, usize),
     Source(BlockId),
     End,
@@ -870,7 +870,7 @@ impl BookView {
                 BlockKind::Heading { level: 1, .. } => self.rows.push(Row::Title(b.id)),
                 BlockKind::Heading { .. } => self.rows.push(Row::Heading(b.id)),
                 BlockKind::Prose { .. } => self.rows.push(Row::Prose(b.id)),
-                BlockKind::Definition(_) | BlockKind::Manipulate(_) | BlockKind::Equation(_) => {
+                BlockKind::Definition(_) | BlockKind::Equation(_) => {
                     self.rows.push(Row::Formula(b.id));
                     let knobs = self.shown.get(&b.id).map_or(0, |s| s.knobs.len());
                     self.rows.extend((0..knobs).map(|k| Row::Knob(b.id, k)));

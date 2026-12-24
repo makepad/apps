@@ -6,27 +6,27 @@ Any signal is a sum of waves. Knowing which ones is often worth more than the si
 
 Two waves are added. On the right stands how much of each speed there is: two peaks, and their mirror images left out.
 
-f1 = 3 from 1 to 14 step 1
+slow = slider(3, 1..14, 1)
 
-f2 = 9 from 1 to 28 step 1
+fast = slider(9, 1..28, 1)
 
-mix = 0.6 from 0 to 1.5 step 0.05
+mix = slider(0.6, 0..1.5, 0.05)
 
-signal = Table[N[Sin[2 Pi f1 k/64] + mix Cos[2 Pi f2 k/64]], {k, 0, 63}]
+signal = table(|k| n(sin(2*pi*slow*k/64) + mix*cos(2*pi*fast*k/64)), 0..=63)
 
-  GraphicsRow[{ListLinePlot[signal, GridLines -> True, AspectRatio -> 0.6], BarChart[Take[Abs[Fourier[signal]], 32], AspectRatio -> 0.6]}]
+  graphics_row([list_line_plot(signal, {grid: true, aspect: 0.6}), bar_chart(take(abs(fourier(signal)), 32), {aspect: 0.6})])
 
 ## How it finds them
 
 To ask for one speed, wind the signal around a circle at that speed and take the middle of the picture. If the signal has the same beat it piles up on one side, and the middle moves away from 0.
 
-ask = 2.6 from 0.5 to 6 step 0.02
+ask = slider(2.6, 0.5..6, 0.02)
 
-wind(t) = (1 + Cos[2 Pi 3 t]) Exp[-2 Pi I ask t]
+wind = |t| (1 + cos(2*pi*3*t))*exp(-2*pi*i*ask*t)
 
-  ParametricPlot[{Re[wind(t)], Im[wind(t)]}, {t, 0, 4}, PlotRange -> {{-2.2, 2.2}, {-1.6, 1.6}}, GridLines -> True, AspectRatio -> 0.72]
+  parametric_plot(|t| [re(wind(t)), im(wind(t))], 0..4, {plot_range: [[-2.2, 2.2], [-1.6, 1.6]], grid: true, aspect: 0.72})
 
-  Abs[NIntegrate[wind(t), {t, 0, 4}]]/4
+  abs(n_integrate(wind, 0..4))/4
 
 Move $ask$ to 3 and the number jumps up.
 
@@ -34,21 +34,21 @@ Move $ask$ to 3 and the number jumps up.
 
 A square wave needs every odd wave there is. Near the jump the sum always overshoots by about nine hundredths of its height, with any number of waves.
 
-waves = 5 from 1 to 60 step 1
+waves = slider(5, 1..60, 1)
 
-  Plot[{Sign[Sin[x]], 4/Pi Sum[Sin[(2 k - 1) x]/(2 k - 1), {k, 1, waves}]}, {x, -4, 4}, PlotRange -> {-1.5, 1.5}, GridLines -> True, AspectRatio -> 0.42]
+  plot(|x| [sign(sin(x)), 4/pi*sum(|k| sin((2*k - 1)*x)/(2*k - 1), 1..=waves)], -4..4, {range: -1.5..1.5, grid: true, aspect: 0.42})
 
 ## Sharp here, blurred there
 
 A short click holds all speeds, a pure tone lasts for ever. Make the pulse narrow and its waves spread out.
 
-width = 4 from 1 to 12 step 0.2
+width = slider(4, 1..12, 0.2)
 
-pulse = Table[N[Exp[-(k - 32)^2/(2 width^2)]], {k, 0, 63}]
+pulse = table(|k| n(exp(-(k - 32)**2/(2*width**2))), 0..=63)
 
-waves2 = RotateRight[Abs[Fourier[pulse]], 32]
+spread = rotate_right(abs(fourier(pulse)), 32)
 
-  GraphicsRow[{ListLinePlot[pulse, PlotRange -> {0, 1.1}, GridLines -> True, AspectRatio -> 0.6], ListLinePlot[waves2, GridLines -> True, AspectRatio -> 0.6]}]
+  graphics_row([list_line_plot(pulse, {range: 0..1.1, grid: true, aspect: 0.6}), list_line_plot(spread, {grid: true, aspect: 0.6})])
 
 Heisenberg's uncertainty is this picture, with position on the left and momentum on the right.
 
@@ -56,4 +56,4 @@ Heisenberg's uncertainty is this picture, with position on the left and momentum
 
 A tone that climbs, and its speeds as time goes by.
 
-  Audio[{Table[0.5 Sin[2 Pi (220 t + 500 t^2)], {t, 0, 1, 1/8000}]}, SampleRate -> 8000, View -> "Spectrogram"]
+  audio_generate(|t| 0.5*sin(2*pi*(220*t + 500*t**2)), 0..1, {sample_rate: 8000, view: "spectrogram"})

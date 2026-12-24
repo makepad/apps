@@ -1,38 +1,40 @@
 # Space from Rules
 
-Could the world be a simple program? Stephen Wolfram's idea starts with a list of relations and one rule.
+Could the world be a simple program? One way to ask starts with a list of relations and one rule: hypergraph rewriting.
 
 ## Simple rules, wild results
 
-A row of cells, and a rule that looks at three neighbours. Some rules draw patterns, some draw nothing, and Rule 30 draws noise.
+A row of cells, and a rule that looks at three neighbours: a cellular automaton. Some rules draw patterns, some draw nothing, and Rule 30 draws noise.
 
-rule = 30 from 0 to 255 step 1
+code = slider(30, 0..255, 1)
 
-  ArrayPlot[CellularAutomaton[rule, {{1}, 0}, 70], ColorFunction -> "Ocean"]
+  array_plot(cellular_automaton(code, [[1], 0], 70), {color: "ocean"})
 
-To know what row 1000 looks like there seems to be no way but to do all 1000. Wolfram calls that irreducible.
+To know what row 1000 looks like there seems to be no way but to do all 1000. That is computational irreducibility: nothing gets there faster than the steps themselves.
 
 ## Rewrite relations
 
 Drop the row and keep only who is related to whom. Where $\{x, y\}$ and $\{x, z\}$ share an element, four relations take their place, with a new element $w$.
 
-steps = 6 from 1 to 11 step 1
+grow = rule([[x, y], [x, z]], [[x, z], [x, w], [y, w], [z, w]])
 
-state = HypergraphEvolve[{{x, y}, {x, z}} -> {{x, z}, {x, w}, {y, w}, {z, w}}, {{1, 1}, {1, 1}}, steps, "FinalState"];
+steps = slider(6, 1..11, 1)
 
-  GraphPlot3D[HypergraphEdges[state]]
+state = hypergraph_evolve(grow, [[1, 1], [1, 1]], steps, "final_state")
 
-  Length[state]
+  graph_plot_3d(hypergraph_edges(state))
+
+  length(state)
 
 ## Measure space from within
 
 Count how many elements lie within $r$ steps. On a line that grows like $r$, on a sheet like $r^2$, in space like $r^3$. So the growth tells the dimension.
 
-grown = HypergraphEvolve[{{x, y}, {x, z}} -> {{x, z}, {x, w}, {y, w}, {z, w}}, {{1, 1}, {1, 1}}, 13, "FinalState"];
+grown = hypergraph_evolve(grow, [[1, 1], [1, 1]], 13, "final_state")
 
-dimensions = Table[HypergraphDimension[grown, r], {r, 1, 6}]
+dimensions = table(|r| hypergraph_dimension(grown, r), 1..=6)
 
-  ListLinePlot[dimensions, PlotRange -> {0, 3.2}, GridLines -> True, AspectRatio -> 0.36]
+  list_line_plot(dimensions, {range: 0..3.2, grid: true, aspect: 0.36})
 
 Nobody has told the rule about space. A dimension between 2 and 3 came out of it.
 
@@ -40,6 +42,6 @@ Nobody has told the rule about space. A dimension between 2 and 3 came out of it
 
 If space is such a net, curvature is how much faster or slower balls grow than in flat space, and energy is how busy the rewriting is. Einstein's equations can be found again under some assumptions. Nobody has found the rule that is ours, if there is one, and most physicists doubt it. It is a frontier: go and look for yourself.
 
-other = HypergraphEvolve[{{x, y}} -> {{x, y}, {y, z}}, {{1, 1}}, 6, "FinalState"];
+other = hypergraph_evolve(rule([[x, y]], [[x, y], [y, z]]), [[1, 1]], 6, "final_state")
 
-  GraphPlot[HypergraphEdges[other]]
+  graph_plot(hypergraph_edges(other))

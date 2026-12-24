@@ -6,27 +6,27 @@ A matrix is a machine that moves every point of the plane at once and keeps stra
 
 $A$ has two columns. The first says where the arrow $\{1, 0\}$ goes, the second where $\{0, 1\}$ goes. The rest of the plane follows them.
 
-a = 1.4 from -2 to 2 step 0.05
+a = slider(1.4, -2..2, 0.05)
 
-b = 0.6 from -2 to 2 step 0.05
+b = slider(0.6, -2..2, 0.05)
 
-c = 0.25 from -2 to 2 step 0.05
+c = slider(0.25, -2..2, 0.05)
 
-d = 1.15 from -2 to 2 step 0.05
+d = slider(1.15, -2..2, 0.05)
 
   warp(A)
 
 Blue is the first column, gold the second. A point $\{x, y\}$ goes to $x$ times blue plus $y$ times gold.
 
-A = {{a, b}, {c, d}}
+A = [[a, b], [c, d]]
 
-> {{a1, b1}, {c1, d1}} . {x, y} == x {a1, c1} + y {b1, d1}
+> dot([[a1, b1], [c1, d1]], [x, y]) == x*[a1, c1] + y*[b1, d1]
 
 ## Area
 
-The tinted square had area 1. Now it has the area $Det[A]$, and so has every other shape been scaled by that.
+The tinted square had area 1. Now it has the area $det(A)$, and so has every other shape been scaled by that.
 
-  Det[A]
+  n(det(A))
 
   warp(A)
 
@@ -34,38 +34,49 @@ Slide $d$ down until the number is negative: gold has passed over to the other s
 
 ## One after the other
 
-Two warps in a row are one warp. Do the right one first: $R . S$ shears, then turns.
+Two warps in a row are one warp. Do the right one first: $dot(R, S)$ shears, then turns.
 
-turn = 0.6 from 0 to 6.28 step 0.02
+turn = slider(0.6, 0..6.28, 0.02)
 
-shear = 1 from -2 to 2 step 0.05
+shear = slider(1, -2..2, 0.05)
 
-R = {{Cos[turn], -Sin[turn]}, {Sin[turn], Cos[turn]}}
+R = [[cos(turn), -sin(turn)], [sin(turn), cos(turn)]]
 
-S = {{1, shear}, {0, 1}}
+S = [[1, shear], [0, 1]]
 
-  GraphicsRow[{warp(R . S), warp(S . R)}]
+  graphics_row([warp(dot(R, S)), warp(dot(S, R))])
 
 Left and right differ. Order matters with matrices, as it does with socks and shoes.
 
-> Det[{{a1, b1}, {c1, d1}} . {{p, q}, {r, s}}] == (a1 d1 - b1 c1) (p s - q r) -- areas scale once, then once more
+> det(dot([[a1, b1], [c1, d1]], [[p, q], [r, s]])) == (a1*d1 - b1*c1)*(p*s - q*r) -- areas scale once, then once more
 
 ## Back again
 
-$Inverse[A]$ undoes the warp, if anything can. It divides by the area, so a warp that flattens the plane has no way back.
+$inverse(A)$ undoes the warp, if anything can. It divides by the area, so a warp that flattens the plane has no way back.
 
-  Inverse[{{a1, b1}, {c1, d1}}]
+  inverse([[a1, b1], [c1, d1]])
 
-  A . Inverse[A]
+  n(inverse(A))
 
-  GraphicsRow[{warp(A), warp(Inverse[A]), warp(A . Inverse[A])}]
+  dot(A, inverse(A))
+
+  graphics_row([warp(A), warp(inverse(A)), warp(dot(A, inverse(A)))])
 
 There, back, and one after the other: the grid stands where it stood.
 
 ## How the picture is made
 
-The pictures of this chapter are two lines of the same language: a grid, and what a matrix $m$ makes of it.
+The pictures of this chapter are a few lines of the same language: a grid, and what a matrix $m$ makes of it.
 
-grid = Join[Table[{{x, -3}, {x, 3}}, {x, -3, 3}], Table[{{-3, y}, {3, y}}, {y, -3, 3}]]
+grid = join(table(|x| [[x, -3], [x, 3]], -3..=3), table(|y| [[-3, y], [3, y]], -3..=3))
 
-warp(m) = Graphics[{RGBColor["#35506B"], Thickness[0.002], Map[Line[Map[m . # &, #]] &, grid], RGBColor["#4CC9F0"], Opacity[0.25], Polygon[Map[m . # &, {{0, 0}, {1, 0}, {1, 1}, {0, 1}}]], Opacity[1], Thickness[0.007], Arrow[{{0, 0}, m . {1, 0}}], RGBColor["#F7B801"], Arrow[{{0, 0}, m . {0, 1}}]}, PlotRange -> {{-4.5, 4.5}, {-3, 3}}, Axes -> True]
+square = [[0, 0], [1, 0], [1, 1], [0, 1]]
+
+warp = |m| {
+  let moved = |points| points.map(|p| dot(m, p))
+  graphics([
+    grid.map(|ends| line(moved(ends), {color: #35506b, width: 1})),
+    polygon(moved(square), {color: #4cc9f0, opacity: 0.25}),
+    arrow([0, 0], dot(m, [1, 0]), {color: #4cc9f0, width: 3}),
+    arrow([0, 0], dot(m, [0, 1]), {color: #f7b801, width: 3})], {plot_range: [[-4.5, 4.5], [-3, 3]], axes: true})
+}

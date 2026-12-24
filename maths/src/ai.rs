@@ -15,6 +15,7 @@ use makepad_ai_services::Target;
 use makepad_app_aichat::AiChatPanel;
 use makepad_maths_core::doc::{BlockId, BlockKind, Book, Document, Graph, Outcome};
 use makepad_maths_core::expr::Evidence;
+use makepad_maths_core::syntax::names;
 use makepad_strict_json::{self as json, Value as Json};
 use makepad_widgets::ai_slot::AiSlotRequests;
 use makepad_widgets::*;
@@ -63,20 +64,26 @@ The reader is a sharp engineer with school maths. Build on what they know. Every
 
 Do things instead of describing them. When a value matters, move it with maths_set_slider while they watch, and say what to look for. When words are not enough, write a small step with maths_insert_step: a line or two, a slider, a picture, a checked claim. Fix mistakes with maths_patch. Say plainly when something is an open problem or a heuristic. "proved" on the page is exact, "enclosed" is a rigorous interval, "sampled" is only a test.
 
-THE LANGUAGE of a book (.maths):
+THE LANGUAGE of a book (.maths) is Splash:
 # Chapter title, ## A step
-Prose with $x^2$ (evaluated maths) or $\alpha^{2}$ (TeX) inside.
-a = 2 from 0 to 5 step 0.1            a number with a slider, at the start of a line
-f(x) = Sin[a x]                       a definition; names are known in the whole book and defined ONCE
-  Plot[f(x), {x, -5, 5}]              two spaces in front: a formula whose answer or picture is shown
-> f(x)^2 + Cos[a x]^2 == 1 -- reason  a claim, checked; a line "> = ..." continues a derivation
-Blocks have an empty line between them. A formula never contains an empty line. End a definition with ; to keep a long value quiet.
-Functions follow the Wolfram Language: Plot, ParametricPlot, ContourPlot, DensityPlot, Plot3D, ComplexPlot, ComplexPlot3D, StreamPlot, ListLinePlot, Histogram, BarChart, ArrayPlot, GraphPlot, Graphics[{RGBColor["\#4CC9F0"], Line[...], Point[...], Locator["P", P]}, Axes -> True], Graphics3D, Show, GraphicsRow, Table, Map, Sum, D, Integrate, NIntegrate, Solve, NDSolve, Eigenvalues, MatrixExp, Zeta, ZetaZero, Audio. Matrices multiply with a dot: A . v. Look a function up with maths_read {"find": "name"} when you are not sure of it.
-Do not redefine a name that is there, and do not use E, I, N, D, C, O or K as names of your own."#;
+Prose with $x**2$ (evaluated maths) or $\alpha^{2}$ (TeX) inside.
+a = slider(2, 0..5, 0.1)             a number with a slider, at the start of a line
+f = |x| sin(a*x)                     a definition; names are known in the whole book and defined ONCE
+  plot(f, -5..5, {grid: true})       two spaces in front: a formula whose answer or picture is shown
+> f(x)**2 + cos(a*x)**2 == 1 -- reason   a claim, checked; a line "> = ..." continues a derivation
+Blocks have an empty line between them. A formula never contains an empty line; it goes on over indented lines.
+- Write every product with `*` and powers with `**`. Lists are [a, b] and count from 0: xs[0]. Calls are f(x), functions |x, y| x*y or fn f(x) { ... }, ranges 0..2*pi and 1..=n (with its end). Options are an object at the end: {grid: true, range: -2..2, color: #4cc9f0, aspect: 0.4, points: 200}.
+- Constants: pi, e, i, inf. Exact fractions rat(1, 3), complex numbers 2 + 3*i, units 3*u.km/u.h and (q).to("m/s").
+- Algebra: simplify, expand, factor, diff(f(x), x), integrate(f(x), x), integrate(|x| f(x), 0..1), n_integrate, limit(|x| sin(x)/x, 0), series(|x| exp(x), 0, 5), sum(|k| 1/k**2, 1..=inf), solve(|x| x**2 == 4), find_root(|x| cos(x) - x, 1), ndsolve(|t, y| -y, 1, 0..5).
+- Lists: table(|k| k**2, 1..=10), xs.map(|x| 2*x), select(xs, |x| x > 1), nest, fold, total, range, linspace. Matrices multiply with dot(a, v); eigenvalues, matrix_exp, det, inverse.
+- Pictures: plot(|x| [sin(x), cos(x)], 0..2*pi), parametric_plot, contour_plot, density_plot(|x, y| x*y, -1..1, -1..1), plot_3d, parametric_plot_3d, complex_plot(|z| z**2, 2), complex_plot_3d, vector_plot, stream_plot, list_line_plot, histogram, bar_chart, array_plot, graph_plot, graphics([line([[0, 0], [1, 1]], {color: #4cc9f0}), point([1, 1]), locator("P", P)], {axes: true}), graphics_3d, show(picture, picture), graphics_row([picture, picture]).
+- Also zeta(s), zeta_zero(k), audio_generate(|t| sin(880*pi*t), 0..1).
+Look a function up with maths_read {"find": "name"} when you are not sure of it.
+Do not redefine a name that is there or a function of the library, and do not use e, i or u as names of your own."#;
 
 fn manifest() -> ServiceManifest {
     let tool = |name: &str, description: &str, parameters: &str, risk: Risk| ToolDef::new(name, description, parameters, risk);
-    ServiceManifest::new("maths", "Maths", BRIEF.replace("\\#", "#"))
+    ServiceManifest::new("maths", "Maths", BRIEF)
         .with_tool(tool("maths_read", "The open book: its steps, and of one step or of all the text, the sliders, the names with their values, every result with how sure it is, and errors. With `find`, the functions whose name or description has that word instead.",
             r#"{"type": "object", "properties": {"step": {"type": "integer", "minimum": 1, "description": "this step rather than the open one"}, "all": {"type": "boolean", "description": "the whole book"}, "find": {"type": "string", "description": "look functions up"}}}"#, Risk::Read))
         .with_tool(tool("maths_set_slider", "Move a slider, or give a plain number another value, while the reader watches. One step back undoes it. Answers with what the page shows then.",
@@ -278,7 +285,7 @@ fn seen(book: &BookView, which: Option<usize>, more: Vec<(&'static str, Json)>) 
 fn find(word: &str) -> Json {
     let word = word.to_lowercase();
     let registry = registry();
-    let mut found: Vec<_> = registry.all().into_iter().filter(|b| b.name.to_lowercase().contains(&word) || b.help.to_lowercase().contains(&word)).map(|b| (b.name.to_lowercase() != word, b.name, b.help)).collect();
+    let mut found: Vec<_> = registry.all().into_iter().map(|b| (names::of_head(b.name), b.help)).filter(|b| b.0.contains(&word) || b.1.to_lowercase().contains(&word)).map(|b| (b.0 != word, b.0, b.1)).collect();
     found.sort();
     Json::Arr(found.into_iter().take(40).map(|f| json::s(f.2)).collect())
 }
@@ -688,7 +695,7 @@ mod tests {
     use crate::edit::Editor;
     use crate::steps;
 
-    const PAGE: &str = "# Book\n\nWords.\n\n## One\n\na = 2 from 0 to 5 step 0.5\n\nb = a^2\n\n  b + 1\n\n## Two\n\n> b == a^2\n";
+    const PAGE: &str = "# Book\n\nWords.\n\n## One\n\na = slider(2, 0..5, 0.5)\n\nb = a**2\n\n  b + 1\n\n## Two\n\n> b == a**2\n";
 
     fn write(change: Change, step: usize) -> Result<(String, Vec<String>), String> {
         let document = Document::parse(PAGE);
@@ -699,8 +706,8 @@ mod tests {
     #[test]
     fn a_step_goes_behind_the_open_one_and_is_checked() {
         let insert = |title: &str, source: &str| write(Change::Insert { title: title.into(), source: source.into() }, 0);
-        let (text, notes) = insert("## In between", "## In between\n\nLook.\n\n  Plot[a x, {x, 0, 1}]\n").unwrap();
-        assert!(notes.is_empty() && text == PAGE.replace("## Two", "## In between\n\nLook.\n\n  Plot[a x, {x, 0, 1}]\n\n## Two"), "{text}");
+        let (text, notes) = insert("## In between", "## In between\n\nLook.\n\n  plot(|x| a*x, 0..1)\n").unwrap();
+        assert!(notes.is_empty() && text == PAGE.replace("## Two", "## In between\n\nLook.\n\n  plot(|x| a*x, 0..1)\n\n## Two"), "{text}");
         let titles: Vec<_> = steps::partition(&Document::parse(&text)).into_iter().map(|s| s.title).collect();
         assert_eq!(titles, ["One", "In between", "Two"]);
         // One undo step, and nothing but the step is new.
@@ -708,8 +715,8 @@ mod tests {
         assert!(e.replace(&text) && e.document.source() == text && e.undo() && e.document.source() == PAGE);
         // At the end, too.
         let last = write(Change::Insert { title: "End".into(), source: "  a".into() }, 1).unwrap().0;
-        assert!(last.ends_with("> b == a^2\n\n## End\n\n  a\n\n"));
-        for (source, why) in [("  Plot[a x, {x, 0", "Plot"), ("a = 3", "defined twice"), ("Words\n\n## More\n\n  1", "one heading")] {
+        assert!(last.ends_with("> b == a**2\n\n## End\n\n  a\n\n"));
+        for (source, why) in [("  plot(|x| a*x, 0", "plot"), ("a = 3", "defined twice"), ("Words\n\n## More\n\n  1", "one heading")] {
             let e = insert("Bad", source).unwrap_err();
             assert!(e.contains(why), "{e}");
         }
@@ -720,10 +727,10 @@ mod tests {
     fn a_patch_is_exact_and_breaks_nothing_elsewhere() {
         let patch = |edits: &[(&str, &str)]| write(Change::Patch(edits.iter().map(|e| (e.0.into(), e.1.into())).collect()), 0);
         assert_eq!(patch(&[("b + 1", "b + 2"), ("Words.", "More words.")]).unwrap().0, PAGE.replace("b + 1", "b + 2").replace("Words.", "More words."));
-        assert!(patch(&[("a^2", "a^3")]).unwrap_err().contains("2 times") && patch(&[("c", "d")]).unwrap_err().contains("no such text"));
+        assert!(patch(&[("a**2", "a**3")]).unwrap_err().contains("2 times") && patch(&[("c", "d")]).unwrap_err().contains("no such text"));
         // `b` is used in the other step.
-        let e = patch(&[("b = a^2", "b = a^"), ("Words.", "x")]).unwrap_err();
-        assert!(e.contains("b = a^") && e.contains("> b == a^2"), "{e}");
+        let e = patch(&[("b = a**2", "b = a**"), ("Words.", "x")]).unwrap_err();
+        assert!(e.contains("b = a**") && e.contains("> b == a**2"), "{e}");
         assert!(write(Change::Write("# Other\n\n  1 + 1\n".into()), 0).is_ok());
         // An error that was there before does not stand in the way.
         let old = Document::parse("c = \n\n  1\n");
@@ -744,14 +751,14 @@ mod tests {
         for part in [r#""open_step":"1. One""#, r#""steps":["1. One","2. Two"]"#, r#""name":"a","value":2.0,"min":0.0,"max":5.0,"step":0.5"#, r#""a = 2 (integer)""#, r#"{"block":"b + 1","shows":"5"}"#] {
             assert!(one.contains(part), "{part} in {one}");
         }
-        assert!(!one.contains("> b == a^2"));
+        assert!(!one.contains("> b == a**2"));
         let two = json::obj(desk.read(0, Some(1))).to_json();
         assert!(two.contains(r#""lines":["proved: a = 2"]"#) && json::obj(desk.read(0, None)).to_json().contains("## Two"), "{two}");
 
         let a = blocks.iter().find(|b| b.control().is_some()).unwrap().id;
         assert_eq!(slider(&document, "a", 3.5), Ok((a, 3.5)));
         assert!(slider(&document, "a", 9.0).unwrap_err().contains("0 to 5") && slider(&document, "q", 1.0).unwrap_err().contains("there are: a"));
-        assert!(find("zeta").to_json().contains("ZetaZero[k]"));
+        assert!(find("zeta").to_json().contains("zeta_zero(k)"));
     }
 
     #[test]
@@ -761,9 +768,9 @@ mod tests {
         let names: Vec<_> = manifest().tools.into_iter().map(|t| t.name).collect();
         assert_eq!(names, ["maths_read", "maths_set_slider", "maths_insert_step", "maths_patch", "maths_write", "maths_navigate"]);
         // The lines of the brief that show the language are in it.
-        let sample = BRIEF.lines().filter(|l| ["a = 2", "f(x) = ", "  Plot[f", "> f(x)^2"].iter().any(|s| l.starts_with(s)));
+        let sample = BRIEF.lines().filter(|l| ["a = slider(2", "f = |x|", "  plot(f", "> f(x)**2"].iter().any(|s| l.starts_with(s)));
         let sample: String = sample.map(|l| format!("{}\n\n", l.split("   ").find(|p| !p.trim().is_empty()).unwrap_or(l).split(" -- ").next().unwrap())).collect();
-        let sample = sample.replace("Plot[f", "  Plot[f").replace("    Plot", "  Plot");
+        let sample = sample.replace("plot(f", "  plot(f").replace("    plot", "  plot");
         assert_eq!(check(&Document::parse(""), &sample, &HashMap::new()), Ok(Vec::new()), "{sample}");
     }
 }

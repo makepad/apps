@@ -15,7 +15,7 @@ pub const SHOWCASES: [Showcase; 11] = [
     Showcase { title: "Physical Reality", about: "Units, constants and uncertainty", source: UNITS },
     Showcase { title: "Complex Landscapes", about: "Zeros, poles and the phase between them", source: COMPLEX },
     Showcase { title: "Rules and Networks", about: "Automata, and a net that grows by a rule", source: RULES },
-    Showcase { title: "Drawing with Mathematics", about: "Pictures that rules rewrite", source: DRAWING },
+    Showcase { title: "Drawing with Mathematics", about: "Pictures made by functions", source: DRAWING },
     Showcase { title: "Calculus and Series", about: "Exact answers, and how series reach them", source: CALCULUS },
     Showcase { title: "World, Sound and Score", about: "Great circles, harmonics, a melody", source: WORLD },
 ];
@@ -28,63 +28,74 @@ Zeta adds up powers of the whole numbers: $1 + 1/2^s + 1/3^s$ and so on. Its inp
 
 The surface stands $\log(1 + |\zeta(s)|)$ high, so it touches the floor exactly where zeta is zero. Its colour is the angle of $\zeta(s)$, and each thin ring is twice as high as the one below it. The sheet of glass stands on the middle line, and a gold pin marks each place where the canyon reaches the ground under it.
 
-heights = Table[N[Im[ZetaZero[k]]], {k, 1, 5}];
+heights = table(|k| n(im(zeta_zero(k))), 1..=5)
 
-  Show[
-    ComplexPlot3D[Zeta[s], {s, -0.2 + 0 I, 1.3 + 35 I}, PlotPoints -> {92, 336}, Mesh -> {{1/2}, {}}, BoxRatios -> {1.1, 2.2, 0.7}, ViewPoint -> {2.3, -1.3, 1.45}, AxesLabel -> {"σ", "t", "|ζ|"}],
-    Graphics3D[{
-      {Opacity[0.22], RGBColor["#2CE0B8"], Polygon[{{0.5, 0, 0}, {0.5, 35, 0}, {0.5, 35, 1.75}, {0.5, 0, 1.75}}]},
-      {RGBColor["#7FF5DC"], AbsoluteThickness[4], Line[Table[{0.5, t, 0.02 + Log[1 + Abs[Zeta[0.5 + I t]]]}, {t, 0, 35, 0.1}]]},
-      {RGBColor["#2CE0B8"], AbsoluteThickness[2], Line[{{0.5, 0, 0}, {0.5, 0, 1.75}, {0.5, 35, 1.75}, {0.5, 35, 0}, {0.5, 0, 0}}]},
-      {RGBColor["#FFC83D"], AbsoluteThickness[4], Map[Line[{{0.5, #, 0}, {0.5, #, 1.75}}] &, heights]},
-      {RGBColor["#FFC83D"], Map[Sphere[{0.5, #, 1.75}, 0.62] &, heights], Map[Sphere[{0.5, #, 0.04}, 0.4] &, heights]}}]]
+canyon = |t| ln(1 + abs(zeta(0.5 + i*t)))
+
+  show(
+    complex_plot_3d(|s| zeta(s), (-0.2 + 0*i)..(1.3 + 35*i), {points: [92, 336], mesh: [[1/2], []], box_ratios: [1.1, 2.2, 0.7], view_point: [2.3, -1.3, 1.45], axes_label: ["σ", "t", "|ζ|"]}),
+    graphics_3d([
+      polygon([[0.5, 0, 0], [0.5, 35, 0], [0.5, 35, 1.75], [0.5, 0, 1.75]], {color: #2ce0b8, opacity: 0.22}),
+      line([[0.5, 0, 0], [0.5, 0, 1.75], [0.5, 35, 1.75], [0.5, 35, 0], [0.5, 0, 0]], {color: #2ce0b8, width: 2}),
+      line(table(|t| [0.5, t, 0.02 + canyon(t)], (0..=35).step(0.1)), {color: #7ff5dc, width: 4}),
+      heights.map(|t| line([[0.5, t, 0], [0.5, t, 1.75]], {color: #ffc83d, width: 4})),
+      heights.map(|t| sphere([0.5, t, 1.75], 0.62, {color: #ffc83d})),
+      heights.map(|t| sphere([0.5, t, 0.04], 0.4, {color: #ffc83d}))]))
 
 Turn it by hand and look along the glass. The pins stand at 14.13, 21.02, 25.01, 30.42 and 32.94.
 
 ## The Hardy Z-ribbon
 
-On the middle line zeta can be turned by a known angle until it is a real number. That is $RiemannSiegelZ[t]$, the first curve, and wherever it crosses the axis there is a zero. The second curve is the size of zeta on the line $\sigma$ of the slider.
+On the middle line zeta can be turned by a known angle until it is a real number. That is $riemann_siegel_z(t)$, the first curve, and wherever it crosses the axis there is a zero. The second curve is the size of zeta on the line $\sigma$ of the slider.
 
-sigma = 0.50 from 0.15 to 0.90 step 0.01
+sigma = slider(0.50, 0.15..0.90, 0.01)
 
-  Plot[{RiemannSiegelZ[t], Abs[Zeta[sigma + I t]]}, {t, 0, 38}, PlotRange -> {-3.5, 4.5}, GridLines -> True, AspectRatio -> 0.42]
+  plot(|t| [riemann_siegel_z(t), abs(zeta(sigma + i*t))], 0..38, {range: -3.5..4.5, grid: true, aspect: 0.42})
 
 At 0.50 the second curve comes down to the axis at every zero. Move the slider a hair to either side: it lifts off, everywhere at once. The hypothesis says that it never comes down again, however far up you go.
 
 ## Break the hypothesis
 
-The staircase climbs by $\log(p)$ at every power of a prime $p$. Riemann built it out of waves, one for each zero. With $nz$ zeros the smooth curve already finds the steps at 2, 3, 5, 7, 11.
+The staircase climbs by $\log(p)$ at every power of a prime $p$. Riemann built it out of waves, one for each zero. With $waves$ zeros the smooth curve already finds the steps at 2, 3, 5, 7, 11.
 
-nz = 30 from 1 to 50 step 1
+waves = slider(30, 1..50, 1)
 
-sigmaRogue = 0.50 from 0.50 to 0.85 step 0.01
+rogue = slider(0.50, 0.50..0.85, 0.01)
 
-  Plot[{ChebyshevPsi[x], ExplicitPsi[x, nz], ExplicitPsi[x, nz, sigmaRogue, 18.0]}, {x, 2, 48}, GridLines -> True, AspectRatio -> 0.46]
+  plot(|x| [chebyshev_psi(x), explicit_psi(x, waves), explicit_psi(x, waves, rogue, 18.0)], 2..48, {grid: true, aspect: 0.46})
 
 The third curve has one zero too many, at $\sigma + 18 i$. Take the straight line $x$ away and look farther out to see what it does.
 
-  Plot[{ChebyshevPsi[x] - x, ExplicitPsi[x, nz, sigmaRogue, 18.0] - x}, {x, 2, 400}, PlotRange -> {-26, 26}, PlotStyle -> {RGBColor["#4CC9F0"], RGBColor["#FF6B6B"]}, GridLines -> True, AspectRatio -> 0.36]
+  plot(|x| [chebyshev_psi(x) - x, explicit_psi(x, waves, rogue, 18.0) - x], 2..400, {range: -26..26, colors: [#4cc9f0, #ff6b6b], grid: true, aspect: 0.36})
 
-Slide $sigmaRogue$ away from 0.50 and its wave grows like $x^\sigma$ until it drowns the primes. They keep the order they have because no zero stands out of line, as far as anyone knows.
+Slide $rogue$ away from 0.50 and its wave grows like $x^\sigma$ until it drowns the primes. They keep the order they have because no zero stands out of line, as far as anyone knows.
 
 Now listen. Each of the first ten zeros is a string of its own pitch, and a zero farther up plays softer. The rogue is an eleventh string that swells as it leaves the line.
 
-tones = Table[N[Im[ZetaZero[k]]], {k, 1, 10}];
+tones = table(|k| n(im(zeta_zero(k))), 1..=10)
 
-chord(t) = Exp[-1.1 t] Sum[Sin[40 Pi tones[[k]] t] 14/tones[[k]], {k, 1, 10}]/7 + (Exp[5 (sigmaRogue - 0.5) t] - 1) Exp[-1.1 t] Sin[720 Pi t]/3
+strings = |t| total(tones.map(|f| sin(40*pi*f*t)*14/f))/7
 
-  Audio[{Table[0.6 chord(t), {t, 0, 2.5, 1/8000}]}, SampleRate -> 8000]
+intruder = |t| (exp(5*(rogue - 0.5)*t) - 1)*sin(720*pi*t)/3
 
-  Audio[{Table[0.6 chord(t), {t, 0, 2.5, 1/8000}]}, SampleRate -> 8000, View -> "Spectrogram"]
+chord = |t| 0.6*exp(-1.1*t)*(strings(t) + intruder(t))
+
+  audio_generate(chord, 0..2.5, {sample_rate: 8000})
+
+  audio_generate(chord, 0..2.5, {sample_rate: 8000, view: "spectrogram"})
 
 ## Speiser's theorem (1934)
 
 Let water run uphill on the landscape of $\log|\zeta(s)|$. Every zero is a spring that sends it out on all sides. Where two streams meet and part stands a saddle, and saddles are the zeros of the slope $\zeta'(s)$.
 
-  Show[
-    ComplexPlot[Zeta[s], {s, 0.0 + 10 I, 1.4 + 28 I}, PlotPoints -> {180, 700}, AspectRatio -> 1.15],
-    StreamPlot[{Re[LogZetaDeriv[x + I y]], -Im[LogZetaDeriv[x + I y]]}, {x, 0.0, 1.4}, {y, 10, 28}, StreamPoints -> 34, StreamStyle -> White],
-    Graphics[{RGBColor["#FFC83D"], AbsoluteThickness[1.5], Line[{{0.5, 10}, {0.5, 28}}], AbsolutePointSize[13], Point[Table[{0.5, Im[ZetaZero[k]]}, {k, 1, 3}]]}]]
+uphill = |x, y| [re(log_zeta_deriv(x + i*y)), -im(log_zeta_deriv(x + i*y))]
+
+  show(
+    complex_plot(|s| zeta(s), (0.0 + 10*i)..(1.4 + 28*i), {points: [180, 700], aspect: 1.15}),
+    stream_plot(uphill, 0.0..1.4, 10..28, {stream_points: 34, stream_style: white}),
+    graphics([
+      line([[0.5, 10], [0.5, 28]], {color: #ffc83d, width: 1.5}),
+      point(take(heights, 3).map(|t| [0.5, t]), {color: #ffc83d, size: 13})]))
 
 Andreas Speiser proved in 1934 that Riemann's guess says the same as this: left of the middle line, for $0 < \sigma < 1/2$, there is no saddle at all.
 
@@ -92,11 +103,14 @@ Andreas Speiser proved in 1934 that Riemann's guess says the same as this: left 
 
 How far apart are the zeros? Divide every gap by the average one at its height, so that the mean is 1, and count.
 
-zeros = Table[N[Im[ZetaZero[k]]], {k, 1, 80}];
+zeros = table(|k| n(im(zeta_zero(k))), 1..=80)
 
-gaps = Table[(zeros[[k + 1]] - zeros[[k]]) Log[zeros[[k]]/(2 Pi)]/(2 Pi), {k, 1, 79}];
+gaps = table(|k| n((zeros[k + 1] - zeros[k])*ln(zeros[k]/(2*pi))/(2*pi)), 0..=78)
 
-  Show[Histogram[gaps, 12, "PDF"], Plot[{Exp[-s], (32/Pi^2) s^2 Exp[-4 s^2/Pi]}, {s, 0, 3.0}, PlotStyle -> {RGBColor["#FF6B6B"], RGBColor["#FFC83D"]}], PlotRange -> {{0, 3}, {0, 1.45}}, GridLines -> True, AspectRatio -> 0.46]
+  show(
+    histogram(gaps, 12, "pdf"),
+    plot(|s| [exp(-s), 32/pi**2*s**2*exp(-4*s**2/pi)], 0..3, {colors: [#ff6b6b, #ffc83d]}),
+    {plot_range: [[0, 3], [0, 1.45]], grid: true, aspect: 0.46})
 
 Points thrown at random would follow the falling curve, with many almost on top of each other. The zeros follow the hill: they push each other away. The energies of a heavy atomic nucleus do the same, and so do the eigenvalues of a large random matrix. Why the primes should know about that is an open question.
 
@@ -104,22 +118,23 @@ Points thrown at random would follow the falling curve, with many almost on top 
 
 Cauchy found a way to count zeros without looking for one. Walk around a rectangle and add up $\zeta'(s)/\zeta(s)$ on the way: the sum is $2 \pi i$ for every zero inside. This rectangle goes from 0.1 to 0.9 across and from 1 to $T$ up.
 
-T = 23.0 from 10 to 34 step 0.5
+T = slider(23.0, 10..34, 0.5)
 
-  Show[
-    ComplexPlot[Zeta[s], {s, 0 + 0 I, 1 + 35 I}, PlotPoints -> {120, 480}, AspectRatio -> 0.5],
-    Graphics[{White, AbsoluteThickness[3], Line[{{0.1, 1}, {0.9, 1}, {0.9, T}, {0.1, T}, {0.1, 1}}],
-      RGBColor["#FFC83D"], AbsolutePointSize[11], Point[Map[{0.5, #} &, heights]]}]]
+  show(
+    complex_plot(|s| zeta(s), (0 + 0*i)..(1 + 35*i), {points: [120, 480], aspect: 0.5}),
+    graphics([
+      line([[0.1, 1], [0.9, 1], [0.9, T], [0.1, T], [0.1, 1]], {color: white, width: 3}),
+      point(heights.map(|t| [0.5, t]), {color: #ffc83d, size: 11})]))
 
-right = NIntegrate[I LogZetaDeriv[0.9 + I y], {y, 1, T}]
+up = n_integrate(|y| i*log_zeta_deriv(0.9 + i*y), 1..T)
 
-top = NIntegrate[LogZetaDeriv[x + I T], {x, 0.9, 0.1}]
+back = n_integrate(|x| log_zeta_deriv(x + i*T), 0.9..0.1)
 
-left = NIntegrate[I LogZetaDeriv[0.1 + I y], {y, T, 1}]
+down = n_integrate(|y| i*log_zeta_deriv(0.1 + i*y), T..1)
 
-bot = NIntegrate[LogZetaDeriv[x + I], {x, 0.1, 0.9}]
+across = n_integrate(|x| log_zeta_deriv(x + i), 0.1..0.9)
 
-  N[Re[(right + top + left + bot)/(2 Pi I)]]
+  n(re((up + back + down + across)/(2*pi*i)))
 
 Slide $T$ past 14.13, 21.02, 25.01, 30.42: the count goes up by one each time, a whole number out of four integrals. Computers have checked the first ten trillion zeros, and every one stood on the line.
 "##;
@@ -130,30 +145,31 @@ Two sources send circular waves across a pond. Each picture here is sampled by m
 
 ## Waves on a pond
 
-k = 3.2 from 1 to 10 step 0.05
+k = slider(3.2, 1..10, 0.05)
 
-d = 2.4 from 0 to 5 step 0.05
+d = slider(2.4, 0..5, 0.05)
 
-phase = 0 from 0 to 6.28 step 0.04
+shift = slider(0, 0..6.28, 0.04)
 
-wave(x, y) = Cos[k Sqrt[(x - d)^2 + y^2] - phase] + Cos[k Sqrt[(x + d)^2 + y^2] - phase]
+ripple = |r| cos(k*r - shift)
 
-  DensityPlot[wave(x, y), {x, -8, 8}, {y, -5, 5}, PlotPoints -> {640, 400},
-    ColorFunction -> {RGBColor["#7FE3FF"], RGBColor["#2A8FC0"], RGBColor["#10202F"], RGBColor["#B07A10"], RGBColor["#FFD866"]}]
+wave = |x, y| ripple(sqrt((x - d)**2 + y**2)) + ripple(sqrt((x + d)**2 + y**2))
+
+  density_plot(wave, -8..8, -5..5, {points: [640, 400], color_function: [#7fe3ff, #2a8fc0, #10202f, #b07a10, #ffd866]})
 
 ## A line through the waves
 
 Along the line through both sources the waves cross and make a standing wave. The third curve adds the harmonics of a plucked string.
 
-pluck(x) = Sin[k x - phase] + Sin[2 k x - phase]/2 + Sin[3 k x - phase]/3
+pluck = |x| sin(k*x - shift) + sin(2*k*x - shift)/2 + sin(3*k*x - shift)/3
 
-  Plot[{wave(x, 0), wave(x, 3), pluck(x) - 4}, {x, -8, 8}, GridLines -> True, AspectRatio -> 0.42]
+  plot(|x| [wave(x, 0), wave(x, 3), pluck(x) - 4], -8..8, {grid: true, aspect: 0.42})
 
 ## The same waves as a surface
 
 The same function as a surface, from the same source text.
 
-  Plot3D[wave(x, y), {x, -5, 5}, {y, -5, 5}, ColorFunction -> "Ocean", PlotPoints -> 160, BoxRatios -> {1, 1, 0.22}, Mesh -> 0]
+  plot_3d(wave, -5..5, -5..5, {color: "ocean", points: 160, box_ratios: [1, 1, 0.22], mesh: 0})
 "##;
 
 const MISSING_POINT: &str = r##"# The Missing Point
@@ -162,22 +178,22 @@ A quotient can equal a sum almost everywhere. This page keeps track of the one p
 
 ## A hole in a line
 
-a = 1 from -2 to 2 step 0.05
+a = slider(1, -2..2, 0.05)
 
-f(x) = (x^2 - a^2)/(x - a)
+f = |x| (x**2 - a**2)/(x - a)
 
-  Plot[f(x), {x, -3, 3}, GridLines -> True, AspectRatio -> 0.5]
+  plot(f, -3..3, {grid: true, aspect: 0.5})
 
 Slide $a$ and watch the hollow point glide along the line: there $f$ has no value. Simplifying keeps that in mind.
 
-  Simplify[(x^2 - b^2)/(x - b)]
+  simplify((x**2 - b**2)/(x - b))
 
 ## Step by step
 
 Step by step, each line equals the one above it wherever both have a value.
 
-> (x^2 - a^2)/(x - a)
-> = (x - a)(x + a)/(x - a) -- a difference of two squares
+> (x**2 - a**2)/(x - a)
+> = (x - a)*(x + a)/(x - a) -- a difference of two squares
 > = x + a -- cancel the common factor
 
 As a statement about every $x$ it is false, and here is the point that refutes it.
@@ -188,9 +204,9 @@ As a statement about every $x$ it is false, and here is the point that refutes i
 
 Some functions have a gap that can be filled, some have a wall.
 
-  Plot[{Sin[4 x]/x, 1/(x - a)}, {x, -3, 3}, PlotRange -> {-4, 5}, GridLines -> True, AspectRatio -> 0.5]
+  plot(|x| [sin(4*x)/x, 1/(x - a)], -3..3, {range: -4..5, grid: true, aspect: 0.5})
 
-  Limit[Sin[4 x]/x, x -> 0]
+  limit(|x| sin(4*x)/x, 0)
 "##;
 
 const SURFACES: &str = r##"# Surfaces You Can Hold
@@ -201,57 +217,62 @@ Drag to turn, scroll to come closer.
 
 A tube winds twice around a ring while it passes three times through it.
 
-r = 0.42 from 0.1 to 0.7 step 0.01
+r = slider(0.42, 0.1..0.7, 0.01)
 
-w(u) = 2 + Cos[3 u]
+w = |u| 2 + cos(3*u)
 
-s(u) = Sqrt[4 w(u)^2 + 9]
+s = |u| sqrt(4*w(u)**2 + 9)
 
-knot(u, v) = {
-    (w(u) + r Cos[v] Cos[3 u]) Cos[2 u] + r Sin[v] (3 Sin[2 u] - 2 w(u) Sin[3 u] Cos[2 u])/s(u),
-    (w(u) + r Cos[v] Cos[3 u]) Sin[2 u] - r Sin[v] (3 Cos[2 u] + 2 w(u) Sin[3 u] Sin[2 u])/s(u),
-    Sin[3 u] (1 + r Cos[v]) + 2 r Sin[v] w(u) Cos[3 u]/s(u)}
+knot = |u, v| [
+  (w(u) + r*cos(v)*cos(3*u))*cos(2*u) + r*sin(v)*(3*sin(2*u) - 2*w(u)*sin(3*u)*cos(2*u))/s(u),
+  (w(u) + r*cos(v)*cos(3*u))*sin(2*u) - r*sin(v)*(3*cos(2*u) + 2*w(u)*sin(3*u)*sin(2*u))/s(u),
+  sin(3*u)*(1 + r*cos(v)) + 2*r*sin(v)*w(u)*cos(3*u)/s(u)]
 
-  ParametricPlot3D[knot(u, v), {u, 0, 2 Pi}, {v, 0, 2 Pi}, ColorFunction -> "Twilight", PlotPoints -> {480, 40}, Mesh -> 40]
+  parametric_plot_3d(knot, 0..2*pi, 0..2*pi, {color: "twilight", points: [480, 40], mesh: 40})
 
 ## The gyroid
 
 Fill space with waves and keep the points where they cancel. What is left cuts all of space into two halves of the same shape, and appears in butterfly wings and printed bones: the gyroid.
 
-  ContourPlot3D[Sin[x] Cos[y] + Sin[y] Cos[z] + Sin[z] Cos[x] == 0, {x, -2 Pi, 2 Pi}, {y, -2 Pi, 2 Pi}, {z, -2 Pi, 2 Pi}, PlotPoints -> 56, ColorFunction -> "Twilight", Mesh -> 0]
+gyroid = |x, y, z| sin(x)*cos(y) + sin(y)*cos(z) + sin(z)*cos(x)
+
+  contour_plot_3d(|x, y, z| gyroid(x, y, z) == 0, -2*pi..2*pi, -2*pi..2*pi, -2*pi..2*pi, {points: 56, color: "twilight", mesh: 0})
 
 ## One side, and no pressure
 
 Klein's bottle has one side only: its neck passes through its wall to become the inside.
 
-bottle(u, v) = {
-    -2/15 Cos[u] (3 Cos[v] - 30 Sin[u] + 90 Cos[u]^4 Sin[u] - 60 Cos[u]^6 Sin[u] + 5 Cos[u] Cos[v] Sin[u]),
-    2/15 (3 + 5 Cos[u] Sin[u]) Sin[v],
-    1/15 Sin[u] (3 Cos[v] - 3 Cos[u]^2 Cos[v] - 48 Cos[u]^4 Cos[v] + 48 Cos[u]^6 Cos[v] - 60 Sin[u] + 5 Cos[u] Cos[v] Sin[u] - 5 Cos[u]^3 Cos[v] Sin[u] - 80 Cos[u]^5 Cos[v] Sin[u] + 80 Cos[u]^7 Cos[v] Sin[u])}
+bottle = |u, v| [
+  -2/15*cos(u)*(3*cos(v) - 30*sin(u) + 90*cos(u)**4*sin(u) - 60*cos(u)**6*sin(u) + 5*cos(u)*cos(v)*sin(u)),
+  2/15*(3 + 5*cos(u)*sin(u))*sin(v),
+  1/15*sin(u)*(3*cos(v) - 3*cos(u)**2*cos(v) - 48*cos(u)**4*cos(v) + 48*cos(u)**6*cos(v) - 60*sin(u) + 5*cos(u)*cos(v)*sin(u) - 5*cos(u)**3*cos(v)*sin(u) - 80*cos(u)**5*cos(v)*sin(u) + 80*cos(u)**7*cos(v)*sin(u))]
 
 A soap film in a bent wire has no pressure on either side. Enneper found this one in 1864.
 
-enneper(u, v) = {u - u^3/3 + u v^2, v - v^3/3 + v u^2, u^2 - v^2}
+enneper = |u, v| [u - u**3/3 + u*v**2, v - v**3/3 + v*u**2, u**2 - v**2]
 
-  GraphicsRow[{
-    ParametricPlot3D[bottle(u, v), {u, 0, Pi}, {v, 0, 2 Pi}, ColorFunction -> "Ocean", PlotPoints -> {160, 64}, Mesh -> 16, ViewPoint -> {1.1, -3, 0.5}],
-    ParametricPlot3D[enneper(u, v), {u, -2, 2}, {v, -2, 2}, ColorFunction -> "Viridis", PlotPoints -> 90, Mesh -> 18]}]
+  graphics_row([
+    parametric_plot_3d(bottle, 0..pi, 0..2*pi, {color: "ocean", points: [160, 64], mesh: 16, view_point: [1.1, -3, 0.5]}),
+    parametric_plot_3d(enneper, -2..2, -2..2, {color: "viridis", points: 90, mesh: 18})])
 
 ## A diamond
 
 In a diamond every atom holds four others, at equal angles.
 
-inside(p) = Min[p] >= 0 && Max[p] <= 6
+corners = flatten(table(|x, y, z| [2*x, 2*y, 2*z], 0..=3, 0..=3, 0..=3), 2)
 
-sites = Select[2 Flatten[Table[{i, j, k}, {i, 0, 3}, {j, 0, 3}, {k, 0, 3}], 2], Mod[Total[#], 4] == 0 &]
+sites = select(corners, |p| total(p) % 4 == 0)
 
-arms = {{1, 1, 1}, {1, -1, -1}, {-1, 1, -1}, {-1, -1, 1}}
+arms = [[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]]
 
-bonds = Select[Flatten[Table[{p, p + q}, {p, sites}, {q, arms}], 1], inside(#[[2]]) &]
+inside = |p| min(p) >= 0 && max(p) <= 6
 
-  Graphics3D[{RGBColor["#4CC9F0"], Map[Sphere[#, 0.42] &, sites],
-    RGBColor["#F7B801"], Map[Sphere[#, 0.34] &, Union[Map[Last, bonds]]],
-    RGBColor["#9FB3C8"], Map[Cylinder[#, 0.1] &, bonds]}, Boxed -> False]
+bonds = select(flatten(table(|p, arm| [p, p + arm], sites, arms), 1), |bond| inside(bond[1]))
+
+  graphics_3d([
+    sites.map(|p| sphere(p, 0.42, {color: #4cc9f0})),
+    union(bonds.map(last)).map(|p| sphere(p, 0.34, {color: #f7b801})),
+    bonds.map(|bond| cylinder(bond, 0.1, {color: #9fb3c8}))], {boxed: false})
 "##;
 
 const CHAOS: &str = r##"# Chaotic Dynamics
@@ -260,63 +281,65 @@ Lorenz reduced the weather to three numbers and found that it never repeats. Sli
 
 ## Two wings
 
-rho = 28 from 10 to 45 step 0.1
+rho = slider(28, 10..45, 0.1)
 
-flow = NDSolve[{x'[t] == 10 (y[t] - x[t]), y'[t] == x[t] (rho - z[t]) - y[t], z'[t] == x[t] y[t] - 8/3 z[t], x[0] == 1, y[0] == 1, z[0] == 20}, {x, y, z}, {t, 0, 40}][[1]];
+lorenz = |t, x, y, z| [10*(y - x), x*(rho - z) - y, x*y - 8/3*z]
 
-path = Table[Evaluate[{x[t], y[t], z[t]} /. flow], {t, 0, 40, 0.0125}];
+flow = ndsolve(lorenz, [1, 1, 20], 0..40)
 
-  Graphics3D[Table[{ColorData["Inferno", 0.25 + 0.75 i/3200], Tube[Take[path, {i + 1, Min[i + 17, 3201]}], 0.16]}, {i, 0, 3184, 16}],
-    Boxed -> True, Axes -> True, ViewPoint -> {1.7, -2.2, 0.7}]
+path = table(|t| [flow[0](t), flow[1](t), flow[2](t)], (0..=40).step(0.0125))
+
+  graphics_3d(table(|k| tube(take(path, [k + 1, min(k + 17, 3201)]), 0.16, {color: color_data("inferno", 0.25 + 0.75*k/3200)}), (0..=3184).step(16)),
+    {boxed: true, axes: true, view_point: [1.7, -2.2, 0.7]})
 
 ## Two paths
 
 Start a second path a hundred thousandth away. For a while nobody can tell them apart; then they have nothing in common.
 
-other = NDSolve[{x'[t] == 10 (y[t] - x[t]), y'[t] == x[t] (rho - z[t]) - y[t], z'[t] == x[t] y[t] - 8/3 z[t], x[0] == 1.00001, y[0] == 1, z[0] == 20}, {x, y, z}, {t, 0, 40}][[1]];
+other = ndsolve(lorenz, [1.00001, 1, 20], 0..40)
 
-  Plot[Evaluate[{x[t] /. flow, x[t] /. other}], {t, 0, 40}, GridLines -> True, AspectRatio -> 0.36, AxesLabel -> {t, x}]
+  plot(|t| [flow[0](t), other[0](t)], 0..40, {grid: true, aspect: 0.36, axes_label: ["t", "x"]})
 "##;
 
 const UNITS: &str = r##"# Physical Reality
 
 Quantities carry their units through every step, and exact constants stay exact. Pack the Earth into a black hole and its radius is
 
-  2 G M_earth/c^2 -> mm
+  (2*u.G*u.M_earth/u.c**2).to("mm")
 
 A tenth of a volt here, five ohms there: the uncertainty comes along.
 
-  (10 ± 0.1) V/(220 ± 5) ohm -> mA
+  (plus_minus(10, 0.1)*u.V/(plus_minus(220, 5)*u.ohm)).to("mA")
 
 Scales with a zero of their own, and logarithmic ones:
 
-  100 °C -> °F
+  qty(100, "°C").to("°F")
 
-  20 dBm -> mW
+  qty(20, "dBm").to("mW")
 
 One gram of anything holds
 
-  1 g c^2 -> TJ
+  (1*u.g*u.c**2).to("TJ")
 
 ## To the nearest star
 
-b = 0.95 from 0.1 to 0.999 step 0.001
+b = slider(0.95, 0.1..0.999, 0.001)
 
-gamma = 1/Sqrt[1 - b^2]
+stretch = |v| 1/sqrt(1 - v**2)
 
-distance = 4.2465 ly
+distance = 4.2465*u.ly
 
 On Earth's clock, and on the traveller's:
 
-  distance/(b c) -> yr
+  (distance/(b*u.c)).to("yr")
 
-  distance/(b c gamma) -> yr
+  (distance/(b*u.c*stretch(b))).to("yr")
 
-  Plot[{1/Sqrt[1 - v^2], 1}, {v, 0, 0.995}, GridLines -> True, AspectRatio -> 0.42, AxesLabel -> {"v / c", "gamma"}, PlotStyle -> {RGBColor["#F7B801"], RGBColor["#4CC9F0"]}]
+  plot(|v| [stretch(v), 1], 0..0.995, {grid: true, aspect: 0.42, axes_label: ["v / c", "stretch"], colors: [#f7b801, #4cc9f0]})
 
 A quantity of the wrong kind is an error with a reason, not a number.
 
-  3 m + 5 s
+  3*u.m + 5*u.s
 "##;
 
 const COMPLEX: &str = r##"# Complex Landscapes
@@ -325,121 +348,140 @@ Height is the size of a function, colour its angle. Around a zero the colours tu
 
 ## Three zeros and a pole
 
-pole = {0, -0.5}
+pole = [0, -0.5]
 
-f(z) = (z^3 - 1)/(z - pole[[1]] - pole[[2]] I)
+f = |z| (z**3 - 1)/(z - pole[0] - pole[1]*i)
 
-  ComplexPlot3D[f(z), {z, -2 - 2 I, 2 + 2 I}, PlotPoints -> 260, Mesh -> 0, ViewPoint -> {1.4, -2.0, 1.7}]
+  complex_plot_3d(f, (-2 - 2*i)..(2 + 2*i), {points: 260, mesh: 0, view_point: [1.4, -2.0, 1.7]})
 
-  Show[ComplexPlot[f(z), {z, -2 - 2 I, 2 + 2 I}], Graphics[Locator["pole", pole]]]
+  show(complex_plot(f, (-2 - 2*i)..(2 + 2*i)), graphics([locator("pole", pole)]))
 
 ## What flows between
 
 A field of arrows: a source, a sink, and what flows between them.
 
-q = 1 from -1 to 2 step 0.05
+pull = slider(1, -1..2, 0.05)
 
-field(x, y) = {(x + 1)/((x + 1)^2 + y^2 + 0.05) - q (x - 1)/((x - 1)^2 + y^2 + 0.05), y/((x + 1)^2 + y^2 + 0.05) - q y/((x - 1)^2 + y^2 + 0.05)}
+spring = |x, y| [x, y]/(x**2 + y**2 + 0.05)
 
-  GraphicsGrid[{{VectorPlot[field(x, y), {x, -2, 2}, {y, -2, 2}, PlotPoints -> 21, ColorFunction -> "Viridis", PlotLabel -> "source and sink"], ComplexPlot[Sin[z], {z, -4 - 4 I, 4 + 4 I}, PlotLabel -> Sin[z]]},
-    {ComplexPlot[z^5 - 1, {z, -1.6 - 1.6 I, 1.6 + 1.6 I}, PlotLabel -> z^5 - 1], ComplexPlot[Exp[1/z], {z, -0.6 - 0.6 I, 0.6 + 0.6 I}, PlotLabel -> Exp[1/z]]}}]
+field = |x, y| spring(x + 1, y) - pull*spring(x - 1, y)
+
+  graphics_grid([
+    [vector_plot(field, -2..2, -2..2, {points: 21, color: "viridis", title: "source and sink"}), complex_plot(|z| sin(z), 4, {title: sin(z)})],
+    [complex_plot(|z| z**5 - 1, 1.6, {title: z**5 - 1}), complex_plot(|z| exp(1/z), 0.6, {title: exp(1/z)})]])
 "##;
 
 const RULES: &str = r##"# Rules and Networks
 
 A cell looks at itself and its two neighbours, and a number below 256 says what it becomes. Rule 30 makes noise from one black cell. Slide the number and see the other rules.
 
-rule = 30 from 0 to 255 step 1
+code = slider(30, 0..255, 1)
 
-n = 120 from 8 to 240 step 4
+rows = slider(120, 8..240, 4)
 
-cells(states, dark, light) = Graphics[Raster[Reverse[states], {{0, 0}, {Length[First[states]], Length[states]}}, {0, 1}, {RGBColor[dark], RGBColor[light]}]]
+cells = |states, dark, light| graphics([raster(reverse(states), [[0, 0], [length(states[0]), length(states)]], [0, 1], [dark, light])])
 
-  cells(CellularAutomaton[rule, {{1}, 0}, n], "#10202F", "#7FE3FF")
+  cells(cellular_automaton(code, [[1], 0], rows), #10202f, #7fe3ff)
 
 Rule 110 only ever grows to the left. Among its triangles run lines that meet, stop or pass through each other, and out of such meetings one can build a computer.
 
-  cells(Map[Take[#, 2 n + 1] &, CellularAutomaton[110, {{1}, 0}, 2 n]], "#1E1720", "#FFD866")
+  cells(cellular_automaton(110, [[1], 0], 2*rows).map(|row| take(row, 2*rows + 1)), #1e1720, #ffd866)
 
 ## Space out of nothing
 
 Here is a rule for relations instead of cells: wherever two of them share their first element, $\{x, y\}$ and $\{x, z\}$, four take their place and bring one new element $w$. No distance, no direction, no space: only what is connected to what.
 
-steps = 9 from 1 to 13 step 1
+grow = rule([[x, y], [x, z]], [[x, z], [x, w], [y, w], [z, w]])
 
-state = HypergraphEvolve[{{x, y}, {x, z}} -> {{x, z}, {x, w}, {y, w}, {z, w}}, {{1, 1}, {1, 1}}, steps, "FinalState"];
+steps = slider(9, 1..13, 1)
 
-  GraphPlot3D[HypergraphEdges[state]]
+state = hypergraph_evolve(grow, [[1, 1], [1, 1]], steps, "final_state")
 
-  Length[state]
+  graph_plot_3d(hypergraph_edges(state))
+
+  length(state)
 
 A sheet crumples itself out of the rule. Is it one? Walk $r$ steps from an element and count how many you can reach: on a line about $r$, on a sheet $r^2$, in space $r^3$. The power is the dimension, and nobody had to say what space is.
 
-big = HypergraphEvolve[{{x, y}, {x, z}} -> {{x, z}, {x, w}, {y, w}, {z, w}}, {{1, 1}, {1, 1}}, 14, "FinalState"];
+big = hypergraph_evolve(grow, [[1, 1], [1, 1]], 14, "final_state")
 
-  Table[HypergraphDimension[big, r], {r, 1, 6}]
+  table(|r| hypergraph_dimension(big, r), 1..=6)
 
-## A sphere by rewriting
+## A sphere out of triangles
 
 Each triangle gives way to three, whose new corners rise to the sphere.
 
-generation = 3 from 0 to 4 step 1
+generation = slider(3, 0..4, 1)
 
-mid(a, b) = 2 (a + b)/Sqrt[Total[(a + b)^2]]
+rise = |a, b| {
+  let m = a + b
+  n(2/norm(m))*m
+}
 
-split(net) = net /. tri[a_, b_, c_] :> {tri[a, mid(a, b), mid(c, a)], tri[b, mid(b, c), mid(a, b)], tri[c, mid(c, a), mid(b, c)]}
+split = |t| [
+  [t[0], rise(t[0], t[1]), rise(t[2], t[0])],
+  [t[1], rise(t[1], t[2]), rise(t[0], t[1])],
+  [t[2], rise(t[2], t[0]), rise(t[1], t[2])]]
 
-seed = Flatten[Table[tri[{2 i, 0, 0}, {0, 2 j, 0}, {0, 0, 2 h}], {i, {-1, 1}}, {j, {-1, 1}}, {h, {-1, 1}}]]
+seed = flatten(table(|x, y, z| [[2*x, 0, 0], [0, 2*y, 0], [0, 0, 2*z]], [-1, 1], [-1, 1], [-1, 1]), 2)
 
-net = Flatten[Nest[split, N[seed], generation]];
+net = nest(|triangles| flatten(triangles.map(split), 1), seed, generation)
 
-edges = Union[Flatten[net /. tri[a_, b_, c_] :> {Sort[{a, b}], Sort[{b, c}], Sort[{c, a}]}, 1]];
+edges = union(flatten(net.map(|t| [sort([t[0], t[1]]), sort([t[1], t[2]]), sort([t[2], t[0]])]), 1))
 
-  Graphics3D[{RGBColor["#5B7C99"], Map[Cylinder[#, 0.05/(1 + generation)] &, edges],
-    Map[{ColorData["Inferno", 0.45 + 0.13 (#[[3]] + 2)], Sphere[#, 0.17/(1 + generation)]} &, Union[Flatten[edges, 1]]]}, Boxed -> False]
+  graphics_3d([
+    edges.map(|ends| cylinder(ends, 0.05/(1 + generation), {color: #5b7c99})),
+    union(flatten(edges, 1)).map(|p| sphere(p, 0.17/(1 + generation), {color: color_data("inferno", 0.45 + 0.13*(p[2] + 2))}))], {boxed: false})
 "##;
 
 const DRAWING: &str = r##"# Drawing with Mathematics
 
-A picture is an expression. It is made by formulas, and rules rewrite it like any other.
+A picture is a value like any other. Formulas make it, and functions take its parts and give new ones.
 
 ## A rose and a mandala
 
-petals = 7 from 2 to 13 step 1
+petals = slider(7, 2..13, 1)
 
-turns = 4 from 1 to 9 step 1
+turns = slider(4, 1..9, 1)
 
-rose = Line[Table[Cos[petals t/turns] {Cos[t], Sin[t]}, {t, 0, 2 Pi turns, Pi/180}]];
+rose = table(|t| n(cos(petals*t/turns)*[cos(t), sin(t)]), (0..=2*pi*turns).step(pi/180))
 
-ring(m) = Table[Module[{c = Cos[2 Pi i/m], s = Sin[2 Pi i/m]}, {Hue[i/m, 0.65, 1], BezierCurve[Map[{c #[[1]] - s #[[2]], s #[[1]] + c #[[2]]} &, {{0.12, 0}, {0.9, 0.75}, {1.25, -0.2}, {0.55, -0.62}}]]}], {i, 0, m - 1}]
+turned = |p, angle| n([cos(angle)*p[0] - sin(angle)*p[1], sin(angle)*p[0] + cos(angle)*p[1]])
 
-mandala = Graphics[{Thickness[0.004], N[ring(24)]}]
+petal = |angle| [[0.12, 0], [0.9, 0.75], [1.25, -0.2], [0.55, -0.62]].map(|p| turned(p, angle))
 
-  GraphicsRow[{Graphics[{RGBColor["#4CC9F0"], Thickness[0.004], N[rose]}], mandala}]
+mandala = |draw| graphics(table(|k| draw(petal(2*pi*k/24), hue(k/24, 0.65, 1)), 0..=23))
 
-## One rule for every petal
+  graphics_row([graphics([line(rose, {color: #4cc9f0, width: 2})]), mandala(|p, color| bezier_curve(p, {color: color, width: 2}))])
 
-One rule turns every curve of the mandala into a glass petal.
+## One function for every petal
 
-  mandala /. BezierCurve[p_] :> {Opacity[0.22], EdgeForm[White], Polygon[p]}
+The mandala asks a function how to draw each petal. Give it another one, and every curve turns to glass.
+
+  mandala(|p, color| polygon(p, {fill: color, opacity: 0.22, edge: white}))
 
 ## Three corners, one circle
 
 Drag the corners. The circle through them follows, and so does its radius.
 
-A = {-1.6, -0.9}
+A = [-1.6, -0.9]
 
-B = {1.8, -0.6}
+B = [1.8, -0.6]
 
-C0 = {0.3, 1.5}
+C = [0.3, 1.5]
 
-center = Module[{p = B - A, q = C0 - A}, A + {q[[2]] Total[p^2] - p[[2]] Total[q^2], p[[1]] Total[q^2] - q[[1]] Total[p^2]}/(2 (p[[1]] q[[2]] - p[[2]] q[[1]]))]
+square = |p| p[0]**2 + p[1]**2
 
-radius = Sqrt[Total[(A - center)^2]]
+centre = |p, q| [q[1]*square(p) - p[1]*square(q), p[0]*square(q) - q[0]*square(p)]/(2*(p[0]*q[1] - p[1]*q[0]))
 
-  Graphics[{RGBColor["#F7B801"], Thickness[0.005], Circle[center, radius], Point[center],
-    RGBColor["#4CC9F0"], Opacity[0.18], Polygon[{A, B, C0}], Opacity[1], Line[{A, B, C0, A}],
-    Locator["A", A], Locator["B", B], Locator["C0", C0]}, PlotRange -> {{-4, 4}, {-2.6, 2.8}}, Axes -> True, GridLines -> True]
+middle = n(A + centre(B - A, C - A))
+
+radius = norm(A - middle)
+
+  graphics([
+    circle(middle, radius, {color: #f7b801, width: 2}), point(middle, {color: #f7b801}),
+    polygon([A, B, C], {color: #4cc9f0, opacity: 0.18}), line([A, B, C, A], {color: #4cc9f0, width: 2}),
+    locator("A", A), locator("B", B), locator("C", C)], {plot_range: [[-4, 4], [-2.6, 2.8]], axes: true, grid: true})
 "##;
 
 const CALCULUS: &str = r##"# Calculus and Series
@@ -448,79 +490,82 @@ Exact answers first, then the sums that come close to them.
 
 ## Exact answers
 
-  D[x^2 Sin[x], x]
+  diff(x**2*sin(x), x)
 
-  Integrate[x^2 Exp[-x], {x, 0, Infinity}]
+  integrate(|x| x**2*exp(-x), 0..inf)
 
-  Integrate[1/(1 + x^2), x]
+  integrate(1/(1 + x**2), x)
 
-  Limit[(1 + 1/n)^n, n -> Infinity]
+  limit(|n| (1 + 1/n)**n, inf)
 
-  Normal[Series[Exp[x] Cos[x], {x, 0, 5}]]
+  normal(series(|x| exp(x)*cos(x), 0, 5))
 
-> D[Sin[x]^2, x] == 2 Sin[x] Cos[x]
+> diff(sin(x)**2, x) == 2*sin(x)*cos(x)
 
 ## One point, farther and farther
 
 A Taylor polynomial knows a function at one point only, and yet each term carries it further out.
 
-order = 5 from 0 to 14 step 1
+order = slider(5, 0..14, 1)
 
-sine(x) = Sum[(-1)^j x^(2 j + 1)/(2 j + 1)!, {j, 0, order}]
+sine = |x| sum(|j| (-1)**j*x**(2*j + 1)/factorial(2*j + 1), 0..=order)
 
-cosine(x) = Sum[(-1)^j x^(2 j)/(2 j)!, {j, 0, order}]
+cosine = |x| sum(|j| (-1)**j*x**(2*j)/factorial(2*j), 0..=order)
 
-  Plot[{Sin[x], sine(x)}, {x, -14, 14}, PlotRange -> {-2.2, 2.2}, GridLines -> True, AspectRatio -> 0.4]
+  plot(|x| [sin(x), sine(x)], -14..14, {range: -2.2..2.2, grid: true, aspect: 0.4})
 
-  Plot[{Cos[x], cosine(x)}, {x, -14, 14}, PlotRange -> {-2.2, 2.2}, GridLines -> True, AspectRatio -> 0.4, PlotStyle -> {RGBColor["#2FA77C"], RGBColor["#C94A7A"]}]
+  plot(|x| [cos(x), cosine(x)], -14..14, {range: -2.2..2.2, grid: true, aspect: 0.4, colors: [#2fa77c, #c94a7a]})
 
 ## Phase space
 
 A pendulum, drawn as angle against speed. Around the middle it swings; far out it goes over the top.
 
-damping = 0.15 from 0 to 1 step 0.01
+damping = slider(0.15, 0..1, 0.01)
 
-  VectorPlot[{v, -Sin[x] - damping v}, {x, -7, 7}, {v, -4, 4}, PlotPoints -> {31, 19}, ColorFunction -> "Inferno", AspectRatio -> 0.57]
+  vector_plot(|x, v| [v, -sin(x) - damping*v], -7..7, -4..4, {points: [31, 19], color: "inferno", aspect: 0.57})
 "##;
 
 const WORLD: &str = r##"# World, Sound and Score
 
 The shortest way from Amsterdam to Tokyo passes over the north of Siberia. On a flat map a great circle bends.
 
-amsterdam = {52.31, 4.76}
+amsterdam = [52.31, 4.76]
 
-tokyo = {35.55, 139.78}
+tokyo = [35.55, 139.78]
 
-sanfrancisco = {37.62, -122.38}
+san_francisco = [37.62, -122.38]
 
-  GeoGraphics[{RGBColor["#F7B801"], Thickness[0.004], GeoPath[{amsterdam, tokyo}], RGBColor["#4CC9F0"], GeoPath[{tokyo, sanfrancisco}], RGBColor["#EF476F"], GeoPath[{sanfrancisco, amsterdam}],
-    GeoMarker[amsterdam, "Amsterdam"], GeoMarker[tokyo, "Tokyo"], GeoMarker[sanfrancisco, "San Francisco"]}, GeoRange -> {{-58, -180}, {80, 180}}]
+  geo_graphics([
+    geo_path([amsterdam, tokyo], {color: #f7b801, width: 2}),
+    geo_path([tokyo, san_francisco], {color: #4cc9f0, width: 2}),
+    geo_path([san_francisco, amsterdam], {color: #ef476f, width: 2}),
+    geo_marker(amsterdam, "Amsterdam"), geo_marker(tokyo, "Tokyo"), geo_marker(san_francisco, "San Francisco")], {geo_range: [[-58, -180], [80, 180]]})
 
-way(p, q) = 2 * 6371.0 km ArcSin[Sqrt[Sin[(p[[1]] - q[[1]]) Pi/360]^2 + Cos[p[[1]] Pi/180] Cos[q[[1]] Pi/180] Sin[(p[[2]] - q[[2]]) Pi/360]^2]]
+way = |p, q| geo_distance(geo_position(p), geo_position(q))
 
-legs = N[{way(amsterdam, tokyo), way(tokyo, sanfrancisco), way(sanfrancisco, amsterdam)}]
+trip = way(amsterdam, tokyo) + way(tokyo, san_francisco) + way(san_francisco, amsterdam)
 
-  Total[legs]/(900 km/h) -> h
+  (trip/(900*u.km/u.h)).to("h")
 
 ## A string and its overtones
 
-decay = 5 from 1 to 12 step 0.1
+decay = slider(5, 1..12, 0.1)
 
-tone(t) = Exp[-decay t] (Sin[880 Pi t] + Sin[1760 Pi t]/2 + Sin[2640 Pi t]/3 + Sin[3520 Pi t]/4)
+tone = |t| exp(-decay*t)*(sin(880*pi*t) + sin(1760*pi*t)/2 + sin(2640*pi*t)/3 + sin(3520*pi*t)/4)
 
-  Audio[{Table[0.5 tone(t), {t, 0, 0.6, 1/8000}]}, SampleRate -> 8000]
+  audio_generate(|t| 0.5*tone(t), 0..0.6, {sample_rate: 8000})
 
-  Audio[{Table[0.4 Sin[2 Pi (200 t + 1500 t^2)] + 0.3 Sin[2 Pi (3000 t - 1100 t^2)], {t, 0, 1, 1/8000}]}, SampleRate -> 8000, View -> "Spectrogram"]
+  audio_generate(|t| 0.4*sin(2*pi*(200*t + 1500*t**2)) + 0.3*sin(2*pi*(3000*t - 1100*t**2)), 0..1, {sample_rate: 8000, view: "spectrogram"})
 
 ## Numbers that sing
 
-Fibonacci's numbers, seven at a time, on a major scale.
+Fibonacci's numbers, eight notes of a major scale.
 
-fib = Nest[Append[#, #[[-1]] + #[[-2]]] &, {1, 1}, 22]
+fib = nest(|xs| append(xs, xs[-1] + xs[-2]), [1, 1], 22)
 
-scale = {0, 2, 4, 5, 7, 9, 11, 12}
+major = [0, 2, 4, 5, 7, 9, 11, 12]
 
-  Sound[Map[SoundNote[scale[[Mod[#, 8] + 1]], If[EvenQ[#], 1, 1/2]] &, fib], Tempo -> 108]
+  sound(fib.map(|k| sound_note(major[k % 8], when(k % 2 == 0, 1, 1/2))), {tempo: 108})
 "##;
 
 #[cfg(test)]
@@ -542,7 +587,7 @@ mod tests {
                     Outcome::Nothing => false,
                     Outcome::Value(v) => {
                         pictures += usize::from(matches!(v.expr, Expr::Graphic(_)));
-                        let drawn = ["Plot", "Graphics", "Audio[", "Sound[", "Show["].iter().any(|h| matches!(b.kind, BlockKind::Equation(_)) && b.text.contains(h));
+                        let drawn = matches!(b.kind, BlockKind::Equation(_)) && crate::engine::is_picture(&b.text);
                         !v.diagnostics.is_empty() || drawn && !matches!(v.expr, Expr::Graphic(_))
                     }
                     Outcome::Values(v) => v.iter().any(Result::is_err),

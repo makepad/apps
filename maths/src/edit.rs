@@ -1,9 +1,10 @@
 //! What the reader does to the document: every change is text, one gesture is one step back.
 
-use crate::controls::{call_head, defined_value, stepped};
+use crate::controls::{call_head, defined_value, is_plot, stepped, value_node};
 use makepad_maths_core::doc::{Block, BlockId, BlockKind, Document, Edit};
 use makepad_maths_core::error::Result;
-use makepad_maths_core::syntax::{OccId, SyntaxKind};
+use makepad_maths_core::splash::lower;
+use makepad_maths_core::syntax::{names, OccId, SyntaxKind, SyntaxNode};
 use makepad_maths_core::SymId;
 
 pub struct Editor {
@@ -95,22 +96,28 @@ impl Editor {
         self.change(change, done)
     }
 
-    /// Writes the value a control of a `Manipulate[body, {a, 0, 1}]` starts at: `{{a, 0.4}, 0, 1}`.
+    /// Writes the value a control of a `manipulate(|a| body, 0..1)` starts at: `{range: 0..1, start: 0.4}`.
     pub fn knob(&mut self, block: BlockId, index: usize, value: &str, done: bool) -> bool {
         let Some((at, b)) = self.document.block(block) else { return false };
         let Some(formula) = b.formulas().first().copied() else { return false };
         let Ok(syntax) = &formula.syntax else { return false };
-        let named = call_head(&syntax.root).filter(|c| c.0 == "Manipulate").and_then(|c| c.1.get(index + 1)?.children.first());
-        let Some(named) = named else { return false };
-        let text = match (&named.kind, &named.children[..]) {
-            (SyntaxKind::List, [name, _, label @ ..]) => {
-                let label: String = label.iter().map(|l| format!(", {}", syntax.text(l))).collect();
-                format!("{{{}, {value}{label}}}", syntax.text(name))
+        let Some(control) = call_head(&syntax.root).filter(|c| c.0 == "manipulate").and_then(|c| c.1.get(index + 1)) else { return false };
+        let own = syntax.text(control);
+        // The whole control at every step of a drag, so that the drag is one edit.
+        let text = match &control.kind {
+            SyntaxKind::Object(fields) => {
+                let (from, to, new) = match (fields.iter().position(|f| &**f == "start"), control.children.last()) {
+                    (Some(i), _) => (control.children[i].span.start, control.children[i].span.end, value.to_string()),
+                    (None, Some(last)) => (last.span.end, last.span.end, format!(", start: {value}")),
+                    (None, None) => return false,
+                };
+                format!("{}{new}{}", &own[..from - control.span.start], &own[to - control.span.start..])
             }
-            _ => format!("{{{}, {value}}}", syntax.text(named)),
+            SyntaxKind::List => format!("{{choices: {own}, start: {value}}}"),
+            _ => format!("{{range: {own}, start: {value}}}"),
         };
         let start = at + formula.span.start;
-        let change = self.document.edit(start + named.span.start..start + named.span.end, &text);
+        let change = self.document.edit(start + control.span.start..start + control.span.end, &text);
         self.change(change, done)
     }
 
@@ -129,9 +136,9 @@ impl Editor {
         let id = SymId::new(name);
         let Some((start, b)) = self.document.blocks().find(|b| b.1.defines() == Some(id)) else { return false };
         let BlockKind::Definition(s) = &b.kind else { return false };
-        let Some(rhs) = s.formula.syntax.as_ref().ok().and_then(|y| y.root.children.get(1)) else { return false };
+        let Some(value) = s.formula.syntax.as_ref().ok().and_then(|y| value_node(&y.root)) else { return false };
         let start = start + s.formula.span.start;
-        let change = self.document.edit(start + rhs.span.start..start + rhs.span.end, &format!("{{{}, {}}}", at[0], at[1]));
+        let change = self.document.edit(start + value.span.start..start + value.span.end, &format!("[{}, {}]", at[0], at[1]));
         self.change(change, done)
     }
 
@@ -169,48 +176,65 @@ impl Editor {
         self.document.block_at(at + gap.len()).map(|b| b.1.id)
     }
 
+    /// How a function that a block defines is called: `f(x, y)`, with its first parameter.
+    fn called(&self, name: &str) -> Option<(String, String)> {
+        let id = SymId::new(name);
+        let block = self.document.blocks().find(|b| b.1.defines() == Some(id))?.1;
+        let root = &block.formulas().first()?.syntax.as_ref().ok()?.root;
+        let function = if let SyntaxKind::Define(_) = root.kind { root.children.first()? } else { root };
+        let SyntaxKind::Function { params, .. } = &function.kind else { return None };
+        Some((format!("{name}({})", params.join(", ")), params.first()?.to_string()))
+    }
+
     /// The line that does something with a formula: with what a definition defines, or with what a plot shows.
     pub fn line(&self, block: &Block, formula: usize, verb: Verb) -> Option<String> {
         let f = *block.formulas().get(formula)?;
         let syntax = f.syntax.as_ref().ok()?;
-        let mut node = &syntax.root;
-        if block.defines().is_some() {
-            node = node.children.first()?;
-        }
-        if let Some((_, [first, ..])) = call_head(node).filter(|c| c.0.contains("Plot")) {
-            node = if first.kind == SyntaxKind::List { first.children.first().unwrap_or(first) } else { first };
-        }
-        let text = syntax.text(node).to_string();
-        // The variable: the first name nothing defines.
-        let mut variable = None;
-        node.walk(&mut |n| if let SyntaxKind::Name(name) = &n.kind {
-            let own = SymId::new(name);
-            let free = name.starts_with(|c: char| c.is_lowercase()) && !self.document.blocks().any(|b| b.1.defines() == Some(own));
-            if free && variable.is_none() && symbol_like(name) {
-                variable = Some(name.to_string());
+        let of = |node: &SyntaxNode| match &node.kind {
+            SyntaxKind::Name(name) => self.called(name),
+            _ => None,
+        };
+        let (text, own) = match block.defines() {
+            Some(name) => self.called(name.name()).map_or_else(|| (name.name().to_string(), None), |(text, x)| (text, Some(x))),
+            None => {
+                let mut node = &syntax.root;
+                let mut own = None;
+                if let Some((_, [first, ..])) = call_head(node).filter(|c| is_plot(c.0)) {
+                    node = first;
+                    // The first curve of `|x| [f, g]` or `[f, g]`.
+                    loop {
+                        node = match (&node.kind, node.children.first()) {
+                            (SyntaxKind::Function { params, .. }, Some(body)) => {
+                                own = params.first().map(ToString::to_string);
+                                body
+                            }
+                            (SyntaxKind::List, Some(first)) => first,
+                            _ => break,
+                        };
+                    }
+                }
+                of(node).map_or_else(|| (syntax.text(node).to_string(), own), |(text, x)| (text, Some(x)))
             }
-        });
-        let x = variable.unwrap_or_else(|| "x".into());
+        };
+        // The variable: the function's, or the first name nothing defines.
+        let is_free = |name: &str| names::constant(name).is_none() && !self.document.blocks().any(|b| b.1.defines().is_some_and(|d| d.name() == name));
+        let x = own.or_else(|| lower(&text, true).ok()?.free.into_iter().find(|n| !n.called && is_free(&n.name)).map(|n| n.name));
+        let x = x.unwrap_or_else(|| "x".into());
         Some(match verb {
-            Verb::Simplify => format!("  Simplify[{text}]"),
-            Verb::Expand => format!("  Expand[{text}]"),
-            Verb::Factor => format!("  Factor[{text}]"),
-            Verb::Differentiate => format!("  D[{text}, {x}]"),
-            Verb::Plot => format!("  Plot[{text}, {{{x}, -5, 5}}, GridLines -> True, AspectRatio -> 0.5]"),
+            Verb::Simplify => format!("  simplify({text})"),
+            Verb::Expand => format!("  expand({text})"),
+            Verb::Factor => format!("  factor({text})"),
+            Verb::Differentiate => format!("  diff({text}, {x})"),
+            Verb::Plot => format!("  plot(|{x}| {text}, -5..5, {{grid: true, aspect: 0.5}})"),
         })
     }
-}
-
-/// Functions written in small letters, `sin` or `sqrt`, are no variables.
-fn symbol_like(name: &str) -> bool {
-    name.chars().count() <= 2 || !["sin", "cos", "tan", "exp", "log", "sqrt", "abs"].contains(&name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const PAGE: &str = "a = 1 from -2 to 2 step 0.5\n\nP = {0, 1}\n\nf(x) = Sin[3 x] + a\n\n  Plot[{f(t), 1}, {t, -3, 3}]\n";
+    const PAGE: &str = "a = slider(1, -2..2, 0.5)\n\nP = [0, 1]\n\nf = |x| sin(3*x) + a\n\n  plot(|t| [f(t), 1], -3..3)\n";
 
     fn ids(e: &Editor) -> Vec<BlockId> {
         e.document.blocks().map(|b| b.1.id).collect()
@@ -220,8 +244,8 @@ mod tests {
     fn a_retyped_formula_stays_one() {
         let mut e = Editor::new("  1 + 1\n\nWords\n");
         let id = ids(&e)[0];
-        assert!(e.rewrite(id, "BarChart[{1, 2},\nChartLabels -> {a, b}]"));
-        assert_eq!(e.document.source(), "  BarChart[{1, 2},\n  ChartLabels -> {a, b}]\n\nWords\n");
+        assert!(e.rewrite(id, "bar_chart([1, 2],\n{chart_labels: [\"a\", \"b\"]})"));
+        assert_eq!(e.document.source(), "  bar_chart([1, 2],\n  {chart_labels: [\"a\", \"b\"]})\n\nWords\n");
         let id = ids(&e)[0];
         assert!(e.rewrite(id, "b = 3") && e.document.source().starts_with("b = 3\n"));
         let mut e = Editor::new("  1 + 1\n");
@@ -236,32 +260,33 @@ mod tests {
         for (k, value) in [0.8, 0.4, -0.2, -1.3].into_iter().enumerate() {
             e.slide(id[0], value, k == 3);
         }
-        assert_eq!(e.text(id[0]), Some("a = -1.5 from -2 to 2 step 0.5"));
+        assert_eq!(e.text(id[0]), Some("a = slider(-1.5, -2..2, 0.5)"));
         let occ = e.document.block(id[2]).unwrap().1.formulas()[0].syntax.as_ref().unwrap().numbers()[0].occ;
         assert!(e.scrub(id[2], 0, occ, "4", false) && e.scrub(id[2], 0, occ, "12", false) && !e.scrub(id[2], 0, occ, "12", true));
         assert!(e.locate("P", [0.25, -2.0], false) && e.locate("P", [0.5, -2.0], true));
-        assert!(e.document.source().contains("P = {0.5, -2}") && e.document.source().contains("Sin[12 x]"));
-        assert!(e.undo() && e.document.source().contains("P = {0, 1}"));
-        assert!(e.undo() && e.document.source().contains("Sin[3 x]"));
+        assert!(e.document.source().contains("P = [0.5, -2]") && e.document.source().contains("sin(12*x)"));
+        assert!(e.undo() && e.document.source().contains("P = [0, 1]"));
+        assert!(e.undo() && e.document.source().contains("sin(3*x)"));
         assert!(e.undo() && !e.can_undo() && e.document.source() == PAGE);
-        assert!(e.redo() && e.redo() && e.redo() && !e.redo() && e.document.source().contains("P = {0.5, -2}"));
+        assert!(e.redo() && e.redo() && e.redo() && !e.redo() && e.document.source().contains("P = [0.5, -2]"));
         assert_eq!(ids(&e), id);
     }
 
     #[test]
     fn a_control_of_a_picture_writes_its_value() {
-        let mut e = Editor::new("  Manipulate[Plot[Sin[a x + b], {x, 0, 6}], {a, 1, 5}, {{b, 0, \"shift\"}, 0, 3}]\n");
+        let mut e = Editor::new("  manipulate(|a, b, c| plot(|x| sin(a*x + b), 0..6, {style: c}), 1..5, {range: 0..3, label: \"shift\"}, [red, blue])\n");
         let id = ids(&e)[0];
-        assert!(e.knob(id, 0, "2.5", false) && e.knob(id, 0, "3", true) && e.knob(id, 1, "1.5", true) && !e.knob(id, 2, "1", true));
-        assert_eq!(e.text(id), Some("  Manipulate[Plot[Sin[a x + b], {x, 0, 6}], {{a, 3}, 1, 5}, {{b, 1.5, \"shift\"}, 0, 3}]"));
-        assert!(e.undo() && e.undo() && !e.can_undo());
+        assert!(e.knob(id, 0, "2.5", false) && e.knob(id, 0, "3", true) && e.knob(id, 1, "1.5", true) && e.knob(id, 2, "blue", true) && !e.knob(id, 3, "1", true));
+        let written = "  manipulate(|a, b, c| plot(|x| sin(a*x + b), 0..6, {style: c}), {range: 1..5, start: 3}, {range: 0..3, label: \"shift\", start: 1.5}, {choices: [red, blue], start: blue})";
+        assert_eq!(e.text(id), Some(written));
+        assert!(e.undo() && e.undo() && e.undo() && !e.can_undo());
     }
 
     #[test]
     fn another_text_is_one_step_back() {
         let mut e = Editor::new(PAGE);
         let id = ids(&e);
-        let new = PAGE.replace("Sin[3 x]", "Cos[é x]");
+        let new = PAGE.replace("sin(3*x)", "cos(é*x)");
         assert!(e.replace(&new) && e.document.source() == new && ids(&e) == id && !e.replace(&new));
         assert!(e.undo() && !e.can_undo() && e.document.source() == PAGE);
         assert!(e.replace("aa") && e.replace("a") && e.document.source() == "a" && e.undo() && e.undo());
@@ -272,10 +297,11 @@ mod tests {
         let mut e = Editor::new(PAGE);
         let id = ids(&e);
         let b = |e: &Editor, i: usize| e.document.block(id[i]).unwrap().1.clone();
-        assert_eq!(e.line(&b(&e, 2), 0, Verb::Differentiate).unwrap(), "  D[f(x), x]");
-        assert_eq!(e.line(&b(&e, 3), 0, Verb::Simplify).unwrap(), "  Simplify[f(t)]");
-        let new = e.insert(Some(id[2]), "  D[f(x), x]").unwrap();
-        assert_eq!((ids(&e)[3], e.text(new)), (new, Some("  D[f(x), x]")));
+        assert_eq!(e.line(&b(&e, 2), 0, Verb::Differentiate).unwrap(), "  diff(f(x), x)");
+        assert_eq!(e.line(&b(&e, 3), 0, Verb::Simplify).unwrap(), "  simplify(f(t))");
+        assert_eq!(e.line(&b(&e, 3), 0, Verb::Plot).unwrap(), "  plot(|t| f(t), -5..5, {grid: true, aspect: 0.5})");
+        let new = e.insert(Some(id[2]), "  diff(f(x), x)").unwrap();
+        assert_eq!((ids(&e)[3], e.text(new)), (new, Some("  diff(f(x), x)")));
         let last = e.insert(None, "A note.").unwrap();
         assert_eq!(*ids(&e).last().unwrap(), last);
         assert!(e.rewrite(new, "") && ids(&e).len() == 5 && e.undo() && e.undo() && e.undo());

@@ -4,7 +4,7 @@
 //! The UI hands over whole documents and the newest wins; back come the blocks whose values are new, ready to draw. A
 //! book opens picture by picture, so its first page is there before its last is computed.
 
-use crate::controls::stepped;
+use crate::controls::{stepped, value_node};
 use crate::figure::{short, Figure};
 use crate::kernels::{registry, stats, KernelLinker, Stats};
 use makepad_maths_core::cas::simplify::Verdict;
@@ -12,13 +12,13 @@ use makepad_maths_core::doc::{Block, BlockId, BlockKind, Book, Control, Document
 use makepad_maths_core::expr::{numeric::to_real, Evidence};
 use makepad_maths_core::graphics::plots_media::{self, Manipulate, Setting};
 use makepad_maths_core::num::uom::ScalarVal;
+use makepad_maths_core::splash::Stop;
 use makepad_maths_core::syntax::{printer, typeset, SyntaxKind, SyntaxNode};
 use makepad_maths_core::{Expr, MathsError, Registry};
 use makepad_widgets::makepad_latex_math::MathNode;
 use makepad_widgets::makepad_platform::monotonic_seconds;
 use makepad_widgets::*;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::Arc;
 
@@ -31,7 +31,7 @@ pub struct Shown {
     pub trouble: Option<String>,
     /// For each line of a claim; `None` for a line that claims nothing.
     pub steps: Vec<Option<Proof>>,
-    /// The controls of a `Manipulate`.
+    /// The controls of a `manipulate`.
     pub knobs: Vec<Knob>,
 }
 
@@ -226,14 +226,14 @@ fn answer(block: &Block, e: &Expr) -> Answer {
 
 pub(crate) fn shown(book: &mut Book, block: &Block) -> Shown {
     let mut out = Shown::default();
-    // What the controls of a `Manipulate` show now.
+    // What the controls of a `manipulate` show now.
     let live = match book.outcome(block.id) {
         Some(Outcome::Value(v)) if v.expr.args_of("Manipulate").is_some() => Some(v.expr.clone()),
         _ => None,
     };
-    if let Some(Ok(m)) = live.and_then(|e| Manipulate::from_expr(book.env(), &e)) {
+    if let Some(Ok(m)) = live.and_then(|e| Manipulate::from_expr(book.runtime().env_mut(), &e)) {
         out.knobs = m.controls.iter().map(Knob::new).collect();
-        match m.at(book.env(), &[]) {
+        match book.runtime().with_values(|env| m.at(env, &[])) {
             Ok(e) => out.answer = answer(block, &e),
             Err(MathsError::Cancelled) => {}
             Err(e) => out.trouble = Some(e.to_string()),
@@ -271,15 +271,21 @@ pub(crate) fn shown(book: &mut Book, block: &Block) -> Shown {
 
 /// Whether something is a number or a list of them, which says its value itself.
 fn is_literal(node: &SyntaxNode) -> bool {
-    matches!(node.kind, SyntaxKind::Number(_) | SyntaxKind::List | SyntaxKind::Prefix("-")) && node.children.iter().all(is_literal)
+    match &node.kind {
+        SyntaxKind::Number(_) => true,
+        SyntaxKind::List => node.children.iter().all(is_literal),
+        SyntaxKind::Prefix(op) => &**op == "-" && node.children.iter().all(is_literal),
+        _ => false,
+    }
 }
 
 /// Whether a definition's value is more than its right side says already.
 fn worked_out(block: &Block, value: &Expr) -> bool {
-    let (BlockKind::Definition(s) | BlockKind::Manipulate(s)) = &block.kind else { return false };
+    let BlockKind::Definition(s) = &block.kind else { return false };
     let Ok(syntax) = &s.formula.syntax else { return false };
-    let [lhs, rhs] = &syntax.root.children[..] else { return false };
-    matches!(lhs.kind, SyntaxKind::Name(_)) && !is_literal(rhs) && syntax.text(rhs).split_whitespace().collect::<String>() != printer::to_text(value).split_whitespace().collect::<String>()
+    let Some(own) = value_node(&syntax.root) else { return false };
+    let is_function = matches!(own.kind, SyntaxKind::Function { .. });
+    !is_function && !is_literal(own) && syntax.text(own).split_whitespace().collect::<String>() != printer::to_text(value).split_whitespace().collect::<String>()
 }
 
 pub(crate) fn symbols(book: &Book) -> Vec<Symbol> {
@@ -287,16 +293,18 @@ pub(crate) fn symbols(book: &Book) -> Vec<Symbol> {
     let name = |id: BlockId| document.block(id).and_then(|b| b.1.defines()).map(|n| n.name().to_string());
     document.blocks().filter_map(|(_, b)| {
         let own = b.defines()?;
-        let (BlockKind::Definition(s) | BlockKind::Manipulate(s)) = &b.kind else { return None };
-        // `f(x)` of `f(x) = ...`.
-        let sides = s.formula.syntax.as_ref().ok().map(|y| (y, &y.root.children[..]));
-        let head = sides.and_then(|(y, c)| c.first().filter(|l| matches!(l.kind, SyntaxKind::Call(_))).map(|l| y.text(l).to_string())).unwrap_or_else(|| own.name().into());
-        let literal = sides.and_then(|(y, c)| c.get(1).filter(|r| is_literal(r)).map(|r| y.text(r).to_string()));
-        let function = head != own.name();
+        let BlockKind::Definition(s) = &b.kind else { return None };
+        let syntax = s.formula.syntax.as_ref().ok();
+        let value = syntax.and_then(|y| value_node(&y.root));
+        // `f(x)` of `f = |x| ...` and of `fn f(x) { ... }`.
+        let params = syntax.and_then(|y| match &value.unwrap_or(&y.root).kind {
+            SyntaxKind::Function { params, .. } => Some(params.join(", ")),
+            _ => None,
+        });
+        let head = params.as_ref().map_or_else(|| own.name().into(), |p| format!("{}({p})", own.name()));
+        let literal = syntax.zip(value.filter(|v| is_literal(v))).map(|(y, v)| y.text(v).to_string());
         let (kind, value) = match book.outcome(b.id) {
-            Some(Outcome::Value(v)) if function => ("function".into(), text_of(&v.expr, 60)),
-            // `path = ...;` is computed without showing what came out.
-            Some(Outcome::Value(v)) if v.expr == Expr::sym("Null") => ("computed".into(), b.text.split_once('=').map(|t| clipped(t.1.trim().trim_end_matches(';').to_string(), 60)).unwrap_or_default()),
+            Some(Outcome::Value(v)) if params.is_some() => ("function".into(), text_of(v.expr.args_of("Function").map_or(&v.expr, |f| &f[1]), 60)),
             // A number reads as it was written.
             Some(Outcome::Value(v)) => (kind_of(&v.expr), literal.unwrap_or_else(|| text_of(&v.expr, 60))),
             _ => ("no value".into(), String::new()),
@@ -310,12 +318,17 @@ pub(crate) fn symbols(book: &Book) -> Vec<Symbol> {
     }).collect()
 }
 
-/// Whether the reader sees a picture come of this block, so the page may show what it has so far.
-fn draws(block: &Block) -> bool {
-    matches!(block.kind, BlockKind::Equation(_)) && ["Plot", "Graphics", "Audio[", "Sound[", "Show[", "Manipulate["].iter().any(|h| block.text.contains(h))
+/// Whether a formula calls something that draws or sounds.
+pub(crate) fn is_picture(text: &str) -> bool {
+    ["plot", "graphics", "chart(", "histogram(", "audio", "sound(", "show(", "manipulate("].iter().any(|h| text.contains(h))
 }
 
-/// The one place where documents are evaluated.
+/// Whether the reader sees a picture come of this block, so the page may show what it has so far.
+fn draws(block: &Block) -> bool {
+    matches!(block.kind, BlockKind::Equation(_)) && is_picture(&block.text)
+}
+
+/// The one place where documents are evaluated. It holds the book's VM, so it stays on the thread that made it.
 struct Room {
     registry: Arc<Registry>,
     open: Option<(u64, Book)>,
@@ -332,17 +345,17 @@ impl Room {
     }
 
     /// Takes a job; answers the switch that stops it, if it opens a book.
-    fn start(&mut self, job: Job) -> Option<Arc<AtomicBool>> {
+    fn start(&mut self, job: Job) -> Option<Stop> {
         self.next = Some(job.document);
         if self.open.as_ref().is_some_and(|o| o.0 == job.book) {
             return None;
         }
-        let mut book = Book::with_registry(Document::parse(""), self.registry.clone());
-        let flag = book.env().cancel_flag();
+        let book = Book::with_registry(Document::parse(""), self.registry.clone());
+        let stop = book.stop_handle();
         self.open = Some((job.book, book));
         self.reached = 0;
         self.sampled.clear();
-        Some(flag)
+        Some(stop)
     }
 
     /// Draws the pictures that ran kernels once more, with those that were linked meanwhile. The values stay: a kernel
@@ -384,7 +397,7 @@ impl Room {
 
 enum Message {
     /// Stops the book being opened.
-    Flag(Arc<AtomicBool>),
+    Stop(Stop),
     News(Box<News>),
 }
 
@@ -397,7 +410,7 @@ pub struct Engine {
     seat: Seat,
     /// The newest document, while the worker's hands are full.
     waiting: Option<Job>,
-    flag: Option<Arc<AtomicBool>>,
+    stop: Option<Stop>,
     linker: KernelLinker,
     book: u64,
     pub busy: bool,
@@ -415,8 +428,8 @@ fn work(jobs: Receiver<Job>, messages: std::sync::mpsc::Sender<Message>) {
         while let Ok(job) = jobs.try_recv() {
             newest = Some(job);
         }
-        if let Some(flag) = newest.and_then(|job| room.start(job)) {
-            if messages.send(Message::Flag(flag)).is_err() {
+        if let Some(stop) = newest.and_then(|job| room.start(job)) {
+            if messages.send(Message::Stop(stop)).is_err() {
                 return;
             }
         }
@@ -440,14 +453,14 @@ impl Engine {
             None
         };
         let seat = worker.unwrap_or_else(|| Seat::Page { room: Box::new(Room::new()), next_frame: NextFrame::default() });
-        Engine { seat, waiting: None, flag: None, linker: KernelLinker::default(), book: 0, busy: false }
+        Engine { seat, waiting: None, stop: None, linker: KernelLinker::default(), book: 0, busy: false }
     }
 
     /// Opens another book; what is still going on for the last one stops.
     pub fn open(&mut self, cx: &mut Cx, document: Document) -> u64 {
         self.book += 1;
-        if let Some(flag) = self.flag.take().filter(|_| self.busy) {
-            flag.store(true, Relaxed);
+        if let Some(stop) = self.stop.take().filter(|_| self.busy) {
+            stop.stop();
         }
         self.update(cx, document);
         self.book
@@ -482,7 +495,7 @@ impl Engine {
                 }
                 loop {
                     match messages.try_recv() {
-                        Ok(Message::Flag(flag)) => self.flag = Some(flag),
+                        Ok(Message::Stop(stop)) => self.stop = Some(stop),
                         Ok(Message::News(n)) => news.push(*n),
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => {
@@ -529,7 +542,7 @@ mod tests {
     #[test]
     fn a_book_opens_picture_by_picture() {
         let mut room = Room::new();
-        let document = open(&mut room, 1, "# Title\n\na = 2 from 0 to 5\n\n  Plot[a x, {x, 0, 1}]\n\nb = a^2 + 1\n\n  Plot[b x, {x, 0, 1}]\n\n> a + a == 2 a\n");
+        let document = open(&mut room, 1, "# Title\n\na = slider(2, 0..5)\n\n  plot(|x| a*x, 0..1)\n\nb = a**2 + 1\n\n  plot(|x| b*x, 0..1)\n\n> a + a == 2*a\n");
         let first = room.step().unwrap();
         assert!(!first.done && first.changed.len() == 3 && matches!(first.changed[2].1.answer, Answer::Figure(_)));
         let last = room.step().unwrap();
@@ -551,7 +564,7 @@ mod tests {
     #[test]
     fn a_linked_kernel_draws_only_the_pictures_again() {
         let mut room = Room::new();
-        open(&mut room, 1, "a = 2\n\nb = a^2\n\n  Plot[Sin[b x], {x, 0, 1}]\n\n> a + a == 2 a\n");
+        open(&mut room, 1, "a = 2\n\nb = a**2\n\n  plot(|x| sin(b*x), 0..1)\n\n> a + a == 2*a\n");
         while room.step().is_some() {}
         let evaluations = |room: &Room| room.open.as_ref().unwrap().1.evaluations();
         let before = evaluations(&room);
@@ -564,10 +577,10 @@ mod tests {
     #[test]
     fn trouble_is_told_where_it_is() {
         let mut room = Room::new();
-        open(&mut room, 1, "u = 3 m + 5 s\n\n  u^2\n\nc = d\n\nd = c\n\nlong = Range[1000]\n\n  long\n");
+        open(&mut room, 1, "w = 3*u.m + 5*u.s\n\n  w**2\n\nc = d\n\nd = c\n\nlong = range(1000)\n\n  long\n");
         let news = room.step().unwrap();
         let trouble: Vec<_> = news.changed.iter().map(|c| c.1.trouble.clone().unwrap_or_default()).collect();
-        assert!(!trouble[0].is_empty() && trouble.iter().any(|t| t == "waits for u, which has no value"), "{trouble:?}");
+        assert!(!trouble[0].is_empty() && trouble.iter().any(|t| t == "waits for w, which has no value"), "{trouble:?}");
         assert_eq!(trouble.iter().filter(|t| *t == "this definition depends on itself").count(), 2);
         assert!(news.changed.iter().any(|c| matches!(&c.1.answer, Answer::Text(t) if t == "1000 items")));
     }
@@ -575,7 +588,7 @@ mod tests {
     #[test]
     fn a_manipulate_shows_its_picture_and_its_controls() {
         let mut room = Room::new();
-        open(&mut room, 1, "k = 2\n\n  Manipulate[Plot[k Sin[a x], {x, 0, 2 Pi}, PlotStyle -> c], {{a, 3}, 1, 5, 0.5}, {c, {Red, Blue}}]\n\n  Manipulate[n^2, {n, 2, 9, 1}]\n");
+        open(&mut room, 1, "k = 2\n\n  manipulate(|a, c| plot(|x| k*sin(a*x), 0..2*pi, {style: c}), {range: 1..5, start: 3, step: 0.5}, [red, blue])\n\n  manipulate(|n| n**2, {range: 2..9, step: 1})\n");
         let mut news = Vec::new();
         while let Some(n) = room.step() {
             news.extend(n.changed);
@@ -599,10 +612,15 @@ mod tests {
 
     #[test]
     fn answers_read_short_and_quiet_definitions_show_their_text() {
-        assert_eq!(printer::to_text(&rounded(&Expr::call("List", [Expr::Real(9316.656073805196), Expr::Real(-0.1), Expr::int(12345678901)]))), "{9316.6561, -0.1, 12345678901}");
-        assert_eq!(printer::to_text(&rounded(&Expr::PackedF64([2].into(), [0.1 + 0.2, 21.022039638771556].into()))), "{0.3, 21.02204}");
+        assert_eq!(printer::to_text(&rounded(&Expr::call("List", [Expr::Real(9316.656073805196), Expr::Real(-0.1), Expr::int(12345678901)]))), "[9316.6561, -0.1, 12345678901]");
+        assert_eq!(printer::to_text(&rounded(&Expr::PackedF64([2].into(), [0.1 + 0.2, 21.022039638771556].into()))), "[0.3, 21.02204]");
         let mut room = Room::new();
-        open(&mut room, 1, "a = Range[4];\n");
-        assert_eq!(room.step().unwrap().symbols[0].value, "Range[4]");
+        open(&mut room, 1, "a = range(4)\n\nf = |x, y| a[0]*x + y\n\nfn g(t) { t**2 }\n");
+        let news = room.step().unwrap();
+        let symbols: Vec<_> = news.symbols.iter().map(|s| (&*s.name, &*s.kind, &*s.value)).collect();
+        assert_eq!(symbols, [("a", "list of 4", "[1, 2, 3, 4]"), ("f(x, y)", "function", "x + y"), ("g(t)", "function", "t**2")]);
+        // A list says its value where its text does not; a function is what it says.
+        assert!(matches!(&news.changed[0].1.answer, Answer::Formula(_, text) if text == "[1, 2, 3, 4]"));
+        assert!(news.changed[1..].iter().all(|c| matches!(c.1.answer, Answer::None)));
     }
 }

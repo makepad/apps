@@ -6,42 +6,42 @@ An endless sum can have an end value. This chapter shows when it has one, and a 
 
 Walk half the way to 1, then half of what is left, and so on. You never arrive, and you come as close as anyone wants. That is all that "the sum is 1" means.
 
-n = 5 from 1 to 12 step 1
+steps = slider(5, 1..12, 1)
 
-  Plot[{1 - 2^(-Floor[x]), 1}, {x, 0, n}, PlotRange -> {0, 1.1}, GridLines -> True, AspectRatio -> 0.36]
+  plot(|x| [1 - 2**(-floor(x)), 1], 0..steps, {range: 0..1.1, grid: true, aspect: 0.36})
 
-  Sum[1/2^k, {k, 1, Infinity}]
+  sum(|k| 1/2**k, 1..inf)
 
 ## The wall of a power series
 
 With $x$ in place of one half, $1 + x + x^2 + x^3$ and so on ends at $1/(1 - x)$, while $x$ lies between $-1$ and 1.
 
-order = 6 from 1 to 30 step 1
+order = slider(6, 1..30, 1)
 
-  Plot[{1/(1 - x), Sum[x^k, {k, 0, order}]}, {x, -1.8, 1.8}, PlotRange -> {-3, 6}, GridLines -> True, AspectRatio -> 0.45]
+  plot(|x| [1/(1 - x), sum(|k| x**k, 0..=order)], -1.8..1.8, {range: -3..6, grid: true, aspect: 0.45})
 
 Give it more terms. Inside the wall the two curves become one, and outside they part ever faster. The formula $1/(1 - x)$ has a value at $x = -1.5$ all the same, but the sum cannot reach it.
 
-> (1 - x) (1 + x + x^2 + x^3) == 1 - x^4 -- all that is left over is the last power
+> (1 - x)*(1 + x + x**2 + x**3) == 1 - x**4 -- all that is left over is the last power
 
 ## Slow sums
 
 The terms of $1 + 1/2 + 1/3$ and so on go to 0, and still the sum grows past every bound. With squares it stops at a famous number.
 
-  ListLinePlot[{Accumulate[Table[1/k, {k, 1, 60.0}]], Accumulate[Table[1/k^2, {k, 1, 60.0}]]}, GridLines -> True, AspectRatio -> 0.4]
+  list_line_plot([accumulate(table(|k| 1/k, 1..=60)), accumulate(table(|k| 1/k**2, 1..=60))], {grid: true, aspect: 0.4})
 
-  Sum[1/k^2, {k, 1, Infinity}]
+  sum(|k| 1/k**2, 1..inf)
 
 What has a circle to do with square numbers? Riemann's function is the reason, and you have just met it.
 
 ## Zeta
 
-Write $Zeta[s]$ for the sum of all $1/k^s$. For $s > 1$ it has a value, and at $s = 1$ stands the wall.
+Write $zeta(s)$ for the sum of all $1/k^s$. For $s > 1$ it has a value, and at $s = 1$ stands the wall.
 
-s = 2 from 1.1 to 6 step 0.1
+s = slider(2, 1.1..6, 0.1)
 
-  Plot[{Zeta[x], 1}, {x, 1.02, 6}, PlotRange -> {0, 6}, GridLines -> True, AspectRatio -> 0.4]
+  plot(|x| [zeta(x), 1], 1.02..6, {range: 0..6, grid: true, aspect: 0.4})
 
-  N[Zeta[s]]
+  n(zeta(s))
 
 As with $1/(1 - x)$, there turns out to be one natural function that goes on behind the wall. The zeros everybody looks for lie there.

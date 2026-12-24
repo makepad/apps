@@ -47,15 +47,15 @@ Let the server compress: gzip or brotli make the download about a quarter of the
 ```
 # A chapter
 ## A step
-Words with $x^2$ in them.
+Words with $x**2$ in them, or $\alpha^2$ in TeX.
 
-a = 2 from 0 to 5 step 0.1
+a = slider(2, 0..5, 0.1)
 
-f(x) = Sin[a x]
+f = |x| sin(a*x)
 
-  Plot[f(x), {x, -5, 5}]
+  plot(f, -5..5, {grid: true})
 
-> Sin[x]^2 + Cos[x]^2 == 1 -- why it holds
+> sin(x)**2 + cos(x)**2 == 1 -- why it holds
 ```
 
-A line that starts with two spaces is a formula whose answer or picture is shown. `from .. to .. step` gives a number its slider. Lines with `>` are claims; `> = ...` goes on from the line above.
+The language is Splash. A line that starts with two spaces is a formula whose answer or picture is shown. `slider(start, from..to, step)` gives a number its slider, `|x| ...` or `fn f(x) { ... }` makes a function, and options are an object at the end. Lines with `>` are claims; `> = ...` goes on from the line above.

@@ -134,12 +134,27 @@ pub enum Setting {
 }
 
 /// Calls that hold drawing instructions rather than a formula.
-const DRAWING: &[&str] = &["Graphics", "Graphics3D", "GraphicsRow", "GraphicsGrid", "GeoGraphics", "Show", "Audio", "Sound"];
+const DRAWING: &[&str] = &["graphics", "graphics_3d", "graphics_row", "graphics_column", "graphics_grid", "geo_graphics", "show", "manipulate", "audio", "sound"];
 
 pub fn call_head(node: &SyntaxNode) -> Option<(&str, &[SyntaxNode])> {
-    let SyntaxKind::Call(_) = node.kind else { return None };
+    let SyntaxKind::Call = node.kind else { return None };
     let (head, args) = node.children.split_first()?;
     if let SyntaxKind::Name(name) = &head.kind { Some((name, args)) } else { None }
+}
+
+/// Whether a function draws data or functions, with its options as an object at the end.
+pub fn is_plot(name: &str) -> bool {
+    name.contains("plot") || name.ends_with("chart") || name == "histogram"
+}
+
+/// The value a definition gives its name: of one with a slider the number that slides.
+pub fn value_node(root: &SyntaxNode) -> Option<&SyntaxNode> {
+    let SyntaxKind::Define(_) = root.kind else { return None };
+    let value = root.children.first()?;
+    match call_head(value) {
+        Some(("slider", [number, ..])) => Some(number),
+        _ => Some(value),
+    }
 }
 
 pub fn setting(block: &Block, formula: &Formula) -> Setting {
@@ -148,13 +163,18 @@ pub fn setting(block: &Block, formula: &Formula) -> Setting {
         if text.chars().count() > 66 { text.chars().take(65).chain(['…']).collect() } else { text }
     };
     let Ok(syntax) = &formula.syntax else { return Setting::Code(code()) };
+    // A slider is drawn below its number.
+    if let (Some(_), Some(number)) = (block.control(), value_node(&syntax.root)) {
+        let mut root = syntax.root.clone();
+        root.children = vec![number.clone()];
+        return Setting::Math(MathNode::Group(typeset::syntax(&Syntax { source: syntax.source.clone(), root })));
+    }
     match call_head(&syntax.root) {
         Some((head, _)) if DRAWING.contains(&head) => Setting::Code(code()),
-        Some((head, args)) if head.contains("Plot") => {
+        Some((head, args)) if is_plot(head) => {
             // The options say how it looks, which the picture shows.
-            let is_option = |n: &SyntaxNode| n.kind == SyntaxKind::Infix("->");
             let mut root = syntax.root.clone();
-            root.children.truncate(1 + args.iter().take_while(|a| !is_option(a)).count());
+            root.children.truncate(1 + args.iter().take_while(|a| !matches!(a.kind, SyntaxKind::Object(_))).count());
             let kept = Syntax { source: syntax.source.clone(), root };
             Setting::Math(MathNode::Group(typeset::syntax(&kept)))
         }
@@ -184,11 +204,11 @@ fn digits_of(value: f64, step: f64) -> String {
     if text.trim_start_matches(['-', '0', '.']).is_empty() { "0".into() } else { text }
 }
 
-/// The number on the right side of `a = 2`, and where it is within the block.
+/// The number of `a = 2` or `a = slider(2, 0..5)`, and where it is within the block.
 pub fn defined_value(block: &Block) -> Option<(f64, std::ops::Range<usize>)> {
-    let (BlockKind::Definition(s) | BlockKind::Manipulate(s)) = &block.kind else { return None };
-    let rhs = s.formula.syntax.as_ref().ok()?.root.children.get(1)?;
-    let span = s.formula.span.start + rhs.span.start..s.formula.span.start + rhs.span.end;
+    let BlockKind::Definition(s) = &block.kind else { return None };
+    let value = value_node(&s.formula.syntax.as_ref().ok()?.root)?;
+    let span = s.formula.span.start + value.span.start..s.formula.span.start + value.span.end;
     Some((block.text[span.clone()].replace(' ', "").parse().ok()?, span))
 }
 
@@ -484,7 +504,7 @@ impl ValueSlider {
         }
     }
 
-    /// Shows a control of a `Manipulate`, which does not run by itself.
+    /// Shows a control of a `manipulate`, which does not run by itself.
     pub fn set_knob(&mut self, cx: &mut Cx, knob: &Knob) {
         self.set(cx, &knob.name, knob.value, knob.control, false);
         self.still = true;
@@ -843,13 +863,16 @@ mod tests {
 
     #[test]
     fn plots_are_set_without_their_options_and_drawings_as_text() {
-        let document = Document::parse("a = -1.5 from -2 to 2\n\n  Plot[Sin[a x], {x, 0, 1}, GridLines -> True]\n\n  Graphics[{Point[{0, 0}]}]\n");
+        let document = Document::parse("a = slider(-1.5, -2..2)\n\n  plot(|x| sin(a*x), 0..1, {grid: true})\n\n  graphics([point([0, 0])])\n");
         let blocks: Vec<_> = document.blocks().map(|b| b.1.clone()).collect();
         let (value, span) = defined_value(&blocks[0]).unwrap();
         assert_eq!((value, &blocks[0].text[span]), (-1.5, "-1.5"));
-        let Setting::Math(node) = setting(&blocks[1], blocks[1].formulas()[0]) else { panic!() };
-        let latex = typeset::latex(&[node]);
-        assert!(latex.contains("sin") && !latex.contains("GridLines"), "{latex}");
-        assert!(matches!(setting(&blocks[2], blocks[2].formulas()[0]), Setting::Code(t) if t.starts_with("Graphics[")));
+        let latex = |i: usize| match setting(&blocks[i], blocks[i].formulas()[0]) {
+            Setting::Math(node) => typeset::latex(&[node]),
+            Setting::Code(code) => panic!("{code}"),
+        };
+        assert!(latex(0).contains("1.5") && !latex(0).contains("slider"), "{}", latex(0));
+        assert!(latex(1).contains("sin") && !latex(1).contains("grid"), "{}", latex(1));
+        assert!(matches!(setting(&blocks[2], blocks[2].formulas()[0]), Setting::Code(t) if t.starts_with("graphics(")));
     }
 }

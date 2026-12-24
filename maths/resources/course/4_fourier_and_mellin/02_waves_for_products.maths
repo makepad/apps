@@ -6,44 +6,50 @@ Fourier's waves repeat when you add. Primes live in a world of multiplying, and 
 
 $x^{i g}$ is a turn by the angle $g \log x$. Its real part swings once more each time $x$ grows by the same factor.
 
-g = 14.13 from 1 to 40 step 0.01
+g = slider(14.13, 1..40, 0.01)
 
-  Plot[Cos[g Log[x]], {x, 1, 40}, GridLines -> True, AspectRatio -> 0.32]
+  plot(|x| cos(g*ln(x)), 1..40, {grid: true, aspect: 0.32})
 
-> Exp[I g Log[x]] == Cos[g Log[x]] + I Sin[g Log[x]]
+> exp(i*g*ln(x)) == cos(g*ln(x)) + i*sin(g*ln(x))
 
 On a ruler of logarithms it is an ordinary wave.
 
-  Plot[Cos[g u], {u, 0, 3.7}, GridLines -> True, AspectRatio -> 0.32]
+  plot(|v| cos(g*v), 0..3.7, {grid: true, aspect: 0.32})
 
 ## One wave for one zero
 
 Every zero $1/2 + i g$ of zeta gives such a wave, $x^{1/2}$ tall and divided by the size of the zero. This is the first one.
 
-zero(k) = Im[ZetaZero[k]]
+height = |k| n(im(zeta_zero(k)))
 
-which = 1 from 1 to 30 step 1
+which = slider(1, 1..30, 1)
 
-  Plot[-2 Sqrt[x] Cos[N[zero(which)] Log[x] - ArcTan[2 N[zero(which)]]]/Sqrt[1/4 + N[zero(which)]^2], {x, 1, 50}, GridLines -> True, AspectRatio -> 0.32]
+wave = |x, h| -2*sqrt(x)*cos(h*ln(x) - atan(2*h))/sqrt(1/4 + h**2)
+
+  plot(|x| wave(x, height(which)), 1..50, {grid: true, aspect: 0.32})
 
 ## Add them up and there are primes
 
 Start with the straight line $x$ and add wave after wave. Steps appear at 2, 3, 4, 5, 7, 8, 9, 11, though nobody has put in a prime.
 
-nz = 3 from 1 to 60 step 1
+count = slider(3, 1..60, 1)
 
-  Plot[{ChebyshevPsi[x], ExplicitPsi[x, nz]}, {x, 2, 30}, GridLines -> True, AspectRatio -> 0.45]
+  plot(|x| [chebyshev_psi(x), explicit_psi(x, count)], 2..30, {grid: true, aspect: 0.45})
 
 ## And the other way round
 
 Take waves at the speeds $\log p$ of the prime powers instead. Their sum has its peaks right where the zeros are.
 
-upto = 60 from 5 to 300 step 5
+upto = slider(60, 5..300, 5)
 
-powers = Select[Range[2, upto], Length[FactorInteger[#]] == 1 &];
+powers = select(range(2, upto), |k| length(factor_integer(k)) == 1)
 
-  Plot[Evaluate[-Total[Map[N[Log[FactorInteger[#][[1, 1]]]/Sqrt[#]] Cos[t N[Log[#]]] &, powers]]], {t, 5, 40}, GridLines -> True, AspectRatio -> 0.36]
+weights = powers.map(|k| n(ln(factor_integer(k)[0][0])/sqrt(k)))
 
-  N[Table[zero(k), {k, 1, 6}]]
+speeds = powers.map(|k| n(ln(k)))
+
+  plot(|t| -total(weights*cos(t*speeds)), 5..40, {grid: true, aspect: 0.36})
+
+  table(height, 1..=6)
 
 Primes and zeros are each other's spectrum.

@@ -220,7 +220,7 @@ impl App {
             self.shown_panes = None;
             self.settings_swipe = None;
             self.channel_page = ChannelPage::Views;
-            if matches!(cx.os_type(), OsType::Macos) {
+            if draws_mac_caption(cx) {
                 self.panel.widget(cx, ids!(mac_lights_space)).set_visible(cx, true);
                 let handle = self.panel.widget(cx, ids!(caption_handle));
                 let region = (!handle.is_empty()).then(|| (handle, Vec::new()));
@@ -243,7 +243,7 @@ impl App {
         if inst(cx).usb_gadget.open && self.panel.widget(cx, ids!(usb_gadget_workspace)).area().rect(cx).contains(pos) {
             return false;
         }
-        if matches!(cx.os_type(), OsType::Macos) && self.panel.widget(cx, ids!(caption_handle)).area().rect(cx).contains(pos) {
+        if draws_mac_caption(cx) && self.panel.widget(cx, ids!(caption_handle)).area().rect(cx).contains(pos) {
             return false;
         }
         if !inst(cx).focus && self.panel.widget(cx, ids!(controls_drawer)).area().rect(cx).contains(pos) {
@@ -905,6 +905,12 @@ fn visible_in_panel(cx: &Cx, panel: &WidgetRef, widget: &WidgetRef) -> bool {
         uid = parent;
     }
     true
+}
+
+/// On macOS the panel's own corner drags the window, beside the lights macOS draws. Under a
+/// window manager the window has the stock caption instead (`caption_under_wm`).
+fn draws_mac_caption(cx: &Cx) -> bool {
+    matches!(cx.os_type(), OsType::Macos) && !under_wm(cx)
 }
 
 fn sync_label<T: AsRef<str>>(cx: &mut Cx, panel: &WidgetRef, path: &[LiveId], text: impl FnOnce(&mut Cx) -> T) -> bool {

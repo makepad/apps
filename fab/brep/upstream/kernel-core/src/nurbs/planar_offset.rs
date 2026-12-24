@@ -43,7 +43,9 @@
 //! |B'|^3)` with `c = B' x B''`, so `O` runs the way `B` does wherever `1 + d c / |B'|^3`
 //! stays positive. A fit is refused (`None`) unless that factor is proved at least
 //! [`MIN_SPEED_RATIO`] everywhere: there the offset folds (the distance passes a radius of
-//! curvature on the concave side) and is not one curve.
+//! curvature on the concave side) and is not one curve. The floor may be low because the
+//! distance bound does not use it, and because the fit is also proved to run forward itself
+//! (`F' . B' > 0`), so a fit near a short `O'` does not turn back.
 
 use crate::math::Point2;
 
@@ -259,7 +261,7 @@ fn dot_poly(a: &[Point2], b: &[Point2]) -> Vec<f64> {
 
 /// The proved bound of `|F - O|` for the profile piece `bz` and the fitted piece `fz`, both
 /// on the same span (their own `[0, 1]`), offset `d`, split while it is over `tol`; `None` where `F` is not proved on the
-/// offset's side or the offset not regular ([`MIN_SPEED_RATIO`]) within the splits.
+/// offset's side and forward or the offset not regular ([`MIN_SPEED_RATIO`]) within the splits.
 fn piece_bound(
     bz: &[Point2],
     fz: &[Point2],
@@ -310,7 +312,10 @@ fn piece_bound(
     // F on the offset's side: p d >= 0
     let pd = scale(&p, d);
     let side = coeff_min(&pd) >= 0.0;
-    if !(regular && side && s_min > ROUNDING * s_mag && s_min > 0.0) {
+    // the fit itself runs forward: F' . B' > 0 (O' may be as short as MIN_SPEED_RATIO |B'|, and
+    // a fit near O in position alone could turn back there)
+    let forward = coeff_min(&dot_poly(&hodograph(fz), &b1)) > 0.0;
+    if !(regular && side && forward && s_min > ROUNDING * s_mag && s_min > 0.0) {
         return try_split(bz, fz);
     }
     let p2 = product(&p, &p);
@@ -806,4 +811,4 @@ pub fn min_offset_radius(pieces: &[ProfilePiece], d_sign: f64) -> Option<f64> {
 #[cfg(test)]
 #[path = "planar_offset_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0025, patch 0026, T1.

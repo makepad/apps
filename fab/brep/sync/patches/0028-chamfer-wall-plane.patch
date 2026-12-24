@@ -1,0 +1,66 @@
+Solidsync-Patch: 0028 chamfer-wall-plane
+Crate: upstream/blend
+What: The traced chamfer tries the closed form of patch 0023 before it solves a chord at every station, as the round already does.
+Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Why: A traced chamfer that patch 0029 does not take still gets the compact net.
+Guard: makepad-csg-brep-model/lib::ellipse_and_circle_extrude_top_bevel_fast_and_watertight; makepad-csg-brep-model/lib::ellipse_near_curvature_limit_builds_compact_and_overflow_refuses_instantly
+Upstreamable: yes: the chamfer's counterpart of the round's existing call
+Files: src/blend/fillet_solver/p1.rs base=cb354975ea99d8e7d3a7509e477dab549286067530100f8aba3c9690fda45194 result=918af765b43f54393ba3167198e1549fd30a34f2f5f47b5061e33e91de683fe5
+Files: src/blend/fillet_standard_solver/p2.rs base=d3955449013bd59d18532aba710d10f32b64b3663cf2e1b8224121a482515a86 result=e982b8507aae91fa928ac2a678e6ba0164d05ed834a612341b97898614a8a96f
+---
+diff --git a/src/blend/fillet_solver/p1.rs b/src/blend/fillet_solver/p1.rs
+index 86dde8e..d9440b3 100644
+--- a/src/blend/fillet_solver/p1.rs
++++ b/src/blend/fillet_solver/p1.rs
+@@ -497,7 +497,8 @@ impl FilletSurfaceGenerator {
+             }
+         }
+         // (a chamfer between NURBS faces is its definition, the chord: #2486)
+-        if let (Self::Linear, Some(ball), Some(center)) = (&*self, ball, center_line.as_deref()) {
++        if let (Self::Linear, Some(ball), Some(center)) = (&*self, ball, center_line.as_deref_mut())
++        {
+             if let Some(s) = LinearCrossSectionFsg.definition_surface(
+                 k,
+                 approx_tol_3d,
+diff --git a/src/blend/fillet_standard_solver/p2.rs b/src/blend/fillet_standard_solver/p2.rs
+index 42b7512..852eeb6 100644
+--- a/src/blend/fillet_standard_solver/p2.rs
++++ b/src/blend/fillet_standard_solver/p2.rs
+@@ -3699,7 +3699,7 @@ impl super::p1::LinearCrossSectionFsg {
+         k: &Kernel,
+         approx_tol_3d: f64,
+         solver_type: FilletSolverType,
+-        center_line: &BSplineCurve,
++        center_line: &mut BSplineCurve,
+         rails: [&mut BSplineCurve; 2],
+         surfaces: [&Surface; 2],
+         uv: [&mut BSplineCurve; 2],
+@@ -3827,6 +3827,28 @@ impl super::p1::LinearCrossSectionFsg {
+                 chamfer,
+             );
+         }
++        // a straight chord between a plane and a wall pushed straight out of it: the chamfer on
++        // the profile's own parameter, its rows in closed form and its edges one compact spline
++        // each (`fillet_section::wall_plane`); anything else falls through to `build_chord`
++        let [uv_a, uv_b] = uv;
++        {
++            use crate::blend::fillet_section::wall_plane::wall_and_plane_chamfer;
++            match wall_and_plane_chamfer(
++                k,
++                approx_tol_3d,
++                center_line,
++                [&mut *rail1, &mut *rail2],
++                bases,
++                [&mut *uv_a, &mut *uv_b],
++                offsets,
++                chamfer,
++            ) {
++                Ok(Some(s)) => return Ok(Some(s)),
++                Err(e) if e.is_cancelled() => return Err(e),
++                Ok(None) | Err(_) => {}
++            }
++        }
++        let uv = [uv_a, uv_b];
+         let mut gn = GnSectionFsg::chord();
+         gn.build_chord(
+             k,

@@ -1,0 +1,348 @@
+Solidsync-Patch: 0024 wall-plane-direct-build
+Crate: upstream/kernel-core
+What: Adds `wall_and_plane_direct`, the closed form built from the two faces and the seam's station on the profile's own parameter. The wall may also be a surface of extrusion.
+Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Why: The closed form replaces the traced curves, so the trace is only needed for its first station. The build shares one core with the traced entry.
+Guard: makepad-csg-brep-kernel-core/lib::the_direct_build_runs_on_the_profile_s_own_parameter; makepad-csg-brep-model/lib::ellipse_and_circle_extrude_top_bevel_fast_and_watertight
+Upstreamable: yes: the traced entry keeps its checks and calls the same core
+Files: src/blend/fillet_section/wall_plane.rs base=83b89c2ff7e8dcac2763963718ecc67f604582c3068f2d236cd6349e87444ae0 result=38ecc20dad04518195b6bbe368ee5db71d68794ed04fd6d4406fa66409bdc9c6
+---
+diff --git a/src/blend/fillet_section/wall_plane.rs b/src/blend/fillet_section/wall_plane.rs
+index b4f9643..240e91e 100644
+--- a/src/blend/fillet_section/wall_plane.rs
++++ b/src/blend/fillet_section/wall_plane.rs
+@@ -121,11 +121,13 @@ struct Wall {
+ }
+ 
+ impl Wall {
+-    fn of(s: &Surface, plane_n: Vec3) -> Result<Option<Self>> {
+-        let SurfaceKind::BSpline(bs) = s.kind() else {
+-            return Ok(None);
++    fn of(k: &Kernel, s: &Surface, plane_n: Vec3) -> Result<Option<Self>> {
++        let bs_cow: std::borrow::Cow<'_, BSplineSurface> = match s.kind() {
++            SurfaceKind::BSpline(bs) => std::borrow::Cow::Borrowed(bs),
++            SurfaceKind::SurfOfExtrusion(ext) => ext.base_with_nurb(k)?,
++            _ => return Ok(None),
+         };
+-        let c = bs.canonical()?;
++        let c = bs_cow.canonical()?;
+         if !c.weights.is_empty() {
+             let w0 = c.weights.first().copied().unwrap_or(1.0);
+             if c.weights
+@@ -211,16 +213,14 @@ impl Wall {
+ }
+ 
+ /// A curve of `degree` on the round's s from its control points (3D, or uv with z 0).
+-fn curve_like(
+-    model: &BSplineCurve,
++fn curve_canonical(
+     dim: u64,
+     degree: usize,
+     cps: &[Point3],
+     knots: &[f64],
+     mults: &[usize],
+ ) -> Result<BSplineCurve> {
+-    let mut c = model.clone();
+-    c.set_canonical(&CanonicalData {
++    BSplineCurve::create_canonical(&CanonicalData {
+         dim,
+         degree,
+         control_points: cps,
+@@ -230,8 +230,20 @@ fn curve_like(
+         knot_type: KnotType::Unspecified,
+         weights: None,
+         trim: None,
+-    })?;
+-    Ok(c)
++    })
++}
++
++/// Output of [`wall_and_plane_direct`]: the certified blend surface, its centre line, the two
++/// 3D rails, and their 2D UV curves on the two support surfaces.
++pub struct WallPlaneDirect {
++    /// Certified procedural blend surface (round or straight-chord chamfer).
++    pub surface: Surface,
++    /// Centre-line 3D B-spline curve.
++    pub center: BSplineCurve,
++    /// 3D rail curves on supports 0 and 1.
++    pub rails: [BSplineCurve; 2],
++    /// 2D UV curves on supports 0 and 1.
++    pub uvs: [BSplineCurve; 2],
+ }
+ 
+ /// A definition of one radius between such a pair, in closed form: the plane and its frame,
+@@ -284,7 +296,7 @@ impl ClosedForm {
+             _ => return Ok(None),
+         };
+         let iw = 1 - ip;
+-        let Some(wall) = Wall::of(if iw == 0 { f0 } else { f1 }, plane.n)? else {
++        let Some(wall) = Wall::of(k, if iw == 0 { f0 } else { f1 }, plane.n)? else {
+             return Ok(None);
+         };
+         let along = wall.push.dot(plane.n);
+@@ -392,6 +404,49 @@ pub fn wall_and_plane_chamfer(
+     wall_and_plane_build(k, tol, center, rails, faces, uvs, offsets, Some(chamfer))
+ }
+ 
++/// Build the closed-form wall-and-plane round or straight-chord chamfer directly from the
++/// support surfaces and seam station without running `c4_trace`. Returns `Ok(None)` when the
++/// faces are not a closed straight-extruded wall and perpendicular plane or any verification
++/// check declines.
++///
++/// # Errors
++///
++/// Propagates surface evaluation errors and cancellation; closed-form declines return `Ok(None)`.
++#[allow(clippy::too_many_arguments)]
++pub fn wall_and_plane_direct(
++    k: &Kernel,
++    tol: f64,
++    faces: [&Surface; 2],
++    sides: [f64; 2],
++    offsets: [f64; 2],
++    chamfer: Option<ChamferDefinition>,
++    centre0: Point3,
++    feet0: [Point3; 2],
++    edge_tan0: Vec3,
++) -> Result<Option<WallPlaneDirect>> {
++    if offsets.iter().any(|&r| !(r > 0.0 && r.is_finite())) || tol <= 0.0 || tol.is_nan() {
++        return Ok(None);
++    }
++    let Some(cf) = ClosedForm::of_offsets(k, faces, sides, offsets)? else {
++        return Ok(None);
++    };
++    let iw = 1 - cf.ip;
++    let foot_w = feet0[iw];
++    wall_and_plane_core(
++        k,
++        tol,
++        &cf,
++        faces,
++        sides,
++        offsets,
++        chamfer,
++        centre0,
++        foot_w,
++        edge_tan0,
++        None,
++    )
++}
++
+ #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+ fn wall_and_plane_build(
+     k: &Kernel,
+@@ -436,15 +491,70 @@ fn wall_and_plane_build(
+     let Some(cf) = ClosedForm::of_offsets(k, faces, sides, offsets)? else {
+         return Ok(None);
+     };
++    let iw = 1 - cf.ip;
++    let rail_w: &BSplineCurve = if iw == 0 { rail0 } else { rail1 };
++    let rw0 = rail_w.evaluate_point(c0)?;
++    let rw1 = rail_w.evaluate_point(c1)?;
++    if (rw1 - rw0).length() > tol {
++        return Ok(None);
++    }
++    let dr = rail_w.evaluate(c0, 1, false, false)?;
++    let Some(dr) = dr.get(1).copied() else {
++        return Ok(None);
++    };
++    let Some(built) = wall_and_plane_core(
++        k,
++        tol,
++        &cf,
++        faces,
++        sides,
++        offsets,
++        chamfer,
++        centre0,
++        rw0,
++        dr,
++        Some((c0, c1)),
++    )?
++    else {
++        return Ok(None);
++    };
++    let [r0, r1] = built.rails;
++    let [u0, u1] = built.uvs;
++    *rail0 = r0;
++    *rail1 = r1;
++    *uv0 = u0;
++    *uv1 = u1;
++    *center = built.center;
++    Ok(Some(built.surface))
++}
++
++#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
++fn wall_and_plane_core(
++    k: &Kernel,
++    tol: f64,
++    cf: &ClosedForm,
++    faces: [&Surface; 2],
++    sides: [f64; 2],
++    offsets: [f64; 2],
++    chamfer: Option<ChamferDefinition>,
++    centre0: Point3,
++    foot_w0: Point3,
++    tan0: Vec3,
++    target_interval: Option<(f64, f64)>,
++) -> Result<Option<WallPlaneDirect>> {
++    let [f0, f1] = faces;
+     let (ip, iw) = (cf.ip, 1 - cf.ip);
+     let wall_face = if iw == 0 { f0 } else { f1 };
+-    let rail_w: &BSplineCurve = if iw == 0 { rail0 } else { rail1 };
+     let (h, d) = (cf.h, cf.d);
+     let pieces = &cf.profile;
+     let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else {
+         return Ok(None);
+     };
+     let (ta, tb) = (first.a, last.b);
++    let (c0, c1) = target_interval.unwrap_or((ta, tb));
++    if c1 <= c0 || c1.is_nan() || c0.is_nan() {
++        return Ok(None);
++    }
+     // a closed profile, and a loop of the blend that starts at its start and runs its way
+     let (Some(&p_start), Some(&p_second), Some(&p_end)) =
+         (first.cps.first(), first.cps.get(1), last.cps.last())
+@@ -455,24 +565,15 @@ fn wall_and_plane_build(
+     if (gap.x * gap.x + gap.y * gap.y).sqrt() > tol * 1.0e-3 {
+         return Ok(None);
+     }
+-    let rw0 = rail_w.evaluate_point(c0)?;
+-    let rw1 = rail_w.evaluate_point(c1)?;
+-    if (rw1 - rw0).length() > tol {
+-        return Ok(None);
+-    }
+-    if (rw0 - cf.at(p_start, h)).length() > tol {
++    if (foot_w0 - cf.at(p_start, h)).length() > tol {
+         return Ok(None);
+     }
+-    let dr = rail_w.evaluate(c0, 1, false, false)?;
+     let d_prof = Point2::new(p_second.x - p_start.x, p_second.y - p_start.y);
+-    let Some(dr) = dr.get(1).copied() else {
+-        return Ok(None);
+-    };
+     let d3 = cf.ex * d_prof.x + cf.ey * d_prof.y;
+-    if dr.dot(d3) <= 0.0 {
++    if tan0.dot(d3) <= 0.0 {
+         return Ok(None);
+     }
+-    // the traced centre at the start is the closed form's
++    // the centre at the start is the closed form's
+     let len = (d_prof.x * d_prof.x + d_prof.y * d_prof.y).sqrt();
+     if len <= 0.0 {
+         return Ok(None);
+@@ -496,7 +597,7 @@ fn wall_and_plane_build(
+     if prof.points.len() != fit.curve.points.len() {
+         return Ok(None);
+     }
+-    // s from t: the traced interval, the same way
++    // s from t: the interval, the same way
+     let to_s = |t: f64| c0 + (t - ta) * (c1 - c0) / (tb - ta);
+     let mut s_knots: Vec<f64> = Vec::new();
+     let mut mults: Vec<usize> = Vec::new();
+@@ -591,31 +692,11 @@ fn wall_and_plane_build(
+             Point3::new(q.x, q.y, 0.0)
+         })
+         .collect();
+-    let (wall_uv_model, plane_uv_model) = if iw == 0 {
+-        (&*uv0, &*uv1)
+-    } else {
+-        (&*uv1, &*uv0)
+-    };
+-    let new_wall_uv = curve_like(
+-        wall_uv_model,
+-        wall_uv_model.dim,
+-        degree,
+-        &wall_uv,
+-        &s_knots,
+-        &mults,
+-    )?;
+-    let new_plane_uv = curve_like(
+-        plane_uv_model,
+-        plane_uv_model.dim,
+-        degree,
+-        &plane_uv,
+-        &s_knots,
+-        &mults,
+-    )?;
+-    let new_wall_rail = curve_like(rail_w, 3, degree, &wall_row, &s_knots, &mults)?;
+-    let plane_rail_model: &BSplineCurve = if ip == 0 { rail0 } else { rail1 };
+-    let new_plane_rail = curve_like(plane_rail_model, 3, degree, &plane_row, &s_knots, &mults)?;
+-    let new_centre = curve_like(center, 3, degree, &centre_row, &s_knots, &mults)?;
++    let new_wall_uv = curve_canonical(2, degree, &wall_uv, &s_knots, &mults)?;
++    let new_plane_uv = curve_canonical(2, degree, &plane_uv, &s_knots, &mults)?;
++    let new_wall_rail = curve_canonical(3, degree, &wall_row, &s_knots, &mults)?;
++    let new_plane_rail = curve_canonical(3, degree, &plane_row, &s_knots, &mults)?;
++    let new_centre = curve_canonical(3, degree, &centre_row, &s_knots, &mults)?;
+     // the result evaluates back onto its faces: the uv curves on the faces are the rails
+     // (rounding only), at every breakpoint and between (plain evaluations, cheap)
+     let check_tol = 1.0e-3 * tol;
+@@ -688,21 +769,21 @@ fn wall_and_plane_build(
+         }
+     }
+     let (r0, r1) = if iw == 0 {
+-        (new_wall_rail.clone(), new_plane_rail)
++        (new_wall_rail, new_plane_rail)
+     } else {
+-        (new_plane_rail, new_wall_rail.clone())
++        (new_plane_rail, new_wall_rail)
+     };
+     let (u0, u1) = if iw == 0 {
+         (new_wall_uv, new_plane_uv)
+     } else {
+         (new_plane_uv, new_wall_uv)
+     };
+-    *rail0 = r0;
+-    *rail1 = r1;
+-    *uv0 = u0;
+-    *uv1 = u1;
+-    *center = new_centre;
+-    Ok(Some(Surface::from(blend)))
++    Ok(Some(WallPlaneDirect {
++        surface: Surface::from(blend),
++        center: new_centre,
++        rails: [r0, r1],
++        uvs: [u0, u1],
++    }))
+ }
+ 
+ /// Whether `x` is above zero (false for NaN).
+@@ -1191,4 +1272,39 @@ mod tests {
+         let proved = super::super::recertify::recertify(&k, pb).expect("proved");
+         assert!(proved <= pb.bound(), "proved {proved} over the bound {}", pb.bound());
+     }
++
++    #[test]
++    fn the_direct_build_runs_on_the_profile_s_own_parameter() {
++        let (k, faces, _) = blob_round();
++        let sizes = ChamferDefinition::of_offsets([1.0, 1.0], core::f64::consts::FRAC_PI_2).unwrap();
++        for chamfer in [None, Some(sizes)] {
++            // the seam's station: the ball inside the wall and under the plane
++            let direct = |centre: Point3| {
++                wall_and_plane_direct(
++                    &k,
++                    1.0e-3,
++                    [&faces[0], &faces[1]],
++                    [-1.0, -1.0],
++                    [1.0, 1.0],
++                    chamfer,
++                    centre,
++                    [Point3::new(10.0, 0.0, -1.0), Point3::new(9.0, 0.0, 0.0)],
++                    Vec3::Y,
++                )
++                .unwrap()
++            };
++            let built = direct(Point3::new(9.0, 0.0, -1.0)).expect("built without a trace");
++            for c in built.rails.iter().chain(&built.uvs).chain([&built.center]) {
++                let i = c.natural_interval();
++                assert_eq!((i.min(), i.max()), (0.0, 6.0));
++            }
++            let SurfaceKind::ProceduralBlend(pb) = built.surface.kind() else {
++                panic!("the direct build is a blend by its definition")
++            };
++            let proved = super::super::recertify::recertify(&k, pb).expect("proved");
++            assert!(proved <= pb.bound());
++            // a station that is not the closed form's is left to the trace
++            assert!(direct(Point3::new(9.1, 0.0, -1.0)).is_none());
++        }
++    }
+ }

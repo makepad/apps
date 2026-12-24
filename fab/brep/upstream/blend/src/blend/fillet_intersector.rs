@@ -3563,4 +3563,4 @@ fn take_tangents(to: &mut TsectPnt, from: &TsectPnt) {
 #[cfg(test)]
 #[path = "fillet_intersector_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0027, T1.

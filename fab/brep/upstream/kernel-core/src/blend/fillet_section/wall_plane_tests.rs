@@ -151,4 +151,65 @@
         assert!(super::super::recertify::recertify(&k, &off).is_err());
     }
 
+    #[test]
+    fn a_closed_form_chamfer_is_proved_again_by_its_own_certificate() {
+        let (k, faces, inputs) = blob_round();
+        let [mut center, mut rail_w, mut rail_p, mut uv_w, mut uv_p] = inputs;
+        let sizes = ChamferDefinition::of_offsets([1.0, 1.0], core::f64::consts::FRAC_PI_2).unwrap();
+        let s = wall_and_plane_chamfer(
+            &k,
+            1.0e-3,
+            &mut center,
+            [&mut rail_w, &mut rail_p],
+            [&faces[0], &faces[1]],
+            [&mut uv_w, &mut uv_p],
+            [1.0, 1.0],
+            sizes,
+        )
+        .unwrap()
+        .expect("the closed form takes a chord between a plane and a wall pushed out of it");
+        let SurfaceKind::ProceduralBlend(pb) = s.kind() else {
+            panic!("the closed form is a blend by its definition")
+        };
+        // a ruled net: two rows
+        assert_eq!(pb.net().canonical().unwrap().v_degree, 1);
+        let proved = super::super::recertify::recertify(&k, pb).expect("proved");
+        assert!(proved <= pb.bound(), "proved {proved} over the bound {}", pb.bound());
+    }
+
+    #[test]
+    fn the_direct_build_runs_on_the_profile_s_own_parameter() {
+        let (k, faces, _) = blob_round();
+        let sizes = ChamferDefinition::of_offsets([1.0, 1.0], core::f64::consts::FRAC_PI_2).unwrap();
+        for chamfer in [None, Some(sizes)] {
+            // the seam's station: the ball inside the wall and under the plane
+            let direct = |centre: Point3| {
+                wall_and_plane_direct(
+                    &k,
+                    1.0e-3,
+                    [&faces[0], &faces[1]],
+                    [-1.0, -1.0],
+                    [1.0, 1.0],
+                    chamfer,
+                    centre,
+                    [Point3::new(10.0, 0.0, -1.0), Point3::new(9.0, 0.0, 0.0)],
+                    Vec3::Y,
+                )
+                .unwrap()
+            };
+            let built = direct(Point3::new(9.0, 0.0, -1.0)).expect("built without a trace");
+            for c in built.rails.iter().chain(&built.uvs).chain([&built.center]) {
+                let i = c.natural_interval();
+                assert_eq!((i.min(), i.max()), (0.0, 6.0));
+            }
+            let SurfaceKind::ProceduralBlend(pb) = built.surface.kind() else {
+                panic!("the direct build is a blend by its definition")
+            };
+            let proved = super::super::recertify::recertify(&k, pb).expect("proved");
+            assert!(proved <= pb.bound());
+            // a station that is not the closed form's is left to the trace
+            assert!(direct(Point3::new(9.1, 0.0, -1.0)).is_none());
+        }
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

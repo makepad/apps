@@ -35,11 +35,11 @@ const SHELL: &[Panel] = &[
     panel!(gallery_spectra, gallery),
     panel!(gallery_meters, gallery),
 ];
-const LOGIC: Panel = panel!(logic_pane, ids!(scope_scene), Some(id!(logic_mount)), "panels/logic_pane.splash");
+const LOGIC: Panel = panel!(logic_pane, ids!(signal_panes), Some(id!(logic_mount)), "panels/logic_pane.splash");
 const METER: Panel = panel!(meter_panel, ids!(instrument_workspace), Some(id!(meter_mount)), "panels/meter_panel.splash");
 const RAW: Panel = panel!(raw_workspace, ids!(instrument_workspace), Some(id!(raw_mount)), "panels/raw_workspace.splash");
 const FIXTURE: Panel = panel!(fixture_workspace, &[], Some(id!(fixture_mount)), "panels/fixture_workspace.splash");
-const USB: Panel = panel!(usb_gadget_workspace, &[], Some(id!(usb_mount)), "usb_gadget.splash",
+const USB: Panel = panel!(usb_gadget_workspace, ids!(scope_scene), Some(id!(usb_mount)), "usb_gadget.splash",
     "\nmod.dso.panels.usb_gadget_workspace = mod.widgets.UsbGadgetWorkspace{visible: false}");
 const AUDIO: Panel = panel!(audio_workspace, &[], Some(id!(audio_mount)), "audio.splash",
     "\nmod.dso.panels.audio_workspace = mod.widgets.AudioWorkspace{visible: false}");
@@ -173,6 +173,10 @@ impl App {
             self.has_logic_pane = true;
             self.logic_view_stamp = None;
         }
+        if panel.name == USB.name {
+            self.shown_usb = None;
+            self.shown_panes = None;
+        }
         if panel.name == SYSTEM.name {
             widget.widget(cx, ids!(data_log_open)).set_visible(cx, cfg!(target_os = "macos"));
             widget.widget(cx, ids!(desktop_navigation_hint)).set_visible(cx, matches!(cx.os_type(), OsType::Macos | OsType::Windows | OsType::LinuxWindow(_) | OsType::Web(_)));
@@ -207,7 +211,7 @@ impl App {
         if self.custom_layout { return; }
         let (raw, fixture, usb, audio, meter) = (s.raw.source.is_some(), s.fixture.open,
             s.usb_gadget.open, s.audio.open, s.meter());
-        if usb { self.mount(cx, USB); return; }
+        if usb { self.mount(cx, USB); }
         if audio { self.mount(cx, AUDIO); return; }
         if fixture { self.mount(cx, FIXTURE); return; }
         if raw { self.mount(cx, RAW); }

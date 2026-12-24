@@ -5,7 +5,7 @@ impl MatchEvent for App {
         #[cfg(target_os = "macos")]
         if self.logger.actions(cx, &self.ui, &self.panel, actions) { return; }
         self.safe_mode.handle_actions(cx, &self.ui, actions);
-        if self.handle_usb_gadget(cx,actions) { return; }
+        self.handle_usb_gadget(cx,actions);
         if self.handle_audio(cx,actions) { return; }
         self.handle_appearance(cx,actions);
         let clicks = self.panel.clicks(cx, actions);
@@ -53,6 +53,8 @@ impl MatchEvent for App {
             let mut plot = widget.borrow_mut::<plot::DsoPlot>();
             if let Some(down) = stage.finger_down(actions).filter(|d| d.is_primary_hit()) {
                 if self.pane_accepts_input(cx, down.abs) {
+                    // The scope's keys work again after typing in the USB terminal.
+                    if self.usb_typing(cx) { cx.set_key_focus(Area::Empty); }
                     if let Some(plot) = plot.as_mut() { plot.start_swipe(cx, down.abs, Some(down.digit_id)); }
                 }
             }

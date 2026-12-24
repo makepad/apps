@@ -81,10 +81,13 @@ mod.dso.layout(SolidView{
     draw_bg +: {theme_surface: instance(#x06120d) pixel: fn(){return self.theme_surface}}
     instrument_workspace := View{width: Fill height: Fill flow: Overlay
     scope_scene := View{width: Fill height: Fill flow: Down new_batch: true
-        scope_panel := View{width: Fill height: Fill{weight: 2} new_batch: true cursor: MouseCursor.Default grab_key_focus: false
-            plot := DsoPlot{}
+        signal_panes := View{width: Fill height: Fill{weight: 2} flow: Down
+            scope_panel := View{width: Fill height: Fill{weight: 2} new_batch: true cursor: MouseCursor.Default grab_key_focus: false
+                plot := DsoPlot{}
+            }
+            logic_mount := Mount{}
         }
-        logic_mount := Mount{}
+        usb_mount := Mount{}
     }
     meter_mount := Mount{}
     raw_mount := Mount{}
@@ -106,11 +109,9 @@ mod.dso.layout(SolidView{
             fps_value := Caption{text: "— FPS" draw_text.color: #xe9eeef}
         }
         touch_unlock := ControlsKey{visible: false width: 125 text: "Unlock touch"}
-        usb_dev_open := ControlsKey{margin: Inset{right: 6} text: "USB Dev"}
         controls_toggle := ControlsKey{text: "Settings"}
     }
     }
     fixture_mount := Mount{}
-    usb_mount := Mount{}
     audio_mount := Mount{}
 })

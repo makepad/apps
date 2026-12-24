@@ -87,7 +87,7 @@ impl Instrument {
         self.pending_plot_tap = None;
         if self.focus != focus {
             self.focus = focus;
-            if focus { self.usb_gadget.close();self.network.visibility(false);self.audio.visibility(false);self.replay.close();self.fixture.stop();self.fixture.open=false;self.fra.open=false; self.generator_open = false; self.trigger_menu = false; self.confirm_default = false; }
+            if focus { self.network.visibility(false);self.audio.visibility(false);self.replay.close();self.fixture.stop();self.fixture.open=false;self.fra.open=false; self.generator_open = false; self.trigger_menu = false; self.confirm_default = false; }
             self.dirty = true;
         }
     }

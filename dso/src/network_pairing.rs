@@ -74,7 +74,7 @@ impl App {
         // Runs every frame: ask for no more than the stage.
         let (request, qr) = lan_api::hub().stage(api_pair::now_unix());
         let s = inst(cx);
-        let busy = s.touch_locked || s.usb_gadget.open || s.audio.open || s.fixture.open;
+        let busy = s.touch_locked || s.audio.open || s.fixture.open;
         if let Some(id) = &request {
             if !busy && s.network.pairing.announced.as_ref() != Some(id) {
                 s.network.pairing.announced = Some(id.clone());

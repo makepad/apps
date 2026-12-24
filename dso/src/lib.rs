@@ -384,6 +384,7 @@ pub struct App {
     #[rust] theme_palette_open: bool,
     #[rust] appearance_page: display_appearance::Page,
     #[rust] shown_usb: Option<usb_gadget_panel::Shown>,
+    #[rust] shown_panes: Option<panes::Panes>,
     #[rust] shown_audio: Option<audio_panel::Shown>,
     #[rust] settings_swipe: Option<settings_swipe::PageSwipe>,
     #[rust] controls_hint_until: Option<Instant>,
@@ -685,6 +686,7 @@ fn step_125(value: f64, up: bool) -> f64 {
 }
 
 mod app_display;
+mod panes;
 mod panels;
 mod app_actions;
 
@@ -722,7 +724,7 @@ impl AppMain for App {
                 _ => {}
             }
             if matches!(event,Event::Shutdown){
-                let s=inst(cx);s.fixture.stop();if let Some(c)=&s.capture{c.end();}
+                let s=inst(cx);s.fixture.stop();s.usb_gadget.close();if let Some(c)=&s.capture{c.end();}
                 // On the scope the process goes on, with another run of the app: a thread that
                 // stays keeps this run's memory.
                 #[cfg(not(target_arch = "wasm32"))]
@@ -736,10 +738,9 @@ impl AppMain for App {
                 return;
             }
             if self.display_service_timer.is_empty() { self.swap_layout(cx); }
-            let usb_open = inst(cx).usb_gadget.open;
             let audio = inst(cx).audio.open;
             let meter_open = inst(cx).fixture.open;
-            if !usb_open && !audio && !meter_open && self.handle_statistics_copy_event(cx, event) { return; }
+            if !audio && !meter_open && self.handle_statistics_copy_event(cx, event) { return; }
             // While the Safe Mode popup covers the scope, input goes to the popup through the widget tree alone.
             let safe_mode = self.safe_mode.visible();
             if inst(cx).touch_locked && !safe_mode {
@@ -770,10 +771,8 @@ impl AppMain for App {
                     return;
                 }
             }
-            if usb_open {
-                if matches!(event, Event::WindowLostFocus(_)) { inst(cx).usb_gadget.release_inputs(); }
-                if matches!(event, Event::KeyDown(k) if k.key_code == KeyCode::Escape) && !inst(cx).usb_gadget.owns_escape() { inst(cx).usb_menu(false); }
-            } else if audio {
+            if matches!(event, Event::WindowLostFocus(_)) { inst(cx).usb_gadget.release_inputs(); }
+            if audio {
                 if let Event::KeyDown(key) = event {
                     if key.key_code == KeyCode::Escape { let _ = inst(cx).audio_menu(false); }
                 }
@@ -809,7 +808,7 @@ impl AppMain for App {
                 _ => {}
             }
             if let Event::KeyDown(key) = event {
-                if !key.is_repeat && !key.modifiers.any() {
+                if !key.is_repeat && !key.modifiers.any() && !self.usb_typing(cx) {
                     let s = inst(cx);
                     match key.key_code {
                         KeyCode::KeyH => s.set_focus(!s.focus),

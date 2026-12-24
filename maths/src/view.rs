@@ -133,7 +133,7 @@ script_mod! {
                         tabs := Tabs{options: ["Course" "Showcases"] selected: 1 equal_width: true}
                     }
                     rail_list := PortalList{
-                        width: Fill height: Fill flow: Down
+                        width: Fill height: Fill flow: Down drag_scrolling: false
                         padding: Inset{top: 0 bottom: 12}
                         Summary := View{
                             width: Fill height: Fit flow: Down spacing: 9 padding: Inset{left: 16 right: 16 top: 8 bottom: 8}
@@ -206,7 +206,7 @@ script_mod! {
                 center := View{
                 width: Fill height: Fill flow: Down
                 book := PortalList{
-                    width: Fill height: Fill flow: Down
+                    width: Fill height: Fill flow: Down drag_scrolling: false
                     Title := Row{
                         padding: Inset{left: 28 right: 28 top: 26 bottom: 8}
                         column := View{
@@ -378,7 +378,7 @@ script_mod! {
                             }
                         }
                         pins := PortalList{
-                            width: Fill height: Fill flow: Down
+                            width: Fill height: Fill flow: Down drag_scrolling: false
                             Slider := View{
                                 width: Fill height: 34 padding: Inset{left: 14 right: 6} align: Align{y: 0.5}
                                 slider := ValueSlider{}

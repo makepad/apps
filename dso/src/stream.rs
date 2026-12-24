@@ -5,7 +5,7 @@
 use crate::capture::{Channel, Control, Coupling, Frame, Snapshot, TriggerSettings};
 use crate::capture::LogicSnapshot;
 use crate::host::{Instant, UnixStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[path = "logic_stream.rs"]
 pub(crate) mod logic_stream;
 #[cfg(not(target_arch = "wasm32"))]
@@ -57,11 +57,13 @@ struct Hub {
     changed: Condvar,
     epoch: Instant,
     control: Mutex<Option<ControlSink>>,
+    /// The app shuts down.
+    ended: AtomicBool,
 }
 
 impl Hub {
     fn new() -> Self {
-        Self { latest: Mutex::new(Latest::default()), changed: Condvar::new(), epoch: Instant::now(), control: Mutex::new(None) }
+        Self { latest: Mutex::new(Latest::default()), changed: Condvar::new(), epoch: Instant::now(), control: Mutex::new(None), ended: AtomicBool::new(false) }
     }
 
     fn publish(&self, snapshot: Option<&Snapshot>) {
@@ -160,6 +162,11 @@ fn hub() -> &'static Arc<Hub> {
         }
         hub
     })
+}
+
+/// The app shuts down: the LAN listener leaves once its host has closed the socket.
+pub(crate) fn end() {
+    if let Some(hub) = HUB.get() { hub.ended.store(true, Ordering::Release); }
 }
 
 pub fn publish(snapshot: Option<&Snapshot>) {
@@ -674,13 +681,13 @@ mod lan {
     use super::{*, viewer::*};
     use std::net::{Shutdown, TcpStream};
 
-    /// Accepts LAN subscribers for the life of the process. Early in boot the network
+    /// Accepts LAN subscribers for the life of the app. Early in boot the network
     /// stack can refuse the bind, so it is retried until it succeeds.
     #[cfg(makepad_os)]
     pub(super) fn listen(hub: Arc<Hub>) {
         let mut clients = Clients::default();
         let mut reported = None;
-        loop {
+        while !hub.ended.load(Ordering::Acquire) {
             match std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, TCP_STREAM_PORT)) {
                 Ok(listener) => {
                     eprintln!("DSO TCP waveform stream: 0.0.0.0:{TCP_STREAM_PORT}");
@@ -688,8 +695,8 @@ mod lan {
                     let error = loop {
                         match listener.accept() {
                             Ok((stream, _)) => clients.spawn(&hub, stream, serve_tcp_stream),
-                            Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
-                                | io::ErrorKind::ConnectionReset) => {}
+                            Err(e) if !hub.ended.load(Ordering::Acquire) && matches!(e.kind(), io::ErrorKind::Interrupted
+                                | io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset) => {}
                             Err(e) => break e,
                         }
                     };

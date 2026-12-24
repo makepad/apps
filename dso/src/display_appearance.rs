@@ -4,8 +4,9 @@ use crate::persistence::Persistence;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Theme {
-    Matrix, Unicorn,
+    Matrix,
     #[default]
+    Unicorn,
     Graphite, Amber, Glacier, Cobalt, Ember, Lagoon, Orchid, Paper,
 }
 
@@ -611,7 +612,7 @@ mod theme_tests {
 
     #[test]
     fn spectral_levels_stay_ordered_in_each_theme() {
-        assert_eq!(Theme::default(), Theme::Graphite);
+        assert_eq!(Theme::default(), Theme::Unicorn);
         let luminance = |c: Vec4f| {
             let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
             0.2126 * linear(c.x) + 0.7152 * linear(c.y) + 0.0722 * linear(c.z)
@@ -630,7 +631,8 @@ mod theme_tests {
         Theme::Unicorn.save(&path).unwrap();
         assert_eq!(Theme::parse(fs::read_to_string(&path).unwrap().trim()),Some(Theme::Unicorn));
         let mut state=Instrument::default();
-        state.apply_peer_theme(Theme::Unicorn); state.apply_peer_theme(Theme::Matrix);
+        state.apply_peer_theme(Theme::Graphite); state.apply_peer_theme(Theme::Matrix);
+        assert_eq!(state.theme,Theme::Matrix);
         assert_eq!(fs::read_to_string(&path).unwrap(),"unicorn\n");
         Theme::Matrix.save(&path).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(),"matrix\n");

@@ -10,7 +10,7 @@ let sheet_color = fn(uv: vec2, glass: vec4, accent: vec4) -> vec3 {
 
 mod.dso.panels.settings_modal = View{visible: false width: Fill height: Fill flow: Overlay align: Center
     settings_flat_backdrop := SolidView{width: Fill height: Fill
-        draw_bg +: {theme_glass: instance(#x1e3929) theme_accent: instance(#x38e58300)
+        draw_bg +: {theme_glass: instance(#x3e2d51) theme_accent: instance(#xe383e8ff)
             phase: uniform(0.0) opaque: uniform(0.72) sheet_size: uniform(vec2(0.0))
             pixel: fn(){
                 let p = abs((self.pos - vec2(0.5)) * self.rect_size)

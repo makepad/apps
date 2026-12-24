@@ -8,7 +8,7 @@ let Bar = Row{padding: Inset{left: 8 right: 8} spacing: 5}
 let Mono = Caption{padding: 0 margin: 0 draw_text.text_style: theme.font_code{font_size: 9}}
 let Plain = Caption{padding: 0 margin: 0 draw_text.text_style: theme.font_regular{font_size: 11}}
 let Plate = SolidView{align: Align{x: 0.5 y: 0.5} show_bg: true
-    draw_bg +: {theme_glass: instance(#x1e3929) pixel: fn(){
+    draw_bg +: {theme_glass: instance(#x3e2d51) pixel: fn(){
         let sdf = Sdf2d.viewport(self.pos * self.rect_size)
         sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, self.rect_size.y * 0.5)
         sdf.fill(vec4(self.theme_glass.rgb * 0.55, 1.0))
@@ -20,7 +20,7 @@ let ModePill = Pill{padding: Inset{left: 6 right: 6}}
 mod.widgets.UsbGadgetWorkspace = SolidView{
     width: Fill height: Fill{weight: 3} flow: Down show_bg: true new_batch: true
     // Dark on every theme: the labels and values on it are light.
-    draw_bg +: {theme_glass: instance(#x1e3929) pixel: fn(){return vec4(self.theme_glass.rgb * 0.34, 1.0)}}
+    draw_bg +: {theme_glass: instance(#x3e2d51) pixel: fn(){return vec4(self.theme_glass.rgb * 0.34, 1.0)}}
     usb_bar := View{width: Fill height: Fit flow: Right
         usb_link_bar := Bar{width: Fit height: 44
             Ink{padding: 0 margin: Inset{left: 2 right: 2} draw_text.color: #xc4a5ff draw_text.text_style: theme.font_bold{font_size: 12} text: "USB"}

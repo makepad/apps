@@ -5,7 +5,7 @@ use mod.dso.instrument_styles.*
 let Value = Ink{draw_text.text_style: theme.font_code{font_size: 14}}
 let Rule = SolidView{width: Fill height: 1 show_bg: true draw_bg.color: #xacc9c629}
 let Face = SolidView{width: Fill height: Fit show_bg: true
-    draw_bg +: {theme_glass: instance(#x1e3929) pixel: fn(){return vec4(self.theme_glass.rgb * 0.68, 1.0)}}
+    draw_bg +: {theme_glass: instance(#x3e2d51) pixel: fn(){return vec4(self.theme_glass.rgb * 0.68, 1.0)}}
 }
 let Tab = Key{
     draw_bg +: {

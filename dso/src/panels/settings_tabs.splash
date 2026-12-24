@@ -6,7 +6,7 @@ use mod.dso.panel_styles.*
 // The outlined tile identifies the editor independently of its input switch.
 let ChannelUnit = SolidView{width: Fill height: 52 flow: Right
     draw_bg +: {
-        signal: instance(#x98ddcc) selected: instance(0.0) theme_glass: instance(#x253a36)
+        signal: instance(#x98ddcc) selected: instance(0.0) theme_glass: instance(#x3e2d51)
         pixel: fn(){
             let size = self.rect_size
             let p = self.pos * size

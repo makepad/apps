@@ -133,7 +133,7 @@ script_mod! {
                 window.inner_size: vec2(1024, 600)
                 show_caption_bar: false
                 touch_first: true
-                pass.clear_color: #x101719
+                pass.clear_color: #x191127
                 body +: {
                     flow: Overlay padding: 0 spacing: 0
                     instrument_host := View{width: Fill height: Fill}

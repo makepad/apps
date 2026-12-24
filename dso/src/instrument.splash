@@ -56,7 +56,7 @@ let Key = ButtonFlat{
         text_style: theme.font_bold{font_size: 12}
     }
     draw_bg +: {
-        theme_glass: instance(#x1e3929) theme_accent: instance(#x38e58300)
+        theme_glass: instance(#x3e2d51) theme_accent: instance(#xe383e8ff)
         pixel: fn(){
             return glass_lens(self.pos, self.rect_size, 13.0, 0.0, self.hover, self.down, 0.0, self.theme_glass, self.theme_accent)
         }
@@ -78,7 +78,7 @@ let Mount = View{visible: false}
 
 mod.dso.layout(SolidView{
     width: Fill height: Fill flow: Overlay show_bg: true
-    draw_bg +: {theme_surface: instance(#x06120d) pixel: fn(){return self.theme_surface}}
+    draw_bg +: {theme_surface: instance(#x191127) pixel: fn(){return self.theme_surface}}
     instrument_workspace := View{width: Fill height: Fill flow: Overlay
     scope_scene := View{width: Fill height: Fill flow: Down new_batch: true
         signal_panes := View{width: Fill height: Fill{weight: 2} flow: Down
@@ -99,7 +99,7 @@ mod.dso.layout(SolidView{
         focus_spacer := View{width: Fill height: 1}
         fps_badge := SolidView{visible: false width: 65 height: 24 margin: Inset{right: 5 top: 8}
             align: Align{x: 0.5 y: 0.5}
-            draw_bg +: {theme_glass: instance(#x263036) pixel: fn(){
+            draw_bg +: {theme_glass: instance(#x3e2d51) pixel: fn(){
                 let size = self.rect_size
                 let sdf = Sdf2d.viewport(self.pos * size)
                 sdf.box(0.0, 0.0, size.x, size.y, 6.0)

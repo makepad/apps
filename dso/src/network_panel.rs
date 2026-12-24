@@ -25,7 +25,7 @@ mod browser {
     impl App {
         pub(super) fn tick_browser(&self, _cx: &mut Cx) {}
         pub(super) fn show_browser(&self, _cx: &mut Cx, _host_ip: Option<Ipv4Addr>) {}
-        pub(super) fn handle_browser(&self, _cx: &mut Cx, _actions: &Actions) -> bool { false }
+        pub(super) fn browser_click(&self, _cx: &mut Cx, _id: LiveId) -> bool { false }
     }
 }
 /// Pairing happens on the instrument itself, which a web page never is.
@@ -42,7 +42,7 @@ mod pairing {
         pub(super) fn show_pairing(&self, cx: &mut Cx, _host_ip: Option<Ipv4Addr>, _local: bool) {
             self.panel.widget(cx, ids!(pair_section)).set_visible(cx, false);
         }
-        pub(super) fn handle_pairing(&self, _cx: &mut Cx, _actions: &Actions) -> bool { false }
+        pub(super) fn pairing_click(&self, _cx: &mut Cx, _id: LiveId) -> bool { false }
     }
 }
 

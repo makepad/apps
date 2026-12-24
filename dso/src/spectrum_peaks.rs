@@ -3,12 +3,13 @@ use super::SpectralPeak;
 // Inspect maxima of the measured, one-sided RMS spectrum. An isolated Hann
 // lobe spans two natural (unpadded) bins to its first zero. Its sidelobes
 // then fall within 1/(π x (x²−1)) of the main amplitude, x in natural bins.
-pub(super) fn strongest(bins: &[f32], spacing: f64, natural: f64) -> Vec<SpectralPeak> {
-    let mut peaks = Vec::<SpectralPeak>::with_capacity(3);
-    if bins.len() < 3 { return peaks; }
+/// Puts the strongest peaks into the empty `peaks`.
+pub(super) fn strongest(bins: &[f32], spacing: f64, natural: f64, peaks: &mut Vec<SpectralPeak>) {
+    peaks.reserve_exact(3);
+    if bins.len() < 3 { return; }
     let last = bins.len() - 1;
     let max = bins.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
-    if !max.is_finite() { return peaks; }
+    if !max.is_finite() { return; }
     let floor = max - 90.0;
     let nyquist = last as f64 * spacing;
     for _ in 0..3 {
@@ -46,5 +47,4 @@ pub(super) fn strongest(bins: &[f32], spacing: f64, natural: f64) -> Vec<Spectra
         let Some(best)=best else { break; };
         peaks.push(best);
     }
-    peaks
 }

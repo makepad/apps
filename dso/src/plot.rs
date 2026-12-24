@@ -51,7 +51,7 @@ script_mod! {
     set_type_default() do #(DrawMeterKey::script_shader(vm)){
         ..mod.draw.DrawQuad,
         ..HalfInk
-        glass: #x1e3929 accent: #x38e583 state: vec2(0.0)
+        glass: #x3e2d51 accent: #xe383e8 state: vec2(0.0)
         pixel: fn() {
             let half = max(self.rect_size * 0.5 - vec2(1.3), vec2(1.0))
             let p = (self.pos - vec2(0.5)) * self.rect_size
@@ -89,7 +89,7 @@ script_mod! {
 
     mod.draw.DsoStroke = set_type_default() do #(DrawMeterStroke::script_shader(vm)){
         ..mod.draw.DrawQuad
-        ink: #xe4eb7d
+        ink: #xffda85
         segment: vec4(0.0)
         brush: vec2(0.0)
         stroke_length: varying(float)
@@ -164,8 +164,8 @@ script_mod! {
     set_type_default() do #(DrawPhosphor::script_shader(vm)){
         ..mod.draw.DrawQuad,
         ..HalfInk
-        ink: #xe4eb7d
-        tail_ink: #x35d781
+        ink: #xffda85
+        tail_ink: #xe383e8
         exposure: texture_2d(float)
         hits: texture_2d(float)
         // Number of observed acquisitions, last-only mask, brightness, legend.
@@ -213,8 +213,8 @@ script_mod! {
     set_type_default() do #(DrawWaterfall::script_shader(vm)){
         ..mod.draw.DrawQuad
         records: texture_2d(float)
-        ink: #xe4eb7d
-        tail_ink: #x35d781
+        ink: #xffda85
+        tail_ink: #xe383e8
         clock: vec4(0.0)
         pair: vec4(0.0)
         format: vec3(0.0)
@@ -315,11 +315,11 @@ script_mod! {
     }
 
     let SpectrumInk = {
-        fft_floor: uniform(#x141619)
-        fft_low: uniform(#x3a4149)
-        fft_mid: uniform(#x788792)
-        fft_high: uniform(#xbac8d0)
-        fft_peak: uniform(#xf5fafc)
+        fft_floor: uniform(#x191127)
+        fft_low: uniform(#x45356f)
+        fft_mid: uniform(#xbd56a3)
+        fft_high: uniform(#xffa77b)
+        fft_peak: uniform(#xfff4b5)
         fft_color: fn(t: float) -> vec3 {
             let p = mix(self.fft_floor.rgb, self.fft_low.rgb, smoothstep(0.0, 0.37, t))
             let q = mix(p, self.fft_mid.rgb, smoothstep(0.30, 0.66, t))
@@ -567,14 +567,14 @@ script_mod! {
             projection: fn(edge: float) -> vec2 {return vec2(mix(self.layers.z, self.layers.w, edge), 0.0)}
             pixel: fn() {return self.ink}
         }
-        trace_color: #xe4eb7d
-        phosphor_tail_color: #x35d781
+        trace_color: #xffda85
+        phosphor_tail_color: #xe383e8
         trigger_color: #xf8b56c
-        grid_color: #x273638
-        axis_color: #x4a5c5d
-        surface_color: #x10191b
-        draw_text +: {color: #x94a8a6 text_style: theme.font_code{font_size: 9}}
-        draw_readout +: {color: #xd1dfdb text_style: theme.font_code{font_size: 11}}
+        grid_color: #x3e2d51
+        axis_color: #x745987
+        surface_color: #x191127
+        draw_text +: {color: #xc4acd9 text_style: theme.font_code{font_size: 9}}
+        draw_readout +: {color: #xf4e9ff text_style: theme.font_code{font_size: 11}}
         draw_meter_label +: {color: #xeaf1ed text_style: theme.font_bold{font_size: 15}}
     }
     mod.widgets.DsoPreview = mod.widgets.DsoPlot{

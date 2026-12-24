@@ -780,7 +780,7 @@ mod tests {
         source.peer_channel = Some(Channel::Ch3);
         source.waterfall_depth = 0.83;
         source.appearance.transparency = 72;
-        source.theme = display_appearance::Theme::Unicorn;
+        source.theme = display_appearance::Theme::Graphite;
         source.trace_colors[2] = Some(vec4f(0.81, 0.6, 0.2, 1.));
         let display = Display::read(&source);
         for (fraction, phase) in [(-0.43, 0), (0.26, 0), (0.13, 1), (-0.82, 3), (0.89, 2)] {

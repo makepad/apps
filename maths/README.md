@@ -18,20 +18,29 @@ makepad run makepad-maths -- --course path/to/course
 
 ## The browser
 
-A page has no tutor, so the build leaves the `ai` feature out. From `apps/apps`:
+A page has no tutor, so the build leaves the `ai` feature out. There are two bundles, both plain folders of static files. From `apps/apps`:
 
 ```sh
-cargo makepad wasm --compiler=relax --link-table build -p makepad-maths --release --no-default-features
+# One thread: works on any static host.
+MAKEPAD_WASM_PREBUILT_STD=1 cargo makepad wasm --pack=app --panic=trap --no-location-detail --link-table --no-threads build -p makepad-maths --release --no-default-features
+
+# Threads: the book is evaluated beside the page, which never waits for it.
+cargo makepad wasm --compiler=relax --pack=app --panic=trap --no-location-detail --link-table build -p makepad-maths --release --no-default-features
 ```
 
-The bundle is `target/makepad-wasm-app/release/makepad-maths`. Serve it with the two headers that threads need:
+The bundle is `target/makepad-wasm-app/release/makepad-maths`; the second build replaces the first, so copy it away in between. The threaded one needs a server that sends these headers:
 
 ```
 Cross-Origin-Embedder-Policy: require-corp
 Cross-Origin-Opener-Policy: same-origin
 ```
 
-For a server that cannot send them, add `--no-threads` after `--link-table`: the same page on one thread.
+- `--link-table` lets the page link the code it compiles from formulas. Without it they are interpreted.
+- `--pack=app` runs the app once natively, puts the shaders it saw in the bundle and leaves out the script modules and page code it does not use.
+- `--panic=trap --no-location-detail` drops the panic messages and their source locations. What each trap was is in `makepad-maths.symbols.txt` beside the bundle.
+- `MAKEPAD_WASM_PREBUILT_STD=1` takes the installed `wasm32-unknown-unknown` standard library. There is none with threads, so `rustc` has to build it for those, which needs the sources of its dependencies; `--compiler=relax` does not.
+
+Let the server compress: gzip or brotli make the download about a quarter of the size.
 
 ## The language
 

@@ -750,9 +750,10 @@ pub fn install_kernels(vm: &mut ScriptVm) {
 /// `wiggle(..) - 1`, `beat(4) + 0.25`): the VM has none on objects, so the
 /// document's VM hands it here and gets back the derived animation (the
 /// `add(..)`/`mul(..)` a document can also write). Time markers (`beat`,
-/// `bar`) plus or minus seconds move their offset. Anything else (media,
+/// `bar`) plus or minus seconds move their offset. `-a` is `a * -1`. Anything else (media,
 /// kernel handles, eases, objects of the scene) is left to the VM.
 fn anim_arith(heap: &mut ScriptHeap, op: ScriptBinOp, a: ScriptValue, b: ScriptValue, ip: ScriptIp) -> Option<ScriptValue> {
+    let (op, b) = if op == ScriptBinOp::Neg { (ScriptBinOp::Mul, (-1.0f64).into()) } else { (op, b) };
     const ARITH: &[&str] = &["tween", "keys", "pingpong", "delay", "wiggle", "spin", "add", "mul", "repeat", "music", "voice", "vec3"];
     let kind = |heap: &ScriptHeap, v: ScriptValue| -> Option<String> {
         let o = v.as_object()?;
@@ -809,6 +810,8 @@ fn anim_arith(heap: &mut ScriptHeap, op: ScriptBinOp, a: ScriptValue, b: ScriptV
             let d = b.as_number().filter(|d| *d != 0.0)?;
             make(heap, "mul", &[(id!(a), a), (id!(b), (1.0 / d).into())])
         }
+        // No animation has these forms.
+        ScriptBinOp::Mod | ScriptBinOp::Pow | ScriptBinOp::Neg => return None,
     })
 }
 
@@ -1718,7 +1721,7 @@ impl<'a, 'v> Reader<'a, 'v> {
                     loc,
                     path,
                     "this value is not a number (NaN), read as 0",
-                    Some("arithmetic on an animation works for + - * / with numbers and vectors (`tween(..) + vec3(..)`); functions of one (`sin(tween(..))`, `-tween(..)`) are not evaluated: write `fn(t) { .. }` or `mul(tween(..), -1)`".into()),
+                    Some("arithmetic on an animation works for + - * / with numbers and vectors (`tween(..) + vec3(..)`, `-tween(..)`); functions of one (`sin(tween(..))`) are not evaluated: write `fn(t) { .. }` or `mul(tween(..), -1)`".into()),
                 );
                 return Ok(Anim::Const(p.map(|x| if x.is_nan() { 0.0 } else { x })));
             }

@@ -245,6 +245,7 @@ makepad-app-flow            = { path = "flow" }
 makepad-app-image           = { path = "image" }
 makepad-app-looper          = { path = "looper" }
 makepad-app-mail            = { path = "mail" }
+makepad-maths               = { path = "maths" }
 makepad-app-mixer           = { path = "mixer" }
 makepad-app-msh             = { path = "msh" }
 makepad-app-notes           = { path = "notes" }

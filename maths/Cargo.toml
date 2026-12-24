@@ -1,0 +1,31 @@
+# Makepad Maths: living books of mathematics over `libs/maths`, on the desktop and in the browser.
+
+[package]
+name = "makepad-maths"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Living books of mathematics: typeset formulas that scrub, checked claims, compiled plots and scenes"
+default-run = "makepad-maths"
+
+[lib]
+name = "makepad_maths"
+path = "src/lib.rs"
+
+[[bin]]
+name = "makepad-maths"
+path = "src/main.rs"
+
+[features]
+default = ["tweaker"]
+# The design overlay (Shift+F10 with the dev overlays on), for development builds.
+tweaker = ["dep:makepad-widgets-tweaker", "makepad-widgets/data", "makepad-widgets/dock", "makepad-widgets/fab"]
+
+[dependencies]
+makepad-widgets = { path = "../../../widgets", default-features = false, features = ["rich_text"] }
+makepad-widgets-tweaker = { path = "../../../widgets/families/tweaker", optional = true }
+makepad-explore-kit = { path = "../libs/explore_kit" }
+makepad-score-view = { path = "../../../libs/score_view" }
+makepad-maths-core = { path = "../../../libs/maths" }
+makepad-script-compute = { path = "../../../platform/script/compute", default-features = false }
+makepad-script-compute-sched = { path = "../../../platform/script/compute_sched" }

@@ -79,10 +79,17 @@ mod.dso.panels.settings_tabs = View{width: Fill height: Fit flow: Right spacing:
             }
         }
     }
-    global_tabs := View{width: 306 height: 52 flow: Right spacing: 5 align: Align{y: 0.5}
-        logic_tile := ChannelUnit{width: 112
-            tab_logic := InputTab{text: "LA" a11y_name: "Edit logic analyzer" draw_text.color: #x98ddcc}
-            enable_logic := InputSwitch{text: "Logic analyzer input switch"}
+    global_tabs := View{width: 404 height: 52 flow: Right spacing: 5 align: Align{y: 0.5}
+        pane_tiles := View{width: 215 height: 52 flow: Right spacing: 5
+            logic_tile := ChannelUnit{
+                tab_logic := InputTab{text: "LA" a11y_name: "Edit logic analyzer" draw_text.color: #x98ddcc}
+                enable_logic := InputSwitch{text: "Logic analyzer input switch"}
+            }
+            // The USB pane has its own controls, so its name leads there.
+            usb_tile := ChannelUnit{draw_bg.signal: #xc4a5ff
+                tab_usb := InputTab{text: "USB" a11y_name: "Show USB device" draw_text.color: #xc4a5ff}
+                enable_usb := InputSwitch{text: "USB device switch" draw_bg.signal: #xc4a5ff}
+            }
         }
         global_tab_spacer := View{visible: false width: Fill height: 1}
         global_actions := View{width: 184 height: 44 flow: Right spacing: 4

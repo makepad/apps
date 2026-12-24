@@ -1,4 +1,4 @@
-//! The three drawn parts of USB Device mode: the deck of controls, the serial terminal and
+//! The three drawn parts of the USB pane: the deck of controls, the serial terminal and
 //! the bus log. Each reads its state from the panel and draws it in one batch.
 #![forbid(unsafe_code)]
 use crate::{
@@ -372,6 +372,9 @@ impl Widget for UsbTerminal {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _: &mut Scope) {
         let hit = event.hits(cx, self.area);
         let Some(panel) = Panel::from_cx(cx) else { return };
+        if !panel.reachable {
+            return;
+        }
         let console = &mut panel.console;
         match hit {
             Hit::KeyDown(e) if !e.modifiers.logo => {
@@ -454,13 +457,15 @@ impl Widget for UsbTerminal {
         }
         let origin = area.pos + dvec2(10., 6.);
         let cols = (((area.size.x - 20.) / self.cell.x) as usize).max(20);
-        let rows = (((area.size.y - 12.) / self.cell.y) as usize).max(4);
+        let rows = (((area.size.y - 12.) / self.cell.y) as usize).max(1);
         let focused = cx.has_key_focus(self.area);
-        let console = &mut cx.get_global::<Instrument>().usb_gadget.console;
+        let panel = &mut cx.get_global::<Instrument>().usb_gadget;
+        let reachable = panel.reachable;
+        let console = &mut panel.console;
         if (console.terminal.cols(), console.terminal.rows()) != (cols, rows) {
             console.terminal.resize(cols, rows);
         }
-        let take_focus = std::mem::take(&mut console.take_focus);
+        let take_focus = reachable && std::mem::take(&mut console.take_focus);
         let hex = console.hex_view;
         let color = |c: [u8; 3]| vec4(f32::from(c[0]) / 255., f32::from(c[1]) / 255., f32::from(c[2]) / 255., 1.);
         self.fill(cx, area.pos.x, area.pos.y, area.size.x, area.size.y, vec4(0.027, 0.043, 0.051, 1.));

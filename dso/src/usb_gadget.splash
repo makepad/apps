@@ -15,52 +15,64 @@ let Plate = SolidView{align: Align{x: 0.5 y: 0.5} show_bg: true
         return sdf.result
     }}
 }
+let ModePill = Pill{padding: Inset{left: 6 right: 6}}
+// The app arranges the bars, the drawer and the soft keys for the pane's size.
 mod.widgets.UsbGadgetWorkspace = SolidView{
-    width: Fill height: Fill flow: Down show_bg: true
+    width: Fill height: Fill{weight: 3} flow: Down show_bg: true new_batch: true
     // Dark on every theme: the labels and values on it are light.
     draw_bg +: {theme_glass: instance(#x1e3929) pixel: fn(){return vec4(self.theme_glass.rgb * 0.34, 1.0)}}
-    Bar{height: 44
-        usb_back := Pill{text: "‹ Scope"}
-        View{width: 4 height: 1}
-        usb_piano := Pill{text: "MIDI Piano"}
-        usb_keyboard := Pill{text: "Keyboard"}
-        usb_touchpad := Pill{text: "Touchpad"}
-        usb_gamepad := Pill{text: "Gamepad"}
-        usb_serial := Pill{text: "Serial"}
-        usb_media := Pill{text: "Media"}
-        usb_composite := Pill{text: "Composite"}
-        View{width: Fill height: 1}
-        Plate{width: 142 height: 28 usb_status := Plain{text: "Detached"}}
-        usb_connect := Pill{width: 90 padding: 0 text: "Connect"}
-        usb_debug := Pill{text: "Bus Debug"}
+    usb_bar := View{width: Fill height: Fit flow: Right
+        usb_link_bar := Bar{width: Fit height: 44
+            Ink{padding: 0 margin: Inset{left: 2 right: 2} draw_text.color: #xc4a5ff draw_text.text_style: theme.font_bold{font_size: 12} text: "USB"}
+            Plate{width: 138 height: 28 usb_status := Plain{text: "Detached"}}
+            usb_connect := Pill{width: 86 padding: 0 text: "Connect"}
+            usb_debug := Pill{text: "Bus Debug"}
+        }
+        usb_mode_bar := View{width: Fill height: Fit padding: Inset{left: 8 right: 8 top: 5 bottom: 5} spacing: 4 wrap_spacing: 5
+            flow: Right{wrap: true}
+            usb_piano := ModePill{text: "Piano" a11y_name: "MIDI piano"}
+            usb_keyboard := ModePill{text: "Keyboard"}
+            usb_touchpad := ModePill{text: "Touchpad"}
+            usb_gamepad := ModePill{text: "Gamepad"}
+            usb_serial := ModePill{text: "Serial"}
+            usb_media := ModePill{text: "Media"}
+            usb_composite := ModePill{text: "Composite"}
+        }
     }
-    View{width: Fill height: Fill flow: Right
-        View{width: Fill height: Fill flow: Down
+    usb_body := View{width: Fill height: Fill flow: Right
+        usb_controls := View{width: Fill height: Fill flow: Down
             usb_deck := View{width: Fill height: Fill UsbDeck{}}
             usb_console := View{visible: false width: Fill height: Fill flow: Down
-                Bar{height: 40
-                    Plate{width: Fit height: 28 padding: Inset{left: 12 right: 12} usb_line := Mono{text: "115200 8N1"}}
-                    View{width: Fill height: 1}
-                    usb_serial_counts := Mono{}
-                    View{width: 6 height: 1}
-                    usb_echo := Pill{text: "Echo"}
-                    usb_loop := Pill{text: "Loopback"}
-                    usb_line_end := Pill{text: "Enter: CR"}
-                    usb_hex := Pill{text: "Hex"}
-                    usb_clear := Pill{text: "Clear"}
-                    usb_keys := Pill{text: "Keys"}
+                usb_console_bar := View{width: Fill height: Fit flow: Right
+                    Bar{height: 40
+                        Plate{width: Fit height: 28 padding: Inset{left: 12 right: 12} usb_line := Mono{text: "115200 8N1"}}
+                        View{width: Fill height: 1}
+                        usb_serial_counts := Mono{}
+                    }
+                    Bar{width: Fit height: 40
+                        usb_echo := Pill{text: "Echo"}
+                        usb_loop := Pill{text: "Loopback"}
+                        usb_line_end := Pill{text: "Enter: CR"}
+                        usb_hex := Pill{text: "Hex"}
+                        usb_clear := Pill{text: "Clear"}
+                        usb_keys := Pill{text: "Keys"}
+                    }
                 }
                 usb_terminal := UsbTerminal{}
                 usb_soft_keys := View{width: Fill height: 268 UsbDeck{}}
             }
         }
-        usb_drawer := View{visible: false width: 334 height: Fill flow: Down spacing: 7 padding: Inset{left: 4 right: 8 top: 6 bottom: 8}
+        usb_drawer := View{visible: false width: 334 height: Fill flow: Down spacing: 7 padding: Inset{left: 8 right: 8 top: 6 bottom: 8}
             Row{SectionTitle{text: "Bus"} View{width: Fill height: 1}
                 usb_pause := Pill{text: "Pause"} View{width: 5 height: 1} usb_log_clear := Pill{text: "Clear"}}
-            usb_message := Ink{visible: false width: Fill padding: 0 draw_text.wrap: Words draw_text.color: #xffcb8b draw_text.text_style.font_size: 11}
-            usb_descriptors := Mono{width: Fill}
-            usb_counts := Mono{width: Fill}
-            usb_log := UsbLog{}
+            usb_drawer_body := View{width: Fill height: Fill flow: Down spacing: 7
+                usb_info := ScrollYView{width: Fill height: Fit flow: Down spacing: 7
+                    usb_message := Ink{visible: false width: Fill padding: 0 draw_text.wrap: Words draw_text.color: #xffcb8b draw_text.text_style.font_size: 11}
+                    usb_counts := Mono{width: Fill}
+                    usb_descriptors := Mono{width: Fill}
+                }
+                usb_log := UsbLog{}
+            }
         }
     }
 }

@@ -26,7 +26,7 @@ impl App {
         }
     }
 
-    pub(super) fn tick_logic(&mut self, cx: &mut Cx, logic_page: bool, menu_open: bool, any_analog: bool, force: bool) {
+    pub(super) fn tick_logic(&mut self, cx: &mut Cx, logic_page: bool, menu_open: bool, force: bool) {
         let instrument = inst(cx);
         let Some(capture) = &instrument.capture else {
             if menu_open && force { show_input_switch(cx, &self.panel, id!(enable_logic), None); }
@@ -57,9 +57,7 @@ impl App {
             }
             self.logic_view_stamp = Some(stamp);
             if self.has_logic_pane {
-                let ui = &mut self.panel.ui(cx);
-                ui.show(id!(logic_pane), on).show(id!(scope_panel), any_analog || !on);
-                ui.at(id!(logic_plot)).redraw(ui.cx);
+                self.panel.widget(cx, ids!(logic_plot)).redraw(cx);
             }
             if menu_open {
                 // A new sample block refreshes the plot independently of the controls.
@@ -219,6 +217,7 @@ impl App {
             self.trigger_page = TriggerPage::Main;
             self.shown_audio = None;
             self.shown_usb = None;
+            self.shown_panes = None;
             self.settings_swipe = None;
             self.channel_page = ChannelPage::Views;
             if matches!(cx.os_type(), OsType::Macos) {
@@ -239,6 +238,9 @@ impl App {
     pub(super) fn pane_accepts_input(&self, cx: &mut Cx, pos: Vec2d) -> bool {
         if inst(cx).raw.source.is_some() { return false; }
         if self.has_settings_modal && (!inst(cx).focus || self.settings_motion.amount > 0.0) {
+            return false;
+        }
+        if inst(cx).usb_gadget.open && self.panel.widget(cx, ids!(usb_gadget_workspace)).area().rect(cx).contains(pos) {
             return false;
         }
         if matches!(cx.os_type(), OsType::Macos) && self.panel.widget(cx, ids!(caption_handle)).area().rect(cx).contains(pos) {
@@ -316,7 +318,7 @@ impl App {
                 }
             }
             if self.has_channel_tabs {
-                let stacked = w < if split_header { 816.0 } else { 710.0 };
+                let stacked = w < if split_header { 850.0 } else { 710.0 };
                 if let Some(mut tabs) = self.panel.view(cx, ids!(settings_tabs)).borrow_mut() {
                     tabs.layout.flow = if stacked { Flow::Down } else { Flow::right() };
                 }
@@ -327,10 +329,17 @@ impl App {
                 let height = if !self.panel.widget(cx, ids!(logic_tile)).is_empty() { 52.0 }
                     else if split_header { 48.0 } else { 44.0 };
                 let full = Walk { height: Size::Fixed(height), ..Walk::fill() };
-                let fixed = Walk::fixed(if split_header { 306.0 } else { 178.0 }, height);
-                self.panel.view(cx, ids!(global_tabs)).set_walk(cx, if stacked { full } else { fixed });
+                let fixed = Walk::fixed(if split_header { 404.0 } else { 178.0 }, height);
+                // Too narrow for one row: the pane tiles, then the actions.
+                let compact = split_header && w < 440.0;
+                let global = self.panel.view(cx, ids!(global_tabs));
+                if let Some(mut tabs) = global.borrow_mut() {
+                    tabs.layout.flow = if compact { Flow::Down } else { Flow::right() };
+                }
+                global.set_walk(cx, if compact { Walk { height: Size::Fixed(height + 49.0), ..Walk::fill() } }
+                    else if stacked { full } else { fixed });
                 if split_header {
-                    let compact = w < 350.0;
+                    self.panel.view(cx, ids!(pane_tiles)).set_walk(cx, if compact { full } else { Walk::fixed(215.0, height) });
                     self.panel.widget(cx, ids!(global_tab_spacer)).set_visible(cx, stacked && !compact);
                     self.panel.view(cx, ids!(global_actions)).set_walk(cx, if compact {
                         Walk { height: Size::Fixed(44.0), ..Walk::fill() }
@@ -414,7 +423,11 @@ impl App {
         self.tick_replay(cx);
         self.tick_network(cx);
         let menu_open = !inst(cx).focus;
-        self.tick_logic(cx, false, menu_open, false, false);
+        self.tick_logic(cx, false, menu_open, false);
+        // The host keeps its device; whatever was held on it is let go.
+        let usb = &mut inst(cx).usb_gadget;
+        usb.set_reachable(false);
+        usb.service();
     }
 
     pub(super) fn tick(&mut self, cx: &mut Cx, force: bool) {
@@ -431,7 +444,8 @@ impl App {
         #[cfg(target_os = "macos")]
         self.logger.tick(cx, &self.ui, &self.panel);
         self.tick_screenshot(cx);
-        if self.tick_usb_gadget(cx) || self.tick_audio(cx) { return; }
+        self.service_usb(cx);
+        if self.tick_audio(cx) { return; }
         let state = inst(cx);
         if std::mem::take(&mut state.needs_display_clear) {
             for widget in std::iter::once(self.panel.widget(cx, ids!(plot))).chain(self.preview_tiles.iter().cloned()) {
@@ -532,6 +546,9 @@ impl App {
         let options_changed = self.shown_options != Some((ch, options));
         self.shown_options = Some((ch, options));
         let dirty = std::mem::take(&mut state.dirty) || force || channels_changed || options_changed;
+        let panes = self.panes(cx, enabled_mask != 0, fps_visible);
+        let dirty = dirty || self.shown_panes != Some(panes);
+        let state = inst(cx);
         let hide_hint = self.controls_hint_until.is_some_and(|until| Instant::now() >= until);
         if hide_hint { self.controls_hint_until = None; }
         if dirty {
@@ -549,9 +566,9 @@ impl App {
             controls_toggle.set_text(cx, if focus { "Settings" } else { "Close" });
             let show_settings = inst(cx).raw.source.is_none();
             let controls_shown = show_settings && (!self.has_settings_modal || focus) &&
-                (!focus || overlays_visible && (KEEPS_SETTINGS_BUTTON || meter || self.controls_hint_until.is_some()));
+                (!focus || panes.usb_has_settings_key()
+                    || overlays_visible && (KEEPS_SETTINGS_BUTTON || meter || self.controls_hint_until.is_some()));
             controls_toggle.set_visible(cx, controls_shown);
-            self.panel.widget(cx, ids!(usb_dev_open)).set_visible(cx, controls_shown && focus && !touch_locked);
             if let Some(mut plot) = self.panel.widget(cx, ids!(plot)).borrow_mut::<plot::DsoPlot>() {
                 plot.set_trace_colors(trace_colors);
                 for i in 0..4 {
@@ -570,13 +587,14 @@ impl App {
         }
         if dirty {
             self.sync_raw_controls(cx);
+            self.show_panes(cx, panes);
             let voltage = full_meter && inst(cx).fixture.voltage_input.is_some();
             self.panel.ui(cx)
                 .show(id!(fixture_workspace), full_meter)
                 .show(id!(instrument_workspace), !full_meter)
                 .show(id!(fixture_panel), full_meter || system_page && fixture_open && !confirming)
                 .show(id!(fixture_history), voltage)
-                .show(id!(scope_panel), !meter)
+                .show(id!(scope_panel), panes.traces && !meter)
                 .show(id!(dc_summary), !meter)
                 .show(id!(meter_panel), meter);
         }
@@ -679,7 +697,8 @@ impl App {
                 .show(id!(fixture_meter_open), channel_page && edit_meter)
                 .show(id!(trigger_panel), menu && !confirming);
         }
-        if !KEEPS_SETTINGS_BUTTON && !dirty && hide_hint && focus && !meter {
+        self.show_usb(cx, panes);
+        if !KEEPS_SETTINGS_BUTTON && !dirty && hide_hint && focus && !meter && !panes.usb_has_settings_key() {
             self.panel.widget(cx, ids!(controls_toggle)).set_visible(cx, false);
         }
         let selection = trigger.map(|t| (t.sweep, t.source, t.slope));
@@ -699,6 +718,8 @@ impl App {
         // Repeated reads of one acquisition add nothing to either history.
         // Time-dependent shaders keep animating with the cached draw list.
         if (dirty || channels_changed) && !focus {
+            let usb = inst(cx).usb_gadget.open;
+            show_input_switch(cx, &self.panel, id!(enable_usb), Some(usb));
             for (i, (toggle, select)) in CHANNEL_KEYS.into_iter().enumerate() {
                 if self.has_channel_tabs {
                     show_input_switch(cx, &self.panel, toggle, confirmed_enabled.map(|mask| mask[i]));
@@ -737,7 +758,7 @@ impl App {
                 tile.redraw(cx);
             }
         }
-        self.tick_logic(cx, logic_page, !focus, enabled.iter().any(|&on| on), dirty || channels_changed);
+        self.tick_logic(cx, logic_page, !focus, dirty || channels_changed);
         if focus && !meter && (self.has_controls_drawer || !self.custom_layout) { return; }
         // Update text independently from the waveform refresh cadence.
         if !(dirty || self.last_labels.is_none_or(|t| t.elapsed() >= Duration::from_millis(150))) { return; }

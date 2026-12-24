@@ -1,5 +1,4 @@
-//! What the screen is in USB Device mode: the controls of each device, laid out over the
-//! whole surface, and what fingers on them send. No drawing and no USB here: contacts go
+//! What the USB pane is: the controls of each device, laid out over the whole surface, and what fingers on them send. No drawing and no USB here: contacts go
 //! in, reports come out.
 #![forbid(unsafe_code)]
 use crate::host::Instant;
@@ -276,7 +275,9 @@ pub fn layout(mode: Mode, size: Vec2d, octave: u8) -> Vec<Cell> {
             let low = y + h - stick * 0.5;
             out.push(Cell { rect: mid(x + w * 0.355, low, stick), role: Stick(0) });
             out.push(Cell { rect: mid(x + w * 0.645, low, stick), role: Stick(1) });
-            row(&mut out, rect(x + w * 0.5 - 125., top + 14., 250., 44.),
+            // Between the D-pad and the diamond, however narrow the pane.
+            let between = (w - 2. * side - 16.).min(250.);
+            row(&mut out, rect(x + (w - between) * 0.5, top + 14., between, 44.),
                 &[(1., PadButton(10, "Select")), (0.8, PadButton(12, "Home")), (1., PadButton(11, "Start"))]);
         }
         Mode::Media => {

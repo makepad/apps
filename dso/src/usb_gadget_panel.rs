@@ -1,5 +1,5 @@
-//! USB Device mode: the whole screen is the device plugged into the rear USB port. The
-//! kernel drives the port; elsewhere a simulated host answers through the same calls.
+//! The USB channel: a pane of the scope screen that is the device plugged into the rear USB
+//! port. The kernel drives the port; elsewhere a simulated host answers through the same calls.
 #![forbid(unsafe_code)]
 use super::*;
 use crate::{
@@ -15,6 +15,7 @@ use makepad_os_dwc3_gadget::{
 };
 use makepad_terminal_core::{TermKeyCode, Terminal};
 use makepad_widgets::makepad_script::*;
+use panes::Panes;
 use std::collections::VecDeque;
 
 const MODES: [(LiveId, Mode); 7] = [
@@ -231,7 +232,10 @@ impl Console {
 }
 
 pub struct Panel {
+    /// The channel is on, whether or not something covers its pane.
     pub(super) open: bool,
+    /// Nothing covers the pane, so fingers and keys reach it.
+    pub(super) reachable: bool,
     link: Option<Link>,
     /// The pull-up is meant to be on.
     wanted: bool,
@@ -250,6 +254,7 @@ impl Default for Panel {
     fn default() -> Self {
         Self {
             open: false,
+            reachable: false,
             link: None,
             wanted: true,
             status: Default::default(),
@@ -318,6 +323,9 @@ impl Panel {
         }
     }
     pub(super) fn touch(&mut self, id: u64, phase: Phase, at: Vec2d) {
+        if phase == Phase::Down && !self.reachable {
+            return;
+        }
         let mut out = Vec::new();
         let macros = self.deck.macros;
         self.deck.touch(id, phase, at, Instant::now(), &mut out);
@@ -325,6 +333,12 @@ impl Panel {
         if self.deck.macros != macros {
             display_appearance::save_usb_macros(&self.deck.saved_macros());
         }
+    }
+    pub(super) fn set_reachable(&mut self, reachable: bool) {
+        if self.reachable && !reachable {
+            self.release_inputs();
+        }
+        self.reachable = reachable;
     }
     /// Let go of every control when fingers lose the surface.
     pub(super) fn release_inputs(&mut self) {
@@ -368,16 +382,18 @@ impl Panel {
                 if let Link::Simulated(host) = link {
                     let _ = host.tick(0);
                 }
+                if let Some(status) = link.port().status() {
+                    self.status = status;
+                }
             }
             self.open = false;
         }
     }
-    /// Whether Escape belongs to the device instead of closing the mode.
-    pub(super) fn owns_escape(&self) -> bool {
-        self.open && self.deck.mode == Mode::Serial
-    }
     /// Once per frame: move data between the port, the deck and the console.
-    fn service(&mut self) {
+    pub(super) fn service(&mut self) {
+        if !self.open {
+            return;
+        }
         let now = Instant::now();
         let mut out = Vec::new();
         self.deck.tick(now, &mut out);
@@ -468,9 +484,8 @@ impl Panel {
             id!(usb_line_end) => c.line_end = c.line_end.next(),
             id!(usb_clear) => c.clear(),
             _ => {
-                if let Some(mode) = choice_of(&MODES, id) {
-                    self.select(mode);
-                }
+                let Some(mode) = choice_of(&MODES, id) else { return };
+                self.select(mode);
             }
         }
         // The buttons took the keyboard from the terminal.
@@ -495,33 +510,29 @@ fn line_coding(c: CdcLineCoding) -> String {
     format!("{} {}{parity}{stops}", c.baud, c.data_bits)
 }
 impl Instrument {
-    pub(super) fn usb_menu(&mut self, open: bool) {
-        if open {
-            if self.fixture.armed() || self.replay.open {
-                return;
-            }
-            self.audio.visibility(false);
-            self.fixture.open = false;
-            self.fra.open = false;
-            self.generator_open = false;
-            self.trigger_menu = false;
-            if self.raw.source.is_some() {
-                self.close_raw()
-            }
-            if !self.usb_gadget.open {
-                self.usb_gadget.open();
-            }
-        } else {
-            self.usb_gadget.close()
+    pub(super) fn usb_channel(&mut self, on: bool) {
+        if self.usb_gadget.open != on {
+            if on { self.usb_gadget.open() } else { self.usb_gadget.close() }
+            self.dirty = true;
         }
-        self.dirty = true;
+    }
+    /// Turn the channel on and bring the scope screen forward, unless a test is driving hardware.
+    pub(super) fn show_usb_channel(&mut self) {
+        self.usb_channel(true);
+        if self.fixture.armed() || self.replay.open {
+            return;
+        }
+        if self.raw.source.is_some() {
+            self.close_raw()
+        }
+        self.set_focus(true);
     }
 }
 pub(super) fn install(vm: &mut ScriptVm, module: ScriptObject) {
     // The second argument names a device: piano, keyboard, touchpad, gamepad, serial, media or composite.
     vm.add_method(module, id_lut!(usb_device_open), script_args!(open = NIL, device = NIL), |vm, args| {
         let Some(open) = vm.value(args, id!(open)).as_bool() else {
-            return script_err_invalid_args!(vm.trap(), "Expected menu visibility");
+            return script_err_invalid_args!(vm.trap(), "Expected channel visibility");
         };
         let device = vm.value(args, id!(device));
         let mode = if device.is_nil() {
@@ -535,8 +546,8 @@ pub(super) fn install(vm: &mut ScriptVm, module: ScriptObject) {
         };
         vm.with_cx_mut(|cx| {
             let s = inst(cx);
-            s.usb_menu(open);
-            if let (true, Some(mode)) = (s.usb_gadget.open, mode) {
+            if open { s.show_usb_channel() } else { s.usb_channel(false) }
+            if let (true, Some(mode)) = (open, mode) {
                 s.usb_gadget.select(mode);
             }
             s.usb_gadget.open == open
@@ -566,6 +577,7 @@ pub(super) fn status(vm: &mut ScriptVm) -> ScriptValue {
 /// What the panel last showed, so a frame touches only what changed.
 #[derive(Default, PartialEq, Clone)]
 pub(super) struct Shown {
+    fit: Option<(Panes, bool)>,
     bars: Option<Bars>,
     deck: u64,
     console: u64,
@@ -589,18 +601,86 @@ struct Bars {
 }
 
 impl App {
-    pub(super) fn tick_usb_gadget(&mut self, cx: &mut Cx) -> bool {
-        let p = &mut inst(cx).usb_gadget;
-        if !p.open {
-            if self.shown_usb.take().is_some() {
-                self.panel.ui(cx).show(id!(usb_gadget_workspace), false).show(id!(instrument_workspace), true);
-                self.panel.redraw(cx);
-            }
-            return false;
+    /// The device lives on under Settings and other workspaces; only its controls rest.
+    pub(super) fn service_usb(&mut self, cx: &mut Cx) {
+        let modal = self.has_settings_modal;
+        let s = inst(cx);
+        s.usb_gadget.set_reachable(s.usb_gadget.open && (s.focus || !modal)
+            && s.raw.source.is_none() && !s.audio.open && !s.fixture.open);
+        s.usb_gadget.service();
+    }
+    /// Whether the keyboard writes to the serial line instead of working the scope.
+    pub(super) fn usb_typing(&self, cx: &mut Cx) -> bool {
+        let p = &inst(cx).usb_gadget;
+        p.reachable && p.deck.mode == Mode::Serial && {
+            let terminal = self.panel.widget(cx, ids!(usb_terminal)).area();
+            !terminal.is_empty() && cx.has_key_focus(terminal)
         }
-        p.service();
-        let first = self.shown_usb.is_none();
+    }
+    /// Arrange the pane's bars and drawer for its size: a full screen, a half or a wide strip.
+    pub(super) fn fit_usb(&mut self, cx: &mut Cx, panes: Panes) {
+        const BAR: f64 = 44.;
+        const DRAWER: f64 = 334.;
+        const KEYS: f64 = 268.;
+        /// Below this the keys are too flat to hit; the terminal keeps its last few lines.
+        const LOW_KEYS: f64 = 176.;
+        const LAST_LINES: f64 = 64.;
+        /// The controls' part of a pane that has the drawer below them.
+        const CONTROLS: f64 = 0.6;
+        let size = panes.usb_size;
+        let (left, right) = panes.usb_inset;
+        let debug = inst(cx).usb_gadget.debug;
+        let one_bar = size.x - left - right >= 900.;
+        let stacked = size.x < 800.;
+        let flow = |stack| if stack { Flow::Down } else { Flow::right() };
+        let ui = &mut self.panel.ui(cx);
+        let arrange = |id, to: &dyn Fn(&mut Layout)| {
+            if let Some(mut view) = ui.at(id).borrow_mut::<View>() {
+                to(&mut view.layout);
+            };
+        };
+        arrange(id!(usb_bar), &|l| l.flow = flow(!one_bar));
+        arrange(id!(usb_link_bar), &|l| (l.padding.left, l.padding.right) = (8. + left, if one_bar { 0. } else { 8. + right }));
+        arrange(id!(usb_mode_bar), &|l| l.padding.right = if one_bar { 8. + right } else { 8. });
+        arrange(id!(usb_body), &|l| l.flow = flow(stacked));
+        arrange(id!(usb_drawer_body), &|l| l.flow = flow(!stacked));
+        arrange(id!(usb_console_bar), &|l| l.flow = flow(stacked || debug));
+        let mut room = size.y - if one_bar { BAR } else { 2. * BAR };
+        if stacked && debug {
+            room *= CONTROLS;
+        }
+        room -= if stacked || debug { 80. } else { 40. };
+        let fill = Walk::fill();
+        let part = |weight: f64| {
+            let mut height = Size::fill();
+            if let Size::Fill { weight: w, .. } = &mut height {
+                *w *= weight;
+            }
+            Walk { height, ..fill }
+        };
+        let (controls, drawer) = if stacked { (part(CONTROLS), part(1. - CONTROLS)) }
+            else { (fill, Walk { width: Size::Fixed(DRAWER), ..fill }) };
+        self.panel.view(cx, ids!(usb_controls)).set_walk(cx, controls);
+        self.panel.view(cx, ids!(usb_drawer)).set_walk(cx, drawer);
+        // Descriptors scroll where they would leave the log no room.
+        let info = if stacked || size.y < 480. { fill } else { Walk { height: Size::fit(), ..fill } };
+        self.panel.view(cx, ids!(usb_info)).set_walk(cx, info);
+        let keys = (room * 0.6).clamp(LOW_KEYS, KEYS).min(room - LAST_LINES).max(0.);
+        self.panel.view(cx, ids!(usb_soft_keys)).set_walk(cx, Walk { height: Size::Fixed(keys), ..fill });
+    }
+    pub(super) fn show_usb(&mut self, cx: &mut Cx, panes: Panes) {
+        let p = &mut inst(cx).usb_gadget;
+        if !panes.usb {
+            self.shown_usb = None;
+            return;
+        }
+        let fit = (panes, p.debug);
+        if self.shown_usb.get_or_insert_default().fit != Some(fit) {
+            self.fit_usb(cx, panes);
+        }
+        let p = &mut inst(cx).usb_gadget;
         let shown = self.shown_usb.get_or_insert_default();
+        shown.fit = Some(fit);
         let (mode, status) = (p.deck.mode, p.status);
         let bars = Bars {
             mode,
@@ -623,15 +703,6 @@ impl App {
         let log_changed = std::mem::replace(&mut shown.log, p.log_revision) != p.log_revision;
         let counters_changed = std::mem::replace(&mut shown.counters, counters) != counters;
         let ui = &mut self.panel.ui(cx);
-        if first {
-            self.settings_system = true;
-            self.settings_logic = false;
-            self.settings_swipe = None;
-            ui.show(id!(audio_workspace), false)
-                .show(id!(fixture_workspace), false)
-                .show(id!(instrument_workspace), false)
-                .show(id!(usb_gadget_workspace), true);
-        }
         if bars_changed {
             let serial = mode == Mode::Serial;
             let [keys, hex, echo, loopback] = bars.toggles;
@@ -678,25 +749,21 @@ impl App {
                 ui.at(id).redraw(ui.cx);
             }
         }
-        true
     }
-    pub(crate) fn handle_usb_gadget(&mut self, cx: &mut Cx, actions: &Actions) -> bool {
-        let clicks: Vec<LiveId> = self.panel.clicks(cx, actions).into_iter().collect();
-        if clicks.iter().any(|&id| id == id!(usb_device_open) || id == id!(usb_dev_open)) {
-            inst(cx).usb_menu(true);
-            return true;
-        }
-        if !inst(cx).usb_gadget.open {
-            return false;
-        }
-        for id in clicks {
-            if id == id!(usb_back) {
-                inst(cx).usb_menu(false);
-                return true;
+    pub(crate) fn handle_usb_gadget(&mut self, cx: &mut Cx, actions: &Actions) {
+        if let Some(request) = InputSwitchRequest::read(cx, &self.panel, id!(enable_usb), actions) {
+            let s = inst(cx);
+            if let Some(on) = request.resolve(s.usb_gadget.open) {
+                s.usb_channel(on);
             }
-            edit(cx).usb_gadget.click(id);
         }
-        true
+        for id in self.panel.clicks(cx, actions) {
+            if id == id!(tab_usb) || id == id!(usb_device_open) {
+                inst(cx).show_usb_channel();
+            } else if inst(cx).usb_gadget.open {
+                inst(cx).usb_gadget.click(id);
+            }
+        }
     }
 }
 #[cfg(test)]
@@ -706,7 +773,7 @@ mod tests {
     use makepad_os_dwc3_gadget::{telemetry::{Direction, Note}, usb2::MidiEventPacket};
 
     fn open(mode: Mode) -> Panel {
-        let mut p = Panel { link: Some(Link::Simulated(Default::default())), macros_loaded: true, debug: true, ..Default::default() };
+        let mut p = Panel { link: Some(Link::Simulated(Default::default())), macros_loaded: true, reachable: true, debug: true, ..Default::default() };
         p.open();
         p.select(mode);
         p.deck.resize(dvec2(1024., 556.));
@@ -762,9 +829,24 @@ mod tests {
         p.click(id!(usb_connect));
         p.service();
         assert_eq!((p.badge().as_str(), p.deck.mode), ("Simulated · HS", Mode::Media));
-        assert!(!p.owns_escape());
         p.click(id!(usb_serial));
-        assert!(p.owns_escape() && p.console.take_focus);
+        assert!(p.console.take_focus);
+    }
+    #[test]
+    fn a_covered_pane_lets_go_and_takes_no_new_contacts() {
+        let mut p = open(Mode::Keyboard);
+        let at = p.deck.cells.iter().find(|c| c.role == Role::Key(4)).unwrap().rect.pos + dvec2(8., 8.);
+        p.touch(1, Phase::Down, at);
+        assert_eq!(p.deck.active(Role::Key(4)), 1.);
+        p.set_reachable(false);
+        assert_eq!(p.deck.active(Role::Key(4)), 0.);
+        p.touch(2, Phase::Down, at);
+        assert_eq!(p.deck.active(Role::Key(4)), 0.);
+        p.service();
+        assert_eq!(p.badge(), "Simulated · HS", "the device stays attached");
+        p.set_reachable(true);
+        p.touch(3, Phase::Down, at);
+        assert_eq!(p.deck.active(Role::Key(4)), 1.);
     }
     #[test]
     fn the_console_is_a_terminal_on_the_wire() {

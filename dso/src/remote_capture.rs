@@ -918,7 +918,7 @@ mod tests {
 
     #[test]
     fn host_page_shows_a_setting_with_the_waveform_it_has_and_takes_a_picture_twice() {
-        let shared = Shared::new(String::new());
+        let shared = Shared::new(String::new(), false);
         let mut page = HostLink::default();
         page.connected(true, &shared);
         let latest = || shared.mailbox.lock().unwrap().latest.clone();

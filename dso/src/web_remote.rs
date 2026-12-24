@@ -45,12 +45,16 @@ fn bundle_dir() -> PathBuf {
     if cfg!(makepad_os) { "/cache/wasm/dso".into() } else { std::env::temp_dir().join("makepad-dso-wasm") }
 }
 
-fn driver() -> Arc<dyn WasmCompileDriver> {
-    if cfg!(makepad_os) {
-        Arc::new(NoCompiler { workspace: workspace(), mode: Compiler::Relax.mode(false), why: "This instrument cannot build its web app yet. Install a release that includes it." })
+/// A desktop keeps the web app in step with its checkout. An instrument serves the one it was
+/// installed with: its own sources, which it cannot compile, are not even looked at, as walking
+/// them for a page's status would hold up its live records.
+fn builder(instrument: bool, dir: PathBuf, wake: Arc<dyn Fn(BuildEvent) + Send + Sync>) -> BundleBuilder {
+    let driver: Arc<dyn WasmCompileDriver> = if instrument {
+        Arc::new(NoCompiler { workspace: None, mode: Compiler::Relax.mode(false), why: "This instrument cannot build its web app yet. Install a release that includes it." })
     } else {
         Arc::new(compiler(Ok(Compiler::Relax)))
-    }
+    };
+    BundleBuilder::new(&SPEC, dir, wake, driver, !instrument)
 }
 
 fn compiler(compiler: Result<Compiler, String>) -> SubprocessDriver {
@@ -149,7 +153,7 @@ pub(crate) fn remote() -> &'static Remote {
             BuildEvent::Failed { local_error, .. } => log!("DSO web app: {local_error}"),
             BuildEvent::Progress(_) => {}
         });
-        let builder = BundleBuilder::new(&SPEC, dir.clone(), wake, driver(), true);
+        let builder = builder(cfg!(makepad_os), dir.clone(), wake);
         let host = BundleHost::new("Makepad DSO", false, BundleStore::with_dirs(&SPEC, vec![dir]), builder);
         Remote { host, server: Mutex::new(None), link: Mutex::new(None) }
     })
@@ -257,6 +261,7 @@ pub(crate) fn lan_address() -> Option<Ipv4Addr> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use makepad_wasm_remote::{builder::BuildState, pack::{pack_mtwb, write_bundle_atomic, PackInput}};
     use std::{io::{Read, Write}, net::TcpStream};
 
     /// A browser's WebSocket to `/ws/dso`.
@@ -321,6 +326,25 @@ pub(crate) mod tests {
         assert_eq!((default_port(true), default_port(false)), (80, 8080));
         assert_eq!(WEB_PORT, default_port(cfg!(makepad_os)));
         assert!(port("--web-port", None).is_err() && port("--web-port=99999", None).is_err());
+    }
+
+    /// An instrument has its sources beside it, but serves the bundle it was installed with.
+    #[test]
+    fn an_instrument_serves_its_bundle_without_looking_at_sources() {
+        let dir = std::env::temp_dir().join(format!("makepad-dso-instrument-bundle-{}", std::process::id()));
+        let builder = |instrument| super::builder(instrument, dir.clone(), Arc::new(|_| panic!("a build started")));
+        let input = PackInput { host_js: b"host".to_vec(), wasm: b"\0asm\x01\0\0\0".to_vec(),
+            fonts: vec![("a.ttf".into(), vec![1; 16])], assets: vec![("a.svg".into(), vec![2; 16])], build_id: "installed".into() };
+        let mut bundle = pack_mtwb(&SPEC, &input, PackProfile::OnDemand).unwrap();
+        bundle.manifest.source_fingerprint = Some("5f".repeat(32));
+        write_bundle_atomic(&SPEC, &dir, &bundle).unwrap();
+        let instrument = builder(true);
+        assert_eq!(instrument.expected_fingerprint(), None);
+        let host = BundleHost::new("DSO", false, BundleStore::with_dirs(&SPEC, vec![dir.clone()]), instrument);
+        let status = host.status();
+        assert!(!status.stale && matches!(status.build, BuildState::Idle));
+        assert_eq!(status.bundle.unwrap().manifest.build_id, "installed");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

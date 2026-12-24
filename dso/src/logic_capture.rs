@@ -36,10 +36,19 @@ struct State {
     latest: Arc<LogicSnapshot>,
 }
 
+/// The last field: this process acquires, so what the bus shows also goes to stream subscribers.
 #[derive(Default)]
-pub(super) struct LogicBus(Mutex<State>, std::sync::Condvar);
+pub(super) struct LogicBus(Mutex<State>, std::sync::Condvar, bool);
 
 impl LogicBus {
+    pub(super) fn new(publish_stream: bool) -> Self { Self(Default::default(), Default::default(), publish_stream) }
+
+    /// The bus lock orders publications of its several threads.
+    fn show(&self, state: &mut State, next: LogicSnapshot) {
+        state.latest = Arc::new(next);
+        if self.2 { crate::stream::publish_logic(state.latest.clone()); }
+    }
+
     pub(super) fn watch(&self, watched: bool) {
         let mut state = self.0.lock().unwrap();
         if state.watched != watched {
@@ -59,13 +68,13 @@ impl LogicBus {
     pub(super) fn latest(&self) -> Arc<LogicSnapshot> { self.0.lock().unwrap().latest.clone() }
 
     pub(super) fn publish_remote(&self, snapshot: LogicSnapshot) {
-        self.0.lock().unwrap().latest = Arc::new(snapshot);
+        self.show(&mut self.0.lock().unwrap(), snapshot);
     }
 
     pub(super) fn reset(&self) {
         let mut state = self.0.lock().unwrap();
         state.session = state.session.wrapping_add(1);
-        state.latest = Default::default();
+        self.show(&mut state, Default::default());
         self.1.notify_all();
     }
 }
@@ -145,7 +154,7 @@ fn worker(bus: &LogicBus, session: u64, endpoint: SocketAddr, serial: &str) {
                    old.probe != next.probe || old.status != next.status ||
                    !match (&old.trace, &next.trace) {
                        (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => true, _ => false,
-                   } { state.latest = Arc::new(next); }
+                   } { bus.show(&mut state, next); }
             }
             revision = Some(current);
             drop(bus.1.wait_timeout_while(state, delay, |s| s.session == session && s.revision == current).unwrap());

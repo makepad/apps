@@ -1,0 +1,59 @@
+# Numbers That Turn
+
+A minus sign turns the number line by half a turn. This chapter looks for the number that turns it by a quarter, and finds waves and growth in the same place.
+
+## A quarter turn
+
+Multiply 1 by $-1$ and it lands on the other side of 0. Ask for a number $i$ that needs two steps for that, so $i^{2} = -1$. It cannot lie on the line, so it lies beside it: 1 step up.
+
+  {I, I^2, I^3, I^4}
+
+turns = 1 from 0 to 8 step 0.05
+
+  Graphics[{RGBColor["#3A4A5C"], Circle[{0, 0}, 1], RGBColor["#4CC9F0"], PointSize[0.018], Point[{{1, 0}, {0, 1}, {-1, 0}, {0, -1}}], RGBColor["#F7B801"], Thickness[0.007], Arrow[{{0, 0}, {Cos[turns Pi/2], Sin[turns Pi/2]}}]}, PlotRange -> {{-2.2, 2.2}, {-1.4, 1.4}}, Axes -> True, GridLines -> True]
+
+Four quarter turns bring you home. A number with a part along the line and a part up, $x + i y$, is a point of the plane.
+
+## Multiply and turn
+
+Drag the point. The gold arrow is the point, the blue one is $i$ times the point: the same length, a quarter turn on.
+
+P = {2, 0.8}
+
+  Graphics[{RGBColor["#F7B801"], Thickness[0.006], Arrow[{{0, 0}, P}], RGBColor["#4CC9F0"], Arrow[{{0, 0}, {-P[[2]], P[[1]]}}], Locator["P", P]}, PlotRange -> {{-3.2, 3.2}, {-2.4, 2.6}}, Axes -> True, GridLines -> True]
+
+> I (x + I y) == I x - y -- the two parts change places, one of them with a minus
+
+## Growth, term by term
+
+$Exp[x]$ is the curve whose slope is its own height. The sum $1 + x + x^2/2 + x^3/6$ and on has that property, as the slope of each term is the term before it. More terms hold the curve longer.
+
+terms = 3 from 0 to 12 step 1
+
+grow(x) = Sum[x^n/n!, {n, 0, terms}]
+
+  Plot[{Exp[x], grow(x)}, {x, -4, 3}, PlotRange -> {-3, 12}, GridLines -> True, AspectRatio -> 0.45]
+
+## Put a quarter turn into it
+
+Now let $x$ be $i$ times an angle. Each term of the sum turns a quarter further than the last and gets shorter: a path of right angles that curls up on one point.
+
+angle = 2 from 0 to 6.28 step 0.02
+
+path = N[FoldList[Plus, {0, 0}, Table[angle^n/n! {Cos[n Pi/2], Sin[n Pi/2]}, {n, 0, 24}]]]
+
+  Graphics[{RGBColor["#3A4A5C"], Circle[{0, 0}, 1], RGBColor["#4CC9F0"], Thickness[0.005], Line[path], RGBColor["#F7B801"], PointSize[0.022], Point[Last[path]], Thickness[0.004], Line[{{0, 0}, Last[path]}]}, PlotRange -> {{-3.4, 3.4}, {-2.6, 2.6}}, Axes -> True, GridLines -> True]
+
+Let the slider run: the end never leaves the circle of radius 1. The angle you put in is the angle it stands at.
+
+> Exp[I a] == Cos[a] + I Sin[a] -- Euler's formula
+
+## A turn seen from the side
+
+Look at the turning point from the side and you see its height only: a wave. Speed is how many turns fit into the same time.
+
+speed = 2 from 0.5 to 8 step 0.1
+
+  Plot[{Re[Exp[I speed t]], Im[Exp[I speed t]]}, {t, 0, 6.28}, GridLines -> True, AspectRatio -> 0.36]
+
+Growth, waves and turning are one function. Everything later in this course rests on that.

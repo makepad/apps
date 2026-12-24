@@ -1,0 +1,47 @@
+# Networks That Ring
+
+A network is a drum without a skin. The way it can swing tells how it hangs together.
+
+## A network as a matrix
+
+Two groups of friends, and one person in each who knows the other.
+
+  GraphPlot[edges]
+
+edges = Map[UndirectedEdge[#[[1]], #[[2]]] &, {{1, 2}, {2, 3}, {3, 4}, {4, 1}, {1, 3}, {4, 5}, {5, 6}, {6, 7}, {7, 8}, {8, 5}, {5, 7}}];
+
+Write how many friends each has on the diagonal, and $-1$ for every friendship. That is the Laplacian: it compares each with its neighbours.
+
+L = Normal[KirchhoffMatrix[Graph[Range[8], edges]]]
+
+  ArrayPlot[L, ColorFunction -> "Ocean"]
+
+## Its tones
+
+It is symmetric, so its eigenvalues are real, and none is below 0.
+
+tones = Chop[Sort[Eigenvalues[N[L]]]]
+
+  BarChart[tones, AspectRatio -> 0.36]
+
+The first is 0: if all hold the same value, no one differs from a neighbour. There is one 0 for every separate piece. The second is small when a narrow bridge holds the parts together.
+
+  tones[[2]]
+
+## The slowest swing finds the groups
+
+In the slowest swing one side goes up while the other goes down. Its signs cut the network at the bridge.
+
+slow = Last[SortBy[Transpose[Eigensystem[N[L]]], -First[#] &][[7]]]
+
+  BarChart[slow, AspectRatio -> 0.36]
+
+## Heat on a ring
+
+Let what each point holds flow to its neighbours. $MatrixExp[-t L]$ says where it is after a while. Sharp things fade first, for they are the high tones.
+
+t = 1 from 0 to 20 step 0.1
+
+ring = Table[If[i == j, 2, If[MemberQ[{1, 23}, Mod[i - j, 24]], -1, 0]], {i, 24}, {j, 24}]
+
+  BarChart[MatrixExp[-t N[ring]] . Table[If[k == 12, 1, 0], {k, 24}], PlotRange -> {0, 1}, AspectRatio -> 0.36]

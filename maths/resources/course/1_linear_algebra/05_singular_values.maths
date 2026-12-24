@@ -1,0 +1,57 @@
+# Singular Values
+
+Every matrix, whatever its shape, turns, then stretches along the axes, then turns again.
+
+## A circle becomes an ellipse
+
+a = 1.6 from -2 to 2 step 0.05
+
+b = 0.9 from -2 to 2 step 0.05
+
+A = N[{{a, b}, {0.2, 1}}]
+
+parts = SingularValueDecomposition[A];
+
+lengths = Diagonal[parts[[2]]]
+
+  ParametricPlot[{{Cos[t], Sin[t]}, A . {Cos[t], Sin[t]}}, {t, 0, 2 Pi}, PlotRange -> {{-3, 3}, {-2, 2}}, GridLines -> True]
+
+The two half axes of the ellipse are the singular values. The larger one is the most the matrix can stretch anything.
+
+  lengths
+
+## The three moves
+
+First a turn, then the stretch, then another turn. Put together they are the matrix.
+
+ring = N[Table[{Cos[t], Sin[t]}, {t, 0, 2 Pi, Pi/48}]];
+
+shown(m) = Graphics[{RGBColor["#3A4A5C"], Line[ring], RGBColor["#4CC9F0"], Thickness[0.012], Line[Map[m . # &, ring]], RGBColor["#F7B801"], Arrow[{{0, 0}, m . {1, 0}}], RGBColor["#EF476F"], Arrow[{{0, 0}, m . {0, 1}}]}, PlotRange -> {{-2.4, 2.4}, {-2.4, 2.4}}, Axes -> True]
+
+  GraphicsRow[{shown(Transpose[parts[[3]]]), shown(parts[[2]] . Transpose[parts[[3]]]), shown(A)}]
+
+  parts[[1]] . parts[[2]] . Transpose[parts[[3]]]
+
+  A
+
+Their product is the area again, up to its sign.
+
+  {Times @@ lengths, Abs[Det[A]]}
+
+## A picture in few numbers
+
+A picture is a matrix. Keep only its largest stretches and drop the rest.
+
+keep = 3 from 1 to 24 step 1
+
+image = Table[N[Exp[-((x - 14)^2 + (y - 20)^2)/60] + 0.7 Exp[-((x - 32)^2 + (y - 12)^2)/30] + If[Abs[x - y] < 2, 0.5, 0]], {y, 1, 32}, {x, 1, 44}]
+
+svd = SingularValueDecomposition[image];
+
+small = Transpose[Take[Transpose[svd[[1]]], keep]] . DiagonalMatrix[Take[Diagonal[svd[[2]]], keep]] . Take[Transpose[svd[[3]]], keep];
+
+  GraphicsRow[{ArrayPlot[image, ColorFunction -> "Inferno"], ArrayPlot[small, ColorFunction -> "Inferno"]}]
+
+The two hills need one stretch each. The sharp diagonal needs nearly all of them, since every row of it is different.
+
+  ListPlot[Diagonal[svd[[2]]], GridLines -> True, AspectRatio -> 0.35]

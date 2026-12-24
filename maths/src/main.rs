@@ -40,6 +40,8 @@ impl AppMain for App {
         makepad_widgets_tweaker::link(vm);
         makepad_widgets::script_mod(vm);
         makepad_score_view::script_mod(vm);
+        #[cfg(feature = "ai")]
+        makepad_app_aichat::script_mod(vm);
         makepad_maths::script_mod(vm);
         self::script_mod(vm)
     }

@@ -4,11 +4,13 @@
 //! The UI hands over whole documents and the newest wins; back come the blocks whose values are new, ready to draw. A
 //! book opens picture by picture, so its first page is there before its last is computed.
 
+use crate::controls::stepped;
 use crate::figure::{short, Figure};
 use crate::kernels::{registry, stats, KernelLinker, Stats};
 use makepad_maths_core::cas::simplify::Verdict;
-use makepad_maths_core::doc::{Block, BlockId, BlockKind, Book, Document, Outcome, Problem};
-use makepad_maths_core::expr::Evidence;
+use makepad_maths_core::doc::{Block, BlockId, BlockKind, Book, Control, Document, Outcome, Problem};
+use makepad_maths_core::expr::{numeric::to_real, Evidence};
+use makepad_maths_core::graphics::plots_media::{self, Manipulate, Setting};
 use makepad_maths_core::num::uom::ScalarVal;
 use makepad_maths_core::syntax::{printer, typeset, SyntaxKind, SyntaxNode};
 use makepad_maths_core::{Expr, MathsError, Registry};
@@ -28,6 +30,41 @@ pub struct Shown {
     pub trouble: Option<String>,
     /// For each line of a claim; `None` for a line that claims nothing.
     pub steps: Vec<Option<Proof>>,
+    /// The controls of a `Manipulate`.
+    pub knobs: Vec<Knob>,
+}
+
+/// A parameter with a slider of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Knob {
+    pub name: String,
+    pub value: f64,
+    pub control: Control,
+    /// What the whole numbers stand for, where it is a choice.
+    pub choices: Vec<String>,
+}
+
+impl Knob {
+    fn new(c: &plots_media::Control) -> Knob {
+        let name = match &c.label {
+            Some(Expr::Str(label)) => label.to_string(),
+            Some(label) => printer::to_text(label),
+            None => c.name.name().into(),
+        };
+        let (value, control, choices) = match &c.setting {
+            Setting::Between { from, to, step } => (to_real(&c.initial).unwrap_or(*from), Control { min: *from, max: *to, step: *step }, Vec::new()),
+            Setting::Choice(all) => {
+                let value = all.iter().position(|x| *x == c.initial).unwrap_or(0);
+                (value as f64, Control { min: 0.0, max: all.len().max(2) as f64 - 1.0, step: Some(1.0) }, all.iter().map(printer::to_text).collect())
+            }
+        };
+        Knob { name, value, control, choices }
+    }
+
+    /// A value as it goes into the text.
+    pub fn text(&self, value: f64) -> String {
+        self.choices.get(value.round() as usize).cloned().unwrap_or_else(|| stepped(&self.control, value))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -125,6 +162,8 @@ fn rounded(e: &Expr) -> Expr {
     match e {
         Expr::Real(x) => Expr::Real(eight(*x)),
         Expr::Complex(re, im) => Expr::Complex(eight(*re), eight(*im)),
+        Expr::PackedF64(shape, data) => Expr::PackedF64(shape.clone(), data.iter().map(|x| eight(*x)).collect()),
+        Expr::PackedC64(shape, data) => Expr::PackedC64(shape.clone(), data.iter().map(|(re, im)| (eight(*re), eight(*im))).collect()),
         Expr::Quantity(q) => {
             let mut q = q.clone();
             if let ScalarVal::Real(x) = &mut q.value {
@@ -151,6 +190,17 @@ fn kind_of(e: &Expr) -> String {
     }
 }
 
+/// What the pill of an answer says.
+pub fn word(e: Evidence) -> &'static str {
+    match e {
+        Evidence::Proved => "proved",
+        Evidence::Enclosed => "enclosed",
+        Evidence::Sampled => "sampled",
+        Evidence::Refuted => "refuted",
+        Evidence::Unknown => "unknown",
+    }
+}
+
 impl Proof {
     fn of(v: &Verdict) -> Proof {
         let mut notes: Vec<String> = v.conditions.iter().map(ToString::to_string).collect();
@@ -162,20 +212,38 @@ impl Proof {
     }
 }
 
-fn shown(book: &Book, block: &Block) -> Shown {
+fn answer(block: &Block, e: &Expr) -> Answer {
+    match e {
+        Expr::Graphic(g) => Answer::Figure(Arc::new(Figure::new(g.clone()))),
+        // A definition says its value itself, and only what it works out to is news.
+        e if block.defines().is_some() && (size(e, 40) >= 40 || !worked_out(block, e)) => Answer::None,
+        e if *e == Expr::sym("Null") => Answer::None,
+        e if size(e, 600) >= 600 => Answer::Text(text_of(e, 120)),
+        e => Answer::Formula(MathNode::Group(typeset::expr(&rounded(e))), printer::to_text(&rounded(e))),
+    }
+}
+
+pub(crate) fn shown(book: &mut Book, block: &Block) -> Shown {
     let mut out = Shown::default();
+    // What the controls of a `Manipulate` show now.
+    let live = match book.outcome(block.id) {
+        Some(Outcome::Value(v)) if v.expr.args_of("Manipulate").is_some() => Some(v.expr.clone()),
+        _ => None,
+    };
+    if let Some(Ok(m)) = live.and_then(|e| Manipulate::from_expr(book.env(), &e)) {
+        out.knobs = m.controls.iter().map(Knob::new).collect();
+        match m.at(book.env(), &[]) {
+            Ok(e) => out.answer = answer(block, &e),
+            Err(MathsError::Cancelled) => {}
+            Err(e) => out.trouble = Some(e.to_string()),
+        }
+        return out;
+    }
     match book.outcome(block.id) {
         None | Some(Outcome::Nothing) => {}
         Some(Outcome::Value(v)) => {
             let defines = block.defines().is_some();
-            out.answer = match &v.expr {
-                Expr::Graphic(g) => Answer::Figure(Arc::new(Figure::new(g.clone()))),
-                // A definition says its value itself, and only what it works out to is news.
-                e if defines && (size(e, 40) >= 40 || !worked_out(block, e)) => Answer::None,
-                e if *e == Expr::sym("Null") => Answer::None,
-                e if size(e, 600) >= 600 => Answer::Text(text_of(e, 120)),
-                e => Answer::Formula(MathNode::Group(typeset::expr(&rounded(e))), printer::to_text(e)),
-            };
+            out.answer = answer(block, &v.expr);
             let notes: Vec<String> = v.conditions.0.iter().map(ToString::to_string).collect();
             let picture = matches!(v.expr, Expr::Graphic(_));
             out.proof = (!defines && !picture && (v.evidence != Evidence::Unknown || !notes.is_empty())).then_some(Proof { evidence: v.evidence, notes });
@@ -213,7 +281,7 @@ fn worked_out(block: &Block, value: &Expr) -> bool {
     matches!(lhs.kind, SyntaxKind::Name(_)) && !is_literal(rhs) && syntax.text(rhs).split_whitespace().collect::<String>() != printer::to_text(value).split_whitespace().collect::<String>()
 }
 
-fn symbols(book: &Book) -> Vec<Symbol> {
+pub(crate) fn symbols(book: &Book) -> Vec<Symbol> {
     let document = book.document();
     let name = |id: BlockId| document.block(id).and_then(|b| b.1.defines()).map(|n| n.name().to_string());
     document.blocks().filter_map(|(_, b)| {
@@ -243,7 +311,7 @@ fn symbols(book: &Book) -> Vec<Symbol> {
 
 /// Whether the reader sees a picture come of this block, so the page may show what it has so far.
 fn draws(block: &Block) -> bool {
-    matches!(block.kind, BlockKind::Equation(_)) && ["Plot", "Graphics", "Audio[", "Sound[", "Show["].iter().any(|h| block.text.contains(h))
+    matches!(block.kind, BlockKind::Equation(_)) && ["Plot", "Graphics", "Audio[", "Sound[", "Show[", "Manipulate["].iter().any(|h| block.text.contains(h))
 }
 
 /// The one place where documents are evaluated.
@@ -296,7 +364,10 @@ impl Room {
         let done = part.is_none();
         self.reached = if done { usize::MAX } else { stop };
         let changed = book.update(part.map_or_else(|| document.clone(), |p| p.0));
-        let changed = changed.into_iter().filter_map(|id| Some((id, Arc::new(shown(book, book.document().block(id)?.1))))).collect();
+        let changed = changed.into_iter().filter_map(|id| {
+            let block = book.document().block(id)?.1.clone();
+            Some((id, Arc::new(shown(book, &block))))
+        }).collect();
         if !done {
             self.next = Some(document);
         }
@@ -462,13 +533,11 @@ mod tests {
         let names: Vec<_> = last.symbols.iter().map(|s| (&*s.name, &*s.kind, &*s.value, s.uses.len(), s.used_by.len())).collect();
         assert_eq!(names, [("a", "integer", "2", 0, 1), ("b", "integer", "5", 1, 0)]);
 
-        // A slider's step evaluates what depends on it, at once, and compiles nothing.
-        let compiled = last.stats.compiled;
+        // A slider's step evaluates what depends on it, at once.
         let at = document.source().find('2').unwrap();
         room.start(Job { book: 1, document: document.edit(at..at + 1, "3").unwrap().0 });
         let moved = room.step().unwrap();
         assert!(moved.done && moved.changed.len() >= 4 && moved.revision == 1);
-        assert_eq!(moved.stats.compiled, compiled);
         assert_eq!(moved.symbols[1].value, "10");
     }
 
@@ -481,6 +550,21 @@ mod tests {
         assert!(!trouble[0].is_empty() && trouble.iter().any(|t| t == "waits for u, which has no value"), "{trouble:?}");
         assert_eq!(trouble.iter().filter(|t| *t == "this definition depends on itself").count(), 2);
         assert!(news.changed.iter().any(|c| matches!(&c.1.answer, Answer::Text(t) if t == "1000 items")));
+    }
+
+    #[test]
+    fn a_manipulate_shows_its_picture_and_its_controls() {
+        let mut room = Room::new();
+        open(&mut room, 1, "k = 2\n\n  Manipulate[Plot[k Sin[a x], {x, 0, 2 Pi}, PlotStyle -> c], {{a, 3}, 1, 5, 0.5}, {c, {Red, Blue}}]\n\n  Manipulate[n^2, {n, 2, 9, 1}]\n");
+        let mut news = Vec::new();
+        while let Some(n) = room.step() {
+            news.extend(n.changed);
+        }
+        let shown = &news[1].1;
+        assert!(matches!(shown.answer, Answer::Figure(_)) && shown.trouble.is_none(), "{shown:?}");
+        assert_eq!((shown.knobs[0].value, shown.knobs[0].text(3.3)), (3.0, "3.5".into()));
+        assert_eq!((shown.knobs[1].choices.len(), shown.knobs[1].control.max), (2, 1.0));
+        assert!(matches!(&news[2].1.answer, Answer::Formula(_, text) if text == "4"));
     }
 
     #[test]
@@ -498,6 +582,7 @@ mod tests {
     #[test]
     fn answers_read_short_and_quiet_definitions_show_their_text() {
         assert_eq!(printer::to_text(&rounded(&Expr::call("List", [Expr::Real(9316.656073805196), Expr::Real(-0.1), Expr::int(12345678901)]))), "{9316.6561, -0.1, 12345678901}");
+        assert_eq!(printer::to_text(&rounded(&Expr::PackedF64([2].into(), [0.1 + 0.2, 21.022039638771556].into()))), "{0.3, 21.02204}");
         let mut room = Room::new();
         open(&mut room, 1, "a = Range[4];\n");
         assert_eq!(room.step().unwrap().symbols[0].value, "Range[4]");

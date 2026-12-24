@@ -38,4 +38,4 @@ makepad-script-compute-sched = { path = "../../../platform/script/compute_sched"
 [package.metadata.makepad.desktop]
 name = "Makepad Maths"
 identifier = "nl.makepad.maths"
-icon = "resources/maths-icon.png"
+icon = "packaging/maths-icon.png"

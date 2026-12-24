@@ -17,6 +17,7 @@ use makepad_maths_core::{Expr, MathsError, Registry};
 use makepad_widgets::makepad_latex_math::MathNode;
 use makepad_widgets::makepad_platform::monotonic_seconds;
 use makepad_widgets::*;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::Arc;
@@ -321,11 +322,13 @@ struct Room {
     /// How many blocks of the book were evaluated; all once it is open.
     reached: usize,
     next: Option<Document>,
+    /// The pictures that ran kernels since the last were linked.
+    sampled: HashSet<BlockId>,
 }
 
 impl Room {
     fn new() -> Room {
-        Room { registry: registry(), open: None, reached: 0, next: None }
+        Room { registry: registry(), open: None, reached: 0, next: None, sampled: HashSet::new() }
     }
 
     /// Takes a job; answers the switch that stops it, if it opens a book.
@@ -338,16 +341,16 @@ impl Room {
         let flag = book.env().cancel_flag();
         self.open = Some((job.book, book));
         self.reached = 0;
+        self.sampled.clear();
         Some(flag)
     }
 
-    /// Evaluates everything once more, with kernels that were linked meanwhile.
+    /// Draws the pictures that ran kernels once more, with those that were linked meanwhile. The values stay: a kernel
+    /// gives the same bits either way.
     fn again(&mut self) {
-        let Some((id, book)) = &self.open else { return };
-        let document = self.next.take().unwrap_or_else(|| book.document().clone());
-        let id = *id;
-        self.open = None;
-        self.start(Job { book: id, document });
+        let Some((_, book)) = &mut self.open else { return };
+        book.revisit(self.sampled.drain());
+        self.next.get_or_insert_with(|| book.document().clone());
     }
 
     /// Goes on to the next picture of a book that opens, or to the newest document of an open one.
@@ -363,7 +366,11 @@ impl Room {
         let part = if stop == ends.len() { None } else { document.edit(ends[stop - 1].0..document.source().len(), "").ok() };
         let done = part.is_none();
         self.reached = if done { usize::MAX } else { stop };
+        let samples = stats().samples;
         let changed = book.update(part.map_or_else(|| document.clone(), |p| p.0));
+        if stats().samples > samples {
+            self.sampled.extend(changed.iter().filter(|id| book.document().block(**id).is_some_and(|b| draws(b.1))));
+        }
         let changed = changed.into_iter().filter_map(|id| {
             let block = book.document().block(id)?.1.clone();
             Some((id, Arc::new(shown(book, &block))))
@@ -542,6 +549,19 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_kernel_draws_only_the_pictures_again() {
+        let mut room = Room::new();
+        open(&mut room, 1, "a = 2\n\nb = a^2\n\n  Plot[Sin[b x], {x, 0, 1}]\n\n> a + a == 2 a\n");
+        while room.step().is_some() {}
+        let evaluations = |room: &Room| room.open.as_ref().unwrap().1.evaluations();
+        let before = evaluations(&room);
+        room.again();
+        let news = room.step().unwrap();
+        assert!(news.done && news.changed.is_empty() && room.step().is_none());
+        assert_eq!(evaluations(&room), before + 1);
+    }
+
+    #[test]
     fn trouble_is_told_where_it_is() {
         let mut room = Room::new();
         open(&mut room, 1, "u = 3 m + 5 s\n\n  u^2\n\nc = d\n\nd = c\n\nlong = Range[1000]\n\n  long\n");
@@ -575,8 +595,6 @@ mod tests {
         open(&mut room, 2, "  a + 1\n");
         let news = room.step().unwrap();
         assert!(news.book == 2 && news.symbols.is_empty() && news.changed.len() == 1);
-        room.again();
-        assert!(room.step().unwrap().changed.len() == 1);
     }
 
     #[test]

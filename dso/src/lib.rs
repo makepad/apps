@@ -132,6 +132,7 @@ script_mod! {
                 window.title: "Makepad DSO"
                 window.inner_size: vec2(1024, 600)
                 show_caption_bar: false
+                caption_under_wm: true
                 touch_first: true
                 pass.clear_color: #x191127
                 body +: {

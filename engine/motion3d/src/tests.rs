@@ -835,7 +835,7 @@ fn kinematic_bodies_follow_added_keys_and_scene_nodes() {
         Ok(_) => panic!("loaded:\n{src}"),
         Err(e) => e.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n"),
     };
-    for position in ["tween(vec3(0, 0, 0), vec3(2, 0, 0), 0, 1) + vec3(0, 1, 0)", "add(tween(vec3(0, 0, 0), vec3(2, 0, 0), 0, 1), vec3(0, 1, 0))", "(tween(vec3(0, 2, 0), vec3(2, 2, 0), 0, 1) - vec3(0, 1, 0)) / 2 * 2"] {
+    for position in ["tween(vec3(0, 0, 0), vec3(2, 0, 0), 0, 1) + vec3(0, 1, 0)", "add(tween(vec3(0, 0, 0), vec3(2, 0, 0), 0, 1), vec3(0, 1, 0))", "(tween(vec3(0, 2, 0), vec3(2, 2, 0), 0, 1) - vec3(0, 1, 0)) / 2 * 2", "-tween(vec3(0, -1, 0), vec3(-2, -1, 0), 0, 1)"] {
         let src = format!(
             "use mod.scene.*; Scene3D{{ lights: [AmbientLight{{}}] physics: Physics{{bodies: [Body{{name: \"k\" kinematic: true shape: @box size: vec3(0.2, 0.2, 0.2) position: {position}}}]}}
                children: [Mesh{{geometry: BoxGeometry{{}} position: {position}}} Instances{{source: bodies(\"k\") geometry: BoxGeometry{{width: 0.2 height: 0.2 depth: 0.2}}}}] }}"
@@ -853,7 +853,7 @@ fn kinematic_bodies_follow_added_keys_and_scene_nodes() {
     assert!((x - 0.5).abs() < 0.2 && x > 0.0 && x < 1.0, "halfway through [1.5, 2.5]: {x}");
     // What the VM still cannot compute (a function of an animation) loads
     // with a warning that says what to write, and reads 0.
-    let doc = load("use mod.scene.*; Scene3D{ lights: [AmbientLight{}] children: [Mesh{geometry: BoxGeometry{} position: -tween(vec3(0, 0, 0), vec3(2, 0, 0), 0, 1)}] }");
+    let doc = load("use mod.scene.*; Scene3D{ lights: [AmbientLight{}] children: [Mesh{geometry: BoxGeometry{} position: sin(tween(vec3(0, 0, 0), vec3(2, 0, 0), 0, 1))}] }");
     assert!(doc.warnings.iter().any(|d| d.message.contains("not a number") && d.hint.as_deref().is_some_and(|h| h.contains("mul(tween(..), -1)"))), "{:?}", doc.warnings);
 
     // `kinematic: "node"`: the body follows a scene node's world pose, here

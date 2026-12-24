@@ -1,0 +1,505 @@
+//! Keeps the values of the open book up to date, beside the UI: on a thread of its own, or where a browser gives none,
+//! a step per frame on the page.
+//!
+//! The UI hands over whole documents and the newest wins; back come the blocks whose values are new, ready to draw. A
+//! book opens picture by picture, so its first page is there before its last is computed.
+
+use crate::figure::{short, Figure};
+use crate::kernels::{registry, stats, KernelLinker, Stats};
+use makepad_maths_core::cas::simplify::Verdict;
+use makepad_maths_core::doc::{Block, BlockId, BlockKind, Book, Document, Outcome, Problem};
+use makepad_maths_core::expr::Evidence;
+use makepad_maths_core::num::uom::ScalarVal;
+use makepad_maths_core::syntax::{printer, typeset, SyntaxKind, SyntaxNode};
+use makepad_maths_core::{Expr, MathsError, Registry};
+use makepad_widgets::makepad_latex_math::MathNode;
+use makepad_widgets::makepad_platform::monotonic_seconds;
+use makepad_widgets::*;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::Arc;
+
+/// What a block shows below its text.
+#[derive(Clone, Debug, Default)]
+pub struct Shown {
+    pub answer: Answer,
+    pub proof: Option<Proof>,
+    /// What went wrong, or stayed undone.
+    pub trouble: Option<String>,
+    /// For each line of a claim; `None` for a line that claims nothing.
+    pub steps: Vec<Option<Proof>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub enum Answer {
+    #[default]
+    None,
+    Figure(Arc<Figure>),
+    /// With its text, for where it is too wide to be set.
+    Formula(MathNode, String),
+    /// For a value too long to read.
+    Text(String),
+}
+
+/// How sure an answer is, and what it rests on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Proof {
+    pub evidence: Evidence,
+    pub notes: Vec<String>,
+}
+
+/// A row of the table of names.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Symbol {
+    pub block: BlockId,
+    pub name: String,
+    pub kind: String,
+    pub value: String,
+    pub uses: Vec<String>,
+    pub used_by: Vec<String>,
+}
+
+/// What the engine has to tell.
+#[derive(Clone, Debug)]
+pub struct News {
+    /// Which opened book this is about.
+    pub book: u64,
+    /// The document's revision the values belong to.
+    pub revision: u64,
+    pub changed: Vec<(BlockId, Arc<Shown>)>,
+    pub symbols: Vec<Symbol>,
+    pub stats: Stats,
+    /// How long the last step took.
+    pub seconds: f64,
+    /// Nothing more to come for this revision.
+    pub done: bool,
+}
+
+struct Job {
+    book: u64,
+    document: Document,
+}
+
+/// How many parts an expression has, counted up to `limit`.
+fn size(e: &Expr, limit: usize) -> usize {
+    let mut n = match e {
+        Expr::PackedF64(_, v) => v.len(),
+        Expr::PackedC64(_, v) => v.len(),
+        Expr::PackedI64(_, v) => v.len(),
+        _ => 1,
+    };
+    e.any_child(&mut |c| {
+        if n < limit {
+            n += size(c, limit - n);
+        }
+        n >= limit
+    });
+    n
+}
+
+fn length(e: &Expr) -> Option<usize> {
+    match e {
+        Expr::PackedF64(shape, _) | Expr::PackedC64(shape, _) | Expr::PackedI64(shape, _) => shape.first().copied(),
+        _ => e.args_of("List").map(<[Expr]>::len),
+    }
+}
+
+fn text_of(e: &Expr, limit: usize) -> String {
+    if size(e, 400) >= 400 {
+        return length(e).map_or_else(|| "long".into(), |n| format!("{n} items"));
+    }
+    let text = match e {
+        Expr::Real(x) => short(*x),
+        _ => printer::to_text(&rounded(e)),
+    };
+    clipped(text, limit)
+}
+
+fn clipped(text: String, limit: usize) -> String {
+    if text.chars().count() > limit { text.chars().take(limit - 1).chain(['…']).collect() } else { text }
+}
+
+/// Machine numbers to the eight digits a reader wants. Copying an answer gives all of them.
+fn rounded(e: &Expr) -> Expr {
+    let eight = |x: f64| format!("{x:.7e}").parse().unwrap_or(x);
+    match e {
+        Expr::Real(x) => Expr::Real(eight(*x)),
+        Expr::Complex(re, im) => Expr::Complex(eight(*re), eight(*im)),
+        Expr::Quantity(q) => {
+            let mut q = q.clone();
+            if let ScalarVal::Real(x) = &mut q.value {
+                *x = eight(*x);
+            }
+            Expr::Quantity(q)
+        }
+        _ => e.map_children(&mut rounded),
+    }
+}
+
+fn kind_of(e: &Expr) -> String {
+    match e {
+        Expr::Int(_) => "integer".into(),
+        Expr::Rat(_) => "exact".into(),
+        Expr::Real(_) => "real".into(),
+        Expr::Complex(..) => "complex".into(),
+        Expr::Interval(_) => "interval".into(),
+        Expr::Quantity(q) => q.unit_hint.as_ref().map_or_else(|| q.dim.to_string(), ToString::to_string),
+        Expr::Bool(_) => "truth".into(),
+        Expr::Str(_) => "text".into(),
+        Expr::Graphic(_) => "picture".into(),
+        _ => length(e).map_or_else(|| "expression".into(), |n| format!("list of {n}")),
+    }
+}
+
+impl Proof {
+    fn of(v: &Verdict) -> Proof {
+        let mut notes: Vec<String> = v.conditions.iter().map(ToString::to_string).collect();
+        if let Some(point) = &v.counterexample {
+            let at: Vec<String> = point.iter().map(|(x, v)| format!("{} = {}", x.name(), text_of(v, 24))).collect();
+            notes.push(format!("fails at {}", at.join(", ")));
+        }
+        Proof { evidence: v.evidence, notes }
+    }
+}
+
+fn shown(book: &Book, block: &Block) -> Shown {
+    let mut out = Shown::default();
+    match book.outcome(block.id) {
+        None | Some(Outcome::Nothing) => {}
+        Some(Outcome::Value(v)) => {
+            let defines = block.defines().is_some();
+            out.answer = match &v.expr {
+                Expr::Graphic(g) => Answer::Figure(Arc::new(Figure::new(g.clone()))),
+                // A definition says its value itself, and only what it works out to is news.
+                e if defines && (size(e, 40) >= 40 || !worked_out(block, e)) => Answer::None,
+                e if *e == Expr::sym("Null") => Answer::None,
+                e if size(e, 600) >= 600 => Answer::Text(text_of(e, 120)),
+                e => Answer::Formula(MathNode::Group(typeset::expr(&rounded(e))), printer::to_text(e)),
+            };
+            let notes: Vec<String> = v.conditions.0.iter().map(ToString::to_string).collect();
+            let picture = matches!(v.expr, Expr::Graphic(_));
+            out.proof = (!defines && !picture && (v.evidence != Evidence::Unknown || !notes.is_empty())).then_some(Proof { evidence: v.evidence, notes });
+            out.trouble = (!v.diagnostics.is_empty()).then(|| v.diagnostics.join("\n"));
+        }
+        Some(Outcome::Values(values)) => out.trouble = values.iter().find_map(|v| v.as_ref().err()).map(ToString::to_string),
+        Some(Outcome::Claims(claims)) => {
+            out.steps = claims.iter().map(|c| c.as_ref().ok().and_then(Option::as_ref).map(Proof::of)).collect();
+            out.trouble = claims.iter().find_map(|c| c.as_ref().err()).map(ToString::to_string);
+        }
+        Some(Outcome::Failed(MathsError::Cancelled)) => {}
+        Some(Outcome::Failed(e)) => out.trouble = Some(e.to_string()),
+        Some(Outcome::Contradiction(p)) => out.trouble = Some(match p {
+            Problem::Duplicate { name, .. } => format!("{} is defined twice", name.name()),
+            Problem::Cycle { .. } => "this definition depends on itself".into(),
+        }),
+        Some(Outcome::Blocked(by)) => {
+            let cause = book.document().block(*by).and_then(|b| b.1.defines());
+            out.trouble = Some(cause.map_or_else(|| "waits for a formula above that has an error".into(), |n| format!("waits for {}, which has no value", n.name())));
+        }
+    }
+    out
+}
+
+/// Whether something is a number or a list of them, which says its value itself.
+fn is_literal(node: &SyntaxNode) -> bool {
+    matches!(node.kind, SyntaxKind::Number(_) | SyntaxKind::List | SyntaxKind::Prefix("-")) && node.children.iter().all(is_literal)
+}
+
+/// Whether a definition's value is more than its right side says already.
+fn worked_out(block: &Block, value: &Expr) -> bool {
+    let (BlockKind::Definition(s) | BlockKind::Manipulate(s)) = &block.kind else { return false };
+    let Ok(syntax) = &s.formula.syntax else { return false };
+    let [lhs, rhs] = &syntax.root.children[..] else { return false };
+    matches!(lhs.kind, SyntaxKind::Name(_)) && !is_literal(rhs) && syntax.text(rhs).split_whitespace().collect::<String>() != printer::to_text(value).split_whitespace().collect::<String>()
+}
+
+fn symbols(book: &Book) -> Vec<Symbol> {
+    let document = book.document();
+    let name = |id: BlockId| document.block(id).and_then(|b| b.1.defines()).map(|n| n.name().to_string());
+    document.blocks().filter_map(|(_, b)| {
+        let own = b.defines()?;
+        let (BlockKind::Definition(s) | BlockKind::Manipulate(s)) = &b.kind else { return None };
+        // `f(x)` of `f(x) = ...`.
+        let sides = s.formula.syntax.as_ref().ok().map(|y| (y, &y.root.children[..]));
+        let head = sides.and_then(|(y, c)| c.first().filter(|l| matches!(l.kind, SyntaxKind::Call(_))).map(|l| y.text(l).to_string())).unwrap_or_else(|| own.name().into());
+        let literal = sides.and_then(|(y, c)| c.get(1).filter(|r| is_literal(r)).map(|r| y.text(r).to_string()));
+        let function = head != own.name();
+        let (kind, value) = match book.outcome(b.id) {
+            Some(Outcome::Value(v)) if function => ("function".into(), text_of(&v.expr, 60)),
+            // `path = ...;` is computed without showing what came out.
+            Some(Outcome::Value(v)) if v.expr == Expr::sym("Null") => ("computed".into(), b.text.split_once('=').map(|t| clipped(t.1.trim().trim_end_matches(';').to_string(), 60)).unwrap_or_default()),
+            // A number reads as it was written.
+            Some(Outcome::Value(v)) => (kind_of(&v.expr), literal.unwrap_or_else(|| text_of(&v.expr, 60))),
+            _ => ("no value".into(), String::new()),
+        };
+        let mut uses: Vec<String> = book.graph().uses(b.id).iter().filter(|n| **n != own && !book.graph().definers(**n).is_empty()).map(|n| n.name().to_string()).collect();
+        uses.sort();
+        let mut used_by: Vec<String> = book.graph().dependents(b.id).into_iter().filter_map(name).filter(|n| n != own.name()).collect();
+        used_by.sort();
+        used_by.dedup();
+        Some(Symbol { block: b.id, name: head, kind, value, uses, used_by })
+    }).collect()
+}
+
+/// Whether the reader sees a picture come of this block, so the page may show what it has so far.
+fn draws(block: &Block) -> bool {
+    matches!(block.kind, BlockKind::Equation(_)) && ["Plot", "Graphics", "Audio[", "Sound[", "Show["].iter().any(|h| block.text.contains(h))
+}
+
+/// The one place where documents are evaluated.
+struct Room {
+    registry: Arc<Registry>,
+    open: Option<(u64, Book)>,
+    /// How many blocks of the book were evaluated; all once it is open.
+    reached: usize,
+    next: Option<Document>,
+}
+
+impl Room {
+    fn new() -> Room {
+        Room { registry: registry(), open: None, reached: 0, next: None }
+    }
+
+    /// Takes a job; answers the switch that stops it, if it opens a book.
+    fn start(&mut self, job: Job) -> Option<Arc<AtomicBool>> {
+        self.next = Some(job.document);
+        if self.open.as_ref().is_some_and(|o| o.0 == job.book) {
+            return None;
+        }
+        let mut book = Book::with_registry(Document::parse(""), self.registry.clone());
+        let flag = book.env().cancel_flag();
+        self.open = Some((job.book, book));
+        self.reached = 0;
+        Some(flag)
+    }
+
+    /// Evaluates everything once more, with kernels that were linked meanwhile.
+    fn again(&mut self) {
+        let Some((id, book)) = &self.open else { return };
+        let document = self.next.take().unwrap_or_else(|| book.document().clone());
+        let id = *id;
+        self.open = None;
+        self.start(Job { book: id, document });
+    }
+
+    /// Goes on to the next picture of a book that opens, or to the newest document of an open one.
+    fn step(&mut self) -> Option<News> {
+        let document = self.next.take()?;
+        let (id, book) = self.open.as_mut()?;
+        let start = monotonic_seconds();
+        let revision = document.revision();
+        let ends: Vec<(usize, bool)> = document.blocks().map(|(at, b)| (at + b.text.len(), draws(b))).collect();
+        let stop = if self.reached >= ends.len() { ends.len() } else { ends[self.reached..].iter().position(|e| e.1).map_or(ends.len(), |k| self.reached + k + 1) };
+        // Behind the last picture there is no reason to pause.
+        let stop = if ends[stop..].iter().any(|e| e.1) { stop } else { ends.len() };
+        let part = if stop == ends.len() { None } else { document.edit(ends[stop - 1].0..document.source().len(), "").ok() };
+        let done = part.is_none();
+        self.reached = if done { usize::MAX } else { stop };
+        let changed = book.update(part.map_or_else(|| document.clone(), |p| p.0));
+        let changed = changed.into_iter().filter_map(|id| Some((id, Arc::new(shown(book, book.document().block(id)?.1))))).collect();
+        if !done {
+            self.next = Some(document);
+        }
+        Some(News { book: *id, revision, changed, symbols: symbols(book), stats: stats(), seconds: monotonic_seconds() - start, done })
+    }
+}
+
+enum Message {
+    /// Stops the book being opened.
+    Flag(Arc<AtomicBool>),
+    News(Box<News>),
+}
+
+enum Seat {
+    Worker { jobs: SyncSender<Job>, messages: Receiver<Message> },
+    Page { room: Box<Room>, next_frame: NextFrame },
+}
+
+pub struct Engine {
+    seat: Seat,
+    /// The newest document, while the worker's hands are full.
+    waiting: Option<Job>,
+    flag: Option<Arc<AtomicBool>>,
+    linker: KernelLinker,
+    book: u64,
+    pub busy: bool,
+}
+
+fn work(jobs: Receiver<Job>, messages: std::sync::mpsc::Sender<Message>) {
+    let mut room = Room::new();
+    loop {
+        let mut newest = if room.next.is_none() {
+            let Ok(job) = jobs.recv() else { return };
+            Some(job)
+        } else {
+            None
+        };
+        while let Ok(job) = jobs.try_recv() {
+            newest = Some(job);
+        }
+        if let Some(flag) = newest.and_then(|job| room.start(job)) {
+            if messages.send(Message::Flag(flag)).is_err() {
+                return;
+            }
+        }
+        if let Some(news) = room.step() {
+            if messages.send(Message::News(Box::new(news))).is_err() {
+                return;
+            }
+        }
+        SignalToUI::set_ui_signal();
+    }
+}
+
+impl Engine {
+    pub fn new(cx: &mut Cx) -> Engine {
+        let threads = !cfg!(target_arch = "wasm32") || cfg!(target_feature = "atomics");
+        let worker = if threads {
+            let (jobs, inbox) = sync_channel(1);
+            let (outbox, messages) = channel();
+            cx.spawn_worker(move || work(inbox, outbox)).ok().map(|_| Seat::Worker { jobs, messages })
+        } else {
+            None
+        };
+        let seat = worker.unwrap_or_else(|| Seat::Page { room: Box::new(Room::new()), next_frame: NextFrame::default() });
+        Engine { seat, waiting: None, flag: None, linker: KernelLinker::default(), book: 0, busy: false }
+    }
+
+    /// Opens another book; what is still going on for the last one stops.
+    pub fn open(&mut self, cx: &mut Cx, document: Document) -> u64 {
+        self.book += 1;
+        if let Some(flag) = self.flag.take().filter(|_| self.busy) {
+            flag.store(true, Relaxed);
+        }
+        self.update(cx, document);
+        self.book
+    }
+
+    pub fn update(&mut self, cx: &mut Cx, document: Document) {
+        self.waiting = Some(Job { book: self.book, document });
+        self.busy = true;
+        self.send(cx);
+    }
+
+    fn send(&mut self, cx: &mut Cx) {
+        let Some(job) = self.waiting.take() else { return };
+        match &mut self.seat {
+            Seat::Worker { jobs, .. } => if let Err(TrySendError::Full(job)) = jobs.try_send(job) {
+                self.waiting = Some(job);
+            },
+            Seat::Page { room, next_frame } => {
+                room.start(job);
+                *next_frame = cx.new_next_frame();
+            }
+        }
+    }
+
+    /// Call for every event: takes what the engine has to tell.
+    pub fn handle_event(&mut self, cx: &mut Cx, event: &Event) -> Vec<News> {
+        let mut news = Vec::new();
+        match &mut self.seat {
+            Seat::Worker { messages, .. } => {
+                if !matches!(event, Event::Signal) {
+                    return news;
+                }
+                loop {
+                    match messages.try_recv() {
+                        Ok(Message::Flag(flag)) => self.flag = Some(flag),
+                        Ok(Message::News(n)) => news.push(*n),
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            error!("maths: the evaluator stopped");
+                            self.busy = false;
+                            break;
+                        }
+                    }
+                }
+                self.linker.pump(cx, false);
+            }
+            Seat::Page { room, next_frame } => {
+                if next_frame.is_event(event).is_some() {
+                    news.extend(room.step());
+                    if room.next.is_some() {
+                        *next_frame = cx.new_next_frame();
+                    }
+                }
+                if self.linker.pump(cx, true) {
+                    room.again();
+                    *next_frame = cx.new_next_frame();
+                }
+            }
+        }
+        news.retain(|n| n.book == self.book);
+        if news.last().is_some_and(|n| n.done) && self.waiting.is_none() {
+            self.busy = false;
+        }
+        self.send(cx);
+        news
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open(room: &mut Room, book: u64, source: &str) -> Document {
+        let document = Document::parse(source);
+        room.start(Job { book, document: document.clone() });
+        document
+    }
+
+    #[test]
+    fn a_book_opens_picture_by_picture() {
+        let mut room = Room::new();
+        let document = open(&mut room, 1, "# Title\n\na = 2 from 0 to 5\n\n  Plot[a x, {x, 0, 1}]\n\nb = a^2 + 1\n\n  Plot[b x, {x, 0, 1}]\n\n> a + a == 2 a\n");
+        let first = room.step().unwrap();
+        assert!(!first.done && first.changed.len() == 3 && matches!(first.changed[2].1.answer, Answer::Figure(_)));
+        let last = room.step().unwrap();
+        assert!(last.done && last.changed.len() == 3 && room.step().is_none());
+        // The ids are those of the whole document.
+        assert!(first.changed.iter().chain(&last.changed).map(|c| c.0).eq(document.blocks().map(|b| b.1.id)));
+        assert_eq!(last.changed[2].1.steps[0].as_ref().unwrap().evidence, Evidence::Proved);
+        let names: Vec<_> = last.symbols.iter().map(|s| (&*s.name, &*s.kind, &*s.value, s.uses.len(), s.used_by.len())).collect();
+        assert_eq!(names, [("a", "integer", "2", 0, 1), ("b", "integer", "5", 1, 0)]);
+
+        // A slider's step evaluates what depends on it, at once, and compiles nothing.
+        let compiled = last.stats.compiled;
+        let at = document.source().find('2').unwrap();
+        room.start(Job { book: 1, document: document.edit(at..at + 1, "3").unwrap().0 });
+        let moved = room.step().unwrap();
+        assert!(moved.done && moved.changed.len() >= 4 && moved.revision == 1);
+        assert_eq!(moved.stats.compiled, compiled);
+        assert_eq!(moved.symbols[1].value, "10");
+    }
+
+    #[test]
+    fn trouble_is_told_where_it_is() {
+        let mut room = Room::new();
+        open(&mut room, 1, "u = 3 m + 5 s\n\n  u^2\n\nc = d\n\nd = c\n\nlong = Range[1000]\n\n  long\n");
+        let news = room.step().unwrap();
+        let trouble: Vec<_> = news.changed.iter().map(|c| c.1.trouble.clone().unwrap_or_default()).collect();
+        assert!(!trouble[0].is_empty() && trouble.iter().any(|t| t == "waits for u, which has no value"), "{trouble:?}");
+        assert_eq!(trouble.iter().filter(|t| *t == "this definition depends on itself").count(), 2);
+        assert!(news.changed.iter().any(|c| matches!(&c.1.answer, Answer::Text(t) if t == "1000 items")));
+    }
+
+    #[test]
+    fn a_new_book_leaves_nothing_of_the_last() {
+        let mut room = Room::new();
+        open(&mut room, 1, "a = 2\n\n  a + 1\n");
+        room.step().unwrap();
+        open(&mut room, 2, "  a + 1\n");
+        let news = room.step().unwrap();
+        assert!(news.book == 2 && news.symbols.is_empty() && news.changed.len() == 1);
+        room.again();
+        assert!(room.step().unwrap().changed.len() == 1);
+    }
+
+    #[test]
+    fn answers_read_short_and_quiet_definitions_show_their_text() {
+        assert_eq!(printer::to_text(&rounded(&Expr::call("List", [Expr::Real(9316.656073805196), Expr::Real(-0.1), Expr::int(12345678901)]))), "{9316.6561, -0.1, 12345678901}");
+        let mut room = Room::new();
+        open(&mut room, 1, "a = Range[4];\n");
+        assert_eq!(room.step().unwrap().symbols[0].value, "Range[4]");
+    }
+}

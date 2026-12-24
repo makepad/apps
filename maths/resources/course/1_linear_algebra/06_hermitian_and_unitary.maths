@@ -1,0 +1,55 @@
+# Hermitian and Unitary
+
+Two kinds of matrices rule physics: those that only turn, and those that only measure.
+
+## Matrices equal to their mirror
+
+Mirror a matrix at its diagonal and change the sign of $i$. If it stays the same it is Hermitian. Its eigenvalues are real, whatever stands in it.
+
+re = 0.8 from -2 to 2 step 0.05
+
+im = 0.6 from -2 to 2 step 0.05
+
+H = {{1, re + im I}, {re - im I, -0.5}}
+
+  Eigenvalues[N[H]]
+
+  Graphics[{RGBColor["#4CC9F0"], Thickness[0.004], Table[Circle[{Re[H[[j, j]]], 0}, Sqrt[re^2 + im^2]], {j, 1, 2}], RGBColor["#F7B801"], PointSize[0.026], Point[Map[{Re[#], Im[#]} &, Eigenvalues[N[H]]]]}, PlotRange -> {{-4.2, 4.2}, {-2.9, 2.9}}, Axes -> True, GridLines -> True]
+
+Gold are the eigenvalues in the plane of numbers. They slide along the real line and never leave it. The circles have the diagonal in their middle and reach as far as the numbers beside it.
+
+For a two by two matrix one can see why: under the root stands a sum of squares, which is never negative.
+
+> (a + d)^2 - 4 (a d - (x + I y) (x - I y)) == (a - d)^2 + 4 x^2 + 4 y^2 -- what stands under the root
+
+## Eigenvalues that keep apart
+
+Plot both eigenvalues while the diagonal changes. They come close and turn away from each other. Only with nothing beside the diagonal do they cross.
+
+couple = 0.4 from 0 to 1.5 step 0.01
+
+  Plot[{Sqrt[t^2 + couple^2], -Sqrt[t^2 + couple^2]}, {t, -3, 3}, GridLines -> True, AspectRatio -> 0.42]
+
+To meet, the difference and the coupling both have to be 0 at once. That is why eigenvalues repel, and you will meet it again among the zeros of zeta.
+
+## Matrices that only turn
+
+A unitary matrix keeps every length. $Exp[i t H]$ is one for each Hermitian $H$: real measurements above, turns below.
+
+t = 1 from 0 to 6 step 0.02
+
+Q = MatrixExp[I t N[H]];
+
+  Chop[Q . ConjugateTranspose[Q]]
+
+Its eigenvalues lie on the circle, where $H$ had them on the line.
+
+  Graphics[{RGBColor["#3A4A5C"], Circle[{0, 0}, 1], RGBColor["#F7B801"], PointSize[0.03], Point[Map[{Re[#], Im[#]} &, Exp[I t Eigenvalues[N[H]]]]]}, PlotRange -> {{-1.9, 1.9}, {-1.3, 1.3}}, Axes -> True, GridLines -> True]
+
+## Fourier's turn
+
+Sampled waves with whole numbers of turns stand at right angles to each other. Written as rows they are a unitary matrix, so taking a signal apart into waves is nothing but a turn.
+
+size = 24 from 4 to 48 step 1
+
+  ArrayPlot[Table[N[Cos[2 Pi j k/size]], {j, 0, size - 1}, {k, 0, size - 1}], ColorFunction -> "Twilight"]

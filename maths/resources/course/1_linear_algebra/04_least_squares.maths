@@ -1,0 +1,53 @@
+# Right Angles and Least Squares
+
+The shortest way to a line stands at a right angle on it. Fitting a curve to data is the same thing in more dimensions.
+
+## The shadow of an arrow
+
+$u . v$ multiplies two arrows part by part and adds up. It is 0 exactly when they stand at a right angle. Divide it by $u . u$ and you know how much of $u$ there is in $v$.
+
+V = {1.2, 1.8}
+
+U = {2.4, 0.6}
+
+  Graphics[{RGBColor["#3A4A5C"], Line[{-2 U, 2 U}], RGBColor["#F7B801"], Thickness[0.006], Arrow[{{0, 0}, (U . V)/(U . U) U}], RGBColor["#EF476F"], Thickness[0.004], Line[{V, (U . V)/(U . U) U}], RGBColor["#4CC9F0"], Arrow[{{0, 0}, V}], Locator["V", V], Locator["U", U]}, PlotRange -> {{-3.4, 3.4}, {-2.2, 2.6}}, Axes -> True, GridLines -> True]
+
+The red line is what $u$ cannot explain. It always stands upright on $u$.
+
+  U . (V - (U . V)/(U . U) U)
+
+## Make arrows upright to each other
+
+Take from each arrow the shadows it throws on the ones before, and scale what is left to 1. That is Gram and Schmidt's recipe.
+
+taken = 0 from 0 to 1 step 0.01
+
+  Graphics[{RGBColor["#4CC9F0"], Thickness[0.006], Arrow[{{0, 0}, {3, 1}}], RGBColor["#3A4A5C"], Arrow[{{0, 0}, {1, 2}}], RGBColor["#F7B801"], Arrow[{{0, 0}, {1, 2} - taken 0.5 {3, 1}}]}, PlotRange -> {{-1.6, 4}, {-0.6, 2.6}}, Axes -> True, GridLines -> True]
+
+Slide it to 1. Half of the blue arrow is what gold had of it, and without that gold stands upright.
+
+$QRDecomposition$ keeps a record of what was taken: upright arrows $q$ and a triangle $r$.
+
+  N[QRDecomposition[{{3, 1}, {1, 2}}]]
+
+## A line through noise
+
+Seven measurements, and no line goes through all of them. The best one leaves the smallest sum of squares, so what is left over stands at a right angle to everything a line can do.
+
+data = {{0, 1.1}, {1, 1.9}, {2, 3.4}, {3, 3.6}, {4, 5.3}, {5, 5.5}, {6, 7.2}}
+
+line = Fit[data, {1, x}, x]
+
+  Show[ListPlot[data, GridLines -> True, AspectRatio -> 0.45], Plot[line, {x, 0, 6}]]
+
+## Too good to be true
+
+With enough powers the curve meets every point. Watch what it does in between and past the ends.
+
+powers = 2 from 1 to 6 step 1
+
+curve = Fit[data, Table[x^k, {k, 0, powers}], x]
+
+  Show[Plot[curve, {x, -0.4, 6.4}, PlotRange -> {-1, 9}, GridLines -> True, AspectRatio -> 0.45], ListPlot[data]]
+
+A model that explains the noise has learned nothing about what comes next.

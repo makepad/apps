@@ -1,13 +1,17 @@
 //! The living book: a page of formulas with their pictures, a rail of names beside it, and a bench for what should stay
 //! in sight.
 
-use crate::controls::{defined_value, Bar, FormulaAction, FormulaView, Pill, SliderAction, ValueSlider};
+use crate::ai::{self, Tutor};
+use crate::controls::{defined_value, Bar, Dial, FormulaAction, FormulaView, Pill, SliderAction, StepDots, StepDotsAction, ValueSlider};
+use crate::course::Course;
 use crate::edit::{Editor, Verb};
-use crate::engine::{Answer, Engine, News, Proof, Shown, Symbol};
+use crate::engine::{word, Answer, Engine, News, Proof, Shown, Symbol};
 use crate::figure_view::{FigureAction, FigureView};
 use crate::kernels::Stats;
 use crate::palette;
+use crate::progress::Progress;
 use crate::showcases::SHOWCASES;
+use crate::steps::{self, Step};
 use makepad_maths_core::doc::{Block, BlockId, BlockKind};
 use makepad_maths_core::expr::Evidence;
 use makepad_maths_core::syntax::typeset;
@@ -34,6 +38,26 @@ script_mod! {
         draw_icon +: {color: mod.maths.ink_dim color_hover: mod.maths.ink color_down: mod.maths.ink}
         draw_text +: {color: mod.maths.ink color_hover: mod.maths.ink color_down: mod.maths.ink color_focus: mod.maths.ink text_style: theme.font_regular{font_size: 10}}
         draw_bg +: {color: mod.maths.raised color_hover: mod.maths.line color_down: mod.maths.line color_focus: mod.maths.raised border_size: 0.0 border_radius: 6.0}
+    }
+    let AccentBtn = TextBtn{
+        height: 34 padding: Inset{left: 16 right: 16}
+        draw_text +: {color: mod.maths.on_accent color_hover: mod.maths.on_accent color_down: mod.maths.on_accent color_focus: mod.maths.on_accent text_style: theme.font_bold{font_size: 10.5}}
+        draw_bg +: {color: mod.maths.cyan color_hover: mod.maths.teal color_down: mod.maths.teal color_focus: mod.maths.cyan border_radius: 8.0}
+    }
+    let Tabs = SegmentedControlFlat{
+        segment_height: 24 segment_padding: 11
+        draw_bg +: {color: mod.maths.bg border_color: mod.maths.line radius: 12.0}
+        draw_pill +: {color: mod.maths.raised radius: 10.0}
+        draw_text +: {color: mod.maths.ink_dim text_style: theme.font_regular{font_size: 9.5}}
+        draw_text_selected +: {color: mod.maths.ink text_style: theme.font_bold{font_size: 9.5}}
+    }
+    // Headings with formulas in them.
+    let Rich = Markdown{
+        width: Fill height: Fit padding: 0
+        use_math_widget: true
+        flow: Flow.Right{wrap: true row_align: RowAlign.Baseline}
+        font_color: mod.maths.ink
+        draw_text +: {color: mod.maths.ink}
     }
     let MenuBtn = TextBtn{
         width: Fill align: Align{x: 0.0 y: 0.5}
@@ -85,6 +109,12 @@ script_mod! {
                 View{width: 1 height: 18 margin: Inset{left: 6 right: 6} show_bg: true draw_bg +: {color: mod.maths.line}}
                 book_title := Text{width: Fill max_lines: 1 text_overflow: Ellipsis draw_text +: {color: mod.maths.ink_dim text_style: theme.font_regular{font_size: 11}}}
                 engine := Pill{}
+                mode := Tabs{options: ["Steps" "Scroll"]}
+                tutor_btn := TextBtn{
+                    text: "Tutor" draw_icon +: {svg: crate_resource("self:resources/icons/tutor.svg") color: mod.maths.on_accent color_hover: mod.maths.on_accent color_down: mod.maths.on_accent}
+                    draw_text +: {color: mod.maths.on_accent color_hover: mod.maths.on_accent color_down: mod.maths.on_accent color_focus: mod.maths.on_accent text_style: theme.font_bold{font_size: 10}}
+                    draw_bg +: {color: mod.maths.cyan color_hover: mod.maths.teal color_down: mod.maths.teal color_focus: mod.maths.cyan}
+                }
                 run_btn := TextBtn{text: "Run" draw_icon +: {svg: crate_resource("self:resources/icons/run.svg")}}
                 reset_btn := TextBtn{text: "Reset" draw_icon +: {svg: crate_resource("self:resources/icons/reset.svg")}}
                 theme_btn := IconBtn{draw_icon +: {svg: crate_resource("self:resources/icons/theme.svg")}}
@@ -96,11 +126,40 @@ script_mod! {
                 width: Fill height: Fill flow: Right
 
                 rail := SolidView{
-                    width: 232 height: Fill
+                    width: 252 height: Fill flow: Down
                     draw_bg +: {color: mod.maths.card}
+                    tab_row := View{
+                        width: Fill height: 46 align: Align{x: 0.5 y: 0.5}
+                        tabs := Tabs{options: ["Course" "Showcases"] selected: 1 equal_width: true}
+                    }
                     rail_list := PortalList{
                         width: Fill height: Fill flow: Down
-                        padding: Inset{top: 6 bottom: 12}
+                        padding: Inset{top: 0 bottom: 12}
+                        Summary := View{
+                            width: Fill height: Fit flow: Down spacing: 9 padding: Inset{left: 16 right: 16 top: 8 bottom: 8}
+                            name := Text{width: Fill draw_text +: {wrap: Words text_style: theme.font_bold{font_size: 11}}}
+                            meter := Meter{}
+                            about := Dim{}
+                        }
+                        Folder := View{
+                            width: Fill height: 38 padding: Inset{left: 16 right: 16} align: Align{y: 0.5}
+                            folder_btn := TextBtn{width: Fill text: "Open Course Folder…" draw_icon +: {svg: crate_resource("self:resources/icons/folder.svg")}}
+                        }
+                        Trouble := View{
+                            width: Fill height: Fit padding: Inset{left: 16 right: 16 top: 4 bottom: 4}
+                            text := Text{width: Fill draw_text +: {wrap: Words color: mod.maths.coral text_style: theme.font_regular{font_size: 9}}}
+                        }
+                        Chapter := View{
+                            width: Fill height: 32 flow: Overlay padding: Inset{left: 8 right: 8}
+                            hit := Hit{}
+                            text := View{
+                                width: Fill height: Fill flow: Right align: Align{y: 0.5} spacing: 8 padding: Inset{left: 8 right: 6}
+                                mark := Bar{height: 18}
+                                tick := Tick{}
+                                name := Text{width: Fill max_lines: 1 text_overflow: Ellipsis}
+                                count := Dim{draw_text +: {text_style: theme.font_regular{font_size: 8}}}
+                            }
+                        }
                         Section := View{
                             width: Fill height: 32 flow: Right align: Align{y: 1.0} padding: Inset{left: 16 bottom: 5}
                             label := Dim{draw_text +: {text_style: theme.font_bold{font_size: 9}}}
@@ -144,6 +203,8 @@ script_mod! {
                 }
                 rail_line := View{width: 1 height: Fill show_bg: true draw_bg +: {color: mod.maths.line}}
 
+                center := View{
+                width: Fill height: Fill flow: Down
                 book := PortalList{
                     width: Fill height: Fill flow: Down
                     Title := Row{
@@ -151,6 +212,11 @@ script_mod! {
                         column := View{
                             width: Fill{max: 860} height: Fit flow: Right align: Align{y: 0.5}
                             text := Text{width: Fill draw_text +: {wrap: Words text_style: theme.font_bold{font_size: 24}}}
+                            rich := View{width: Fill height: Fit visible: false words := Rich{
+                                font_size: 24.0
+                                text_style_normal: theme.font_bold{font_size: 24}
+                                inline_math := MathView{inline: true baseline_offset: 0.0 font_size: 23.0 color: mod.maths.ink}
+                            }}
                             edit_btn := IconBtn{draw_icon +: {svg: crate_resource("self:resources/icons/edit.svg")}}
                         }
                     }
@@ -159,6 +225,11 @@ script_mod! {
                         column := View{
                             width: Fill{max: 860} height: Fit flow: Right align: Align{y: 0.5}
                             text := Text{width: Fill draw_text +: {wrap: Words text_style: theme.font_bold{font_size: 16}}}
+                            rich := View{width: Fill height: Fit visible: false words := Rich{
+                                font_size: 16.0
+                                text_style_normal: theme.font_bold{font_size: 16}
+                                inline_math := MathView{inline: true baseline_offset: 0.0 font_size: 15.0 color: mod.maths.ink}
+                            }}
                             edit_btn := IconBtn{draw_icon +: {svg: crate_resource("self:resources/icons/edit.svg")}}
                         }
                     }
@@ -188,7 +259,6 @@ script_mod! {
                                 pin_btn := IconBtn{draw_icon +: {svg: crate_resource("self:resources/icons/pin.svg")}}
                                 edit_btn := IconBtn{draw_icon +: {svg: crate_resource("self:resources/icons/edit.svg")}}
                             }
-                            slider_box := View{width: Fill height: Fit slider := ValueSlider{}}
                             figure_box := View{width: Fill height: Fit new_batch: true figure := FigureView{}}
                             answer := View{
                                 width: Fill height: Fit flow: Right align: Align{y: 0.5} spacing: 10
@@ -197,6 +267,19 @@ script_mod! {
                             }
                             text := Text{width: Fill draw_text +: {wrap: Words color: mod.maths.ink_dim}}
                             notes := Dim{width: Fill draw_text +: {wrap: Words text_style: theme.font_regular{font_size: 10}}}
+                            trouble := Text{width: Fill draw_text +: {wrap: Words color: mod.maths.coral}}
+                        }
+                    }
+                    Slide := Row{
+                        padding: Inset{left: 28 right: 28 top: 3 bottom: 3}
+                        card := Card{
+                            padding: Inset{left: 14 right: 10 top: 5 bottom: 5}
+                            head := View{
+                                width: Fill height: Fit flow: Right align: Align{y: 0.5} spacing: 10
+                                formula := FormulaView{width: 150 font_size: 15.0}
+                                slider := ValueSlider{}
+                                edit_btn := IconBtn{draw_icon +: {svg: crate_resource("self:resources/icons/edit.svg")}}
+                            }
                             trouble := Text{width: Fill draw_text +: {wrap: Words color: mod.maths.coral}}
                         }
                     }
@@ -231,7 +314,31 @@ script_mod! {
                             Dim{text: "Return applies the change, Shift+Return starts a line, Escape leaves it as it was"}
                         }
                     }
+                    Knob := Row{
+                        padding: Inset{left: 28 right: 28 top: 1 bottom: 1}
+                        card := RoundedView{
+                            width: Fill{max: 860} height: Fit padding: Inset{left: 18 right: 18 top: 4 bottom: 4}
+                            draw_bg +: {color: mod.maths.card border_radius: 8.0 border_size: 1.0 border_color: mod.maths.line}
+                            slider := ValueSlider{}
+                        }
+                    }
                     End := View{width: Fill height: 120}
+                }
+                nav := View{
+                    width: Fill height: Fit flow: Down
+                    View{width: Fill height: 1 show_bg: true draw_bg +: {color: mod.maths.line}}
+                    bar := SolidView{
+                        width: Fill height: 62 flow: Right spacing: 12 align: Align{y: 0.5} padding: Inset{left: 18 right: 18}
+                        draw_bg +: {color: mod.maths.card}
+                        prev_btn := TextBtn{text: "← Previous" height: 34 padding: Inset{left: 14 right: 14} draw_bg +: {border_radius: 8.0}}
+                        middle := View{
+                            width: Fill height: Fit flow: Down spacing: 6 align: Align{x: 0.5 y: 0.5}
+                            dots := StepDots{}
+                            label := Dim{width: Fill max_lines: 1 text_overflow: Ellipsis align: Align{x: 0.5} draw_text +: {text_style: theme.font_regular{font_size: 9.5}}}
+                        }
+                        next_btn := AccentBtn{text: "✓ Got it · Next →"}
+                    }
+                }
                 }
 
                 bench := View{
@@ -242,7 +349,9 @@ script_mod! {
                         draw_bg +: {color: mod.maths.card}
                         head := View{
                             width: Fill height: 40 flow: Right align: Align{y: 0.5} padding: Inset{left: 14 right: 8}
-                            Text{width: Fill text: "Live Bench" draw_text +: {text_style: theme.font_bold{font_size: 11}}}
+                            side_tabs := Tabs{options: ["Live Bench" "AI Tutor"]}
+                            side_title := Text{visible: false text: "Live Bench" draw_text +: {text_style: theme.font_bold{font_size: 11}}}
+                            View{width: Fill height: 1}
                             close_btn := IconBtn{draw_icon +: {svg: crate_resource("self:resources/icons/close.svg")}}
                         }
                         let Gauge = View{
@@ -250,6 +359,8 @@ script_mod! {
                             value := Text{draw_text +: {text_style: theme.font_bold{font_size: 13}}}
                             label := Dim{}
                         }
+                        live := View{
+                        width: Fill height: Fill flow: Down
                         gauges := RoundedView{
                             width: Fill height: Fit flow: Down spacing: 12 margin: Inset{left: 12 right: 12 bottom: 8} padding: 12
                             draw_bg +: {color: mod.maths.raised border_radius: 8.0}
@@ -291,6 +402,8 @@ script_mod! {
                                 text := Dim{width: Fill draw_text +: {wrap: Words text_style: theme.font_regular{font_size: 10}} text: "Pin a picture from the book and it stays here while you read on. Every slider of the page is at hand above it."}
                             }
                         }
+                        }
+                        tutor := TutorView{visible: false}
                     }
                 }
             }
@@ -330,6 +443,8 @@ enum Row {
     Prose(BlockId),
     Formula(BlockId),
     Step(BlockId, usize),
+    /// A control of a `Manipulate`.
+    Knob(BlockId, usize),
     Source(BlockId),
     End,
 }
@@ -337,7 +452,7 @@ enum Row {
 impl Row {
     fn block(&self) -> Option<BlockId> {
         match self {
-            Row::Title(b) | Row::Heading(b) | Row::Prose(b) | Row::Formula(b) | Row::Step(b, _) | Row::Source(b) => Some(*b),
+            Row::Title(b) | Row::Heading(b) | Row::Prose(b) | Row::Formula(b) | Row::Step(b, _) | Row::Knob(b, _) | Row::Source(b) => Some(*b),
             Row::End => None,
         }
     }
@@ -345,7 +460,12 @@ impl Row {
 
 #[derive(Clone, Debug, PartialEq)]
 enum RailRow {
-    Section(&'static str),
+    /// The course and how much of it is done.
+    Summary,
+    Folder,
+    Trouble,
+    Section(String),
+    Chapter(usize, usize),
     Show(usize),
     Insert(usize),
     Name(usize),
@@ -358,8 +478,17 @@ enum BenchRow {
     Hint,
 }
 
+/// What is open.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Page {
+    Show(usize),
+    /// A chapter of the course: its stage and its place there.
+    Chapter(usize, usize),
+}
+
+
 /// A slider that runs by itself.
-struct Playing {
+pub struct Playing {
     block: BlockId,
     /// Where in its run it was at `since`.
     from: f64,
@@ -376,7 +505,7 @@ pub struct BookView {
     #[source]
     source: ScriptObjectRef,
     #[deref]
-    view: View,
+    pub view: View,
     #[live]
     cyan: Vec4f,
     #[live]
@@ -388,21 +517,47 @@ pub struct BookView {
     #[live]
     ink_dim: Vec4f,
     #[rust]
-    engine: Option<Engine>,
+    pub engine: Option<Engine>,
     #[rust(Editor::new(""))]
-    editor: Editor,
-    /// Which showcase is open.
+    pub editor: Editor,
+    #[rust(Page::Show(0))]
+    pub open: Page,
+    #[rust(Course::built_in())]
+    pub course: Course,
+    /// Why the last folder did not open.
     #[rust]
-    open: usize,
+    course_trouble: Option<String>,
+    #[rust]
+    course_job: Option<FrameJob<Result<Course, String>>>,
+    #[rust]
+    pub progress: Progress,
+    /// Chapters and showcases the reader has changed, by the names of their marks.
+    #[rust]
+    drafts: HashMap<String, String>,
+    /// One step at a time rather than the whole page.
+    #[rust(true)]
+    pub paged: bool,
+    #[rust]
+    pub steps: Vec<Step>,
+    #[rust]
+    pub step: usize,
+    /// The rail shows the course rather than the showcases.
+    #[rust]
+    on_course: bool,
+    /// The bench shows the tutor.
+    #[rust]
+    on_tutor: bool,
+    #[rust]
+    tutor: Tutor,
     /// Counts the opened books, to tell their blocks apart.
     #[rust]
     book: u64,
     #[rust]
-    shown: HashMap<BlockId, Arc<Shown>>,
+    pub shown: HashMap<BlockId, Arc<Shown>>,
     #[rust]
     prose: HashMap<BlockId, (Arc<Block>, String)>,
     #[rust]
-    symbols: Vec<Symbol>,
+    pub symbols: Vec<Symbol>,
     #[rust]
     stats: Stats,
     /// Nanoseconds for each sample of the last evaluation.
@@ -412,7 +567,7 @@ pub struct BookView {
     #[rust]
     settled: u64,
     #[rust]
-    structural: bool,
+    pub structural: bool,
     #[rust]
     rows: Vec<Row>,
     #[rust]
@@ -433,25 +588,15 @@ pub struct BookView {
     focus_source: bool,
     /// The block last touched, where new ones go.
     #[rust]
-    here: Option<BlockId>,
+    pub here: Option<BlockId>,
     #[rust]
     menu_for: Option<(BlockId, usize)>,
     #[rust]
-    playing: Option<Playing>,
+    pub playing: Option<Playing>,
     #[rust]
     next_frame: NextFrame,
     #[rust(440.0)]
     bench_width: f64,
-}
-
-fn word(e: Evidence) -> &'static str {
-    match e {
-        Evidence::Proved => "proved",
-        Evidence::Enclosed => "enclosed",
-        Evidence::Sampled => "sampled",
-        Evidence::Refuted => "refuted",
-        Evidence::Unknown => "unknown",
-    }
 }
 
 fn milliseconds(ms: f64) -> String {
@@ -484,18 +629,128 @@ fn markdown(block: &Block) -> String {
 
 impl BookView {
     fn ensure_started(&mut self, cx: &mut Cx) {
-        if self.engine.is_none() {
-            self.engine = Some(Engine::new(cx));
-            self.pin_first = true;
-            self.set_bench(cx, true);
-            self.open_showcase(cx, 0);
+        if self.engine.is_some() {
+            return;
+        }
+        self.engine = Some(Engine::new(cx));
+        self.progress = Progress::open(cx);
+        self.set_bench(cx, true);
+        for tabs in [ids!(tutor_btn), ids!(side_tabs)] {
+            self.view.widget(cx, tabs).set_visible(cx, ai::HERE);
+        }
+        self.view.widget(cx, ids!(side_title)).set_visible(cx, !ai::HERE);
+        self.open(cx, Page::Show(0));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut args = std::env::args_os().skip_while(|a| a != "--course").skip(1);
+            if let Some(folder) = args.next().or_else(|| std::env::var_os("MAKEPAD_MATHS_COURSE")).filter(|f| !f.is_empty()) {
+                self.open_folder(cx, folder.into());
+            }
         }
     }
 
-    pub fn open_showcase(&mut self, cx: &mut Cx, index: usize) {
-        self.open = index;
-        self.open_source(cx, SHOWCASES[index].source);
-        self.view.label(cx, ids!(book_title)).set_text(cx, SHOWCASES[index].title);
+    /// Reads a folder of chapters, and opens the first one that is not done.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_folder(&mut self, cx: &mut Cx, folder: std::path::PathBuf) {
+        match cx.task_pool().submit_frame_job(Class::Visible, move || Course::read(&folder)) {
+            Ok(job) => self.course_job = Some(job),
+            Err(e) => self.course_trouble = Some(format!("the folder was not read: {e:?}")),
+        }
+        self.next_frame = cx.new_next_frame();
+        self.lay_rows(cx);
+    }
+
+    fn take_course(&mut self, cx: &mut Cx) {
+        let Some(job) = &mut self.course_job else { return };
+        let Some(read) = job.try_take() else {
+            self.next_frame = cx.new_next_frame();
+            return;
+        };
+        self.course_job = None;
+        match read.unwrap_or_else(|e| Err(format!("the folder was not read: {e:?}"))) {
+            Ok(course) => {
+                self.keep_draft();
+                self.course = course;
+                self.course_trouble = None;
+                self.show_course(cx, true);
+                let next = self.course.places().find(|p| !self.is_complete(*p)).unwrap_or((0, 0));
+                self.open_kept(cx, Page::Chapter(next.0, next.1));
+            }
+            Err(why) => {
+                self.course_trouble = Some(why);
+                self.lay_rows(cx);
+            }
+        }
+    }
+
+    /// Puts the course into the rail, or the showcases.
+    pub(crate) fn show_course(&mut self, cx: &mut Cx, course: bool) {
+        self.on_course = course;
+        self.view.portal_list(cx, ids!(rail_list)).set_first_id_and_scroll(0, 0.0);
+        self.lay_rows(cx);
+    }
+
+    fn source_of(&self, page: Page) -> Option<&str> {
+        match page {
+            Page::Show(k) => SHOWCASES.get(k).map(|s| s.source),
+            Page::Chapter(i, k) => self.course.chapter((i, k)).map(|c| &*c.source),
+        }
+    }
+
+    pub(crate) fn title_of(&self, page: Page) -> String {
+        match page {
+            Page::Show(k) => SHOWCASES.get(k).map_or_else(String::new, |s| s.title.into()),
+            Page::Chapter(i, k) => self.course.chapter((i, k)).map_or_else(String::new, |c| c.title.clone()),
+        }
+    }
+
+    /// What the marks and the changes of a page are kept under.
+    fn mark_of(&self, page: Page) -> String {
+        match page {
+            Page::Show(k) => format!("showcase/{}", SHOWCASES[k].title),
+            Page::Chapter(i, k) => self.course.chapter((i, k)).map_or_else(String::new, |c| self.course.mark(c)),
+        }
+    }
+
+    pub(crate) fn is_complete(&self, at: (usize, usize)) -> bool {
+        self.progress.is_complete(&self.mark_of(Page::Chapter(at.0, at.1)))
+    }
+
+    pub(crate) fn keep_draft(&mut self) {
+        let mark = self.mark_of(self.open);
+        if self.source_of(self.open).is_some_and(|s| s != self.editor.document.source()) {
+            self.drafts.insert(mark, self.editor.document.source().into());
+        } else {
+            self.drafts.remove(&mark);
+        }
+    }
+
+    /// Leaves the open page, whose changes are kept, for another.
+    pub fn open(&mut self, cx: &mut Cx, page: Page) {
+        if !self.editor.document.source().is_empty() {
+            self.keep_draft();
+        }
+        self.open_kept(cx, page);
+    }
+
+    pub(crate) fn open_kept(&mut self, cx: &mut Cx, page: Page) {
+        let Some(source) = self.source_of(page).map(str::to_string) else { return };
+        self.open = page;
+        let mark = self.mark_of(page);
+        let source = self.drafts.get(&mark).cloned().unwrap_or(source);
+        self.step = 0;
+        self.open_source(cx, &source);
+        // A chapter goes on where the reader left it.
+        if let Page::Chapter(..) = page {
+            let next = (0..self.steps.len()).find(|k| !self.progress.has(&mark, *k)).unwrap_or(0);
+            self.step = next;
+        }
+        self.view.label(cx, ids!(book_title)).set_text(cx, &self.title_of(page));
+        self.lay_rows(cx);
+        self.to_top(cx);
+    }
+
+    fn to_top(&mut self, cx: &mut Cx) {
         self.view.portal_list(cx, ids!(book)).set_first_id_and_scroll(0, 0.0);
     }
 
@@ -504,11 +759,10 @@ impl BookView {
         self.shown.clear();
         self.prose.clear();
         self.symbols.clear();
-        if !self.pins.is_empty() {
-            self.pin_first = true;
-        }
+        self.pin_first = true;
         self.pins.clear();
         (self.editing, self.here, self.playing) = (None, None, None);
+        self.tutor.still();
         self.close_menu(cx);
         self.structural = true;
         if let Some(engine) = &mut self.engine {
@@ -517,8 +771,83 @@ impl BookView {
         self.lay_rows(cx);
     }
 
+    /// Turns to a step.
+    pub fn go(&mut self, cx: &mut Cx, step: usize) {
+        if step >= self.steps.len() {
+            return;
+        }
+        if self.editing.is_some() {
+            let text = std::mem::take(&mut self.draft);
+            self.end_edit(cx, Some(text));
+        }
+        self.close_menu(cx);
+        self.here = None;
+        self.step = step;
+        self.lay_rows(cx);
+        if self.paged {
+            self.to_top(cx);
+        } else {
+            let first = self.steps[step].blocks.start;
+            let id = self.editor.document.blocks().nth(first).map(|b| b.1.id);
+            if let Some(id) = id {
+                self.reveal(cx, id);
+            }
+        }
+    }
+
+    /// The step is understood: on to the next, and behind the last one to the next chapter.
+    fn got_it(&mut self, cx: &mut Cx) {
+        let mark = self.mark_of(self.open);
+        self.progress.got(cx, &mark, self.step);
+        if self.step + 1 < self.steps.len() {
+            return self.go(cx, self.step + 1);
+        }
+        self.progress.complete(cx, &mark);
+        match self.after() {
+            Some(next) => self.open(cx, next),
+            None => self.lay_rows(cx),
+        }
+    }
+
+    fn after(&self) -> Option<Page> {
+        match self.open {
+            Page::Show(k) => (k + 1 < SHOWCASES.len()).then_some(Page::Show(k + 1)),
+            Page::Chapter(i, k) => self.course.after((i, k)).map(|p| Page::Chapter(p.0, p.1)),
+        }
+    }
+
+    pub(crate) fn set_paged(&mut self, cx: &mut Cx, paged: bool) {
+        if self.paged != paged {
+            self.paged = paged;
+            self.go(cx, self.step);
+        }
+    }
+
+    /// The bar below the page: where the reader is, and the ways on.
+    fn show_nav(&mut self, cx: &mut Cx) {
+        let nav = self.view.view(cx, ids!(center.nav));
+        let chapter = matches!(self.open, Page::Chapter(..));
+        nav.set_visible(cx, self.paged && (chapter || self.steps.len() > 1));
+        let (n, k) = (self.steps.len(), self.step);
+        let mark = self.mark_of(self.open);
+        if let Some(mut dots) = nav.widget(cx, ids!(dots)).borrow_mut::<StepDots>() {
+            dots.set(cx, (0..n).map(|k| self.progress.has(&mark, k)).collect(), k);
+        }
+        let title = self.steps.get(k).map_or("", |s| s.title.as_str());
+        nav.label(cx, ids!(middle.label)).set_text(cx, &format!("Step {} of {n} · {title}", k + 1));
+        nav.button(cx, ids!(prev_btn)).set_enabled(cx, k > 0);
+        let next = match (k + 1 < n, chapter, self.after()) {
+            (true, ..) => "✓ Got it · Next →",
+            (false, true, Some(_)) => "✓ Complete Chapter → Next Chapter",
+            (false, true, None) => "✓ Complete the Course",
+            (false, false, Some(_)) => "✓ Done · Next Showcase →",
+            (false, false, None) => "✓ Done",
+        };
+        nav.button(cx, ids!(next_btn)).set_text(cx, next);
+    }
+
     /// The document is another: evaluate it, and show its text at once.
-    fn changed(&mut self, cx: &mut Cx) {
+    pub(crate) fn changed(&mut self, cx: &mut Cx) {
         if let Some(engine) = &mut self.engine {
             engine.update(cx, self.editor.document.clone());
         }
@@ -526,9 +855,13 @@ impl BookView {
     }
 
     fn lay_rows(&mut self, cx: &mut Cx) {
+        self.steps = steps::partition(&self.editor.document);
+        self.step = self.step.min(self.steps.len() - 1);
+        self.show_nav(cx);
         let document = &self.editor.document;
         self.rows.clear();
-        for (_, b) in document.blocks() {
+        let page = if self.paged { self.steps[self.step].blocks.clone() } else { 0..document.blocks().len() };
+        for (_, b) in document.blocks().skip(page.start).take(page.len()) {
             if self.editing == Some(b.id) {
                 self.rows.push(Row::Source(b.id));
                 continue;
@@ -537,7 +870,11 @@ impl BookView {
                 BlockKind::Heading { level: 1, .. } => self.rows.push(Row::Title(b.id)),
                 BlockKind::Heading { .. } => self.rows.push(Row::Heading(b.id)),
                 BlockKind::Prose { .. } => self.rows.push(Row::Prose(b.id)),
-                BlockKind::Definition(_) | BlockKind::Manipulate(_) | BlockKind::Equation(_) => self.rows.push(Row::Formula(b.id)),
+                BlockKind::Definition(_) | BlockKind::Manipulate(_) | BlockKind::Equation(_) => {
+                    self.rows.push(Row::Formula(b.id));
+                    let knobs = self.shown.get(&b.id).map_or(0, |s| s.knobs.len());
+                    self.rows.extend((0..knobs).map(|k| Row::Knob(b.id, k)));
+                }
                 BlockKind::Claim(steps) => self.rows.extend((0..steps.len()).map(|i| Row::Step(b.id, i))),
             }
         }
@@ -546,12 +883,21 @@ impl BookView {
         self.pins.retain(|id| document.block(*id).is_some());
 
         self.rail_rows.clear();
-        self.rail_rows.push(RailRow::Section("SHOWCASES"));
-        self.rail_rows.extend((0..SHOWCASES.len()).map(RailRow::Show));
-        self.rail_rows.push(RailRow::Section("INSERT"));
+        if self.on_course {
+            self.rail_rows.push(RailRow::Summary);
+            self.rail_rows.extend((!cfg!(target_arch = "wasm32")).then_some(RailRow::Folder));
+            self.rail_rows.extend(self.course_trouble.is_some().then_some(RailRow::Trouble));
+            for (i, stage) in self.course.stages.iter().enumerate() {
+                self.rail_rows.push(RailRow::Section(stage.title.clone()));
+                self.rail_rows.extend((0..stage.chapters.len()).map(|k| RailRow::Chapter(i, k)));
+            }
+        } else {
+            self.rail_rows.extend((0..SHOWCASES.len()).map(RailRow::Show));
+        }
+        self.rail_rows.push(RailRow::Section("INSERT".into()));
         self.rail_rows.extend((0..INSERTS.len()).map(RailRow::Insert));
         if !self.symbols.is_empty() {
-            self.rail_rows.push(RailRow::Section("SYMBOLS"));
+            self.rail_rows.push(RailRow::Section("SYMBOLS".into()));
             self.rail_rows.extend((0..self.symbols.len()).map(RailRow::Name));
         }
 
@@ -566,7 +912,8 @@ impl BookView {
 
     fn take(&mut self, cx: &mut Cx, news: News) {
         for (id, shown) in news.changed {
-            if self.pin_first && self.pins.is_empty() && matches!(shown.answer, Answer::Figure(_)) {
+            // Step by step the picture is on the page already.
+            if self.pin_first && !self.paged && self.pins.is_empty() && matches!(shown.answer, Answer::Figure(_)) {
                 self.pin_first = false;
                 self.pins.push(id);
             }
@@ -662,7 +1009,9 @@ impl BookView {
     }
 
     fn insert(&mut self, cx: &mut Cx, text: &str) -> Option<BlockId> {
-        let id = self.editor.insert(self.here, text)?;
+        // On a page of one step new things stay on it.
+        let end = self.steps.get(self.step).filter(|_| self.paged).and_then(|s| self.editor.document.blocks().nth(s.blocks.end.checked_sub(1)?)).map(|b| b.1.id);
+        let id = self.editor.insert(self.here.or(end), text)?;
         self.here = Some(id);
         self.structural = true;
         self.changed(cx);
@@ -670,7 +1019,16 @@ impl BookView {
         Some(id)
     }
 
-    fn reveal(&mut self, cx: &mut Cx, block: BlockId) {
+    /// The step a block is part of.
+    pub(crate) fn step_of(&self, block: BlockId) -> Option<usize> {
+        let at = self.editor.document.blocks().position(|b| b.1.id == block)?;
+        self.steps.iter().position(|s| s.blocks.contains(&at))
+    }
+
+    pub(crate) fn reveal(&mut self, cx: &mut Cx, block: BlockId) {
+        if let Some(step) = self.step_of(block).filter(|s| self.paged && *s != self.step) {
+            self.go(cx, step);
+        }
         if let Some(row) = self.rows.iter().position(|r| r.block() == Some(block)) {
             self.view.portal_list(cx, ids!(book)).smooth_scroll_to(cx, row, 80.0, None, 24.0);
         }
@@ -724,10 +1082,28 @@ impl BookView {
         }
     }
 
+    fn knob_action(&mut self, cx: &mut Cx, block: BlockId, index: usize, action: SliderAction) {
+        let SliderAction::Slide { value, done } = action else { return };
+        let Some(text) = self.shown.get(&block).and_then(|s| s.knobs.get(index)).map(|k| k.text(value)) else { return };
+        self.here = Some(block);
+        if self.editor.knob(block, index, &text, done) {
+            self.changed(cx);
+        }
+    }
+
+    /// Shows the tutor in place of the bench, or the bench.
+    pub(crate) fn show_tutor(&mut self, cx: &mut Cx, tutor: bool) {
+        self.view.view(cx, ids!(bench.side.live)).set_visible(cx, !tutor);
+        self.view.widget(cx, ids!(bench.side.tutor)).set_visible(cx, tutor);
+        self.on_tutor = tutor;
+        self.set_bench(cx, true);
+    }
+
     fn slider_action(&mut self, cx: &mut Cx, block: BlockId, action: SliderAction) {
         match action {
             SliderAction::Slide { value, done } => {
                 self.playing = None;
+                self.tutor.still();
                 self.here = Some(block);
                 if self.editor.slide(block, value, done) {
                     self.changed(cx);
@@ -801,7 +1177,38 @@ impl BookView {
             self.pins = pins;
         }
         if button(&self.view, cx, ids!(toolbar.reset_btn)) {
-            self.open_showcase(cx, self.open);
+            self.drafts.remove(&self.mark_of(self.open));
+            let step = self.step;
+            self.open_kept(cx, self.open);
+            self.go(cx, step);
+        }
+        if let Some(k) = self.view.segmented_control(cx, ids!(toolbar.mode)).selected(actions) {
+            self.set_paged(cx, k == 0);
+        }
+        if let Some(k) = self.view.segmented_control(cx, ids!(rail.tabs)).selected(actions) {
+            self.show_course(cx, k == 0);
+        }
+        if let Some(k) = self.view.segmented_control(cx, ids!(side_tabs)).selected(actions) {
+            self.show_tutor(cx, k == 1);
+        }
+        if button(&self.view, cx, ids!(toolbar.tutor_btn)) {
+            if bench_open && self.view.widget(cx, ids!(bench.side.tutor)).visible() {
+                self.set_bench(cx, false);
+            } else {
+                self.show_tutor(cx, true);
+            }
+        }
+        if button(&self.view, cx, ids!(center.nav.prev_btn)) {
+            self.go(cx, self.step.saturating_sub(1));
+        }
+        if button(&self.view, cx, ids!(center.nav.next_btn)) {
+            self.got_it(cx);
+        }
+        let dots = self.view.widget(cx, ids!(center.nav.dots)).widget_uid();
+        for action in actions.filter_widget_actions_cast::<StepDotsAction>(dots) {
+            if let StepDotsAction::Go(k) = action {
+                self.go(cx, k);
+            }
         }
         for (path, verb) in [
             (ids!(menu.simplify), Some(Verb::Simplify)),
@@ -817,11 +1224,16 @@ impl BookView {
         }
 
         for (i, item) in self.view.portal_list(cx, ids!(rail_list)).items_with_actions(actions) {
+            #[cfg(not(target_arch = "wasm32"))]
+            if item.button(cx, ids!(folder_btn)).clicked(actions) {
+                cx.open_select_folder_dialog(FileDialog::new().set_title("Open a folder of .maths files".into()));
+            }
             if !item.button(cx, ids!(hit)).clicked(actions) {
                 continue;
             }
             match self.rail_rows.get(i) {
-                Some(RailRow::Show(k)) => self.open_showcase(cx, *k),
+                Some(RailRow::Show(k)) => self.open(cx, Page::Show(*k)),
+                Some(RailRow::Chapter(i, k)) => self.open(cx, Page::Chapter(*i, *k)),
                 Some(RailRow::Insert(k)) => {
                     let id = self.insert(cx, INSERTS[*k].2);
                     if let Some(id) = id {
@@ -853,6 +1265,12 @@ impl BookView {
                 }
                 return;
             }
+            if let Row::Knob(_, index) = row {
+                for action in actions.filter_widget_actions_cast::<SliderAction>(item.widget(cx, ids!(card.slider)).widget_uid()) {
+                    self.knob_action(cx, block, index, action);
+                }
+                continue;
+            }
             let (formula, index) = match row {
                 Row::Step(_, i) => (item.widget(cx, ids!(card.lines.formula)), i),
                 _ => (item.widget(cx, ids!(card.head.formula)), 0),
@@ -860,7 +1278,7 @@ impl BookView {
             for action in actions.filter_widget_actions_cast::<FormulaAction>(formula.widget_uid()) {
                 self.formula_action(cx, block, index, action);
             }
-            for action in actions.filter_widget_actions_cast::<SliderAction>(item.widget(cx, ids!(card.slider_box.slider)).widget_uid()) {
+            for action in actions.filter_widget_actions_cast::<SliderAction>(item.widget(cx, ids!(card.head.slider)).widget_uid()) {
                 self.slider_action(cx, block, action);
             }
             for action in actions.filter_widget_actions_cast::<FigureAction>(item.widget(cx, ids!(card.figure_box.figure)).widget_uid()) {
@@ -937,7 +1355,15 @@ impl BookView {
                 (Row::Title(_) | Row::Heading(_), Some(b)) => {
                     let item = list.item(cx, i, if matches!(row, Row::Title(_)) { id!(Title) } else { id!(Heading) });
                     if let BlockKind::Heading { title, .. } = &b.kind {
-                        item.label(cx, ids!(column.text)).set_text(cx, &b.text[title.clone()]);
+                        let title = &b.text[title.clone()];
+                        let rich = title.contains(['$', '`', '*']);
+                        item.widget(cx, ids!(column.rich)).set_visible(cx, rich);
+                        item.label(cx, ids!(column.text)).set_visible(cx, !rich);
+                        if rich {
+                            item.widget(cx, ids!(column.rich.words)).set_text(cx, title);
+                        } else {
+                            item.label(cx, ids!(column.text)).set_text(cx, title);
+                        }
                     }
                     item
                 }
@@ -951,13 +1377,20 @@ impl BookView {
                     item
                 }
                 (Row::Formula(id), Some(b)) => {
-                    let item = list.item(cx, i, id!(Formula));
+                    let item = list.item(cx, i, if b.control().is_some() { id!(Slide) } else { id!(Formula) });
                     self.fill_formula(cx, &item, *id, &b, shown.as_deref());
                     item
                 }
                 (Row::Step(_, k), Some(b)) => {
                     let item = list.item(cx, i, id!(Step));
                     self.fill_step(cx, &item, *k, &b, shown.as_deref());
+                    item
+                }
+                (Row::Knob(id, k), Some(_)) => {
+                    let item = list.item(cx, i, id!(Knob));
+                    if let (Some(knob), Some(mut s)) = (self.shown.get(id).and_then(|s| s.knobs.get(*k)), item.widget(cx, ids!(card.slider)).borrow_mut::<ValueSlider>()) {
+                        s.set_knob(cx, knob);
+                    }
                     item
                 }
                 (Row::Source(_), Some(_)) => {
@@ -982,11 +1415,9 @@ impl BookView {
         if let Some(mut f) = item.widget(cx, ids!(card.head.formula)).borrow_mut::<FormulaView>() {
             f.set_formula(cx, b, 0);
         }
-        let control = b.control().zip(defined_value(b));
-        item.view(cx, ids!(card.slider_box)).set_visible(cx, control.is_some());
-        if let Some((control, (value, _))) = control {
+        if let Some((control, (value, _))) = b.control().zip(defined_value(b)) {
             let playing = self.playing.as_ref().is_some_and(|p| p.block == id);
-            if let Some(mut s) = item.widget(cx, ids!(card.slider_box.slider)).borrow_mut::<ValueSlider>() {
+            if let Some(mut s) = item.widget(cx, ids!(card.head.slider)).borrow_mut::<ValueSlider>() {
                 s.set(cx, "", value, control, playing);
             }
         }
@@ -1042,6 +1473,37 @@ impl BookView {
         while let Some(i) = list.next_visible_item(cx) {
             let Some(row) = self.rail_rows.get(i) else { continue };
             let item = match row {
+                RailRow::Summary => {
+                    let item = list.item(cx, i, id!(Summary));
+                    let (done, all) = self.course.places().fold((0, 0), |n, p| (n.0 + usize::from(self.is_complete(p)), n.1 + 1));
+                    item.label(cx, ids!(name)).set_text(cx, &self.course.title);
+                    item.label(cx, ids!(about)).set_text(cx, &format!("{done} / {all} chapters completed"));
+                    if let Some(mut meter) = item.widget(cx, ids!(meter)).borrow_mut::<Dial>() {
+                        meter.set(cx, done as f64 / all.max(1) as f64);
+                    }
+                    item
+                }
+                RailRow::Folder => list.item(cx, i, id!(Folder)),
+                RailRow::Trouble => {
+                    let item = list.item(cx, i, id!(Trouble));
+                    item.label(cx, ids!(text)).set_text(cx, self.course_trouble.as_deref().unwrap_or(""));
+                    item
+                }
+                RailRow::Chapter(s, k) => {
+                    let item = list.item(cx, i, id!(Chapter));
+                    let page = Page::Chapter(*s, *k);
+                    let mark = self.mark_of(page);
+                    let (done, got) = (self.progress.is_complete(&mark), self.progress.count(&mark));
+                    item.label(cx, ids!(text.name)).set_text(cx, &self.title_of(page));
+                    item.label(cx, ids!(text.count)).set_text(cx, &if done || got == 0 { String::new() } else { format!("{got} done") });
+                    if let Some(mut tick) = item.widget(cx, ids!(text.tick)).borrow_mut::<Dial>() {
+                        tick.set(cx, f64::from(u8::from(done)));
+                    }
+                    if let Some(mut bar) = item.widget(cx, ids!(text.mark)).borrow_mut::<Bar>() {
+                        bar.set(cx, if page == self.open { self.cyan } else { vec4(0.0, 0.0, 0.0, 0.0) });
+                    }
+                    item
+                }
                 RailRow::Section(name) => {
                     let item = list.item(cx, i, id!(Section));
                     item.label(cx, ids!(label)).set_text(cx, name);
@@ -1051,7 +1513,7 @@ impl BookView {
                     let item = list.item(cx, i, id!(Show));
                     item.label(cx, ids!(text.lines.name)).set_text(cx, SHOWCASES[*k].title);
                     item.label(cx, ids!(text.lines.about)).set_text(cx, SHOWCASES[*k].about);
-                    let color = if *k == self.open { self.cyan } else { vec4(0.0, 0.0, 0.0, 0.0) };
+                    let color = if self.open == Page::Show(*k) { self.cyan } else { vec4(0.0, 0.0, 0.0, 0.0) };
                     if let Some(mut mark) = item.widget(cx, ids!(text.mark)).borrow_mut::<Bar>() {
                         mark.set(cx, color);
                     }
@@ -1123,6 +1585,14 @@ impl BookView {
 impl Widget for BookView {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         self.ensure_started(cx);
+        // Another theme sets the tabs back.
+        for (tabs, second) in [(ids!(rail.tabs), !self.on_course), (ids!(toolbar.mode), !self.paged), (ids!(bench.side_tabs), self.on_tutor)] {
+            self.view.segmented_control(cx, tabs).set_selected(cx, usize::from(second));
+        }
+        if self.view.widget(cx, ids!(toolbar.engine)).borrow::<Pill>().is_some_and(|p| p.color() != self.teal) {
+            self.show_stats(cx);
+        }
+        let pins = self.view.portal_list(cx, ids!(pins)).widget_uid();
         let (book, rail) = (self.view.portal_list(cx, ids!(book)).widget_uid(), self.view.portal_list(cx, ids!(rail_list)).widget_uid());
         while let Some(step) = self.view.draw_walk(cx, scope, walk).step() {
             let uid = step.widget_uid();
@@ -1130,7 +1600,8 @@ impl Widget for BookView {
                 match uid {
                     u if u == book => self.draw_book(cx, &mut list),
                     u if u == rail => self.draw_rail(cx, &mut list),
-                    _ => self.draw_bench(cx, &mut list),
+                    u if u == pins => self.draw_bench(cx, &mut list),
+                    _ => {}
                 }
             }
         }
@@ -1145,11 +1616,37 @@ impl Widget for BookView {
         }
         if let Some(frame) = self.next_frame.is_event(event) {
             self.play_on(cx, frame.time);
+            self.take_course(cx);
         }
+        if self.progress.handle_event(event) {
+            self.lay_rows(cx);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Event::Actions(actions) = event {
+            for action in actions {
+                if let Some(FileDialogAction::FolderSelected(folder)) = action.downcast_ref() {
+                    self.open_folder(cx, folder.into());
+                }
+            }
+        }
+        let mut tutor = std::mem::take(&mut self.tutor);
+        tutor.handle_event(cx, self, event);
+        self.tutor = tutor;
         if let Event::KeyDown(e) = event {
             match e.key_code {
                 KeyCode::KeyZ if e.modifiers.is_primary() && self.editing.is_none() => return self.undo(cx, !e.modifiers.shift),
                 KeyCode::Escape if self.menu_for.is_some() => return self.close_menu(cx),
+                key @ (KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::PageUp | KeyCode::PageDown) if self.paged && self.editing.is_none() && !self.tutor.is_typing(cx, &self.view) => {
+                    let arrow = matches!(key, KeyCode::ArrowLeft | KeyCode::ArrowRight);
+                    if !arrow || e.modifiers.alt {
+                        let on = matches!(key, KeyCode::ArrowRight | KeyCode::PageDown);
+                        let step = if on { Some(self.step + 1) } else { self.step.checked_sub(1) };
+                        if let Some(step) = step {
+                            self.go(cx, step);
+                        }
+                        return;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1177,6 +1674,9 @@ impl Widget for BookView {
             _ => {}
         }
         let actions = cx.capture_actions(|cx| self.view.handle_event(cx, event, scope));
+        let mut tutor = std::mem::take(&mut self.tutor);
+        tutor.handle_actions(cx, &self.view, &actions);
+        self.tutor = tutor;
         self.handle_actions(cx, &actions);
     }
 }

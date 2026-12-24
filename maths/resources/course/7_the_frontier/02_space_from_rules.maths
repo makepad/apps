@@ -1,0 +1,45 @@
+# Space from Rules
+
+Could the world be a simple program? Stephen Wolfram's idea starts with a list of relations and one rule.
+
+## Simple rules, wild results
+
+A row of cells, and a rule that looks at three neighbours. Some rules draw patterns, some draw nothing, and Rule 30 draws noise.
+
+rule = 30 from 0 to 255 step 1
+
+  ArrayPlot[CellularAutomaton[rule, {{1}, 0}, 70], ColorFunction -> "Ocean"]
+
+To know what row 1000 looks like there seems to be no way but to do all 1000. Wolfram calls that irreducible.
+
+## Rewrite relations
+
+Drop the row and keep only who is related to whom. Where $\{x, y\}$ and $\{x, z\}$ share an element, four relations take their place, with a new element $w$.
+
+steps = 6 from 1 to 11 step 1
+
+state = HypergraphEvolve[{{x, y}, {x, z}} -> {{x, z}, {x, w}, {y, w}, {z, w}}, {{1, 1}, {1, 1}}, steps, "FinalState"];
+
+  GraphPlot3D[HypergraphEdges[state]]
+
+  Length[state]
+
+## Measure space from within
+
+Count how many elements lie within $r$ steps. On a line that grows like $r$, on a sheet like $r^2$, in space like $r^3$. So the growth tells the dimension.
+
+grown = HypergraphEvolve[{{x, y}, {x, z}} -> {{x, z}, {x, w}, {y, w}, {z, w}}, {{1, 1}, {1, 1}}, 13, "FinalState"];
+
+dimensions = Table[HypergraphDimension[grown, r], {r, 1, 6}]
+
+  ListLinePlot[dimensions, PlotRange -> {0, 3.2}, GridLines -> True, AspectRatio -> 0.36]
+
+Nobody has told the rule about space. A dimension between 2 and 3 came out of it.
+
+## Is it physics?
+
+If space is such a net, curvature is how much faster or slower balls grow than in flat space, and energy is how busy the rewriting is. Einstein's equations can be found again under some assumptions. Nobody has found the rule that is ours, if there is one, and most physicists doubt it. It is a frontier: go and look for yourself.
+
+other = HypergraphEvolve[{{x, y}} -> {{x, y}, {y, z}}, {{1, 1}}, 6, "FinalState"];
+
+  GraphPlot[HypergraphEdges[other]]

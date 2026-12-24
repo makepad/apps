@@ -1,5 +1,6 @@
 //! The page's own controls: a formula whose numbers can be dragged, a slider, and a word in a coloured pill.
 
+use crate::engine::Knob;
 use makepad_maths_core::doc::{Block, BlockKind, Control, Formula};
 use makepad_maths_core::syntax::{typeset, OccId, Syntax, SyntaxKind, SyntaxNode};
 use makepad_widgets::makepad_draw::shader::draw_vector::DrawVector;
@@ -58,6 +59,57 @@ script_mod! {
         }
     }
 
+    mod.draw.DrawDial = mod.std.set_type_default() do #(DrawDial::script_shader(vm)){..mod.draw.DrawQuad}
+    // A ring for a chapter: empty, and full with a tick once it is done.
+    mod.widgets.DialBase = #(Dial::register_widget(vm))
+    mod.widgets.Tick = set_type_default() do mod.widgets.DialBase{
+        width: 16
+        height: 16
+        draw_bg +: {
+            color: mod.maths.teal
+            line: uniform(mod.maths.line)
+            on: uniform(mod.maths.on_accent)
+            pixel: fn(){
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                let c = self.rect_size * 0.5
+                let glow = exp(-length(self.pos * self.rect_size - c) * 0.34) * 0.55 * self.value
+                sdf.circle(c.x, c.y, 5.6)
+                sdf.fill_keep(vec4(self.color.xyz, self.value))
+                sdf.stroke(mix(self.line, self.color, self.value), 1.2)
+                sdf.move_to(c.x - 2.7, c.y + 0.2)
+                sdf.line_to(c.x - 0.7, c.y + 2.2)
+                sdf.line_to(c.x + 2.8, c.y - 2.0)
+                sdf.stroke(vec4(self.on.xyz, self.value), 1.4)
+                return sdf.result + vec4(self.color.xyz * glow, glow) * (1.0 - sdf.result.w)
+            }
+        }
+    }
+    // How much of a course is done.
+    mod.widgets.Meter = mod.widgets.DialBase{
+        width: Fill
+        height: 6
+        draw_bg +: {
+            color: mod.maths.teal
+            line: uniform(mod.maths.line)
+            pixel: fn(){
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, self.rect_size.y * 0.25)
+                sdf.fill(self.line)
+                sdf.box(0.0, 0.0, max(self.rect_size.x * self.value, 0.01), self.rect_size.y, self.rect_size.y * 0.25)
+                return sdf.fill(vec4(self.color.xyz, step(0.001, self.value)))
+            }
+        }
+    }
+
+    mod.widgets.StepDotsBase = #(StepDots::register_widget(vm))
+    mod.widgets.StepDots = set_type_default() do mod.widgets.StepDotsBase{
+        width: Fill
+        height: 18
+        now: mod.maths.cyan
+        done: mod.maths.teal
+        rest: mod.maths.faint
+    }
+
     mod.widgets.PillBase = #(Pill::register_widget(vm))
     mod.widgets.Pill = set_type_default() do mod.widgets.PillBase{
         width: Fit
@@ -93,7 +145,7 @@ pub fn call_head(node: &SyntaxNode) -> Option<(&str, &[SyntaxNode])> {
 pub fn setting(block: &Block, formula: &Formula) -> Setting {
     let code = || {
         let text: String = block.text[formula.span.clone()].split_whitespace().collect::<Vec<_>>().join(" ");
-        if text.chars().count() > 150 { text.chars().take(149).chain(['…']).collect() } else { text }
+        if text.chars().count() > 66 { text.chars().take(65).chain(['…']).collect() } else { text }
     };
     let Ok(syntax) = &formula.syntax else { return Setting::Code(code()) };
     match call_head(&syntax.root) {
@@ -413,6 +465,9 @@ pub struct ValueSlider {
     control: Option<Control>,
     #[rust]
     playing: bool,
+    /// Without the button that lets it run.
+    #[rust]
+    still: bool,
     #[rust]
     hover: bool,
     #[rust]
@@ -425,6 +480,17 @@ impl ValueSlider {
         if self.value != value || self.control != Some(control) || self.playing != playing || self.name != name {
             self.text = stepped(&control, value);
             (self.value, self.control, self.playing, self.name) = (value, Some(control), playing, name.into());
+            self.area.redraw(cx);
+        }
+    }
+
+    /// Shows a control of a `Manipulate`, which does not run by itself.
+    pub fn set_knob(&mut self, cx: &mut Cx, knob: &Knob) {
+        self.set(cx, &knob.name, knob.value, knob.control, false);
+        self.still = true;
+        let text = knob.text(knob.value);
+        if self.text != text {
+            self.text = text;
             self.area.redraw(cx);
         }
     }
@@ -476,7 +542,8 @@ impl Widget for ValueSlider {
         // Run or pause.
         let (x, y32) = ((a - 24.0) as f32, y as f32);
         dv.set_color(self.ink_dim.x, self.ink_dim.y, self.ink_dim.z, 1.0);
-        if self.playing {
+        if self.still {
+        } else if self.playing {
             for dx in [-4.0, 1.0] {
                 dv.rect(x + dx, y32 - 5.0, 3.0, 10.0);
                 dv.fill();
@@ -514,7 +581,7 @@ impl Widget for ValueSlider {
             Hit::FingerDown(e) if e.is_primary_hit() => {
                 let [a, b] = self.span(self.area.rect(cx));
                 if e.abs.x < a - 11.0 {
-                    if e.abs.x > a - 38.0 {
+                    if e.abs.x > a - 38.0 && !self.still {
                         cx.widget_action(self.uid, SliderAction::Play);
                     }
                 } else if e.abs.x < b + 12.0 {
@@ -565,6 +632,155 @@ impl Widget for Bar {
     fn handle_event(&mut self, _cx: &mut Cx, _event: &Event, _scope: &mut Scope) {}
 }
 
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawDial {
+    #[deref]
+    draw_super: DrawQuad,
+    #[live]
+    color: Vec4f,
+    #[live]
+    value: f32,
+}
+
+/// Shows a part of a whole, from 0 to 1.
+#[derive(Script, ScriptHook, Widget)]
+pub struct Dial {
+    #[uid]
+    uid: WidgetUid,
+    #[source]
+    source: ScriptObjectRef,
+    #[walk]
+    walk: Walk,
+    #[redraw]
+    #[live]
+    draw_bg: DrawDial,
+}
+
+impl Dial {
+    pub fn set(&mut self, cx: &mut Cx, value: f64) {
+        if self.draw_bg.value != value as f32 {
+            self.draw_bg.value = value as f32;
+            self.draw_bg.redraw(cx);
+        }
+    }
+}
+
+impl Widget for Dial {
+    fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        self.draw_bg.draw_walk(cx, walk);
+        DrawStep::done()
+    }
+
+    fn handle_event(&mut self, _cx: &mut Cx, _event: &Event, _scope: &mut Scope) {}
+}
+
+#[derive(Clone, Debug, Default)]
+pub enum StepDotsAction {
+    #[default]
+    None,
+    Go(usize),
+}
+
+/// A dot for each step: the ones done, the one open, and those to come. A click goes there.
+#[derive(Script, ScriptHook, Widget)]
+pub struct StepDots {
+    #[uid]
+    uid: WidgetUid,
+    #[source]
+    source: ScriptObjectRef,
+    #[walk]
+    walk: Walk,
+    #[redraw]
+    #[area]
+    #[rust]
+    area: Area,
+    #[live]
+    draw_vector: DrawVector,
+    #[live]
+    now: Vec4f,
+    #[live]
+    done: Vec4f,
+    #[live]
+    rest: Vec4f,
+    #[rust]
+    steps: Vec<bool>,
+    #[rust]
+    open: usize,
+    #[rust]
+    hover: Option<usize>,
+}
+
+impl StepDots {
+    /// `steps` says of each whether it is done.
+    pub fn set(&mut self, cx: &mut Cx, steps: Vec<bool>, open: usize) {
+        if self.steps != steps || self.open != open {
+            (self.steps, self.open) = (steps, open);
+            self.area.redraw(cx);
+        }
+    }
+
+    /// The middle of the first dot and the way to the next.
+    fn places(&self, r: Rect) -> (f64, f64) {
+        let n = self.steps.len().max(1) as f64;
+        let gap = (r.size.x / n).min(22.0);
+        (r.pos.x + r.size.x / 2.0 - gap * (n - 1.0) / 2.0, gap)
+    }
+
+    fn at(&self, cx: &Cx, abs: Vec2d) -> Option<usize> {
+        let (first, gap) = self.places(self.area.rect(cx));
+        let k = ((abs.x - first) / gap).round();
+        (k >= 0.0 && k < self.steps.len() as f64).then_some(k as usize)
+    }
+}
+
+impl Widget for StepDots {
+    fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        let r = cx.walk_turtle_with_area(&mut self.area, walk);
+        let (first, gap) = self.places(r);
+        let y = (r.pos.y + r.size.y / 2.0) as f32;
+        let dv = &mut self.draw_vector;
+        dv.begin();
+        for (k, done) in self.steps.iter().enumerate() {
+            let x = (first + gap * k as f64) as f32;
+            let c = if *done { self.done } else if k == self.open { self.now } else { self.rest };
+            let size = (gap as f32 * 0.3).min(4.5);
+            if k == self.open || self.hover == Some(k) {
+                dv.set_color(c.x, c.y, c.z, 0.28);
+                dv.circle(x, y, size + 3.5);
+                dv.fill();
+            }
+            dv.set_color(c.x, c.y, c.z, c.w);
+            dv.circle(x, y, if k == self.open { size + 1.0 } else { size });
+            if *done || k == self.open { dv.fill() } else { dv.stroke(1.4) }
+        }
+        dv.end(cx);
+        DrawStep::done()
+    }
+
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
+        let hover = match event.hits(cx, self.area) {
+            Hit::FingerHoverIn(e) | Hit::FingerHoverOver(e) => {
+                let hover = self.at(cx, e.abs);
+                cx.set_cursor(if hover.is_some() { MouseCursor::Hand } else { MouseCursor::Default });
+                hover
+            }
+            Hit::FingerHoverOut(_) => None,
+            Hit::FingerUp(e) if e.is_primary_hit() && e.was_tap() => {
+                if let Some(k) = self.at(cx, e.abs) {
+                    cx.widget_action(self.uid, StepDotsAction::Go(k));
+                }
+                return;
+            }
+            _ => return,
+        };
+        if hover != self.hover {
+            self.hover = hover;
+            self.area.redraw(cx);
+        }
+    }
+}
+
 #[derive(Script, ScriptHook, Widget)]
 pub struct Pill {
     #[uid]
@@ -583,6 +799,10 @@ pub struct Pill {
 }
 
 impl Pill {
+    pub fn color(&self) -> Vec4f {
+        self.draw_bg.color
+    }
+
     pub fn set(&mut self, cx: &mut Cx, text: &str, color: Vec4f) {
         if self.text != text || self.draw_bg.color != color {
             self.text = text.into();

@@ -1,0 +1,43 @@
+# Beyond the Wall
+
+A function with a complex slope is so stiff that a small piece of it fixes all the rest. That is how zeta gets its values where the sum has none.
+
+## A sum in a disk
+
+$1 + z + z^2$ and so on works for $z$ inside the circle of radius 1. The function $1/(1 - z)$ lives everywhere but at 1.
+
+order = 8 from 1 to 24 step 1
+
+  GraphicsRow[{ComplexPlot[1/(1 - z), {z, -2 - 2 I, 2 + 2 I}, PlotLabel -> 1/(1 - z)], ComplexPlot[Sum[z^k, {k, 0, order}], {z, -2 - 2 I, 2 + 2 I}, PlotLabel -> "the sum"]}]
+
+Inside the circle the colours agree. On it the sum sets up a fence of zeros. There is only one function with a slope everywhere that agrees with the sum inside, so it is the right one to go on with.
+
+## Zeta past its wall
+
+The sum of $1/n^s$ needs $s$ right of 1. Give every second term a minus sign, and it works down to 0. What was added can be divided out again.
+
+> (1 - 2^(1 - s)) (1 + 1/2^s) == 1 + 1/2^s - 2^(1 - s) - 2^(1 - s)/2^s
+
+many = 40 from 4 to 200 step 4
+
+  Plot[{Zeta[x], N[Sum[(-1)^(n + 1) n^(-x), {n, 1, many}]]/(1 - 2^(1 - x))}, {x, 0.05, 4}, PlotRange -> {-6, 6}, GridLines -> True, AspectRatio -> 0.45]
+
+  N[Zeta[1/2]]
+
+## The mirror
+
+Riemann found that zeta, dressed up a little, looks the same from both sides of the line $1/2$. He called the dressed function xi.
+
+  ComplexPlot[RiemannXi[s], {s, -4 + 0 I, 5 + 26 I}, AspectRatio -> 1]
+
+  N[{RiemannXi[0.2 + 3 I], RiemannXi[0.8 - 3 I]}]
+
+So a zero left of the line has a partner on the right. Either they come in pairs, or they stand on the mirror itself.
+
+## On the mirror
+
+On the middle line xi is a real number. A real curve that changes its sign has crossed 0 for certain, which makes zeros there easy to prove.
+
+  Plot[RiemannSiegelZ[t], {t, 0, 50}, GridLines -> True, AspectRatio -> 0.36]
+
+  N[Table[Im[ZetaZero[k]], {k, 1, 4}]]

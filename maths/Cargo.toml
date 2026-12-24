@@ -17,7 +17,9 @@ name = "makepad-maths"
 path = "src/main.rs"
 
 [features]
-default = ["tweaker"]
+default = ["tweaker", "ai"]
+# The tutor: a chat with the model the reader picks. A page in a browser has none.
+ai = ["dep:makepad-app-aichat", "dep:makepad-ai-services", "dep:makepad-strict-json"]
 # The design overlay (Shift+F10 with the dev overlays on), for development builds.
 tweaker = ["dep:makepad-widgets-tweaker", "makepad-widgets/data", "makepad-widgets/dock", "makepad-widgets/fab"]
 
@@ -26,6 +28,14 @@ makepad-widgets = { path = "../../../widgets", default-features = false, feature
 makepad-widgets-tweaker = { path = "../../../widgets/families/tweaker", optional = true }
 makepad-explore-kit = { path = "../libs/explore_kit" }
 makepad-score-view = { path = "../../../libs/score_view" }
+makepad-app-aichat = { path = "../../aichat", default-features = false, features = ["engine"], optional = true }
+makepad-ai-services = { path = "../../../libs/ai/services", features = ["engine"], optional = true }
+makepad-strict-json = { path = "../../../libs/strict_json", optional = true }
 makepad-maths-core = { path = "../../../libs/maths" }
 makepad-script-compute = { path = "../../../platform/script/compute", default-features = false }
 makepad-script-compute-sched = { path = "../../../platform/script/compute_sched" }
+
+[package.metadata.makepad.desktop]
+name = "Makepad Maths"
+identifier = "nl.makepad.maths"
+icon = "resources/maths-icon.png"

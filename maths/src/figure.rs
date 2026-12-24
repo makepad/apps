@@ -261,14 +261,46 @@ enum Finish {
     WallLine = 3,
     /// The light on the floor under a scene without a box.
     Floor = 4,
+    /// Lit, and its colour glows: points, lines and balls.
+    Polished = 5,
 }
 
-/// A scene in space as one list of triangles, in a box around the origin whose longest edge is 1.
-#[derive(Debug, Default)]
-pub struct Solid {
-    /// Position, packed colour, normal, finish.
+#[derive(Clone, Debug, Default)]
+pub struct Triangles {
+    /// Position, packed colour, normal, and the finish; for what is seen through, less than 0: its opacity, and 2 more
+    /// where it has its own colour.
     pub vertices: Vec<f32>,
     pub indices: Vec<u32>,
+}
+
+impl Triangles {
+    fn count(&self) -> u32 {
+        (self.vertices.len() / 8) as u32
+    }
+
+    fn position(&self, i: u32) -> V3 {
+        std::array::from_fn(|k| self.vertices[i as usize * 8 + k])
+    }
+
+    /// The triangles from the farthest to the nearest, for an eye in direction `eye`.
+    pub fn from_behind(&self, eye: V3) -> Vec<u32> {
+        let mut order: Vec<(f32, [u32; 3])> = self.indices.chunks_exact(3).map(|t| {
+            let t = [t[0], t[1], t[2]];
+            (t.iter().map(|i| dot(self.position(*i), eye)).sum(), t)
+        }).collect();
+        order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        order.into_iter().flat_map(|t| t.1).collect()
+    }
+}
+
+/// A scene in space as triangles, in a box around the origin whose longest edge is 1.
+#[derive(Debug, Default)]
+pub struct Solid {
+    pub opaque: Triangles,
+    /// What is seen through, drawn over all the rest.
+    pub glass: Triangles,
+    /// Of what is being added.
+    opacity: f32,
     pub half: [f32; 3],
     /// Where to write which number along each axis.
     pub ticks: [Vec<(f32, Expr)>; 3],
@@ -288,6 +320,10 @@ fn add(a: V3, b: V3) -> V3 {
 }
 fn less(a: V3, b: V3) -> V3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+/// How opaque a mesh is that has colours of its own: as much as the least of them.
+fn least_opacity(m: &Mesh3D) -> f32 {
+    m.colors.iter().map(|c| c.a).fold(1.0, f64::min) as f32
 }
 fn times(a: V3, s: f32) -> V3 {
     a.map(|x| x * s)
@@ -338,6 +374,7 @@ impl Solid {
             view_point: g.frame.view_point.map(|x| x as f32),
             title: g.frame.title.clone(),
             axis_labels: std::array::from_fn(|i| g.frame.axes[i].label.clone()),
+            opacity: 1.0,
             ..Default::default()
         };
         if g.frame.show_axes {
@@ -350,6 +387,7 @@ impl Solid {
         let mut round = 0;
         g.walk(&mut |node, _| round += usize::from(matches!(node, Node3::Sphere { .. })));
         g.walk(&mut |node, style| s.node(node, style, round));
+        s.opacity = 1.0;
         if s.boxed {
             s.walls();
         } else {
@@ -367,30 +405,48 @@ impl Solid {
         (r.abs() * self.scale.iter().copied().fold(f64::INFINITY, f64::min)) as f32
     }
 
+    fn layer(&mut self) -> &mut Triangles {
+        if self.opacity < 1.0 { &mut self.glass } else { &mut self.opaque }
+    }
+
     fn vertex(&mut self, p: V3, color: f32, n: V3, finish: Finish) -> u32 {
-        let at = (self.vertices.len() / 8) as u32;
-        self.vertices.extend([p[0], p[1], p[2], color, n[0], n[1], n[2], finish as u8 as f32]);
+        let finish = match self.opacity {
+            o if o < 1.0 => -o - if finish == Finish::Flat { 2.0 } else { 0.0 },
+            _ => finish as u8 as f32,
+        };
+        let layer = self.layer();
+        let at = layer.count();
+        layer.vertices.extend([p[0], p[1], p[2], color, n[0], n[1], n[2], finish]);
         at
+    }
+
+    fn faces(&mut self, indices: impl IntoIterator<Item = u32>) {
+        self.layer().indices.extend(indices);
     }
 
     fn quad(&mut self, corners: [V3; 4], color: f32, n: V3, finish: Finish) {
         let [a, b, c, d] = corners.map(|p| self.vertex(p, color, n, finish));
-        self.indices.extend([a, b, c, a, c, d]);
+        self.faces([a, b, c, a, c, d]);
     }
 
     fn node(&mut self, node: &Node3, style: &Style, spheres: usize) {
         let color = style.color.unwrap_or(PLAIN);
+        self.opacity = (style.opacity * color.a).clamp(0.0, 1.0) as f32;
+        if self.opacity < 1.0 / 255.0 {
+            return;
+        }
         let ink = packed(color);
         let face = packed(style.face.unwrap_or(color));
         let thin = length(style.thickness).max(0.0016) / 2.0;
         match node {
             Node3::Points(points) => {
                 let r = length(style.point_size) / 2.0;
-                points.iter().for_each(|p| self.sphere(self.place(*p), r, ink, 1));
+                let fine = if points.len() > 1500 { 1 } else { 2 };
+                points.iter().for_each(|p| self.sphere(self.place(*p), r, ink, fine));
             }
             Node3::Line(points) => {
                 let path: Vec<V3> = points.iter().filter(|p| p.iter().all(|x| x.is_finite())).map(|p| self.place(*p)).collect();
-                self.tube(&path, thin, ink, 6);
+                self.tube(&path, thin, ink, 6, Finish::Polished);
             }
             Node3::Arrow(points) => {
                 let mut path: Vec<V3> = points.iter().map(|p| self.place(*p)).collect();
@@ -400,17 +456,17 @@ impl Solid {
                 let neck = less(tip, times(unit(d), head));
                 self.cone(neck, tip, head * 0.36, ink);
                 *path.last_mut().unwrap() = neck;
-                self.tube(&path, thin, ink, 6);
+                self.tube(&path, thin, ink, 6, Finish::Polished);
             }
             Node3::Polygon(points) => {
                 let corners: Vec<V3> = points.iter().map(|p| self.place(*p)).collect();
                 let [a, b, .., last] = corners[..] else { return };
                 let n = unit(cross(less(b, a), less(last, a)));
                 let first = corners.iter().map(|p| self.vertex(*p, face, n, Finish::Lit)).collect::<Vec<_>>()[0];
-                self.indices.extend((1..corners.len() as u32 - 1).flat_map(|i| [first, first + i, first + i + 1]));
+                self.faces((1..corners.len() as u32 - 1).flat_map(|i| [first, first + i, first + i + 1]));
                 if let Some(edge) = style.edge {
                     let closed: Vec<V3> = corners.iter().chain([&corners[0]]).copied().collect();
-                    self.tube(&closed, thin, packed(edge), 6);
+                    self.tube(&closed, thin, packed(edge), 6, Finish::Polished);
                 }
             }
             Node3::Sphere { center, radius } => {
@@ -435,21 +491,24 @@ impl Solid {
             }
             Node3::Cylinder { from, to, radius } => {
                 let (a, b, r) = (self.place(*from), self.place(*to), self.radius(*radius));
-                self.tube(&[a, b], r, ink, 14);
+                self.tube(&[a, b], r, ink, 14, Finish::Lit);
             }
             Node3::Cone { from, to, radius } => self.cone(self.place(*from), self.place(*to), self.radius(*radius), ink),
             Node3::Tube { path, radius } => {
                 let points: Vec<V3> = path.iter().map(|p| self.place(*p)).collect();
-                self.tube(&points, self.radius(*radius), ink, 10);
+                self.tube(&points, self.radius(*radius), ink, 10, Finish::Lit);
             }
             Node3::Text(label) => self.labels.push((self.place(label.at), label.clone())),
-            Node3::Mesh(mesh) => self.mesh(mesh, face),
+            Node3::Mesh(mesh) => {
+                self.opacity = style.opacity.clamp(0.0, 1.0) as f32 * if mesh.colors.is_empty() { color.a as f32 } else { least_opacity(mesh) };
+                self.mesh(mesh, face);
+            }
             _ => {}
         }
     }
 
     fn mesh(&mut self, m: &Mesh3D, color: f32) {
-        let first = (self.vertices.len() / 8) as u32;
+        let first = self.layer().count();
         let paint = |i: usize| m.colors.get(i).map_or(color, |c| packed(*c));
         let placed: Vec<V3> = m.positions.iter().map(|p| self.place(*p)).collect();
         // Where the box is squeezed, a normal leans the other way.
@@ -461,7 +520,7 @@ impl Solid {
             for (i, p) in placed.iter().enumerate() {
                 self.vertex(*p, paint(i), normals[i], Finish::Lit);
             }
-            self.indices.extend(faces);
+            self.faces(faces);
             for line in &m.lines {
                 self.ribbon(line, &placed, &normals, &paint);
             }
@@ -470,7 +529,7 @@ impl Solid {
                 let [a, b, c] = t.map(|i| placed[i as usize]);
                 let n = unit(cross(less(b, a), less(c, a)));
                 let corners = t.map(|i| self.vertex(placed[i as usize], paint(i as usize), n, Finish::Lit));
-                self.indices.extend(corners);
+                self.faces(corners);
             }
         }
     }
@@ -491,7 +550,7 @@ impl Solid {
                     let p = add(placed[i], times(n, side * LIFT));
                     let now = [self.vertex(add(p, out), paint(i), n, Finish::Flat), self.vertex(less(p, out), paint(i), n, Finish::Flat)];
                     if let Some([a, b]) = before {
-                        self.indices.extend([a, b, now[1], a, now[1], now[0]]);
+                        self.faces([a, b, now[1], a, now[1], now[0]]);
                     }
                     before = Some(now);
                 }
@@ -501,26 +560,26 @@ impl Solid {
 
     fn sphere(&mut self, center: V3, r: f32, color: f32, fine: u32) {
         let (rings, around) = (4 * fine, 8 * fine);
-        let first = (self.vertices.len() / 8) as u32;
+        let first = self.layer().count();
         for i in 0..=rings {
             let (z, ring) = (std::f32::consts::PI * i as f32 / rings as f32).sin_cos();
             for j in 0..=around {
                 let (s, c) = (std::f32::consts::TAU * j as f32 / around as f32).sin_cos();
                 let n = [z * c, z * s, ring];
-                self.vertex(add(center, times(n, r)), color, n, Finish::Lit);
+                self.vertex(add(center, times(n, r)), color, n, Finish::Polished);
             }
         }
         for i in 0..rings {
             for j in 0..around {
                 let a = first + i * (around + 1) + j;
                 let b = a + around + 1;
-                self.indices.extend([a, b, b + 1, a, b + 1, a + 1]);
+                self.faces([a, b, b + 1, a, b + 1, a + 1]);
             }
         }
     }
 
     /// A pipe along `path` with closed ends.
-    fn tube(&mut self, path: &[V3], r: f32, color: f32, sides: u32) {
+    fn tube(&mut self, path: &[V3], r: f32, color: f32, sides: u32, finish: Finish) {
         let mut points: Vec<V3> = Vec::with_capacity(path.len());
         for p in path {
             if points.last().is_none_or(|q| dot(less(*p, *q), less(*p, *q)) > 1e-12) {
@@ -532,7 +591,7 @@ impl Solid {
         }
         let last = points.len() - 1;
         let mut side = across(unit(less(points[1], points[0])));
-        let first = (self.vertices.len() / 8) as u32;
+        let first = self.layer().count();
         for (i, p) in points.iter().enumerate() {
             let d = unit(less(points[(i + 1).min(last)], points[i.saturating_sub(1)]));
             // The ring turns as little as the path lets it.
@@ -542,21 +601,21 @@ impl Solid {
             for j in 0..=sides {
                 let (s, c) = (std::f32::consts::TAU * j as f32 / sides as f32).sin_cos();
                 let n = add(times(side, c), times(up, s));
-                self.vertex(add(*p, times(n, r)), color, n, Finish::Lit);
+                self.vertex(add(*p, times(n, r)), color, n, finish);
             }
         }
         for i in 0..last as u32 {
             for j in 0..sides {
                 let a = first + i * (sides + 1) + j;
                 let b = a + sides + 1;
-                self.indices.extend([a, b, b + 1, a, b + 1, a + 1]);
+                self.faces([a, b, b + 1, a, b + 1, a + 1]);
             }
         }
         for (ring, n) in [(0, unit(less(points[0], points[1]))), (last as u32, unit(less(points[last], points[last - 1])))] {
-            let middle = self.vertex(points[ring as usize], color, n, Finish::Lit);
+            let middle = self.vertex(points[ring as usize], color, n, finish);
             for j in 0..sides {
                 let a = first + ring * (sides + 1) + j;
-                self.indices.extend([middle, a, a + 1]);
+                self.faces([middle, a, a + 1]);
             }
         }
     }
@@ -580,7 +639,7 @@ impl Solid {
         }
         for j in 0..SIDES {
             let a = base + 1 + 3 * j;
-            self.indices.extend([base, a, a + 3, a + 1, a + 4, a + 5, a + 1, a + 5, a + 2]);
+            self.faces([base, a, a + 3, a + 1, a + 4, a + 5, a + 1, a + 5, a + 2]);
         }
     }
 
@@ -668,9 +727,9 @@ mod tests {
             "ParametricPlot3D[{Cos[u] (3 + Cos[v]), Sin[u] (3 + Cos[v]), Sin[v]}, {u, 0, 2 Pi}, {v, 0, 2 Pi}, PlotPoints -> 16]",
         ] {
             let s = solid(source);
-            let count = (s.vertices.len() / 8) as u32;
-            assert!(!s.indices.is_empty() && s.indices.iter().all(|i| *i < count), "{source}");
-            for v in s.vertices.chunks_exact(8) {
+            let made = &s.opaque;
+            assert!(s.glass.indices.is_empty() && !made.indices.is_empty() && made.indices.iter().all(|i| *i < made.count()), "{source}");
+            for v in made.vertices.chunks_exact(8) {
                 assert!((dot([v[4], v[5], v[6]], [v[4], v[5], v[6]]) - 1.0).abs() < 1e-4, "{source}: {v:?}");
                 let slack = if v[7] == Finish::Floor as u8 as f32 { 2.0 } else { 0.03 };
                 assert!((0..3).all(|i| v[i].abs() <= s.half[i] + slack), "{source}: {v:?}");
@@ -678,8 +737,22 @@ mod tests {
         }
         // A torus' normals point away from its core.
         let s = solid("ParametricPlot3D[{Cos[u] (3 + Cos[v]), Sin[u] (3 + Cos[v]), Sin[v]}, {u, 0, 2 Pi}, {v, 0, 2 Pi}, PlotPoints -> 16, Mesh -> 0]");
-        let outer = s.vertices.chunks_exact(8).filter(|v| v[7] == 0.0 && v[0].hypot(v[1]) > 0.49);
+        let outer = s.opaque.vertices.chunks_exact(8).filter(|v| v[7] == 0.0 && v[0].hypot(v[1]) > 0.49);
         assert!(outer.clone().count() > 0 && outer.clone().all(|v| (v[0] * v[4] + v[1] * v[5]).abs() > 0.4));
+    }
+
+    #[test]
+    fn glass_is_a_layer_of_its_own_drawn_from_behind() {
+        let s = solid("Graphics3D[{Sphere[{0, 0, 0}, 1], Opacity[0.25], Polygon[{{0, -1, -1}, {0, 1, -1}, {0, 1, 1}, {0, -1, 1}}], Polygon[{{1, -1, -1}, {1, 1, -1}, {1, 1, 1}, {1, -1, 1}}], Opacity[0], Cuboid[{0, 0, 0}, {1, 1, 1}]}]");
+        assert_eq!((s.glass.count(), s.glass.indices.len()), (8, 12));
+        assert!(s.glass.vertices.chunks_exact(8).all(|v| v[7] == -0.25) && s.opaque.vertices.chunks_exact(8).all(|v| v[7] > 0.0));
+        let nearest = |eye: V3| s.glass.position(*s.glass.from_behind(eye).last().unwrap())[0];
+        assert!(nearest([1.0, 0.0, 0.0]) > nearest([-1.0, 0.0, 0.0]));
+        // The lines on a surface keep their own colour, also on a glass one.
+        let Graphic::D3(mut g) = (*figure("ComplexPlot3D[z, {z, -1 - I, 1 + I}, PlotPoints -> 8, Mesh -> {{0}, {}}]").graphic).clone() else { panic!() };
+        g.nodes.insert(0, Node3::Style(makepad_maths_core::graphics::Directive::Opacity(0.5)));
+        let s = Solid::new(&g);
+        assert!(s.glass.vertices.chunks_exact(8).any(|v| v[7] == -2.5) && s.glass.vertices.chunks_exact(8).any(|v| v[7] == -0.5));
     }
 
     #[test]

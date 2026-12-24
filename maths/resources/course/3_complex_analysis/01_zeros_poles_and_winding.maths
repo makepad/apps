@@ -1,0 +1,49 @@
+# Zeros, Poles and Winding
+
+A function of a complex number sends a plane to a plane. Colour makes it visible, and one walk around the edge tells what is inside.
+
+## Reading the colours
+
+Each point $z$ gets the colour of the angle of $f(z)$. Around a zero all colours appear once, in order. Around a pole, where $f$ is endless, they run the other way.
+
+Q = {1, 0.5}
+
+f(z) = (z + 1)/(z - Q[[1]] - Q[[2]] I)
+
+  Show[ComplexPlot[f(z), {z, -2.4 - 1.6 I, 2.4 + 1.6 I}], Graphics[Locator["Q", Q]]]
+
+Drag the pole onto the zero at $-1$. They cancel, and all colour is gone.
+
+## The landscape
+
+The height is the size of $f$. A zero is a pit that reaches the floor, a pole a chimney without a top.
+
+  ComplexPlot3D[f(z), {z, -2.4 - 2.4 I, 2.4 + 2.4 I}, PlotPoints -> 140]
+
+## Near a point it only turns and stretches
+
+A complex slope is one number, and multiplying by a number turns and stretches. So small squares stay squares: right angles survive $z^2$ everywhere but at 0.
+
+bend = 1 from 0 to 1 step 0.01
+
+m(z) = (1 - bend) z + bend z^2/2
+
+lines = Join[Table[Line[Table[{Re[m(N[x + I y])], Im[m(N[x + I y])]}, {y, 0, 2, 0.1}]], {x, 0, 2, 0.25}], Table[Line[Table[{Re[m(N[x + I y])], Im[m(N[x + I y])]}, {x, 0, 2, 0.1}]], {y, 0, 2, 0.25}]];
+
+  Graphics[{RGBColor["#4CC9F0"], Thickness[0.003], lines}, PlotRange -> {{-2.4, 2.6}, {-0.3, 4.2}}, Axes -> True, GridLines -> True]
+
+## Count by walking
+
+Walk around a circle and watch the angle of $p(z)$. How often it turns is how many zeros are inside, less the poles. The slope of $p$ over $p$ adds up just that.
+
+r = 1.2 from 0.3 to 2.5 step 0.05
+
+p(z) = (z - 0.8) (z + 1.6) (z - 2 I)
+
+slope = D[p(z), z]
+
+turns = Chop[N[NIntegrate[Evaluate[(slope/p(z) /. z -> r Exp[I a]) I r Exp[I a]], {a, 0, 2 Pi}]/(2 Pi I)]]
+
+  Show[ComplexPlot[p(z), {z, -3 - 2.4 I, 3 + 2.4 I}], Graphics[{White, Thickness[0.005], Circle[{0, 0}, r]}]]
+
+A number that can only be whole cannot change little by little. That is why counting this way is a proof and not a measurement.

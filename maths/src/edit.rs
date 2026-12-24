@@ -83,10 +83,45 @@ impl Editor {
 
     /// Gives a definition with a slider another value.
     pub fn slide(&mut self, block: BlockId, value: f64, done: bool) -> bool {
+        let Some(control) = self.document.block(block).and_then(|b| b.1.control()) else { return false };
+        self.define(block, &stepped(&control, value), done)
+    }
+
+    /// Writes another number into `a = 2`.
+    pub fn define(&mut self, block: BlockId, number: &str, done: bool) -> bool {
         let Some((at, b)) = self.document.block(block) else { return false };
-        let (Some(control), Some((_, span))) = (b.control(), defined_value(b)) else { return false };
-        let change = self.document.edit(at + span.start..at + span.end, &stepped(&control, value));
+        let Some((_, span)) = defined_value(b) else { return false };
+        let change = self.document.edit(at + span.start..at + span.end, number);
         self.change(change, done)
+    }
+
+    /// Writes the value a control of a `Manipulate[body, {a, 0, 1}]` starts at: `{{a, 0.4}, 0, 1}`.
+    pub fn knob(&mut self, block: BlockId, index: usize, value: &str, done: bool) -> bool {
+        let Some((at, b)) = self.document.block(block) else { return false };
+        let Some(formula) = b.formulas().first().copied() else { return false };
+        let Ok(syntax) = &formula.syntax else { return false };
+        let named = call_head(&syntax.root).filter(|c| c.0 == "Manipulate").and_then(|c| c.1.get(index + 1)?.children.first());
+        let Some(named) = named else { return false };
+        let text = match (&named.kind, &named.children[..]) {
+            (SyntaxKind::List, [name, _, label @ ..]) => {
+                let label: String = label.iter().map(|l| format!(", {}", syntax.text(l))).collect();
+                format!("{{{}, {value}{label}}}", syntax.text(name))
+            }
+            _ => format!("{{{}, {value}}}", syntax.text(named)),
+        };
+        let start = at + formula.span.start;
+        let change = self.document.edit(start + named.span.start..start + named.span.end, &text);
+        self.change(change, done)
+    }
+
+    /// Takes another text for the whole document, as one step back. Only what differs counts as changed.
+    pub fn replace(&mut self, source: &str) -> bool {
+        self.finish();
+        let old = self.document.source();
+        let front = old.char_indices().zip(source.chars()).find(|((_, a), b)| a != b).map_or(old.len().min(source.len()), |((i, _), _)| i);
+        let same = old[front..].chars().rev().zip(source[front..].chars().rev()).take_while(|(a, b)| a == b).map(|c| c.0.len_utf8()).sum::<usize>();
+        let change = self.document.edit(front..old.len() - same, &source[front..source.len() - same]);
+        self.change(change, true)
     }
 
     /// Writes a point into the definition a locator is named after.
@@ -211,6 +246,25 @@ mod tests {
         assert!(e.undo() && !e.can_undo() && e.document.source() == PAGE);
         assert!(e.redo() && e.redo() && e.redo() && !e.redo() && e.document.source().contains("P = {0.5, -2}"));
         assert_eq!(ids(&e), id);
+    }
+
+    #[test]
+    fn a_control_of_a_picture_writes_its_value() {
+        let mut e = Editor::new("  Manipulate[Plot[Sin[a x + b], {x, 0, 6}], {a, 1, 5}, {{b, 0, \"shift\"}, 0, 3}]\n");
+        let id = ids(&e)[0];
+        assert!(e.knob(id, 0, "2.5", false) && e.knob(id, 0, "3", true) && e.knob(id, 1, "1.5", true) && !e.knob(id, 2, "1", true));
+        assert_eq!(e.text(id), Some("  Manipulate[Plot[Sin[a x + b], {x, 0, 6}], {{a, 3}, 1, 5}, {{b, 1.5, \"shift\"}, 0, 3}]"));
+        assert!(e.undo() && e.undo() && !e.can_undo());
+    }
+
+    #[test]
+    fn another_text_is_one_step_back() {
+        let mut e = Editor::new(PAGE);
+        let id = ids(&e);
+        let new = PAGE.replace("Sin[3 x]", "Cos[é x]");
+        assert!(e.replace(&new) && e.document.source() == new && ids(&e) == id && !e.replace(&new));
+        assert!(e.undo() && !e.can_undo() && e.document.source() == PAGE);
+        assert!(e.replace("aa") && e.replace("a") && e.document.source() == "a" && e.undo() && e.undo());
     }
 
     #[test]

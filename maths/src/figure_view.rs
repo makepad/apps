@@ -39,10 +39,16 @@ script_mod! {
         finish: varying(float)
 
         vertex: fn() {
-            let p = vec4(self.geom.pos.x, self.geom.pos.y, self.geom.pos.z, 1.0)
-            self.world = p.xyz
+            let at = vec3(self.geom.pos.x, self.geom.pos.y, self.geom.pos.z)
+            self.world = at
             self.normal = self.geom.normal.xyz
             self.finish = self.geom.normal.w
+            // A line on a surface comes a little closer along the line of sight: it moves nowhere on the screen, and never
+            // sinks into its surface.
+            let eye = (self.draw_pass.camera_inv * vec4(0.0, 0.0, 0.0, 1.0)).xyz
+            let flat = (step(0.5, self.finish) * step(self.finish, 1.5) + step(self.finish, -1.5)) * 0.0016
+            let near = at + (eye - at) * flat
+            let p = vec4(near.x, near.y, near.z, 1.0)
             // Red, green and blue in one number.
             let c = self.geom.pos.w
             let b = floor(c / 65536.0)
@@ -55,19 +61,23 @@ script_mod! {
             let p = self.world
             let eye = (self.draw_pass.camera_inv * vec4(0.0, 0.0, 0.0, 1.0)).xyz
             let v = normalize(eye - p)
-            if self.finish > 3.5 {
+            if self.finish > 3.5 && self.finish < 4.5 {
                 if v.z < 0.0 { discard() }
                 let pool = exp(-dot(p.xy, p.xy) * 2.6)
                 return vec4(mix(self.ground.xyz, self.pool.xyz, pool), 1.0)
             }
-            if self.finish > 1.5 {
+            if self.finish > 1.5 && self.finish < 3.5 {
                 if dot(self.normal, v) > 0.0 { discard() }
                 if self.finish > 2.5 { return vec4(self.wall_line.xyz, 1.0) }
                 let fade = clamp(0.5 + p.z, 0.0, 1.0)
                 return vec4(mix(self.wall.xyz, self.ground.xyz, fade * 0.55), 1.0)
             }
-            if self.finish > 0.5 {
+            if self.finish > 0.5 && self.finish < 1.5 {
                 return vec4(self.tint * self.line_shade, 1.0)
+            }
+            if self.finish < -1.5 {
+                let alpha = -2.0 - self.finish
+                return vec4(self.tint * self.line_shade * alpha, alpha)
             }
             let raw = normalize(self.normal)
             let facing = dot(raw, v)
@@ -85,16 +95,32 @@ script_mod! {
             let body = self.tint * (vec3(0.25, 0.27, 0.31) + vec3(0.62, 0.59, 0.54) * key + vec3(0.17, 0.18, 0.20) * wrap + vec3(0.05, 0.07, 0.10) * below)
             let shine = vec3(1.0, 0.95, 0.86) * (0.13 * soft + 0.34 * pow(max(dot(n, h), 0.0), 56.0))
             let edge = vec3(0.30, 0.52, 0.72) * rim * self.rim
+            if self.finish > 4.5 {
+                // Polished: the colour stays full in the shade, and the highlights take it on as a metal's do.
+                let glow = self.tint * (0.50 + 0.42 * key + 0.16 * wrap)
+                let gleam = mix(vec3(1.0, 1.0, 1.0), self.tint, 0.45) * (0.22 * soft + 0.62 * pow(max(dot(n, h), 0.0), 38.0))
+                return vec4(min(glow + gleam + self.tint * rim * 0.35, vec3(1.0, 1.0, 1.0)), 1.0)
+            }
+            if self.finish < 0.0 {
+                // Glass: its own colour, denser where it is seen from the side, and the light on it.
+                let alpha = clamp(-self.finish + rim * 0.22, 0.0, 1.0)
+                let gleam = shine * 0.7
+                let glow = self.tint * (0.12 + 0.28 * rim) * (1.0 - alpha)
+                return vec4(self.tint * (0.80 + 0.20 * wrap) * alpha + glow + gleam, clamp(alpha + gleam.x, 0.0, 1.0))
+            }
             return vec4(body + shine + edge, 1.0)
         }
         fragment: fn(){ self.fb0 = self.pixel() }
     }
+    // What is seen through: after all the rest, hidden by it but hiding nothing.
+    mod.draw.MathsGlass = mod.draw.MathsSurface{alpha_blend: true depth_write: false}
 
     mod.widgets.FigureViewBase = #(FigureView::register_widget(vm))
     mod.widgets.FigureView = set_type_default() do mod.widgets.FigureViewBase{
         width: Fill
         height: Fit
         surface: mod.draw.MathsSurface{}
+        glass: mod.draw.MathsGlass{}
         draw_image +: {
             image: texture_2d(float)
             pixel: fn(){
@@ -130,6 +156,10 @@ script_mod! {
             wall: mod.maths.wall
             wall_line: mod.maths.wall_line
             pool: mod.maths.pool
+            rim: mod.maths.rim
+            line_shade: mod.maths.line_shade
+        }
+        glass +: {
             rim: mod.maths.rim
             line_shade: mod.maths.line_shade
         }
@@ -204,11 +234,21 @@ impl Camera {
         (side, Vec3f::cross(self.forward(), side))
     }
 
-    /// The view and the projection of a box that reaches `reach` from its middle.
+    /// Half the height of the picture at the target that shows a box, whichever way it is turned.
+    fn reach(&self, half: [f32; 3], aspect: f32) -> f32 {
+        let tan = (FIELD_OF_VIEW.to_radians() * 0.5).tan();
+        let (round, high) = (half[0].hypot(half[1]), half[2]);
+        let (sin, cos) = (self.pitch.sin().abs(), self.pitch.cos());
+        // How far away the corner that comes closest to the side is just inside, and the ones closest to the top and bottom.
+        let wide = round * cos.hypot(1.0 / (tan * aspect)) + high * sin;
+        let tall = (round * sin + high * cos) / tan + (round * cos - high * sin).abs();
+        wide.max(tall) * tan
+    }
+
+    /// The view and the projection for a picture that is twice `reach` high at the target.
     fn matrices(&self, reach: f32, aspect: f32) -> (Mat4f, Mat4f) {
         let tan = (FIELD_OF_VIEW.to_radians() * 0.5).tan();
-        // Half the height the picture needs at the target, also where it is narrower than high.
-        let half = reach / aspect.min(1.0) / self.zoom;
+        let half = reach / self.zoom;
         let distance = if self.parallel { 12.0 } else { half / tan };
         let view = Mat4f::look_at(self.target + self.forward() * distance, self.target, vec3(0.0, 0.0, 1.0));
         let (near, far) = ((distance - 3.5).max(0.02), distance + 3.5);
@@ -242,8 +282,10 @@ struct Stage {
     draw_list: DrawList,
     color: Texture,
     geometry: Geometry,
-    /// The scene in `geometry`.
+    glass: Geometry,
+    /// The scene in the geometries, and the direction its glass was sorted for.
     shown: Option<Arc<Solid>>,
+    sorted: Vec3f,
 }
 
 impl Stage {
@@ -253,7 +295,7 @@ impl Stage {
         let depth = Texture::new_with_format(cx, TextureFormat::DepthD32 { size: TextureSize::Auto, initial: true });
         pass.set_depth_texture(cx, &depth, DrawPassClearDepth::ClearWith(1.0));
         pass.set_keep_camera_matrix(cx, true);
-        Stage { draw_list: DrawList::new(cx), geometry: Geometry::new(cx), pass, color, shown: None }
+        Stage { draw_list: DrawList::new(cx), geometry: Geometry::new(cx), glass: Geometry::new(cx), pass, color, shown: None, sorted: vec3(0.0, 0.0, 0.0) }
     }
 }
 
@@ -308,6 +350,8 @@ pub struct FigureView {
     area: Area,
     #[live]
     surface: DrawSurface,
+    #[live]
+    glass: DrawSurface,
     #[live]
     draw_image: DrawQuad,
     #[live]
@@ -871,13 +915,19 @@ impl FigureView {
         let camera = *pane.camera.get_or_insert_with(|| Camera::new(solid));
         let stage = pane.stage.get_or_insert_with(|| Stage::new(cx));
         if !stage.shown.as_ref().is_some_and(|s| Arc::ptr_eq(s, solid)) {
-            stage.geometry.update(cx, solid.indices.clone(), solid.vertices.clone());
+            stage.geometry.update(cx, solid.opaque.indices.clone(), solid.opaque.vertices.clone());
             stage.shown = Some(solid.clone());
+            stage.sorted = vec3(0.0, 0.0, 0.0);
+        }
+        let eye = camera.forward();
+        if !solid.glass.indices.is_empty() && stage.sorted != eye {
+            stage.glass.update(cx, solid.glass.from_behind([eye.x, eye.y, eye.z]), solid.glass.vertices.clone());
+            stage.sorted = eye;
         }
         let aspect = (rect.size.x / rect.size.y) as f32;
         let [a, b, c] = solid.half;
-        // A scene without a box rarely reaches its corners.
-        let reach = (a * a + b * b + c * c).sqrt() * if solid.boxed { 1.0 } else { 0.80 };
+        // Room for the numbers beside the box; a scene without one rarely reaches its corners.
+        let reach = camera.reach(solid.half, aspect) * if solid.boxed { 1.14 } else { 0.94 };
         let (view, projection) = camera.matrices(reach, aspect);
         let (side, up) = camera.across();
         let light = camera.forward() * 0.62 + side * -0.48 + up * 0.66;
@@ -890,6 +940,9 @@ impl FigureView {
         cx.begin_pass(&stage.pass, Some(sharp));
         stage.draw_list.begin_always(cx);
         self.surface.draw(cx, &stage.geometry, light);
+        if !solid.glass.indices.is_empty() {
+            self.glass.draw(cx, &stage.glass, light);
+        }
         stage.draw_list.end(cx);
         cx.end_pass(&stage.pass);
         self.draw_solid.draw_vars.set_texture(0, &stage.color);
@@ -900,13 +953,13 @@ impl FigureView {
         let at = |p: [f32; 3]| project(&view, &projection, rect, p);
         let (dim, ink) = (self.ink_dim, self.ink);
         // The numbers stand along the edges of the box that lie in front of nothing.
-        let eye = camera.forward();
         let near = [eye.x, eye.y, eye.z].map(|x| if x >= 0.0 { 1.0f32 } else { -1.0 });
         let floor = -near[2] * c;
         // Of the two upright edges beside the reader the one on the left.
         let edges = [[-near[0] * a, near[1] * b], [near[0] * a, -near[1] * b]];
         let left = edges.into_iter().min_by(|p, q| (p[0] * side.x + p[1] * side.y).total_cmp(&(q[0] * side.x + q[1] * side.y))).unwrap_or(edges[0]);
         let center = at([0.0, 0.0, 0.0]).unwrap_or(rect.pos + rect.size * 0.5);
+        let mut taken: Vec<(Vec2d, Vec2d)> = Vec::new();
         for axis in 0..3 {
             let place = |t: f32| match axis {
                 0 => [t, near[1] * b, floor],
@@ -921,8 +974,12 @@ impl FigureView {
                 p + out * (d / out.length().max(1.0))
             };
             for (t, text) in &solid.ticks[axis] {
-                if let Some(p) = at(place(*t)) {
-                    self.marks.push(Mark { text: text.clone(), at: away(p, 15.0), anchor: [0.0, 0.0], size: 8.5, color: dim });
+                let Some(p) = at(place(*t)).map(|p| away(p, 15.0)) else { continue };
+                // Where edges meet or run away from the reader, the first number keeps its place.
+                let half = dvec2(2.9 * text.to_string().trim_matches('"').chars().count() as f64 + 2.0, 6.5);
+                if taken.iter().all(|(q, other)| (p.x - q.x).abs() > half.x + other.x || (p.y - q.y).abs() > half.y + other.y) {
+                    taken.push((p, half));
+                    self.marks.push(Mark { text: text.clone(), at: p, anchor: [0.0, 0.0], size: 8.5, color: dim });
                 }
             }
             if let (Some(label), Some(p)) = (&solid.axis_labels[axis], at(place(0.0))) {
@@ -1545,11 +1602,16 @@ mod tests {
         let rect = Rect { pos: dvec2(10.0, 20.0), size: dvec2(400.0, 300.0) };
         for parallel in [false, true] {
             let camera = Camera { yaw: -1.0, pitch: 0.5, zoom: 1.0, target: vec3(0.0, 0.0, 0.0), parallel };
-            let (view, projection) = camera.matrices(0.87, 400.0 / 300.0);
-            for k in 0..8 {
-                let p = [1, 2, 4].map(|b| if k & b == 0 { -0.5 } else { 0.5 });
-                let at = project(&view, &projection, rect, p).unwrap();
-                assert!(at.x > 10.0 && at.x < 410.0 && at.y > 12.0 && at.y < 328.0, "{at:?}");
+            for half in [[0.5, 0.5, 0.5], [0.2, 0.5, 0.1], [0.1, 0.1, 0.5]] {
+                let (view, projection) = camera.matrices(camera.reach(half, 400.0 / 300.0), 400.0 / 300.0);
+                let corners: Vec<Vec2d> = (0..8).map(|k| {
+                    let p = std::array::from_fn(|i| if k >> i & 1 == 0 { -half[i] } else { half[i] });
+                    project(&view, &projection, rect, p).unwrap()
+                }).collect();
+                assert!(corners.iter().all(|at| at.x > 9.0 && at.x < 411.0 && at.y > 19.0 && at.y < 321.0), "{corners:?}");
+                // It is not lost in it either.
+                let [low, high] = [f64::min as fn(f64, f64) -> f64, f64::max].map(|f| corners.iter().copied().reduce(|a, b| dvec2(f(a.x, b.x), f(a.y, b.y))).unwrap());
+                assert!(high.x - low.x > 240.0 || high.y - low.y > 200.0, "{corners:?}");
             }
         }
     }

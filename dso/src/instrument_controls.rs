@@ -337,6 +337,7 @@ impl Instrument {
                 self.dirty |= self.raw.test.observe(f, session);
             }
             self.record_history.observe(&acquired, session);
+            if let Some(f) = frames.iter().flatten().next() { self.usb_gadget.passthrough.observe(f); }
             let frames = next.acquired_frames();
             for ch in CHANNELS {
                 let i = ch.index();

@@ -9,6 +9,7 @@ use super::{
 };
 use crate::generator::{Change, DirectLink, LevelCal, Request, Settings, WAVES};
 use crate::input_options::{self, Bandwidth};
+use crate::usb_sync::TriggerClock;
 use std::collections::VecDeque;
 #[cfg(makepad_os)]
 use std::net::Ipv4Addr;
@@ -141,6 +142,26 @@ mod bridge {
         (!entry.is_null()).then_some(entry)
     }
 
+    type Clock = extern "C" fn() -> u64;
+
+    /// When the newest frame triggered, and the packet that made it. An image from before
+    /// them captures as ever; its frames only have no place on the packets' clock.
+    pub fn trigger_times() -> Option<(Clock, Option<Clock>)> {
+        // SAFETY: the bridge registers both names only for functions of this type.
+        let clock = |entry| unsafe { std::mem::transmute::<*mut std::ffi::c_void, Clock>(entry) };
+        Some((clock(symbol(c"__mkp_dho900_last_trigger_ns")?), symbol(c"__mkp_dho900_last_usb_trigger_ns").map(clock)))
+    }
+    pub fn trigger_clock(times: Option<(Clock, Option<Clock>)>) -> Option<TriggerClock> {
+        let (trigger, usb) = times?;
+        TriggerClock::new(trigger(), usb.map_or(0, |usb| usb()))
+    }
+    pub fn set_usb_trigger(on: bool) -> i32 {
+        let Some(entry) = symbol(c"__mkp_dho900_set_usb_trigger") else { return UNSUPPORTED };
+        // SAFETY: the bridge registers this name only for a function of this type.
+        let set = unsafe { std::mem::transmute::<*mut std::ffi::c_void, extern "C" fn(u8) -> i32>(entry) };
+        set(u8::from(on))
+    }
+
     pub struct Bridge {
         set_input: unsafe extern "C" fn(u8, u8, u32) -> i32,
         configure: unsafe extern "C" fn(u32, f64, f64, f64, f64, f64) -> i32,
@@ -239,6 +260,7 @@ struct FrameValues {
     transfer_fps: f64,
     hardware_frames: u64,
     hardware_fps: f64,
+    clock: Option<TriggerClock>,
 }
 
 pub(super) struct DirectState {
@@ -730,7 +752,8 @@ impl DirectState {
             trigger: Some(v.trigger),
             running: self.running,
             trigger_level: v.trigger.level_volts,
-            source_elapsed_ns: None,
+            source_elapsed_ns: v.clock.map(|c| c.trigger_ns),
+            trigger_clock: v.clock,
             received_at: v.now,
             transfer_fps: v.transfer_fps,
             hardware_frames: v.hardware_frames,
@@ -771,6 +794,7 @@ impl DirectState {
                 transfer_fps: 0.0,
                 hardware_frames: 0,
                 hardware_fps: 0.0,
+                clock: None,
             }));
         }
         shared.publish_channels(
@@ -843,6 +867,12 @@ impl DirectState {
     }
 }
 
+/// Lets a matching USB packet trigger the capture too. Refused with a negative errno.
+#[cfg(makepad_os)]
+pub(crate) fn set_usb_trigger(on: bool) -> i32 {
+    bridge::set_usb_trigger(on)
+}
+
 #[cfg(makepad_os)]
 fn refresh_ethernet_ip(current: &mut Option<Ipv4Addr>, next_probe: &mut Instant) {
     let now = Instant::now();
@@ -875,6 +905,7 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
     let mut raw_buf = vec![32768u16; 4 * CAP_PER_CH];
     let mut ethernet_ip: Option<Ipv4Addr> = None;
     let mut next_ip_probe = Instant::now();
+    let times = bridge::trigger_times();
     // Leaves with the thread, also when it unwinds.
     let mut session = Session::new(bridge::Bridge::find(), &crate::generator::DIRECT);
 
@@ -967,6 +998,7 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
             transfer_fps = 0.0;
         }
         state.has_live_frame = true;
+        let clock = bridge::trigger_clock(times);
 
         state.seq += 1;
         fps_frames += 1;
@@ -1043,6 +1075,7 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
                 transfer_fps,
                 hardware_frames: hw_frame as u64,
                 hardware_fps: transfer_fps,
+                clock,
             }));
         }
 
@@ -1068,6 +1101,22 @@ mod tests {
         let shared = Shared::new(String::new(), false);
         shared.mailbox.lock().unwrap().online = true;
         Arc::new(shared)
+    }
+
+    #[test]
+    fn a_frame_carries_its_trigger_on_the_clock_of_the_packets() {
+        let shared = test_shared();
+        let state = DirectState::starting(&shared, Instant::now());
+        let frame = |clock| state.make_frame(FrameValues {
+            channel: Channel::Ch1, synthetic_warmup: false, samples: vec![0.0; 4], dc_volts: 0.0, mean_volts: 0.0,
+            rms_volts: 0.0, min_volts: 0.0, max_volts: 0.0, clipped: false, trigger: state.trigger, rate_hz: 1,
+            now: Instant::now(), transfer_fps: 0.0, hardware_frames: 1, hardware_fps: 0.0, clock,
+        });
+        let packet = frame(TriggerClock::new(5_000, 4_000));
+        assert_eq!(packet.source_elapsed_ns, Some(5_000));
+        assert_eq!(packet.trigger_clock.unwrap().usb_ns, Some(4_000));
+        let old_image = frame(TriggerClock::new(0, 0));
+        assert_eq!((old_image.source_elapsed_ns, old_image.trigger_clock), (None, None));
     }
 
     #[test]

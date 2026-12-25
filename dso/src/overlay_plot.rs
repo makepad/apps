@@ -38,6 +38,14 @@ impl DsoPlot {
             entries.push(Entry { text, ink, channel: None });
             bottom = top;
         }
+        let frame = data.frames[primary].as_deref();
+        let strip = frame.and_then(|f| cx.get_global_ref::<crate::Instrument>()?.usb_strip(Some(f), crate::usb_passthrough::window_of(f, self.wave_zoom)));
+        if let Some(strip) = strip {
+            let skin = crate::usb_strip::Skin::new(self.applied_theme.unwrap_or_default());
+            let track = rectangle(plot.pos.x, bottom - crate::usb_strip::HEIGHT, plot.size.x, crate::usb_strip::HEIGHT);
+            crate::usb_strip::draw(cx, (&mut self.draw_rect, &mut self.draw_text), &skin, &strip, plot, track, pixel, &mut self.usb_targets);
+            bottom = track.pos.y;
+        }
         (entries, bottom)
     }
 

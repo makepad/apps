@@ -1,5 +1,5 @@
 //! Time-aligned D0–D15 lanes for the independent digital input.
-use crate::{capture::LogicTrace, seconds, Instrument};
+use crate::{capture::LogicTrace, seconds, usb_strip, usb_sync::Window, Instrument};
 use makepad_widgets::*;
 
 script_mod! {
@@ -49,9 +49,12 @@ pub struct LogicPlot {
     #[area] #[rust] area: Area,
     #[rust] key: Option<(u64, u64, u64, u64, u64, usize, usize)>,
     #[rust] columns: Vec<DigitalColumn>,
+    #[rust] usb_targets: Vec<(Rect, u32)>,
 }
 
 impl LogicPlot {
+    /// The USB packet drawn at a point.
+    pub(crate) fn usb_packet_at(&self, at: Vec2d) -> Option<u32> { crate::usb_strip::hit(&self.usb_targets, at) }
     fn fill(&mut self, cx: &mut Cx2d, x:f64, y:f64, w:f64, h:f64, ink:Vec4f) {
         self.draw_rect.color = ink;
         self.draw_rect.draw_abs(cx, Rect { pos: dvec2(x,y), size: dvec2(w,h) });
@@ -96,25 +99,27 @@ impl Widget for LogicPlot {
     fn handle_event(&mut self,_cx:&mut Cx,_e:&Event,_s:&mut Scope) {}
     fn draw_walk(&mut self,cx:&mut Cx2d,_s:&mut Scope,walk:Walk)->DrawStep {
         let rect = cx.walk_turtle_with_area(&mut self.area,walk);
+        self.usb_targets.clear();
         if rect.size.x < 100. || rect.size.y < 28. { return DrawStep::done(); }
         let Some(state) = cx.get_global_ref::<Instrument>() else { return DrawStep::done() };
         let palette=state.theme.palette(); self.draw_text.color=palette.text;
         let Some(digital) = state.capture.as_ref().map(|c| c.logic()) else { return DrawStep::done() };
-        let (trace_weight, bench) = (state.trace_weight, state.desk.on);
+        let (trace_weight, bench, theme) = (state.trace_weight, state.desk.on, state.theme);
         let horizontal = state.snapshot.as_ref().and_then(|s| s.setup.horizontal);
+        let held = state.usb_held_logic().cloned();
         let pixel = 1.0 / cx.current_dpi_factor().max(1.);
         let (left,top) = (rect.pos.x,rect.pos.y);
         self.fill(cx,left,top,rect.size.x,rect.size.y,palette.surface);
         self.fill(cx,left,top,rect.size.x,1.0,palette.axis);
         self.draw_text.draw_abs(cx,dvec2(left+9.,top+5.), "LA");
-        let Some(trace) = digital.trace.as_ref().filter(|_| digital.probe != Some(false) && digital.enabled == Some(true)) else {
+        let Some(trace) = held.as_ref().or(digital.trace.as_ref()).filter(|_| digital.probe != Some(false) && digital.enabled == Some(true)) else {
             self.key=None;self.columns.clear();
             self.draw_text.draw_abs(cx,dvec2(left+44.,top+5.), &digital.status);
             return DrawStep::done();
         };
         let (from,span) = horizontal.filter(|(v,_)| *v > 0.).map(|(v,t)| (t-5.*v,10.*v))
             .unwrap_or((trace.x_origin,trace.words.len() as f64*trace.x_increment));
-        let summary=format!("D0–D15   {}/div", seconds(span/10.,2));
+        let summary=format!("D0–D15   {}/div{}", seconds(span/10.,2), if held.is_some() { "   held" } else { "" });
         self.draw_text.draw_abs(cx,dvec2(left+44.,top+5.),&summary);
         // Beside the bench's other panes the lanes share their time axis, and the names lie over them.
         let (inset, room) = if bench { (0., 0.) } else { (44., 50.) };
@@ -122,18 +127,21 @@ impl Widget for LogicPlot {
         let n = (w/pixel).ceil() as usize;
         let key=(trace.hardware_frames,trace.x_increment.to_bits(),trace.x_origin.to_bits(),from.to_bits(),span.to_bits(),trace.words.len(),n);
         if self.key!=Some(key) { self.columns=project(trace,from,span,n);self.key=Some(key); }
+        // USB packets on the time axis of the lanes, between the header and the first of them.
+        let strip = cx.get_global_ref::<Instrument>().and_then(|s| s.usb_logic_strip(trace.hardware_frames, Window { from, span }));
+        let lanes = 23. + strip.as_ref().map_or(0., |_| usb_strip::HEIGHT);
         let lines = digital.lines;
         if lines==0 {
             self.draw_text.draw_abs(cx,dvec2(left+9.,top+25.), "Select digital lines in the LA tab");
             return DrawStep::done();
         }
-        let x=left+inset; let h=(rect.size.y-25.)/f64::from(lines.count_ones());
+        let x=left+inset; let h=(rect.size.y-lanes-2.)/f64::from(lines.count_ones());
         for division in 0..=10 { self.fill(cx,x+w*division as f64/10.,top+23.,pixel,rect.size.y-23.,palette.grid); }
         let mut row=0;
         for line in 0..16 {
             let bit=1<<line;
             if lines&bit==0 {continue;}
-            let y=top+23.+h*f64::from(row);row+=1;
+            let y=top+lanes+h*f64::from(row);row+=1;
             let color=if line<8 {vec4f(0.38,0.91,0.78,1.)} else {vec4f(0.47,0.73,0.99,1.)};
             self.draw_text.font_scale=(h/13.).clamp(0.58,1.) as f32;
             self.draw_text.draw_abs(cx,dvec2(left+7.,y+(h-12.).max(0.)*0.5),&format!("D{line}"));
@@ -141,6 +149,12 @@ impl Widget for LogicPlot {
             rail(&mut self.draw_rect, cx, &self.columns, bit, Rect { pos: dvec2(x, y), size: dvec2(w, h) }, w / n as f64, weight, color);
         }
         self.draw_text.font_scale=1.0;
+        if let Some(strip) = strip {
+            let plot = Rect { pos: dvec2(x, top + 23.), size: dvec2(w, rect.size.y - 23.) };
+            let track = Rect { pos: plot.pos, size: dvec2(w, usb_strip::HEIGHT) };
+            let skin = usb_strip::Skin::new(theme);
+            usb_strip::draw(cx, (&mut self.draw_rect, &mut self.draw_text), &skin, &strip, plot, track, pixel, &mut self.usb_targets);
+        }
         DrawStep::done()
     }
 }

@@ -16,6 +16,10 @@ let Plate = SolidView{align: Align{x: 0.5 y: 0.5} show_bg: true
     }}
 }
 let ModePill = Pill{padding: Inset{left: 6 right: 6}}
+let StepPill = Pill{width: 34 padding: 0}
+// Chips of one height that wrap in a narrow pane; the names among them stand in the middle.
+let Chips = View{width: Fill height: Fit flow: Right{wrap: true} spacing: 4 wrap_spacing: 4 align: Align{y: 0.5}}
+let Name = Plain{width: 50 height: Fit margin: Inset{top: 4}}
 // The app arranges the bars, the drawer and the soft keys for the pane's size.
 mod.widgets.UsbGadgetWorkspace = SolidView{
     width: Fill height: Fill{weight: 3} flow: Down show_bg: true cursor: MouseCursor.Default grab_key_focus: false new_batch: true
@@ -24,7 +28,7 @@ mod.widgets.UsbGadgetWorkspace = SolidView{
     usb_bar := View{width: Fill height: Fit flow: Right
         usb_link_bar := Bar{width: Fit height: 44
             Ink{padding: 0 margin: Inset{left: 2 right: 2} draw_text.color: #xc4a5ff draw_text.text_style: theme.font_bold{font_size: 12} text: "USB"}
-            Plate{width: 138 height: 28 usb_status := Plain{text: "Detached"}}
+            Plate{width: Fit{min: 138} height: 28 padding: Inset{left: 10 right: 10} usb_status := Plain{text: "Detached"}}
             usb_connect := Pill{width: 86 padding: 0 text: "Connect"}
             usb_debug := Pill{text: "Bus Debug"}
         }
@@ -37,11 +41,44 @@ mod.widgets.UsbGadgetWorkspace = SolidView{
             usb_serial := ModePill{text: "Serial"}
             usb_media := ModePill{text: "Media"}
             usb_composite := ModePill{text: "Composite"}
+            usb_passthrough := ModePill{text: "Passthrough"}
         }
     }
     usb_body := View{width: Fill height: Fill flow: Right
         usb_controls := View{width: Fill height: Fill flow: Down
             usb_deck := View{width: Fill height: Fill UsbDeck{}}
+            usb_forward := View{visible: false width: Fill height: Fill flow: Right spacing: 8 padding: Inset{left: 8 right: 8 top: 2 bottom: 8}
+                usb_front := View{width: 330 height: Fill flow: Down spacing: 6
+                    Row{height: 34 SectionTitle{text: "Front USB"} View{width: Fill height: 1} usb_auto := Pill{text: "Auto-forward next"}}
+                    usb_front_rows := View{width: Fill height: Fill usb_front_list := UsbFrontList{}}
+                    usb_front_note := Ink{visible: false width: Fill padding: 0 draw_text.wrap: Words draw_text.color: #xffcb8b draw_text.text_style.font_size: 11}
+                    usb_front_counts := Mono{width: Fill}
+                }
+                usb_packets := View{width: Fill height: Fill flow: Down spacing: 6
+                    Chips{
+                        usb_trig_name := Name{text: "Trigger"}
+                        usb_trig_off := ModePill{text: "Off"} usb_trig_setup := ModePill{text: "Any SETUP"} usb_trig_out := ModePill{text: "Any OUT"}
+                        usb_trig_in := ModePill{text: "Any IN"} usb_trig_stall := ModePill{text: "STALL"} usb_trig_custom := ModePill{text: "Custom EP / Byte" a11y_name: "Custom EP / Byte"}
+                        usb_trig_live := Name{visible: false width: Fit draw_text.color: #xffd27a text: "USB TRIG"}
+                    }
+                    usb_custom_row := Chips{visible: false
+                        Name{text: "Match"}
+                        usb_custom_ep := ModePill{text: "EP any"}
+                        usb_custom_before := StepPill{text: "−" a11y_name: "Earlier byte"} usb_custom_offset := Name{width: 46 text: "Byte 0"} usb_custom_after := StepPill{text: "+" a11y_name: "Later byte"}
+                        usb_custom_less := StepPill{text: "−" a11y_name: "Lower value"} usb_custom_byte := Name{width: 38 text: "= any"} usb_custom_more := StepPill{text: "+" a11y_name: "Higher value"}
+                        usb_custom_any := ModePill{text: "Any value"} usb_custom_copy := ModePill{text: "From packet"}
+                    }
+                    Chips{
+                        usb_show_name := Name{text: "Show"}
+                        usb_show_all := ModePill{text: "All"} usb_show_setup := ModePill{text: "SETUP"} usb_show_in := ModePill{text: "IN"}
+                        usb_show_out := ModePill{text: "OUT"} usb_show_stall := ModePill{text: "STALL"} usb_show_ep := ModePill{text: "EP any"}
+                        usb_show_gap := View{width: 12 height: 1}
+                        usb_sync := ModePill{text: "Sync on Scope" a11y_name: "Sync on Scope"} usb_hold := ModePill{text: "Pause"} usb_packets_clear := ModePill{text: "Clear"}
+                    }
+                    usb_packet_log := UsbPacketLog{}
+                    usb_packet_detail := View{width: Fill height: 148 UsbPacketDetail{}}
+                }
+            }
             usb_console := View{visible: false width: Fill height: Fill flow: Down
                 usb_console_bar := View{width: Fill height: Fit flow: Right
                     Bar{height: 40

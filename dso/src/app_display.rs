@@ -35,6 +35,7 @@ impl App {
         capture.watch_generator((!instrument.focus && instrument.generator_open) || instrument.desk.needs_generator() || stream::generator_requested());
         capture.watch_trigger_path((!instrument.focus && instrument.trigger_menu) || instrument.desk.needs_trigger_path() || stream::trigger_path_requested());
         let logic = capture.logic();
+        if let Some(trace) = &logic.trace { instrument.usb_gadget.passthrough.observe_logic(trace); }
         // A passive state read discovers front-panel/external changes. Full blocks are
         // read for the digital UI, an active digital log, or a subscribed stream viewer.
         let overlaid = CHANNELS.iter().any(|&ch| instrument.shown_overlay(ch, PaneOverlay::Logic));
@@ -802,6 +803,7 @@ impl App {
         }
         if usb_page && (dirty || self.last_labels.is_none_or(|t| t.elapsed() >= Duration::from_millis(150))) { self.show_usb_settings(cx); }
         self.show_usb(cx, panes);
+        self.show_usb_strips(cx);
         let selection = trigger.map(|t| (t.sweep, t.source, t.slope));
         if menu && (dirty || selection != self.trigger_selection) {
             self.trigger_selection = selection;
@@ -924,6 +926,7 @@ impl App {
         if menu && shown(cx, ids!(trigger_panel)) {
             let family = cx.get_global_ref::<Instrument>().and_then(|s| s.snapshot.as_ref()).map_or_else(Default::default, |s| s.setup.trigger_family);
             self.show_trigger_family(cx, family);
+            self.show_usb_trigger(cx);
             sync_label(cx, panel, ids!(trig_state), |_| if free_running { "FREE RUN" } else { trig_status.map(trigger_status_text).unwrap_or("NO READBACK") });
             sync_label(cx, panel, ids!(trig_source_label), |_| {
                 let role = match family.family {

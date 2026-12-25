@@ -25,6 +25,11 @@ mod discovery;
 #[cfg(any(makepad_os, test))]
 #[path = "dho900_direct.rs"]
 mod dho900_direct;
+#[cfg(makepad_os)]
+pub(crate) use dho900_direct::set_usb_trigger;
+/// Only the scope's own acquisition can trigger on its USB port.
+#[cfg(not(makepad_os))]
+pub(crate) fn set_usb_trigger(_on: bool) -> i32 { 0 }
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -777,6 +782,8 @@ pub struct Frame {
     pub trigger_level: f64,
     /// Monotonic acquisition observation on the publishing scope, when transported.
     pub source_elapsed_ns: Option<u64>,
+    /// The trigger on the clock of USB packets. Only this machine's own acquisition has it.
+    pub trigger_clock: Option<crate::usb_sync::TriggerClock>,
     pub received_at: Instant,
     pub transfer_fps: f64,
     /// The OOS HW source's decoded-frame counter. A new SCPI reply can read
@@ -1663,7 +1670,7 @@ fn read_acquisition(
             clipped: trace.clipped, x_increment: cal.time_step, x_origin: cal.first_time, adc_sample_rate_hz,
             volts_per_div, offset_volts, seconds_per_div, delay_seconds, coupling, trigger_status,
             trigger: Some(trigger), running: trigger_status != TriggerStatus::Stopped, trigger_level,
-            source_elapsed_ns: None, received_at, transfer_fps: 0.0, hardware_frames, hardware_fps: 0.0,
+            source_elapsed_ns: None, trigger_clock: None, received_at, transfer_fps: 0.0, hardware_frames, hardware_fps: 0.0,
         });
     }
     for ch in Channel::ALL.into_iter().filter(|ch| raw_mask & (1<<ch.index()) != 0) {

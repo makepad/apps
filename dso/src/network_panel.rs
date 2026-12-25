@@ -695,7 +695,7 @@ impl App {
         let has_info = info.is_some();
         let ssh_admin = SSH_ADMIN && (has_info || p.local);
         let pairing_shown = p.pairing_shown;
-        let foot = if !p.notice.is_empty() { p.notice.clone() } else { "● Pairing requires a tap on the scope touchscreen".into() };
+        let foot = if !p.notice.is_empty() { p.notice.clone() } else { "• Pairing requires a tap on the scope touchscreen".into() };
         let add_ready = !p.draft.entry.is_empty();
         let ui = &mut self.panel.ui(cx);
         for (id, text) in labels {

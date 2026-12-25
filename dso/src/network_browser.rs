@@ -38,11 +38,11 @@ fn clock(until: Instant) -> String {
 fn describe(phase: &LinkPhase) -> (String, String, bool) {
     match phase {
         LinkPhase::Off => ("OFF".into(), "Share live view and control from outside this network, encrypted end to end.".into(), false),
-        LinkPhase::Finding => ("● MAKING".into(), "Making a link…".into(), true),
-        LinkPhase::Waiting { until } => (format!("● WAITING · {}", clock(*until)),
+        LinkPhase::Finding => ("• MAKING".into(), "Making a link…".into(), true),
+        LinkPhase::Waiting { until } => (format!("• WAITING · {}", clock(*until)),
             "Opens in the first browser that connects, encrypted end to end.".into(), true),
-        LinkPhase::Connected { browser } => ("● CONNECTED".into(), format!("Connected: {browser}"), true),
-        LinkPhase::Away { browser, until } => (format!("● AWAY · {}", clock(*until)), format!("{browser} left and can come back until then."), true),
+        LinkPhase::Connected { browser } => ("• CONNECTED".into(), format!("Connected: {browser}"), true),
+        LinkPhase::Away { browser, until } => (format!("• AWAY · {}", clock(*until)), format!("{browser} left and can come back until then."), true),
         LinkPhase::Expired => ("EXPIRED".into(), "The link ran out. Make a new one to connect.".into(), false),
         LinkPhase::Failed(why) => ("FAILED".into(), (*why).into(), false),
     }

@@ -475,7 +475,7 @@ const FONT_FACES: &[&[LiveId]] = &[ids!(timing_open), ids!(tab_ch1), ids!(time_d
 const FONT_SIZES: &[f32] = &[10., 11., 12., 13., 14., 15., 16., 18., 22.];
 const GLYPH_CHUNKS: &[&str] = &[
     "ABCDEFGHIJKLM", "NOPQRSTUVWXYZ", "abcdefghijklm", "nopqrstuvwxyz",
-    "0123456789 !\"", "#$%&'()*+,-.", "/:;<=>?@[\\]^", "_`{|}~−↑↓←→–", "›‹·µΩ×—…±°σ²",
+    "0123456789 !\"", "#$%&'()*+,-.", "/:;<=>?@[\\]^", "_`{|}~−↑↓←→–", "›‹·•µΩ×—…±°σ²",
 ];
 
 #[test]
@@ -493,7 +493,7 @@ fn glyph_chunks_cover_printable_ascii_and_symbols_once() {
     for text in GLYPH_CHUNKS { assert!((12..=16).contains(&text.chars().count())); }
     let mut chars: Vec<_> = GLYPH_CHUNKS.concat().chars().collect();
     chars.sort_unstable();
-    let mut expected: Vec<_> = (' '..='~').chain("−↑↓←→–›‹·µΩ×—…±°σ²".chars()).collect();
+    let mut expected: Vec<_> = (' '..='~').chain("−↑↓←→–›‹·•µΩ×—…±°σ²".chars()).collect();
     expected.sort_unstable();
     assert_eq!(chars, expected);
 }

@@ -10,6 +10,8 @@ use super::{
 use crate::generator::{Change, DirectLink, LevelCal, Request, Settings, WAVES};
 use crate::input_options::{self, Bandwidth};
 use crate::usb_sync::TriggerClock;
+#[cfg(makepad_os)]
+use makepad_widgets::SignalToUI;
 use std::collections::VecDeque;
 #[cfg(makepad_os)]
 use std::net::Ipv4Addr;
@@ -579,17 +581,17 @@ impl DirectState {
 
     /// Carries out what the UI and scripts asked of the generator. While the FPGA attaches
     /// everything waits; the first thing it hears is off, as a killed app may have left it on.
-    fn drive_generator<H: FrontEnd>(&mut self, session: &mut Session<H>) {
+    fn drive_generator<H: FrontEnd>(&mut self, session: &mut Session<H>) -> bool {
         let Some(hw) = &mut session.hw else {
             if !self.changes.is_empty() {
                 self.changes.clear();
                 self.refuse(refusal(UNSUPPORTED));
             }
-            return;
+            return false;
         };
         if self.generator.is_none() {
             if hw.safe_off() != 0 {
-                return;
+                return true;
             }
             self.generator = Some(Settings::default());
             self.setup_dirty = true;
@@ -604,12 +606,12 @@ impl DirectState {
                 Request::Output(on) => self.output(hw, on),
             };
             if waits(&result) {
-                return;
+                return true;
             }
             session.link.finish(ticket, self.outcome(result));
         }
         while let Some(&(change, expected)) = self.changes.front() {
-            let Some(current) = self.generator else { return };
+            let Some(current) = self.generator else { return false };
             if current.on != expected {
                 self.changes.pop_front();
                 self.refuse("Generator output changed or could not be confirmed".into());
@@ -636,11 +638,12 @@ impl DirectState {
                 (used, self.configure(hw, next))
             };
             if waits(&result) {
-                return;
+                return true;
             }
             self.changes.drain(..used);
             let _ = self.outcome(result);
         }
+        false
     }
 
     fn configure(&mut self, hw: &mut impl FrontEnd, next: Settings) -> Answer {
@@ -873,6 +876,35 @@ pub(crate) fn set_usb_trigger(on: bool) -> i32 {
     bridge::set_usb_trigger(on)
 }
 
+/// Between two tries of a setting the bridge does not take yet.
+#[cfg(any(makepad_os, test))]
+const RETRY: Duration = Duration::from_millis(25);
+/// Between two looks at the scripts' generator requests, which wake nobody.
+#[cfg(any(makepad_os, test))]
+const REQUEST_LOOK: Duration = Duration::from_millis(100);
+
+/// How long a scope that captures nothing sleeps. A control or the end of the app unparks it.
+#[cfg(any(makepad_os, test))]
+fn rest(retry: bool, takes_requests: bool, next_probe: Instant, now: Instant) -> Duration {
+    let most = if retry { RETRY } else if takes_requests { REQUEST_LOOK } else { Duration::MAX };
+    most.min(next_probe.saturating_duration_since(now))
+}
+
+/// What a UI nobody sees must hear of: whether the scope runs, its inputs and its state.
+#[cfg(any(makepad_os, test))]
+type Told = (Option<TriggerSettings>, Option<[bool; 4]>, String);
+
+/// Wakes the UI when one of them changed. It looks at a waveform when it draws.
+#[cfg(any(makepad_os, test))]
+fn tell_ui(shared: &Shared, told: &mut Option<Told>, wake: impl FnOnce()) {
+    let latest = shared.mailbox.lock().unwrap().latest.clone();
+    let now = Some((latest.trigger, latest.channel_enabled, latest.status.clone()));
+    if *told != now {
+        *told = now;
+        wake();
+    }
+}
+
 #[cfg(makepad_os)]
 fn refresh_ethernet_ip(current: &mut Option<Ipv4Addr>, next_probe: &mut Instant) {
     let now = Instant::now();
@@ -909,7 +941,10 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
     // Leaves with the thread, also when it unwinds.
     let mut session = Session::new(bridge::Bridge::find(), &crate::generator::DIRECT);
 
+    let mut told = None;
+
     while !shared.stopping.load(Ordering::Acquire) {
+        tell_ui(&shared, &mut told, SignalToUI::set_ui_signal);
         refresh_ethernet_ip(&mut ethernet_ip, &mut next_ip_probe);
         // Drain queued UI / front-panel controls.
         {
@@ -918,13 +953,14 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
                 state.apply_control(ctrl);
             }
         }
-        state.drive_generator(&mut session);
+        let retry = state.drive_generator(&mut session);
 
         let ch_mask = state.ch_mask();
         if ch_mask == 0 {
             state.publish_all_off_if_needed(&shared);
             state.announce_setup(&shared);
-            std::thread::park_timeout(Duration::from_millis(20));
+            tell_ui(&shared, &mut told, SignalToUI::set_ui_signal);
+            std::thread::park_timeout(rest(retry, session.hw.is_some(), next_ip_probe, Instant::now()));
             continue;
         }
 
@@ -969,7 +1005,8 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
         if !state.running && !state.force_pending {
             state.publish_stopped_if_needed(&shared);
             state.announce_setup(&shared);
-            std::thread::park_timeout(Duration::from_millis(25));
+            tell_ui(&shared, &mut told, SignalToUI::set_ui_signal);
+            std::thread::park_timeout(rest(retry, session.hw.is_some(), next_ip_probe, Instant::now()));
             continue;
         }
         let force_now = state.force_pending;
@@ -1101,6 +1138,27 @@ mod tests {
         let shared = Shared::new(String::new(), false);
         shared.mailbox.lock().unwrap().online = true;
         Arc::new(shared)
+    }
+
+    #[test]
+    fn a_scope_at_rest_sleeps_and_tells_the_ui_only_what_changed() {
+        let now = Instant::now();
+        let probe = now + Duration::from_secs(1);
+        assert_eq!(rest(false, false, probe, now), Duration::from_secs(1));
+        assert_eq!(rest(false, true, probe, now), REQUEST_LOOK);
+        assert_eq!(rest(true, true, probe, now), RETRY);
+        assert_eq!(rest(true, true, now, probe), Duration::ZERO);
+
+        let shared = test_shared();
+        let mut state = DirectState::starting(&shared, now);
+        let (mut told, mut woken) = (None, 0);
+        let mut tell = |shared: &Shared| { tell_ui(shared, &mut told, || woken += 1); woken };
+        assert_eq!((tell(&shared), tell(&shared)), (1, 1));
+        state.publish_baseline(&shared, "Initializing FPGA...", now);
+        assert_eq!(tell(&shared), 1, "one more waveform wakes nobody");
+        state.trigger.status = TriggerStatus::Stopped;
+        shared.publish(SOURCE.into(), None, Some(state.enabled), Some(state.trigger), None);
+        assert_eq!((tell(&shared), tell(&shared)), (2, 2));
     }
 
     #[test]

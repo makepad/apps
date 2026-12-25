@@ -1,8 +1,28 @@
 use super::*;
 use crate::pane_overlays::PaneOverlay;
 
-/// How soon the app ticks by itself when no frame is asked for.
+/// How soon the app ticks by itself after an event, or while something moves, when no frame is
+/// asked for.
 const UNSEEN_TICK: Duration = Duration::from_millis(100);
+/// Between two looks while another app has the display and the scope works.
+const HELD_TICK: Duration = Duration::from_micros(16_667);
+
+impl Instrument {
+    /// Whether nothing changes before the next event: the scope captures nothing, no panel with
+    /// work of its own is open, no output is driven and no viewer is connected.
+    /// A finished task signals the UI, which is an event.
+    fn at_rest(&self) -> bool {
+        let captures = self.capture.as_ref().is_some_and(|capture| {
+            let latest = capture.latest();
+            latest.channel_enabled != Some([false; 4]) && latest.trigger.is_none_or(|t| t.status != TriggerStatus::Stopped)
+        });
+        let panels = !self.focus || self.audio.open || self.fixture.open || self.replay.open || self.fra.open || self.network.open
+            || self.usb_gadget.open || self.ascii_card.open || self.desk.on || self.raw.source.is_some() || self.bus.live || self.bus_log_watch;
+        let work = self.dirty || self.raw.download.is_some() || self.raw.event_io.applying() || self.pending_layout.is_some();
+        let shared = self.viewer || screen_link::connected() || stream::generator_requested() || stream::trigger_path_requested();
+        !(captures || panels || work || shared || self.fixture.armed() || self.replay.holds_output())
+    }
+}
 
 impl App {
     pub(super) fn handle_logic_actions(&mut self, cx: &mut Cx, actions: &Actions) {
@@ -177,13 +197,20 @@ impl App {
             }
         });
         self.next = cx.new_next_frame_app();
-        if cfg!(makepad_os) { self.unseen_timer = cx.start_interval(UNSEEN_TICK.as_secs_f64()); }
     }
 
     /// The scope's screen can be off while its HDMI output shows the desktop: no frame is asked
     /// for then. The front-panel keys, the viewers' controls and the screen they share go on.
+    /// An app at rest is not ticked again before the next event.
     pub(super) fn unseen_tick(&mut self, cx: &mut Cx) {
         if self.frame_ticked.is_none_or(|at| at.elapsed() >= UNSEEN_TICK) { self.tick(cx, false); }
+        self.unseen_timer = Timer::empty();
+        if self.pending_picture.is_some() || !inst(cx).at_rest() { self.arm_unseen_tick(cx); }
+    }
+
+    /// Whatever an event left to do is done within `UNSEEN_TICK`.
+    fn arm_unseen_tick(&mut self, cx: &mut Cx) {
+        if self.unseen_timer.is_empty() { self.unseen_timer = cx.start_timeout(UNSEEN_TICK.as_secs_f64()); }
     }
 
     pub(super) fn bind_panels(&mut self, cx: &mut Cx) {
@@ -441,7 +468,9 @@ impl App {
         if !same_size { edit(cx); }
     }
 
+    /// Runs at every event.
     pub(super) fn sync_display_lease(&mut self, cx: &mut Cx) {
+        if cfg!(makepad_os) { self.arm_unseen_tick(cx); }
         // Boot health requires one physical presentation even if the owner
         // reconnected while the DSO was restarting.
         let requested = display_lease::requested();
@@ -466,7 +495,7 @@ impl App {
         state.display_fps = 0.;
         state.dirty = true;
         if held {
-            self.display_service_timer = cx.start_interval(1. / 60.);
+            self.display_service_timer = cx.start_timeout(HELD_TICK.as_secs_f64());
         } else {
             cx.stop_timer(std::mem::take(&mut self.display_service_timer));
             self.next = cx.new_next_frame_app();
@@ -504,6 +533,8 @@ impl App {
         let usb = &mut inst(cx).usb_gadget;
         usb.set_reachable(false);
         usb.service();
+        let rests = !display_lease::awaiting_ack() && inst(cx).at_rest();
+        self.display_service_timer = cx.start_timeout(if rests { UNSEEN_TICK } else { HELD_TICK }.as_secs_f64());
     }
 
     /// The channel the settings pages show. The Views page follows the pane last touched.
@@ -1219,6 +1250,29 @@ fn sync_labels_skip_hidden_and_unchanged_readouts() {
     assert!(sync_label(&mut cx, &panel, digits, |_| "5 V"));
     assert!(!sync_label(&mut cx, &panel, digits, |_| "5 V"));
     assert_eq!(panel.label(&cx, digits).text(), "5 V");
+}
+
+#[test]
+fn an_unseen_app_ticks_after_an_event_and_then_sleeps() {
+    let (mut cx, mut app) = panels::panel_app();
+    app.arm_unseen_tick(&mut cx);
+    let armed = app.unseen_timer.0;
+    assert_ne!(armed, 0);
+    app.arm_unseen_tick(&mut cx);
+    assert_eq!(app.unseen_timer.0, armed, "events share one tick");
+    // A frame ticked just now: the timer has nothing to do.
+    app.frame_ticked = Some(Instant::now());
+    inst(&mut cx).dirty = false;
+    app.unseen_tick(&mut cx);
+    assert!(app.unseen_timer.is_empty(), "nothing moves");
+    inst(&mut cx).dirty = true;
+    app.unseen_tick(&mut cx);
+    assert!(!app.unseen_timer.is_empty(), "an edit waits for its tick");
+    let state = inst(&mut cx);
+    state.dirty = false;
+    assert!(state.at_rest());
+    state.replay.open = true;
+    assert!(!state.at_rest());
 }
 
 #[test]

@@ -32,8 +32,8 @@ impl App {
             if menu_open && force { show_input_switch(cx, &self.panel, id!(enable_logic), None); }
             return;
         };
-        capture.watch_generator((!instrument.focus && instrument.generator_open) || instrument.desk.needs_generator() || stream::generator_requested());
-        capture.watch_trigger_path((!instrument.focus && instrument.trigger_menu) || instrument.desk.needs_trigger_path() || stream::trigger_path_requested());
+        capture.watch_generator((!instrument.focus && instrument.generator_open) || stream::generator_requested());
+        capture.watch_trigger_path((!instrument.focus && instrument.trigger_menu) || stream::trigger_path_requested());
         let logic = capture.logic();
         // A passive state read discovers front-panel/external changes. Full blocks are
         // read for the digital UI, an active digital log, or a subscribed stream viewer.
@@ -244,9 +244,10 @@ impl App {
 
     pub(super) fn pane_accepts_input(&self, cx: &mut Cx, pos: Vec2d) -> bool {
         if inst(cx).raw.source.is_some() { return false; }
+        if inst(cx).desk.on && !self.bench_accepts(cx, pos) { return false; }
         if let Some(stage) = self.scope_shown {
             if !stage.contains(pos) { return false; }
-        } else if self.has_settings_modal && (!inst(cx).focus || self.settings_motion.amount > 0.0) {
+        } else if self.has_settings_modal && !inst(cx).desk.on && (!inst(cx).focus || self.settings_motion.amount > 0.0) {
             return false;
         }
         if inst(cx).usb_gadget.open && self.panel.widget(cx, ids!(usb_gadget_workspace)).area().rect(cx).contains(pos) {
@@ -269,7 +270,10 @@ impl App {
         let was_caching = motion.caches_controls();
         let moved = motion.advance(open, Instant::now());
         if !open && !moved { return; }
-        let size = self.ui.window(cx, ids!(main_window)).get_inner_size(cx);
+        // The bench lays the sheet beside the signals.
+        let bench = inst(cx).desk.on;
+        let size = if bench { self.place_sheet(cx) } else { self.ui.window(cx, ids!(main_window)).get_inner_size(cx) };
+        let motion = &mut self.settings_motion;
         let resized = size != motion.window_size;
         let transparency = inst(cx).appearance.transparency;
         if !moved && !resized && motion.transparency == Some(transparency) { return; }
@@ -295,11 +299,11 @@ impl App {
         }
         if !open && motion.amount == 0.0 {
             modal.set_visible(cx, false);
-            if !self.custom_layout { self.panel.widget(cx, ids!(scope_scene)).set_visible(cx, true); }
+            if !self.custom_layout && !bench { self.panel.widget(cx, ids!(scope_scene)).set_visible(cx, true); }
             return;
         }
         motion.transparency = Some(transparency);
-        if !self.custom_layout {
+        if !self.custom_layout && !bench {
             self.panel.widget(cx, ids!(scope_scene)).set_visible(cx, motion.amount < 1.0 || transparency != 0 || self.scope_stage.is_some());
         }
         let w = size.x - 28.0;
@@ -396,7 +400,7 @@ impl App {
             let page = self.panel.view(cx, ids!(settings_views)).area().rect(cx);
             r.clip((page.pos, page.pos + page.size))
         })).flatten();
-        let stage = if bench { self.bench_stage(cx).or(self.scope_stage) } else { stage };
+        let stage = if bench { self.bench_stage(cx) } else { stage };
         if (stage, shown) == (self.scope_stage, self.scope_shown) { return; }
         let same_size = self.scope_stage.map(|r| r.size) == stage.map(|r| r.size);
         self.scope_stage = stage;

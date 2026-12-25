@@ -281,11 +281,6 @@ impl BenchRun {
 
     pub(crate) fn cancel(&self) { self.cancel.cancel(); }
 
-    /// The checks of a run that is over.
-    pub(crate) fn checks(&self) -> Vec<bench::CheckResult> {
-        self.report.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(Vec::new, |r| r.checks.clone())
-    }
-
     /// The run in one line.
     pub(crate) fn summary(&self) -> String {
         let (passed, failed) = self.cancel.progress();

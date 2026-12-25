@@ -26,22 +26,23 @@ const ROLES: [(LiveId, [u32; 10]); 21] = [
     (id!(track), [0x41505eff, 0x41505eff, 0x41505eff, 0x41505eff, 0x41505eff, 0x41505eff, 0x41505eff, 0x41505eff, 0x41505eff, 0xb9ae97ff]),
     (id!(veil), [0xffffff0d, 0xffffff0d, 0xffffff0d, 0xffffff0d, 0xffffff0d, 0xffffff0d, 0xffffff0d, 0xffffff0d, 0xffffff0d, 0x00000010]),
 ];
-const DARK_LEADS: [u32; 8] = [0xe4eb7dff, 0x65dcffff, 0xff83bdff, 0x83bbffff, 0xffb27aff, 0x98ddccff, 0xc4a5ffff, 0x9be38aff];
-const PAPER_LEADS: [u32; 8] = [0x7a4a00ff, 0x006087ff, 0x962958ff, 0x345196ff, 0xa3430fff, 0x12695eff, 0x62409cff, 0x2f6b1fff];
+const DARK_LEADS: [u32; 6] = [0x65dcffff, 0xff83bdff, 0x83bbffff, 0xffb27aff, 0x98ddccff, 0xc4a5ffff];
+const PAPER_LEADS: [u32; 6] = [0x006087ff, 0x962958ff, 0x345196ff, 0xa3430fff, 0x12695eff, 0x62409cff];
 
 /// What a text, a tick or a key's lit face stands for.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Ink { Plain, Muted, Dim, Accent, Good, Warn, Bad, Well, Rule, Rim, Tile, Lead(usize) }
+pub(crate) enum Ink { Plain, Muted, Dim, Accent, Good, Warn, Bad, Well, Rule, Rim, Tile, Chip, Panel, OnAccent, Lead(usize) }
 
 /// The signals after CH1 to CH4 in `Ink::Lead`.
 pub(crate) const MATH: usize = 4;
 pub(crate) const LOGIC: usize = 5;
 pub(crate) const USB: usize = 6;
-pub(crate) const AFG: usize = 7;
 
-fn role(theme: Theme, name: LiveId) -> Vec4f {
+fn role(theme: Theme, name: LiveId) -> Vec4f { Vec4f::from_u32(role_u32(theme, name)) }
+
+fn role_u32(theme: Theme, name: LiveId) -> u32 {
     let (_, colors) = ROLES.iter().find(|role| role.0 == name).expect("a colour of the bench");
-    Vec4f::from_u32(colors[theme as usize])
+    colors[theme as usize]
 }
 
 impl Ink {
@@ -49,24 +50,27 @@ impl Ink {
         role(theme, match self {
             Self::Plain => id!(ink), Self::Muted => id!(muted), Self::Dim => id!(dim), Self::Accent => id!(accent), Self::Good => id!(green),
             Self::Warn => id!(amber), Self::Bad => id!(red), Self::Well => id!(well), Self::Rule => id!(bezel),
-            Self::Rim => id!(rim), Self::Tile => id!(tile),
-            Self::Lead(n) => return Vec4f::from_u32(if theme == Theme::Paper { PAPER_LEADS } else { DARK_LEADS }[n]),
+            Self::Rim => id!(rim), Self::Tile => id!(tile), Self::Chip => id!(chip), Self::Panel => id!(panel), Self::OnAccent => id!(on_accent),
+            // A theme has its own colour for the trace of CH1.
+            Self::Lead(0) => return theme.palette().ch1,
+            Self::Lead(n) => return Vec4f::from_u32(if theme == Theme::Paper { PAPER_LEADS } else { DARK_LEADS }[n - 1]),
         })
     }
 }
 
 macro_rules! splash { ($name:literal) => { (concat!("src/panels/", $name), include_str!(concat!("panels/", $name))) }; }
 /// Each file uses the parts of those before it.
-const FILES: [(&str, &str); 5] = [splash!("desktop_styles.splash"), splash!("desktop_rail.splash"), splash!("desktop_inspector.splash"),
-    splash!("desktop_dock.splash"), splash!("desktop_shell.splash")];
+const FILES: [(&str, &str); 3] = [splash!("desktop_styles.splash"), splash!("desktop_shell.splash"), splash!("desktop_over.splash")];
 
 /// Defines the bench's parts in a theme's colours and gives what is wrong with their source.
 fn define(vm: &mut ScriptVm, theme: Theme) -> Vec<String> {
     let widgets = vm.module(id!(widgets));
     if !vm.value(widgets, id!(DsoDeskTable)).is_object() { desktop_widgets::script_mod(vm); }
-    if !vm.value(widgets, id!(DsoQrView)).is_object() { qr_widget::script_mod(vm); }
     let colors = vm.new_object();
     for (name, values) in ROLES { vm.set_value_def(colors, name, ScriptValue::from_color(values[theme as usize])); }
+    // The signals stay visible through a card.
+    let glass = u32::from_be_bytes({ let [r, g, b, _] = role_u32(theme, id!(panel)).to_be_bytes(); [r, g, b, 0xe6] });
+    vm.set_value_def(colors, id_lut!(glass), ScriptValue::from_color(glass));
     let dso = vm.module(id!(dso));
     vm.set_value_def(dso, id_lut!(desk_colors), colors);
     let mut errors = Vec::new();
@@ -78,13 +82,16 @@ fn define(vm: &mut ScriptVm, theme: Theme) -> Vec<String> {
     errors
 }
 
-/// Builds the bench in a theme's colours.
-pub(super) fn shell(vm: &mut ScriptVm, theme: Theme) -> WidgetRef {
+/// Builds the bench in a theme's colours: its bars, and what lies over the signals.
+pub(super) fn build(vm: &mut ScriptVm, theme: Theme) -> (WidgetRef, WidgetRef) {
     for error in define(vm, theme) { error!("DSO {error}"); }
     let dso = vm.module(id!(dso));
     let desktop = vm.value(dso, id!(desktop)).as_object().expect("the bench's parts");
-    let shell = vm.value(desktop, id!(shell));
-    WidgetRef::script_from_value(vm, shell)
+    let mut part = |name: LiveId| {
+        let part = vm.value(desktop, name);
+        WidgetRef::script_from_value(vm, part)
+    };
+    (part(id!(shell)), part(id!(over)))
 }
 
 #[cfg(test)]
@@ -106,11 +113,11 @@ mod tests {
         let contrast = |a: Vec4f, b: Vec4f| { let (a, b) = (luminance(a), luminance(b)); (a.max(b) + 0.05) / (a.min(b) + 0.05) };
         for theme in Theme::ALL {
             let panel = role(theme, id!(panel));
-            for ink in [Ink::Plain, Ink::Muted, Ink::Accent, Ink::Good, Ink::Warn, Ink::Bad].into_iter().chain((0..8).map(Ink::Lead)) {
+            for ink in [Ink::Plain, Ink::Muted, Ink::Accent, Ink::Good, Ink::Warn, Ink::Bad].into_iter().chain((0..7).map(Ink::Lead)) {
                 assert!(contrast(ink.color(theme), panel) >= 4.5, "{theme:?} {ink:?}");
             }
             // A lit key: its text on the solid accent, and the accent beside the keys that are off.
-            for lit in [Ink::Accent].into_iter().chain((0..8).map(Ink::Lead)) {
+            for lit in [Ink::Accent, Ink::Good, Ink::Bad, Ink::Warn].into_iter().chain((0..7).map(Ink::Lead)) {
                 assert!(contrast(role(theme, id!(on_accent)), lit.color(theme)) >= 4.5, "{theme:?} {lit:?}");
                 assert!(contrast(lit.color(theme), Ink::Well.color(theme)) >= 3., "{theme:?} {lit:?}");
             }

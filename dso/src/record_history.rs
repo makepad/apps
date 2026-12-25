@@ -71,6 +71,13 @@ impl RecordHistory {
 
     pub fn select_shared(&mut self, id: Option<u64>) { self.selected = id; }
 
+    /// Go back to the newest record with a frame that `takes` accepts.
+    pub fn select_where(&mut self, takes: impl Fn(&Frame) -> bool) -> Option<u64> {
+        let found = self.records.iter().rev().find(|r| r.frames.iter().flatten().next().is_some_and(|f| takes(f)))?.hardware;
+        self.selected = Some(found);
+        self.selected
+    }
+
     pub fn channel_at(&self, id: u64, channel: crate::Channel) -> Option<Arc<Frame>> {
         self.records.iter().find(|r| r.hardware == id)?.frames[channel.index()].clone()
     }
@@ -111,7 +118,7 @@ mod tests {
             clipped:false, x_increment:0.001, adc_sample_rate_hz:1000., x_origin:0.,
             volts_per_div:1., offset_volts:0., seconds_per_div:0.01, delay_seconds:0., coupling:Coupling::DC,
             trigger_status:TriggerStatus::Stopped, trigger:None, running:false, trigger_level:0.,
-            source_elapsed_ns: None, received_at:crate::host::Instant::now(), transfer_fps:0., hardware_fps:0. });
+            source_elapsed_ns: None, trigger_clock: None, received_at:crate::host::Instant::now(), transfer_fps:0., hardware_fps:0. });
         let a = frame(Channel::Ch1);
         Snapshot { setup:InputSetup::default(), ethernet_ip:None, trigger:None, status:String::new(),
             frame:Some(a.clone()), frames:[Some(a),Some(frame(Channel::Ch2)),None,None],

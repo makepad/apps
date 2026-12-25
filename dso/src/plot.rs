@@ -681,6 +681,8 @@ pub struct DsoPlot {
     #[rust] area: Area,
     #[rust] panes: [Option<(Rect, u8, usize)>; 4],
     #[rust] channel_targets: [Option<ChannelTarget>; 4],
+    /// The USB packets of the strips, by where a tap finds them.
+    #[rust] usb_targets: Vec<(Rect, u32)>,
     #[rust] swipe: Option<PaneSwipe>,
     #[rust] peer_swipe: Option<crate::screen_sync::Slide>,
     #[rust] cursor_drag: Option<CursorDrag>,
@@ -700,7 +702,7 @@ pub(crate) fn test_waveform(id: u64) -> Frame {
         clipped: false, x_increment: 0.0001, adc_sample_rate_hz: 10_000., x_origin: -0.020,
         volts_per_div: 1.0, offset_volts: 0.25, seconds_per_div: 0.004, delay_seconds: 0.003,
         coupling: Coupling::DC, trigger_status: TriggerStatus::Stopped, trigger: None, running: false,
-        trigger_level: 0., source_elapsed_ns: None, received_at: Instant::now(), transfer_fps: 0., hardware_frames: id, hardware_fps: 0. };
+        trigger_level: 0., source_elapsed_ns: None, trigger_clock: None, received_at: Instant::now(), transfer_fps: 0., hardware_frames: id, hardware_fps: 0. };
     f.samples[110] = -2.0; // -9 ms: in the full capture but outside the zoom.
     f.samples[260] = 2.0;  // +6 ms: in both windows.
     f
@@ -1556,6 +1558,10 @@ impl DsoPlot {
                 self.swipe = None;
                 if !tap { return false; }
                 let state = cx.get_global::<Instrument>();
+                if let Some(seq) = crate::usb_strip::hit(&self.usb_targets, gesture.start) {
+                    state.select_usb_packet(seq, true);
+                    return true;
+                }
                 let ch = CHANNELS[gesture.index];
                 let primary = self.panes.iter().flatten()
                     .find(|(r, _, _)| r.contains(gesture.start)).map(|(_, _, first)| *first);
@@ -1772,7 +1778,7 @@ impl DsoPlot {
             }).max().unwrap_or(0);
             self.history_scale(cx, plot, p, count, pixel);
         }
-        let (named, bottom) = self.pane_overlays(cx, plane, pixel, primary, data);
+        let (named, bottom) = self.pane_overlays(cx, plot, plane, pixel, primary, data);
         if let Some(cursor) = data.cursor.filter(|o| o.channel.index() == primary) {
             self.draw_cursors(cx, plane, pixel, cursor, at_origin);
         }
@@ -1935,6 +1941,7 @@ impl Widget for DsoPlot {
             }
         }
         self.channel_targets = [None; 4];
+        self.usb_targets.clear();
         if count == 0 {
             cx.get_global::<Instrument>().graded_acquisitions = [0; 4];
             self.grid(cx, rect, pixel);

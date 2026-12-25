@@ -149,4 +149,38 @@ mod tests {
         let off = cx.with_vm(|vm| script_eval!(vm, { mod.dso.usb_device_open(false) }));
         assert!(off.as_bool() == Some(true) && !inst(&mut cx).usb_gadget.open);
     }
+
+    #[test]
+    fn passthrough_fits_every_pane() {
+        use crate::usb_gadget_deck::Mode;
+        let (mut cx, mut app) = panel_app();
+        let mut frame = test_frame(&mut cx);
+        let rect = |cx: &Cx, app: &App, id: LiveId| app.panel.widget(cx, &[id]).area().rect(cx);
+        inst(&mut cx).usb_channel(true);
+        cx.with_vm(|vm| script_eval!(vm, { mod.dso.usb_device_open(true, "passthrough") }));
+        assert!(inst(&mut cx).usb_gadget.deck.mode == Mode::Passthrough);
+        app.tick(&mut cx, true);
+        for (layout, analog, picked) in [(ChannelLayout::Grid, false, false), (ChannelLayout::Grid, true, false), (ChannelLayout::Grid, true, true), (ChannelLayout::Rows, true, true)] {
+            inst(&mut cx).usb_gadget.passthrough.selected = picked.then_some(1);
+            let panes = Panes::new(layout, LCD, analog, false, true, true);
+            app.show_panes(&mut cx, panes);
+            app.fit_usb(&mut cx, panes);
+            cx.redraw_all();
+            frame(&mut cx, &app.panel);
+            let pane = rect(&cx, &app, id!(usb_gadget_workspace));
+            for id in [id!(usb_passthrough), id!(usb_auto), id!(usb_front_list), id!(usb_trig_off), id!(usb_trig_custom), id!(usb_show_all),
+                id!(usb_show_ep), id!(usb_sync), id!(usb_packets_clear), id!(usb_packet_log), id!(usb_packet_detail)] {
+                if id == id!(usb_packet_detail) && !app.panel.widget(&cx, &[id]).visible() {
+                    assert!(analog && !picked);
+                    continue;
+                }
+                let c = rect(&cx, &app, id);
+                assert!(c.size.x > 20. && c.size.y > 20., "{layout:?} {analog} {id:?} {c:?}");
+                assert!(id != id!(usb_packet_log) || c.size.y > 60., "{layout:?} {analog} {picked} {c:?}");
+                assert!(c.pos.x >= pane.pos.x - 0.5 && c.pos.x + c.size.x <= pane.pos.x + pane.size.x + 0.5 && c.pos.y + c.size.y <= pane.pos.y + pane.size.y + 0.5,
+                    "{layout:?} {analog} {id:?} {c:?} {pane:?}");
+            }
+            assert!(!app.panel.widget(&cx, ids!(usb_connect)).visible() && !app.panel.widget(&cx, ids!(usb_deck)).visible());
+        }
+    }
 }

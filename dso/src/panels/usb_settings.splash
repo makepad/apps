@@ -10,7 +10,7 @@ mod.dso.panels.usb_settings = ScrollYView{visible: false width: Fill height: Fil
             Line{usb_as_piano := Opt{text: "MIDI piano"} usb_as_keyboard := Opt{text: "Keyboard"}}
             Line{usb_as_touchpad := Opt{text: "Touchpad"} usb_as_gamepad := Opt{text: "Gamepad"}}
             Line{usb_as_serial := Opt{text: "Serial"} usb_as_media := Opt{text: "Media keys"}}
-            Line{usb_as_composite := Opt{text: "Composite"}}
+            Line{usb_as_composite := Opt{text: "Composite"} usb_as_passthrough := Opt{text: "Passthrough"}}
         }
         Card{
             CardTitle{SectionTitle{width: Fill text: "Connection"}}

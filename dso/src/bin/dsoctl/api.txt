@@ -50,6 +50,8 @@ ui_mode() returns "auto", "desktop" or "touch"; ui_mode("desktop") puts the benc
 around the signals and ui_mode("touch") the pages for the 7-inch screen. Auto shows
 the bench in windows at least 1050 wide, never on the built-in screen. The choice is
 kept. status().ui_mode reads it and status().ui_layout the layout in use.
+ascii_overlay(true) lays the text of the serial inputs over any view: the lines that
+the decoded bus or the USB serial device spells. ascii_overlay() reads whether it shows.
 usb_device_open(true, "keyboard") turns the USB channel on: a pane beside the
 traces that is the device on the rear USB port. Devices are piano, keyboard,
 touchpad, gamepad, serial, media and composite. false detaches it.
@@ -64,6 +66,7 @@ touchpad, gamepad, serial, media and composite. false detaches it.
   themes()
   theme(name)
   ui_mode(value)
+  ascii_overlay(on)
   view(value)
   render_mode(value)
   channel_layout(value)

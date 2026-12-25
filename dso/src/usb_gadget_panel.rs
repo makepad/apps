@@ -102,6 +102,8 @@ pub struct HexRow {
 pub struct Console {
     pub terminal: Terminal,
     pub hex: VecDeque<HexRow>,
+    /// The bytes that `hex` ever got.
+    pub dumped: u64,
     pub hex_view: bool,
     pub keys: bool,
     echo: bool,
@@ -117,6 +119,7 @@ impl Default for Console {
         Self {
             terminal: Terminal::new(80, 24),
             hex: VecDeque::new(),
+            dumped: 0,
             hex_view: false,
             keys: true,
             echo: false,
@@ -131,6 +134,7 @@ impl Default for Console {
 impl Console {
     const HEX_ROWS: usize = 512;
     fn dump(&mut self, sent: bool, bytes: &[u8]) {
+        self.dumped += bytes.len() as u64;
         for &byte in bytes {
             match self.hex.back_mut() {
                 Some(row) if row.sent == sent && row.bytes.len() < 16 => row.bytes.push(byte),

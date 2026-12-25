@@ -119,7 +119,7 @@ fn keys_run_the_instrument_and_open_the_cards() {
     s.snapshot = trigger(TriggerStatus::Stopped);
     assert!(s.desk_key(KeyCode::Space).unwrap() && sent(&s) == "CTL running true\n");
     assert!(s.desk_key(KeyCode::KeyS).unwrap() && sent(&s) == "CTL single\n");
-    for (key, kind) in [(KeyCode::KeyL, CardKind::Lens), (KeyCode::KeyM, CardKind::Measure), (KeyCode::KeyD, CardKind::Display), (KeyCode::KeyP, CardKind::Packets)] {
+    for (key, kind) in [(KeyCode::KeyL, CardKind::Lens), (KeyCode::KeyM, CardKind::Measure), (KeyCode::KeyD, CardKind::Display), (KeyCode::KeyP, CardKind::Packets), (KeyCode::KeyT, CardKind::Ascii)] {
         let open = s.desk.card(kind).open;
         assert!(s.desk_key(key).unwrap() && s.desk.card(kind).open != open);
         s.desk_key(key).unwrap();
@@ -327,5 +327,69 @@ fn every_workspace_fills_the_canvas_without_overlaps() {
                 for bar in plan.bars { desk.drag_bar(bar, 1e6); }
             }
         }
+    }
+}
+
+/// Two decoded lines, 1 ms after the trigger.
+fn two_lines() -> Arc<crate::bus_record::Record> {
+    let mut config = crate::bus_decode::Config::new(Protocol::Uart);
+    config.set("baud", 200_000).unwrap();
+    Arc::new(crate::bus_measure::tests::record(config, crate::serial_ascii::tests::uart(b"boot\r\nready\r\n", &[]), 1e-6))
+}
+
+#[test]
+fn the_text_card_moves_grows_and_finds_its_lines_in_both_layouts() {
+    let mut shown = Shown::new();
+    let record = two_lines();
+    shown.s().bus.table = Some(record.clone());
+    shown.click(ids!(dk_t_ascii));
+    let place = |shown: &Shown, id: LiveId| shown.app.panel.widget(&shown.cx, &[id]).area().rect(&shown.cx);
+    for (card, desktop) in [(id!(dk_ascii), true), (id!(ascii_card), false)] {
+        if !desktop {
+            shown.s().set_ui_mode(UiMode::Touch).unwrap();
+            shown.settle();
+            assert!(!shown.s().ascii_open(), "each layout has its own card");
+            shown.s().toggle_ascii();
+            shown.settle();
+            shown.settle();
+        }
+        assert_eq!(shown.s().ascii.shown().len(), 2);
+        let before = place(&shown, card);
+        let grip = shown.app.panel.widget(&shown.cx, &[card, id!(dk_grip)]).area().rect(&shown.cx).center();
+        shown.drag(grip, grip - dvec2(60., 120.));
+        let moved = place(&shown, card);
+        assert!((moved.pos - before.pos + dvec2(60., 120.)).length() < 2. && moved.size == before.size, "{before:?} {moved:?}");
+        let corner = moved.pos + moved.size - dvec2(6., 6.);
+        shown.drag(corner, corner + dvec2(50., 40.));
+        let grown = place(&shown, card);
+        assert!((grown.pos - moved.pos).length() < 2. && (grown.size - moved.size - dvec2(50., 40.)).length() < 2., "{moved:?} {grown:?}");
+        // It stays in the window, however far the finger goes.
+        let grip = shown.app.panel.widget(&shown.cx, &[card, id!(dk_grip)]).area().rect(&shown.cx).center();
+        shown.drag(grip, dvec2(5000., 5000.));
+        let end = place(&shown, card);
+        assert!(end.pos.x + end.size.x <= 1440. && end.pos.y + end.size.y <= 900.);
+        assert!(!shown.app.pane_accepts_input(&mut shown.cx, end.center()) || desktop && !shown.app.bench_accepts(&mut shown.cx, end.center()));
+
+        for key in [id!(as_hex), id!(as_escaped), id!(as_times), id!(as_pause), id!(as_clear)] { shown.click(&[card, key]); }
+        let view = &shown.s().ascii;
+        assert_eq!((view.look.mode, view.look.times, view.paused(), view.shown().len()), (crate::serial_ascii::Mode::Escaped, !desktop, true, 0));
+        shown.click(&[card, id!(as_pause)]);
+        shown.click(&[card, id!(as_escaped)]);
+        // The next record. A tap on its last line puts the time cursors at both ends of it.
+        let next = two_lines();
+        shown.s().bus.table = Some(next.clone());
+        shown.settle();
+        let text = shown.app.panel.widget(&shown.cx, &[card, id!(as_lines)]).area().rect(&shown.cx);
+        shown.time += 1.;
+        tap(&mut shown.cx, &mut shown.app, shown.time, text.pos + dvec2(80., if desktop { 25. } else { 31. }));
+        shown.settle();
+        let s = shown.s();
+        let line = s.ascii.shown().line(s.ascii.chosen.expect("a line is chosen")).unwrap().clone();
+        let event = line.place.unwrap().event;
+        assert_eq!((next.events()[event].value, s.bus.selected), (Some(u64::from(b'r')), event));
+        let at = [line.time, line.end];
+        assert!(if desktop { s.desk.times == Pair { on: true, at: Some(at) } } else { s.cursors.mode_name() == "time" && s.cursors.screen_positions().times == [Some(at); 4] });
+        shown.click(&[card, id!(dk_close)]);
+        assert!(!shown.s().ascii_open());
     }
 }

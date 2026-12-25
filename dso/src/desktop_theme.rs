@@ -60,12 +60,15 @@ impl Ink {
 
 macro_rules! splash { ($name:literal) => { (concat!("src/panels/", $name), include_str!(concat!("panels/", $name))) }; }
 /// Each file uses the parts of those before it.
-const FILES: [(&str, &str); 3] = [splash!("desktop_styles.splash"), splash!("desktop_shell.splash"), splash!("desktop_over.splash")];
+const FILES: [(&str, &str); 4] = [splash!("desktop_styles.splash"), splash!("serial_ascii.splash"), splash!("desktop_shell.splash"), splash!("desktop_over.splash")];
 
-/// Defines the bench's parts in a theme's colours and gives what is wrong with their source.
-fn define(vm: &mut ScriptVm, theme: Theme) -> Vec<String> {
+/// Those of the text card of the touch layout, which shows without a bench.
+const ASCII_FILES: usize = 2;
+
+/// Defines the parts of `files` in a theme's colours and gives what is wrong with their source.
+fn define(vm: &mut ScriptVm, theme: Theme, files: &[(&str, &str)]) -> Vec<String> {
     let widgets = vm.module(id!(widgets));
-    if !vm.value(widgets, id!(DsoDeskTable)).is_object() { desktop_widgets::script_mod(vm); }
+    if !vm.value(widgets, id!(DsoDeskTable)).is_object() { desktop_widgets::script_mod(vm); serial_ascii_widget::script_mod(vm); }
     let colors = vm.new_object();
     for (name, values) in ROLES { vm.set_value_def(colors, name, ScriptValue::from_color(values[theme as usize])); }
     // The signals stay visible through a card.
@@ -74,7 +77,7 @@ fn define(vm: &mut ScriptVm, theme: Theme) -> Vec<String> {
     let dso = vm.module(id!(dso));
     vm.set_value_def(dso, id_lut!(desk_colors), colors);
     let mut errors = Vec::new();
-    for (file, source) in FILES {
+    for (file, source) in files {
         vm.capture_errors();
         vm.eval_transient(ScriptMod::new(env!("CARGO_MANIFEST_DIR"), "dso_desktop", file, 0, 0, source, &[]));
         errors.extend(vm.take_errors().iter().map(|error| format!("{file}: {error}")));
@@ -84,14 +87,21 @@ fn define(vm: &mut ScriptVm, theme: Theme) -> Vec<String> {
 
 /// Builds the bench in a theme's colours: its bars, and what lies over the signals.
 pub(super) fn build(vm: &mut ScriptVm, theme: Theme) -> (WidgetRef, WidgetRef) {
-    for error in define(vm, theme) { error!("DSO {error}"); }
+    for error in define(vm, theme, &FILES) { error!("DSO {error}"); }
+    (part(vm, id!(shell)), part(vm, id!(over)))
+}
+
+/// Builds the text card of the touch layout in a theme's colours.
+pub(super) fn build_ascii(vm: &mut ScriptVm, theme: Theme) -> WidgetRef {
+    for error in define(vm, theme, &FILES[..ASCII_FILES]) { error!("DSO {error}"); }
+    part(vm, id!(ascii_touch))
+}
+
+fn part(vm: &mut ScriptVm, name: LiveId) -> WidgetRef {
     let dso = vm.module(id!(dso));
     let desktop = vm.value(dso, id!(desktop)).as_object().expect("the bench's parts");
-    let mut part = |name: LiveId| {
-        let part = vm.value(desktop, name);
-        WidgetRef::script_from_value(vm, part)
-    };
-    (part(id!(shell)), part(id!(over)))
+    let part = vm.value(desktop, name);
+    WidgetRef::script_from_value(vm, part)
 }
 
 #[cfg(test)]
@@ -101,7 +111,7 @@ mod tests {
     #[test]
     fn the_parts_are_free_of_errors_in_every_theme() {
         let (mut cx, _app) = panels::panel_app();
-        for theme in Theme::ALL { assert_eq!(cx.with_vm(|vm| define(vm, theme)), [""; 0], "{theme:?}"); }
+        for theme in Theme::ALL { assert_eq!(cx.with_vm(|vm| define(vm, theme, &FILES)), [""; 0], "{theme:?}"); }
     }
 
     #[test]

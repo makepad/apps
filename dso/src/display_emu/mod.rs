@@ -5,6 +5,7 @@
 //! packets, so the screen can be had at any time in the capture.
 #![forbid(unsafe_code)]
 
+pub mod detect;
 pub mod hd44780;
 pub mod led_matrix;
 pub mod max7219;

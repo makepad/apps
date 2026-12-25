@@ -35,10 +35,11 @@ impl App {
         capture.watch_generator((!instrument.focus && instrument.generator_open) || stream::generator_requested());
         capture.watch_trigger_path((!instrument.focus && instrument.trigger_menu) || stream::trigger_path_requested());
         let logic = capture.logic();
+        if let Some(trace) = &logic.trace { instrument.usb_gadget.passthrough.observe_logic(trace); }
         // A passive state read discovers front-panel/external changes. Full blocks are
         // read for the digital UI, an active digital log, or a subscribed stream viewer.
         let overlaid = CHANNELS.iter().any(|&ch| instrument.shown_overlay(ch, PaneOverlay::Logic));
-        capture.watch_logic(self.has_logic_pane || overlaid || instrument.desk.needs_logic() || menu_open || instrument.bus_log_watch || stream::logic_requested());
+        capture.watch_logic(self.has_logic_pane || overlaid || instrument.desk.needs_logic() || instrument.ascii_needs_bus() || menu_open || instrument.bus_log_watch || stream::logic_requested());
         let enabled = instrument.snapshot.as_ref().and_then(|s| s.channel_enabled).unwrap_or([false;4]);
         // Each enabled input keeps a timed FFT history, even when another view is visible.
         // Uniform display records already supply it; capture adds RAW pages only for envelopes.
@@ -227,6 +228,7 @@ impl App {
             self.channel_page = ChannelPage::Main;
             self.scope_stage = None;
             self.bench = Default::default();
+            self.ascii = Default::default();
             if draws_mac_caption(cx) {
                 self.panel.widget(cx, ids!(mac_lights_space)).set_visible(cx, true);
                 let handle = self.panel.widget(cx, ids!(caption_handle));
@@ -245,6 +247,7 @@ impl App {
     pub(super) fn pane_accepts_input(&self, cx: &mut Cx, pos: Vec2d) -> bool {
         if inst(cx).raw.source.is_some() { return false; }
         if inst(cx).desk.on && !self.bench_accepts(cx, pos) { return false; }
+        if self.ascii_place(cx).is_some_and(|card| card.contains(pos)) { return false; }
         if let Some(stage) = self.scope_shown {
             if !stage.contains(pos) { return false; }
         } else if self.has_settings_modal && !inst(cx).desk.on && (!inst(cx).focus || self.settings_motion.amount > 0.0) {
@@ -442,7 +445,7 @@ impl App {
         let held = {
             let view = inst(cx);
             let share = view.viewer && !view.desk.on && view.screen_sync_enabled && view.focus && !view.network.open
-                && !view.replay.open && !view.fixture.open && !view.audio.open && !view.usb_gadget.open
+                && !view.replay.open && !view.fixture.open && !view.audio.open && !view.usb_gadget.open && !view.ascii_card.open
                 && self.settings_motion.amount == 0.0;
             held || (view.viewer && worker_display::held(share))
         };
@@ -516,6 +519,7 @@ impl App {
         self.logger.tick(cx, &self.ui, &self.panel);
         self.tick_screenshot(cx);
         self.service_usb(cx);
+        self.tick_ascii(cx);
         if self.tick_audio(cx) { return; }
         let state = inst(cx);
         if std::mem::take(&mut state.needs_display_clear) {
@@ -684,12 +688,14 @@ impl App {
             let running = state.trigger().map(|t| (t.status != TriggerStatus::Stopped, t.sweep == TriggerSweep::Single));
             let pen = state.trace_weight;
             let pane_chips = PaneChips::of(state, ch);
+            let ascii = state.ascii_open();
             let ui = &mut self.panel.ui(cx);
             ui.show(id!(reset_confirm), confirming)
                 .show(id!(logic_inputs), !self.settings_bus)
                 .show(id!(bus_panel), self.settings_bus)
                 .show(id!(logic_settings), logic_page && !confirming)
                 .active(id!(wave_zoom), zoomed)
+                .active(id!(views_ascii), ascii).active(id!(ascii_toggle), ascii).active(id!(bus_ascii), ascii)
                 .text(id!(touch_lock_toggle), if touch_locked { "Unlock touch" } else { "Lock touch" })
                 .show(id!(render_settings), !meter)
                 .show(id!(depth_controls), waterfall && !edit_meter)
@@ -807,6 +813,7 @@ impl App {
         }
         if usb_page && (dirty || self.last_labels.is_none_or(|t| t.elapsed() >= Duration::from_millis(150))) { self.show_usb_settings(cx); }
         self.show_usb(cx, panes);
+        self.show_usb_strips(cx);
         let selection = trigger.map(|t| (t.sweep, t.source, t.slope));
         if menu && (dirty || selection != self.trigger_selection) {
             self.trigger_selection = selection;
@@ -929,6 +936,7 @@ impl App {
         if menu && shown(cx, ids!(trigger_panel)) {
             let family = cx.get_global_ref::<Instrument>().and_then(|s| s.snapshot.as_ref()).map_or_else(Default::default, |s| s.setup.trigger_family);
             self.show_trigger_family(cx, family);
+            self.show_usb_trigger(cx);
             sync_label(cx, panel, ids!(trig_state), |_| if free_running { "FREE RUN" } else { trig_status.map(trigger_status_text).unwrap_or("NO READBACK") });
             sync_label(cx, panel, ids!(trig_source_label), |_| {
                 let role = match family.family {

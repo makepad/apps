@@ -163,7 +163,7 @@ impl Frame {
             adc_sample_rate_hz: self.adc_sample_rate_hz, x_origin: self.x_origin, volts_per_div: self.volts_per_div,
             offset_volts: self.offset_volts, seconds_per_div: self.seconds_per_div, delay_seconds: self.delay_seconds,
             coupling: self.coupling, trigger_status: self.trigger_status, trigger: self.trigger, running: self.running,
-            trigger_level: self.trigger_level, source_elapsed_ns: self.source_elapsed_ns, received_at: self.received_at,
+            trigger_level: self.trigger_level, source_elapsed_ns: self.source_elapsed_ns, trigger_clock: self.trigger_clock, received_at: self.received_at,
             transfer_fps: self.transfer_fps, hardware_frames: self.hardware_frames, hardware_fps: self.hardware_fps,
         };
         let Some((samples, dt, origin)) = source else {

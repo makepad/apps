@@ -553,7 +553,7 @@ mod tests {
             clipped: false, x_increment: 1.0 / 4096.0, adc_sample_rate_hz: 1e9, x_origin: -0.125,
             volts_per_div: 1.0, offset_volts: 0.0, seconds_per_div: 0.01, delay_seconds: 0.0,
             coupling: Coupling::DC, trigger_status: TriggerStatus::Auto, trigger: None, running: true,
-            trigger_level: 0.0, source_elapsed_ns: None, received_at: Instant::now(), transfer_fps: 0.0, hardware_frames, hardware_fps: 0.0,
+            trigger_level: 0.0, source_elapsed_ns: None, trigger_clock: None, received_at: Instant::now(), transfer_fps: 0.0, hardware_frames, hardware_fps: 0.0,
         }
     }
 

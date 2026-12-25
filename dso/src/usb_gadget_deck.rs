@@ -16,9 +16,11 @@ pub enum Mode {
     Serial,
     Media,
     Composite,
+    /// Not a device of its own: one from the front port, forwarded.
+    Passthrough,
 }
 impl Mode {
-    pub const ALL: [(Self, &'static str); 7] = [
+    pub const ALL: [(Self, &'static str); 8] = [
         (Self::Piano, "piano"),
         (Self::Keyboard, "keyboard"),
         (Self::Touchpad, "touchpad"),
@@ -26,9 +28,11 @@ impl Mode {
         (Self::Serial, "serial"),
         (Self::Media, "media"),
         (Self::Composite, "composite"),
+        (Self::Passthrough, "passthrough"),
     ];
-    pub fn profile(self) -> GadgetProfile {
-        match self {
+    /// The device this mode is; `None` where a front device takes its place.
+    pub fn profile(self) -> Option<GadgetProfile> {
+        Some(match self {
             Self::Piano => GadgetProfile::UsbMidi,
             Self::Keyboard => GadgetProfile::HidKeyboard,
             Self::Touchpad => GadgetProfile::HidMouse,
@@ -36,7 +40,8 @@ impl Mode {
             Self::Serial => GadgetProfile::CdcSerial,
             Self::Media => GadgetProfile::HidMedia,
             Self::Composite => GadgetProfile::CompositeDebug,
-        }
+            Self::Passthrough => return None,
+        })
     }
 }
 
@@ -112,7 +117,7 @@ pub const SHIFT: u8 = 2;
 pub const ALT: u8 = 4;
 pub const CMD: u8 = 8;
 
-fn key_name(usage: u8) -> &'static str {
+pub fn key_name(usage: u8) -> &'static str {
     match usage {
         key::ENTER => "Enter",
         key::ESCAPE => "Esc",
@@ -212,6 +217,7 @@ pub fn layout(mode: Mode, size: Vec2d, octave: u8) -> Vec<Cell> {
     let area = rect(8., 6., size.x - 16., size.y - 14.);
     let (x, y, w, h) = (area.pos.x, area.pos.y, area.size.x, area.size.y);
     match mode {
+        Mode::Passthrough => {}
         Mode::Keyboard => {
             let r = rows(area, &[0.8, 0.8, 1., 1., 1., 1., 1.]);
             row(&mut out, r[0], &[
@@ -469,7 +475,8 @@ impl Deck {
     }
     /// Let go of everything, so nothing stays pressed on the host.
     pub fn release(&mut self, out: &mut Vec<Output>) {
-        let profile = self.mode.profile();
+        // A forwarded device has no controls here.
+        let Some(profile) = self.mode.profile() else { return };
         if profile.keyboard() {
             out.push(Output::Keyboard(Default::default()));
         }
@@ -910,7 +917,8 @@ mod tests {
 
     #[test]
     fn every_control_fits_the_panel_and_can_be_reached() {
-        for (mode, name) in Mode::ALL {
+        assert!(layout(Mode::Passthrough, dvec2(1024., 556.), 3).is_empty());
+        for (mode, name) in Mode::ALL.into_iter().filter(|m| m.0.profile().is_some()) {
             // Full width, beside the bus drawer, and the terminal's half-height keyboard.
             for size in [dvec2(1024., 556.), dvec2(684., 556.), dvec2(1024., 262.)] {
                 if size.y < 300. && mode != Mode::Serial {

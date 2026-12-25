@@ -345,7 +345,7 @@ struct Painter<'a, 'b, 'c> {
     draw: &'a mut DrawGizmo,
     text: &'a mut DrawText,
     overlay: &'a mut Overlay,
-    cards: [Option<Rect>; 4],
+    cards: [Option<Rect>; CardKind::ALL.len()],
     theme: Theme,
     pane: Rect,
     pixel: f64,

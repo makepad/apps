@@ -52,6 +52,7 @@ mod.dso.panels.settings_views = ScrollYView{visible: false width: Fill height: F
             views_next := StepKey{height: 52 text: "→" a11y_name: "Next view in the swipe set"}
         }
         Row{width: Fit height: 52 spacing: 8
+            views_ascii := Key{height: 52 text: "ASCII" a11y_name: "Serial text overlay"}
             views_tools := Key{height: 52 text: "View tools"}
             views_edit := Key{height: 52 text: "Edit CH1 set"}
         }

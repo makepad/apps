@@ -9,10 +9,6 @@ let Pane = View{visible: false width: 100 height: 100 flow: Down new_batch: true
     Head{dk_dot := Dot{} dk_title := Bold{text: "" draw_text.text_style.font_size: 8.5} dk_text := Small{width: Fill text: ""} dk_next := Toggle{text: "" a11y_name: "Next view"}}
     dk_plot := DsoBenchPane{}
 }
-let Card = RoundedView{visible: false width: 100 height: 100 flow: Down new_batch: true cursor: MouseCursor.Default grab_key_focus: false padding: Inset{left: 1 right: 1 bottom: 1}
-    draw_bg +: {color: c.glass border_color: c.rim border_size: 1.0 border_radius: 5.0}}
-let CardHead = Row{height: 28 spacing: 6 padding: Inset{right: 6}}
-let Grip = View{width: Fill height: Fill flow: Right align: Align{y: 0.5} spacing: 8 padding: Inset{left: 12} cursor: MouseCursor.Grab grab_key_focus: false}
 let Reading = Row{height: 22 spacing: 0 padding: Inset{left: 12 right: 12}
     dk_dot := Dot{margin: Inset{right: 6}} dk_name := Bold{width: Fill{weight: 70} text: "" draw_text.text_style.font_size: 8.75}
     dk_hz := Code{width: Fill text: ""} dk_pp := Code{width: Fill text: ""} dk_rms := Code{width: Fill{weight: 80} text: ""}
@@ -42,20 +38,7 @@ mod.dso.desktop.over = View{width: Fill height: Fill flow: Overlay
             View{width: Fill height: Fill padding: Inset{left: 6 right: 6 bottom: 6} dk_plot := DsoBenchPane{}}
         }
         View{width: Fill height: Fill align: Align{x: 1.0 y: 1.0}
-            dk_size := View{width: 18 height: 18 cursor: MouseCursor.NwseResize grab_key_focus: false show_bg: true
-                draw_bg +: {
-                    pen: uniform(c.dim)
-                    pixel: fn(){
-                        let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, self.draw_pass.dpi_factor)
-                        sdf.move_to(13.0, 5.0)
-                        sdf.line_to(5.0, 13.0)
-                        sdf.move_to(13.0, 9.5)
-                        sdf.line_to(9.5, 13.0)
-                        sdf.stroke(self.pen, 1.2)
-                        return sdf.result
-                    }
-                }
-            }
+            dk_size := Corner{}
         }
     }
     dk_measure := Card{
@@ -88,4 +71,5 @@ mod.dso.desktop.over = View{width: Fill height: Fill flow: Overlay
         CardHead{dk_grip := Grip{Bold{text: "Packets"} dk_text := Small{width: Fill text: ""}} dk_errors := Toggle{text: "Errors"} dk_clear := Toggle{text: "Clear"} dk_close := Mark{a11y_name: "Close packets"}}
         dk_log := DsoDeskTable{}
     }
+    dk_ascii := AsciiCard{}
 }

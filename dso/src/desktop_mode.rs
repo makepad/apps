@@ -66,13 +66,13 @@ impl Space {
 
 /// The cards that float over the signals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CardKind { Lens, Measure, Display, Packets }
+pub(crate) enum CardKind { Lens, Measure, Display, Packets, Ascii }
 
 impl CardKind {
-    pub(crate) const ALL: [Self; 4] = [Self::Lens, Self::Measure, Self::Display, Self::Packets];
+    pub(crate) const ALL: [Self; 5] = [Self::Lens, Self::Measure, Self::Display, Self::Packets, Self::Ascii];
     /// The smallest size of a card that can be resized.
     fn least(self) -> Option<Vec2d> {
-        match self { Self::Lens => Some(dvec2(280., 160.)), _ => None }
+        match self { Self::Lens => Some(dvec2(280., 160.)), Self::Ascii => Some(dvec2(370., 150.)), _ => None }
     }
 }
 
@@ -195,7 +195,7 @@ pub(crate) struct Desk {
     /// The line at the bottom is shown.
     pub foot: bool,
     /// The cards of each workspace, in the order of `CardKind::ALL`.
-    cards: [[Card; 4]; 5],
+    cards: [[Card; 5]; 5],
     /// The borders between the panes of each workspace.
     cuts: [[f64; 2]; 5],
     math_cut: f64,
@@ -228,6 +228,7 @@ impl Default for Desk {
                 CardKind::Measure => (dvec2(1., 0.), dvec2(304., 100.)),
                 CardKind::Display => (dvec2(1., 0.5), dvec2(284., 222.)),
                 CardKind::Packets => (dvec2(0., 1.), dvec2(470., 232.)),
+                CardKind::Ascii => (dvec2(0.5, 1.), dvec2(540., 250.)),
             };
             let open = match space {
                 Space::Focus => matches!(kind, CardKind::Lens | CardKind::Measure),
@@ -337,6 +338,9 @@ impl Desk {
 }
 
 impl Instrument {
+    /// Whether the bench is in place, also while its sheet lends the touch layout its actions.
+    pub(crate) fn bench_up(&self) -> bool { self.desk.touch.is_some() }
+
     /// Puts the bench up or takes it down. The acquisition and every instrument setting stay as they are.
     fn set_desktop(&mut self, on: bool) {
         if self.desk.on == on { return; }
@@ -430,6 +434,7 @@ impl Instrument {
             KeyCode::KeyL => self.toggle_card(CardKind::Lens),
             KeyCode::KeyD => self.toggle_card(CardKind::Display),
             KeyCode::KeyP => self.toggle_card(CardKind::Packets),
+            KeyCode::KeyT => self.toggle_card(CardKind::Ascii),
             KeyCode::KeyF => self.desk.foot = !self.desk.foot,
             KeyCode::KeyH => self.set_focus(!self.focus),
             KeyCode::Escape => self.set_focus(true),
@@ -655,6 +660,7 @@ impl App {
             if let Some(mut plot) = pane.borrow_mut::<plot::DsoPlot>() { plot.send_bench_drag(cx); };
         }
         self.place_cards(cx);
+        if inst(cx).ascii_open() { serial_ascii_widget::show(cx, &self.bench.over.widget(cx, ids!(dk_ascii))); }
         self.show_surface(cx);
         let now = Instant::now();
         if !dirty && self.bench.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) { return; }
@@ -707,7 +713,7 @@ impl App {
 }
 
 /// Lays a view of an overlay at a place, and draws it anew only when that changes.
-fn move_view(cx: &mut Cx, view: &ViewRef, at: Vec2d, size: Vec2d) {
+pub(crate) fn move_view(cx: &mut Cx, view: &ViewRef, at: Vec2d, size: Vec2d) {
     let walk = Walk { margin: Inset { left: at.x, top: at.y, right: 0., bottom: 0. }, ..Walk::fixed(size.x, size.y) };
     let same = view.borrow().is_none_or(|v| v.walk.width == walk.width && v.walk.height == walk.height && v.walk.margin.left == at.x && v.walk.margin.top == at.y);
     if !same { view.set_walk(cx, walk); }

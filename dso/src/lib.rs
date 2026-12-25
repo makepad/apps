@@ -55,6 +55,11 @@ mod usb_gadget_deck;
 mod usb_gadget_link;
 pub mod usb_gadget_panel;
 mod usb_gadget_widgets;
+mod usb_decode;
+mod usb_passthrough;
+mod usb_passthrough_widgets;
+mod usb_strip;
+mod usb_sync;
 mod audio_plot;
 mod fixture_drive;
 mod input_options;
@@ -134,6 +139,8 @@ mod desktop_widgets;
 mod desktop_log;
 mod desktop_view;
 mod desktop_actions;
+mod serial_ascii;
+mod serial_ascii_widget;
 use desktop_mode::UiMode;
 mod stream;
 
@@ -324,6 +331,11 @@ struct Instrument {
     theme: display_appearance::Theme,
     ui_mode: UiMode,
     desk: desktop_mode::Desk,
+    ascii: serial_ascii::SerialAscii,
+    /// The text view over the touch layout. The bench has a card of its own for it.
+    ascii_card: desktop_mode::Card,
+    /// When the USB serial device had its first byte.
+    ascii_since: Option<Instant>,
     graded_acquisitions: [u32; 4],
     graded_epoch: u64,
     needs_display_clear: bool,
@@ -389,6 +401,7 @@ impl Default for Instrument {
         Self {
             usb_gadget:Default::default(),audio:Default::default(),network:Default::default(),wifi:Default::default(),replay:Default::default(),fixture:Default::default(), bus: Default::default(), bus_log_watch: false, fra: Default::default(),
             statistics: Default::default(), gizmos: Default::default(), capture: None, viewer: false, snapshot: None, record_history: Default::default(), startup_error: String::new(),
+            ascii: Default::default(), ascii_card: serial_ascii_widget::touch_card(), ascii_since: None,
             raw: Default::default(), cursors: Default::default(), wave_zoom: false, trace_weight: 2.5, appearance:Default::default(), theme:Default::default(), ui_mode: Default::default(), desk: Default::default(), graded_acquisitions: [0; 4], graded_epoch: 0, needs_display_clear: false,
             save_picture: false, confirm_default: false, logic_tab_requested: false,
             pending_layout: None, channel_meters: [false; 4], pane_channel: None, pending_channel_mask: None, peer_channel: None, peer_raw: None, screen_sync_enabled: true, screen_page: "ch1", screen_slide: None, focus: true, channel_modes: [RenderMode::Surface; 4], swipe_sets: Default::default(), phase_inputs: [[Channel::Ch1, Channel::Ch2]; 4], math: Default::default(), conditioning: Default::default(), fft_markers: [false; 4], fft_comparison: Default::default(), mode_detents: 0,
@@ -467,6 +480,7 @@ pub struct App {
     #[rust] shown_theme: Option<display_appearance::Theme>,
     #[rust] appearance_page: display_appearance::Page,
     #[rust] shown_usb: Option<usb_gadget_panel::Shown>,
+    #[rust] shown_strip: Option<usb_gadget_panel::StripStamp>,
     #[rust] shown_panes: Option<panes::Panes>,
     #[rust] shown_audio: Option<audio_panel::Shown>,
     #[rust] settings_swipe: Option<settings_swipe::PageSwipe>,
@@ -482,6 +496,7 @@ pub struct App {
     #[rust] last_error: Option<(Instant, String)>,
     #[rust] safe_mode: safe_mode::SafeModeBanner,
     #[rust] bench: desktop_mode::Bench,
+    #[rust] ascii: serial_ascii_widget::Overlay,
 }
 
 #[derive(Default)]
@@ -979,7 +994,7 @@ impl AppMain for App {
         #[cfg(all(target_os="linux", target_arch="aarch64", not(makepad_os)))]
         if matches!(event, Event::Draw(_)) {
             let safe = cx.get_global_ref::<Instrument>().is_some_and(|s| s.focus && !s.desk.on && s.screen_sync_enabled
-                && !s.network.open && !s.fixture.open && !s.audio.open && !s.usb_gadget.open && !s.replay.open)
+                && !s.network.open && !s.fixture.open && !s.audio.open && !s.usb_gadget.open && !s.replay.open && !s.ascii_card.open)
                 && self.settings_motion.amount == 0.0;
             shared_frames::before_draw(cx, safe, &mut self.shared_public_after);
         }

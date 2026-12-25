@@ -9,8 +9,8 @@ use crate::{
 /// The panes beside the scope: as many as there are channels, and one for the math trace.
 pub(crate) const PANES: [LiveId; 5] = [id!(dk_pane0), id!(dk_pane1), id!(dk_pane2), id!(dk_pane3), id!(dk_pane4)];
 /// The cards and their switches, in the order of `CardKind::ALL`.
-pub(crate) const CARDS: [LiveId; 4] = [id!(dk_lens), id!(dk_measure), id!(dk_display), id!(dk_packet_card)];
-pub(crate) const CARD_KEYS: [LiveId; 4] = [id!(dk_t_lens), id!(dk_t_measure), id!(dk_t_display), id!(dk_t_packets)];
+pub(crate) const CARDS: [LiveId; 5] = [id!(dk_lens), id!(dk_measure), id!(dk_display), id!(dk_packet_card), id!(dk_ascii)];
+pub(crate) const CARD_KEYS: [LiveId; 5] = [id!(dk_t_lens), id!(dk_t_measure), id!(dk_t_display), id!(dk_t_packets), id!(dk_t_ascii)];
 /// In the order of `GizmoKind::ALL`. The two timing readings share a single span.
 pub(crate) const GIZMO_KEYS: [LiveId; 7] = [id!(dk_gate), id!(dk_vpp), id!(dk_vavg), id!(dk_freq_period), id!(dk_duty), id!(dk_ref), id!(dk_delay)];
 const READINGS: [LiveId; 5] = [id!(dk_row0), id!(dk_row1), id!(dk_row2), id!(dk_row3), id!(dk_row4)];

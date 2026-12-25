@@ -1,0 +1,43 @@
+// The card with the text of the serial inputs, and the larger one for fingers.
+use mod.prelude.widgets.*
+use mod.widgets.*
+use mod.dso.desktop.*
+
+let AsciiCard = Card{flow: Overlay
+    as_column := View{width: Fill height: Fill flow: Down
+        as_head := CardHead{spacing: 2
+            dk_grip := Grip{dk_title := Bold{text: "ASCII"} dk_text := Small{width: Fill text: ""}}
+            as_hex := Toggle{text: "Hex" a11y_name: "Hex and ASCII"} as_escaped := Toggle{text: "Esc" a11y_name: "Escaped"}
+            as_times := Toggle{text: "Time" a11y_name: "Times"} as_pause := Toggle{text: "Pause"} as_clear := Toggle{text: "Clear"}
+            dk_close := Mark{a11y_name: "Close serial text"}
+        }
+        SolidView{width: Fill height: 1 draw_bg +: {color: c.bezel}}
+        as_lines := DsoSerialText{}
+        SolidView{width: Fill height: 1 draw_bg +: {color: c.bezel}}
+        as_foot := CardHead{height: 26 spacing: 2 padding: Inset{left: 5 right: 24}
+            as_source := Toggle{text: "" a11y_name: "Source"} as_wrap := Toggle{text: "Wrap"} as_copy := Toggle{text: "Copy"}
+            Gap{} as_status := Small{text: ""}
+        }
+    }
+    as_corner := View{width: Fill height: Fill align: Align{x: 1.0 y: 1.0} dk_size := Corner{}}
+}
+mod.dso.desktop.AsciiCard = AsciiCard
+
+mod.dso.desktop.ascii_touch = AsciiCard{
+    as_column.as_head.height: 44
+    as_column.as_head.dk_grip.dk_title.draw_text.text_style.font_size: 12.0
+    as_column.as_head.dk_grip.dk_text.draw_text.text_style.font_size: 10.0
+    as_column.as_head.as_hex +: {height: 40 draw_text.text_style.font_size: 11.0}
+    as_column.as_head.as_escaped +: {height: 40 draw_text.text_style.font_size: 11.0}
+    as_column.as_head.as_times +: {height: 40 draw_text.text_style.font_size: 11.0}
+    as_column.as_head.as_pause +: {height: 40 draw_text.text_style.font_size: 11.0}
+    as_column.as_head.as_clear +: {height: 40 draw_text.text_style.font_size: 11.0}
+    as_column.as_head.dk_close +: {width: 42 height: 40}
+    as_column.as_lines +: {row: 21.0 draw_text.text_style.font_size: 11.0}
+    as_column.as_foot +: {height: 40 padding: Inset{left: 5 right: 42}}
+    as_column.as_foot.as_source +: {height: 36 draw_text.text_style.font_size: 11.0}
+    as_column.as_foot.as_wrap +: {height: 36 draw_text.text_style.font_size: 11.0}
+    as_column.as_foot.as_copy +: {height: 36 draw_text.text_style.font_size: 11.0}
+    as_column.as_foot.as_status.draw_text.text_style.font_size: 10.0
+    as_corner.dk_size +: {width: 36 height: 36}
+}

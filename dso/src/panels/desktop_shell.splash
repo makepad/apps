@@ -28,7 +28,7 @@ mod.dso.desktop.shell = SolidView{width: Fill height: Fill flow: Down draw_bg +:
         dk_toggles := Row{width: Fit spacing: 2
             dk_times := Toggle{text: "T1 T2" a11y_name: "Time cursors"} dk_volts := Toggle{text: "V1 V2" a11y_name: "Voltage cursors"}
             dk_gizmos := Toggle{text: "Gizmos"}
-            dk_t_lens := Toggle{text: "Spectrum"} dk_t_measure := Toggle{text: "Measure"} dk_t_display := Toggle{text: "Display"} dk_t_packets := Toggle{text: "Packets"}
+            dk_t_lens := Toggle{text: "Spectrum"} dk_t_measure := Toggle{text: "Measure"} dk_t_display := Toggle{text: "Display"} dk_t_packets := Toggle{text: "Packets"} dk_t_ascii := Toggle{text: "ASCII" a11y_name: "Serial text"}
         }
     }
 }

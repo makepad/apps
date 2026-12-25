@@ -13,6 +13,7 @@ mod.dso.panels.trigger_panel = ScrollYView{visible: false width: Fill height: Fi
     trigger_main := Cards{
         Card{width: Fill{weight: 108}
             CardTitle{SectionTitle{width: Fill text: "Trigger type"} trig_state := Note{text: "NO READBACK"}}
+            usb_trigger_row := Line{visible: false usb_trigger_state := LineName{width: Fill text: "USB packets"} usb_trigger_off := Opt{width: 110 text: "Turn off"}}
             Line{family_edge := Opt{text: "Edge"} family_pulse := Opt{text: "Pulse width"} family_runt := Opt{text: "Runt"}}
             Line{family_timeout := Opt{text: "Timeout"} family_slope := Opt{text: "Slope"} family_window := Opt{text: "Window"}}
             Line{family_video := Opt{text: "Video"} family_nth := Opt{text: "Nth edge"} family_pattern := Opt{text: "Pattern"}}

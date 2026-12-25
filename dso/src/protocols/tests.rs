@@ -93,6 +93,7 @@ fn probe(levels: &[u16], pin: usize, (low, high): (f32, f32), noise: &mut Noise)
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Front {
     Digital,
+    /// The scope has four inputs. Pins beyond them stay on the pod.
     Analog,
     /// Even pins on the scope at half the pod's rate and over a shorter time, odd pins on the pod.
     Mixed,
@@ -111,13 +112,13 @@ impl Capture {
             let (ch, neg) = (i as u8, 2 * i as u8 + 1);
             let analog = |(threshold_v, hysteresis_v)| PinSource::Analog { ch, threshold_v, hysteresis_v };
             c.pins[i] = match front {
-                Front::Analog => {
+                Front::Analog if i < frames.len() => {
                     let samples = probe(levels, i, (0., 3.3), &mut noise);
                     let level = auto_threshold(&samples).unwrap();
                     frames[i] = frame(samples, self.dt, ORIGIN);
                     analog(level)
                 }
-                Front::Mixed if i % 2 == 0 => {
+                Front::Mixed if i % 2 == 0 && i < frames.len() => {
                     let samples: Vec<_> = probe(levels, i, (0., 1.8), &mut noise).into_iter().skip(8).step_by(2).collect();
                     let level = auto_threshold(&samples).unwrap();
                     frames[i] = frame(samples, self.dt * 2., ORIGIN + 8. * self.dt);
@@ -142,7 +143,7 @@ impl Capture {
         let logic = pod(levels.iter().map(|w| w << 5).collect(), self.dt);
         let (bus, ..) = SampledBus::capture(&c.pins, &frames, &logic)?;
         // On a differential source an unset CAN polarity reads the bus pair, so name the one drawn.
-        if front == Front::Differential && c.protocol == Protocol::Can {
+        if front == Front::Differential && matches!(c.protocol, Protocol::Can | Protocol::CanFd) {
             c.set("dominant", 1)?;
         }
         Ok((decode(&bus, &c)?, bus))
@@ -784,6 +785,913 @@ fn pwm_measures_and_dshot_checks_each_frame() {
     }
 }
 
+// ---- JTAG
+
+struct Jtag(Wire);
+impl Jtag {
+    fn clock(&mut self, tms: bool, tdi: bool, tdo: bool) {
+        self.0.set(0, false).set(1, tms).set(2, tdi).set(3, tdo).hold(8).set(0, true).hold(8);
+    }
+    fn walk(&mut self, tms: &[u8]) {
+        tms.iter().for_each(|t| self.clock(*t != 0, true, true));
+    }
+    /// From Run-Test/Idle through one scan and back. The last bit leaves the shift state.
+    fn scan(&mut self, instruction: bool, bits: usize, tdi: u128, tdo: u128, pause_after: usize) {
+        self.walk(if instruction { &[1, 1, 0, 0] } else { &[1, 0, 0] });
+        for i in 0..bits {
+            let pause = i + 1 == pause_after;
+            self.clock(i + 1 == bits || pause, tdi >> i & 1 != 0, tdo >> i & 1 != 0);
+            if pause {
+                self.walk(&[0, 0, 1, 0]);
+            }
+        }
+        self.walk(&[1, 0]);
+    }
+}
+
+#[test]
+fn jtag_scans_pauses_resets_and_states() {
+    let mut j = Jtag(Wire::idle(0, 32));
+    j.walk(&[1, 1, 1, 1, 1, 0]);
+    j.scan(true, 4, 0xE, 0x1, 0);
+    j.scan(false, 32, 0, 0x4BA0_0477, 0);
+    // The access port register of an ARM debug port is 35 bits long.
+    j.scan(false, 35, 0x5_1234_5678, 0x2_0000_0001, 20);
+    j.scan(false, 70, 0x2A_0123_4567_89AB_CDEF, 0x15_FFFF_0000_FFFF_0000, 0);
+    j.0.set(0, false).hold(40);
+    let scans = [
+        "2: Reset  Test-Logic-Reset",
+        "Command  0xE  IR", "1: Command  0x1  IR",
+        "Data  0x00000000  DR", "1: Data  0x4BA00477  DR",
+        "Data  0x512345678  DR", "1: Data  0x200000001  DR",
+        "Data  0x8123456789ABCDEF  DR", "1: Data  0x55FFFF0000FFFF0000  DR",
+        "Data  0x2A  DR continued", "1: Data  0x15  DR continued",
+    ];
+    let mut scans = scans.map(String::from);
+    // The first 64 bits of the long scan.
+    (scans[7], scans[8]) = ("Data  0x0123456789ABCDEF  DR".into(), "1: Data  0xFFFF0000FFFF0000  DR".into());
+    let scans: Vec<&str> = scans.iter().map(String::as_str).collect();
+    capture(Protocol::Jtag, &[("from", 1)], Wire { levels: j.0.levels.clone(), now: 0 }, 1e-8).check(&scans);
+
+    let mut j = Jtag(Wire::idle(0, 32));
+    j.scan(true, 5, 0x1F, 0x01, 0);
+    j.walk(&[1, 0, 0, 0, 0]);
+    let (levels, now) = (j.0.levels, j.0.now);
+    let all = capture(Protocol::Jtag, &[("states", 1)], Wire { levels: levels.clone(), now }, 1e-8).texts();
+    let states: Vec<_> = all.iter().filter_map(|t| t.strip_prefix("2: State  ")).collect();
+    assert_eq!(states, [
+        "Run-Test/Idle", "Select-DR-Scan", "Select-IR-Scan", "Capture-IR", "Shift-IR", "Exit1-IR", "Update-IR",
+        "Run-Test/Idle", "Select-DR-Scan", "Capture-DR", "Shift-DR",
+    ]);
+    // The record ends inside the last scan. Without a reset, no scan can be placed.
+    assert!(all.contains(&"Data  0x3  DR   capture ended".to_owned()), "{all:?}");
+    assert_eq!(capture(Protocol::Jtag, &[("from", 1)], Wire { levels, now }, 1e-8).texts(), [""; 0]);
+}
+
+// ---- USB
+
+/// The remainder of a plain polynomial division, for bits in the order they are sent.
+fn remainder(bits: &[bool], width: usize, polynomial: u64, start: u64) -> u64 {
+    bits.iter().fold(start, |r, bit| {
+        let out = (r >> (width - 1) & 1 != 0) != *bit;
+        (r << 1 ^ if out { polynomial } else { 0 }) & ((1 << width) - 1)
+    })
+}
+
+struct Usb {
+    wire: Wire,
+    /// D+ is high while a full-speed bus rests, D- at low speed.
+    full: bool,
+    unit: usize,
+}
+impl Usb {
+    fn new(full: bool, unit: usize) -> Self {
+        Self { wire: Wire::idle(if full { 1 } else { 2 }, 60 * unit), full, unit }
+    }
+    fn line(&mut self, j: bool) {
+        // One line switches a sample before the other.
+        let plus = j == self.full;
+        self.wire.set(0, plus).hold(1).set(1, !plus).hold(self.unit - 1);
+    }
+    /// Sync, then the bits with a zero stuffed after six ones, unless `stuff` is false.
+    fn bits(&mut self, bits: &[bool], stuff: bool) {
+        let (mut j, mut ones) = (true, 0);
+        for bit in lsb(0x80, 8).chain(bits.iter().copied()) {
+            j ^= !bit;
+            self.line(j);
+            ones = if bit { ones + 1 } else { 0 };
+            if ones == 6 && stuff {
+                j = !j;
+                self.line(j);
+                ones = 0;
+            }
+        }
+    }
+    fn end(&mut self) {
+        let unit = self.unit;
+        self.wire.set(0, false).set(1, false).hold(2 * unit);
+        self.wire.set(if self.full { 0 } else { 1 }, true).hold(10 * unit);
+    }
+    fn packet(&mut self, bits: &[bool]) {
+        self.bits(bits, true);
+        self.end();
+    }
+}
+fn usb_token(pid: u64, value: u64, spoil: bool) -> Vec<bool> {
+    let fields: Vec<bool> = lsb(value, 11).collect();
+    let crc = !remainder(&fields, 5, 0x05, 0x1F) & 0x1F;
+    lsb(pid, 8).chain(fields).chain(msb(crc ^ u64::from(spoil), 5)).collect()
+}
+fn usb_data(pid: u64, data: &[u8], spoil: bool) -> Vec<bool> {
+    let fields: Vec<bool> = data.iter().flat_map(|b| lsb((*b).into(), 8)).collect();
+    let crc = !remainder(&fields, 16, 0x8005, 0xFFFF) & 0xFFFF;
+    lsb(pid, 8).chain(fields).chain(msb(crc ^ u64::from(spoil), 16)).collect()
+}
+
+#[test]
+fn usb_transactions_at_both_speeds() {
+    // A setup token to address and endpoint zero is 2D 00 10 on every bus analyser.
+    assert_eq!(usb_token(0x2D, 0, false), lsb(0x10_002D, 24).collect::<Vec<_>>());
+    let request = [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x40, 0x00];
+    for (full, dt) in [(true, 1. / 192e6), (false, 1. / 24e6)] {
+        let mut u = Usb::new(full, 16);
+        u.packet(&usb_token(0x2D, 0, false));
+        u.packet(&usb_data(0xC3, &request, false));
+        u.packet(&lsb(0xD2, 8).collect::<Vec<_>>());
+        u.packet(&usb_token(0x69, 0x05 | 0x1 << 7, false));
+        // Ones across bytes need stuffing.
+        u.packet(&usb_data(0x4B, &[0xFF, 0xFF, 0x3F], false));
+        u.packet(&lsb(0x5A, 8).collect::<Vec<_>>());
+        u.packet(&usb_token(0xA5, 0x53A, false));
+        let c = capture(Protocol::Usb, &[], u.wire, dt);
+        let texts = c.texts();
+        let crcs: Vec<_> = texts.iter().filter(|t| t.starts_with("CRC")).cloned().collect();
+        assert_eq!((crcs.len(), crcs[0].as_str(), crcs[1].as_str()), (5, "CRC  0x02", "CRC  0x94DD"));
+        c.check(&[
+            "Sync  0x80", "Command  0x2D  SETUP", "ID  0x00  address", "Control  0x0  endpoint", &crcs[0], "Stop  EOP",
+            "Sync  0x80", "Command  0xC3  DATA0",
+            "Data  0x80", "Data  0x06", "Data  0x00", "Data  0x01", "Data  0x00", "Data  0x00", "Data  0x40", "Data  0x00", &crcs[1], "Stop  EOP",
+            "Sync  0x80", "Acknowledge  0xD2  ACK", "Stop  EOP",
+            "Sync  0x80", "Command  0x69  IN", "ID  0x05  address", "Control  0x1  endpoint", &crcs[2], "Stop  EOP",
+            "Sync  0x80", "Command  0x4B  DATA1", "Data  0xFF", "Data  0xFF", "Data  0x3F", &crcs[3], "Stop  EOP",
+            "Sync  0x80", "Acknowledge  0x5A  NAK", "Stop  EOP",
+            "Sync  0x80", "Command  0xA5  SOF", "Frame  0x53A  frame number", &crcs[4], "Stop  EOP",
+        ]);
+        assert_eq!(c.decode(Front::Analog).unwrap().0.note, if full { "full speed" } else { "low speed" });
+    }
+}
+
+#[test]
+fn usb_checksum_stuffing_identifier_and_reset_errors() {
+    let mut u = Usb::new(true, 16);
+    u.packet(&usb_token(0xE1, 0x123, true));
+    u.packet(&usb_data(0xC3, &[1, 2], true));
+    u.packet(&lsb(0xD3, 8).collect::<Vec<_>>());
+    u.bits(&usb_data(0xC3, &[0x55, 0xFF, 0xFF], false), false);
+    u.end();
+    u.wire.set(0, false).hold(16 * 60).set(0, true).hold(16 * 20);
+    u.packet(&lsb(0x1E, 8).collect::<Vec<_>>());
+    u.bits(&usb_data(0x4B, &[7], false)[..12], true);
+    let c = capture(Protocol::Usb, &[], u.wire, 1. / 192e6);
+    let texts = c.texts();
+    let bad: Vec<_> = texts.iter().filter(|t| t.contains("   ") || t.starts_with("Reset")).map(String::as_str).collect();
+    assert!(bad[0].starts_with("CRC") && bad[0].ends_with("CRC-5") && bad[1].ends_with("CRC-16"), "{bad:?}");
+    assert_eq!(bad[2..4], ["Command  0xD3   packet identifier", "Bus error   bit stuffing"]);
+    assert!(bad[4].starts_with("Reset  5.0"), "{bad:?}");
+    assert_eq!(bad[5..], ["Partial word   capture ended"]);
+    assert!(texts.contains(&"Data  0x55".to_owned()) && texts.contains(&"Acknowledge  0x1E  STALL".to_owned()));
+    for front in [Front::Analog, Front::Mixed, Front::Differential] {
+        assert_eq!(texts_of(&c, front), texts, "{front:?}");
+    }
+
+    // A hub passes on a low-speed packet after this one, eight times slower on the same levels.
+    let mut u = Usb::new(true, 8);
+    u.bits(&lsb(0x3C, 8).collect::<Vec<_>>(), true);
+    u.line(true);
+    u.wire.hold(8 * 8);
+    u.unit = 64;
+    u.packet(&usb_token(0x69, 0x81, false));
+    let texts = capture(Protocol::Usb, &[("speed", 2)], u.wire, 1. / 96e6).texts();
+    assert_eq!(texts[..5], ["Sync  0x80", "Command  0x3C  PRE", "Sync  0x80", "Command  0x69  IN", "ID  0x01  address"]);
+}
+fn texts_of(c: &Capture, front: Front) -> Vec<String> {
+    texts(&c.decode(front).unwrap().0)
+}
+
+// ---- CAN FD
+
+/// What to spoil in a frame.
+#[derive(Clone, Copy, PartialEq)]
+enum Spoil {
+    Nothing,
+    Crc,
+    StuffCount,
+    FixedStuff,
+}
+/// A CAN FD frame as sent. The second value tells the bits that run at the data rate.
+fn can_fd_bits(id: u64, extended: bool, switch: bool, data: &[u8], iso: bool, spoil: Spoil) -> Vec<(bool, bool)> {
+    let code = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64].iter().position(|n| *n == data.len()).unwrap();
+    let mut bits = vec![false];
+    if extended {
+        bits.extend(msb(id >> 18, 11).chain([true, true]).chain(msb(id, 18)).chain([false]));
+    } else {
+        bits.extend(msb(id, 11).chain([false, false]));
+    }
+    bits.extend([true, false, switch]);
+    let arbitration = bits.len();
+    bits.push(false);
+    bits.extend(msb(code as u64, 4).chain(data.iter().flat_map(|b| msb((*b).into(), 8))));
+    let (mut sent, mut stuffed, mut fast) = (Vec::new(), 0u64, 0);
+    for (i, bit) in bits.iter().enumerate() {
+        if i == arbitration {
+            fast = sent.len();
+        }
+        sent.push(*bit);
+        // The fixed stuff bit takes the place of one after the last data bit.
+        if i + 1 < bits.len() && sent.len() >= 5 && sent[sent.len() - 5..].iter().all(|b| b == bit) {
+            sent.push(!bit);
+            stuffed += 1;
+        }
+    }
+    let (width, polynomial) = if data.len() <= 16 { (17, 0x1685B) } else { (21, 0x102899) };
+    let mut tail = Vec::new();
+    let mut start = 0;
+    if iso {
+        let gray: u64 = [0b000, 0b001, 0b011, 0b010, 0b110, 0b111, 0b101, 0b100][(stuffed % 8) as usize];
+        let count = gray << 1 | u64::from(gray.count_ones() % 2);
+        tail.extend(msb(if spoil == Spoil::StuffCount { count ^ 1 } else { count }, 4));
+        start = 1 << (width - 1);
+    }
+    let covered: Vec<bool> = sent.iter().chain(&tail).copied().collect();
+    let crc = remainder(&covered, width, polynomial, start);
+    tail.extend(msb(crc ^ u64::from(spoil == Spoil::Crc), width));
+    for four in tail.chunks(4) {
+        let stuff = !sent[sent.len() - 1];
+        sent.push(stuff != (spoil == Spoil::FixedStuff));
+        sent.extend(four);
+    }
+    let slow = sent.len();
+    sent.extend([true, false, true]);
+    sent.extend([true; 10]);
+    sent.into_iter().enumerate().map(|(i, bit)| (bit, switch && (fast..slow).contains(&i))).collect()
+}
+/// Draws frames with 64 samples per nominal bit and 16 per data bit, both sampled at 75 %.
+fn can_fd(w: &mut Wire, bits: &[(bool, bool)]) {
+    for (i, (bit, fast)) in bits.iter().enumerate() {
+        let next = bits.get(i + 1).is_some_and(|b| b.1);
+        let samples = match (fast, next) {
+            (false, true) => 48 + 4,
+            (false, false) => 64,
+            (true, _) => 16,
+        };
+        // The bit after the data phase starts at its rate and ends at the nominal one.
+        let after = i > 0 && bits[i - 1].1 && !fast;
+        w.set(0, *bit).hold(if after { 12 + 16 } else { samples });
+    }
+}
+
+#[test]
+fn can_checksums_match_their_published_check_values() {
+    // The remainder of the digits 1 to 9 from a zero start.
+    let digits: Vec<bool> = b"123456789".iter().flat_map(|b| msb((*b).into(), 8)).collect();
+    let check = |i: usize| remainder(&digits, can::CRCS[i].0 as usize, can::CRCS[i].1.into(), 0);
+    assert_eq!([check(0), check(1), check(2)], [0x059E, 0x04F03, 0x0ED841]);
+}
+
+#[test]
+fn can_fd_rate_switch_lengths_and_both_checksums() {
+    let long: Vec<u8> = (0..64).map(|i: u8| if i % 8 < 4 { 0 } else { i.wrapping_mul(37) }).collect();
+    let mut w = Wire::idle(1, 1200);
+    can_fd(&mut w, &can_fd_bits(0x123, false, true, &[0x11, 0, 0, 0xFF, 0xFF], true, Spoil::Nothing));
+    can_fd(&mut w, &can_fd_bits(0x18DA_F110, true, true, &long[..12], true, Spoil::Nothing));
+    can_fd(&mut w, &can_fd_bits(0x7F0, false, true, &long, true, Spoil::Nothing));
+    can_fd(&mut w, &can_fd_bits(0x040, false, false, &long[..20], true, Spoil::Nothing));
+    // A classic frame on the same bus.
+    w.bits(0, can_bits(0x2A, false, false, &[7], false, true), 64);
+    w.hold(800);
+    let c = capture(Protocol::CanFd, &[], w, 1. / 32e6);
+    let texts = c.texts();
+    let bytes = |n: usize| long[..n].iter().map(|b| format!("Data  0x{b:02X}"));
+    let sums: Vec<&String> = texts.iter().filter(|t| t.starts_with("CRC") || t.starts_with("Checksum")).collect();
+    assert_eq!(sums.len(), 9, "{texts:?}");
+    for (sum, name) in sums.iter().zip(["count", "CRC-17", "count", "CRC-17", "count", "CRC-21", "count", "CRC-21"]) {
+        assert!(sum.ends_with(name) && !sum.contains("   "), "{sum}");
+    }
+    let mut expected: Vec<String> = Vec::new();
+    let mut frame = |id: &str, flags: Option<&str>, length: &str, data: Vec<String>, sums: &[&String]| {
+        expected.extend(["Start".into(), format!("ID  {id}")]);
+        expected.extend(flags.map(|f| format!("Control  {f}")));
+        expected.push(format!("Control  {length}"));
+        expected.extend(data);
+        expected.extend(sums.iter().map(|s| s.to_string()));
+        expected.push("Acknowledge   ACK".into());
+    };
+    let switched = Some("0x2  FD rate switch");
+    frame("0x123", switched, "0x5  5 bytes", [0x11, 0, 0, 0xFF, 0xFF].map(|b| format!("Data  0x{b:02X}")).into(), &sums[..2]);
+    frame("0x18DAF110", switched, "0x9  12 bytes", bytes(12).collect(), &sums[2..4]);
+    frame("0x7F0", switched, "0xF  64 bytes", bytes(64).collect(), &sums[4..6]);
+    frame("0x040", Some("0x0  FD"), "0xB  20 bytes", bytes(20).collect(), &sums[6..8]);
+    frame("0x02A", None, "0x1  length", vec!["Data  0x07".into()], &sums[8..]);
+    c.check(&expected.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(c.decode(Front::Analog).unwrap().0.note, "measured 500000 and 2000000 bit/s");
+}
+
+#[test]
+fn can_fd_reports_damaged_checksums_and_stuffing() {
+    let last = |bits: Vec<(bool, bool)>, crc: u32| {
+        let mut w = Wire::idle(1, 1200);
+        can_fd(&mut w, &bits);
+        w.hold(1200);
+        let params = [("bitrate", 500_000), ("data_bitrate", 2_000_000), ("crc", crc)];
+        let texts = capture(Protocol::CanFd, &params, w, 1. / 32e6).texts();
+        texts.into_iter().filter(|t| t.contains("   ")).collect::<Vec<_>>()
+    };
+    let bits = |bytes: usize, iso: bool, spoil: Spoil| can_fd_bits(0x55, false, true, &[0xA0; 64][..bytes], iso, spoil);
+    let ends = |errors: Vec<String>, wanted: &[&str]| {
+        assert_eq!(errors.len(), wanted.len(), "{errors:?}");
+        assert!(errors.iter().zip(wanted).all(|(e, w)| e.ends_with(w)), "{errors:?}");
+    };
+    ends(last(bits(16, true, Spoil::Nothing), 0), &["ACK"]);
+    ends(last(bits(16, true, Spoil::Crc), 0), &["   CRC-17", "ACK"]);
+    ends(last(bits(32, true, Spoil::Crc), 0), &["   CRC-21", "ACK"]);
+    ends(last(bits(16, true, Spoil::StuffCount), 0), &["   stuff count", "ACK"]);
+    ends(last(bits(8, true, Spoil::FixedStuff), 0), &["   bit stuffing"]);
+    ends(last(bits(16, false, Spoil::Nothing), 1), &["ACK"]);
+    ends(last(bits(32, false, Spoil::Nothing), 1), &["ACK"]);
+}
+
+// ---- QSPI
+
+/// One transaction. Each step sends the bits of a value over so many lines, high bits first.
+fn flash(w: &mut Wire, steps: &[(usize, u64, usize)]) {
+    w.set(5, false).hold(8);
+    for &(lines, value, bits) in steps {
+        for k in (0..bits / lines).rev() {
+            for line in 0..lines {
+                w.set(1 + line, value >> (k * lines + line) & 1 != 0);
+            }
+            w.hold(8).set(0, true).hold(8).set(0, false);
+        }
+    }
+    w.hold(8).set(5, true).hold(60);
+}
+
+#[test]
+fn qspi_reads_in_every_width_and_known_opcodes() {
+    let mut w = Wire::idle(1 << 5, 40);
+    flash(&mut w, &[(1, 0x06, 8)]);
+    // The flash answers on the second line, bit by bit.
+    let answer = |v: u64, bits: usize| (0..bits).fold(0, |all, i| all | (v >> i & 1) << (2 * i + 1));
+    flash(&mut w, &[(1, 0x9F, 8), (2, answer(0xEF4018, 24), 48)]);
+    flash(&mut w, &[(1, 0x03, 8), (1, 0x012345, 24), (2, answer(0xA5, 8), 16)]);
+    flash(&mut w, &[(1, 0x02, 8), (1, 0x000100, 24), (1, 0xC3, 8)]);
+    flash(&mut w, &[(1, 0x20, 8), (1, 0x00F000, 24)]);
+    flash(&mut w, &[(1, 0x3B, 8), (1, 0x000010, 24), (1, 0, 8), (2, 0x96A5, 16)]);
+    flash(&mut w, &[(1, 0x6B, 8), (1, 0x000020, 24), (1, 0, 8), (4, 0x5AF0, 16)]);
+    flash(&mut w, &[(1, 0xBB, 8), (2, 0x000030, 24), (2, 0xF0, 8), (2, 0x3C, 8)]);
+    // The mode byte keeps the read going, so the next transaction has no opcode.
+    flash(&mut w, &[(1, 0xEB, 8), (4, 0x123456, 24), (4, 0xA5, 8), (4, 0, 16), (4, 0xDEAD, 16)]);
+    flash(&mut w, &[(4, 0x123458, 24), (4, 0xFF, 8), (4, 0, 16), (4, 0xBE, 8)]);
+    flash(&mut w, &[(1, 0x05, 8), (2, answer(0x02, 8), 16)]);
+    capture(Protocol::Qspi, &[], w, 1e-8).check(&[
+        "Command  0x06  Write enable",
+        "Command  0x9F  JEDEC ID", "1: Data  0xEF", "1: Data  0x40", "1: Data  0x18",
+        "Command  0x03  Read", "Control  0x012345  address", "1: Data  0xA5",
+        "Command  0x02  Page program", "Control  0x000100  address", "Data  0xC3",
+        "Command  0x20  Sector erase", "Control  0x00F000  address",
+        "Command  0x3B  Dual output read", "Control  0x000010  address", "Control  dummy", "1: Data  0x96", "1: Data  0xA5",
+        "Command  0x6B  Quad output read", "Control  0x000020  address", "Control  dummy", "1: Data  0x5A", "1: Data  0xF0",
+        "Command  0xBB  Dual I/O read", "Control  0x000030  address", "Control  0xF0  mode", "1: Data  0x3C",
+        "Command  0xEB  Quad I/O read", "Control  0x123456  address", "Control  0xA5  continuous read", "Control  dummy", "1: Data  0xDE", "1: Data  0xAD",
+        "Control  0x123458  address", "Control  0xFF  mode", "Control  dummy", "1: Data  0xBE",
+        "Command  0x05  Read status", "1: Data  0x02",
+    ]);
+}
+
+#[test]
+fn qspi_settings_describe_unknown_opcodes_and_missing_lines() {
+    let mut w = Wire::idle(1 << 5, 40);
+    flash(&mut w, &[(1, 0xE7, 8), (4, 0x00AB_CDEF, 24), (4, 0, 8), (4, 0x1234, 16)]);
+    flash(&mut w, &[(1, 0xB7, 8)]);
+    flash(&mut w, &[(1, 0x03, 8), (1, 0x0112_2334, 32), (1, 0x5, 3)]);
+    let mut c = capture(Protocol::Qspi, &[("lanes", 144), ("address", 24), ("dummy", 2)], w, 1e-8);
+    c.config.set("address", 24).unwrap();
+    assert_eq!(c.texts()[..5], ["Command  0xE7", "Control  0xABCDEF  address", "Control  dummy", "Data  0x12", "Data  0x34"]);
+    c.config.set("address", 0).unwrap();
+    let texts = c.texts();
+    assert_eq!(texts[texts.len() - 4..], ["Command  0xB7  Enter 4-byte mode", "Command  0x03  Read", "Control  0x01122334  address", "Partial word   select released"]);
+    let mut w = Wire::idle(1 << 5, 40);
+    flash(&mut w, &[(1, 0x6B, 8), (1, 0, 24), (1, 0, 8), (4, 0x5A, 8)]);
+    let mut c = capture(Protocol::Qspi, &[], w, 1e-8);
+    c.config.pins[4] = PinSource::Unassigned;
+    assert_eq!(c.texts(), ["Command  0x6B  Quad output read   needs IO2 and IO3"]);
+}
+
+// ---- Parallel
+
+/// The pins that carry a word's bits, with bit 0 on pin 2 and the top two on pins 1 and 0.
+fn parallel_levels(word: u16) -> u16 {
+    word << 2 | (word >> 14 & 1) << 1 | word >> 15
+}
+
+#[test]
+fn parallel_words_at_clock_edges_and_changes() {
+    let words = [0x3u16, 0xA, 0x5, 0x5, 0xF];
+    for (clock, edges) in [(1, 1), (2, 1), (3, 2)] {
+        let mut w = Wire::idle(0, 40);
+        w.set(0, clock == 2);
+        // The enable covers all but the last word.
+        w.set(1, true).hold(20);
+        for (i, word) in words.iter().enumerate() {
+            w.now = w.now & 3 | word << 2;
+            w.set(1, i != 4);
+            w.hold(10).set(0, clock != 2).hold(10);
+            if edges == 1 {
+                w.set(0, clock == 2).hold(4);
+            } else {
+                w.now = w.now & 3 | (word ^ 0xF) << 2;
+                w.hold(10).set(0, false).hold(10);
+            }
+        }
+        w.hold(40);
+        let mut c = capture(Protocol::Parallel, &[("clock", clock), ("enable", 1), ("bits", 4)], w, 1e-8);
+        for (i, pin) in c.config.pins.iter_mut().enumerate() {
+            *pin = if i < 6 { PinSource::Logic(i as u8) } else { PinSource::Unassigned };
+        }
+        let expected = words[..4].iter().flat_map(|v| if edges == 1 { vec![*v] } else { vec![*v, v ^ 0xF] });
+        let expected: Vec<_> = expected.map(|v| format!("Data  0x{v:X}")).collect();
+        c.check(&expected.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn parallel_buses_of_eight_and_sixteen_bits() {
+    let read = |pins: usize, params: &[(&str, u32)], levels: Vec<u16>| {
+        let mut c = Config::new(Protocol::Parallel);
+        params.iter().for_each(|(key, value)| c.set(key, *value).unwrap());
+        for (i, pin) in c.pins.iter_mut().enumerate() {
+            *pin = if i < pins { PinSource::Logic(i as u8) } else { PinSource::Unassigned };
+        }
+        let (bus, ..) = SampledBus::capture(&c.pins, &Frames::default(), &pod(levels, 1e-8)).unwrap();
+        decode(&bus, &c).map(|r| texts(&r))
+    };
+    // Lines that switch at different times pass through 0xBEFF, which does not last.
+    let words = [(0x1234u16, 20), (0xBEFF, 1), (0xBEEF, 20), (0x8001, 20), (0x4000, 20)];
+    let levels: Vec<u16> = words.iter().flat_map(|(w, n)| vec![parallel_levels(*w); *n]).collect();
+    let changes = [("clock", 0), ("bits", 16)];
+    assert_eq!(read(16, &changes, levels.clone()).unwrap(), ["Data  0x1234", "Data  0xBEEF", "Data  0x8001", "Data  0x4000"]);
+    assert_eq!(read(16, &[("clock", 0), ("bits", 16), ("settle", 1)], levels.clone()).unwrap().len(), 5);
+    let clocked: Vec<u16> = [0x5Au16, 0xC3].iter().flat_map(|w| [w << 2, w << 2 | 1].map(|v| [v; 10])).flatten().collect();
+    assert_eq!(read(10, &[], clocked).unwrap(), ["Data  0x5A", "Data  0xC3"]);
+    assert!(read(16, &[("bits", 16)], levels.clone()).unwrap_err().contains("every change"));
+    assert!(read(9, &[], levels).unwrap_err().ends_with("B7"));
+}
+
+// ---- Quadrature
+
+/// Steps through the cycle that A leads, forward or back.
+fn quadrature(w: &mut Wire, at: &mut usize, steps: i32, samples: usize) {
+    for _ in 0..steps.abs() {
+        *at = if steps > 0 { *at + 1 } else { *at + 3 } % 4;
+        w.set(0, matches!(*at, 1 | 2)).set(1, matches!(*at, 2 | 3)).hold(samples);
+    }
+}
+
+#[test]
+fn quadrature_counts_turns_speed_index_and_lost_steps() {
+    let mut w = Wire::idle(0, 100);
+    let mut at = 0;
+    quadrature(&mut w, &mut at, 6, 100);
+    w.set(2, true).hold(30).set(2, false).hold(20);
+    quadrature(&mut w, &mut at, -3, 100);
+    // Both lines at once.
+    w.now ^= 3;
+    at = (at + 2) % 4;
+    w.hold(100);
+    quadrature(&mut w, &mut at, 1, 100);
+    let wire = |w: &Wire| Wire { levels: w.levels.clone(), now: w.now };
+    let read = |params: &[(&str, u32)], front| {
+        let mut c = capture(Protocol::Quadrature, params, wire(&w), 1e-5);
+        c.config.pins[2] = PinSource::Logic(2);
+        let events = c.decode(front).unwrap().0.events;
+        events.into_iter().map(|e| match e.detail {
+            Detail::Step { clockwise, count, .. } => format!("{}{count}", if clockwise { "CW " } else { "CCW " }),
+            Detail::Index { number, count } => format!("Z{number} {count}"),
+            _ => e.error.into(),
+        }).collect::<Vec<_>>()
+    };
+    let x4 = ["CW 1", "CW 2", "CW 3", "CW 4", "CW 5", "CW 6", "Z1 6", "CCW -1", "CCW -2", "CCW -3", "invalid transition", "CW -2"];
+    for front in [Front::Digital, Front::Analog] {
+        assert_eq!(read(&[], front), x4, "{front:?}");
+    }
+    // Lines sampled by two clocks never change in the same sample.
+    assert_eq!(read(&[], Front::Mixed)[..10], x4[..10]);
+    assert_eq!(read(&[("index", 1)], Front::Digital)[7..], ["CCW 5", "CCW 4", "CCW 3", "invalid transition", "CW 4"]);
+    assert_eq!(read(&[("count", 2)], Front::Digital), ["CW 1", "CW 2", "CW 3", "Z1 3", "CCW -1", "invalid transition"]);
+    assert_eq!(read(&[("count", 1), ("direction", 1)], Front::Digital), ["CCW -1", "CCW -2", "Z1 -2", "CW 1", "invalid transition"]);
+    // A step each millisecond, 96 to a turn.
+    let c = capture(Protocol::Quadrature, &[], wire(&w), 1e-5);
+    assert_eq!(c.texts()[1], "Step  CW count 2 1000.0 steps/s 625.0 rpm");
+}
+
+// ---- Infrared
+
+/// Draws marks and spaces in microseconds on a line that rests high, as a receiver's does.
+fn infrared(w: &mut Wire, times: &[u32], per_us: f64) {
+    for (i, us) in times.iter().enumerate() {
+        w.set(0, i % 2 == 1).hold((f64::from(*us) * per_us) as usize);
+    }
+    w.set(0, true);
+}
+fn nec(bytes: [u8; 4]) -> Vec<u32> {
+    let bits = bytes.into_iter().flat_map(|b| lsb(b.into(), 8)).flat_map(|b| [560, if b { 1690 } else { 560 }]);
+    [9000, 4500].into_iter().chain(bits).chain([560]).collect()
+}
+fn sirc(word: u64, bits: usize) -> Vec<u32> {
+    [2400].into_iter().chain(lsb(word, bits).flat_map(|b| [600, if b { 1200 } else { 600 }])).collect()
+}
+/// Halves of 889 µs, joined where the level stays. The first is a space nobody sees.
+fn rc5(word: u64) -> Vec<u32> {
+    let halves: Vec<bool> = msb(word, 14).flat_map(|b| [!b, b]).collect();
+    let mut times: Vec<u32> = halves[1..].chunk_by(|a, b| a == b).map(|h| 889 * h.len() as u32).collect();
+    if times.len() % 2 == 0 {
+        times.pop();
+    }
+    times
+}
+
+#[test]
+fn infrared_remotes_are_told_apart_and_checked() {
+    let mut w = Wire::idle(1, 3000);
+    let rest = 1500;
+    let frames = [
+        nec([0x04, 0xFB, 0x08, 0xF7]),
+        vec![9000, 2250, 560],
+        nec([0x34, 0x12, 0x15, 0xEA]),
+        nec([0x04, 0xFB, 0x08, 0xF6]),
+        // Start bits, toggle, address 5, command 35.
+        rc5(0b11_1_00101_110101),
+        rc5(0b10_0_00101_000001),
+        sirc(1 << 7 | 0x15, 12),
+        sirc(0xA7 << 7 | 0x2E, 15),
+        sirc(0x9C << 12 | 0x1A << 7 | 0x33, 20),
+        sirc(0, 9),
+    ];
+    for times in &frames {
+        infrared(&mut w, times, 0.05);
+        w.hold(rest);
+    }
+    let expected = [
+        "Sync  NEC", "ID  0x04  address", "Command  0x08",
+        "Repeat  NEC",
+        "Sync  NEC", "ID  0x1234  extended address", "Command  0x15",
+        "Sync  NEC", "ID  0x04  address", "Command  0x08   inverted command",
+        "Sync  RC-5", "Control  0x1  toggle", "ID  0x05  address", "Command  0x35",
+        "Sync  RC-5X", "Control  0x0  toggle", "ID  0x05  address", "Command  0x41",
+        "Sync  SIRC-12", "Command  0x15", "ID  0x01  address",
+        "Sync  SIRC-15", "Command  0x2E", "ID  0xA7  address",
+        "Sync  SIRC-20", "Command  0x33", "ID  0x1A  address", "ID  0x9C  extended",
+        "Bus error   incomplete frame",
+    ];
+    capture(Protocol::Infrared, &[], w, 20e-6).check(&expected);
+
+    // A photodiode shows the 38 kHz carrier itself, and a set protocol accepts no other.
+    let mut w = Wire::idle(0, 20_000);
+    for (i, us) in nec([0x04, 0xFB, 0x08, 0xF7]).into_iter().enumerate() {
+        let from = w.levels.len();
+        w.hold(us as usize);
+        if i % 2 == 0 {
+            w.levels[from..].iter_mut().enumerate().for_each(|(k, v)| *v = u16::from(k % 26 < 9));
+        }
+    }
+    w.hold(20_000);
+    let mut c = capture(Protocol::Infrared, &[], w, 1e-6);
+    assert_eq!(c.texts(), expected[..3]);
+    c.config.set("protocol", 3).unwrap();
+    assert_eq!(c.texts(), ["Bus error   no SIRC leader"]);
+}
+
+// ---- Manchester
+
+/// Halves of ten samples. `one_rises` tells the convention.
+fn manchester(w: &mut Wire, bits: impl IntoIterator<Item = bool>, one_rises: bool) {
+    for bit in bits {
+        w.bits(0, [bit != one_rises, bit == one_rises], 10);
+    }
+}
+
+#[test]
+fn manchester_conventions_word_sizes_and_violations() {
+    // 20 samples a bit at 100 kbit/s.
+    let dt = 1. / 2e6;
+    for convention in [0, 1] {
+        for idle in [false, true] {
+            let mut w = Wire::idle(idle.into(), 200);
+            for bytes in [[0xA5u64, 0x3C, 0x00], [0xFF, 0x81, 0x7E]] {
+                manchester(&mut w, bytes.into_iter().flat_map(|b| msb(b, 8)), convention == 0);
+                w.set(0, idle).hold(200);
+            }
+            let c = capture(Protocol::Manchester, &[("convention", convention)], w, dt);
+            c.check(&["Data  0xA5", "Data  0x3C", "Data  0x00", "Data  0xFF", "Data  0x81", "Data  0x7E"]);
+            assert_eq!(c.decode(Front::Analog).unwrap().0.note, "measured 100000 bit/s");
+        }
+    }
+    let mut w = Wire::idle(0, 200);
+    manchester(&mut w, lsb(0xBEEF, 16), true);
+    // A bit without its middle edge, then the next word.
+    w.set(0, !(0xBEEF_u64 >> 15 & 1 != 0)).hold(20);
+    manchester(&mut w, lsb(0x1234, 16).chain([true, false, true]), true);
+    w.set(0, false).hold(200);
+    let c = capture(Protocol::Manchester, &[("bitrate", 100_000), ("bits", 16), ("order", 1)], w, dt);
+    c.check(&["Data  0xBEEF", "Bus error   phase violation", "Data  0x1234", "Partial word  0x5   incomplete word"]);
+}
+
+// ---- MDIO
+
+fn mdio(w: &mut Wire, preamble: usize, bits: impl IntoIterator<Item = bool>) {
+    for bit in std::iter::repeat_n(true, preamble).chain(bits) {
+        w.set(0, false).set(1, bit).hold(10).set(0, true).hold(10);
+    }
+    w.set(0, false).set(1, true).hold(20);
+}
+/// Start, operation, the two addresses, the turnaround and the data.
+fn mdio_frame(start: u64, operation: u64, phy: u64, register: u64, turn: u64, data: u64) -> impl Iterator<Item = bool> {
+    msb(start << 30 | operation << 28 | phy << 23 | register << 18 | turn << 16 | data, 32)
+}
+
+#[test]
+fn mdio_clause_22_and_45_frames() {
+    let mut w = Wire::idle(2, 60);
+    mdio(&mut w, 32, mdio_frame(1, 2, 0x01, 0x02, 0b10, 0x0141));
+    mdio(&mut w, 32, mdio_frame(1, 1, 0x01, 0x00, 0b10, 0x8000));
+    mdio(&mut w, 32, mdio_frame(1, 2, 0x1F, 0x11, 0b11, 0xFFFF));
+    mdio(&mut w, 32, mdio_frame(0, 0, 0x03, 0x01, 0b10, 0xA001));
+    mdio(&mut w, 32, mdio_frame(0, 2, 0x03, 0x07, 0b10, 0x1234));
+    mdio(&mut w, 32, mdio_frame(0, 1, 0x03, 0x1E, 0b01, 0x5555));
+    mdio(&mut w, 32, mdio_frame(1, 3, 0x03, 0x03, 0b10, 0xFFFF));
+    mdio(&mut w, 32, mdio_frame(0, 3, 0x03, 0x03, 0b10, 0x00FF));
+    // Too few ones, unless the setting allows it.
+    mdio(&mut w, 8, mdio_frame(1, 2, 0x02, 0x01, 0b10, 0x796D));
+    let mut c = capture(Protocol::Mdio, &[], w, 1e-8);
+    let start = |clause: &'static str| ["Sync  preamble", clause];
+    let mut expected = Vec::new();
+    let mut frame = |clause, rest: &[&'static str]| {
+        expected.extend(start(clause));
+        expected.extend(rest);
+    };
+    let (c22, c45) = ("Start  Clause 22", "Start  Clause 45");
+    frame(c22, &["Command  0x2  read", "ID  0x01  PHY", "Control  0x02  PHY ID 1", "Acknowledge  0x2   ACK", "Data  0x0141"]);
+    frame(c22, &["Command  0x1  write", "ID  0x01  PHY", "Control  0x00  Control", "Acknowledge  0x2", "Data  0x8000"]);
+    frame(c22, &["Command  0x2  read", "ID  0x1F  PHY", "Control  0x11  register", "Acknowledge  0x3   NACK   no response", "Data  0xFFFF"]);
+    frame(c45, &["Command  0x0  address", "ID  0x03  port", "Control  0x01  PMA/PMD", "Acknowledge  0x2", "Data  0xA001"]);
+    frame(c45, &["Command  0x2  post-read", "ID  0x03  port", "Control  0x07  Auto-negotiation", "Acknowledge  0x2   ACK", "Data  0x1234"]);
+    frame(c45, &["Command  0x1  write", "ID  0x03  port", "Control  0x1E  Vendor", "Acknowledge  0x1   turnaround", "Data  0x5555"]);
+    frame(c22, &["Command  0x3   invalid operation"]);
+    frame(c45, &["Command  0x3  read", "ID  0x03  port", "Control  0x03  PCS", "Acknowledge  0x2   ACK", "Data  0x00FF"]);
+    c.check(&expected);
+    c.config.set("preamble", 1).unwrap();
+    assert_eq!(c.texts().last().unwrap(), "Data  0x796D");
+}
+
+// ---- Modbus RTU
+
+/// A frame and its checksum, at 20 samples per bit, then a silence of five characters.
+fn modbus(w: &mut Wire, pin: usize, serial: Serial, body: &[u8], spoil: bool) {
+    let bits: Vec<bool> = body.iter().flat_map(|b| lsb((*b).into(), 8)).collect();
+    // The division leaves the checksum's high bit on the bit that is sent first.
+    let crc = remainder(&bits, 16, 0x8005, 0xFFFF).reverse_bits() >> 48;
+    let crc = (crc as u16 ^ u16::from(spoil)).to_le_bytes();
+    body.iter().chain(&crc).for_each(|b| serial.send(w, pin, (*b).into()));
+    w.hold(5 * 11 * serial.unit);
+}
+
+#[test]
+fn modbus_requests_responses_exceptions_and_checksums() {
+    // The published check value of the digits 1 to 9.
+    assert_eq!(b"123456789".iter().fold(0xFFFF, |c, b| crc16_reflected(c, *b)), 0x4B37);
+    let serial = Serial { parity: Some(false), ..SERIAL };
+    let mut w = Wire::idle(3, 1500);
+    modbus(&mut w, 0, serial, &[0x01, 0x03, 0x00, 0x00, 0x00, 0x0A], false);
+    modbus(&mut w, 0, serial, &[0x01, 0x03, 0x04, 0x12, 0x34, 0xBE, 0xEF], false);
+    modbus(&mut w, 0, serial, &[0x11, 0x01, 0x03, 0x00, 0x00, 0x18], false);
+    modbus(&mut w, 0, serial, &[0x11, 0x01, 0x03, 0xCD, 0x6B, 0x05], false);
+    modbus(&mut w, 0, serial, &[0x00, 0x10, 0x00, 0x01, 0x00, 0x01, 0x02, 0xCA, 0xFE], false);
+    modbus(&mut w, 0, serial, &[0x01, 0x83, 0x02], false);
+    modbus(&mut w, 0, serial, &[0x01, 0x06, 0x00, 0x07, 0x00, 0x03], true);
+    serial.send(&mut w, 0, 0x55);
+    w.hold(2000);
+    let mut c = capture(Protocol::Modbus, &[("parity", 1)], w, 1. / (20. * 19_200.));
+    c.check(&[
+        "ID  0x01", "Command  0x03  Read holding registers", "Control  0x0000  start address", "Control  0x000A  quantity", "CRC  0xCDC5",
+        "ID  0x01", "Command  0x03  Read holding registers", "Control  0x04  byte count", "Data  0x1234", "Data  0xBEEF", &c.texts()[10].clone(),
+        "ID  0x11", "Command  0x01  Read coils", "Control  0x0300  start address", "Control  0x0018  quantity", &c.texts()[15].clone(),
+        "ID  0x11", "Command  0x01  Read coils", "Control  0x03  byte count", "Data  0xCD", "Data  0x6B", "Data  0x05", &c.texts()[22].clone(),
+        "ID  0x00  broadcast", "Command  0x10  Write multiple registers", "Control  0x0001  start address", "Control  0x0001  quantity",
+        "Control  0x02  byte count", "Data  0xCAFE", &c.texts()[29].clone(),
+        "ID  0x01", "Command  0x83  Read holding registers   exception", "Data  0x02  illegal data address", "CRC  0xF1C0",
+        "ID  0x01", "Command  0x06  Write single register", "Control  0x0007  address", "Control  0x0003  value", &c.texts()[38].clone(),
+        "Partial word   short frame",
+    ]);
+    let texts = c.texts();
+    assert!([10, 15, 22, 29].iter().all(|i| texts[*i].starts_with("CRC") && !texts[*i].ends_with("CRC-16")) && texts[38].ends_with("   CRC-16"));
+    assert_eq!(c.decode(Front::Digital).unwrap().0.note, "measured 19200 baud");
+    // A record that starts inside a frame, and one wire for each direction.
+    c.wire.levels.drain(..1500 + 30);
+    assert_eq!(c.texts()[0], "Partial word   capture began inside");
+    let mut w = Wire::idle(3, 1500);
+    modbus(&mut w, 0, SERIAL, &[0x02, 0x05, 0x00, 0x01, 0xFF, 0x00], false);
+    modbus(&mut w, 1, SERIAL, &[0x02, 0x05, 0x00, 0x01, 0xFF, 0x00], false);
+    let mut c = capture(Protocol::Modbus, &[("baud", 9600)], w, 1. / (20. * 9600.));
+    c.config.pins[1] = PinSource::Logic(1);
+    let texts = c.texts();
+    assert_eq!((texts.len(), texts[3].as_str(), texts[8].as_str()), (10, "Control  0xFF00  value", "1: Control  0xFF00  value"));
+}
+
+// ---- DMX512
+
+#[test]
+fn dmx_breaks_marks_start_codes_and_slots() {
+    // 16 samples of 250 ns are one bit.
+    let dt = 250e-9;
+    let send = |w: &mut Wire, low: usize, high: usize, bytes: &[u8]| {
+        w.set(0, false).hold(low).set(0, true).hold(high);
+        bytes.iter().for_each(|b| Serial { unit: 16, stop: 32, ..SERIAL }.send(w, 0, (*b).into()));
+        w.hold(100);
+    };
+    let mut w = Wire::idle(1, 200);
+    // The end of a packet that began before the record has no known slots.
+    SERIAL_DMX.send(&mut w, 0, 0x99);
+    send(&mut w, 400, 48, &[0x00, 0xFF, 0x80, 0x00]);
+    send(&mut w, 240, 16, &[0xCC, 0x01]);
+    let c = capture(Protocol::Dmx, &[], w, dt);
+    let full: Vec<u8> = (0..=513).map(|i| if i == 0 { 0 } else { (i % 251) as u8 }).collect();
+    for front in [Front::Digital, Front::Analog, Front::Differential] {
+        let seen = texts_of(&c, front);
+        assert!(seen[0].starts_with("Break  ") && !seen[0].contains("short"), "{seen:?}");
+        assert!(seen[1].starts_with("Sync  ") && !seen[1].contains("short"));
+        assert_eq!(seen[2..6], ["Command  0x00  Dimmer", "Data  0xFF  slot 1", "Data  0x80  slot 2", "Data  0x00  slot 3"], "{front:?}");
+        assert!(seen[6].ends_with("   short break") && seen[7].ends_with("   short mark"));
+        assert_eq!(seen[8..], ["Command  0xCC  RDM", "Data  0x01  slot 1"]);
+    }
+    assert_eq!(c.texts()[..2], ["Break  100.0 µs", "Sync  12.00 µs"]);
+    let mut w = Wire::idle(1, 200);
+    send(&mut w, 400, 48, &full);
+    let texts = capture(Protocol::Dmx, &[], w, dt).texts();
+    assert_eq!(texts[514], format!("Data  0x{:02X}  slot 512", 512 % 251));
+    assert!(texts[515].ends_with("slot 513   more than 512 slots"));
+}
+const SERIAL_DMX: Serial = Serial { bits: 8, parity: None, unit: 16, stop: 32 };
+
+// ---- PS/2
+
+/// A frame from the device: 40 samples of 1 µs for each half of the clock.
+fn ps2(w: &mut Wire, byte: u64, spoil: bool) {
+    let parity = (byte.count_ones() % 2 == 0) != spoil;
+    for bit in [false].into_iter().chain(lsb(byte, 8)).chain([parity, true]) {
+        w.set(1, bit).hold(20).set(0, false).hold(40).set(0, true).hold(20);
+    }
+    w.set(1, true).hold(600);
+}
+/// The host takes the clock and the data line, then the device clocks its byte out.
+fn ps2_host(w: &mut Wire, byte: u64) {
+    w.set(0, false).hold(110).set(1, false).hold(10).set(0, true).hold(300);
+    let parity = byte.count_ones() % 2 == 0;
+    for bit in lsb(byte, 8).chain([parity, true]) {
+        w.set(0, false).hold(5).set(1, bit).hold(35).set(0, true).hold(40);
+    }
+    w.set(1, false).hold(5).set(0, false).hold(40).set(0, true).hold(5).set(1, true).hold(600);
+}
+
+#[test]
+fn ps2_keys_host_commands_and_parity() {
+    let mut w = Wire::idle(3, 300);
+    for byte in [0x1C, 0xF0, 0x1C, 0xE0, 0x75, 0xE0, 0xF0, 0x75] {
+        ps2(&mut w, byte, false);
+    }
+    ps2(&mut w, 0x5A, true);
+    ps2_host(&mut w, 0xED);
+    ps2(&mut w, 0xFA, false);
+    ps2_host(&mut w, 0x02);
+    ps2(&mut w, 0xFA, false);
+    // The clock stops after the start bit and two more.
+    for _ in 0..3 {
+        w.set(1, false).hold(20).set(0, false).hold(40).set(0, true).hold(20);
+    }
+    w.set(1, true).hold(600);
+    ps2(&mut w, 0x29, false);
+    capture(Protocol::Ps2, &[], w, 1e-6).check(&[
+        "Data  0x1C  A", "Data  0xF0  release", "Data  0x1C  A released",
+        "Data  0xE0  extended", "Data  0x75  Up", "Data  0xE0  extended", "Data  0xF0  release", "Data  0x75  Up released",
+        "Data  0x5A   parity",
+        "1: Command  0xED  Set lights   ACK", "Data  0xFA  acknowledge", "1: Data  0x02   ACK", "Data  0xFA  acknowledge",
+        "Partial word   clock paused",
+        "Data  0x29  Space",
+    ]);
+}
+
+#[test]
+fn ps2_mouse_packets() {
+    let mut w = Wire::idle(3, 300);
+    ps2_host(&mut w, 0xF4);
+    for byte in [0xFA, 0x19, 0xFB, 0x04, 0x0F, 0x28, 0x02, 0xF0, 0x01] {
+        ps2(&mut w, byte, false);
+    }
+    capture(Protocol::Ps2, &[("device", 2)], w, 1e-6).check(&[
+        "1: Command  0xF4  Enable   ACK", "Data  0xFA  acknowledge",
+        "Data  0x19  left", "Data  0xFB  X -5", "Data  0x04  Y +4", "Data  0x0F  Z -1",
+        "Data  0x28  no buttons", "Data  0x02  X +2", "Data  0xF0  Y -16", "Data  0x01  Z +1",
+    ]);
+}
+
+// ---- SD over SPI
+
+/// Bytes of both directions with the card selected.
+fn sd(w: &mut Wire, bytes: &[(u8, u8)]) {
+    w.set(2, false).hold(8);
+    for (mosi, miso) in bytes {
+        for (o, i) in msb((*mosi).into(), 8).zip(msb((*miso).into(), 8)) {
+            w.set(1, false).set(0, o).set(3, i).hold(8).set(1, true).hold(8);
+        }
+        w.set(1, false);
+    }
+    w.set(0, true).set(3, true).hold(8).set(2, true).hold(40);
+}
+/// A command, a byte of waiting and what the card sends back.
+fn sd_command(bytes: [u8; 6], reply: &[u8]) -> Vec<(u8, u8)> {
+    let sent = bytes.into_iter().map(|b| (b, 0xFF));
+    sent.chain([(0xFF, 0xFF)]).chain(reply.iter().map(|b| (0xFF, *b))).collect()
+}
+
+#[test]
+fn sd_card_start_up_and_checksums() {
+    // Published check values of the digits 1 to 9.
+    assert_eq!(b"123456789".iter().fold(0, |c, b| spi_sd::crc7(c, *b)) >> 1, 0x75);
+    assert_eq!(b"123456789".iter().fold(0, |c, b| spi_sd::crc16(c, *b)), 0x31C3);
+    let mut w = Wire::idle(0b1101, 60);
+    sd(&mut w, &sd_command([0x40, 0, 0, 0, 0, 0x95], &[0x01]));
+    sd(&mut w, &sd_command([0x48, 0, 0, 0x01, 0xAA, 0x87], &[0x01, 0, 0, 0x01, 0xAA]));
+    sd(&mut w, &sd_command([0x48, 0, 0, 0x01, 0xAA, 0x89], &[0x09]));
+    sd(&mut w, &sd_command([0x77, 0, 0, 0, 0, 0x65], &[0x01]));
+    // The card does not check this one, and the host sends a dummy.
+    sd(&mut w, &sd_command([0x69, 0x40, 0, 0, 0, 0xFF], &[0x00]));
+    sd(&mut w, &sd_command([0x7A, 0, 0, 0, 0, 0xFD], &[0x00, 0xC0, 0xFF, 0x80, 0x00]));
+    capture(Protocol::SdCard, &[], w, 1e-8).check(&[
+        "Command  0x00  CMD0 Go idle", "Control  0x00000000  argument", "CRC  0x4A", "1: Acknowledge  0x01  R1 idle",
+        "Command  0x08  CMD8 Send interface condition", "Control  0x000001AA  argument", "CRC  0x43", "1: Acknowledge  0x01  R1 idle",
+        "1: Control  0x000001AA  R7 interface",
+        "Command  0x08  CMD8 Send interface condition", "Control  0x000001AA  argument", "CRC  0x44   CRC-7",
+        "1: Acknowledge  0x09  R1 idle   command CRC",
+        "Command  0x37  CMD55 Application command", "Control  0x00000000  argument", "CRC  0x32", "1: Acknowledge  0x01  R1 idle",
+        "Command  0x29  ACMD41 Send operating condition", "Control  0x40000000  argument", "CRC  0x7F  not checked", "1: Acknowledge  0x00  R1 ready",
+        "Command  0x3A  CMD58 Read OCR", "Control  0x00000000  argument", "CRC  0x7E", "1: Acknowledge  0x00  R1 ready",
+        "1: Control  0xC0FF8000  R3 OCR",
+    ]);
+}
+
+#[test]
+fn sd_card_data_blocks_in_both_directions() {
+    let block: Vec<u8> = (0..16).map(|i| i * 17).collect();
+    let bits: Vec<bool> = block.iter().flat_map(|b| msb((*b).into(), 8)).collect();
+    let crc = (remainder(&bits, 16, 0x1021, 0) as u16).to_be_bytes();
+    let sealed = |crc: [u8; 2]| [0xFE].into_iter().chain(block.iter().copied()).chain(crc).collect::<Vec<u8>>();
+    let (good, bad) = (sealed(crc), sealed([crc[0], crc[1] ^ 1]));
+    let mut w = Wire::idle(0b1101, 60);
+    // Blocks of 16 bytes, then one read well, one badly, and one written twice.
+    sd(&mut w, &sd_command([0x50, 0, 0, 0, 16, 0xFF], &[0]));
+    for data in [&good, &bad] {
+        let reply: Vec<u8> = [0, 0xFF].iter().chain(data).copied().collect();
+        sd(&mut w, &sd_command([0x51, 0, 0, 2, 0, 0xFF], &reply));
+    }
+    for (data, answer) in [(&good, 0xE5), (&bad, 0xEB)] {
+        let mut bytes = sd_command([0x58, 0, 0, 2, 0, 0xFF], &[0, 0xFF]);
+        bytes.extend(data.iter().map(|b| (*b, 0xFF)));
+        bytes.extend([(0xFF, answer), (0xFF, 0), (0xFF, 0xFF)]);
+        sd(&mut w, &bytes);
+    }
+    let mut c = capture(Protocol::SdCard, &[], w, 1e-8);
+    let shown = |c: &Capture| c.texts().into_iter().filter(|t| !t.contains("argument") && !t.contains("0x7F")).collect::<Vec<_>>();
+    let sum = |crc: [u8; 2]| format!("CRC  0x{:04X}", u16::from_be_bytes(crc));
+    let (right, wrong) = (sum(crc), sum([crc[0], crc[1] ^ 1]));
+    let ready = "1: Acknowledge  0x00  R1 ready".to_owned();
+    let mut expected = vec!["Command  0x10  CMD16 Set block length".into(), ready.clone()];
+    for sum in [&right, &format!("{wrong}   CRC-16")] {
+        expected.extend(["Command  0x11  CMD17 Read single block".into(), ready.clone(), "1: Sync  0xFE  start block".into()]);
+        expected.extend(block.iter().map(|b| format!("1: Data  0x{b:02X}")));
+        expected.push(format!("1: {sum}"));
+    }
+    for (sum, answer) in [(&right, "1: Acknowledge  0xE5  accepted"), (&format!("{wrong}  not checked"), "1: Acknowledge  0xEB   CRC-16 refused")] {
+        expected.extend(["Command  0x18  CMD24 Write block".into(), ready.clone(), "Sync  0xFE  start block".into()]);
+        expected.extend(block.iter().map(|b| format!("Data  0x{b:02X}")));
+        expected.extend([sum.to_string(), answer.into()]);
+    }
+    assert_eq!(shown(&c), expected);
+    for front in [Front::Analog, Front::Mixed] {
+        assert_eq!(texts_of(&c, front), c.texts(), "{front:?}");
+    }
+    c.config.set("crc", 1).unwrap();
+    assert!(c.texts().contains(&format!("{wrong}   CRC-16")));
+}
+
 // ---- The front end
 
 #[test]
@@ -839,7 +1747,7 @@ fn thresholds_sources_and_settings() {
         }
         // Constant lines and a two-sample record are no traffic, and no reason to panic.
         for (levels, dt) in [(vec![0; 2], 1e-8), (vec![u16::MAX; 5000], 1e-8), (vec![0; 5000], 1e-8)] {
-            let bus = SampledBus { t0: 0., dt, levels, assigned: 0xF, differential: 0 };
+            let bus = SampledBus { t0: 0., dt, levels, assigned: u16::MAX, differential: 0 };
             let result = decode(&bus, &Config::new(protocol)).unwrap();
             assert!(result.events.iter().all(|e| e.end < bus.len()), "{}", spec.name);
         }
@@ -855,7 +1763,7 @@ fn random_levels_never_panic_and_stay_inside_the_record() {
             let word = (noise.next().abs() * 65535.) as u16;
             levels.resize(levels.len() + 1 + (noise.next().abs() * scale) as usize, word);
         }
-        let bus = SampledBus { t0: 0., dt: 1e-7, levels, assigned: 0xF, differential: 0 };
+        let bus = SampledBus { t0: 0., dt: 1e-7, levels, assigned: u16::MAX, differential: 0 };
         for protocol in Protocol::ALL {
             let base = Config::new(protocol);
             for (i, p) in protocol.spec().params.iter().enumerate() {

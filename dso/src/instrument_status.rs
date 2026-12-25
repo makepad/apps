@@ -1,4 +1,5 @@
 use super::*;
+use crate::pane_overlays::PaneOverlay;
 
 pub(super) fn status(vm: &mut ScriptVm) -> ScriptValue {
     let (frame, spectrum, trigger, channels, ethernet_ip, status, meter, menu, focus, mode, depth, display_fps) = vm.with_cx(|cx| {
@@ -52,10 +53,10 @@ pub(super) fn status(vm: &mut ScriptVm) -> ScriptValue {
             (s.preset(ch) == crate::Preset::Wave(RenderMode::Multimeter))
                 .then(|| s.pane_meter_readout(ch, s.meter_functions[ch.index()]))
         });
-        (s.channel_layout.name(), s.view_groups, Channel::ALL.map(|ch| s.channel_view_name(ch)), s.meter_functions, meters, frames, spectra,
-            s.active_channel(), Channel::ALL.map(|ch| s.channel_setup(ch)), s.phase_inputs, s.fft_markers, s.fft_comparison, comparisons, s.snapshot.as_ref().map_or_else(Default::default, |s| s.setup.options))
+        (s.shown_layout().name(), s.view_groups, Channel::ALL.map(|ch| s.channel_view_name(ch)), s.meter_functions, meters, frames, spectra,
+            s.active_channel(), Channel::ALL.map(|ch| s.channel_setup(ch)), s.phase_inputs, s.fft_markers, s.fft_comparison, comparisons, Channel::ALL.map(|ch| PaneOverlay::ALL.map(|kind| s.pane_overlay(ch, kind))), s.snapshot.as_ref().map_or_else(Default::default, |s| s.setup.options))
     }));
-    if let Some((layout, groups, modes, meter_functions, meters, frames, spectra, active, setups, phase_inputs, markers, compare_modes, comparisons, options)) = panes {
+    if let Some((layout, groups, modes, meter_functions, meters, frames, spectra, active, setups, phase_inputs, markers, compare_modes, comparisons, overlays, options)) = panes {
         let layout = vm.new_string(layout);
         vm.set_value_def(obj, id_lut!(channel_layout), layout);
         vm.set_value_def(obj, id_lut!(channel), active.map(|ch| ScriptValue::from(ch.number() as f64)).unwrap_or(NIL));
@@ -75,6 +76,7 @@ pub(super) fn status(vm: &mut ScriptVm) -> ScriptValue {
             vm.set_value_def(pane, id_lut!(probe_ratio), options[i].probe_ratio.map(ScriptValue::from).unwrap_or(NIL));
             let band = options[i].bandwidth.map(|b| vm.new_string(&b.token())).unwrap_or(NIL);
             vm.set_value_def(pane, id_lut!(bandwidth), band);
+            for (id, on) in [id_lut!(math_overlay), id_lut!(fft_overlay), id_lut!(la_overlay)].into_iter().zip(overlays[i]) { vm.set_value_def(pane, id, on); }
             vm.set_value_def(pane, id_lut!(fft_markers), markers[i]);
             let compare_mode = vm.new_string(compare_modes[i].name());
             vm.set_value_def(pane, id_lut!(fft_comparison), compare_mode);

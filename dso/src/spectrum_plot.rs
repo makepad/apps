@@ -409,6 +409,57 @@ fn trace_pixels(bins: &[f32], clip_floor: f32, trace: &mut [f32]) {
     }
 }
 
+pub(super) fn drawable(f: &Frame, s: &Spectrum) -> bool {
+    // The worker matched the frame to its selected FFT source. A RAW
+    // sidecar can coexist with the display record used for this scan.
+    f.channel == s.channel && s.bins_dbv.len() >= 2
+        && s.bin_hz.is_finite() && s.bin_hz > 0.0 && s.nyquist_hz.is_finite() && s.nyquist_hz > 0.0
+}
+
+/// The top of the dBV axis. It starts at the input range, latches the first measured scale and
+/// then only expands, when a stronger acquisition needs headroom.
+#[derive(Clone, Copy)]
+struct Reference { db: f32, saw_energy: bool }
+
+impl Reference {
+    fn new(frame: &Frame) -> Self {
+        let volts = (4.0 * frame.volts_per_div + frame.offset_volts.abs()).max(1e-12);
+        Self { db: ((20.0 * volts.log10()) / 10.0).ceil() as f32 * 10.0, saw_energy: false }
+    }
+
+    fn observe(&mut self, bins: &[f32]) {
+        let Some(peak) = bins.iter().copied().filter(|v| v.is_finite()).reduce(f32::max) else { return; };
+        let top = ((peak + 4.0) / 10.0).ceil() * 10.0;
+        if !self.saw_energy || top > self.db { self.db = top; }
+        self.saw_energy = true;
+    }
+}
+
+/// One spectrum as a line for another picture's grid, without a history of its own.
+pub(super) struct FftInk {
+    axes: (usize, usize, u64, [u64; 2]),
+    result: Option<u64>,
+    texture: Option<Texture>,
+    panel: Option<PanelTrace>,
+    reference: Reference,
+}
+
+impl FftInk {
+    /// Draws the line over what is there, in the theme's spectrum colours without a `color`.
+    pub(super) fn draw(&mut self, cx: &mut Cx2d, draw: &mut DrawSpectrumTrace, rect: Rect, pixel: f64, reference: f32, color: Option<Vec4f>, opacity: f32) {
+        let Some(texture) = &self.texture else { return; };
+        let (columns, height) = (self.axes.0, (rect.size.y / pixel) as f32);
+        draw.levels = vec4f(reference, height / RANGE_DB, columns as f32, height);
+        draw.style = vec2f(0.0, 0.0);
+        draw.tint = color.map_or_else(Vec4f::default, |c| vec4f(c.x, c.y, c.z, 1.0));
+        draw.opacity = opacity;
+        draw.draw_vars.set_texture(0, texture);
+        if let Some(panel) = &mut self.panel { panel.draw(cx, draw, rect, reference, columns, height, self.result.unwrap_or(0)); }
+        else { draw.draw_abs(cx, rect); }
+        (draw.tint, draw.opacity) = (Vec4f::default(), 1.0);
+    }
+}
+
 #[derive(Default)]
 struct ComparisonInk {
     key: Option<(u64,u64,CompareMode,u32)>,
@@ -569,8 +620,7 @@ pub(super) struct SpectrumHistory {
     flyout: Option<FlyoutRows>,
     history: Option<Texture>,
     suspended_rows: Vec<f32>,
-    reference_db: f32,
-    saw_energy: bool,
+    reference: Reference,
     hardware_id: Option<u64>,
     result_id: Option<u64>,
     next: usize,
@@ -586,8 +636,6 @@ impl SpectrumHistory {
         let history = Texture::new_with_format(cx, TextureFormat::VecRf32 {
             width, height, data: Some(vec![NO_ENERGY_DB; width * height]), updated: TextureUpdated::Full,
         });
-        let volts = (4.0 * frame.volts_per_div + frame.offset_volts.abs()).max(1e-12);
-        let reference_db = ((20.0 * volts.log10()) / 10.0).ceil() as f32 * 10.0;
         let flyout = match preview {
             Some(true) => Some(FlyoutRows::new(cx, width, axes.capacity, None)),
             Some(false) => None,
@@ -595,7 +643,7 @@ impl SpectrumHistory {
             None => None,
         };
         Self { axes, reveal: RowReveal::new(frame.hardware_fps), time_axis: horizontal.then(ScrollTime::default), trace,
-            panel_trace: (!horizontal && !desktop && preview.is_none()).then(|| PanelTrace::new(cx)), comparison: ComparisonInk::default(), flyout, history: Some(history), suspended_rows: Vec::new(), reference_db, saw_energy: false, hardware_id: None, result_id: None, next: 0, occupied: 0 }
+            panel_trace: (!horizontal && !desktop && preview.is_none()).then(|| PanelTrace::new(cx)), comparison: ComparisonInk::default(), flyout, history: Some(history), suspended_rows: Vec::new(), reference: Reference::new(frame), hardware_id: None, result_id: None, next: 0, occupied: 0 }
     }
 
     // Horizontal histories may outlast the worker's full-bin FFT ring. Keep
@@ -623,14 +671,8 @@ impl SpectrumHistory {
         let now = spectrum.received_at;
         self.reveal.deposit(now, pass_time, running);
         let bins = &spectrum.bins_dbv;
-        let strongest = bins.iter().copied().filter(|v| v.is_finite()).reduce(f32::max);
-        if let Some(peak) = strongest {
-            // Latch the first scale, then only expand if a stronger acquisition
-            // needs headroom. Previous rows store calibrated dB and rescale too.
-            let top = ((peak + 4.0) / 10.0).ceil() * 10.0;
-            if !self.saw_energy || top > self.reference_db { self.reference_db = top; }
-            self.saw_energy = true;
-        }
+        // Previous rows store calibrated dB and rescale too.
+        self.reference.observe(bins);
         let width = self.axes.width;
         let rows = self.axes.capacity + 1;
         let (steps, held) = self.time_axis.as_mut().map_or((1, 0), |axis|
@@ -650,7 +692,7 @@ impl SpectrumHistory {
         let row = &mut history[slot * width..(slot + 1) * width];
         if let Some(texture) = &self.trace {
             let mut trace = texture.take_vec_f32(cx);
-            trace_pixels(bins, self.reference_db - RANGE_DB - 12.0, &mut trace);
+            trace_pixels(bins, self.reference.db - RANGE_DB - 12.0, &mut trace);
             if let Some(panel) = &mut self.panel_trace { panel.observe(&trace); }
             for (value, texel) in row.iter_mut().zip(trace.chunks_exact(4)) { *value = texel[3]; }
             texture.put_back_vec_f32(cx, trace, None);
@@ -673,7 +715,7 @@ impl SpectrumHistory {
     }
 }
 
-fn hz(value: f64, digits: usize) -> String {
+pub(super) fn hz(value: f64, digits: usize) -> String {
     crate::quantity(value, digits, "Hz", &[(1e9, "G"), (1e6, "M"), (1e3, "k"), (1.0, "")])
 }
 
@@ -692,6 +734,28 @@ fn frequency_ticks(max: f64, available: f64) -> Vec<f64> {
 }
 
 impl DsoPlot {
+    /// Brings the line of channel `i` up to its spectrum. Returns the top of its dBV axis.
+    pub(super) fn fft_ink(&mut self, cx: &mut Cx, i: usize, frame: &Frame, spectrum: &Spectrum, width: f64, pixel: f64) -> f32 {
+        let columns = ((width / pixel).ceil() as usize).clamp(2, MAX_TEXTURE_PIXELS);
+        let axes = (columns, spectrum.bins_dbv.len(), spectrum.generation, [frame.volts_per_div, frame.offset_volts].map(f64::to_bits));
+        if self.fft_inks[i].as_ref().is_none_or(|ink| ink.axes != axes) {
+            let desktop = cfg!(target_os = "macos") || pixel < 0.8;
+            self.fft_inks[i] = Some(FftInk { axes, result: None, texture: None, panel: (!desktop).then(|| PanelTrace::new(cx)), reference: Reference::new(frame) });
+        }
+        let ink = self.fft_inks[i].as_mut().unwrap();
+        if ink.result != Some(spectrum.result_id) {
+            ink.result = Some(spectrum.result_id);
+            ink.reference.observe(&spectrum.bins_dbv);
+            upload_profile(cx, &mut ink.texture, columns, ink.reference.db, &spectrum.bins_dbv);
+            if let (Some(panel), Some(texture)) = (&mut ink.panel, &ink.texture) {
+                let trace = texture.take_vec_f32(cx);
+                panel.observe(&trace);
+                texture.put_back_vec_f32(cx, trace, None);
+            }
+        }
+        ink.reference.db
+    }
+
     fn spectral_markers(&mut self, cx: &mut Cx2d, rect: Rect, trace: Rect, pixel: f64, spectrum: &Spectrum, floor: f32, scroll: bool) {
         if rect.size.x < 105.0 || rect.size.y < 76.0 { return; }
         let ink = vec4f(1.0, 0.83, 0.60, 1.0);
@@ -751,7 +815,7 @@ impl DsoPlot {
         self.draw_readout.color = old;
     }
 
-    pub(super) fn spectrum_plot(&mut self, cx: &mut Cx2d, rect: Rect, pixel: f64, mode: crate::RenderMode, depth: f64, frame: Option<&Frame>, result: Option<&Spectrum>, status: &str, channel: Channel, label: &str, at_origin: bool, overlays_visible: bool) {
+    pub(super) fn spectrum_plot(&mut self, cx: &mut Cx2d, rect: Rect, pixel: f64, mode: crate::RenderMode, depth: f64, frame: Option<&Frame>, result: Option<&Spectrum>, status: &str, channel: Channel, label: &str, at_origin: bool, overlays_visible: bool, others: super::overlay_plot::SharedSpectra) {
         let horizontal = mode == crate::RenderMode::SpectrumScroll;
         let flyout = mode == crate::RenderMode::SpectrumFlyout;
         let title = if horizontal { "Spectrogram" } else if flyout { "FFT Flyout" } else { "Spectrum" };
@@ -760,12 +824,7 @@ impl DsoPlot {
         let inset = if at_origin && cfg!(target_os = "macos") { 90.0 } else { 10.0 };
         let header = dvec2(rect.pos.x + inset, rect.pos.y + 9.0);
         let i = usize::from(channel.number() - 1);
-        let result = frame.zip(result).filter(|(f, s)| {
-            // The worker matched the frame to its selected FFT source. A RAW
-            // sidecar can coexist with the display record used for this scan.
-            f.channel == s.channel && s.bins_dbv.len() >= 2
-                && s.bin_hz.is_finite() && s.bin_hz > 0.0 && s.nyquist_hz.is_finite() && s.nyquist_hz > 0.0
-        });
+        let result = frame.zip(result).filter(|(f, s)| drawable(f, s));
         let Some((frame, spectrum)) = result else {
             self.spectrum_history[i] = None;
             self.scroll_history[i] = None;
@@ -776,6 +835,15 @@ impl DsoPlot {
             return;
         };
 
+        // Every spectrum of the pane stands on one frequency and dBV grid.
+        let span_hz = others.iter().flatten().fold(spectrum.nyquist_hz, |span, (_, s)| span.max(s.nyquist_hz));
+        let lane = |r: Rect, nyquist: f64| rectangle(r.pos.x, r.pos.y, (r.size.x * nyquist / span_hz / pixel).round().max(1.0) * pixel, r.size.y);
+        let mut shared_db = f32::NEG_INFINITY;
+        for (j, other) in others.iter().enumerate() {
+            if let Some((f, s)) = other { shared_db = shared_db.max(self.fft_ink(cx, j, f, s, lane(top, s.nyquist_hz).size.x, pixel)); }
+        }
+        let shared = others.iter().any(Option::is_some);
+        let inks = crate::CHANNELS.map(|ch| self.channel_colors(ch).0);
         let desktop = cfg!(target_os = "macos") || pixel < 0.8;
         let preview = self.preview_kind != 0;
         let compare_mode = if preview { CompareMode::Live } else {
@@ -788,7 +856,9 @@ impl DsoPlot {
             film.size.x -= width;
             rectangle(film.pos.x + film.size.x, film.pos.y, width, film.size.y)
         });
-        let (width, mut capacity) = image_dimensions((film.size.x / pixel).ceil() as usize,
+        let own_film = lane(film, spectrum.nyquist_hz);
+        let own_top = lane(top, spectrum.nyquist_hz);
+        let (width, mut capacity) = image_dimensions((own_film.size.x / pixel).ceil() as usize,
             (rect.size.y / pixel).ceil() as usize, horizontal, desktop);
         if preview {
             capacity = capacity.min(if flyout { super::preview_plot::HISTORY_ROWS } else if horizontal { 32 } else { 14 });
@@ -841,11 +911,11 @@ impl DsoPlot {
             }
         }
         cache.observe(cx, spectrum, pass_time, running);
-        let reference = cache.reference_db;
+        let reference = cache.reference.db.max(shared_db);
         let floor = reference - RANGE_DB;
         let newest = (cache.next + capacity) % (capacity + 1);
         let count = cache.occupied.min(capacity);
-        let ticks = frequency_ticks(spectrum.nyquist_hz, if horizontal { rect.size.y } else { rect.size.x });
+        let ticks = frequency_ticks(span_hz, if horizontal { rect.size.y } else { rect.size.x });
         let scroll_extent = if horizontal { film.size.x } else { film.size.y };
         let clock = cache.reveal.shader_clock(pass_time, running, (capacity as f64 * pixel / scroll_extent) as f32);
 
@@ -860,7 +930,7 @@ impl DsoPlot {
             self.draw_rect.begin_many_instances(cx);
             self.draw_rect.color = self.grid_color;
             for &f in &ticks {
-                let x = (top.size.x * f / spectrum.nyquist_hz / pixel).round() * pixel;
+                let x = (top.size.x * f / span_hz / pixel).round() * pixel;
                 self.draw_rect.draw_abs(cx, rectangle(top.pos.x + x.min(top.size.x - pixel), top.pos.y, pixel, top.size.y));
             }
             for n in 0..=5 {
@@ -872,27 +942,36 @@ impl DsoPlot {
             if flyout {
                 if let Some(rows) = &mut cache.flyout {
                     if desktop || preview {
-                        rows.draw(cx, &mut self.draw_fft_flyout, rect, clock, depth, floor);
+                        rows.draw(cx, &mut self.draw_fft_flyout, own_top, clock, depth, floor);
                     } else {
                         rows.draw_panel(cx, &mut self.draw_fft_panel, &mut self.draw_fft_block, &mut self.draw_fft_image,
-                            rect, clock, depth, floor, pixel, self.applied_theme.unwrap_or_default());
+                            own_top, clock, depth, floor, pixel, self.applied_theme.unwrap_or_default());
                     }
                 }
             }
             let physical_height = (top.size.y / pixel) as f32;
+            for (j, other) in others.iter().enumerate() {
+                if let (Some((_, s)), Some(line)) = (other, &mut self.fft_inks[j]) {
+                    line.draw(cx, &mut self.draw_spectrum, lane(top, s.nyquist_hz), pixel, reference, Some(inks[j]), 1.0);
+                }
+            }
             self.draw_spectrum.levels = vec4f(reference, physical_height / RANGE_DB, width as f32, physical_height);
             if let Some(t) = comparison.as_ref().and(cache.comparison.comparison.as_ref()) {
                 self.draw_spectrum.style = vec2f(1.0,0.0);
                 self.draw_spectrum.draw_vars.set_texture(0,t);
-                self.draw_spectrum.draw_abs(cx,top);
+                self.draw_spectrum.draw_abs(cx,own_top);
+            }
+            if shared {
+                self.draw_spectrum.tint = vec4f(inks[i].x, inks[i].y, inks[i].z, 1.0);
             }
             self.draw_spectrum.style = vec2f(0.0,0.0);
             self.draw_spectrum.draw_vars.set_texture(0, texture);
             if let Some(panel) = &mut cache.panel_trace {
-                panel.draw(cx, &mut self.draw_spectrum, top, reference, width, physical_height, spectrum.result_id);
+                panel.draw(cx, &mut self.draw_spectrum, own_top, reference, width, physical_height, spectrum.result_id);
             } else {
-                self.draw_spectrum.draw_abs(cx, top);
+                self.draw_spectrum.draw_abs(cx, own_top);
             }
+            self.draw_spectrum.tint = Vec4f::default();
         }
         self.draw_spectrogram.ring = vec4f(capacity as f32, newest as f32, cache.occupied as f32, if horizontal { 2.0 } else { 0.0 });
         self.draw_spectrogram.scroll = clock;
@@ -900,7 +979,13 @@ impl DsoPlot {
             axis.clock(Instant::now(), pass_time, capacity, running));
         self.draw_spectrogram.levels = vec2f(floor, RANGE_DB);
         self.draw_spectrogram.draw_vars.set_texture(0, cache.history.as_ref().unwrap());
-        if !flyout { self.draw_spectrogram.draw_abs(cx, film); }
+        if !flyout {
+            if own_film.size.x < film.size.x && !self.on_surface {
+                self.draw_rect.color = self.surface_color;
+                self.draw_rect.draw_abs(cx, film);
+            }
+            self.draw_spectrogram.draw_abs(cx, own_film);
+        }
         if let Some(side) = side {
             if !self.on_surface {
                 self.draw_rect.color = self.surface_color;
@@ -1000,13 +1085,13 @@ impl DsoPlot {
             for f in ticks {
                 let text = hz(f, 4);
                 let w = Self::text_width(&self.draw_text, cx, &text);
-                let x = (top.size.x * f / spectrum.nyquist_hz - w * 0.5).clamp(7.0, (top.size.x - w - 7.0).max(7.0));
+                let x = (top.size.x * f / span_hz - w * 0.5).clamp(7.0, (top.size.x - w - 7.0).max(7.0));
                 self.annotation(cx, dvec2(top.pos.x + x, frequency_label_y), &text, w, false);
             }
             if !flyout {
                 self.draw_rect.color = vec4f(0.36, 0.29, 0.48, 1.0);
                 self.draw_rect.draw_abs(cx, rectangle(film.pos.x, film.pos.y, film.size.x, pixel));
-                let latest = format!("Spectrogram   ↑ newest   {count} sweeps");
+                let latest = format!("{}Spectrogram   ↑ newest   {count} sweeps", if shared { format!("CH{}  ", channel.number()) } else { String::new() });
                 let w = Self::text_width(&self.draw_text, cx, &latest);
                 self.annotation(cx, dvec2(film.pos.x + 8.0, film.pos.y + 5.0), &latest, w, false);
             }
@@ -1041,7 +1126,7 @@ impl DsoPlot {
             }
         }
         let enabled = cx.get_global_ref::<crate::Instrument>().is_some_and(|s| s.fft_markers[channel.index()]);
-        if enabled && !preview { self.spectral_markers(cx, rect, if horizontal {film} else {top}, pixel, spectrum, floor, horizontal); }
+        if enabled && !preview { self.spectral_markers(cx, rect, if horizontal {film} else {own_top}, pixel, spectrum, floor, horizontal); }
     }
 }
 

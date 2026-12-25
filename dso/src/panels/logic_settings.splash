@@ -10,7 +10,7 @@ mod.dso.panels.logic_settings = ScrollYView{visible: false width: Fill height: F
                 logic_status := Ink{width: Fill padding: 0 text: "Logic analyzer"}
                 logic_record := Note{text: ""}
             }
-            bus_open := SettingsLink{width: 200 text: "Bus decode"}
+            bus_open := SettingsLink{width: 150 text: "Bus decode"}
         }
         logic_pods := View{width: Fill height: Fill{min: 316} flow: Right spacing: 12
             Card{

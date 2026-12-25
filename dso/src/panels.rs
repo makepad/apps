@@ -463,7 +463,7 @@ const SHADERS: &[&[LiveId]] = &[
     ids!(settings_flat_backdrop), ids!(settings_contents), ids!(channel_tile1),
     ids!(tab_ch1), ids!(enable_ch1), ids!(settings_close), ids!(trigger_tab),
     ids!(tile_trace), ids!(mode_trace), ids!(pick_trace), ids!(timing_open), ids!(zero_delay), ids!(coupling_dc),
-    ids!(settings_columns), ids!(views_card), ids!(settings_stage), ids!(view_rows), ids!(quick_run),
+    ids!(settings_columns), ids!(views_card), ids!(settings_stage), ids!(view_rows), ids!(quick_run), ids!(pane_ch1),
 ];
 // BusTimeline, ReplayPlot and the QR view share the preview's DrawColor
 // and DrawText. These page controls add their own shader prototypes.

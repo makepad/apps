@@ -4,7 +4,7 @@ use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
 // The theme's own surface, phosphor and signal colours above its name.
-let ThemeKey = Choice{height: Fill align: Align{x: 0.5 y: 1.0} padding: Inset{bottom: 7}
+let ThemeKey = Choice{height: Fill{min: 58 max: 120} align: Align{x: 0.5 y: 1.0} padding: Inset{bottom: 7}
     draw_text.text_style: theme.font_bold{font_size: 11}
     draw_bg +: {
         swatch_base: instance(#x06120d)
@@ -27,9 +27,13 @@ let ThemeKey = Choice{height: Fill align: Align{x: 0.5 y: 1.0} padding: Inset{bo
         }
     }
 }
-let ThemeRow = Line{height: Fill{min: 58 max: 120}}
+// Five columns of two. A narrow window turns them into rows.
+let ThemePair = View{width: Fill height: Fill flow: Down spacing: 6}
 
-mod.dso.panels.theme_controls = View{visible: false width: Fill height: Fill{weight: 200 min: 122} flow: Down spacing: 6
-    ThemeRow{theme_graphite := ThemeKey{text: "Graphite"} theme_matrix := ThemeKey{text: "Matrix"} theme_unicorn := ThemeKey{text: "Unicorn"} theme_amber := ThemeKey{text: "Amber"} theme_glacier := ThemeKey{text: "Glacier"}}
-    ThemeRow{theme_cobalt := ThemeKey{text: "Cobalt"} theme_ember := ThemeKey{text: "Ember"} theme_lagoon := ThemeKey{text: "Lagoon"} theme_orchid := ThemeKey{text: "Orchid"} theme_paper := ThemeKey{text: "Paper"}}
+mod.dso.panels.theme_controls = View{visible: false width: Fill height: Fill{weight: 200 min: 122} flow: Right spacing: 6
+    ThemePair{theme_graphite := ThemeKey{text: "Graphite"} theme_cobalt := ThemeKey{text: "Cobalt"}}
+    ThemePair{theme_matrix := ThemeKey{text: "Matrix"} theme_ember := ThemeKey{text: "Ember"}}
+    ThemePair{theme_unicorn := ThemeKey{text: "Unicorn"} theme_lagoon := ThemeKey{text: "Lagoon"}}
+    ThemePair{theme_amber := ThemeKey{text: "Amber"} theme_orchid := ThemeKey{text: "Orchid"}}
+    ThemePair{theme_glacier := ThemeKey{text: "Glacier"} theme_paper := ThemeKey{text: "Paper"}}
 }

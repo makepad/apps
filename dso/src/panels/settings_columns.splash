@@ -52,7 +52,7 @@ mod.dso.panels.settings_columns = View{width: Fill height: Fill{min: 396} flow: 
         }
         gallery := View{width: Fill height: Fill{min: 310} margin: Inset{bottom: -8} flow: Down}
         Choices{height: 52
-            view_tools_open := SettingsLink{width: Fill{weight: 120} text: "View tools"}
+            view_tools_open := SettingsLink{width: Fill{weight: 150} text: "View tools"}
             view_earlier := Key{width: Fill height: 52 padding: 0 text: "← Earlier" a11y_name: "Move the view earlier in the swipe set"}
             view_later := Key{width: Fill height: 52 padding: 0 text: "Later →" a11y_name: "Move the view later in the swipe set"}
         }

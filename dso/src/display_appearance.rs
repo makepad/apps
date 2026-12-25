@@ -275,7 +275,7 @@ impl Theme {
     }
 
     /// Whether text on a selected control is white. Paper's accent is deep, the others are bright.
-    fn light_ink(self) -> bool { self == Theme::Paper }
+    pub(crate) fn light_ink(self) -> bool { self == Theme::Paper }
 }
 
 impl Instrument {

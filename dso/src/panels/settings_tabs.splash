@@ -4,7 +4,7 @@ use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
 // The outlined tile identifies the open page independently of its input switch.
-let ChannelUnit = SolidView{width: Fill height: 56 flow: Right padding: Inset{right: 4}
+let ChannelUnit = SolidView{width: Fill height: Fill flow: Right padding: Inset{right: 4}
     draw_bg +: {
         signal: instance(#x98ddcc) selected: instance(0.0) theme_glass: instance(#x3e2d51)
         pixel: fn(){
@@ -35,9 +35,9 @@ let InputTab = Choice{
         }
     }
 }
-let PageTab = Choice{height: 56 draw_text.text_style: theme.font_bold{font_size: 13}}
+let PageTab = Choice{height: Fill draw_text.text_style: theme.font_bold{font_size: 13}}
 let CloseKey = Choice{
-    width: 54 height: 56 text: "Close settings"
+    width: 54 height: Fill text: "Close settings"
     draw_text +: {color: #x00000000 color_hover: #x00000000 color_down: #x00000000 color_focus: #x00000000}
     draw_bg +: {pixel: fn(){
         let size = self.rect_size
@@ -54,10 +54,12 @@ let CloseKey = Choice{
     }}
 }
 
+// One row on a wide screen. A narrow one has the inputs in a strip of their own under the pages.
 mod.dso.panels.settings_tabs = View{width: Fill height: Fit flow: Right spacing: 6
-    channel_tabs := View{width: Fill height: Fit flow: Right spacing: 6
-        views_tab := PageTab{width: 74 text: "Views"}
-        TabPair{
+    views_page := View{width: 74 height: 56 views_tab := PageTab{text: "Views"}}
+    input_strip := ScrollXView{width: Fill height: 56 flow: Right spacing: 6
+        scroll_bars +: {scroll_bar_x +: {bar_size: 0.0}}
+        input_pair1 := TabPair{
             channel_tile1 := ChannelUnit{draw_bg.signal: #xe4eb7d
                 tab_ch1 := InputTab{text: "CH1" a11y_name: "Edit channel 1" draw_text.color: #xe4eb7d}
                 enable_ch1 := InputSwitch{text: "Channel 1 input switch" draw_bg.signal: #xe4eb7d}
@@ -67,7 +69,7 @@ mod.dso.panels.settings_tabs = View{width: Fill height: Fit flow: Right spacing:
                 enable_ch2 := InputSwitch{text: "Channel 2 input switch" draw_bg.signal: #x65dcff}
             }
         }
-        TabPair{
+        input_pair2 := TabPair{
             channel_tile3 := ChannelUnit{draw_bg.signal: #xff83bd
                 tab_ch3 := InputTab{text: "CH3" a11y_name: "Edit channel 3" draw_text.color: #xff83bd}
                 enable_ch3 := InputSwitch{text: "Channel 3 input switch" draw_bg.signal: #xff83bd}
@@ -77,9 +79,7 @@ mod.dso.panels.settings_tabs = View{width: Fill height: Fit flow: Right spacing:
                 enable_ch4 := InputSwitch{text: "Channel 4 input switch" draw_bg.signal: #x83bbff}
             }
         }
-    }
-    global_tabs := View{width: 446 height: 56 flow: Right spacing: 6 align: Align{y: 0.5}
-        pane_tiles := View{width: 220 height: 56 flow: Right spacing: 6
+        input_pair3 := View{width: 220 height: 56 flow: Right spacing: 6
             logic_tile := ChannelUnit{width: Fill{weight: 100}
                 tab_logic := InputTab{text: "LA" a11y_name: "Edit logic analyzer" draw_text.color: #x98ddcc}
                 enable_logic := InputSwitch{text: "Logic analyzer input switch"}
@@ -89,11 +89,10 @@ mod.dso.panels.settings_tabs = View{width: Fill height: Fit flow: Right spacing:
                 enable_usb := InputSwitch{text: "USB device switch" draw_bg.signal: #xc4a5ff}
             }
         }
-        global_tab_spacer := View{visible: false width: Fill height: 1}
-        global_actions := View{width: 220 height: 56 flow: Right spacing: 6
-            trigger_tab := PageTab{text: "Trigger"}
-            system_tab := PageTab{text: "System"}
-            settings_close := CloseKey{}
-        }
+    }
+    global_actions := View{width: 220 height: 56 flow: Right spacing: 6
+        trigger_tab := PageTab{text: "Trigger"}
+        system_tab := PageTab{text: "System"}
+        settings_close := CloseKey{}
     }
 }

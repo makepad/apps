@@ -46,9 +46,9 @@ mod.dso.panels.settings_modal = View{visible: false width: Fill height: Fill flo
                     Ink{width: Fill text: "Restore instrument defaults? This replaces the current acquisition setup."}
                     Choices{reset_cancel := Choice{text: "Cancel"} reset_apply := Choice{text: "Restore defaults"}}
                 }
-                Row{height: 16
-                    link_state := Caption{width: Fill padding: 0 text: "Connecting to instrument"}
-                    Caption{padding: Inset{right: 6} text: "Ethernet"} ethernet_ip := Caption{padding: 0 text: "—"}
+                Row{height: 16 spacing: 10
+                    link_state := Caption{width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis text: "Connecting to instrument"}
+                    link_name := Caption{padding: 0 text: "Ethernet"} ethernet_ip := Caption{padding: 0 text: "—"}
                 }
             }
             View{width: Fill height: Fill new_batch: true

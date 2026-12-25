@@ -67,6 +67,7 @@ touchpad, gamepad, serial, media and composite. false detaches it.
   channel_render_mode(number, value)
   merge_channels(a, b)
   unmerge_channel(a)
+  pane_overlay(number, kind, on)
   phase_inputs(view, x, y)
   math(view, op, delay)
   trace_color(value)
@@ -86,6 +87,12 @@ touchpad, gamepad, serial, media and composite. false detaches it.
   clear_phosphor()
   waterfall(value)
   waterfall_depth(value)
+
+channel_layout is rows, columns, grid or overlay. overlay merges every channel into one pane,
+and the others give each channel its own again. merge_channels and unmerge_channel move single
+channels. In a shared pane each channel keeps its own time-domain view, and spectra share one
+frequency and dBV grid. pane_overlay draws "math", "fft" or "la" over the traces of the pane
+that shows a channel: the A op B of math(), the spectrum, or the digital lanes in the same time.
 
 math shows A op B in the X–Y pane of a channel, where A and B are that pane's phase_inputs. The
 operator is sub, add, mul, div, absdiff, derivative or integral, and false goes back to X–Y.

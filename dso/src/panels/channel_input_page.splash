@@ -16,8 +16,8 @@ mod.dso.panels.channel_input_page = Card{
     input_probe_row := Line{LineName{text: "Probe"} probe_1 := Opt{text: "1×"} probe_10 := Opt{text: "10×"} probe_more := Opt{text: "More ›" a11y_name: "More probe types"}}
     input_bandwidth_row := Line{bandwidth_label := LineName{text: "Bandwidth"} bw_auto := Opt{text: "Auto"} bw_20 := Opt{text: "20 MHz"} bw_full := Opt{text: "Full"}}
     input_links_row := Line{
-        timing_open := SettingsLink{width: Fill{weight: 190} height: Fill text: "Measurements"}
-        raw_open := SettingsLink{width: Fill{weight: 110} height: Fill text: "Inspect RAW"}
+        View{width: Fill{weight: 190} height: Fill timing_open := SettingsLink{height: Fill text: "Measurements"}}
+        View{width: Fill{weight: 110} height: Fill raw_open := SettingsLink{height: Fill text: "Inspect RAW"}}
     }
     probe_low_row := Line{visible: false LineName{text: "Voltage"} probe_v01 := Opt{text: "0.1×"} probe_v1 := Opt{text: "1×"} probe_v10 := Opt{text: "10×"}}
     probe_high_row := Line{visible: false LineName{text: ""} probe_v50 := Opt{text: "50×"} probe_v100 := Opt{text: "100×"} probe_v1000 := Opt{text: "1000×"}}

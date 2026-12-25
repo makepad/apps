@@ -11,7 +11,7 @@ script_mod! {
 }
 
 #[derive(Default, Clone, Copy)]
-struct DigitalColumn {
+pub(crate) struct DigitalColumn {
     first: u16,
     last: u16,
     changes: u16,
@@ -20,7 +20,7 @@ struct DigitalColumn {
 
 // Keep transitions that fall between display columns, including a narrow pulse
 // that returns to its original level inside a single pixel.
-fn project(trace: &LogicTrace, from: f64, span: f64, width: usize) -> Vec<DigitalColumn> {
+pub(crate) fn project(trace: &LogicTrace, from: f64, span: f64, width: usize) -> Vec<DigitalColumn> {
     let mut columns = vec![DigitalColumn::default(); width];
     if width == 0 || span <= 0.0 || trace.words.is_empty() || trace.x_increment <= 0.0 { return columns; }
     let step = span / (width as f64 * trace.x_increment);
@@ -57,36 +57,39 @@ impl LogicPlot {
         self.draw_rect.draw_abs(cx, Rect { pos: dvec2(x,y), size: dvec2(w,h) });
     }
 
-    fn rail(&mut self, cx: &mut Cx2d, bit: u16, area: Rect, pitch: f64, weight: f64, ink: Vec4f) {
-        let high = area.pos.y + area.size.y * 0.24;
-        let low = area.pos.y + area.size.y * 0.77;
-        let half = weight * 0.5;
-        let mut run: Option<(usize, bool)> = None;
-        for i in 0..=self.columns.len() {
-            let col = self.columns.get(i).copied().unwrap_or_default();
-            let first = col.first & bit != 0;
-            let transition = col.changes & bit != 0;
-            let edge = area.pos.x + i as f64 * pitch;
-            let mut join = transition;
-            if let Some((begin, on)) = run {
-                if !col.valid || first != on || transition {
-                    let x = area.pos.x + begin as f64 * pitch;
-                    let y = if on { high } else { low };
-                    self.fill(cx, x, y - half, edge - x, weight, ink);
-                    join |= first != on;
-                    run = None;
-                }
-            }
-            if !col.valid { continue; }
-            if join {
-                let x = (edge - half).max(area.pos.x);
-                let right = (edge + half).min(area.pos.x + area.size.x);
-                self.fill(cx, x, high - half, right - x, low - high + weight, ink);
-            }
-            if run.is_none() { run = Some((i, col.last & bit != 0)); }
-        }
-    }
+}
 
+/// One line as a rail of levels and edges.
+pub(crate) fn rail(draw: &mut DrawColor, cx: &mut Cx2d, columns: &[DigitalColumn], bit: u16, area: Rect, pitch: f64, weight: f64, ink: Vec4f) {
+    draw.color = ink;
+    let mut fill = |x, y, w, h| draw.draw_abs(cx, Rect { pos: dvec2(x, y), size: dvec2(w, h) });
+    let high = area.pos.y + area.size.y * 0.24;
+    let low = area.pos.y + area.size.y * 0.77;
+    let half = weight * 0.5;
+    let mut run: Option<(usize, bool)> = None;
+    for i in 0..=columns.len() {
+        let col = columns.get(i).copied().unwrap_or_default();
+        let first = col.first & bit != 0;
+        let transition = col.changes & bit != 0;
+        let edge = area.pos.x + i as f64 * pitch;
+        let mut join = transition;
+        if let Some((begin, on)) = run {
+            if !col.valid || first != on || transition {
+                let x = area.pos.x + begin as f64 * pitch;
+                let y = if on { high } else { low };
+                fill(x, y - half, edge - x, weight);
+                join |= first != on;
+                run = None;
+            }
+        }
+        if !col.valid { continue; }
+        if join {
+            let x = (edge - half).max(area.pos.x);
+            let right = (edge + half).min(area.pos.x + area.size.x);
+            fill(x, high - half, right - x, low - high + weight);
+        }
+        if run.is_none() { run = Some((i, col.last & bit != 0)); }
+    }
 }
 
 impl Widget for LogicPlot {
@@ -133,7 +136,7 @@ impl Widget for LogicPlot {
             self.draw_text.font_scale=(h/13.).clamp(0.58,1.) as f32;
             self.draw_text.draw_abs(cx,dvec2(left+7.,y+(h-12.).max(0.)*0.5),&format!("D{line}"));
             let weight = trace_weight.min(h * 0.22).max(pixel);
-            self.rail(cx, bit, Rect { pos: dvec2(x, y), size: dvec2(w, h) }, w / n as f64, weight, color);
+            rail(&mut self.draw_rect, cx, &self.columns, bit, Rect { pos: dvec2(x, y), size: dvec2(w, h) }, w / n as f64, weight, color);
         }
         self.draw_text.font_scale=1.0;
         DrawStep::done()

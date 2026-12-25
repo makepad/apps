@@ -695,7 +695,7 @@ pub fn install(vm: &mut ScriptVm) {
     vm.add_method(module, id_lut!(channel_layout), script_args!(value = NIL), |vm, args| {
         let value = vm.value(args, id!(value));
         let Some(layout) = ChannelLayout::from_name(&vm.cast_to_string(value)) else {
-            return fail(vm, "channel_layout expects rows, columns or grid");
+            return fail(vm, "channel_layout expects rows, columns, grid or overlay");
         };
         vm.with_cx_mut(|cx| cx.get_global::<Instrument>().set_channel_layout(layout));
         TRUE
@@ -718,6 +718,16 @@ pub fn install(vm: &mut ScriptVm) {
             return fail(vm, "unmerge_channel expects a channel number from 1 to 4");
         };
         vm.with_cx_mut(|cx| cx.get_global::<Instrument>().unmerge_channel(ch)).into()
+    });
+    vm.add_method(module, id_lut!(pane_overlay), script_args!(number = NIL, kind = NIL, on = NIL), |vm, args| {
+        let kind = vm.value(args, id!(kind));
+        let kind = crate::pane_overlays::PaneOverlay::from_name(&vm.cast_to_string(kind));
+        let (Some(ch), Some(kind), Some(on)) = (channel_arg(vm.value(args, id!(number))), kind, vm.value(args, id!(on)).as_bool()) else {
+            return fail(vm, "pane_overlay expects channel 1 to 4, math, fft or la, and a boolean");
+        };
+        match vm.with_cx_mut(|cx| cx.get_global::<Instrument>().set_pane_overlay(ch, kind, on)) {
+            Ok(()) => TRUE, Err(err) => fail(vm, &err),
+        }
     });
     vm.add_method(module, id_lut!(phase_inputs), script_args!(view = NIL, x = NIL, y = NIL), |vm, args| {
         let (Some(view), Some(x), Some(y)) = (channel_arg(vm.value(args, id!(view))), channel_arg(vm.value(args, id!(x))), channel_arg(vm.value(args, id!(y))))

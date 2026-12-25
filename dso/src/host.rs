@@ -71,6 +71,7 @@ mod web {
         pub fn connect(_path: impl AsRef<Path>) -> io::Result<Self> { Err(unsupported()).map(Self) }
         pub fn pair() -> io::Result<(Self, Self)> { Err(unsupported()) }
         pub fn try_clone(&self) -> io::Result<Self> { self.0.try_clone().map(Self) }
+        pub fn set_nonblocking(&self, on: bool) -> io::Result<()> { self.0.set_nonblocking(on) }
         pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> { self.0.set_read_timeout(timeout) }
         pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> { self.0.set_write_timeout(timeout) }
         pub fn shutdown(&self, how: Shutdown) -> io::Result<()> { self.0.shutdown(how) }

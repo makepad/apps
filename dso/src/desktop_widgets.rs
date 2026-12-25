@@ -107,7 +107,7 @@ impl DsoBenchPane {
 }
 
 impl Widget for DsoBenchPane {
-    fn handle_event(&mut self, _cx: &mut Cx, _event: &Event, _scope: &mut Scope) {}
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) { if self.show.is_some() { self.plot.handle_event(cx, event, scope); } }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
         cx.begin_turtle(walk, Layout::default());
@@ -134,6 +134,8 @@ pub(crate) struct Scene {
     /// The panes that share the time cursors, from the top.
     pub panes: Vec<TimePane>,
     pub times: Option<[f64; 2]>,
+    /// The panes whose picture the mouse moves.
+    pub moved: Vec<Rect>,
     /// The pane with the voltage cursors, their shares of its height, and the names of all three values.
     pub volts: Option<(Rect, [f64; 2], [String; 3])>,
     pub flags: Vec<Flag>,
@@ -252,7 +254,7 @@ impl Widget for DsoBenchSurface {
             }
             return;
         }
-        let action = match event.hits_with_test(cx, self.area, |pos, rect, _| rect.contains(pos) && open(pos)) {
+        let action = match event.hits_with_test(cx, self.area, |pos, rect, _| rect.contains(pos) && open(pos) && self.scene.takes(pos)) {
             Hit::FingerDown(e) if e.is_primary_hit() => SurfaceAction::Down { at: e.abs, digit: e.digit_id },
             Hit::FingerMove(e) => SurfaceAction::Move { at: e.abs, digit: e.digit_id },
             Hit::FingerUp(e) => SurfaceAction::Up { at: e.abs, digit: e.digit_id, cancelled: e.cancelled },

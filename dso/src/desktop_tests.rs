@@ -257,6 +257,35 @@ fn the_mouse_moves_cards_bars_and_cursors() {
 }
 
 #[test]
+fn a_history_in_perspective_turns_and_its_cursors_keep_its_time_axis() {
+    let mut shown = Shown::new();
+    let mut frames: crate::record_history::Frames = Default::default();
+    frames[1] = Some(Arc::new(crate::plot::test_waveform(1)));
+    let setup = crate::capture::InputSetup { horizontal: Some((0.004, 0.003)), ..Default::default() };
+    let s = shown.s();
+    s.snapshot = Some(Arc::new(Snapshot { setup, ethernet_ip: None, trigger: None, status: String::new(), frame: None, frames,
+        active_channel: Some(Channel::Ch2), channel_enabled: Some([false, true, false, false]) }));
+    s.desk.times.on = true;
+    s.desk.times.at = Some([-0.007, 0.013]);
+    shown.click(&[id!(dk_space), id!(dk3)]);
+    let whole = shown.app.bench.plan.panes.iter().find(|(_, show)| matches!(show, Show::View(RenderMode::Surface, _))).unwrap().0;
+    let front = |shown: &mut Shown| shown.app.surface_scene(&mut shown.cx).panes.into_iter().find(|pane| whole.contains(pane.rect.center())).unwrap();
+    let before = front(&mut shown);
+    assert!(before.rect.size.x < 0.95 * whole.size.x && before.rect.is_inside_of(whole), "{before:?} {whole:?}");
+    // A drag beside the cursors turns the view, and leaves the scope's settings and the cursors alone.
+    let at = dvec2(before.x(0.003), whole.center().y);
+    shown.drag(at, at + dvec2(60., 40.));
+    let turned = front(&mut shown);
+    assert!(turned.rect != before.rect && shown.app.bench.hold.is_none(), "{turned:?}");
+    assert_eq!(shown.s().desk.times.at, Some([-0.007, 0.013]));
+    // On its line a cursor moves along the turned axis.
+    let at = dvec2(turned.x(-0.007), turned.rect.center().y);
+    shown.drag(at, dvec2(turned.x(-0.002), at.y));
+    let [first, second] = shown.s().desk.times.at.unwrap();
+    assert!((first + 0.002).abs() < 1e-4 && second == 0.013, "{first} {second}");
+}
+
+#[test]
 fn a_card_stays_in_its_room_and_at_the_side_it_was_put() {
     let room = Rect { pos: dvec2(10., 60.), size: dvec2(1000., 600.) };
     let mut card = Card { open: true, at: dvec2(0., 0.), size: dvec2(300., 200.) };

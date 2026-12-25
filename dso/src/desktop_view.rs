@@ -289,6 +289,7 @@ impl App {
         for plot in &plots {
             let Some(plot) = plot.borrow::<plot::DsoPlot>() else { continue };
             scene.flags.extend(plot.flags(s));
+            scene.moved.extend(plot.flat_panes(s).map(|(rect, ..)| rect));
             for (rect, group, _) in plot.wave_panes(s) {
                 if let Some((middle, span)) = window { scene.panes.push(TimePane { rect, middle, span }); }
                 if group & 1 << selected.index() == 0 || scene.volts.is_some() || !s.desk.volts.on { continue; }

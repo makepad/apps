@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     event::DigitId, desktop_mode::*, desktop_view::{CARDS, CARD_KEYS, PANES},
-    desktop_widgets::{DeskTableAction, DsoBenchSurface, SurfaceAction, TimePane},
+    desktop_widgets::{DeskTableAction, DsoBenchSurface, Scene, SurfaceAction, TimePane},
 };
 
 /// The keys of a choice.
@@ -41,6 +41,33 @@ pub(crate) struct Hold { digit: DigitId, held: Held }
 /// A card that moves with the mouse, or changes its size.
 #[derive(Clone, Copy)]
 pub(crate) struct Carry { card: CardKind, digit: DigitId, from: Vec2d, sizes: bool }
+
+impl Scene {
+    /// The bar or cursor there. A flag comes before the cursors: those can be taken anywhere else on their line.
+    fn held(&self, at: Vec2d) -> Option<Held> {
+        if let Some(bar) = self.bars.iter().find(|bar| bar.rect.contains(at)) {
+            let off = at - bar.rect.center();
+            return Some(Held::Bar(*bar, if bar.upright { off.x } else { off.y }));
+        }
+        if self.flags.iter().any(|flag| flag.rect.contains(at)) { return None; }
+        if let (Some(times), Some(pane)) = (self.times, self.panes.iter().find(|pane| pane.rect.contains(at))) {
+            // Where both lie together, the later one comes away first.
+            let near = [1, 0].into_iter().filter(|&i| (pane.x(times[i]) - at.x).abs() <= REACH);
+            if let Some(i) = near.min_by(|a, b| (pane.x(times[*a]) - at.x).abs().total_cmp(&(pane.x(times[*b]) - at.x).abs())) {
+                return Some(Held::Time(i, *pane, at.x - pane.x(times[i])));
+            }
+        }
+        if let Some((pane, shares, _)) = self.volts.as_ref().filter(|(pane, ..)| pane.contains(at)) {
+            let y = |i: usize| pane.pos.y + pane.size.y * shares[i];
+            let near = [1, 0].into_iter().filter(|&i| (y(i) - at.y).abs() <= REACH);
+            if let Some(i) = near.min_by(|a, b| (y(*a) - at.y).abs().total_cmp(&(y(*b) - at.y).abs())) { return Some(Held::Volt(i, *pane, at.y - y(i))); }
+        }
+        None
+    }
+
+    /// Whether a press there is for the bench, and not for the view below it.
+    pub(crate) fn takes(&self, at: Vec2d) -> bool { self.moved.iter().any(|pane| pane.contains(at)) || self.held(at).is_some() }
+}
 
 impl App {
     /// Handles what the bench's keys and its signals ask for.
@@ -227,31 +254,14 @@ impl App {
         }
     }
 
-    /// What lies there. A flag comes before the cursors: those can be taken anywhere else on their line.
+    /// What a press there moves.
     fn hit(&self, cx: &mut Cx, at: Vec2d) -> Option<Held> {
         let scene = self.surface_scene(cx);
-        if let Some(bar) = scene.bars.iter().find(|bar| bar.rect.contains(at)) {
-            let off = at - bar.rect.center();
-            return Some(Held::Bar(*bar, if bar.upright { off.x } else { off.y }));
-        }
-        if !scene.flags.iter().any(|flag| flag.rect.contains(at)) {
-            if let (Some(times), Some(pane)) = (scene.times, scene.panes.iter().find(|pane| pane.rect.contains(at))) {
-                // Where both lie together, the later one comes away first.
-                let near = [1, 0].into_iter().filter(|&i| (pane.x(times[i]) - at.x).abs() <= REACH);
-                if let Some(i) = near.min_by(|a, b| (pane.x(times[*a]) - at.x).abs().total_cmp(&(pane.x(times[*b]) - at.x).abs())) {
-                    return Some(Held::Time(i, *pane, at.x - pane.x(times[i])));
-                }
-            }
-            if let Some((pane, shares, _)) = scene.volts.filter(|(pane, ..)| pane.contains(at)) {
-                let y = |i: usize| pane.pos.y + pane.size.y * shares[i];
-                let near = [1, 0].into_iter().filter(|&i| (y(i) - at.y).abs() <= REACH);
-                if let Some(i) = near.min_by(|a, b| (y(*a) - at.y).abs().total_cmp(&(y(*b) - at.y).abs())) { return Some(Held::Volt(i, pane, at.y - y(i))); }
-            }
-        }
+        if let Some(held) = scene.held(at) { return Some(held); }
         let mut plots = self.panes_with_time(cx);
         if self.bench.plan.scene.is_some() && self.pane_accepts_input(cx, at) { plots.push(self.panel.widget(cx, ids!(plot))); }
         let s = cx.get_global_ref::<Instrument>()?;
-        plots.into_iter().find(|plot| plot.borrow::<plot::DsoPlot>().is_some_and(|p| p.wave_panes(s).any(|(rect, ..)| rect.contains(at)))).map(Held::Plot)
+        plots.into_iter().find(|plot| plot.borrow::<plot::DsoPlot>().is_some_and(|p| p.flat_panes(s).any(|(rect, ..)| rect.contains(at)))).map(Held::Plot)
     }
 
     /// Draws the cursors, flags and bars where they are now.

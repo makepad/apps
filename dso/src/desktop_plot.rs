@@ -1,7 +1,7 @@
 //! The live plot in the desktop bench: the panes for the math trace and the spectrum below the
 //! signals, other views in panes of their own, stored references, and a mouse that drags the
 //! picture and the flags at its sides.
-use super::*;
+use super::{surface_plot::SpectrumView, *};
 use crate::{capture::Control, desktop_actions::MATH_VIEW, desktop_mode::{Flag, Grip, Show, Space}, math_channel::MathConfig, reference::COLORS};
 use std::time::Duration;
 
@@ -14,6 +14,8 @@ const FLAG: Vec2d = Vec2d { x: 24., y: 17. };
 const MARKER: Vec2d = Vec2d { x: 15., y: 11. };
 /// The part of the spectrum view above its own history, which has a pane of its own here.
 const SPECTRUM_PART: f64 = 0.63;
+/// The same for the spectra in perspective.
+const SPATIAL_PART: f64 = 0.73;
 
 /// What of the plot is the bench's own.
 #[derive(Clone, Copy)]
@@ -25,6 +27,8 @@ pub(super) struct BenchView {
     cuts: [f64; 2],
     /// The sides of the picture hold flags.
     flags: bool,
+    /// What a pane of its own shows, whatever view its channel has.
+    view: Option<Preset>,
 }
 
 impl BenchView {
@@ -38,6 +42,7 @@ impl BenchView {
             trigger: state.trigger(),
             cuts: state.desk.scene_cuts(),
             flags: true,
+            view: None,
         })
     }
 
@@ -96,8 +101,16 @@ fn height_of(volts: f64, volts_per_div: f64, offset: f64) -> f64 { 0.5 - (volts 
 impl DsoPlot {
     /// The panes of the last drawing with a time axis, and the channels in them.
     pub(crate) fn wave_panes<'a>(&'a self, state: &'a Instrument) -> impl Iterator<Item = (Rect, u8, usize)> + 'a {
-        self.panes.iter().flatten().copied().filter(move |(.., first)| state.preset(CHANNELS[*first]).is_wave())
+        self.panes.iter().flatten().copied().filter(move |(.., first)| self.shown_preset(state, *first).is_wave())
     }
+
+    /// Those whose picture the mouse moves. It turns the histories in perspective instead.
+    pub(crate) fn flat_panes<'a>(&'a self, state: &'a Instrument) -> impl Iterator<Item = (Rect, u8, usize)> + 'a {
+        let presets = std::array::from_fn(|i| self.shown_preset(state, i));
+        self.wave_panes(state).filter(move |(_, group, first)| !spatial_wave(*group, *first, presets[*first], &presets))
+    }
+
+    fn shown_preset(&self, state: &Instrument, i: usize) -> Preset { self.bench.and_then(|bench| bench.view).unwrap_or_else(|| state.preset(CHANNELS[i])) }
 
     /// The whole plot, and the panes for the math trace and the spectrum below the signals.
     pub(crate) fn lower_panes(&self, cx: &Cx, state: &Instrument) -> (Rect, [Option<Rect>; 2]) {
@@ -144,7 +157,7 @@ impl DsoPlot {
     pub(crate) fn bench_press(&mut self, cx: &mut Cx, pos: Vec2d, digit: DigitId) -> bool {
         if self.bench_drag.is_some() { return false; }
         let state = cx.get_global::<Instrument>();
-        let Some((pane, _, first)) = self.wave_panes(state).find(|(rect, ..)| rect.contains(pos)) else { return false; };
+        let Some((pane, _, first)) = self.flat_panes(state).find(|(rect, ..)| rect.contains(pos)) else { return false; };
         let near = |r: Rect| Rect { pos: r.pos - dvec2(5., 4.), size: r.size + dvec2(10., 8.) }.contains(pos);
         // The trigger's flags lie over those of the traces.
         let grip = self.flags(state).into_iter().rev().find(|flag| near(flag.rect)).map_or(Grip::Picture { ch: CHANNELS[first], across: None }, |flag| flag.grip);
@@ -235,6 +248,7 @@ impl DsoPlot {
     /// Draws another view of the live data, with the renderers and histories of a plot of its own.
     pub(crate) fn draw_bench_pane(&mut self, cx: &mut Cx2d, walk: Walk, show: Show) {
         let rect = cx.walk_turtle_with_area(&mut self.area, walk);
+        self.controls.clear();
         self.panes = [None; 4];
         self.channel_targets = [None; 4];
         if rect.size.x < 60. || rect.size.y < 40. { return; }
@@ -248,7 +262,8 @@ impl DsoPlot {
         self.wave_zoom = state.wave_zoom;
         self.history_record = state.history_record();
         let own = matches!(show, Show::Channel(_));
-        self.bench = BenchView::read(state).map(|view| BenchView { flags: own, ..view });
+        let other = if let Show::View(mode, _) = show { Some(Preset::Wave(mode)) } else { None };
+        self.bench = BenchView::read(state).map(|view| BenchView { flags: own, view: other, ..view });
         let bench = self.bench;
         let frames = if self.history_record.is_some() { state.display_frames() } else { state.plot_frames() };
         let (ch, preset) = match show {
@@ -279,14 +294,17 @@ impl DsoPlot {
             status: plot_status_for_frames(&frames, self.history_record, state.status()), frames, spectra, active: i, multiple: false,
             overlays_visible: state.overlays_visible, cursor: None, depth: state.waterfall_depth, trigger: None,
         };
-        if preset.is_wave() { self.panes[0] = Some((rect, 1 << i, i)); }
+        // The axes of a history in perspective belong to its front plane.
+        let plane = if spatial_wave(1 << i, i, preset, &data.presets) { self.camera.project(rect, data.depth).front } else { rect };
+        if preset.is_wave() { self.panes[0] = Some((plane, 1 << i, i)); }
         // The spectrum's own history has a pane beside it, so its curve gets all of this one.
-        let picture = if preset == Preset::Wave(RenderMode::Spectrum) { rectangle(rect.pos.x, rect.pos.y, rect.size.x, rect.size.y / SPECTRUM_PART) } else { rect };
+        let part = if self.controls.spectra[i] == SpectrumView::Trace { SPECTRUM_PART } else { SPATIAL_PART };
+        let picture = if preset == Preset::Wave(RenderMode::Spectrum) { rectangle(rect.pos.x, rect.pos.y, rect.size.x, rect.size.y / part) } else { rect };
         self.clipped(cx, rect, |plot, cx| {
             plot.picture(cx, picture, pixel, 1 << i, i, preset, false, &data);
             if let Some(bench) = bench.filter(|_| own && preset.is_wave()) {
-                plot.draw_references(cx, rect, pixel, 1 << i, i, &data.frames);
-                plot.draw_trigger_tag(cx, bench, rect, pixel, 1 << i, &data.frames);
+                plot.draw_references(cx, plane, pixel, 1 << i, i, &data.frames);
+                plot.draw_trigger_tag(cx, bench, plane, pixel, 1 << i, &data.frames);
             }
         });
     }
@@ -305,7 +323,7 @@ mod tests {
     #[test]
     fn the_panes_share_the_height_without_gaps() {
         let rect = rectangle(228., 100., 900., 500.);
-        let view = BenchView { math: None, spectrum: false, trigger: None, cuts: [0.7, 0.6], flags: true };
+        let view = BenchView { math: None, spectrum: false, trigger: None, cuts: [0.7, 0.6], flags: true, view: None };
         assert_eq!(view.split(rect, 0.5).0, rect);
         let (top, [math, spectrum]) = BenchView { math: Some(MathConfig::default()), spectrum: true, ..view }.split(rect, 0.5);
         let (math, spectrum) = (math.unwrap(), spectrum.unwrap());

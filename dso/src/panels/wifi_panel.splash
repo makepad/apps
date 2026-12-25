@@ -1,0 +1,73 @@
+use mod.prelude.widgets.*
+use mod.widgets.*
+use mod.dso.instrument_styles.*
+use mod.dso.panel_styles.*
+
+let Words = Note{width: Fill draw_text.wrap: Words draw_text.text_style: theme.font_regular{font_size: 12}}
+let Headline = Ink{width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_bold{font_size: 16}}
+let Fact = Row{height: Fit{min: 20} spacing: 8}
+// Wide enough for "Adapter" on one line.
+let FactName = LineName{width: 70}
+let FactValue = Value{width: Fill padding: 0 draw_text.wrap: Words draw_text.text_style.font_size: 11}
+let Strip = RoundedView{width: Fill height: Fill flow: Right spacing: 10 align: Align{y: 0.5} padding: Inset{left: 14 right: 14}
+    draw_bg.color: #x00000038 draw_bg.border_radius: 8.0}
+let KeyLine = Line{spacing: 5}
+let Cap = Key{width: Fill{weight: 100} height: Fill padding: 0 draw_text.text_style: theme.font_regular{font_size: 17}}
+let Side = Key{width: Fill{weight: 150} height: Fill padding: 0}
+let Bar = SolidView{width: 4 height: 5 draw_bg.color: #xf1f6f1}
+
+// One network of the list. The labels lie over the key and take no input.
+mod.dso.panels.wifi_row = View{width: Fill height: 54 flow: Overlay
+    wifi_pick := SettingsLink{height: Fill text: ""}
+    View{width: Fill height: Fill flow: Right spacing: 12 align: Align{y: 0.5} padding: Inset{left: 14 right: 30}
+        View{width: 25 height: 18 flow: Right spacing: 3 align: Align{y: 1.0}
+            wifi_bar1 := Bar{} wifi_bar2 := Bar{height: 9} wifi_bar3 := Bar{height: 13} wifi_bar4 := Bar{height: 17}
+        }
+        View{width: Fill height: Fit flow: Down spacing: 4
+            wifi_name := Ink{width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_bold{font_size: 13} text: ""}
+            wifi_about := Note{width: Fill max_lines: 1 text_overflow: Ellipsis text: ""}
+        }
+        wifi_badge := Note{draw_text.text_style: theme.font_bold{font_size: 11} text: ""}
+    }
+}
+
+mod.dso.panels.wifi_panel = Cards{visible: false
+    wifi_status_card := Card{
+        CardTitle{SectionTitle{width: Fill text: "Connection"} wifi_uplink := Note{text: ""}}
+        wifi_headline := Headline{text: ""}
+        wifi_detail := Words{text: ""}
+        wifi_error := Words{visible: false draw_text.color: #xe5c893 text: ""}
+        View{width: Fill height: Fit flow: Down spacing: 2
+            wifi_ip_row := Fact{FactName{text: "IPv4"} wifi_ip := FactValue{text: ""}}
+            wifi_signal_row := Fact{FactName{text: "Signal"} wifi_signal := FactValue{text: ""}}
+            wifi_adapter_row := Fact{FactName{text: "Adapter"} wifi_adapter := FactValue{text: ""}}
+            wifi_chip_row := Fact{FactName{text: "Chip"} wifi_chip := FactValue{text: ""}}
+            wifi_file_row := Fact{FactName{text: "File"} wifi_file := FactValue{text: ""}}
+        }
+        View{width: Fill height: Fill{min: 0}}
+        wifi_choice := Note{width: Fill max_lines: 1 text_overflow: Ellipsis text: ""}
+        View{width: Fill height: Fit flow: Down spacing: 6
+            Choices{wifi_scan := Key{width: Fill padding: 0 text: "Scan"} wifi_connect := Key{width: Fill padding: 0 text: "Connect"} wifi_disconnect := Key{width: Fill padding: 0 text: "Disconnect"}}
+            Choices{wifi_change := Key{width: Fill padding: 0 text: "Change password"} wifi_forget := Key{width: Fill padding: 0 text: "Forget"}}
+        }
+    }
+    wifi_list_card := Card{
+        CardTitle{SectionTitle{width: Fill text: "Networks"} wifi_count := Note{text: ""}}
+        wifi_empty := Words{text: ""}
+        wifi_list := ScrollYView{width: Fill height: Fill flow: Down spacing: 6}
+    }
+    wifi_entry := Card{visible: false spacing: 6
+        CardTitle{wifi_entry_title := SectionTitle{width: Fill max_lines: 1 text_overflow: Ellipsis text: ""} wifi_entry_note := Note{text: ""}}
+        Line{
+            Strip{wifi_typed := Value{width: Fill padding: 0 max_lines: 1 draw_text.text_style.font_size: 16 text: ""} wifi_length := Note{text: ""}}
+            wifi_show := Opt{width: 84 text: "Show" a11y_name: "Show password"}
+        }
+        KeyLine{wifi_k0 := Cap{} wifi_k1 := Cap{} wifi_k2 := Cap{} wifi_k3 := Cap{} wifi_k4 := Cap{} wifi_k5 := Cap{} wifi_k6 := Cap{} wifi_k7 := Cap{} wifi_k8 := Cap{} wifi_k9 := Cap{}}
+        KeyLine{wifi_k10 := Cap{} wifi_k11 := Cap{} wifi_k12 := Cap{} wifi_k13 := Cap{} wifi_k14 := Cap{} wifi_k15 := Cap{} wifi_k16 := Cap{} wifi_k17 := Cap{} wifi_k18 := Cap{}}
+        KeyLine{wifi_shift := Opt{width: Fill{weight: 150} text: "Shift"}
+            wifi_k19 := Cap{} wifi_k20 := Cap{} wifi_k21 := Cap{} wifi_k22 := Cap{} wifi_k23 := Cap{} wifi_k24 := Cap{} wifi_k25 := Cap{}
+            wifi_backspace := Side{text: "⌫" a11y_name: "Backspace" draw_text.text_style: theme.font_regular{font_size: 17}}}
+        KeyLine{wifi_layer := Side{text: "123"} wifi_space := Side{width: Fill{weight: 550} text: "Space"} wifi_clear := Side{text: "Clear"}}
+        Line{wifi_cancel := Key{width: Fill height: Fill padding: 0 text: "Cancel"} wifi_save := Opt{text: "Save network"} wifi_join := Key{width: Fill height: Fill padding: 0 text: "Connect"}}
+    }
+}

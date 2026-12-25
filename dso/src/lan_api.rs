@@ -727,7 +727,7 @@ fn request(conn: &mut Conn<Socket>, dir: &Path, stop: &AtomicBool, hub: &Hub) ->
 }
 fn route(conn: &mut Conn<Socket>, head: &mut Head, dir: &Path, key: &str, stop: &AtomicBool) -> Resp {
     if revealed() && !matches!(head.target.as_str(), "/v1/api" | "/v1/status") {
-        return error(503, "The scope shows its security phrase. Try again when it is hidden.");
+        return error(503, "The scope shows a secret on its screen. Try again when it is hidden.");
     }
     if head.method == Method::Get {
         return match head.target.as_str() {

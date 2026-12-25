@@ -84,22 +84,29 @@ fn proof(key: &[u8; 32], nonce: &str, cert: &str) -> String {
 
 static REVEALED: AtomicUsize = AtomicUsize::new(0);
 
-/// The screen shows the phrase: nothing may copy it to the network now.
+/// The screen shows a secret: nothing may copy it to the network now.
 pub(crate) fn revealed() -> bool { REVEALED.load(Ordering::Acquire) != 0 }
 
-/// The phrase while the screen shows it.
-pub(crate) struct Revealed(OtaKeyText);
+/// Held while the screen shows a secret.
+pub(crate) struct OnScreen(());
 
-impl Revealed {
-    pub(crate) fn new(text: OtaKeyText) -> Self {
+impl OnScreen {
+    pub(crate) fn new() -> Self {
         REVEALED.fetch_add(1, Ordering::AcqRel);
-        Self(text)
+        Self(())
     }
-    pub(crate) fn text(&self) -> &str { self.0.as_str() }
 }
 
-impl Drop for Revealed {
+impl Drop for OnScreen {
     fn drop(&mut self) { REVEALED.fetch_sub(1, Ordering::AcqRel); }
+}
+
+/// The phrase while the screen shows it.
+pub(crate) struct Revealed { text: OtaKeyText, _shown: OnScreen }
+
+impl Revealed {
+    pub(crate) fn new(text: OtaKeyText) -> Self { Self { text, _shown: OnScreen::new() } }
+    pub(crate) fn text(&self) -> &str { self.text.as_str() }
 }
 
 #[cfg(makepad_os)]

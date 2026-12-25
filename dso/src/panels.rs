@@ -54,6 +54,7 @@ const SYSTEM: Panel = panel!(system_panel, settings_page_content);
 const THEME: Panel = panel!(theme_controls, ids!(system_appearance), Some(id!(theme_mount)), "panels/theme_controls.splash");
 const USB_SETTINGS: Panel = panel!(usb_settings, settings_page_content);
 const HISTORY: Panel = panel!(history_settings, system_panel);
+const WIFI: Panel = panel!(wifi_panel, system_panel);
 const TRIGGER: Panel = panel!(trigger_panel, settings_page_content);
 const GENERATOR: Panel = panel!(generator_panel, settings_page_content);
 const FRA: Panel = panel!(fra_panel, settings_page_content);
@@ -61,7 +62,7 @@ const NETWORK: Panel = panel!(network_panel, settings_page_content);
 const PAIR: Panel = panel!(pair_stage, controls_drawer);
 const REPLAY: Panel = panel!(replay_panel, settings_page_content);
 const WORKSPACES: [Panel; 6] = [LOGIC, METER, RAW, FIXTURE, USB, AUDIO];
-const PAGES: [Panel; 15] = [TOOLS, TIMING, STATS, DIGITAL, BUS, SYSTEM, THEME, HISTORY, USB_SETTINGS,
+const PAGES: [Panel; 16] = [TOOLS, TIMING, STATS, DIGITAL, BUS, SYSTEM, THEME, HISTORY, WIFI, USB_SETTINGS,
     TRIGGER, GENERATOR, FRA, NETWORK, PAIR, REPLAY];
 
 fn styles(vm: &mut ScriptVm) -> ScriptObject {
@@ -249,6 +250,7 @@ impl App {
             self.mount(cx, SYSTEM);
             self.mount(cx, THEME);
             if self.appearance_page == display_appearance::Page::History { self.mount(cx, HISTORY); }
+            if self.appearance_page == display_appearance::Page::Wifi { self.mount(cx, WIFI); }
         } else if self.settings_usb {
             self.mount(cx, USB_SETTINGS);
         } else if !self.settings_views {

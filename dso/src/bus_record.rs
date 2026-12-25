@@ -1,7 +1,8 @@
 //! Snapshot the time axes and input frames before sending a decode to the pool.
 use crate::{
-    bus_decode::{self, Config, Event},
+    bus_decode::{self, Config, DecodeResult, Detail, Event, SampledBus},
     capture::{Frame, LogicSnapshot, LogicTrace},
+    protocols::signal::live_trace,
     record_history::Frames,
 };
 use std::{
@@ -30,10 +31,8 @@ pub fn timed(f: &Frame) -> Option<(&[f32], f64, f64)> {
 pub struct Record {
     pub config: Config,
     pub hardware: u64,
-    pub t0: f64,
-    pub dt: f64,
-    pub levels: Vec<u8>,
-    pub events: Vec<Event>,
+    pub bus: SampledBus,
+    pub decoded: DecodeResult,
     pub analog: Frames,
     pub digital: Option<Arc<LogicTrace>>,
     pub digital_mask: u16,
@@ -42,137 +41,34 @@ pub struct Record {
 
 impl Record {
     pub fn capture(c: Config, frames: Frames, logic: Arc<LogicSnapshot>) -> Result<Self, String> {
-        let roles = c.protocol.roles();
-        let lines = &c.lines[..roles];
-        if lines.iter().any(|n| *n >= if c.analog { 4 } else { 16 })
-            || (c.analog && !c.threshold.is_finite())
-        {
-            return Err("Invalid bus input or threshold".into());
-        }
-        if lines
-            .iter()
-            .enumerate()
-            .any(|(i, n)| lines[..i].contains(n))
-        {
-            return Err("Choose distinct bus inputs".into());
-        }
-        let logic_trace = logic
-            .trace
-            .as_ref()
-            .filter(|_| logic.enabled == Some(true) && logic.probe != Some(false));
-        let (levels, hardware, dt, t0, source) = if c.analog {
-            let mut signals = Vec::with_capacity(roles);
-            let mut id = None;
-            let mut axis = None::<(usize, f64, f64)>;
-            let mut any_raw = false;
-            let mut any_display = false;
-            for &line in lines {
-                let f = frames
-                    .get(line as usize)
-                    .and_then(Option::as_ref)
-                    .ok_or_else(|| format!("CH{} has no waveform", line + 1))?;
-                let (data, dt, t0) = timed(f)
-                    .ok_or_else(|| format!("CH{} needs unclipped timed samples", line + 1))?;
-                if id.is_some_and(|v| v != f.hardware_frames) {
-                    return Err("Bus inputs belong to different acquisitions".into());
-                }
-                if axis.is_some_and(|(len, prior_dt, prior_t0)| {
-                    len != data.len()
-                        || ((dt - prior_dt).abs() * len as f64 + (t0 - prior_t0).abs()) > dt * 1e-3
-                }) {
-                    return Err("Bus inputs need aligned sample clocks and origins".into());
-                }
-                axis = Some((data.len(), dt, t0));
-                id = Some(f.hardware_frames);
-                any_display |= f.timed_samples == Some(true);
-                any_raw |= f.timed_samples != Some(true);
-                signals.push(data);
-            }
-            let (len, dt, t0) = axis.unwrap();
-            let mut levels = vec![0; len];
-            for (bit, data) in signals.into_iter().enumerate() {
-                for (out, &v) in levels.iter_mut().zip(data) {
-                    if !v.is_finite() {
-                        return Err("Invalid analog sample in bus aperture".into());
-                    }
-                    *out |= u8::from(f64::from(v) >= c.threshold) << bit;
-                }
-            }
-            (
-                levels,
-                id.unwrap(),
-                dt,
-                t0,
-                if any_raw && any_display {
-                    "aligned display + RAW"
-                } else if any_raw {
-                    "RAW"
-                } else {
-                    "display"
-                },
-            )
-        } else {
-            let r = logic_trace.ok_or_else(|| logic.status.clone())?;
-            for &line in lines {
-                if logic.lines & (1 << line) == 0 {
-                    return Err(format!("Enable D{line} to capture this bus"));
-                }
-            }
-            let levels = r
-                .words
-                .iter()
-                .map(|v| {
-                    lines.iter().enumerate().fold(0u8, |out, (role, line)| {
-                        out | (((v >> line) & 1) as u8) << role
-                    })
-                })
-                .collect();
-            (
-                levels,
-                r.hardware_frames,
-                r.x_increment,
-                r.x_origin,
-                "digital",
-            )
-        };
-        if !t0.is_finite() || !(t0 + dt * levels.len() as f64).is_finite() {
-            return Err("Invalid bus time origin".into());
-        }
-        let events = bus_decode::decode(&levels, dt, c)?;
+        let (bus, hardware, source) = SampledBus::capture(&c.pins, &frames, &logic)?;
+        let decoded = bus_decode::decode(&bus, &c)?;
         let analog =
             frames.map(|slot| slot.filter(|f| f.hardware_frames == hardware && timed(f).is_some()));
         Ok(Self {
             config: c,
             hardware,
-            t0,
-            dt,
-            levels,
-            events,
+            bus,
+            decoded,
             analog,
-            digital: logic_trace
+            digital: live_trace(&logic)
                 .filter(|r| r.hardware_frames == hardware)
                 .cloned(),
             digital_mask: logic.lines,
             source,
         })
     }
+    pub fn events(&self) -> &[Event] {
+        &self.decoded.events
+    }
     pub fn time(&self, i: usize) -> f64 {
-        self.t0 + i as f64 * self.dt
+        self.bus.t0 + i as f64 * self.bus.dt
     }
     pub fn write_csv(&self, mut out: impl Write) -> io::Result<()> {
-        writeln!(out,"record,protocol,source,data,clock,select,threshold_volts,start_seconds,end_seconds,event,byte_hex,ack,error")?;
+        writeln!(out,"record,protocol,source,data,clock,select,threshold_volts,start_seconds,end_seconds,event,byte_hex,ack,error,lane,value,detail,inputs,settings")?;
         let c = self.config;
-        let line = |role: usize| {
-            if role < c.protocol.roles() {
-                if c.analog {
-                    format!("CH{}", c.lines[role] + 1)
-                } else {
-                    format!("D{}", c.lines[role])
-                }
-            } else {
-                String::new()
-            }
-        };
+        // The columns of the first three pins have the names that I²C and SPI give them.
+        let line = |i: usize| if c.pins[i].assigned() { c.pins[i].label() } else { String::new() };
         let prefix = format!(
             "{},{},{},{},{},{},{}",
             self.hardware,
@@ -181,32 +77,52 @@ impl Record {
             line(0),
             line(1),
             line(2),
-            if c.analog {
-                c.threshold.to_string()
-            } else {
-                String::new()
-            }
+            c.pins
+                .iter()
+                .find_map(|p| p.level())
+                .map_or_else(String::new, |(threshold, _)| threshold.to_string())
         );
-        for e in &self.events {
+        let suffix = format!("{},{}", c.input_label(), c.settings_label());
+        for e in self.events() {
             writeln!(
                 out,
-                "{prefix},{:.16e},{:.16e},{},{},{},{}",
+                "{prefix},{:.16e},{:.16e},{},{},{},{},{},{},{},{suffix}",
                 self.time(e.start),
                 self.time(e.end),
                 e.kind.name(),
-                e.value.map_or_else(String::new, |v| format!("{v:02X}")),
+                e.value.map_or_else(String::new, |v| format!("{v:0digits$X}", digits = usize::from(e.bits.div_ceil(4)))),
                 e.ack.map_or("", |v| if v { "ACK" } else { "NACK" }),
-                e.error
+                e.error,
+                c.protocol.spec().lane(e.lane),
+                e.value_text(),
+                Csv(e.detail),
             )?;
         }
+        if self.decoded.truncated() {
+            // A reader must not take the shortened list for the whole record.
+            writeln!(out, "{prefix},,,Truncated,,,first {} of {} events,,,,{suffix}", self.events().len(), self.decoded.total_seen)?;
+        }
         out.flush()
+    }
+}
+
+/// A detail as one CSV cell. Received characters can be separators or quotes.
+struct Csv(Detail);
+impl std::fmt::Display for Csv {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let text = self.0.to_string();
+        if text.contains([',', '"']) {
+            write!(f, "\"{}\"", text.replace('"', "\"\""))
+        } else {
+            f.write_str(&text)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{bus_decode::Protocol, capture::PhaseSamples, plot::test_waveform};
+    use crate::{bus_decode::PinSource, capture::PhaseSamples, plot::test_waveform};
 
     fn input(id: u64, samples: Vec<f32>) -> Frame {
         let mut f = test_waveform(id);
@@ -232,13 +148,12 @@ mod tests {
             Some(Arc::new(input(22, vec![2.; 16]))),
             None,
         ];
-        let c = Config {
-            analog: true,
-            ..Default::default()
-        };
+        let analog = |ch| PinSource::Analog { ch, threshold_v: 1.4, hysteresis_v: 0.1 };
+        let mut c = Config::default();
+        c.pins[..2].copy_from_slice(&[analog(0), analog(1)]);
         let r = Record::capture(c, frames.clone(), Default::default()).unwrap();
         assert_eq!(
-            (r.hardware, r.source, r.levels),
+            (r.hardware, r.source, r.bus.levels),
             (23, "aligned display + RAW", vec![1; 16])
         );
         assert!(r.analog[2].is_none());
@@ -275,13 +190,10 @@ mod tests {
             })),
             ..Default::default()
         });
-        let c = Config {
-            protocol: Protocol::I2c,
-            lines: [15, 8, 0],
-            ..Default::default()
-        };
+        let mut c = Config::default();
+        c.pins[..2].copy_from_slice(&[PinSource::Logic(15), PinSource::Logic(8)]);
         let r = Record::capture(c, Default::default(), logic.clone()).unwrap();
-        let e = r.events[1];
+        let e = r.events()[1];
         assert_eq!(
             (e.value, e.ack, e.error),
             (Some(0x96), Some(false), "not acknowledged")
@@ -294,12 +206,38 @@ mod tests {
         assert_eq!(row[7].parse::<f64>().unwrap(), r.time(e.start));
         assert_eq!(
             &row[9..],
-            &["Address write", "96", "NACK", "not acknowledged"]
+            &["Address write", "96", "NACK", "not acknowledged", "", "0x96", "", "SDA D15 · SCL D8", "No PEC"]
         );
-        let missing = Config {
-            lines: [14, 8, 0],
-            ..c
-        };
+        let mut missing = c;
+        missing.pins[0] = PinSource::Logic(14);
         assert!(Record::capture(missing, Default::default(), logic).is_err());
+    }
+
+    #[test]
+    fn csv_names_each_stream_and_keeps_received_separators_in_one_cell() {
+        // A comma on TX and a quote on RX, five samples a bit.
+        let character = |value: u16, start: usize, bit: usize| {
+            let mut line = vec![1u16; 120];
+            for (i, level) in line[start..start + 50].iter_mut().enumerate() {
+                *level = (value << 1 | 0x200) >> (i / 5) & 1;
+            }
+            line.into_iter().map(move |v| v << bit)
+        };
+        let words = character(0x2C, 10, 0).zip(character(0x22, 30, 1)).map(|(a, b)| a | b).collect();
+        let trace = LogicTrace { words, x_increment: 1e-6, x_origin: 0., hardware_frames: 3 };
+        let logic = LogicSnapshot { enabled: Some(true), lines: 3, trace: Some(Arc::new(trace)), ..Default::default() };
+        let mut c = Config::new(bus_decode::Protocol::Uart);
+        c.pins[1] = PinSource::Logic(1);
+        c.set("baud", 200_000).unwrap();
+        let mut r = Record::capture(c, Default::default(), Arc::new(logic)).unwrap();
+        r.decoded.total_seen = 9;
+        let mut csv = Vec::new();
+        r.write_csv(&mut csv).unwrap();
+        let csv = String::from_utf8(csv).unwrap();
+        let lines: Vec<_> = csv.lines().collect();
+        assert!(lines[1].contains(",Data,2C,,,TX,0x2C,\"','\",TX D0 · RX D1,200000 baud"), "{}", lines[1]);
+        assert!(lines[2].contains(",Data,22,,,RX,0x22,\"'\"\"'\",TX D0"), "{}", lines[2]);
+        assert!(lines[3].contains(",Truncated,,,first 2 of 9 events,"));
+        assert_eq!(lines[3].split(',').count(), lines[0].split(',').count());
     }
 }

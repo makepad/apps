@@ -1,6 +1,8 @@
 use crate::{
-    bus_decode::{Config, Parity, Protocol},
+    bus_decode::{Config, PinSource, Protocol, MAX_PARAMS, MAX_PINS},
     bus_record::Record,
+    protocols::signal::{auto_level, pair_level, ANALOG_INPUTS, LOGIC_LINES, PAIRS, PRESETS},
+    record_history::Frames,
     *,
 };
 use makepad_widgets::makepad_platform::thread::{Class, FrameJob, TaskPool};
@@ -10,10 +12,19 @@ enum Completed {
     Decoded(Record),
     Found(Option<usize>),
     Saved(PathBuf),
+    /// The measured threshold and hysteresis of each analog pin, or none for a flat one.
+    Levels(Vec<(usize, Option<(f32, f32)>)>),
 }
 #[derive(Default)]
 pub struct Inspector {
     pub config: Config,
+    /// The setups of the protocols used before this one.
+    saved: Vec<Config>,
+    /// The threshold and hysteresis the next analog pin starts with.
+    level: Option<(f32, f32)>,
+    /// The pin whose input the panel edits.
+    pin: usize,
+    picking: bool,
     pub table: Option<Arc<Record>>,
     pub selected: usize,
     pub page: usize,
@@ -25,6 +36,10 @@ pub struct Inspector {
     task: Option<(u64, FrameJob<Result<Completed, String>>)>,
 }
 pub const ROWS: usize = 4;
+/// The levels of the first single-ended analog pin. A pair's say nothing about the next pin.
+fn single_level(c: &Config) -> Option<(f32, f32)> {
+    c.pins.iter().filter(|p| !p.is_differential()).find_map(|p| p.level())
+}
 impl Inspector {
     fn rows(&self) -> usize {
         if self.compact {
@@ -36,11 +51,38 @@ impl Inspector {
     pub fn busy(&self) -> bool {
         self.task.is_some()
     }
+    pub fn level(&self) -> (f32, f32) {
+        single_level(&self.config).or(self.level).unwrap_or((1.4, 0.1))
+    }
+    /// Sets the levels of every analog pin, and of those assigned later.
+    pub fn set_level(&mut self, level: (f32, f32)) {
+        self.level = Some(level);
+        let mut c = self.config;
+        c.pins = c.pins.map(|p| p.with_level(level));
+        self.configure(c);
+    }
+    /// A protocol's setup as it was last left.
+    pub fn setup(&self, protocol: Protocol) -> Config {
+        [&self.config].into_iter().chain(&self.saved).find(|c| c.protocol == protocol).copied().unwrap_or_else(|| Config::new(protocol))
+    }
+    /// Keeps a setup without switching to its protocol.
+    pub fn store(&mut self, c: Config) {
+        if c.protocol == self.config.protocol {
+            return self.configure(c);
+        }
+        self.saved.retain(|old| old.protocol != c.protocol);
+        self.saved.push(c);
+    }
     pub fn configure(&mut self, c: Config) {
         if self.config == c {
             return;
         }
-        self.config = c;
+        let old = std::mem::replace(&mut self.config, c);
+        self.level = single_level(&c).or(single_level(&old)).or(self.level);
+        if old.protocol != c.protocol {
+            self.store(old);
+            self.pin = 0;
+        }
         self.revision = self.revision.wrapping_add(1);
         self.table = None;
         self.selected = 0;
@@ -79,8 +121,10 @@ impl Inspector {
         }
         match done.map_err(|e| e.to_string()).and_then(|v| v) {
             Ok(Completed::Decoded(r)) => {
-                self.message = if r.events.is_empty() {
+                self.message = if r.events().is_empty() {
                     "No complete bus traffic found".into()
+                } else if r.decoded.truncated() {
+                    format!("Showing the first {} of {} events", r.events().len(), r.decoded.total_seen)
                 } else {
                     String::new()
                 };
@@ -97,6 +141,18 @@ impl Inspector {
             }
             Ok(Completed::Found(None)) => self.message = "No matching event".into(),
             Ok(Completed::Saved(path)) => self.message = format!("Saved {}", path.display()),
+            Ok(Completed::Levels(levels)) => {
+                let mut c = self.config;
+                let mut flat = Vec::new();
+                for (pin, level) in levels {
+                    match level {
+                        Some(level) => c.pins[pin] = c.pins[pin].with_level(level),
+                        None => flat.push(c.pins[pin].label()),
+                    }
+                }
+                self.configure(c);
+                self.message = if flat.is_empty() { String::new() } else { format!("No swing to measure on {}", flat.join(", ")) };
+            }
             Err(e) => {
                 self.message = e;
             }
@@ -104,7 +160,7 @@ impl Inspector {
         true
     }
     pub fn select(&mut self, i: usize) -> bool {
-        if self.table.as_ref().is_none_or(|r| i >= r.events.len()) {
+        if self.table.as_ref().is_none_or(|r| i >= r.events().len()) {
             return false;
         }
         self.selected = i;
@@ -114,7 +170,7 @@ impl Inspector {
     }
     /// The next or previous event, or page of events.
     fn step(&mut self, forward: bool) {
-        let Some(count) = self.table.as_ref().map(|r| r.events.len()) else { return };
+        let Some(count) = self.table.as_ref().map(|r| r.events().len()) else { return };
         let rows = self.rows();
         if self.detail {
             self.select(if forward { self.selected + 1 } else { self.selected.saturating_sub(1) });
@@ -126,7 +182,7 @@ impl Inspector {
     }
     pub fn search(&mut self, pool: &TaskPool, query: String) -> Result<(), String> {
         let table = self.table.clone().ok_or("Capture a bus record first")?;
-        let count = table.events.len();
+        let count = table.events().len();
         let start = if self.query == query {
             self.selected.saturating_add(1)
         } else {
@@ -139,14 +195,25 @@ impl Inspector {
         }
         self.start(pool, "Searching…", move || {
             let found = (0..count).map(|n| (start + n) % count).find(|&i| {
-                let e = table.events[i];
+                let e = table.events()[i];
                 if key == "error" {
                     !e.error.is_empty()
                 } else {
-                    e.text().to_ascii_lowercase().contains(&key)
+                    event_text(&table, &e).to_ascii_lowercase().contains(&key)
                 }
             });
             Ok(Completed::Found(found))
+        })
+    }
+    /// Measures the threshold and hysteresis of every analog pin from its waveform.
+    pub fn measure_levels(&mut self, pool: &TaskPool, frames: Frames) -> Result<(), String> {
+        let pins = self.config.pins;
+        if !self.config.uses_analog() {
+            return Err("Choose an analog input first".into());
+        }
+        self.start(pool, "Measuring levels…", move || {
+            let analog = pins.iter().enumerate().filter(|(_, p)| p.level().is_some());
+            Ok(Completed::Levels(analog.map(|(i, p)| (i, auto_level(*p, &frames))).collect()))
         })
     }
     pub fn export(&mut self, pool: &TaskPool) -> Result<(), String> {
@@ -182,6 +249,22 @@ impl Inspector {
     }
 }
 
+/// An event with the name of its stream, on a bus that has several.
+fn event_text(table: &Record, e: &bus_decode::Event) -> String {
+    match table.config.protocol.spec().lane(e.lane) {
+        "" => e.text(),
+        lane => format!("{lane}  {}", e.text()),
+    }
+}
+
+pub fn measure_levels(cx: &mut Cx) -> Result<(), String> {
+    let pool = cx.task_pool();
+    let s = inst(cx);
+    let frames = s.channel_frames();
+    s.dirty = true;
+    s.bus.measure_levels(&pool, frames)
+}
+
 pub fn capture(cx: &mut Cx) -> Result<(), String> {
     let pool = cx.task_pool();
     let s = inst(cx);
@@ -210,7 +293,51 @@ const KEYPAD_WORDS: [(LiveId, &str); 5] = [
     (id!(bus_k_data), "Data"),
     (id!(bus_k_clear), ""),
 ];
-const BAUD_RATES: [u32; 12] = [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1_000_000];
+const PROTOCOL_KEYS: [LiveId; Protocol::ALL.len()] = [
+    id!(bus_p0), id!(bus_p1), id!(bus_p2), id!(bus_p3), id!(bus_p4), id!(bus_p5), id!(bus_p6), id!(bus_p7), id!(bus_p8), id!(bus_p9),
+];
+const PIN_KEYS: [LiveId; MAX_PINS] = [id!(bus_pin0), id!(bus_pin1), id!(bus_pin2), id!(bus_pin3)];
+const PARAM_KEYS: [LiveId; MAX_PARAMS] =
+    [id!(bus_param0), id!(bus_param1), id!(bus_param2), id!(bus_param3), id!(bus_param4), id!(bus_param5)];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Input { Pod, Scope, Pair, Off }
+const INPUT_KEYS: [(LiveId, Input); 4] =
+    [(id!(bus_in_pod), Input::Pod), (id!(bus_in_scope), Input::Scope), (id!(bus_in_pair), Input::Pair), (id!(bus_in_off), Input::Off)];
+impl Input {
+    fn of(source: PinSource) -> Self {
+        match source {
+            PinSource::Logic(_) => Self::Pod,
+            PinSource::Analog { .. } => Self::Scope,
+            PinSource::Differential { .. } => Self::Pair,
+            PinSource::Unassigned => Self::Off,
+        }
+    }
+    fn sources(self, (threshold_v, hysteresis_v): (f32, f32)) -> Vec<PinSource> {
+        match self {
+            Self::Pod => (0..LOGIC_LINES).map(PinSource::Logic).collect(),
+            Self::Scope => (0..ANALOG_INPUTS).map(|ch| PinSource::Analog { ch, threshold_v, hysteresis_v }).collect(),
+            Self::Pair => PAIRS.map(|(pos, neg)| PinSource::Differential { pos, neg, threshold_v, hysteresis_v }).into(),
+            Self::Off => vec![PinSource::Unassigned],
+        }
+    }
+}
+/// The next input of a kind, after the pin's own, that no other pin reads.
+fn next_input(c: &Config, pin: usize, kind: Input, level: (f32, f32), forward: bool) -> Option<PinSource> {
+    let now = c.pins[pin];
+    let start = if kind == Input::Pair { pair_level(c.protocol) } else { level };
+    let mut sources = kind.sources(now.level().filter(|_| Input::of(now) == kind).unwrap_or(start));
+    if !forward {
+        sources.reverse();
+    }
+    let from = sources.iter().position(|s| s.same_input(now)).map_or(0, |i| i + 1);
+    let count = sources.len();
+    let free = |s: &PinSource| !c.pins.iter().enumerate().any(|(i, p)| i != pin && p.same_input(*s));
+    (0..count).map(|n| sources[(from + n) % count]).find(free)
+}
+/// Dead bands in volts, for a tap.
+const HYSTERESIS: [f32; 7] = [0., 0.02, 0.05, 0.1, 0.2, 0.3, 0.5];
+
 impl App {
     pub fn handle_bus(&mut self, cx: &mut Cx, actions: &Actions) {
         let bus = &inst(cx).bus;
@@ -240,33 +367,40 @@ impl App {
         let s = inst(cx);
         let b = &mut s.bus;
         let mut c = b.config;
-        let inputs = |analog| if analog { 4 } else { 16 };
-        let mut next_line = |i: usize| c.lines[i] = (c.lines[i] + 1) % inputs(c.analog);
+        let (pin, level) = (b.pin, b.level());
+        let input = c.pins[pin];
+        let set_level = |c: &mut Config, threshold: f32, hysteresis: f32| {
+            // Steps of a tenth stay tenths.
+            c.pins[pin] = input.with_level(((threshold * 1000.).round() / 1000., hysteresis));
+        };
+        let (threshold, hysteresis) = input.level().unwrap_or(level);
         match id {
-            id!(bus_data) => next_line(0),
-            id!(bus_clock) => next_line(1),
-            id!(bus_cs) => next_line(2),
-            id!(bus_source) => {
-                c.analog = !c.analog;
-                c.lines = c.lines.map(|v| v % inputs(c.analog));
+            id!(bus_proto) => b.picking = !b.picking,
+            id!(bus_in_prev) | id!(bus_in_next) => {
+                if let Some(next) = next_input(&c, pin, Input::of(input), level, id == id!(bus_in_next)) {
+                    c.pins[pin] = next;
+                }
             }
-            id!(bus_proto) => c.protocol = cycle(&Protocol::ALL, c.protocol),
-            id!(bus_threshold_down) => c.threshold -= 0.1,
-            id!(bus_threshold_up) => c.threshold += 0.1,
-            id!(bus_spi_mode) => c.spi_mode = (c.spi_mode + 1) % 4,
-            id!(bus_cs_level) => c.cs_high = !c.cs_high,
-            id!(bus_baud) => c.baud = BAUD_RATES.into_iter().find(|v| *v > c.baud).unwrap_or(BAUD_RATES[0]),
-            id!(bus_uart_bits) => c.bits = if c.bits == 8 { 5 } else { c.bits + 1 },
-            id!(bus_uart_parity) => c.parity = cycle(&[Parity::None, Parity::Even, Parity::Odd], c.parity),
-            id!(bus_uart_stop) => c.stops = 3 - c.stops,
-            id!(bus_uart_invert) => c.invert = !c.invert,
+            id!(bus_threshold_down) => set_level(&mut c, threshold - 0.1, hysteresis),
+            id!(bus_threshold_up) => set_level(&mut c, threshold + 0.1, hysteresis),
+            id!(bus_hysteresis) => set_level(&mut c, threshold, HYSTERESIS.into_iter().find(|h| *h > hysteresis).unwrap_or(HYSTERESIS[0])),
+            id!(bus_preset) => {
+                let at = PRESETS.iter().position(|p| (p.threshold_v, p.hysteresis_v) == (threshold, hysteresis));
+                let next = &PRESETS[at.map_or(0, |i| (i + 1) % PRESETS.len())];
+                set_level(&mut c, next.threshold_v, next.hysteresis_v);
+            }
+            id!(bus_auto) => return measure_levels(cx),
             id!(bus_keyboard) => self.bus_keypad_open = true,
-            id!(bus_config) => self.bus_config_open = !self.bus_config_open,
+            id!(bus_config) => {
+                self.bus_config_open = !self.bus_config_open || b.picking;
+                b.picking = false;
+            }
             id!(bus_prev) => b.step(false),
             id!(bus_next) => b.step(true),
             id!(bus_events) => b.detail = false,
             id!(bus_capture) => {
                 self.bus_config_open = false;
+                b.picking = false;
                 return capture(cx);
             }
             id!(bus_find) => return self.bus_find(cx),
@@ -274,10 +408,28 @@ impl App {
                 let pool = cx.task_pool();
                 return edit(cx).bus.export(&pool);
             }
-            _ => match EVENT_ROWS.iter().position(|row| *row == id) {
-                Some(row) => _ = b.select(b.page + row),
-                None => return Ok(()),
-            },
+            _ => {
+                let key = |keys: &[LiveId]| keys.iter().position(|key| *key == id);
+                if let Some(row) = key(&EVENT_ROWS) {
+                    b.select(b.page + row);
+                } else if let Some(i) = key(&PROTOCOL_KEYS) {
+                    c = b.setup(Protocol::ALL[i]);
+                    b.picking = false;
+                    self.bus_config_open = true;
+                } else if let Some(i) = key(&PIN_KEYS) {
+                    b.pin = i;
+                } else if let Some(i) = key(&PARAM_KEYS) {
+                    if let Some(param) = c.protocol.spec().params.get(i) {
+                        c.params[i] = param.next(c.params[i]);
+                    }
+                } else if let Some(kind) = choice_of(&INPUT_KEYS, id) {
+                    if kind != Input::of(input) {
+                        c.pins[pin] = next_input(&c, pin, kind, level, true).ok_or("Every input of this kind is in use")?;
+                    }
+                } else {
+                    return Ok(());
+                }
+            }
         }
         b.configure(c);
         s.dirty = true;
@@ -321,23 +473,26 @@ impl App {
         }
         let (rows, c, page, selected, detail) = (b.rows(), b.config, b.page, b.selected, b.detail);
         let (table, message) = (b.table.clone(), b.message.clone());
-        let config = self.bus_config_open;
-        let events = !config && table.is_some();
+        let (picking, pin) = (b.picking, b.pin);
+        let config = self.bus_config_open && !picking;
+        let events = !config && !picking && table.is_some();
         let keypad = self.bus_keypad_open && events && !detail;
 
         let ui = &mut self.panel.ui(cx);
-        let height = Size::Fixed(if compact { 96. } else { 134. });
+        // Room for each pin, each stream of events and one more trace beside them.
+        let spec = c.protocol.spec();
+        let traces = c.pins.iter().filter(|p| p.assigned()).count() + spec.lanes.len().max(1) + 1;
+        let (least, row) = if compact { (96., 16.) } else { (134., 20.) };
+        let height = Size::Fixed((18. + row * traces as f64).max(least));
         ui.at(id!(bus_timeline_box)).as_view().set_walk(ui.cx, Walk { height, ..Walk::fill() });
         ui.show(id!(bus_keypad), keypad);
         if keypad {
             let query = ui.at(id!(bus_query)).text();
             ui.text(id!(bus_keypad_value), format_args!("Find   {query}"));
         }
-        ui.show(id!(bus_commands), (!detail || config) && !keypad)
+        ui.show(id!(bus_commands), (!detail || config || picking) && !keypad)
+            .show(id!(bus_picker), picking)
             .show(id!(bus_controls), config)
-            .show(id!(bus_threshold_row), c.analog)
-            .show(id!(bus_uart_settings), c.protocol == Protocol::Uart)
-            .show(id!(bus_spi_settings), c.protocol == Protocol::Spi)
             .show(id!(bus_events_table), events && !detail && !keypad)
             .show(id!(bus_detail), events && detail)
             .show(id!(bus_navigation), events && !keypad)
@@ -350,37 +505,150 @@ impl App {
             Some(file) => ui.text(id!(bus_status), format_args!("Saved {}", file.display())),
             None => ui.text(id!(bus_status), message),
         };
-        let names = match c.protocol {
-            Protocol::I2c => ["SDA", "SCL", ""],
-            Protocol::Spi => ["MOSI", "SCLK", "CS"],
-            Protocol::Uart => ["RX", "", ""],
-        };
-        for (i, id) in [id!(bus_data), id!(bus_clock), id!(bus_cs)].into_iter().enumerate() {
-            let (input, line) = if c.analog { ("CH", c.lines[i] + 1) } else { ("D", c.lines[i]) };
-            ui.show(id, i < c.protocol.roles()).text(id, format_args!("{}   {input}{line}", names[i]));
+        ui.text(id!(bus_proto), format_args!("{}   ›", c.protocol.name())).active(id!(bus_proto), picking).active(id!(bus_config), config);
+        for (id, protocol) in PROTOCOL_KEYS.into_iter().zip(Protocol::ALL) {
+            ui.text(id, protocol.name()).active(id, protocol == c.protocol);
         }
-        ui.text(id!(bus_proto), c.protocol.name())
-            .text(id!(bus_source), if c.analog { "Analog inputs" } else { "Digital pod" })
-            .text(id!(bus_threshold), format_args!("Analog threshold   {}", volts(c.threshold, 3)))
-            .text(id!(bus_spi_mode), format_args!("Mode {}  ·  8-bit MSB", c.spi_mode))
-            .text(id!(bus_cs_level), if c.cs_high { "Select high" } else { "Select low" })
-            .text(id!(bus_baud), format_args!("{} baud", c.baud))
-            .text(id!(bus_uart_bits), format_args!("{} bits", c.bits))
-            .text(id!(bus_uart_stop), format_args!("{} stop", c.stops))
-            .text(id!(bus_uart_parity), format_args!("Parity {}", c.parity.name()))
-            .text(id!(bus_uart_invert), if c.invert { "Idle low" } else { "Idle high" });
+        for (i, id) in PIN_KEYS.into_iter().enumerate() {
+            let text = spec.pins.get(i).map(|p| format!("{}   {}", p.name, c.pins[i].label()));
+            ui.text_or_hide(id, text).active(id, i == pin);
+        }
+        let input = c.pins[pin];
+        for (id, kind) in INPUT_KEYS {
+            ui.active(id, kind == Input::of(input));
+        }
+        ui.show(id!(bus_in_off), spec.pins.get(pin).is_some_and(|p| !p.required))
+            .show(id!(bus_in_prev), input.assigned())
+            .show(id!(bus_in_next), input.assigned())
+            .show(id!(bus_threshold_row), input.level().is_some())
+            .show(id!(bus_level_row), input.level().is_some());
+        if let Some((threshold, hysteresis)) = input.level() {
+            let preset = PRESETS.iter().find(|p| (p.threshold_v, p.hysteresis_v) == (threshold, hysteresis));
+            ui.text(id!(bus_threshold), format_args!("{} threshold   {}", input.label(), volts(threshold.into(), 3)))
+                .text(id!(bus_hysteresis), format_args!("Hysteresis {}", volts(hysteresis.into(), 2)))
+                .text(id!(bus_preset), preset.map_or("Logic family", |p| p.name));
+        }
+        ui.show(id!(bus_params0), !spec.params.is_empty()).show(id!(bus_params1), spec.params.len() > MAX_PARAMS / 2);
+        for (i, id) in PARAM_KEYS.into_iter().enumerate() {
+            ui.text_or_hide(id, spec.params.get(i).map(|p| p.text(c.params[i])));
+        }
         let Some(r) = &table else { return };
         for (i, id) in EVENT_ROWS.into_iter().enumerate() {
-            let event = r.events.get(page + i).filter(|_| i < rows);
-            ui.text_or_hide(id, event.map(|e| format!("{}     {}", seconds(r.time(e.start), 5), e.text())));
+            let event = r.events().get(page + i).filter(|_| i < rows);
+            ui.text_or_hide(id, event.map(|e| format!("{}     {}", seconds(r.time(e.start), 5), event_text(r, e))));
         }
-        if let Some(e) = r.events.get(selected).filter(|_| detail) {
+        if let Some(e) = r.events().get(selected).filter(|_| detail) {
             let (from, to) = (seconds(r.time(e.start), 5), seconds(r.time(e.end), 5));
-            ui.text(id!(bus_event_name), e.text())
+            ui.text(id!(bus_event_name), event_text(r, e))
                 .text(id!(bus_event_time), format_args!("{from} to {to}   ·   {} samples", e.end - e.start + 1));
             ui.at(id!(bus_timeline)).redraw(ui.cx);
         }
-        let at = if r.events.is_empty() { 0 } else if detail { selected + 1 } else { page + 1 };
-        ui.text(id!(bus_page), format_args!("{at} / {}", r.events.len()));
+        let at = if r.events().is_empty() { 0 } else if detail { selected + 1 } else { page + 1 };
+        let note = if r.decoded.note.is_empty() { String::new() } else { format!("   ·   {}", r.decoded.note) };
+        ui.text(id!(bus_page), format_args!("{at} / {}{note}", r.events().len()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plot::test_waveform;
+
+    fn key(app: &mut App, cx: &mut Cx, id: LiveId) {
+        app.bus_click(cx, id).unwrap();
+        app.show_bus(cx);
+    }
+    fn wave(samples: Vec<f32>) -> Option<Arc<Frame>> {
+        let mut f = test_waveform(5);
+        (f.timed_samples, f.samples, f.x_increment, f.x_origin) = (Some(true), samples, 1e-7, 0.);
+        Some(Arc::new(f))
+    }
+
+    #[test]
+    fn taps_set_up_every_protocol_and_the_timeline_draws_its_record() {
+        let (mut cx, mut app) = crate::panels::panel_app();
+        (app.settings_logic, app.settings_bus) = (true, true);
+        inst(&mut cx).set_focus(false);
+        app.load_visible_panels(&mut cx);
+        let mut frame = crate::panels::test_frame(&mut cx);
+        let page = app.panel.widget(&cx, ids!(bus_panel));
+        page.set_visible(&mut cx, true);
+        // A square wave on one input and its opposite on the next.
+        let square = |high: usize| wave((0..4000).map(|i| if (i / 20) % 2 == high { 3.3 } else { 0. }).collect());
+        let frames = [square(0), square(1), square(0), None];
+        for (id, protocol) in PROTOCOL_KEYS.into_iter().zip(Protocol::ALL) {
+            key(&mut app, &mut cx, id!(bus_proto));
+            assert!(inst(&mut cx).bus.picking);
+            key(&mut app, &mut cx, id);
+            assert_eq!(inst(&mut cx).bus.config, Config::new(protocol));
+            for i in 0..protocol.spec().params.len() {
+                key(&mut app, &mut cx, PARAM_KEYS[i]);
+                assert_ne!(inst(&mut cx).bus.config.params[i], Config::new(protocol).params[i]);
+                assert!(app.panel.widget(&cx, &[PARAM_KEYS[i]]).visible());
+            }
+            // Go back to the defaults, and move the first pin to the scope.
+            inst(&mut cx).bus.configure(Config::new(protocol));
+            key(&mut app, &mut cx, id!(bus_pin0));
+            key(&mut app, &mut cx, id!(bus_in_scope));
+            assert_eq!(inst(&mut cx).bus.config.pins[0].label(), "CH1");
+            frame(&mut cx, &page);
+            let mut c = inst(&mut cx).bus.config;
+            for (ch, pin) in c.pins.iter_mut().enumerate().take(protocol.spec().pins.len().min(3)) {
+                *pin = PinSource::Analog { ch: ch as u8, threshold_v: 1.65, hysteresis_v: 0.3 };
+            }
+            let table = Record::capture(c, frames.clone(), Default::default()).unwrap();
+            let count = table.events().len();
+            let bus = &mut inst(&mut cx).bus;
+            bus.table = Some(Arc::new(table));
+            app.bus_config_open = false;
+            for selected in [0, count / 2, count.saturating_sub(1)] {
+                if inst(&mut cx).bus.select(selected) {
+                    app.show_bus(&mut cx);
+                    frame(&mut cx, &page);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn protocols_keep_their_setup_and_pins_share_no_input() {
+        let mut b = Inspector::default();
+        b.set_level((0.5, 0.2));
+        let mut uart = b.setup(Protocol::Uart);
+        uart.set("baud", 9600).unwrap();
+        b.store(uart);
+        assert_eq!((b.config.protocol, b.level()), (Protocol::I2c, (0.5, 0.2)));
+        let mut spi = b.setup(Protocol::Spi);
+        // MOSI skips the lines that clock and select already read.
+        spi.pins[0] = next_input(&spi, 0, Input::Pod, b.level(), true).unwrap();
+        assert_eq!(spi.pins[0], PinSource::Logic(3));
+        assert_eq!(next_input(&spi, 0, Input::Pod, b.level(), false), Some(PinSource::Logic(0)));
+        spi.pins[3] = next_input(&spi, 3, Input::Scope, b.level(), true).unwrap();
+        b.configure(spi);
+        assert_eq!(b.level(), (0.5, 0.2));
+        // A pair starts around zero volts and leaves the single-ended levels alone.
+        let mut can = Config::new(Protocol::Can);
+        can.pins[0] = next_input(&can, 0, Input::Pair, b.level(), true).unwrap();
+        assert_eq!((can.pins[0].label().as_str(), can.pins[0].level()), ("CH1−CH2", Some((0.7, 0.4))));
+        b.configure(can);
+        assert_eq!(b.level(), (0.5, 0.2));
+        b.configure(b.setup(Protocol::Uart));
+        assert_eq!((b.config.param("baud"), b.setup(Protocol::Spi)), (9600, spi));
+    }
+
+    #[test]
+    fn auto_levels_fit_each_input_and_name_a_flat_one() {
+        let mut b = Inspector::default();
+        let analog = |ch| PinSource::Analog { ch, threshold_v: 1.4, hysteresis_v: 0.1 };
+        b.config.pins[..2].copy_from_slice(&[analog(0), analog(1)]);
+        let (cx, _app) = crate::panels::panel_app();
+        let pool = cx.task_pool();
+        b.measure_levels(&pool, [wave([0., 1.8].repeat(20)), wave(vec![3.3; 40]), None, None]).unwrap();
+        while !b.drain() {
+            std::thread::yield_now();
+        }
+        let (threshold, hysteresis) = b.config.pins[0].level().unwrap();
+        assert!((threshold - 0.9).abs() < 1e-6 && (hysteresis - 0.144).abs() < 1e-6);
+        assert_eq!((b.config.pins[1], b.message.as_str()), (analog(1), "No swing to measure on CH2"));
     }
 }

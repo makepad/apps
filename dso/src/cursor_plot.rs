@@ -111,18 +111,6 @@ impl Instrument {
         true
     }
 
-    /// The two cursors and what lies between them.
-    pub(crate) fn cursor_text(&self) -> Option<([String; 2], String)> {
-        let o = self.active_cursor()?;
-        let delta = o.values[1] - o.values[0];
-        let between = match o.scale.axis {
-            Axis::Voltage => format!("ΔV {}", o.scale.label(delta)),
-            Axis::Time if delta == 0. => "Δt 0 s".into(),
-            Axis::Time => format!("Δt {}   1/Δt {}", o.scale.label(delta), crate::conditioning::hertz(1. / delta.abs())),
-        };
-        Some((o.values.map(|v| o.scale.label(v)), between))
-    }
-
     pub(super) fn active_cursor(&self) -> Option<CursorOverlay> {
         let ch = self.selected_channel();
         if !self.overlays_visible || !self.preset(ch).is_wave() || self.cursors.axis.is_none() { return None; }

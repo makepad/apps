@@ -1,15 +1,267 @@
-//! A batched panel waveform surface keeps fixed ring slots for strip vertices and face normals,
-//! and a compact `slots × 1` `RGBAF32` strip-metadata texture so each channel renders in one draw.
+//! Calibrated 3D history views. Fixed ring slots hold panel vertices and
+//! normals while one index buffer orders the visible strips front to back.
 use super::*;
 
 #[inline]
-fn ring_slot(next: usize, slots: usize, age_order: usize) -> usize {
+pub(super) fn ring_slot(next: usize, slots: usize, age_order: usize) -> usize {
     (next + slots - 1 - age_order) % slots
 }
 
 #[inline]
-fn slot_meta_u(slot: usize, slots: usize) -> f32 {
+fn slot_center(slot: usize, slots: usize) -> f32 {
     (slot as f32 + 0.5) / slots as f32
+}
+
+/// Rectified orthographic projection. Keep the front sweep horizontal so
+/// cursors, live samples and the graticule all use the same calibration.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Camera {
+    yaw: f64,
+    tilt: f64,
+}
+
+impl Default for Camera {
+    fn default() -> Self { Self { yaw: 0.46, tilt: 0.61 } }
+}
+
+impl Camera {
+    fn orbit(self, travel: Vec2d, size: Vec2d) -> Self {
+        Self {
+            yaw: (self.yaw + 2.4 * travel.x / size.x).clamp(-0.94, 0.94),
+            tilt: (self.tilt - 1.6 * travel.y / size.y).clamp(0.13, 1.18),
+        }
+    }
+
+    pub(super) fn project(self, pane: Rect, depth: f64) -> Projection {
+        let span = depth.clamp(0.2, 1.0);
+        let x = 0.84 * span * self.yaw.tan();
+        let y = 1.6 * span * self.tilt.tan() / self.yaw.cos();
+        let extent = dvec2(0.92 * pane.size.x, 0.84 * pane.size.y);
+        let size = dvec2(extent.x / (1.0 + x.abs()), extent.y / (1.0 + y));
+        let shift = dvec2(size.x * x, -size.y * y);
+        let pos = pane.pos + (pane.size - size - shift) * 0.5;
+        Projection { front: Rect { pos, size }, shift }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Projection {
+    pub(super) front: Rect,
+    shift: Vec2d,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum SpectrumView {
+    #[default]
+    Trace,
+    Surface,
+    Waterfall,
+}
+
+#[derive(Clone, Copy)]
+enum Handle {
+    Orbit,
+    Select(usize, SpectrumView),
+}
+
+#[derive(Clone, Copy)]
+struct Press {
+    digit: DigitId,
+    start: Vec2d,
+    rect: Rect,
+    camera: Camera,
+    handle: Handle,
+}
+
+#[derive(Default)]
+pub(super) struct HistoryControls {
+    handles: Vec<(Rect, Handle)>,
+    press: Option<Press>,
+    pub(super) spectra: [SpectrumView; 4],
+}
+
+impl HistoryControls {
+    pub(super) fn clear(&mut self) { self.handles.clear(); }
+
+    pub(super) fn cancel(&mut self) { self.press = None; }
+
+    pub(super) fn orbit_area(&mut self, pane: Rect, bench_front: Option<Rect>) {
+        // Leave the sides to the pane swipe and the trigger/offset handles.
+        let margin = (pane.size.x * 0.12).min(60.);
+        let y = (pane.size.y * 0.16).min(38.);
+        let mut area = rectangle(pane.pos.x + margin, pane.pos.y + y, pane.size.x - 2. * margin, pane.size.y - 2. * y);
+        if let Some(front) = bench_front {
+            area.size.x = area.size.x.min(front.pos.x + front.size.x - 30. - area.pos.x);
+        }
+        if area.size.x > 0. && area.size.y > 0. { self.handles.push((area, Handle::Orbit)); }
+    }
+
+    fn hit(&self, pos: Vec2d) -> Option<(Rect, Handle)> {
+        self.handles.iter().rev().copied().find(|(rect, _)| rect.contains(pos))
+    }
+}
+
+impl DsoPlot {
+    pub(super) fn history_event(&mut self, cx: &mut Cx, event: &Event) {
+        if self.controls.handles.is_empty() && self.controls.press.is_none() { return; }
+        let Some(state) = cx.get_global_ref::<Instrument>() else { return; };
+        if state.touch_locked || !state.focus || state.raw.source.is_some() {
+            self.controls.cancel();
+            return;
+        }
+        let controls = &mut self.controls;
+        let hit = event.hits_with_test(cx, self.area, |pos, rect, _| rect.contains(pos) && controls.hit(pos).is_some());
+        match hit {
+            Hit::FingerHoverIn(e) | Hit::FingerHoverOver(e) => {
+                if let Some((_, handle)) = controls.hit(e.abs) {
+                    cx.set_cursor(match handle { Handle::Orbit => MouseCursor::Move, Handle::Select(..) => MouseCursor::Hand });
+                }
+            }
+            Hit::FingerDown(e) if e.is_primary_hit() && controls.press.is_none() => {
+                if let Some((rect, handle)) = controls.hit(e.abs) {
+                    controls.press = Some(Press { digit: e.digit_id, start: e.abs, rect, handle, camera: self.camera });
+                }
+            }
+            Hit::FingerMove(e) => {
+                let Some(p) = controls.press.filter(|p| p.digit == e.digit_id) else { return; };
+                if matches!(p.handle, Handle::Orbit) {
+                    self.camera = p.camera.orbit(e.abs - p.start, p.rect.size);
+                    self.area.redraw(cx);
+                }
+            }
+            Hit::FingerUp(e) => {
+                let Some(p) = controls.press.filter(|p| p.digit == e.digit_id) else { return; };
+                controls.cancel();
+                match p.handle {
+                    Handle::Select(i, view) if crate::app_actions::is_tap(&e) && p.rect.contains(e.abs) => {
+                        controls.spectra[i] = view;
+                    }
+                    Handle::Orbit if e.cancelled => self.camera = p.camera,
+                    Handle::Orbit if e.tap_count == 2 && e.was_tap() => self.camera = Camera::default(),
+                    Handle::Orbit => self.camera = p.camera.orbit(e.abs - p.start, p.rect.size),
+                    _ => return,
+                }
+                self.area.redraw(cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// Label the receding edge in actual sweep ordinals. Acquisition
+    /// intervals can vary, so equally spaced ticks do not imply seconds.
+    pub(super) fn history_scale(&mut self, cx: &mut Cx2d, pane: Rect, projection: Projection, count: usize, pixel: f64) {
+        let Projection { front, shift } = projection;
+        if count < 3 || pane.size.x < 520. || shift.x.abs() < 96. || -shift.y < 105. { return; }
+        let sign = shift.x.signum();
+        let base = front.pos + dvec2(if sign > 0. { front.size.x } else { 0. }, front.size.y);
+        let point = |n: usize| base + shift * (n as f64 / (count - 1) as f64);
+        let draw = &mut self.draw_meter_stroke;
+        draw.begin_stroke(cx, self.axis_color, pixel, pixel);
+        draw.stroke_segment(cx, base, base + shift);
+        let steps = 8.min(count - 1);
+        for i in 0..=steps {
+            let at = point(i * (count - 1) / steps);
+            draw.stroke_segment(cx, at, at + dvec2(sign * if i % 4 == 0 { 8. } else { 4. }, 0.));
+        }
+        draw.end_many_instances(cx);
+        for n in [0, (count - 1) / 2, count - 1] {
+            let label = if n == 0 { "Latest".to_owned() } else if n == count - 1 { format!("-{n}") } else { format!("-{n} sweeps") };
+            let width = Self::text_width(&self.draw_text, cx, &label);
+            let at = point(n);
+            let x = if sign > 0. { at.x + 12. } else { at.x - 12. - width };
+            if x > pane.pos.x + 2. && x + width < pane.pos.x + pane.size.x - 2. {
+                self.draw_text.draw_abs(cx, dvec2(x, at.y - 7.), &label);
+            }
+        }
+    }
+
+    /// The FFT style belongs to the plot, so a change reuses the measured
+    /// history and leaves the channel's saved preset and swipe order intact.
+    pub(super) fn spectrum_selector(&mut self, cx: &mut Cx2d, pane: Rect, right: f64, i: usize) -> f64 {
+        let span = (right - pane.pos.x - 8.0).min(224.);
+        if span < 142. || pane.size.y < 55. { return right; }
+        let x = right - span;
+        let old = self.draw_text.color;
+        let mut left = x;
+        let compact = span < 202.;
+        for (view, title, part) in [
+            (SpectrumView::Trace, "2D", 0.20),
+            (SpectrumView::Surface, if compact { "Surf" } else { "Surface" }, 0.37),
+            (SpectrumView::Waterfall, if compact { "Fall" } else { "Waterfall" }, 0.43),
+        ] {
+            let width = span * part;
+            let rect = rectangle(left, pane.pos.y + 3., width, 29.);
+            self.controls.handles.push((rect, Handle::Select(i, view)));
+            let active = self.controls.spectra[i] == view;
+            self.draw_rect.color = if active { self.grid_color } else { self.surface_color };
+            self.draw_rect.draw_abs(cx, rect);
+            self.draw_text.color = if active { self.draw_readout.color } else { old };
+            if active {
+                self.draw_rect.color = self.channel_colors(CHANNELS[i]).0;
+                self.draw_rect.draw_abs(cx, rectangle(left, rect.pos.y + 27., width, 2.));
+            }
+            let w = Self::text_width(&self.draw_text, cx, title);
+            self.draw_text.draw_abs(cx, rect.pos + dvec2((width - w) * 0.5, 7.), title);
+            left += width;
+        }
+        self.draw_text.color = old;
+        x - 8.
+    }
+}
+
+/// One list per visible mesh, including both pages of a swipe. Hold the
+/// paint-order counter while the vertices use its reserved steps for depth.
+#[derive(Default)]
+pub(super) struct HistoryLayers {
+    frame: Option<u64>,
+    used: usize,
+    lists: Vec<DrawList2d>,
+}
+
+impl HistoryLayers {
+    pub(super) fn begin(&mut self, cx: &mut Cx2d, draw: &mut DrawWaterfall, projection: Projection,
+        ink: Vec4f, ridge: f32, preview: bool) -> &mut DrawList2d
+    {
+        const STEPS: u32 = 16;
+        let pass = cx.current_pass_id();
+        if preview && cx.passes[pass].depth_texture.is_none() {
+            // The detached settings tiles own colour-only targets by default.
+            let depth = Texture::new_with_format(cx, TextureFormat::DepthD32 { size: TextureSize::Auto, initial: true });
+            cx.passes[pass].depth_texture = Some(depth);
+            cx.passes[pass].clear_depth = DrawPassClearDepth::ClearWith(1.0);
+        }
+        if self.frame.replace(cx.drawing_id()) != Some(cx.drawing_id()) { self.used = 0; }
+        if self.used == self.lists.len() { self.lists.push(DrawList2d::new(cx)); }
+        let list = &mut self.lists[self.used];
+        self.used += 1;
+        list.begin_always(cx);
+        cx.draw_lists[list.id()].zbias_hold = Some(STEPS);
+        let mvp = DsoPlot::panel_surface_mvp(cx, projection.front);
+        draw.draw_vars.set_uniform(cx, id!(mvp), &mvp.v);
+        let span = (STEPS - 1) as f32 * cx.passes[pass].zbias_step;
+        draw.ink = ink;
+        draw.camera = vec4f(projection.shift.x as f32, projection.shift.y as f32, span, ridge);
+        list
+    }
+}
+
+impl DrawWaterfall {
+    /// Each instance joins two sweeps (surface) or one sweep to its own
+    /// baseline (waterfall). The first instance always owns the front edge.
+    pub(super) fn strips(&mut self, cx: &mut Cx2d, rect: Rect, next: usize, slots: usize, count: usize) {
+        let surface = self.format.x > 0.5;
+        let dz = 1.0 / (count - 1).max(1) as f32;
+        self.begin_many_instances(cx);
+        for rank in 0..count - usize::from(surface) {
+            let far = rank + usize::from(surface);
+            let near_slot = ring_slot(next, slots, rank);
+            self.pair = vec4f(slot_center(near_slot, slots), slot_center(ring_slot(next, slots, far), slots),
+                rank as f32 * dz, far as f32 * dz);
+            self.ink.w = if near_slot % 4 == 0 { 1.0 } else { 0.0 };
+            self.draw_abs(cx, rect);
+        }
+        self.end_many_instances(cx);
+    }
 }
 
 struct StripCache {
@@ -21,7 +273,6 @@ struct StripCache {
     scratch: Vec<f32>,
     near: Vec<f32>,
     far: Vec<f32>,
-    meta_data: Vec<f32>,
     assembled: Option<(usize, usize)>,
 }
 
@@ -38,7 +289,6 @@ impl StripCache {
             scratch: Vec::with_capacity(max_strip_floats),
             near: vec![0.0; bins * 4],
             far: vec![0.0; bins * 4],
-            meta_data: vec![0.0; slots * 4],
             assembled: None,
         }
     }
@@ -49,39 +299,31 @@ impl StripCache {
         self.dirty[next] = true;
     }
 
-    /// Writes each changed strip to its fixed slot. Indices give the active back-to-front order.
-    /// Returns `(geom_changed, meta_changed, retessellated_strips)`.
+    /// Writes each changed strip to its fixed slot. Indices give the active front-to-back order.
+    /// Returns whether indices changed and how many strips were rebuilt.
     fn sync(
         &mut self,
         rows: &[f32],
-        stamps: &[f32],
         next: usize,
         len: usize,
         indices: &mut Vec<u32>,
         mut write_slot: impl FnMut(usize, &[f32]),
-    ) -> (bool, bool, usize) {
+    ) -> (bool, usize) {
         let stride = rows.len() / self.slots;
         let mut retessellated = 0usize;
-        let mut meta_changed = false;
 
-        for rank in (1..len).rev() {
+        for rank in 1..len {
             let far = ring_slot(next, self.slots, rank);
             let near = ring_slot(next, self.slots, rank - 1);
             if self.dirty[near] {
                 pack_history_row(&rows[near * stride..(near + 1) * stride], &mut self.near);
                 pack_history_row(&rows[far * stride..(far + 1) * stride], &mut self.far);
                 self.scratch.clear();
-                surface_strip_vertices(&self.near, &self.far, slot_meta_u(near, self.slots), &mut self.scratch);
+                surface_strip_vertices(&self.near, &self.far, near as f32, &mut self.scratch);
                 self.slot_vert_counts[near] = self.scratch.len() / 8;
                 write_slot(near, &self.scratch);
                 self.dirty[near] = false;
                 retessellated += 1;
-            }
-            let base = near * 4;
-            let texel = [stamps[near], stamps[far], if near % 4 == 0 { 1.0 } else { 0.0 }, 0.0];
-            if self.meta_data[base..base + 4] != texel {
-                self.meta_data[base..base + 4].copy_from_slice(&texel);
-                meta_changed = true;
             }
         }
 
@@ -89,7 +331,7 @@ impl StripCache {
         let geom_changed = retessellated > 0 || order_changed;
         if geom_changed {
             indices.clear();
-            for rank in (1..len).rev() {
+            for rank in 1..len {
                 let near = ring_slot(next, self.slots, rank - 1);
                 let base = (near * self.max_strip_verts) as u32;
                 indices.extend(base..base + self.slot_vert_counts[near] as u32);
@@ -97,13 +339,12 @@ impl StripCache {
             self.assembled = Some((next, len));
         }
 
-        (geom_changed, meta_changed, retessellated)
+        (geom_changed, retessellated)
     }
 }
 
 pub(super) struct PanelSurface {
     geometry: Geometry,
-    meta: Texture,
     cache: StripCache,
     indices: Vec<u32>,
 }
@@ -114,15 +355,8 @@ impl PanelSurface {
         let max_verts = slots.saturating_sub(1) * cache.max_strip_verts;
         let geometry = Geometry::new(cx);
         geometry.resize_vertices_f32(cx, slots * cache.max_strip_floats);
-        let meta = Texture::new_with_format(cx, TextureFormat::VecRGBAf32 {
-            width: slots,
-            height: 1,
-            data: Some(vec![0.0; slots * 4]),
-            updated: TextureUpdated::Full,
-        });
         Self {
             geometry,
-            meta,
             cache,
             indices: Vec::with_capacity(max_verts),
         }
@@ -136,27 +370,21 @@ impl PanelSurface {
         &mut self,
         cx: &mut Cx,
         rows: &[f32],
-        stamps: &[f32],
         next: usize,
         len: usize,
-    ) -> (GeometryId, &Texture) {
+    ) -> GeometryId {
         let slot_floats = self.cache.max_strip_floats;
-        let (geom_changed, meta_changed, _) = self.cache.sync(rows, stamps, next, len, &mut self.indices, |slot, data| {
+        let (geom_changed, _) = self.cache.sync(rows, next, len, &mut self.indices, |slot, data| {
             self.geometry.update_vertex_slice_f32(cx, slot * slot_floats, data);
         });
         if geom_changed {
             self.geometry.update_indices_with_recycled_buffer(cx, &mut self.indices);
         }
-        if meta_changed {
-            let mut data = self.meta.take_vec_f32(cx);
-            data.copy_from_slice(&self.cache.meta_data);
-            self.meta.put_back_vec_f32(cx, data, None);
-        }
-        (self.geometry.geometry_id(), &self.meta)
+        self.geometry.geometry_id()
     }
 }
 
-fn surface_strip_vertices(near: &[f32], far: &[f32], meta_u: f32, vertices: &mut Vec<f32>) {
+fn surface_strip_vertices(near: &[f32], far: &[f32], slot: f32, vertices: &mut Vec<f32>) {
     let knot = |row: &[f32], index: usize, edge: f32| {
         let x = row[2 * index];
         [x.clamp(0.0, 1.0), row[2 * index + 1].clamp(0.0, 1.0), edge, (x >= 0.0) as u8 as f32]
@@ -165,14 +393,13 @@ fn surface_strip_vertices(near: &[f32], far: &[f32], meta_u: f32, vertices: &mut
         let (a, b) = (knot(near, i, 0.0), knot(near, i + 1, 0.0));
         let (c, d) = (knot(far, i, 1.0), knot(far, i + 1, 1.0));
         // The same diagonals and winding as history_geometry. In model space Y points
-        // up. Every vertex of a face shares its normal; advancing the display clock
-        // scales its X/Y components by the current separation of the two sweeps.
-        // `normal.w` carries the strip's normalized texel coordinate in `records`.
+        // up. Every vertex of a face shares its normal. The shader scales X/Y
+        // by the sweep spacing and recovers the ring slot from normal.w.
         for [p, q, r] in [[a, c, b], [b, c, d]] {
-            if p[3] + q[3] + r[3] == 0.0 { continue; }
+            if p[3] + q[3] + r[3] < 3.0 { continue; }
             let (ux, uy, uz) = (q[0]-p[0], p[1]-q[1], q[2]-p[2]);
             let (vx, vy, vz) = (r[0]-p[0], p[1]-r[1], r[2]-p[2]);
-            let normal = [uy*vz - uz*vy, uz*vx - ux*vz, ux*vy - uy*vx, meta_u];
+            let normal = [uy*vz - uz*vy, uz*vx - ux*vz, ux*vy - uy*vx, slot];
             for point in [p, q, r] {
                 vertices.extend_from_slice(&point);
                 vertices.extend_from_slice(&normal);
@@ -182,9 +409,9 @@ fn surface_strip_vertices(near: &[f32], far: &[f32], meta_u: f32, vertices: &mut
 }
 
 #[cfg(test)]
-fn surface_strip(near: &[f32], far: &[f32], meta_u: f32, indices: &mut Vec<u32>, vertices: &mut Vec<f32>) {
+fn surface_strip(near: &[f32], far: &[f32], slot: f32, indices: &mut Vec<u32>, vertices: &mut Vec<f32>) {
     let start_vert = (vertices.len() / 8) as u32;
-    surface_strip_vertices(near, far, meta_u, vertices);
+    surface_strip_vertices(near, far, slot, vertices);
     let end_vert = (vertices.len() / 8) as u32;
     indices.extend(start_vert..end_vert);
 }
@@ -192,6 +419,97 @@ fn surface_strip(near: &[f32], far: &[f32], meta_u: f32, indices: &mut Vec<u32>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orbit_leaves_the_swipe_margins_and_bench_trigger_draggable() {
+        let pane = rectangle(120., 60., 800., 360.);
+        let front = Camera::default().project(pane, 0.65).front;
+        let mut controls = HistoryControls::default();
+        controls.orbit_area(pane, Some(front));
+        assert!(controls.hit(dvec2(520., 220.)).is_some());
+        assert!(controls.hit(dvec2(140., 220.)).is_none());
+        assert!(controls.hit(dvec2(900., 220.)).is_none());
+        assert!(controls.hit(front.pos + front.size - dvec2(10., 50.)).is_none());
+        controls.clear();
+        assert!(controls.hit(dvec2(520., 220.)).is_none());
+    }
+
+    #[test]
+    fn orbit_keeps_the_front_and_rear_planes_inside_the_pane() {
+        let pane = rectangle(10., 30., 720., 400.);
+        for dx in [-2000., 0., 2000.] {
+            for dy in [-2000., 0., 2000.] {
+                let camera = Camera::default().orbit(dvec2(dx, dy), pane.size);
+                for depth in [0.2, 0.65, 1.0] {
+                    let p = camera.project(pane, depth);
+                    assert!(p.front.is_inside_of(pane));
+                    assert!(p.front.translate(p.shift).is_inside_of(pane));
+                    assert!(p.front.size.x > 0. && p.front.size.y > 0. && p.shift.y < 0.);
+                    assert_eq!(p.shift.x < 0., dx < 0.);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_history_is_one_opaque_draw_inside_the_reserved_depth_range() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut plot = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            super::super::script_mod(vm);
+            DsoPlot::script_new_with_default(vm)
+        });
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        let pane = rectangle(0., 0., 640., 320.);
+        pass.set_size(&mut cx, pane.size);
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(&mut cx, &event);
+        let mut cx = Cx2d::new(&mut draw);
+        cx.begin_pass(&pass, Some(1.0));
+        list.begin_always(&mut cx);
+        cx.begin_root_turtle(pane.size, Layout::flow_down());
+        let projection = plot.camera.project(pane, 0.65);
+        let slots = 193;
+        let count = DESKTOP_HISTORY_ROWS;
+        let next = 7;
+        let rows = vec![0.; slots * 64 * 4];
+        let texture = history_atlas(&mut cx, HistoryDetail::Bins64, &rows, slots);
+        for surface in [false, true] {
+            let draw = &mut plot.draw_waterfall;
+            let layer = plot.history_layers.begin(&mut cx, draw, projection, plot.trace_color, 1., true);
+            draw.format = vec4f(if surface { 1. } else { 0. }, 1. / 64., 0., 0.);
+            draw.draw_vars.geometry_id = Some(history_geometry(&mut cx, HistoryDetail::Bins64));
+            draw.draw_vars.set_texture(0, &texture);
+            draw.strips(&mut cx, projection.front, next, slots, count);
+            layer.end(&mut cx);
+            let list = &cx.draw_lists[layer.id()];
+            assert!(cx.passes[cx.current_pass_id()].depth_texture.is_some());
+            assert_eq!(list.draw_items.len(), 1);
+            let item = &list.draw_items[0];
+            let call = item.draw_call().unwrap();
+            assert!(call.options.depth_write && !call.options.depth_test_greater && !call.options.alpha_blend);
+            let map = &cx.draw_shaders[call.draw_shader_id.index].mapping.instances;
+            let pair = map.find(id!(pair)).unwrap().offset;
+            let camera = map.find(id!(camera)).unwrap().offset;
+            let instances = item.instances.as_ref().unwrap().chunks_exact(map.total_slots);
+            assert_eq!(instances.len(), count - usize::from(surface));
+            let step = cx.passes[cx.current_pass_id()].zbias_step;
+            let mut last = list.zbias_hold.unwrap() as f32 * step;
+            for (rank, row) in instances.enumerate() {
+                let expected = |age| slot_center(ring_slot(next, slots, age), slots);
+                assert_eq!(row[pair], expected(rank));
+                assert_eq!(row[pair + 1], expected(rank + usize::from(surface)));
+                let depth = row[camera + 2] * (1. - row[pair + 2]);
+                // A D24 attachment in a 200-unit ortho volume.
+                assert!(depth >= 0. && last - depth > 200. / 16_777_216.);
+                last = depth;
+            }
+        }
+        cx.end_pass_sized_turtle();
+        list.end(&mut cx);
+        cx.end_pass(&pass);
+    }
 
     #[test]
     fn panel_surface_shader_reads_the_cached_face_normal() {
@@ -341,31 +659,36 @@ mod tests {
             if len <= 1 {
                 continue;
             }
-            let (geom_changed, meta_changed, retessellated) =
-                cache.sync(&stored_rows, &stamps, next, len, &mut batch_i, |slot, data| {
+            let (geom_changed, retessellated) =
+                cache.sync(&stored_rows, next, len, &mut batch_i, |slot, data| {
                     let start = slot * slot_floats;
                     fixed_vb[start..start + data.len()].copy_from_slice(data);
                 });
-            assert!(geom_changed && meta_changed);
+            assert!(geom_changed);
             if sweep >= 2 {
                 assert_eq!(retessellated, 1, "sweep {sweep}: only the newly-arrived strip should re-tessellate");
             }
 
             // Steady-state frame with no new acquisition must perform zero work.
-            let (g2, m2, r2) = cache.sync(&stored_rows, &stamps, next, len, &mut batch_i, |_, _| panic!("unchanged strip write"));
-            assert!(!g2 && !m2 && r2 == 0, "sweep {sweep}: unchanged frame must not rebuild");
+            let (g2, r2) = cache.sync(&stored_rows, next, len, &mut batch_i, |_, _| panic!("unchanged strip write"));
+            assert!(!g2 && r2 == 0, "sweep {sweep}: unchanged frame must not rebuild");
 
-            // Reference: build every strip independently in exact back-to-front rank order.
+            // Reference: build every strip independently in exact front-to-back rank order.
             let (mut ref_v, mut ref_i) = (Vec::new(), Vec::new());
-            for rank in (1..len).rev() {
+            for rank in 1..len {
                 let far = ring_slot(next, slots, rank);
                 let near = ring_slot(next, slots, rank - 1);
                 pack_history_row(&stored_rows[near * stride..(near + 1) * stride], &mut ref_near);
                 pack_history_row(&stored_rows[far * stride..(far + 1) * stride], &mut ref_far);
-                surface_strip(&ref_near, &ref_far, slot_meta_u(near, slots), &mut ref_i, &mut ref_v);
+                surface_strip(&ref_near, &ref_far, near as f32, &mut ref_i, &mut ref_v);
 
-                let meta = &cache.meta_data[near * 4..near * 4 + 4];
-                assert_eq!(meta, &[stamps[near], stamps[far], if near % 4 == 0 { 1.0 } else { 0.0 }, 0.0]);
+                let offset = near * slot_floats;
+                for vertex in fixed_vb[offset..offset + cache.slot_vert_counts[near] * 8].chunks_exact(8) {
+                    let slot = vertex[7] as usize;
+                    assert_eq!(slot, near);
+                    assert_eq!((next + slots - 1 - slot) % slots, rank - 1);
+                    assert!(stamps[slot] > stamps[far]);
+                }
             }
 
             assert_indexed_surface(&fixed_vb, &batch_i, &ref_v);
@@ -389,7 +712,6 @@ mod tests {
         let stride = bins * 4;
         let mut panel = PanelSurface::new(&mut cx, slots, bins);
         let mut rows = vec![0.0; slots * stride];
-        let mut stamps = vec![0.0; slots];
         let fill = |row: &mut [f32], sweep: usize| {
             for (bin, pair) in row.chunks_exact_mut(4).enumerate() {
                 if (bin + sweep) % 17 < 3 {
@@ -404,7 +726,6 @@ mod tests {
         // Measure a full, scrolling history. The companion test covers growth from empty.
         for (i, row) in rows.chunks_exact_mut(stride).enumerate() {
             fill(row, i);
-            stamps[i] = i as f32;
         }
         let (mut near, mut far) = (vec![0.0; stride], vec![0.0; stride]);
         let (mut ref_v, mut ref_i) = (Vec::new(), Vec::new());
@@ -412,9 +733,8 @@ mod tests {
             let slot = sweep % slots;
             let next = (slot + 1) % slots;
             fill(&mut rows[slot * stride..(slot + 1) * stride], sweep + slots);
-            stamps[slot] = (sweep + slots) as f32;
             panel.invalidate(slot);
-            let gid = panel.batch(&mut cx, &rows, &stamps, next, slots).0;
+            let gid = panel.batch(&mut cx, &rows, next, slots);
             let g = &mut cx.geometries[gid];
             let full = g.dirty_vertices;
             let mut uploaded: usize = g.dirty_vertex_ranges.drain(..).map(|r| r.len()).sum();
@@ -430,15 +750,15 @@ mod tests {
             }
             ref_v.clear();
             ref_i.clear();
-            for rank in (1..slots).rev() {
+            for rank in 1..slots {
                 let n = ring_slot(next, slots, rank - 1);
                 let f = ring_slot(next, slots, rank);
                 pack_history_row(&rows[n * stride..(n + 1) * stride], &mut near);
                 pack_history_row(&rows[f * stride..(f + 1) * stride], &mut far);
-                surface_strip(&near, &far, slot_meta_u(n, slots), &mut ref_i, &mut ref_v);
+                surface_strip(&near, &far, n as f32, &mut ref_i, &mut ref_v);
             }
             assert_indexed_surface(vertices, indices, &ref_v);
-            panel.batch(&mut cx, &rows, &stamps, next, slots);
+            panel.batch(&mut cx, &rows, next, slots);
             let g = &cx.geometries[gid];
             assert!(!g.dirty_vertices && g.dirty_vertex_ranges.is_empty() && !g.dirty_indices);
         }

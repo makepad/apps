@@ -398,23 +398,4 @@ impl Instrument {
         }
         s.dirty = true;
     }
-    /// The input and slot in use, and the question that waits for an answer.
-    pub(super) fn replay_choice(&self) -> (Channel, usize, Option<&'static str>) {
-        let question = match self.replay.confirmation {
-            Confirm::None => None,
-            Confirm::ReplaceSlot => Some("Replace the recording in this slot?"),
-            Confirm::ReplaceArb => Some("Replace the generator's volatile ARB table?"),
-        };
-        (self.replay.channel, self.replay.slot, question)
-    }
-    /// Answers that question.
-    pub(super) fn replay_answer(&mut self, pool: &TaskPool, yes: bool) {
-        let id = match (self.replay.confirmation, yes) {
-            (Confirm::None, _) => return,
-            (Confirm::ReplaceSlot, true) => id!(replay_replace_slot),
-            (Confirm::ReplaceArb, true) => id!(replay_replace_arb),
-            (_, false) => id!(replay_cancel_slot),
-        };
-        self.replay_click(pool, id);
-    }
 }

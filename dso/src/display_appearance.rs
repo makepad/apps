@@ -26,34 +26,34 @@ struct ThemeEntry {
 const THEMES: [ThemeEntry; 10] = [
     ThemeEntry { name: "matrix", button: id!(theme_matrix),
         colors: [0x06120dff, 0x1e3929ff, 0x426d52ff, 0x9bbda6ff, 0xe3f7e8ff, 0xdaf97aff, 0x38e583ff],
-        spectrum: [0x125537ff, 0x24a15aff, 0xa1df64ff, 0xf1ffd6ff], selected: 0x86f29aff },
+        spectrum: [0x114432ff, 0x239c64ff, 0xa8e876ff, 0xf3ffe4ff], selected: 0x86f29aff },
     ThemeEntry { name: "unicorn", button: id!(theme_unicorn),
         colors: [0x191127ff, 0x3e2d51ff, 0x745987ff, 0xc4acd9ff, 0xf4e9ffff, 0xffda85ff, 0xe383e8ff],
-        spectrum: [0x45356fff, 0xbd56a3ff, 0xffa77bff, 0xfff4b5ff], selected: 0xf7a1eaff },
+        spectrum: [0x47357aff, 0xc250afff, 0xffab75ff, 0xfff6d2ff], selected: 0xf7a1eaff },
     ThemeEntry { name: "graphite", button: id!(theme_graphite),
         colors: [0x141619ff, 0x303438ff, 0x596168ff, 0xb0b8beff, 0xf0f2f4ff, 0xf4f6f8ff, 0x93a5b0ff],
-        spectrum: [0x3a4149ff, 0x788792ff, 0xbac8d0ff, 0xf5fafcff], selected: 0x76e1d3ff },
+        spectrum: [0x183e62ff, 0x21b3abff, 0xffc653ff, 0xfffdf6ff], selected: 0x76e1d3ff },
     ThemeEntry { name: "amber", button: id!(theme_amber),
         colors: [0x150f05ff, 0x382a15ff, 0x725631ff, 0xcaad7fff, 0xfff1ccff, 0xffc54aff, 0xe47f1eff],
-        spectrum: [0x603715ff, 0xb76d16ff, 0xf5b84aff, 0xfff4bcff], selected: 0xffc766ff },
+        spectrum: [0x542915ff, 0xac591cff, 0xffb339ff, 0xfff8cdff], selected: 0xffc766ff },
     ThemeEntry { name: "glacier", button: id!(theme_glacier),
         colors: [0x0c1d29ff, 0x243d4cff, 0x436c81ff, 0xabc9d9ff, 0xecf9ffff, 0xb6f8ffff, 0x57abc9ff],
-        spectrum: [0x1d527aff, 0x348fb1ff, 0x81cfddff, 0xe9fffdff], selected: 0xa2e9ffff },
+        spectrum: [0x17436cff, 0x2e91b6ff, 0x6ee3dbff, 0xf2fffcff], selected: 0xa2e9ffff },
     ThemeEntry { name: "cobalt", button: id!(theme_cobalt),
         colors: [0x09132cff, 0x1c3057ff, 0x425a8cff, 0xaabde4ff, 0xebf1ffff, 0xf6d566ff, 0x758fffff],
-        spectrum: [0x263c84ff, 0x457bc8ff, 0x67c3edff, 0xe2f5ffff], selected: 0x93b6ffff },
+        spectrum: [0x213880ff, 0x536dddff, 0x64d1faff, 0xeffaffff], selected: 0x93b6ffff },
     ThemeEntry { name: "ember", button: id!(theme_ember),
         colors: [0x221210ff, 0x462823ff, 0x815248ff, 0xd2afa2ff, 0xffeee2ff, 0xff9665ff, 0xe45648ff],
-        spectrum: [0x692331ff, 0xc74c32ff, 0xf69a48ff, 0xffefadff], selected: 0xffa27cff },
+        spectrum: [0x622044ff, 0xc74244ff, 0xff9d41ff, 0xfff4bbff], selected: 0xffa27cff },
     ThemeEntry { name: "lagoon", button: id!(theme_lagoon),
         colors: [0x071d1eff, 0x183d40ff, 0x356f70ff, 0x9fc9c3ff, 0xe3fff6ff, 0x87f7c2ff, 0x27b6b7ff],
-        spectrum: [0x124e60ff, 0x138d92ff, 0x67d4acff, 0xdeffbdff], selected: 0x6fe6dcff },
+        spectrum: [0x123f58ff, 0x068d98ff, 0x66dfa7ff, 0xf5ffc2ff], selected: 0x6fe6dcff },
     ThemeEntry { name: "orchid", button: id!(theme_orchid),
         colors: [0x221321ff, 0x43273fff, 0x795071ff, 0xd0adcaff, 0xffedfdff, 0xf9abd9ff, 0xae6cddff],
-        spectrum: [0x553574ff, 0xa05ca8ff, 0xe49cc5ff, 0xffe6e8ff], selected: 0xf5a8e0ff },
+        spectrum: [0x512f76ff, 0xa257baff, 0xff9fbfff, 0xfff2edff], selected: 0xf5a8e0ff },
     ThemeEntry { name: "paper", button: id!(theme_paper),
-        colors: [0xf3efdfff, 0xd5cebcff, 0xa99e87ff, 0x534d40ff, 0x29251dff, 0x815000ff, 0xb46c40ff],
-        spectrum: [0xc9bb9eff, 0x9a7759ff, 0x684a3fff, 0x2f232dff], selected: 0x0a7a70ff },
+        colors: [0xfbf8eeff, 0xd5cebcff, 0xa99e87ff, 0x534d40ff, 0x29251dff, 0x815000ff, 0xb46c40ff],
+        spectrum: [0xabd2c8ff, 0x0f8183ff, 0x2b4978ff, 0x291843ff], selected: 0x0a7a70ff },
 ];
 
 impl Theme {
@@ -71,6 +71,14 @@ impl Theme {
         let entry = self.entry();
         let [low, mid, high, peak] = entry.spectrum.map(Vec4f::from_u32);
         [Vec4f::from_u32(entry.colors[0]), low, mid, high, peak]
+    }
+
+    pub fn spectrum_comparison(self) -> Vec4f {
+        Vec4f::from_u32(match self {
+            Self::Paper => 0x006f69ff,
+            Self::Matrix | Self::Glacier | Self::Cobalt | Self::Lagoon => 0xffad81ff,
+            _ => 0x5be4dcff,
+        })
     }
 
     pub fn prism_grid(column: usize) -> Vec4f {
@@ -688,6 +696,11 @@ mod theme_tests {
         for theme in Theme::ALL {
             let levels = theme.spectrum_ramp().map(luminance);
             assert!(levels.windows(2).all(|w| if theme == Theme::Paper { w[0] > w[1] } else { w[0] < w[1] }), "{theme:?}");
+            // The two highest stops also carry the live line and marker labels.
+            for ink in [levels[3], levels[4], luminance(theme.spectrum_comparison())] {
+                let contrast = (levels[0].max(ink) + 0.05) / (levels[0].min(ink) + 0.05);
+                assert!(contrast >= 4.5, "{theme:?} spectrum ink");
+            }
         }
     }
 

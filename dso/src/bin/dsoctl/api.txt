@@ -356,7 +356,7 @@ The script calls mod.bench:
   assert_in_range(name, measured, min, max, unit)
   assert_below(name, measured, max, unit) assert_above(name, measured, min, unit)
 
-  mod.dso.bench_run(|| {
+  mod.dso.bench_run(fn() {
       mod.bench.channel(1, 0.5)
       mod.bench.sine(1000, 2)
       mod.bench.output(true)

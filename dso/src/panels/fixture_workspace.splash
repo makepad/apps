@@ -6,7 +6,7 @@ use mod.dso.panel_styles.*
 mod.dso.panels.fixture_workspace = Face{visible: false width: Fill height: Fill flow: Down
     padding: Inset{left: 16 right: 16 top: 20 bottom: 12} spacing: 6
     fixture_panel := View{width: Fill height: Fill flow: Down spacing: 6
-        Row{height: 44
+        Row{height: 50
             Ink{width: Fill text: "Multimeter" draw_text.text_style: theme.font_bold{font_size: 21}}
             fixture_back := Key{text: "‹   Scope"}
         }
@@ -32,7 +32,7 @@ mod.dso.panels.fixture_workspace = Face{visible: false width: Fill height: Fill 
             fixture_wiring_done := Ink{visible: false width: Fill draw_text.wrap: Words}
             fixture_sense := Caption{width: Fill draw_text.wrap: Words text: "CH1 at AFG OUT. CH2 on red. Black at common GND. Connect the unpowered, discharged component across red and black."}
             fixture_plan := Caption{width: Fill draw_text.wrap: Words}
-            fixture_ranges := Row{width: Fill height: 44 spacing: 4
+            fixture_ranges := Row{width: Fill height: 50 spacing: 4
                 Caption{text: "Match adapter"} fixture_ref1k := Choice{text: "1 kΩ"}
                 fixture_ref10k := Choice{text: "10 kΩ"} fixture_ref100k := Choice{text: "100 kΩ"}
             }

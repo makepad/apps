@@ -266,10 +266,6 @@ impl App {
             }
             let at = s.fra.selected();
             let result = match id {
-                id!(fra_back) => {
-                    s.set_fra_menu(false);
-                    Ok(())
-                }
                 id!(fra_input) => s.fra.next_input(0),
                 id!(fra_output) => s.fra.next_input(1),
                 id!(fra_capture) => s.capture_tone(&pool),

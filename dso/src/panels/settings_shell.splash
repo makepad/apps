@@ -3,53 +3,50 @@ use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
-let sheet_color = fn(uv: vec2, glass: vec4, accent: vec4) -> vec3 {
-    let unicorn = mix(vec3(0.147, 0.106, 0.225), vec3(0.200, 0.114, 0.206), uv.x)
-    return mix(glass.rgb * 0.66, unicorn, accent.a)
-}
-
 mod.dso.panels.settings_modal = View{visible: false width: Fill height: Fill flow: Overlay align: Center
     settings_flat_backdrop := SolidView{width: Fill height: Fill
         draw_bg +: {theme_glass: instance(#x3e2d51) theme_accent: instance(#xe383e8ff)
-            phase: uniform(0.0) opaque: uniform(0.72) sheet_size: uniform(vec2(0.0))
+            phase: uniform(0.0) opaque: uniform(1.0)
+            // Where the live scope shows through: its corner and size. No size keeps the sheet whole.
+            stage: uniform(vec4(0.0))
             pixel: fn(){
-                let p = abs((self.pos - vec2(0.5)) * self.rect_size)
-                if p.x > self.sheet_size.x * 0.5 || p.y > self.sheet_size.y * 0.5 {
-                    let dim = 0.20 * self.phase
-                    return vec4(vec3(0.015, 0.026, 0.029) * dim, dim)
-                }
+                let p = self.pos * self.rect_size - self.stage.xy
+                if p.x > 0.0 && p.y > 0.0 && p.x < self.stage.z && p.y < self.stage.w {return vec4(0.0)}
                 let face = self.opaque * self.phase
-                return vec4(sheet_color(self.pos, self.theme_glass, self.theme_accent) * face, face)
+                return vec4((self.theme_glass.rgb * 0.21 + vec3(0.012)) * face, face)
             }
         }
     }
     settings_scrim := View{width: Fill height: Fill cursor: MouseCursor.Default grab_key_focus: false}
-    settings_sheet := View{width: Fill{max: 892} height: Fill{max: 560} flow: Overlay
+    settings_sheet := View{width: Fill height: Fill flow: Overlay
         controls_drawer := View{width: Fill height: Fill flow: Overlay
-            settings_contents := CachedView{width: Fill height: Fill flow: Down spacing: 6
-                padding: Inset{left: 16 right: 16 top: 10 bottom: 10}
+            settings_contents := CachedView{width: Fill height: Fill flow: Down spacing: 10
+                padding: Inset{left: 14 right: 14 top: 14 bottom: 6}
                 draw_bg +: {phase: uniform(1.0) pixel: fn(){return self.image.sample(self.pos * self.scale + self.shift) * self.phase}}
                 tabs_mount := View{visible: false}
-                Rule{}
-                settings_body_row := View{width: Fill height: Fill flow: Right
+                // The one way back from every page below a tab.
+                settings_subpage_bar := Row{visible: false height: 48 spacing: 14
+                    settings_back := Key{height: 48 padding: Inset{left: 16 right: 18} text: "←"}
+                    settings_page_title := SectionTitle{width: Fill text: ""}
+                }
+                settings_body_row := View{width: Fill height: Fill flow: Right spacing: 8
                     settings_pages := View{width: Fill height: Fill flow: Down
                         settings_page_content := View{width: Fill height: Fill flow: Down
+                            views_mount := View{visible: false}
                             drawer_settings := ScrollYView{width: Fill height: Fill flow: Down}
                         }
                     }
                     settings_pager := View{visible: false width: 50 height: Fill flow: Down align: Align{x: 1.0 y: 0.5} spacing: 3
-                        settings_prev := StepKey{height: Fill{max: 44} text: "↑" a11y_name: "Previous screen of settings"}
-                        settings_position := Caption{width: 44 padding: 0 align: Align{x: 0.5} text: ""}
-                        settings_next := StepKey{height: Fill{max: 44} text: "↓" a11y_name: "Next screen of settings"}
+                        settings_prev := StepKey{width: 48 text: "↑" a11y_name: "Previous screen of settings"}
+                        settings_position := Caption{width: 48 padding: 0 align: Align{x: 0.5} text: ""}
+                        settings_next := StepKey{width: 48 text: "↓" a11y_name: "Next screen of settings"}
                     }
                 }
-                reset_confirm := Face{visible: false width: Fill height: Fill flow: Down spacing: 12 padding: 14
+                reset_confirm := Card{visible: false
                     Ink{width: Fill text: "Restore instrument defaults? This replaces the current acquisition setup."}
                     Choices{reset_cancel := Choice{text: "Cancel"} reset_apply := Choice{text: "Restore defaults"}}
                 }
-                Rule{}
-                quickbar_mount := View{visible: false}
-                Row{height: 18
+                Row{height: 16
                     link_state := Caption{width: Fill padding: 0 text: "Connecting to instrument"}
                     Caption{padding: Inset{right: 6} text: "Ethernet"} ethernet_ip := Caption{padding: 0 text: "—"}
                 }

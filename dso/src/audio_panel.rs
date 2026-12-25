@@ -127,8 +127,7 @@ impl App {
         let status = a.worker.status.clone();
         let reference = a.reference;
         state.dirty = false;
-        self.settings_system = true;
-        self.settings_logic = false;
+        self.show_settings_tab(Page::System);
         if first {
             self.settings_swipe = None;
             self.panel.ui(cx)
@@ -184,8 +183,7 @@ impl App {
         for id in clicks {
             match id {
                 id!(audio_back) => {
-                    self.settings_logic = false;
-                    self.settings_system = true;
+                    self.show_settings_tab(Page::System);
                     let _ = inst(cx).audio_menu(false);
                 }
                 id!(audio_settings) => {

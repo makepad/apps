@@ -5,7 +5,7 @@ use mod.dso.panel_styles.*
 
 let SheetCell = Caption{width: Fill height: Fill padding: 0 margin: 0 align: Align{x: 1.0 y: 0.5}
     draw_text.color: #xdce7e4 draw_text.text_style.font_size: 11}
-let SheetLine = SolidView{width: Fill height: 22 flow: Right spacing: 3 padding: Inset{left: 8 right: 8}
+let SheetLine = SolidView{width: Fill height: 23 flow: Right spacing: 3 padding: Inset{left: 8 right: 8}
     draw_bg.color: #x162529
     cell_name := Ink{width: 106 height: Fill padding: 0 margin: 0 align: Align{y: 0.5} draw_text.text_style.font_size: 12 text: "Metric"}
     cell_unit := SheetCell{width: 37 align: Align{x: 0.0 y: 0.5} draw_text.color: #x9cb8b0 text: "Unit"}
@@ -15,11 +15,11 @@ let SheetLine = SolidView{width: Fill height: 22 flow: Right spacing: 3 padding:
     cell_count := SheetCell{width: 52 text: "Count"}
 }
 
-mod.dso.panels.statistics_panel = Section{visible: false spacing: 3
-    ControlGroup{stats_back := Key{text: "‹  Measurements"} stats_title := Ink{width: Fill draw_text.text_style: theme.font_bold{font_size: 17}}
-        stats_copy := Key{height: 44 text: "Copy table"}}
+mod.dso.panels.statistics_panel = Card{visible: false height: Fit spacing: 2
+    ControlGroup{stats_title := Ink{width: Fill draw_text.text_style: theme.font_bold{font_size: 17}}
+        stats_copy := Key{text: "Copy table"}}
     SolidView{width: Fill height: Fit flow: Down spacing: 1 draw_bg.color: #x34484b
-        SheetLine{height: 24 draw_bg.color: #x314847}
+        SheetLine{draw_bg.color: #x314847}
         stats_vmean := SheetLine{} stats_vrms := SheetLine{draw_bg.color: #x1c2d31}
         stats_vmin := SheetLine{} stats_vmax := SheetLine{draw_bg.color: #x1c2d31}
         stats_vpp := SheetLine{} stats_freq := SheetLine{draw_bg.color: #x1c2d31}
@@ -27,7 +27,7 @@ mod.dso.panels.statistics_panel = Section{visible: false spacing: 3
     }
     stats_aperture := Caption{width: Fill text: ""}
     stats_missing := Caption{width: Fill draw_text.color: #xe5c893 text: ""}
-    Row{height: 44 spacing: 4
+    Row{height: 50 spacing: 6
         stats_gate := Ink{width: Fill text: "Gate   0–100%"}
         stats_start_less := Key{text: "Start −"} stats_start_more := Key{text: "Start +"}
         stats_end_less := Key{text: "End −"} stats_end_more := Key{text: "End +"}}

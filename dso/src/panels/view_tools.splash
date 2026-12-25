@@ -1,0 +1,35 @@
+use mod.prelude.widgets.*
+use mod.widgets.*
+use mod.dso.instrument_styles.*
+use mod.dso.panel_styles.*
+
+let Source = Line{height: 52}
+
+mod.dso.panels.view_tools = Cards{visible: false
+    Card{
+        CardTitle{tools_view := SectionTitle{width: Fill text: "Trace"}}
+        channel_trace_width := TraceWidth{}
+        phase_source_controls := Section{visible: false spacing: 8
+            Source{LineName{text: "X input"} phase_x1 := Opt{text: "CH1"} phase_x2 := Opt{text: "CH2"} phase_x3 := Opt{text: "CH3"} phase_x4 := Opt{text: "CH4"}}
+            Source{LineName{text: "Y input"} phase_y1 := Opt{text: "CH1"} phase_y2 := Opt{text: "CH2"} phase_y3 := Opt{text: "CH3"} phase_y4 := Opt{text: "CH4"}}
+        }
+        fft_marker_controls := Section{visible: false spacing: 8
+            Source{fft_compare_mode := Opt{text: "FFT trace   Live"} fft_compare_clear := Opt{width: 100 text: "Clear"}}
+            Source{fft_marker_toggle := Opt{text: "Peak markers   Off"}}
+        }
+        depth_controls := Source{visible: false depth_label := Ink{width: Fill padding: 0 text: "3D depth"}
+            depth_less := Step{text: "−" a11y_name: "Less depth"} depth_more := Step{text: "+" a11y_name: "More depth"}}
+        fixture_meter_open := SettingsLink{visible: false text: "Meter workspace"}
+        tools_none := Note{visible: false width: Fill text: "This view has no settings of its own."}
+    }
+    Card{
+        CardTitle{SectionTitle{width: Fill text: "Shared pane"}}
+        pane_members := Ink{width: Fill padding: 0 text: ""}
+        pane_note := Note{width: Fill draw_text.wrap: Words text: ""}
+        merge_choices := View{width: Fill height: Fit flow: Down spacing: 8
+            merge_ch1 := Choice{height: 52 text: "Merge with CH1"} merge_ch2 := Choice{height: 52 text: "Merge with CH2"}
+            merge_ch3 := Choice{height: 52 text: "Merge with CH3"} merge_ch4 := Choice{height: 52 text: "Merge with CH4"}
+            unmerge_channel := Choice{height: 52 text: "Separate"}
+        }
+    }
+}

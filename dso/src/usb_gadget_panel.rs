@@ -27,6 +27,16 @@ const MODES: [(LiveId, Mode); 7] = [
     (id!(usb_media), Mode::Media),
     (id!(usb_composite), Mode::Composite),
 ];
+/// The same devices on the settings sheet, where each has a name that fits its key.
+const SETTINGS_MODES: [(LiveId, Mode); 7] = [
+    (id!(usb_as_piano), Mode::Piano),
+    (id!(usb_as_keyboard), Mode::Keyboard),
+    (id!(usb_as_touchpad), Mode::Touchpad),
+    (id!(usb_as_gamepad), Mode::Gamepad),
+    (id!(usb_as_serial), Mode::Serial),
+    (id!(usb_as_media), Mode::Media),
+    (id!(usb_as_composite), Mode::Composite),
+];
 
 enum Link {
     Hardware(HardwareLink),
@@ -751,19 +761,34 @@ impl App {
         }
     }
     pub(crate) fn handle_usb_gadget(&mut self, cx: &mut Cx, actions: &Actions) {
-        if let Some(request) = InputSwitchRequest::read(cx, &self.panel, id!(enable_usb), actions) {
-            let s = inst(cx);
-            if let Some(on) = request.resolve(s.usb_gadget.open) {
-                s.usb_channel(on);
-            }
-        }
         for id in self.panel.clicks(cx, actions) {
-            if id == id!(tab_usb) || id == id!(usb_device_open) {
+            if matches!(id, id!(usb_link_show) | id!(usb_device_open)) {
                 inst(cx).show_usb_channel();
+            } else if let Some(mode) = choice_of(&SETTINGS_MODES, id) {
+                edit(cx).usb_gadget.select(mode);
             } else if inst(cx).usb_gadget.open {
-                inst(cx).usb_gadget.click(id);
+                match id {
+                    id!(usb_link_toggle) => edit(cx).usb_gadget.click(id!(usb_connect)),
+                    id!(usb_link_debug) => edit(cx).usb_gadget.click(id!(usb_debug)),
+                    _ => inst(cx).usb_gadget.click(id),
+                }
             }
         }
+    }
+    /// The USB page of the settings sheet.
+    pub(super) fn show_usb_settings(&self, cx: &mut Cx) {
+        let p = &inst(cx).usb_gadget;
+        let (open, mode, debug, note) = (p.open, p.deck.mode, p.debug, p.message());
+        let detached = p.status.state == LinkState::Detached;
+        let badge = if open { p.badge() } else { "Off".into() };
+        let ui = &mut self.panel.ui(cx);
+        ui.choose(&SETTINGS_MODES, Some(mode))
+            .text(id!(usb_link), badge)
+            .text(id!(usb_link_note), if open { note } else { "Tap the USB tab again to switch the device on." })
+            .text(id!(usb_link_toggle), if detached { "Connect" } else { "Disconnect" })
+            .enable(id!(usb_link_toggle), open)
+            .active(id!(usb_link_debug), debug)
+            .enable(id!(usb_link_debug), open);
     }
 }
 #[cfg(test)]

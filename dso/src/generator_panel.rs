@@ -83,7 +83,6 @@ impl App {
             let s = inst(cx);
             match id {
                 id!(generator_open) => s.set_generator_menu(true),
-                id!(generator_back) => s.set_generator_menu(false),
                 _ => if let Some(change) = generator_change(s, id) {
                     let sent = s.set(change);
                     self.report(sent);

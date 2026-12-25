@@ -16,7 +16,7 @@ let AudioKey = Button{width: Fill height: 44 padding: 0
 mod.widgets.AudioWorkspace = SolidView{
     width: Fill height: Fill flow: Down spacing: 0 show_bg: true draw_bg.color: #x0b1012
     View{width: Fill height: 66 flow: Right spacing: 6 padding: Inset{left: 14 right: 14 top: 11 bottom: 11}
-        audio_back := AudioKey{width: 89 text: "‹  System"}
+        audio_back := AudioKey{width: 104 text: "← System"}
         audio_radar := AudioKey{text: "Radar"}
         audio_rta := AudioKey{text: "RTA"}
         audio_phase := AudioKey{text: "Stereo"}

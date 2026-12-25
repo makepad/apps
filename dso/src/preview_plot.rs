@@ -236,6 +236,8 @@ pub struct DsoPreviewLayer {
     #[rust] spectrum: Option<u64>,
     #[rust] disabled: bool,
     #[rust] active: bool,
+    /// The first text of a page can lack glyphs still on their way to the atlas.
+    #[rust] again: bool,
 }
 
 impl DsoPreviewLayer {
@@ -287,14 +289,15 @@ impl DsoPreviewLayer {
         let spectrum = latest.and_then(|f| state.spectrum_for(f)).map(|s| s.result_id);
         let switched = self.channel != Some(channel);
         let reset = switched || disabled != self.disabled || record.is_some() != self.record.is_some();
-        let mut redraw = changed || reset || self.draw_image.color.w != phase;
+        let again = std::mem::replace(&mut self.again, changed || reset);
+        let mut redraw = changed || reset || again || self.draw_image.color.w != phase;
         self.draw_image.color.w = phase;
         for tile in &mut self.tiles {
             if switched {
                 if let Some(mut plot) = tile.widget.borrow_mut::<DsoPlot>() { plot.set_preview_channel(channel); }
             }
             if reset { tile.valid = false; }
-            tile.pending |= changed || reset || dirty || if tile.spectrum { spectrum != self.spectrum } else { record != self.record };
+            tile.pending |= changed || reset || again || dirty || if tile.spectrum { spectrum != self.spectrum } else { record != self.record };
             redraw |= tile.pending && tile.visible;
             // A scroll can redraw the sheet without redrawing this sibling
             // layer, even while the instrument is stopped.

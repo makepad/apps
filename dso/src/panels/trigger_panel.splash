@@ -3,80 +3,75 @@ use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
-mod.dso.panels.trigger_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 5
-    Row{height: 44 spacing: 12
-        trigger_page_back := Key{visible: false text: "‹  Trigger"}
-        trigger_page_title := SectionTitle{width: Fill text: "Trigger"}
-        trig_state := Caption{text: "NO READBACK"}
+let Name = LineName{width: 92}
+let Stepper = Line{height: 52}
+
+mod.dso.panels.trigger_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down
+    trigger_main := Cards{
+        Card{width: Fill{weight: 108}
+            CardTitle{SectionTitle{width: Fill text: "Trigger type"} trig_state := Note{text: "NO READBACK"}}
+            Line{family_edge := Opt{text: "Edge"} family_pulse := Opt{text: "Pulse width"} family_runt := Opt{text: "Runt"}}
+            Line{family_timeout := Opt{text: "Timeout"} family_slope := Opt{text: "Slope"} family_window := Opt{text: "Window"}}
+            Line{family_video := Opt{text: "Video"} family_nth := Opt{text: "Nth edge"} family_pattern := Opt{text: "Pattern"}}
+            Line{family_duration := Opt{text: "Duration"} family_delay := Opt{text: "Delay"} family_setup_hold := Opt{text: "Setup/hold"}}
+            path_couplings := Line{LineName{width: 76 text: "Coupling"}
+                path_dc := Opt{text: "DC"} path_ac := Opt{text: "AC"} path_lfr := Opt{text: "LF reject"} path_hfr := Opt{text: "HF reject"}}
+            qualifiers_open := SettingsLink{visible: false height: Fill{min: 50 max: 120} text: "Conditions"}
+            Line{LineName{width: 128 text: "Noise rejection"} noise_on := Opt{text: "On"} noise_off := Opt{text: "Off"}}
+        }
+        Card{
+            CardTitle{SectionTitle{width: Fill text: "Source & level"}}
+            trig_source_choices := Line{trig_source_label := Name{text: "Source"}
+                trig_ch1 := Opt{text: "CH1" draw_text.color: #xe4eb7d} trig_ch2 := Opt{text: "CH2" draw_text.color: #x65dcff}
+                trig_ch3 := Opt{text: "CH3" draw_text.color: #xff83bd} trig_ch4 := Opt{text: "CH4" draw_text.color: #x83bbff}
+            }
+            trig_slope_choices := Line{Name{text: "Slope"}
+                trig_rise := Opt{text: "Rising"} trig_fall := Opt{text: "Falling"} trig_either := Opt{text: "Either"}
+            }
+            Line{Name{text: "Sweep"}
+                trig_free := Opt{text: "Free run"} trig_auto := Opt{text: "Auto"}
+                trig_normal := Opt{text: "Normal"} trig_single := Opt{text: "Single"}
+            }
+            trig_base_level := Line{trig_level_caption := Name{text: "Level"} trig_level := Value{width: Fill padding: 0 text: "— V"}
+                trig_lower := Step{width: 64 text: "−" a11y_name: "Lower trigger level"} trigger_mid := Key{width: 64 height: Fill padding: 0 text: "50%" a11y_name: "Trigger level to the middle"}
+                trig_higher := Step{width: 64 text: "+" a11y_name: "Raise trigger level"}}
+            Line{Name{text: "Holdoff"} path_holdoff := Value{width: Fill padding: 0 text: "—"}
+                path_less := Step{width: 64 text: "−" a11y_name: "Decrease holdoff"} path_off := Key{width: 64 height: Fill padding: 0 text: "Off" a11y_name: "Turn holdoff off"}
+                path_more := Step{width: 64 text: "+" a11y_name: "Increase holdoff"}}
+            Line{trig_arm := Opt{text: "Arm single"} trig_force := Opt{text: "Force trigger"}}
+        }
     }
-    trigger_links := Choices{spacing: 6
-        family_open := SettingsLink{text: "Trigger family" height: 44}
-        qualifiers_open := SettingsLink{visible: false text: "Conditions" height: 44}
-        path_open := SettingsLink{text: "Signal path" height: 44}
-    }
-    path_controls := Section{visible: false spacing: 4
-        path_status := Ink{text: ""}
-        path_couplings := Choices{path_dc := Choice{text: "DC"} path_ac := Choice{text: "AC"} path_lfr := Choice{text: "LF reject"} path_hfr := Choice{text: "HF reject"}}
-        path_noise := Choice{text: "Noise rejection    —"}
-        ControlGroup{StatName{text: "Holdoff"} path_holdoff := Value{text: "—"}
-            path_off := Key{height: 44 text: "Off"} path_less := StepKey{text: "−"} path_more := StepKey{text: "+"}}
-    }
-    family_main := Section{spacing: 4
-    family_grid := Section{visible: false
-        Choices{family_edge := Choice{text: "Edge"} family_pulse := Choice{text: "Pulse width"} family_runt := Choice{text: "Runt"} family_timeout := Choice{text: "Timeout"}}
-        Choices{family_slope := Choice{text: "Slope"} family_window := Choice{text: "Window"} family_video := Choice{text: "Video"} family_nth := Choice{text: "Nth edge"}}
-        Choices{family_pattern := Choice{text: "Pattern"} family_duration := Choice{text: "Duration"} family_delay := Choice{text: "Delay"} family_setup_hold := Choice{text: "Setup/hold"}}
-    }
-    trigger_conditions := Section{visible: false spacing: 4
-    secondary_open := Choice{visible: false text: "Second input"}
-    secondary_editor := Section{visible: false spacing: 3
-        Choices{secondary_source := Choice{text: "Source"} secondary_slope := Choice{text: "Edge"}}
-        ControlGroup{StatName{text: "Threshold"} secondary_level := Value{text: "—"} secondary_less := StepKey{text: "−"} secondary_more := StepKey{text: "+"}}
-    }
-    setup_times := Section{visible: false spacing: 3
-        ControlGroup{StatName{text: "Setup"} setup_t := Value{text: "—"} setup_less := StepKey{text: "−"} setup_more := StepKey{text: "+"}}
-        ControlGroup{StatName{text: "Hold"} hold_t := Value{text: "—"} hold_less := StepKey{text: "−"} hold_more := StepKey{text: "+"}}
-    }
-    pattern_editor := Section{visible: false spacing: 3
-        Choices{pat_ch1 := Choice{text: "CH1"} pat_ch2 := Choice{text: "CH2"} pat_ch3 := Choice{text: "CH3"} pat_ch4 := Choice{text: "CH4"}}
-        pat_bit := Choice{text: "Logic state"}
-        ControlGroup{StatName{text: "Threshold"} pat_level := Value{text: "—"} pat_less := StepKey{text: "−"} pat_more := StepKey{text: "+"}}
-    }
-    window_choices := Choices{visible: false window_qualifier := Choice{text: "Window"} window_rails := Choice{text: "Voltage thresholds   ›"}}
-    nth_qualifier := Section{visible: false spacing: 3
-        ControlGroup{StatName{text: "Edge number"} nth_count := Value{text: "—"} nth_less := StepKey{text: "−"} nth_more := StepKey{text: "+"}}
-        ControlGroup{StatName{text: "Idle before counting"} nth_idle := Value{text: "—"} nth_idle_less := StepKey{text: "−"} nth_idle_more := StepKey{text: "+"}}
-    }
-    video_qualifier := Section{visible: false spacing: 3
-        Choices{video_standard := Choice{text: "Standard"} video_sync := Choice{text: "Sync"}}
-        video_line_row := ControlGroup{StatName{text: "Line"} video_line := Value{text: "—"} video_less := StepKey{text: "−"} video_more := StepKey{text: "+"}}
-    }
-    family_condition_row := Choices{visible: false family_polarity := Choice{text: "Positive pulse"} family_condition := Choice{text: "Shorter than"}}
-    family_time_row := ControlGroup{visible: false StatName{text: "Time"} family_time := Value{text: "—"}
-        family_time_less := StepKey{text: "−"} family_time_more := StepKey{text: "+"}}
-    family_upper_row := ControlGroup{visible: false StatName{text: "Upper time"} family_upper := Value{text: "—"}
-        family_upper_less := StepKey{text: "−"} family_upper_more := StepKey{text: "+"}}
-    family_thresholds := Section{visible: false
-        ControlGroup{StatName{text: "Lower threshold"} family_low := Value{text: "—"} family_low_less := StepKey{text: "−"} family_low_more := StepKey{text: "+"}}
-        ControlGroup{StatName{text: "Upper threshold"} family_high := Value{text: "—"} family_high_less := StepKey{text: "−"} family_high_more := StepKey{text: "+"}}
-    }
-    }
-    trigger_sweep_page := Section{spacing: 4
-    Choices{align: Align{y: 0.5} Caption{width: 84 text: "Sweep"}
-        trig_free := Choice{text: "Free run"} trig_auto := Choice{text: "Auto"}
-        trig_normal := Choice{text: "Normal"} trig_single := Choice{text: "Single"}
-    }
-    trig_source_choices := Choices{align: Align{y: 0.5} trig_source_label := Caption{width: 84 text: "Source"}
-        trig_ch1 := Choice{text: "CH1"} trig_ch2 := Choice{text: "CH2"}
-        trig_ch3 := Choice{text: "CH3"} trig_ch4 := Choice{text: "CH4"}
-    }
-    trig_slope_choices := Choices{align: Align{y: 0.5} trig_slope_label := Caption{width: 84 text: "Edge slope"}
-        trig_rise := Choice{text: "Rising"} trig_fall := Choice{text: "Falling"}
-        trig_either := Choice{text: "Either"}
-    }
-    trig_base_level := ControlGroup{trig_level_caption := Caption{text: "LEVEL"} trig_level := Value{width: Fill text: "— V"}
-        trigger_mid := Key{text: "50%"} trig_lower := StepKey{text: "−"} trig_higher := StepKey{text: "+"}}
-    Choices{trig_arm := Choice{text: "Arm single"} trig_force := Choice{text: "Force"}}
-    }
+    trigger_conditions := Card{visible: false height: Fit
+        pattern_editor := Section{visible: false spacing: 8
+            Choices{height: 52 pat_ch1 := Opt{text: "CH1"} pat_ch2 := Opt{text: "CH2"} pat_ch3 := Opt{text: "CH3"} pat_ch4 := Opt{text: "CH4"}}
+            pat_bit := Choice{height: 52 text: "Logic state"}
+            Stepper{StatName{text: "Threshold"} pat_level := Value{text: "—"} pat_less := Step{text: "−"} pat_more := Step{text: "+"}}
+        }
+        secondary_editor := Section{visible: false spacing: 8
+            Choices{height: 52 secondary_source := Opt{text: "Source"} secondary_slope := Opt{text: "Edge"}}
+            Stepper{StatName{text: "Threshold"} secondary_level := Value{text: "—"} secondary_less := Step{text: "−"} secondary_more := Step{text: "+"}}
+        }
+        setup_times := Section{visible: false spacing: 8
+            Stepper{StatName{text: "Setup"} setup_t := Value{text: "—"} setup_less := Step{text: "−"} setup_more := Step{text: "+"}}
+            Stepper{StatName{text: "Hold"} hold_t := Value{text: "—"} hold_less := Step{text: "−"} hold_more := Step{text: "+"}}
+        }
+        window_choices := Choices{visible: false height: 52 window_qualifier := Opt{text: "Window"}}
+        nth_qualifier := Section{visible: false spacing: 8
+            Stepper{StatName{text: "Edge number"} nth_count := Value{text: "—"} nth_less := Step{text: "−"} nth_more := Step{text: "+"}}
+            Stepper{StatName{text: "Idle before counting"} nth_idle := Value{text: "—"} nth_idle_less := Step{text: "−"} nth_idle_more := Step{text: "+"}}
+        }
+        video_qualifier := Section{visible: false spacing: 8
+            Choices{height: 52 video_standard := Opt{text: "Standard"} video_sync := Opt{text: "Sync"}}
+            video_line_row := Stepper{StatName{text: "Line"} video_line := Value{text: "—"} video_less := Step{text: "−"} video_more := Step{text: "+"}}
+        }
+        family_condition_row := Choices{visible: false height: 52 family_polarity := Opt{text: "Positive pulse"} family_condition := Opt{text: "Shorter than"}}
+        family_time_row := Stepper{visible: false StatName{text: "Time"} family_time := Value{text: "—"}
+            family_time_less := Step{text: "−"} family_time_more := Step{text: "+"}}
+        family_upper_row := Stepper{visible: false StatName{text: "Upper time"} family_upper := Value{text: "—"}
+            family_upper_less := Step{text: "−"} family_upper_more := Step{text: "+"}}
+        family_thresholds := Section{visible: false spacing: 8
+            Stepper{StatName{text: "Lower threshold"} family_low := Value{text: "—"} family_low_less := Step{text: "−"} family_low_more := Step{text: "+"}}
+            Stepper{StatName{text: "Upper threshold"} family_high := Value{text: "—"} family_high_less := Step{text: "−"} family_high_more := Step{text: "+"}}
+        }
     }
 }

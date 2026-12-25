@@ -5,11 +5,11 @@ use mod.dso.panel_styles.*
 
 mod.dso.panels.raw_workspace = Face{visible: false width: Fill height: Fill flow: Down spacing: 4
     padding: Inset{left: 8 right: 8 top: 32 bottom: 6}
-    Row{height: 44 spacing: 6
+    Row{height: 50 spacing: 6
+        raw_close := Key{text: "← CH1"}
         raw_title := Value{width: Fill text: "Frozen RAW"}
-        raw_deep := Key{height: 44 text: "Full memory"}
-        raw_latest := Key{height: 44 text: "Freeze latest"}
-        raw_close := Key{height: 44 text: "Close"}
+        raw_deep := Key{text: "Full memory"}
+        raw_latest := Key{text: "Freeze latest"}
     }
     raw_stage := View{width: Fill height: Fill new_batch: true cursor: MouseCursor.Default grab_key_focus: false
         raw_plot := DsoPlot{raw_inspection: true}

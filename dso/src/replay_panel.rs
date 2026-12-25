@@ -350,10 +350,6 @@ impl App {
             }
             let p = &mut s.replay;
             let result = match id {
-                id!(replay_back) => {
-                    s.set_replay_menu(false);
-                    Ok(())
-                }
                 id!(replay_capture) => s.capture_replay(None),
                 id!(replay_rewind) => p.preview(0.),
                 id!(replay_play) => p.set_playing(p.playing.is_none()),

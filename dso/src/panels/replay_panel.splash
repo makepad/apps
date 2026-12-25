@@ -3,17 +3,17 @@ use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
-mod.dso.panels.replay_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 4
-    Choices{replay_back := Choice{text: "‹   System"} replay_capture := Choice{text: "Capture record"}}
-    replay_columns := View{width: Fill height: Fit flow: Right spacing: 14
-    Section{spacing: 5
+mod.dso.panels.replay_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 8
+    Choices{replay_capture := Choice{text: "Capture record"}}
+    replay_columns := View{width: Fill height: Fit flow: Right spacing: 12
+    Card{height: Fit spacing: 6
     Choices{replay_ch1 := Choice{text: "CH1"} replay_ch2 := Choice{text: "CH2"} replay_ch3 := Choice{text: "CH3"} replay_ch4 := Choice{text: "CH4"}}
     replay_meta := Caption{width: Fill text: "No recording selected"}
     replay_plot := ReplayPlot{}
     ControlGroup{replay_cursor := Caption{width: Fill text: "—"} replay_rewind := Key{text: "Rewind"} replay_play := Key{text: "Play cursor"}}
     replay_levels := Caption{width: Fill text: ""}
     }
-    Section{spacing: 5
+    Card{height: Fit spacing: 6
     Choices{replay_slot := Choice{text: "Slot 1   ›"} replay_save := Choice{text: "Save slot"} replay_load := Choice{text: "Load slot"} replay_export := Choice{text: "Export CSV"}}
     replay_message := Caption{width: Fill text: "" draw_text.wrap: Words}
     replay_slot_confirm := Choices{visible: false replay_cancel_slot := Choice{text: "Cancel"} replay_replace_slot := Choice{text: "Replace saved slot"}}

@@ -26,52 +26,27 @@ const COUPLINGS: [(LiveId, Coupling); 4] = [
     (id!(path_hfr), Coupling::HighReject),
 ];
 
+const NOISE: [(LiveId, bool); 2] = [(id!(noise_on), true), (id!(noise_off), false)];
+
 impl App {
     pub(super) fn show_trigger_family(&self, cx: &mut Cx, s: Settings) {
-        let i = inst(cx);
-        let path = i.snapshot.as_ref().map_or_else(Default::default, |s| s.setup.trigger_path);
-        let (open, page, family, qual) = (i.trigger_path_open, self.trigger_page, s.family, path.qualifier);
+        let path = inst(cx).snapshot.as_ref().map_or_else(Default::default, |s| s.setup.trigger_path);
+        let (page, family, qual) = (self.trigger_page, s.family, path.qualifier);
         let is = |f: Family| family == Some(f);
-        let root = !open && page == TriggerPage::Main;
+        let conditions = family.is_some_and(|f| f != Family::Edge);
         self.show_multi_trigger(cx, family, qual);
 
         let ui = &mut self.panel.ui(cx);
-        let paged = !ui.at(id!(trigger_links)).is_empty();
-        let title = match page {
-            _ if open => "Signal path",
-            TriggerPage::Main => "Trigger",
-            TriggerPage::Families => "Trigger family",
-            TriggerPage::Conditions => "Trigger conditions",
-        };
-        ui.text(id!(trigger_page_title), title)
-            .show(id!(trigger_page_back), !root)
-            .show(id!(trigger_links), root)
-            .show(id!(trigger_sweep_page), root)
-            .show(id!(qualifiers_open), family.is_some_and(|f| f != Family::Edge))
-            .show(id!(trigger_conditions), !open && page == TriggerPage::Conditions)
-            .show(id!(family_main), !open)
-            .show(id!(path_controls), open)
-            .text(id!(path_open), if paged { "Signal path" } else if open { "‹  Trigger controls" } else { "Signal path   ›" });
-        if open {
-            let edge = is(Family::Edge);
-            let noise = path.noise.map(|on| if on { "On" } else { "Off" });
-            let holdoff = path.holdoff.map(|t| if t == 0. { "Off".into() } else { seconds(t, 4) });
-            ui.show(id!(path_couplings), edge)
-                .choose(&COUPLINGS, path.coupling)
-                .text(id!(path_noise), format_args!("Noise rejection    {}", OrDash(noise)))
-                .text(id!(path_holdoff), OrDash(holdoff));
-            if path == Default::default() {
-                ui.text(id!(path_status), "Waiting for instrument path readback");
-            } else if !edge {
-                ui.text(id!(path_status), "Trigger coupling is available in Edge mode");
-            } else {
-                ui.text(id!(path_status), format_args!("Edge coupling   {}", OrDash(path.coupling.map(Coupling::label))));
-            }
-        }
-        let more = if paged { "" } else { "   ›" };
-        ui.text(id!(family_open), format_args!("Family   {}{more}", OrDash(family.map(Family::name))))
-            .show(id!(family_grid), page == TriggerPage::Families)
-            .choose(&FAMILIES, family);
+        ui.show(id!(trigger_main), page == TriggerPage::Main)
+            .show(id!(trigger_conditions), page == TriggerPage::Conditions)
+            .choose(&FAMILIES, family)
+            // Only the Edge trigger has its own coupling. The other types have conditions there.
+            .show(id!(path_couplings), !conditions)
+            .choose(&COUPLINGS, path.coupling)
+            .show(id!(qualifiers_open), conditions)
+            .text(id!(qualifiers_open), format_args!("{} conditions", OrDash(family.map(Family::name))))
+            .choose(&NOISE, path.noise)
+            .text(id!(path_holdoff), OrDash(path.holdoff.map(|t| if t == 0. { "Off".into() } else { seconds(t, 4) })));
 
         let mode = if let Values::Window(v) = qual { v } else { "—" };
         ui.show(id!(window_choices), is(Family::Window))
@@ -90,18 +65,14 @@ impl App {
                 .text(id!(video_line), OrDash(video.map(|v| v.2)));
         }
 
-        let rails = is(Family::Window) && self.window_rails_open;
-        let condition = !(is(Family::Delay) && self.trigger_secondary_open)
-            && !rails
-            && (family.is_some_and(Family::has_condition) || is(Family::Window) && mode == "Inside");
+        let condition = family.is_some_and(Family::has_condition) || is(Family::Window) && mode == "Inside";
         let timed = condition && s.condition.is_some_and(|c| c != Condition::Off) || is(Family::Timeout);
         let range = matches!(s.condition, Some(Condition::Inside | Condition::Outside));
-        ui.text(id!(window_rails), if rails { "‹  Window controls" } else { "Voltage thresholds   ›" })
-            .show(id!(family_condition_row), condition)
+        ui.show(id!(family_condition_row), condition)
             .show(id!(family_polarity), is(Family::Pulse) || is(Family::Runt))
             .show(id!(family_time_row), timed)
             .show(id!(family_upper_row), timed && !is(Family::Timeout) && range)
-            .show(id!(family_thresholds), is(Family::Runt) || is(Family::Slope) || rails)
+            .show(id!(family_thresholds), is(Family::Runt) || is(Family::Slope) || is(Family::Window))
             .text(id!(family_condition), OrDash(s.condition.map(Condition::label)))
             .text(id!(family_polarity), OrDash(s.positive.map(|p| if p { "Positive pulse" } else { "Negative pulse" })))
             .text(id!(family_time), OrDash(s.time.map(|n| seconds(n, 4))))
@@ -122,34 +93,19 @@ impl App {
         }
     }
 
-    /// Turns the page for this button, or gives the setting it asks for.
+    /// Opens the conditions, or gives the setting it asks for.
     fn trigger_click(&mut self, cx: &mut Cx, id: LiveId) -> Option<Setting> {
-        match id {
-            id!(trigger_page_back) => self.open_trigger_page(cx, TriggerPage::Main),
-            id!(qualifiers_open) => self.open_trigger_page(cx, TriggerPage::Conditions),
-            id!(family_open) if self.trigger_page == TriggerPage::Families => self.open_trigger_page(cx, TriggerPage::Main),
-            id!(family_open) => self.open_trigger_page(cx, TriggerPage::Families),
-            id!(path_open) => {
-                let open = !inst(cx).trigger_path_open;
-                self.open_trigger_page(cx, TriggerPage::Main);
-                inst(cx).trigger_path_open = open;
-            }
-            id!(window_rails) => {
-                self.window_rails_open = !self.window_rails_open;
-                edit(cx);
-            }
-            _ => {}
-        }
-        let path_open = inst(cx).trigger_path_open;
+        if id == id!(qualifiers_open) { self.open_trigger_page(cx, TriggerPage::Conditions); }
         let snapshot = inst(cx).snapshot.clone()?;
         let (s, p) = (snapshot.setup.trigger_family, snapshot.setup.trigger_path);
-        if let Some(f) = choice_of(&FAMILIES, id).filter(|_| self.trigger_page == TriggerPage::Families) {
-            let details = f != Family::Edge && !self.panel.widget(cx, ids!(trigger_conditions)).is_empty();
-            self.open_trigger_page(cx, if details { TriggerPage::Conditions } else { TriggerPage::Main });
+        if let Some(f) = choice_of(&FAMILIES, id) {
             return (s.family? != f).then_some(Setting::Family(f));
         }
         if let Some(c) = choice_of(&COUPLINGS, id) {
-            return (path_open && s.family? == Family::Edge && p.coupling? != c).then_some(Setting::Coupling(c));
+            return (s.family? == Family::Edge && p.coupling? != c).then_some(Setting::Coupling(c));
+        }
+        if let Some(on) = choice_of(&NOISE, id) {
+            return (p.noise? != on).then_some(Setting::Noise(on));
         }
         // A tenth of the source channel's scale.
         let rail = || match snapshot.trigger?.source {
@@ -158,10 +114,9 @@ impl App {
         };
         let time = |t: Option<f64>, up| Some(step_125(t?.max(1e-12), up));
         Some(match id {
-            id!(path_noise) if path_open => Setting::Noise(!p.noise?),
-            id!(path_off) if path_open => Setting::Holdoff(p.holdoff.map(|_| 0.)?),
-            id!(path_more) if path_open => Setting::Holdoff(if p.holdoff? < 1e-7 { 1e-7 } else { step_125(p.holdoff?, true).min(10.) }),
-            id!(path_less) if path_open => Setting::Holdoff(if p.holdoff? <= 1e-7 { 0. } else { step_125(p.holdoff?, false) }),
+            id!(path_off) => Setting::Holdoff(p.holdoff.map(|_| 0.)?),
+            id!(path_more) => Setting::Holdoff(if p.holdoff? < 1e-7 { 1e-7 } else { step_125(p.holdoff?, true).min(10.) }),
+            id!(path_less) => Setting::Holdoff(if p.holdoff? <= 1e-7 { 0. } else { step_125(p.holdoff?, false) }),
             id!(family_condition) => Setting::Condition(cycle(&Condition::ALL[usize::from(s.family? != Family::Runt)..], s.condition?)),
             id!(family_polarity) => Setting::Positive(!s.positive?),
             id!(family_time_less) => Setting::Time(time(s.time, false)?),

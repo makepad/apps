@@ -1,0 +1,24 @@
+use mod.prelude.widgets.*
+use mod.widgets.*
+use mod.dso.instrument_styles.*
+use mod.dso.panel_styles.*
+
+mod.dso.panels.usb_settings = ScrollYView{visible: false width: Fill height: Fill flow: Down
+    usb_cards := Cards{
+        Card{
+            CardTitle{SectionTitle{width: Fill text: "Device on the USB port"}}
+            Line{usb_as_piano := Opt{text: "MIDI piano"} usb_as_keyboard := Opt{text: "Keyboard"}}
+            Line{usb_as_touchpad := Opt{text: "Touchpad"} usb_as_gamepad := Opt{text: "Gamepad"}}
+            Line{usb_as_serial := Opt{text: "Serial"} usb_as_media := Opt{text: "Media keys"}}
+            Line{usb_as_composite := Opt{text: "Composite"}}
+        }
+        Card{
+            CardTitle{SectionTitle{width: Fill text: "Connection"}}
+            usb_link := Ink{width: Fill padding: 0 text: "Off"}
+            usb_link_note := Note{width: Fill draw_text.wrap: Words text: ""}
+            Line{usb_link_toggle := Opt{text: "Connect"}}
+            Line{usb_link_debug := Opt{text: "Bus debug"}}
+            Line{usb_link_show := Opt{text: "Show device on the scope"}}
+        }
+    }
+}

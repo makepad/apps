@@ -3,14 +3,14 @@ use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
-let PairRow = Row{visible: false height: 44 spacing: 8}
+let PairRow = Row{visible: false height: 50 spacing: 8}
 let PairName = Ink{width: Fill padding: 0}
 let QrCard = RoundedView{visible: false width: Fit height: Fit padding: 6 draw_bg.color: #xffffff draw_bg.border_radius: 10.0}
 // Both codes are this size, whatever their text: a whole number of points for each module of the longest.
 let Code = DsoQrView{width: 212 height: 212}
 
 mod.dso.panels.network_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 6
-    ControlGroup{network_back := Key{text: "‹  System"} SectionTitle{width: Fill text: "Network & SSH"} network_refresh := Key{text: "Refresh"}}
+    ControlGroup{network_title := SectionTitle{width: Fill text: "Connection"} network_refresh := Key{text: "Refresh"}}
     // The space below keeps the next section's first line whole: on the next page of the 600 px panel.
     web_section := View{visible: false width: Fill height: Fit flow: Down spacing: 6 padding: Inset{bottom: 14}
         SectionTitle{text: "Open in a Browser"}
@@ -57,8 +57,8 @@ mod.dso.panels.network_panel = ScrollYView{visible: false width: Fill height: Fi
         network_api_revoke := Choice{visible: false text: "Revoke All"}
         Rule{}
     }
-    network_main := View{width: Fill height: Fit flow: Right spacing: 14
-    Section{spacing: 4
+    network_main := View{width: Fill height: Fit flow: Right spacing: 12
+    Card{height: Fit spacing: 5
     network_login := Value{width: Fill padding: 0 text: "Waiting for the instrument IPv4 address"}
     network_link := Ink{width: Fill padding: 0 draw_text.wrap: Words text: ""}
     network_route := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
@@ -68,7 +68,7 @@ mod.dso.panels.network_panel = ScrollYView{visible: false width: Fill height: Fi
     network_pending := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
     network_edit := Choice{visible: false text: "Edit IPv4 allowlist…"}
     }
-    Section{spacing: 4
+    Card{height: Fit spacing: 5
     Caption{padding: 0 text: "SSH access"}
     network_ssh_state := Ink{width: Fill padding: 0 draw_text.wrap: Words text: ""}
     network_fingerprint := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}

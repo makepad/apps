@@ -2,8 +2,25 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.tiles.*
 
-mod.dso.panels.gallery_traces = GalleryRow{
-    Tile{PreviewBox{preview_trace := DsoPreview{width: Fill height: Fill preview_kind: 1}} mode_trace := PresetKey{text: "Trace"}}
-    Tile{PreviewBox{preview_phosphor := DsoPreview{width: Fill height: Fill preview_kind: 2}} glow_toggle := PresetKey{text: "Phosphor"}}
-    Tile{PreviewBox{preview_waterfall := DsoPreview{width: Fill height: Fill preview_kind: 3}} mode_waterfall := PresetKey{text: "Waterfall"}}
+mod.dso.panels.gallery_traces = View{width: Fill height: Fill{weight: 200} flow: Down
+    GalleryRow{
+        tile_trace := Tile{
+            PresetFace{PreviewBox{Slack{} preview_trace := DsoPreview{width: Fill height: Fill{max: 72} preview_kind: 1} Slack{}} mode_trace := PresetKey{text: "Trace"}}
+            pick_trace := Badge{a11y_name: "Trace in the swipe set"}
+        }
+        tile_phosphor := Tile{
+            PresetFace{PreviewBox{Slack{} preview_phosphor := DsoPreview{width: Fill height: Fill{max: 72} preview_kind: 2} Slack{}} glow_toggle := PresetKey{text: "Phosphor"}}
+            pick_phosphor := Badge{a11y_name: "Phosphor in the swipe set"}
+        }
+    }
+    GalleryRow{
+        tile_waterfall := Tile{
+            PresetFace{PreviewBox{Slack{} preview_waterfall := DsoPreview{width: Fill height: Fill{max: 72} preview_kind: 3} Slack{}} mode_waterfall := PresetKey{text: "Waterfall"}}
+            pick_waterfall := Badge{a11y_name: "Waterfall in the swipe set"}
+        }
+        tile_surface := Tile{
+            PresetFace{PreviewBox{Slack{} preview_surface := DsoPreview{width: Fill height: Fill{max: 72} preview_kind: 4} Slack{}} mode_surface := PresetKey{text: "Surface"}}
+            pick_surface := Badge{a11y_name: "Surface in the swipe set"}
+        }
+    }
 }

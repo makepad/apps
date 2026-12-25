@@ -19,16 +19,14 @@ impl MatchEvent for App {
             if clicked(id!(settings_close)) { inst(cx).set_focus(true); }
             return;
         }
-        if clicked(id!(screen_sync_toggle)) {
-            let s = inst(cx);
-            s.set_screen_sync(!s.screen_sync_enabled);
-        }
         if self.handle_raw_controls(cx, actions) { return; }
         self.handle_logic_actions(cx, actions);
         if let Some(request) = InputSwitchRequest::read(cx, &self.panel, id!(enable_logic), actions) {
             let confirmed = inst(cx).logic_enabled();
             show_input_switch(cx, &self.panel, id!(enable_logic), confirmed);
-            if let Some(target) = confirmed.and_then(|on| request.resolve(on)) {
+            if self.has_channel_tabs {
+                self.tap_input(cx, Page::Logic);
+            } else if let Some(target) = confirmed.and_then(|on| request.resolve(on)) {
                 self.report(inst(cx).set(Control::LogicEnabled(target)));
             } else if confirmed.is_none() && matches!(request, InputSwitchRequest::Toggle) {
                 inst(cx).open_logic_settings();
@@ -48,7 +46,8 @@ impl MatchEvent for App {
             let state = inst(cx);
             state.set_focus(!state.focus);
         } else {
-            let stage = self.panel.view(cx, ids!(scope_panel));
+            // On the Views page the sheet's stage lies over the scope and takes its touches.
+            let stage = self.panel.view(cx, if self.scope_stage.is_some() { ids!(settings_stage) } else { ids!(scope_panel) });
             let widget = self.panel.widget(cx, ids!(plot));
             let mut plot = widget.borrow_mut::<plot::DsoPlot>();
             if let Some(down) = stage.finger_down(actions).filter(|d| d.is_primary_hit()) {
@@ -64,26 +63,30 @@ impl MatchEvent for App {
             if let Some(up) = stage.finger_up(actions) {
                 let tap = up.is_over && up.is_primary_hit() && up.was_tap() && !up.cancelled && self.pane_accepts_input(cx, up.abs);
                 let consumed = plot.as_mut().is_some_and(|plot| plot.finish_swipe(cx, up.abs, Some(up.digit_id), up.cancelled, tap));
-                if tap && !consumed { inst(cx).plot_tap(Instant::now(), up.abs); }
+                if tap && !consumed && self.scope_stage.is_none() { inst(cx).plot_tap(Instant::now(), up.abs); }
             }
         }
         for &id in clicks.as_slice() {
             match id {
                 id!(timing_open) => self.open_channel_page(cx, ChannelPage::Measurements),
-                id!(channel_input_open) => self.open_channel_page(cx, ChannelPage::Input),
-                id!(channel_input_back) | id!(timing_back) => self.open_channel_page(cx, ChannelPage::Views),
+                id!(view_tools_open) => self.open_channel_page(cx, ChannelPage::Tools),
+                id!(settings_back) => _ = self.settings_back(cx),
+                id!(views_tab) => self.select_settings_page(cx, Page::Views),
+                id!(views_edit) | id!(views_tools) => {
+                    let ch = inst(cx).selected_channel();
+                    self.select_settings_page(cx, Page::Channel(ch));
+                    if id == id!(views_tools) { self.open_channel_page(cx, ChannelPage::Tools); }
+                }
+                id!(tab_logic) if self.has_channel_tabs => self.tap_input(cx, Page::Logic),
+                id!(tab_usb) => self.tap_input(cx, Page::Usb),
                 id!(settings_prev) => self.page_settings_scroll(cx, -1),
                 id!(settings_next) => self.page_settings_scroll(cx, 1),
                 _ => if let Some(index) = EDIT_TABS.iter().position(|tab| *tab == id) {
-                    self.settings_logic = false;
-                    self.open_channel_page(cx, ChannelPage::Views);
-                    self.settings_channel = Some(CHANNELS[index]);
-                    self.settings_system = false;
-                    edit(cx).set_trigger_menu(false);
+                    self.tap_input(cx, Page::Channel(CHANNELS[index]));
                 },
             }
         }
-        let ch = if self.has_channel_tabs { self.settings_channel.unwrap_or(Channel::Ch1) } else { inst(cx).selected_channel() };
+        let ch = self.edited_channel(inst(cx));
         self.handle_statistics(cx, actions, ch);
         self.handle_trigger_family(cx, actions);
         self.handle_bus(cx, actions);
@@ -93,16 +96,11 @@ impl MatchEvent for App {
         self.handle_fra(cx, actions);
         self.handle_fixture(cx, actions);
         for (i, (toggle, _)) in CHANNEL_KEYS.into_iter().enumerate() {
-            let Some(request) = InputSwitchRequest::read(cx, &self.panel, toggle, actions) else { continue };
-            let command = if self.has_channel_tabs {
-                let confirmed = inst(cx).snapshot.as_ref().and_then(|s| s.channel_enabled).map(|enabled| enabled[i]);
-                // The native widget has already moved. Display the confirmed
-                // hardware state until the next readback acknowledges the command.
-                show_input_switch(cx, &self.panel, toggle, confirmed);
-                confirmed.and_then(|on| request.resolve(on)).map(|on| Control::ChannelEnabled(CHANNELS[i], on))
-            } else { Some(Control::ToggleChannel(CHANNELS[i])) };
-            if let Some(command) = command { self.report(inst(cx).set(command)); }
+            if InputSwitchRequest::read(cx, &self.panel, toggle, actions).is_none() { continue; }
+            if self.has_channel_tabs { self.tap_input(cx, Page::Channel(CHANNELS[i])); }
+            else { self.report(inst(cx).set(Control::ToggleChannel(CHANNELS[i]))); }
         }
+        if InputSwitchRequest::read(cx, &self.panel, id!(enable_usb), actions).is_some() { self.tap_input(cx, Page::Usb); }
         for id in clicks { self.settings_click(cx, id, ch); }
     }
 }
@@ -120,12 +118,12 @@ impl App {
         let s = inst(cx);
         let mut result = Ok(());
         match id {
-            id!(tab_logic) => s.open_logic_settings(),
-            id!(auto_setup) => result = s.set(Control::Autoset),
+            id!(tab_logic) if !self.has_channel_tabs => s.open_logic_settings(),
+            id!(auto_setup) | id!(acq_autoset) => result = s.set(Control::Autoset),
             id!(zero_delay) => result = s.set(Control::DelaySeconds(0.0)),
             id!(zero_offset) => result = s.set(Control::ChannelOffset(self.settings_channel.unwrap_or(Channel::Ch1), 0.0)),
             id!(trigger_mid) => result = s.adjust(Adjustment::Trigger, 0),
-            id!(quick_capture) => { s.set_focus(true); s.request_screenshot(); }
+            id!(quick_capture) | id!(acq_capture) => { s.set_focus(true); s.request_screenshot(); }
             id!(restore_setup) => s.request_default_setup(),
             id!(clear_display) => result = s.clear_display(),
             id!(wave_zoom) => _ = s.toggle_wave_zoom(),
@@ -146,20 +144,16 @@ impl App {
         let s = inst(cx);
         let command = match id {
             id!(system_tab) => {
-                if self.settings_system && !self.settings_logic && !s.trigger_menu {
-                    self.appearance_page = display_appearance::Page::System;
-                    self.panel.view(cx, ids!(system_panel)).set_scroll_pos(cx, dvec2(0., 0.));
-                }
-                self.settings_logic = false;
-                self.settings_system = true;
-                edit(cx).set_trigger_menu(false);
+                self.select_settings_page(cx, Page::System);
                 return;
             }
             id!(trigger_tab) => {
-                self.open_trigger_page(cx, TriggerPage::Main);
-                self.settings_logic = false;
-                let s = inst(cx);
-                s.set_trigger_menu(self.has_channel_tabs || !s.trigger_menu);
+                if self.has_channel_tabs { self.select_settings_page(cx, Page::Trigger); }
+                else {
+                    self.open_trigger_page(cx, TriggerPage::Main);
+                    let s = inst(cx);
+                    s.set_trigger_menu(!s.trigger_menu);
+                }
                 return;
             }
             id!(meter_tab) | id!(scope_tab) => {
@@ -168,6 +162,11 @@ impl App {
                 s.dirty = true;
                 return;
             }
+            id!(views_prev) | id!(views_next) => { s.set_preset(ch, s.swipe_neighbor(ch, id == id!(views_next))); return; }
+            id!(view_earlier) | id!(view_later) => {
+                let view = s.preset(ch);
+                return self.edit_swipe_set(cx, ch, |set| set.shift(view, id == id!(view_later)));
+            }
             id!(mode_meter) => { s.set_channel_meter(ch, true); return; }
             id!(unmerge_channel) => { s.unmerge_channel(ch); return; }
             id!(fft_compare_mode) => { s.set_fft_comparison(ch, s.fft_comparison[ch.index()].next()); return; }
@@ -175,10 +174,10 @@ impl App {
             id!(fft_marker_toggle) => { s.set_fft_markers(ch, !s.fft_markers[ch.index()]); return; }
             id!(depth_less) => { s.set_waterfall_depth(s.waterfall_depth - 0.1); return; }
             id!(depth_more) => { s.set_waterfall_depth(s.waterfall_depth + 0.1); return; }
-            id!(trig_arm) | id!(acq_single) => Control::Single,
+            id!(trig_arm) | id!(acq_single) | id!(quick_single) => Control::Single,
             id!(trig_force) => Control::ForceTrigger,
-            id!(acq_run) => Control::Running(true),
-            id!(acq_stop) => Control::Running(false),
+            id!(acq_run) | id!(quick_run) => Control::Running(true),
+            id!(acq_stop) | id!(quick_stop) => Control::Running(false),
             _ => if let Some(ratio) = choice_of(&PROBE_KEYS, id) { Control::ProbeRatio(ch, ratio) }
                 else if let Some(band) = choice_of(&BANDWIDTH_KEYS, id) { Control::Bandwidth(ch, band) }
                 else if let Some(coupling) = choice_of(&COUPLING_KEYS, id) { Control::ChannelCoupling(ch, coupling) }
@@ -190,9 +189,15 @@ impl App {
                 } else {
                     if let Some(layout) = choice_of(&LAYOUT_KEYS, id) { s.set_channel_layout(layout); }
                     if let Some(i) = MERGE_KEYS.iter().position(|key| *key == id) { s.merge_channels(ch, CHANNELS[i]); }
+                    if let Some(i) = app_display::SET_KEYS.iter().position(|key| *key == id) {
+                        if let Some(&view) = s.swipe_sets[ch.index()].views().get(i) { s.set_preset(ch, view); }
+                    }
+                    if let Some(&(.., view)) = GALLERY.iter().find(|(_, badge, _)| *badge == id) {
+                        return self.edit_swipe_set(cx, ch, |set| set.toggle(view));
+                    }
                     if let Some(mode) = choice_of(&RENDER_CHOICES, id) {
                         s.set_channel_render_mode(ch, mode);
-                        if mode == RenderMode::Multimeter { s.set_focus(true); }
+                        if mode == RenderMode::Multimeter && !self.has_channel_tabs { s.set_focus(true); }
                     }
                     for (axis, keys) in PHASE_SOURCE_KEYS.iter().enumerate() {
                         let Some(i) = keys.iter().position(|key| *key == id) else { continue };
@@ -206,11 +211,64 @@ impl App {
         };
         self.report(s.set(command));
     }
+
+    fn edit_swipe_set(&mut self, cx: &mut Cx, ch: Channel, change: impl FnOnce(&mut SwipeSet) -> bool) {
+        let s = edit(cx);
+        if !change(&mut s.swipe_sets[ch.index()]) { return; }
+        let saved = display_appearance::save_swipe_sets(&s.swipe_sets);
+        self.report(saved.map_err(|err| format!("Saving swipe sets: {err}")));
+    }
+
+    /// A tap on an input's tab or on the switch in it.
+    fn tap_input(&mut self, cx: &mut Cx, page: Page) {
+        let toggle = self.tap_input_tab(cx, page);
+        let s = inst(cx);
+        let (id, confirmed) = match page {
+            Page::Channel(ch) => (CHANNEL_KEYS[ch.index()].0, s.snapshot.as_ref().and_then(|s| s.channel_enabled).map(|on| on[ch.index()])),
+            Page::Logic => (id!(enable_logic), s.logic_enabled()),
+            _ => (id!(enable_usb), Some(s.usb_gadget.open)),
+        };
+        if let Some(on) = confirmed.filter(|_| toggle) {
+            let result = match page {
+                Page::Channel(ch) => s.set(Control::ChannelEnabled(ch, !on)),
+                Page::Logic => s.set(Control::LogicEnabled(!on)),
+                _ => { s.usb_channel(!on); s.dirty = true; Ok(()) }
+            };
+            self.report(result);
+        }
+        // The native switch has already moved. Show the confirmed state until
+        // the next readback acknowledges the command.
+        let shown = if page == Page::Usb { Some(inst(cx).usb_gadget.open) } else { confirmed };
+        show_input_switch(cx, &self.panel, id, shown);
+    }
 }
 
 #[cfg(test)]
 mod render_mode_tests {
     use super::*;
+
+    #[test]
+    fn a_tap_on_a_closed_tab_only_opens_it_and_the_next_tap_switches_the_input() {
+        let (mut cx, mut app) = panels::panel_app();
+        inst(&mut cx).set_focus(false);
+        app.tick(&mut cx, true);
+        let usb = |cx: &mut Cx| inst(cx).usb_gadget.open;
+        app.tap_input(&mut cx, Page::Usb);
+        assert!(app.settings_page(inst(&mut cx)) == Page::Usb && !usb(&mut cx));
+        app.tap_input(&mut cx, Page::Usb);
+        assert!(usb(&mut cx));
+        app.tap_input(&mut cx, Page::Channel(Channel::Ch2));
+        assert!(app.settings_page(inst(&mut cx)) == Page::Channel(Channel::Ch2) && usb(&mut cx));
+        // Leaving a page below the tab keeps the input as it is.
+        app.open_channel_page(&mut cx, ChannelPage::Measurements);
+        assert!(!app.tap_input_tab(&mut cx, Page::Channel(Channel::Ch2)));
+        assert!(app.channel_page == ChannelPage::Main);
+        assert!(app.tap_input_tab(&mut cx, Page::Channel(Channel::Ch2)));
+        app.tap_input(&mut cx, Page::Usb);
+        assert!(usb(&mut cx));
+        app.tap_input(&mut cx, Page::Usb);
+        assert!(!usb(&mut cx));
+    }
 
     #[test]
     fn touch_lock_cancels_pending_tap_and_scale_push_opens_active_input() {

@@ -3,12 +3,17 @@ use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
-mod.dso.panels.history_settings = Section{visible: false spacing: 8
-    ControlGroup{history_settings_back := Key{text: "‹  System"} SectionTitle{text: "History & cursors"}}
-    ControlGroup{history_label := Ink{width: Fill text: "Live"} history_prev := StepKey{text: "‹"}
-        history_toggle := Key{text: "History / live"} history_next := StepKey{text: "›"}}
-    clear_display := Key{text: "Clear history"}
-    Rule{}
-    ControlGroup{cursor_label := Ink{width: Fill text: "Cursors"} cursor_mode := Key{text: "Cycle cursors"}}
-    Choices{cursor_a_less := Choice{text: "A −"} cursor_a_more := Choice{text: "A +"} cursor_b_less := Choice{text: "B −"} cursor_b_more := Choice{text: "B +"}}
+mod.dso.panels.history_settings = Cards{visible: false
+    Card{
+        CardTitle{SectionTitle{width: Fill text: "History"} history_label := Value{padding: 0 text: "Live"}}
+        Line{history_prev := Opt{text: "Older"} history_next := Opt{text: "Newer"}}
+        Line{history_toggle := Opt{text: "History / live"}}
+        Line{clear_display := Opt{text: "Clear history"}}
+    }
+    Card{
+        CardTitle{SectionTitle{width: Fill text: "Cursors"} cursor_label := Note{text: ""}}
+        Line{cursor_mode := Opt{text: "Cycle cursors"}}
+        Line{LineName{text: "Cursor A"} cursor_a_less := Opt{text: "−" a11y_name: "Move cursor A back"} cursor_a_more := Opt{text: "+" a11y_name: "Move cursor A forward"}}
+        Line{LineName{text: "Cursor B"} cursor_b_less := Opt{text: "−" a11y_name: "Move cursor B back"} cursor_b_more := Opt{text: "+" a11y_name: "Move cursor B forward"}}
+    }
 }

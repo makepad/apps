@@ -3,28 +3,56 @@ use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
-let TimeStep = StepKey{draw_text.text_style.font_size: 18}
-
-mod.dso.panels.settings_quickbar = Row{spacing: 16
-    time_controls := Row{width: Fit spacing: 16
-        time_stepper := ControlGroup{width: Fit spacing: 4
-            t_less := TimeStep{text: "−" a11y_name: "Decrease time per division"}
-            Section{width: 90 spacing: 1 Caption{width: Fill padding: 0 align: Align{x: 0.5} text: "Time / div"} time_div := Value{width: Fill padding: 0 draw_text.text_style.font_size: 13 align: Align{x: 0.5} text: "—"}}
-            t_more := TimeStep{text: "+" a11y_name: "Increase time per division"}
+let Reading = View{width: 84 height: Fill flow: Down spacing: 1 align: Align{x: 0.5 y: 0.5}}
+let ReadingName = Caption{padding: 0 draw_text.text_style: theme.font_regular{font_size: 10}}
+let ReadingValue = Value{padding: 0 draw_text.text_style.font_size: 13 text: "—"}
+let Bar = Row{width: Fit height: 52 spacing: 5}
+// One key with the panes it makes drawn before its name.
+let LayoutKey = Choice{height: 52 align: Align{x: 0.0 y: 0.5} padding: Inset{left: 34}
+    draw_bg +: {rows: instance(1.0) columns: instance(1.0) pixel: fn(){
+        let size = self.rect_size
+        let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
+        let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
+        let y = size.y * 0.5 - 8.0
+        sdf.box(10.0, y, 18.0, 16.0, 2.0)
+        sdf.stroke(#xdfe9ec, 1.4)
+        if self.rows > 1.5 {
+            sdf.move_to(10.0, y + 8.0) sdf.line_to(28.0, y + 8.0)
+            sdf.stroke(#xdfe9ec, 1.4)
         }
-        delay_stepper := ControlGroup{width: Fit spacing: 4
-            delay_less := TimeStep{text: "−" a11y_name: "Decrease horizontal delay"}
-            Section{width: 90 spacing: 1 Caption{width: Fill padding: 0 align: Align{x: 0.5} text: "Delay"} delay_value := Value{width: Fill padding: 0 draw_text.text_style.font_size: 13 align: Align{x: 0.5} text: "—"}}
-            delay_more := TimeStep{text: "+" a11y_name: "Increase horizontal delay"}
-            zero_delay := Key{width: 50 padding: 0 text: "Zero" a11y_name: "Zero horizontal delay"}
+        if self.columns > 1.5 {
+            sdf.move_to(19.0, y) sdf.line_to(19.0, y + 16.0)
+            sdf.stroke(#xdfe9ec, 1.4)
+        }
+        return sdf.result + face * (1.0 - sdf.result.a)
+    }}
+}
+let RunKey = Choice{height: 52}
+
+mod.dso.panels.settings_quickbar = View{width: Fill height: Fit flow: Right spacing: 12 align: Align{y: 0.5}
+    time_controls := View{width: Fit height: Fit flow: Right spacing: 12
+        time_stepper := Bar{
+            t_less := StepKey{width: 46 height: 52 text: "−" a11y_name: "Decrease time per division"}
+            Reading{ReadingName{text: "Time / div"} time_div := ReadingValue{}}
+            t_more := StepKey{width: 46 height: 52 text: "+" a11y_name: "Increase time per division"}
+        }
+        delay_stepper := Bar{
+            delay_less := StepKey{width: 46 height: 52 text: "−" a11y_name: "Decrease horizontal delay"}
+            Reading{ReadingName{text: "Delay"} delay_value := ReadingValue{}}
+            delay_more := StepKey{width: 46 height: 52 text: "+" a11y_name: "Increase horizontal delay"}
+            zero_delay := Key{width: 54 height: 52 padding: 0 text: "Zero" a11y_name: "Zero horizontal delay"}
         }
     }
-    display_shortcuts := Row{width: Fit spacing: 6
-        ControlGroup{width: Fit spacing: 3 Caption{padding: 0 text: "Layout"}
-            view_rows := Choice{width: 46 text: "Rows" a11y_name: "Arrange panes in rows"}
-            view_columns := Choice{width: 66 text: "Columns" a11y_name: "Arrange panes in columns"}
-            view_grid := Choice{width: 46 text: "Grid" a11y_name: "Arrange panes in a grid"}
+    display_shortcuts := View{width: Fill height: Fit flow: Right spacing: 12
+        View{width: Fill{weight: 116} height: 52 flow: Right spacing: 5
+            view_rows := LayoutKey{width: Fill{weight: 90} text: "Rows" a11y_name: "Arrange panes in rows" draw_bg.rows: 2.0}
+            view_columns := LayoutKey{width: Fill{weight: 116} text: "Columns" a11y_name: "Arrange panes in columns" draw_bg.columns: 2.0}
+            view_grid := LayoutKey{width: Fill{weight: 90} text: "Grid" a11y_name: "Arrange panes in a grid" draw_bg.rows: 2.0 draw_bg.columns: 2.0}
         }
-        themes_open := Tab{width: 160 padding: 0 text: "Theme" a11y_name: "Choose display theme"}
+        View{width: Fill{weight: 84} height: 52 flow: Right spacing: 5
+            quick_run := RunKey{text: "Run" draw_text.color: #x8ff0ad}
+            quick_stop := RunKey{text: "Stop" draw_text.color: #xff9a94}
+            quick_single := RunKey{text: "Single" draw_text.color: #xffce7a}
+        }
     }
 }

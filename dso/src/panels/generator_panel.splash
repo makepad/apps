@@ -54,6 +54,9 @@ let GeneratorWaveKey = Choice{
 mod.dso.panels.generator_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down
     Card{height: Fill{min: 400}
     Row{height: 52 spacing: 14 Note{width: Fill text: "GI/GO   ·   Vpp into high impedance   ·   External load unmeasured"} generator_output := Choice{width: 220 height: 52 text: "Output   —"}}
+    // A script at work on the generator, and its result.
+    Row{spacing: 14 bench_state := Note{visible: false width: Fill draw_text.wrap: Words text: ""}
+        bench_cancel := Choice{visible: false width: 220 height: 52 text: "Cancel Bench"}}
     generator_waves := View{width: Fill height: Fit flow: Right spacing: 6
         View{width: Fill{weight: 4} height: 58 flow: Right spacing: 6
             gen_wave_sine := GeneratorWaveKey{a11y_name: "Sine"}

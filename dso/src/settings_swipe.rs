@@ -252,6 +252,8 @@ impl App {
         if phase == TouchState::Start {
             if self.settings_swipe.is_some() || !open { return false; }
             let Some(body_id) = (if confirming { Some(&ids!(reset_confirm)[..]) } else { self.scroll_body(state) }) else { return false; };
+            // A finger that slides over the keyboard is still typing.
+            if self.wifi_typing(state) { return false; }
             if body_id == ids!(system_panel) && self.appearance_page.on_slider(cx, &self.panel, at) { return false; }
             if page == Page::Views && self.panel.widget(cx, ids!(settings_stage)).area().rect(cx).contains(at) { return false; }
             if body_id == ids!(drawer_settings) && self.channel_page == ChannelPage::Tools {

@@ -18,7 +18,9 @@ const PAGES: [Page; 8] = [Page::System, Page::Waveform, Page::Waveform, Page::Sc
     Page::Acquisition, Page::History, Page::System];
 const ORIGINAL_APPEARANCE_PAGES: u8 = 5;
 fn page_code(page: Page) -> u8 {
-    match page { Page::System => 0, Page::Screen => 3, Page::Waveform => 4, Page::Acquisition => 5, Page::History => 6 }
+    match page { Page::System => 0, Page::Screen => 3, Page::Waveform => 4, Page::Acquisition => 5, Page::History => 6,
+        // Each screen has its own Wi-Fi. The others show the page it lies under.
+        Page::Wifi => 0 }
 }
 // These parent codes are part of the V1 frame, independent of the local directory.
 fn legacy_settings_parent(code: u8) -> Option<u8> {
@@ -141,7 +143,7 @@ impl Menu {
         app.bus_keypad_open = self.bus_keypad;
         app.trigger_page = if self.picker == 2 { TriggerPage::Conditions } else { TriggerPage::Main };
         app.pattern_input = self.pattern_input as usize;
-        app.appearance_page = PAGES[self.appearance as usize];
+        if page_code(app.appearance_page) != self.appearance { app.appearance_page = PAGES[self.appearance as usize]; }
     }
     fn label(self, trigger: bool) -> &'static str {
         if trigger { "trigger" } else if self.logic { "logic" } else if self.audio().is_some() { "audio" } else if self.system == NETWORK_PAGE { "network" } else if self.system == REPLAY_PAGE { "replay" } else if self.component().is_some() || self.voltage_channel().is_some() { "component" } else if self.system != 0 { "system" }

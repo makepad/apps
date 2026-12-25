@@ -433,6 +433,7 @@ pub(super) enum Page {
     Waveform,
     Acquisition,
     History,
+    Wifi,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -474,6 +475,7 @@ impl Page {
             Self::Waveform => "Waveform & phosphor",
             Self::Acquisition => "Acquisition",
             Self::History => "History & cursors",
+            Self::Wifi => "Wi-Fi",
         })
     }
 
@@ -498,6 +500,11 @@ impl App {
         let (show_fps, display, numbers, theme, sync) = (s.show_fps, s.display_state, s.overlays_visible, s.theme, s.screen_sync_enabled);
         let (link, running) = (s.network.link_active(), s.trigger().map(|t| t.status != TriggerStatus::Stopped));
         let generating = s.snapshot.as_ref().and_then(|v| v.setup.generator).map(|g| g.on);
+        match self.appearance_page {
+            Page::System => self.show_wifi_tile(cx),
+            Page::Wifi => self.show_wifi(cx),
+            _ => {}
+        }
         let ui = &mut self.panel.ui(cx);
         ui.show(id!(system_setup), self.appearance_page == Page::System);
         for (page, controls, _) in PAGES { ui.show(controls, self.appearance_page == page); }
@@ -547,7 +554,7 @@ impl App {
                 for (id, _) in HDMI_MODE_BUTTONS { ui.enable(id, display.is_some()); }
                 for (id, _) in PANEL_BUTTONS { ui.enable(id, display.is_some()); }
             }
-            Page::Acquisition | Page::History => {}
+            Page::Acquisition | Page::History | Page::Wifi => {}
         }
         for setting in self.appearance_page.sliders() {
             let value = f64::from(*setting.field(&mut a));
@@ -563,6 +570,7 @@ impl App {
             if matches!(*id, id!(channel_trace_width) | id!(plot_trace_width)) { inst(cx).set_trace_weight(*width); }
         }
         if self.settings_page(inst(cx)) != crate::Page::System { return; }
+        self.wifi_row_clicks(cx, actions);
         for id in self.panel.clicks(cx, actions) {
             if let Some((page, ..)) = PAGES.into_iter().find(|(_, _, open)| *open == id) {
                 return self.open_system_page(cx, page);
@@ -596,6 +604,7 @@ impl App {
                 } else { return };
                 return self.report(result);
             }
+            (Page::Wifi, _) => return self.wifi_click(cx, id),
             (Page::System, _) => {
                 let result = if let Some(theme) = Theme::ALL.into_iter().find(|theme| theme.entry().button == id) {
                     s.set_theme(theme).map_err(|err| format!("Saving theme: {err}"))
@@ -620,11 +629,12 @@ impl App {
 }
 
 /// Each page under System: its controls and the button that opens it.
-const PAGES: [(Page, LiveId, LiveId); 4] = [
+const PAGES: [(Page, LiveId, LiveId); 5] = [
     (Page::Acquisition, id!(acquisition_settings), id!(acquisition_settings_open)),
     (Page::History, id!(history_settings), id!(history_settings_open)),
     (Page::Waveform, id!(wave_controls), id!(wave_open)),
     (Page::Screen, id!(screen_controls), id!(screen_open)),
+    (Page::Wifi, id!(wifi_panel), id!(wifi_open)),
 ];
 
 const GRIDS: [(LiveId, Grid); 3] = [(id!(graticule_full), Grid::Full), (id!(graticule_half), Grid::Half), (id!(graticule_none), Grid::None)];

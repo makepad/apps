@@ -311,9 +311,10 @@ impl App {
             }
             for (id, min_width) in [(ids!(settings_columns), 690.), (ids!(view_tools), 820.), (ids!(logic_pods), 540.), (ids!(trigger_main), 700.),
                 (ids!(system_setup), 710.), (ids!(acquisition_settings), 600.), (ids!(screen_controls), 640.), (ids!(wave_controls), 640.),
-                (ids!(usb_cards), 540.), (ids!(remote_cards), 820.)] {
+                (ids!(usb_cards), 540.), (ids!(remote_cards), 820.), (ids!(wifi_panel), 690.)] {
                 stack_cards(&self.panel.view(cx, id), w < min_width);
             }
+            self.lay_out_wifi(cx, w < 690.);
             stack_tiles(&self.panel.view(cx, ids!(gallery)), w < 560.);
             for (id, min_width) in FOLDING_ROWS { fold_row(cx, &self.panel.view(cx, &[id]), w < min_width); }
             fold_themes(&self.panel.view(cx, ids!(theme_controls)), w < 500.);
@@ -494,6 +495,7 @@ impl App {
         if inst(cx).follow_display() { self.ui.redraw(cx); }
         self.sync_screen(cx);
         self.tick_network(cx);
+        self.tick_wifi(cx);
         if force || inst(cx).dirty { self.load_visible_panels(cx); }
         self.sync_theme(cx);
         if self.has_settings_modal && !inst(cx).focus { self.sync_settings_overflow(cx); }

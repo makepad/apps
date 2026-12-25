@@ -84,6 +84,8 @@ mod replay_drive;
 mod replay_panel;
 mod network_admin;
 mod network_panel;
+mod wifi_host;
+mod wifi_panel;
 mod qr_widget;
 mod replay_plot;
 mod replay_record;
@@ -359,6 +361,7 @@ struct Instrument {
     generator_open: bool,
     replay: replay_panel::Panel,
     network:network_panel::Panel,
+    wifi: wifi_panel::Panel,
     audio: audio_panel::Panel,
     usb_gadget: usb_gadget_panel::Panel,
     fixture: component_panel::Panel,
@@ -373,7 +376,7 @@ struct Instrument {
 impl Default for Instrument {
     fn default() -> Self {
         Self {
-            usb_gadget:Default::default(),audio:Default::default(),network:Default::default(),replay:Default::default(),fixture:Default::default(), bus: Default::default(), bus_log_watch: false, fra: Default::default(),
+            usb_gadget:Default::default(),audio:Default::default(),network:Default::default(),wifi:Default::default(),replay:Default::default(),fixture:Default::default(), bus: Default::default(), bus_log_watch: false, fra: Default::default(),
             statistics: Default::default(), capture: None, viewer: false, snapshot: None, record_history: Default::default(), startup_error: String::new(),
             raw: Default::default(), cursors: Default::default(), wave_zoom: false, trace_weight: 2.5, appearance:Default::default(), theme:Default::default(), graded_acquisitions: [0; 4], graded_epoch: 0, needs_display_clear: false,
             save_picture: false, confirm_default: false, logic_tab_requested: false,
@@ -898,6 +901,7 @@ impl AppMain for App {
                 }
             } else if !safe_mode {
             if self.network_touch(cx,event) { return; }
+            if self.wifi_key_event(cx, event) { return; }
             if self.settings_pointer_event(cx, event) { return; }
             match event {
                 Event::WindowLostFocus(_) => {

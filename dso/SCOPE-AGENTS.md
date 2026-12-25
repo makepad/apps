@@ -55,6 +55,8 @@ python3 $dso eval < my-meter.splash
 
 A starting point for a custom panel is `apps/apps/dso/src/bin/dsoctl/voltage.splash`. The shipping panel is `apps/apps/dso/src/instrument.splash`. After each `eval`, take a screenshot and look at it. The pairing card and QR code are part of the shipping panel, so restore it before pairing another computer.
 
+A custom panel fills the window in either UI mode. The shipping panel shows the touch pages or, in a wide window, the desktop bench: `mod.dso.ui_mode("touch")` or `("desktop")` chooses, and `mod.dso.status().ui_layout` says which is up.
+
 **Roll back** to the shipping panel. With SSH access this is `ssh root@SCOPE dso-boot eval --restore-ui`. Over HTTPS:
 
 ```sh

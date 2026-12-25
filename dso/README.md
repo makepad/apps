@@ -71,6 +71,23 @@ The real 3D modes draw the front sweep at full screen resolution. The Rigol reta
 
 The channel LEDs follow the instrument enable mask, and the Run/Stop indicator follows acquisition state. The UART dispatcher exposes further named buttons to custom Splash layouts. Assign a callback to `mod.dso.panel` to customize a key. Call `mod.dso.default_panel(code, delta)` to use the supplied behavior. A knob delivers +1 clockwise, −1 counterclockwise, and 0 on a push. Keys deliver 1 on press and a separate `"release"` event.
 
+## Desktop bench
+
+In a window at least 1050 points wide the scope shows a bench: a toolbar, the channels and protocols on the left, the controls of one subject on the right, and a dock below with the protocol log, statistics, display emulator and bench scripts. Nothing covers the signals. The built-in 7-inch screen and narrower windows keep the touch pages. **UI mode** in **System → Appearance & theme**, **UI Layout Mode** in the bench's System tab, or `mod.dso.ui_mode("desktop")` chooses either layout for any screen, and the choice is kept. Changing it leaves the acquisition, connection, channels, trigger, protocols and theme as they are.
+
+The Scope, Mixed-Signal, Spectrum and Quad workspaces each keep their own views. Scroll zooms the time axis, Shift and scroll changes the volts/div, and a drag moves the picture along either axis. The trigger tag and the cursors drag too.
+
+| Key | Action |
+| --- | --- |
+| Space | Run or stop |
+| S | Single |
+| C | Cursors |
+| L, I, B | Show or hide the channel list, the controls and the dock |
+| 1–4 | Select a channel |
+| Esc | Leave the maximized view |
+
+Screen sync pauses while the bench is up, because the other screen shows the touch layout. The acquisition mode is shown but cannot be changed: the instrument gives no readback for it.
+
 ## Splash control
 
 To edit any input independently use `mod.dso.channel_volts_div(3, 0.5)`, `mod.dso.channel_offset(3, 0.0)` and `mod.dso.channel_coupling(3, "DC")`. These also work on disabled inputs. Read back the settings from `mod.dso.status().channels.ch3`.

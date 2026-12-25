@@ -87,6 +87,7 @@ mod fra_panel;
 mod fra_api;
 mod trigger_qualifier;
 mod gated_measurement;
+pub mod la_measure;
 pub mod math_channel;
 pub mod prefilter;
 mod measurement_panel;

@@ -12,7 +12,7 @@ let ThemeKey = Choice{
             let size = self.rect_size
             let p = self.pos * size
             let face = glass_lens(self.pos, size, 13.0, self.active, self.hover, self.down, 0.0, self.theme_glass, self.theme_accent)
-            let sdf = Sdf2d.viewport(p)
+            let sdf = Sdf2d.viewport_px(p, self.draw_pass.dpi_factor)
             let y = size.y * 0.5
             sdf.box(12.0, y - 7.0, 34.0, 14.0, 7.0)
             sdf.fill_keep(self.swatch_base)

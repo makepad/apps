@@ -29,7 +29,7 @@ script_mod! {
         draw_bg +: {
             active: instance(0.0)
             pixel: fn() {
-                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, self.draw_pass.dpi_factor)
                 sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 5.0)
                 sdf.fill(mix(#x273431, #x255a46, self.active))
                 sdf.stroke(mix(#x45605a, #x72c79e, self.active), 1.0)

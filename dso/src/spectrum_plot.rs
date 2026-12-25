@@ -757,7 +757,6 @@ impl DsoPlot {
         let title = if horizontal { "Spectrogram" } else if flyout { "FFT Flyout" } else { "Spectrum" };
         let top = if flyout { rect } else { rectangle(rect.pos.x, rect.pos.y, rect.size.x, (rect.size.y * 0.63 / pixel).round() * pixel) };
         let mut film = if horizontal || flyout { rect } else { rectangle(rect.pos.x, rect.pos.y + top.size.y, rect.size.x, rect.size.y - top.size.y) };
-        let navy = self.surface_color;
         let inset = if at_origin && cfg!(target_os = "macos") { 90.0 } else { 10.0 };
         let header = dvec2(rect.pos.x + inset, rect.pos.y + 9.0);
         let i = usize::from(channel.number() - 1);
@@ -770,8 +769,7 @@ impl DsoPlot {
         let Some((frame, spectrum)) = result else {
             self.spectrum_history[i] = None;
             self.scroll_history[i] = None;
-            self.draw_rect.color = navy;
-            self.draw_rect.draw_abs(cx, rect);
+            self.paint_surface(cx, rect);
             let reason = if status.is_empty() { "Waiting for FFT" } else { status };
             if overlays_visible { self.draw_readout.draw_abs(cx, header, &format!("{label}   {title}   {reason}")); }
             else { self.empty_notice(cx, rect, at_origin, reason); }
@@ -855,8 +853,10 @@ impl DsoPlot {
             cache.comparison.update(cx,width,reference,comparison.as_deref(),side.map(|_| spectrum));
         }
         if let Some(texture) = &cache.trace {
-            self.draw_rect.color = navy;
-            self.draw_rect.draw_abs(cx, top);
+            if !self.on_surface {
+                self.draw_rect.color = self.surface_color;
+                self.draw_rect.draw_abs(cx, top);
+            }
             self.draw_rect.begin_many_instances(cx);
             self.draw_rect.color = self.grid_color;
             for &f in &ticks {
@@ -902,8 +902,10 @@ impl DsoPlot {
         self.draw_spectrogram.draw_vars.set_texture(0, cache.history.as_ref().unwrap());
         if !flyout { self.draw_spectrogram.draw_abs(cx, film); }
         if let Some(side) = side {
-            self.draw_rect.color = navy;
-            self.draw_rect.draw_abs(cx,side);
+            if !self.on_surface {
+                self.draw_rect.color = self.surface_color;
+                self.draw_rect.draw_abs(cx, side);
+            }
             self.draw_rect.color = vec4f(0.22,0.26,0.35,1.0);
             for i in 0..5 {
                 let x = side.pos.x + side.size.x * i as f64 / 5.0;
@@ -921,8 +923,6 @@ impl DsoPlot {
         }
         if !overlays_visible { return; }
 
-        let old_bg = self.surface_color;
-        self.surface_color = navy;
         let old_header = self.draw_readout.color;
         let ink = self.channel_colors(channel).0;
         let peak = match (spectrum.peak_hz, spectrum.peak_dbv) {
@@ -1042,7 +1042,6 @@ impl DsoPlot {
         }
         let enabled = cx.get_global_ref::<crate::Instrument>().is_some_and(|s| s.fft_markers[channel.index()]);
         if enabled && !preview { self.spectral_markers(cx, rect, if horizontal {film} else {top}, pixel, spectrum, floor, horizontal); }
-        self.surface_color = old_bg;
     }
 }
 

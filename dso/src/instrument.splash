@@ -83,7 +83,7 @@ mod.dso.layout(SolidView{
     scope_scene := View{width: Fill height: Fill flow: Down new_batch: true
         signal_panes := View{width: Fill height: Fill{weight: 2} flow: Down
             scope_panel := View{width: Fill height: Fill{weight: 2} new_batch: true cursor: MouseCursor.Default grab_key_focus: false
-                plot := DsoPlot{}
+                plot := DsoPlot{on_surface: true}
             }
             logic_mount := Mount{}
         }

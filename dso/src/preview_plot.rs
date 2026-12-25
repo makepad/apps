@@ -36,7 +36,7 @@ impl DsoPlot {
     }
 
     pub(super) fn draw_preview(&mut self, cx: &mut Cx2d, rect: Rect) {
-        if let Some(state)=cx.get_global_ref::<crate::Instrument>() { self.apply_plot_theme(cx, state.theme); }
+        if let Some(theme)=cx.get_global_ref::<crate::Instrument>().map(|state| state.theme) { self.apply_plot_theme(cx, theme); }
 
         let Some(preset) = preview_preset(self.preview_kind) else { return; };
         if rect.size.x < 4.0 || rect.size.y < 4.0 { return; }

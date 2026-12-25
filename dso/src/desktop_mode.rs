@@ -12,7 +12,7 @@ const REFRESH: Duration = Duration::from_millis(150);
 const BAR: f64 = 42.;
 const FOOT: f64 = 26.;
 /// The width of the Settings sheet. The signals make room for it.
-const SHEET: f64 = 440.;
+const SHEET: f64 = 480.;
 /// The line above each pane with its name and view.
 pub(crate) const HEAD: f64 = 24.;
 pub(crate) const GAP: f64 = 8.;
@@ -79,7 +79,28 @@ impl CardKind {
 /// A card's place, as its share of the room it can move in: 0 and 1 are the sides, so a card at a
 /// side stays there when the canvas changes.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Card { pub open: bool, pub at: Vec2d, pub size: Vec2d }
+pub(crate) struct Card {
+    pub open: bool,
+    pub at: Vec2d,
+    pub size: Vec2d,
+    /// It was dragged past the signals, over the USB pane.
+    pub over_usb: bool,
+}
+
+/// Where the cards can lie: beside the USB pane, and also over it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct CardRoom { pub signals: Rect, pub all: Rect }
+
+impl CardRoom {
+    pub(crate) fn of(&self, card: Card) -> Rect { if card.over_usb { self.all } else { self.signals } }
+
+    /// Puts a dragged card's corner at `pos`. Past the signals it has the whole canvas.
+    pub(crate) fn drag(&self, card: &mut Card, pos: Vec2d) {
+        let past = pos + card.size - self.signals.pos - self.signals.size;
+        card.over_usb = self.all != self.signals && (past.x > SNAP || past.y > SNAP);
+        card.move_to(self.of(*card), pos);
+    }
+}
 
 impl Card {
     pub(crate) fn rect(self, room: Rect) -> Rect {
@@ -235,7 +256,7 @@ impl Default for Desk {
                 Space::Split | Space::Mixed => kind == CardKind::Measure,
                 Space::Spectrum | Space::Quad => false,
             };
-            Card { open, at, size }
+            Card { open, at, size, over_usb: false }
         }));
         use RenderMode::*;
         Self { on: false, space: Space::Focus, foot: true, cards, cuts: [[0.5, 0.5], [0.56, 0.5], [0.6, 0.5], [0.46, 0.43], [0.55, 0.52]],
@@ -575,7 +596,7 @@ impl App {
         let room = self.workspace(cx);
         let foot = if inst(cx).desk.foot { FOOT } else { 0. };
         let size = dvec2(SHEET.min(room.size.x), (room.size.y - BAR - foot).max(0.));
-        let left = room.size.x - (SHEET * self.settings_motion.amount).round();
+        let left = room.size.x - (size.x * self.settings_motion.amount).round();
         move_view(cx, &self.panel.view(cx, ids!(settings_modal)), dvec2(left, BAR), size);
         // The scope itself is beside the sheet, so its page needs no stage for it.
         self.panel.widget(cx, ids!(settings_stage)).set_visible(cx, false);
@@ -628,9 +649,21 @@ impl App {
     }
 
     /// The room that the cards move in: the canvas without the heads of the uppermost panes.
-    pub(crate) fn card_room(&self) -> Rect {
+    pub(crate) fn card_room(&self) -> CardRoom {
         let Rect { pos, size } = self.bench.canvas;
-        Rect { pos: pos + dvec2(EDGE, HEAD + EDGE), size: size - dvec2(2. * EDGE, HEAD + 2. * EDGE) }
+        let all = Rect { pos: pos + dvec2(EDGE, HEAD + EDGE), size: size - dvec2(2. * EDGE, HEAD + 2. * EDGE) };
+        let mut signals = all;
+        // The USB pane has the right or the lower part of the scope. In Quad other panes lie beyond it.
+        if let (Some(panes), Some(stage)) = (self.shown_panes.filter(|panes| panes.usb), self.scope_stage.filter(|r| r.size.x >= size.x)) {
+            let usb = stage.pos + stage.size - panes.usb_size;
+            if panes.beside {
+                signals.size.x = (usb.x - EDGE - all.pos.x).max(0.);
+                // The packets under the trace stay in sight.
+                signals.size.y = (signals.size.y - usb_strip::HEIGHT - EDGE).max(0.);
+            }
+            else { signals.size.y = (usb.y - EDGE - all.pos.y).max(0.); }
+        }
+        CardRoom { signals, all }
     }
 
     /// Whether the scope takes a wheel or a pinch there: cards and other panes have their own.
@@ -638,7 +671,7 @@ impl App {
         let room = self.card_room();
         let desk = &inst(cx).desk;
         self.scope_stage.is_some_and(|stage| stage.contains(pos))
-            && !CardKind::ALL.into_iter().any(|kind| desk.card(kind).open && desk.card(kind).rect(room).contains(pos))
+            && !CardKind::ALL.into_iter().any(|kind| desk.card(kind).open && desk.card(kind).rect(room.of(desk.card(kind))).contains(pos))
     }
 
     /// Follows the instrument: the panes with each acquisition, the readings a few times a second.
@@ -690,7 +723,10 @@ impl App {
             .filter_map(|id| self.bench.over.widget(cx, &[id, id!(dk_plot)]).borrow::<DsoBenchPane>().map(|pane| pane.plot.clone())).collect()
     }
 
-    pub(crate) fn card_place(&self, cx: &mut Cx, kind: CardKind) -> Rect { inst(cx).desk.card(kind).rect(self.card_room()) }
+    pub(crate) fn card_place(&self, cx: &mut Cx, kind: CardKind) -> Rect {
+        let card = inst(cx).desk.card(kind);
+        card.rect(self.card_room().of(card))
+    }
 
     pub(crate) fn place_cards(&self, cx: &mut Cx) {
         let (room, origin) = (self.card_room(), self.workspace(cx).pos);
@@ -700,7 +736,7 @@ impl App {
             let view = self.bench.over.view(cx, &[desktop_view::CARDS[kind as usize]]);
             if view.visible() != card.open { view.set_visible(cx, card.open); }
             if card.open {
-                let r = card.rect(room);
+                let r = card.rect(room.of(card));
                 move_view(cx, &view, r.pos - origin, r.size);
             }
         }
@@ -708,7 +744,8 @@ impl App {
 
     pub(crate) fn resize_card(&self, cx: &mut Cx, kind: CardKind, to: Vec2d) {
         let room = self.card_room();
-        if let Some(least) = kind.least() { inst(cx).desk.card_mut(kind).resize(room, to, least); }
+        let card = inst(cx).desk.card_mut(kind);
+        if let Some(least) = kind.least() { card.resize(room.of(*card), to, least); }
     }
 }
 

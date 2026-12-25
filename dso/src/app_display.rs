@@ -347,7 +347,8 @@ impl App {
     }
 
     /// The pages and inputs in one row, or the inputs in a strip under the pages. The strip
-    /// scrolls where its tiles would become too narrow for a finger.
+    /// scrolls where its tiles would become too narrow for a finger. The sheet of the bench, which
+    /// holds four of them, has LA and USB in a row below.
     fn lay_out_tabs(&mut self, cx: &mut Cx, w: f64) {
         const GAP: f64 = 6.;
         const PAGES: f64 = 48.;
@@ -356,6 +357,8 @@ impl App {
         let two_rows = w < 890.;
         let scrolls = w < 6. * TILE + 5. * GAP;
         let height = if two_rows { INPUTS } else { 56. };
+        let stacked = scrolls && inst(cx).desk.on && w >= 4. * TILE + 3. * GAP;
+        let scrolls = scrolls && !stacked;
         if let Some(mut tabs) = self.panel.view(cx, ids!(settings_tabs)).borrow_mut() {
             tabs.layout.flow = if two_rows { Flow::Overlay } else { Flow::right() };
         }
@@ -366,12 +369,19 @@ impl App {
         } else { Walk::fixed(220., height) });
         let strip = self.panel.view(cx, ids!(input_strip));
         strip.set_walk(cx, Walk { margin: Inset { top: if two_rows { PAGES + GAP } else { 0. }, ..Default::default() },
-            height: Size::Fixed(height), ..Walk::fill() });
+            height: Size::Fixed(if stacked { 2. * height + GAP } else { height }), ..Walk::fill() });
+        if let Some(mut strip) = strip.borrow_mut() { strip.layout.flow = if stacked { Flow::Overlay } else { Flow::right() }; }
         if !scrolls { strip.set_scroll_pos(cx, dvec2(0., 0.)); }
         for (id, wide) in [(ids!(input_pair1), Size::fill()), (ids!(input_pair2), Size::fill()),
             (ids!(input_pair3), if two_rows { Size::fill() } else { Size::Fixed(220.) })] {
             let width = if scrolls { Size::Fixed(2. * TILE + GAP) } else { wide };
             self.panel.view(cx, id).set_walk(cx, Walk { width, height: Size::Fixed(height), ..Walk::fill() });
+        }
+        if stacked {
+            let pair = ((w - GAP) / 2.).floor();
+            for (id, left, top, width) in [(ids!(input_pair1), 0., 0., pair), (ids!(input_pair2), pair + GAP, 0., pair), (ids!(input_pair3), 0., height + GAP, w)] {
+                self.panel.view(cx, id).set_walk(cx, Walk { margin: Inset { left, top, ..Default::default() }, ..Walk::fixed(width, height) });
+            }
         }
     }
 

@@ -129,7 +129,7 @@ A client can append `DSO7\n` to its DSO5 negotiation to request the full timed a
 
 ## In-process and web viewers
 
-The DSO's own web server ([web_remote.rs](src/web_remote.rs)) attaches a viewer inside the process and carries the stream over a WebSocket or a WebRTC data channel. `Viewer::next_record` returns the newest publication in two parts and skips older ones. `states` holds the settings and digital channels that changed, which are sent once and must arrive. `picture` holds the analog channels, which the next one replaces. `Viewer::input` accepts the same request and `CTL` lines as the LAN stream. At most four viewers can be attached at once. An attached viewer that requests DSO3 receives the current acquisition immediately.
+The DSO's own web server ([web_remote.rs](src/web_remote.rs)) attaches a viewer inside the process and carries the stream over a WebSocket or a WebRTC data channel. `Viewer::next_record` returns the newest publication in two parts and skips older ones. `states` holds the settings and digital channels that changed, which are sent once and must arrive. `picture` holds the analog channels, which the next one replaces. Over a WebSocket the server follows each picture with a ping. While a browser has four of them unanswered it gets no further picture, and then the newest. `Viewer::input` accepts the same request and `CTL` lines as the LAN stream. At most four viewers can be attached at once. An attached viewer that requests DSO3 receives the current acquisition immediately.
 
 A web build of the DSO is always a viewer. The page that hosts it owns the connection and exchanges bytes on four host channels:
 

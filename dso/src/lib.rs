@@ -968,7 +968,9 @@ impl AppMain for App {
                 return;
             }
         }
-        if matches!(event, Event::Startup) && (cfg!(makepad_os) || std::env::var("MAKEPAD_DSO_BOOT_PREWARM").as_deref() == Ok("1")) {
+        // Before the first picture, where the live trace would show every step as a late frame.
+        // The web page's loading view is up until then.
+        if matches!(event, Event::Startup) && (cfg!(any(makepad_os, target_arch = "wasm32")) || std::env::var("MAKEPAD_DSO_BOOT_PREWARM").as_deref() == Ok("1")) {
             self.prewarm_boot_settings(cx);
         }
         #[cfg(all(target_os="linux", target_arch="aarch64", not(makepad_os)))]

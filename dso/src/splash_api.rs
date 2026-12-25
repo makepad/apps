@@ -8,9 +8,13 @@
 //! Scripts can redefine `panel(code, delta)` and delegate to `default_panel`.
 //! `panel("channel_pair", 31)` means CH3 pressed first and CH1 second.
 //! `panel("horizontal_menu", 1)` toggles Settings.
+//! `afg_sine(1000, 2)` and its siblings set the generator, `afg_output(true)` switches it on.
+//! `bench_run(script, target)` runs an automated bench (see `script_bench`) beside the UI.
 //! The `layout` and `trace_color` methods update the view without touching the ADC.
 use crate::{capture::{Channel, Control, Coupling, TriggerSlope, TriggerStatus, TriggerSweep}, Adjustment, ChannelLayout, Instrument, RenderMode, DEFAULT_WATERFALL_DEPTH};
+use crate::{generator::{Change, LevelCal, Request, Settings, DIRECT}, input_options::{ProbeKind, ProbeType}, script_bench as bench};
 use makepad_widgets::{makepad_script::*, *};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 
 #[path="raw_api.rs"]
 mod raw_api;
@@ -216,8 +220,251 @@ fn encoder(code: &str, delta: i32) -> Option<(Adjustment, i32)> {
 
 }
 
+fn number(vm: &ScriptVm, args: ScriptObject, id: LiveId) -> f64 {
+    // NaN fails every limit.
+    vm.value(args, id).as_number().unwrap_or(f64::NAN)
+}
+
+/// Sets the generator, leaving its output as it is. In one step where this app runs on the
+/// instrument, else setting by setting over its remote control.
+fn afg(vm: &mut ScriptVm, settings: Settings) -> ScriptValue {
+    if let Err(error) = settings.check() { return fail(vm, &error); }
+    if DIRECT.present() { return request(vm, Request::Configure(settings)); }
+    let Some(on) = generator_settings(vm).map(|s| s.on) else { return fail(vm, "Open Generator to confirm the output state"); };
+    for change in [Change::Wave(settings.wave), Change::Hz(settings.hz), Change::Vpp(settings.vpp), Change::Offset(settings.offset), Change::Duty(settings.duty), Change::Symmetry(settings.symmetry)] {
+        // DC and noise have no frequency or amplitude of their own to send.
+        if matches!(change, Change::Hz(v) if v <= 0.) { continue; }
+        let sent = submit(vm, Control::Generator(change, on));
+        if sent != TRUE { return sent; }
+    }
+    TRUE
+}
+
+fn request(vm: &mut ScriptVm, request: Request) -> ScriptValue {
+    match DIRECT.submit(request) { Ok(_) => TRUE, Err(error) => fail(vm, &error) }
+}
+
+fn generator_settings(vm: &mut ScriptVm) -> Option<Settings> {
+    vm.with_cx(|cx| cx.get_global_ref::<Instrument>()?.snapshot.as_ref()?.setup.generator)
+}
+
+/// A table from a list of -1..1 or from `fn(phase)`.
+fn wave_table(vm: &mut ScriptVm, wave: ScriptValue) -> Result<Vec<i16>, String> {
+    let Some(list) = wave.as_array() else { return bench::wave_from_script(vm, wave).map(|w| w.samples); };
+    let len = vm.array_len(list);
+    if !(2..=bench::WAVE_LEN).contains(&len) { return Err(format!("A waveform has 2 to {} points", bench::WAVE_LEN)); }
+    (0..len).map(|i| {
+        vm.array_index_trap(list, i).as_number().filter(|v| (-1.0..=1.0).contains(v)).map(|v| (v * 32767.).round() as i16)
+            .ok_or_else(|| format!("Point {i} of the waveform is not a number from -1 to 1"))
+    }).collect()
+}
+
+/// The probes' kinds, which the instrument does not know, and the present bench run.
+#[derive(Default)]
+struct Bench {
+    probes: [Option<ProbeType>; 4],
+    run: Option<Arc<BenchRun>>,
+}
+
+struct BenchRun {
+    cancel: bench::BenchCancel,
+    running: AtomicBool,
+    report: Mutex<Option<bench::BenchReport>>,
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) { if let Some(run) = &self.run { run.cancel.cancel(); } }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn bench_run(vm: &mut ScriptVm, script: bench::BenchScript, target: &str) -> Result<(), String> {
+    /// Also when the worker unwinds.
+    struct Finished(Arc<BenchRun>);
+    impl Drop for Finished {
+        fn drop(&mut self) { self.0.running.store(false, Ordering::Release); }
+    }
+    let run = Arc::new(BenchRun { cancel: Default::default(), running: AtomicBool::new(true), report: Mutex::new(None) });
+    let dut = if target == "scope" { None } else {
+        Some(bench::Dut::parse(target).ok_or("The target is scope, loopback, rc:1000 (its cutoff in Hz), gain:2 or clip:0.5")?)
+    };
+    if dut.is_none() { bench::ScopeBench::new(run.cancel.clone())?; }
+    vm.with_cx_mut(|cx| {
+        let state = cx.global::<Bench>();
+        if state.run.as_ref().is_some_and(|run| run.running.load(Ordering::Acquire)) { return Err("A bench run is under way".into()); }
+        state.run = Some(run.clone());
+        let options = ThreadOptions { name: Some("dso-bench".into()), ..Default::default() };
+        let finished = Finished(run);
+        let worker = cx.thread_spawner().spawn_worker(options, move || {
+            let run = &finished.0;
+            let report = match dut {
+                Some(dut) => bench::run_script(bench::SimBench::new(dut), &script, &run.cancel),
+                None => match bench::ScopeBench::new(run.cancel.clone()) {
+                    Ok(scope) => bench::run_script(scope, &script, &run.cancel),
+                    Err(error) => bench::BenchReport { error: Some(error), ..Default::default() },
+                },
+            };
+            *run.report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+        });
+        worker.map(|handle| handle.detach()).map_err(|error| format!("Starting the bench: {error}"))
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn bench_run(_: &mut ScriptVm, _: bench::BenchScript, _: &str) -> Result<(), String> {
+    Err("A bench runs in the desktop app or on the instrument".into())
+}
+
+fn bench_status(vm: &mut ScriptVm) -> ScriptValue {
+    let Some(run) = vm.with_cx_mut(|cx| cx.global::<Bench>().run.clone()) else { return NIL; };
+    let running = run.running.load(Ordering::Acquire);
+    let report = run.report.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // NaN and the open end of a limit are nil: JSON has neither.
+    let finite = |v: f64| if v.is_finite() { v.into() } else { NIL };
+    let obj = vm.new_object();
+    vm.set_value_def(obj, id_lut!(running), running);
+    let error = match &report {
+        Some(report) => report.error.clone(),
+        None => (!running).then(|| "The run was lost".into()),
+    };
+    let report = report.unwrap_or_default();
+    vm.set_value_def(obj, id_lut!(ok), !running && error.is_none() && report.ok());
+    let error = error.map_or(NIL, |e| vm.new_string(&e));
+    vm.set_value_def(obj, id_lut!(error), error);
+    vm.set_value_def(obj, id_lut!(passed), report.passed as f64);
+    vm.set_value_def(obj, id_lut!(failed), report.failed as f64);
+    let checks = vm.heap_mut().new_array();
+    for c in &report.checks {
+        let check = vm.new_object();
+        let (name, unit) = (vm.new_string(&c.name), vm.new_string(&c.unit));
+        for (id, v) in [(id_lut!(name), name), (id_lut!(measured), finite(c.measured)), (id_lut!(min), finite(c.min)), (id_lut!(max), finite(c.max)), (id_lut!(unit), unit), (id_lut!(passed), c.passed.into())] {
+            vm.set_value_def(check, id, v);
+        }
+        vm.heap_mut().array_push_unchecked(checks, check.into());
+    }
+    vm.set_value_def(obj, id_lut!(checks), checks);
+    let points = vm.heap_mut().new_array();
+    for p in &report.sweep_points {
+        let point = vm.new_object();
+        for (id, v) in [(id_lut!(hz), p.hz), (id_lut!(gain_db), p.gain_db), (id_lut!(phase_deg), p.phase_deg)] { vm.set_value_def(point, id, finite(v)); }
+        vm.heap_mut().array_push_unchecked(points, point.into());
+    }
+    vm.set_value_def(obj, id_lut!(sweep_points), points);
+    obj.into()
+}
+
+/// The channel's probe: its kind as last set here, as long as the instrument confirms its ratio.
+fn probe_status(vm: &mut ScriptVm, ch: Channel) -> ScriptValue {
+    let i = ch.index();
+    let set = vm.with_cx_mut(|cx| cx.global::<Bench>().probes[i]);
+    let (ratio, mean) = vm.with_cx(|cx| {
+        let state = cx.get_global_ref::<Instrument>()?;
+        let mean = state.channel_frames()[i].as_ref().map(|f| f.mean_volts);
+        Some((state.snapshot.as_ref()?.setup.options[i].probe_ratio, mean))
+    }).unwrap_or_default();
+    let Some(ratio) = ratio else { return NIL; };
+    let same = |p: &ProbeType| (p.ratio() - ratio).abs() <= ratio * 1e-6;
+    let Some(probe) = set.filter(same).or_else(|| ProbeType::new(ProbeKind::Voltage, ratio)) else { return NIL; };
+    let obj = vm.new_object();
+    let (kind, unit) = (vm.new_string(probe.kind().name()), vm.new_string(probe.unit()));
+    // The frame's volts are the tip's already.
+    let mean = mean.map_or(NIL, |v| vm.new_string(&probe.format_scaled(v / ratio)));
+    for (id, v) in [(id_lut!(kind), kind), (id_lut!(value), probe.value().into()), (id_lut!(ratio), ratio.into()), (id_lut!(unit), unit), (id_lut!(mean), mean)] {
+        vm.set_value_def(obj, id, v);
+    }
+    obj.into()
+}
+
+fn install_bench(vm: &mut ScriptVm, module: ScriptObject) {
+    vm.add_method(module, id_lut!(afg_sine), script_args!(hz = NIL, vpp = NIL, offset = 0.0), |vm, args| {
+        let s = Settings { wave: 0, hz: number(vm, args, id!(hz)), vpp: number(vm, args, id!(vpp)), offset: number(vm, args, id!(offset)), ..Default::default() };
+        afg(vm, s)
+    });
+    vm.add_method(module, id_lut!(afg_square), script_args!(hz = NIL, vpp = NIL, offset = 0.0, duty = 50.0), |vm, args| {
+        let s = Settings { wave: 1, hz: number(vm, args, id!(hz)), vpp: number(vm, args, id!(vpp)), offset: number(vm, args, id!(offset)), duty: number(vm, args, id!(duty)), ..Default::default() };
+        afg(vm, s)
+    });
+    vm.add_method(module, id_lut!(afg_ramp), script_args!(hz = NIL, vpp = NIL, offset = 0.0, symmetry = 50.0), |vm, args| {
+        let s = Settings { wave: 2, hz: number(vm, args, id!(hz)), vpp: number(vm, args, id!(vpp)), offset: number(vm, args, id!(offset)), symmetry: number(vm, args, id!(symmetry)), ..Default::default() };
+        afg(vm, s)
+    });
+    vm.add_method(module, id_lut!(afg_pulse), script_args!(hz = NIL, vpp = NIL, offset = 0.0, duty = 50.0), |vm, args| {
+        let s = Settings { wave: 3, hz: number(vm, args, id!(hz)), vpp: number(vm, args, id!(vpp)), offset: number(vm, args, id!(offset)), duty: number(vm, args, id!(duty)), ..Default::default() };
+        afg(vm, s)
+    });
+    vm.add_method(module, id_lut!(afg_noise), script_args!(vpp = NIL, offset = 0.0), |vm, args| {
+        let s = Settings { wave: 4, vpp: number(vm, args, id!(vpp)), offset: number(vm, args, id!(offset)), ..Default::default() };
+        afg(vm, s)
+    });
+    vm.add_method(module, id_lut!(afg_dc), script_args!(volts = NIL), |vm, args| {
+        let s = Settings { wave: 5, offset: number(vm, args, id!(volts)), ..Default::default() };
+        afg(vm, s)
+    });
+    vm.add_method(module, id_lut!(afg_arb), script_args!(wave = NIL, hz = NIL, vpp = NIL, offset = 0.0), |vm, args| {
+        let s = Settings { wave: 6, hz: number(vm, args, id!(hz)), vpp: number(vm, args, id!(vpp)), offset: number(vm, args, id!(offset)), ..Default::default() };
+        if let Err(error) = s.check() { return fail(vm, &error); }
+        let wave = vm.value(args, id!(wave));
+        match wave_table(vm, wave) {
+            Ok(table) => { let sent = request(vm, Request::Table(table)); if sent == TRUE { request(vm, Request::Configure(s)) } else { sent } }
+            Err(error) => fail(vm, &error),
+        }
+    });
+    vm.add_method(module, id_lut!(afg_output), script_args!(on = NIL), |vm, args| {
+        let Some(on) = vm.value(args, id!(on)).as_bool() else { return fail(vm, "afg_output expects a boolean"); };
+        if DIRECT.present() { return request(vm, Request::Output(on)); }
+        let Some(before) = generator_settings(vm).map(|s| s.on) else { return fail(vm, "Open Generator to confirm the output state"); };
+        submit(vm, Control::Generator(Change::Output(on), before))
+    });
+    vm.add_method(module, id_lut!(afg_level_cal), script_args!(range = NIL, amp_per_volt = NIL, offset_zero = NIL, offset_per_volt = NIL), |vm, args| {
+        let Some(range) = vm.value(args, id!(range)).as_number().filter(|v| v.fract() == 0. && (16.0..=31.0).contains(v)) else {
+            return fail(vm, "afg_level_cal expects an output range from 16 to 31, amplitude codes per volt of peak, the offset code of 0 V and offset codes per volt");
+        };
+        let cal = LevelCal { range: range as u32, amp_per_volt: number(vm, args, id!(amp_per_volt)), offset_zero: number(vm, args, id!(offset_zero)), offset_per_volt: number(vm, args, id!(offset_per_volt)) };
+        request(vm, Request::LevelCal(cal))
+    });
+    vm.add_method(module, id_lut!(afg_status), script_args!(), |vm, _| {
+        let settings = generator_settings(vm);
+        let obj = vm.new_object();
+        vm.set_value_def(obj, id_lut!(direct), DIRECT.present());
+        let error = DIRECT.error().map_or(NIL, |e| vm.new_string(&e));
+        vm.set_value_def(obj, id_lut!(error), error);
+        let Some(s) = settings else { return obj.into(); };
+        let wave = vm.new_string(crate::generator::WAVES[s.wave].0);
+        for (id, v) in [(id_lut!(on), s.on.into()), (id_lut!(wave), wave), (id_lut!(hz), s.hz.into()), (id_lut!(vpp), s.vpp.into()), (id_lut!(offset), s.offset.into()), (id_lut!(duty), s.duty.into()), (id_lut!(symmetry), s.symmetry.into())] {
+            vm.set_value_def(obj, id, v);
+        }
+        obj.into()
+    });
+    vm.add_method(module, id_lut!(probe_type), script_args!(number = NIL, kind = NIL, value = 1.0), |vm, args| {
+        let Some(ch) = channel_arg(vm.value(args, id!(number))) else { return fail(vm, "probe_type expects channel 1 to 4"); };
+        let kind = vm.value(args, id!(kind));
+        if kind.is_nil() { return probe_status(vm, ch); }
+        let probe = ProbeKind::parse(&vm.cast_to_string(kind)).and_then(|kind| ProbeType::new(kind, number(vm, args, id!(value))));
+        let Some(probe) = probe else { return fail(vm, "probe_type expects voltage, current or differential and a positive ratio (current: volts per ampere)"); };
+        let sent = submit(vm, Control::ProbeRatio(ch, probe.ratio()));
+        if sent == TRUE { vm.with_cx_mut(|cx| cx.global::<Bench>().probes[ch.index()] = Some(probe)); }
+        sent
+    });
+    // A simulated device unless the script names the scope: that one puts voltage on GEN OUT.
+    vm.add_method(module, id_lut!(bench_run), script_args!(script = NIL, target = NIL), |vm, args| {
+        let (script, target) = (vm.value(args, id!(script)), vm.value(args, id!(target)));
+        let script = match script.as_object().and_then(|f| vm.fn_image(f)) {
+            Some(image) => bench::BenchScript::Function(image),
+            None if script.is_string_like() => bench::BenchScript::Source(vm.cast_to_string(script).to_string()),
+            None => return fail(vm, "bench_run expects a function without arguments or source text"),
+        };
+        let target = if target.is_nil() { "loopback".to_owned() } else { vm.cast_to_string(target).to_string() };
+        match bench_run(vm, script, &target) { Ok(()) => TRUE, Err(error) => fail(vm, &error) }
+    });
+    vm.add_method(module, id_lut!(bench_status), script_args!(), |vm, _| bench_status(vm));
+    vm.add_method(module, id_lut!(bench_cancel), script_args!(), |vm, _| {
+        let run = vm.with_cx_mut(|cx| cx.global::<Bench>().run.clone());
+        run.inspect(|run| run.cancel.cancel()).is_some().into()
+    });
+}
+
 pub fn install(vm: &mut ScriptVm) {
     let module = vm.new_module(id_lut!(dso));
+    install_bench(vm, module);
     crate::bus_api::install(vm,module);
     crate::fra_api::install(vm,module);
     crate::replay_api::install(vm,module);
@@ -677,4 +924,61 @@ pub fn install(vm: &mut ScriptVm) {
     script_eval!(vm, {
         mod.dso.panel = fn(code, delta) { mod.dso.default_panel(code, delta) }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generator_probe_and_bench_calls_answer_scripts() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.set_global(Instrument::default());
+        cx.with_vm(install);
+        let mut eval = |code: &str| cx.with_vm(|vm| {
+            vm.capture_errors();
+            let value = vm.eval_transient(ScriptMod::new("", "", "test", 0, 0, code, &[]));
+            let errors = vm.take_errors();
+            if let Some(error) = errors.into_iter().next() { return Err(error); }
+            let json = vm.heap_mut().to_json(value);
+            Ok(vm.cast_to_string(json).to_string())
+        });
+        // Refused by the limits, and without an instrument, before anything is sent.
+        for (code, error) in [
+            ("mod.dso.afg_sine(1000, 11)", "10 Vpp"),
+            ("mod.dso.afg_sine(1000, 9, 1)", "within 5 V"),
+            ("mod.dso.afg_ramp(2000000, 1)", "RAMP runs"),
+            ("mod.dso.afg_sine(1000)", "10 Vpp"),
+            ("mod.dso.afg_sine(1000, 1)", "Open Generator"),
+            ("mod.dso.afg_output(true)", "Open Generator"),
+            ("mod.dso.afg_arb([0, 2], 1000, 1)", "Point 1"),
+            ("mod.dso.afg_arb(fn(t) { 2 * t - 1 }, 1000, 1)", "does not run on the instrument"),
+            ("mod.dso.afg_level_cal(16, 20000, 32768, -6000)", "does not run on the instrument"),
+            ("mod.dso.probe_type(1, \"light\", 1)", "voltage, current or differential"),
+            ("mod.dso.bench_run(\"1\", \"scope\")", "needs the generator"),
+            ("mod.dso.bench_run(\"1\", \"motor\")", "The target is"),
+            ("mod.dso.bench_run(3)", "expects a function"),
+        ] {
+            assert!(eval(code).is_err_and(|e| e.contains(error)), "{code}: {:?}", eval(code));
+        }
+        assert_eq!(eval("mod.dso.afg_status().direct").as_deref(), Ok("false"));
+        assert_eq!(eval("mod.dso.bench_status()").as_deref(), Ok("null"));
+
+        let run = r#"mod.dso.bench_run(fn() {
+            bench.channel(1, 0.5) bench.channel(2, 0.5)
+            bench.sine(1000, 2) bench.output(true) bench.capture(2)
+            bench.sweep_point(1000, bench.gain_db(1, 2), bench.phase_deg(1, 2))
+            bench.assert_below("half power", bench.gain_db(1, 2), -2.9, "dB")
+        }, "rc:1000")"#;
+        assert_eq!(eval(run).as_deref(), Ok("true"));
+        let until = crate::host::Instant::now() + std::time::Duration::from_secs(20);
+        while eval("mod.dso.bench_status().running").as_deref() == Ok("true") && crate::host::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let status = eval("mod.dso.bench_status()").unwrap();
+        for part in ["\"ok\":true", "\"passed\":1", "\"half power\"", "\"min\":null", "\"phase_deg\":-4"] {
+            assert!(status.replace(' ', "").contains(&part.replace(' ', "")), "{part}: {status}");
+        }
+    }
 }

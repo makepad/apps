@@ -48,6 +48,85 @@ impl InputOptions {
     pub fn probe(value: f64) -> Option<f64> { (value > 0. && value.is_finite() && (value as f32).is_finite() && value as f32 > 0.0).then_some(value) }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeKind { Voltage, Current, Differential }
+
+/// What a probe measures and how much of it one volt at the BNC stands for. The instrument and
+/// the DSO6 record know only the ratio ([`Self::ratio`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ProbeType {
+    Voltage { ratio: f64 },
+    Current { volts_per_amp: f64 },
+    Differential { ratio: f64 },
+}
+
+impl ProbeKind {
+    pub fn name(self) -> &'static str {
+        match self { Self::Voltage => "voltage", Self::Current => "current", Self::Differential => "differential" }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Voltage, Self::Current, Self::Differential].into_iter().find(|k| k.name().eq_ignore_ascii_case(name.trim()))
+    }
+
+    /// The common probes: attenuations, or volts per ampere.
+    pub fn presets(self) -> &'static [f64] {
+        match self {
+            Self::Voltage => &[0.1, 1., 5., 10., 20., 50., 100., 500., 1000.],
+            Self::Current => &[0.01, 0.1, 1.],
+            Self::Differential => &[10., 20., 50., 100., 500.],
+        }
+    }
+}
+
+impl ProbeType {
+    /// `value` is an attenuation, or a current probe's volts per ampere: a preset or any other
+    /// positive number.
+    pub fn new(kind: ProbeKind, value: f64) -> Option<Self> {
+        let probe = match kind {
+            ProbeKind::Voltage => Self::Voltage { ratio: value },
+            ProbeKind::Current => Self::Current { volts_per_amp: value },
+            ProbeKind::Differential => Self::Differential { ratio: value },
+        };
+        InputOptions::probe(value).and(InputOptions::probe(probe.ratio())).map(|_| probe)
+    }
+
+    pub fn kind(self) -> ProbeKind {
+        match self {
+            Self::Voltage { .. } => ProbeKind::Voltage,
+            Self::Current { .. } => ProbeKind::Current,
+            Self::Differential { .. } => ProbeKind::Differential,
+        }
+    }
+
+    pub fn value(self) -> f64 {
+        match self { Self::Voltage { ratio } | Self::Differential { ratio } => ratio, Self::Current { volts_per_amp } => volts_per_amp }
+    }
+
+    /// Volts (or amperes) at the probe's tip per volt at the BNC.
+    pub fn ratio(self) -> f64 {
+        match self { Self::Voltage { ratio } | Self::Differential { ratio } => ratio, Self::Current { volts_per_amp } => 1. / volts_per_amp }
+    }
+
+    pub fn unit(self) -> &'static str {
+        if self.kind() == ProbeKind::Current { "A" } else { "V" }
+    }
+
+    /// What `volts` at the BNC mean at the probe's tip, in V, mV or uV, or A, mA or uA.
+    pub fn format_scaled(self, volts: f64) -> String {
+        let value = volts * self.ratio();
+        if !value.is_finite() { return format!("-- {}", self.unit()); }
+        // The limits are where four digits round up to the next prefix.
+        let (scaled, prefix) = match value.abs() {
+            v if v == 0. || v >= 0.99995 => (value, ""),
+            v if v >= 0.99995e-3 => (value * 1e3, "m"),
+            _ => (value * 1e6, "u"),
+        };
+        let decimals = match scaled.abs() { v if v >= 999.95 => 0, v if v >= 99.995 => 1, v if v >= 9.9995 => 2, _ => 3 };
+        format!("{scaled:.decimals$} {prefix}{}", self.unit())
+    }
+}
+
 // DSO6 is a supplementary settings snapshot alongside negotiated DSO3/5
 // records, so it can also describe all four inputs when acquisition is stopped.
 #[cfg_attr(makepad_os, allow(dead_code))]
@@ -101,5 +180,34 @@ mod tests {
         assert_eq!(read(&mut &bytes[4..]).unwrap(),settings);
         bytes[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(read(&mut &bytes[4..]).is_err());
+    }
+
+    #[test]
+    fn probes_scale_to_their_unit_and_travel_as_their_ratio() {
+        for kind in [ProbeKind::Voltage, ProbeKind::Current, ProbeKind::Differential] {
+            assert_eq!(ProbeKind::parse(kind.name()), Some(kind));
+            for &value in kind.presets() {
+                let probe = ProbeType::new(kind, value).unwrap();
+                assert_eq!((probe.kind(), probe.value()), (kind, value));
+                let mut settings = All::default();
+                settings[1] = InputOptions { probe_ratio: Some(probe.ratio()), bandwidth: Some(Bandwidth::Megahertz(20)) };
+                let mut bytes = Vec::new();
+                write(&mut bytes, settings).unwrap();
+                assert_eq!(bytes.len(), 56);
+                assert_eq!(read(&mut &bytes[4..]).unwrap(), settings);
+            }
+            for bad in [0., -1., f64::NAN, f64::INFINITY] { assert_eq!(ProbeType::new(kind, bad), None); }
+        }
+        let show = |kind, value, volts| ProbeType::new(kind, value).unwrap().format_scaled(volts);
+        assert_eq!(show(ProbeKind::Voltage, 10., 0.5), "5.000 V");
+        assert_eq!(show(ProbeKind::Voltage, 1., -0.0125), "-12.50 mV");
+        assert_eq!(show(ProbeKind::Voltage, 0.1, 0.0005), "50.00 uV");
+        assert_eq!(show(ProbeKind::Voltage, 7.5, 2.), "15.00 V", "any positive ratio");
+        assert_eq!(show(ProbeKind::Differential, 500., 0.8), "400.0 V");
+        assert_eq!(show(ProbeKind::Current, 0.1, 0.25), "2.500 A");
+        assert_eq!(show(ProbeKind::Current, 0.01, 0.00035), "35.00 mA");
+        assert_eq!(show(ProbeKind::Current, 1., 0.00002), "20.00 uA");
+        assert_eq!(show(ProbeKind::Voltage, 1., 0.99999), "1.000 V", "never 1000 mV");
+        assert_eq!(show(ProbeKind::Current, 1., f64::NAN), "-- A");
     }
 }

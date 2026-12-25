@@ -232,7 +232,7 @@ impl Inspector {
         })
     }
     /// The controller after the applied one, among those the protocol can drive.
-    fn next_display(&self) -> Option<DisplayControllerSpec> {
+    pub(crate) fn next_display(&self) -> Option<DisplayControllerSpec> {
         let choices = bus_display::choices(self.config.protocol);
         let now = self.screen.as_ref().and_then(|s| choices.iter().position(|c| *c == s.spec));
         choices.get(now.map_or(0, |i| (i + 1) % choices.len())).copied()
@@ -380,11 +380,13 @@ pub fn detect_displays(cx: &mut Cx) -> Result<(), String> {
     s.bus.start(&pool, "Looking for a display…", move || bus_display::detect(&table).map(Completed::Displays))
 }
 
-/// Decodes the newest acquisition once, while its measurements or its display are in view.
-fn follow(cx: &mut Cx) {
+/// Decodes the newest acquisition once, while its measurements or its display are in view or the
+/// desktop bench shows the bus.
+pub(crate) fn follow(cx: &mut Cx) {
     let pool = cx.task_pool();
     let s = inst(cx);
-    if !s.bus.live || s.bus.view == View::Events || s.bus.busy() { return }
+    let viewed = s.bus.live && s.bus.view != View::Events;
+    if !(viewed || s.desk.needs_bus() && s.desk.bus) || s.bus.busy() { return }
     let Some(logic) = s.capture.as_ref().map(|c| c.logic()) else { return };
     let c = s.bus.config;
     let newest = match c.pins.iter().find_map(|p| p.inputs()) {
@@ -442,11 +444,11 @@ const PARAM_KEYS: [LiveId; MAX_PARAMS] =
     [id!(bus_param0), id!(bus_param1), id!(bus_param2), id!(bus_param3), id!(bus_param4), id!(bus_param5)];
 
 #[derive(Clone, Copy, PartialEq)]
-enum Input { Pod, Scope, Pair, Off }
+pub(crate) enum Input { Pod, Scope, Pair, Off }
 const INPUT_KEYS: [(LiveId, Input); 4] =
     [(id!(bus_in_pod), Input::Pod), (id!(bus_in_scope), Input::Scope), (id!(bus_in_pair), Input::Pair), (id!(bus_in_off), Input::Off)];
 impl Input {
-    fn of(source: PinSource) -> Self {
+    pub(crate) fn of(source: PinSource) -> Self {
         match source {
             PinSource::Logic(_) => Self::Pod,
             PinSource::Analog { .. } => Self::Scope,
@@ -464,7 +466,7 @@ impl Input {
     }
 }
 /// The next input of a kind, after the pin's own, that no other pin reads.
-fn next_input(c: &Config, pin: usize, kind: Input, level: (f32, f32), forward: bool) -> Option<PinSource> {
+pub(crate) fn next_input(c: &Config, pin: usize, kind: Input, level: (f32, f32), forward: bool) -> Option<PinSource> {
     let now = c.pins[pin];
     let start = if kind == Input::Pair { pair_level(c.protocol) } else { level };
     let mut sources = kind.sources(now.level().filter(|_| Input::of(now) == kind).unwrap_or(start));
@@ -483,7 +485,7 @@ const HYSTERESIS: [f32; 7] = [0., 0.02, 0.05, 0.1, 0.2, 0.3, 0.5];
 struct Picture { of: Weak<Screen>, size: (usize, usize), texture: Texture }
 
 /// Uploads a screen once, when it is new.
-fn show_screen(cx: &mut Cx, image: &WidgetRef, screen: Option<&Arc<Screen>>) {
+pub(crate) fn show_screen(cx: &mut Cx, image: &WidgetRef, screen: Option<&Arc<Screen>>) {
     let picture = inst(cx).bus.picture.take();
     let Some(screen) = screen else { return image.as_image().set_texture(cx, None) };
     let of = Arc::downgrade(screen);

@@ -1,0 +1,197 @@
+// The parts of the desktop bench. Every control is 22 to 24 px high and every row centres its
+// contents. `mod.dso.desk_colors` holds the colours of the theme in use.
+use mod.prelude.widgets.*
+use mod.widgets.*
+let c = mod.dso.desk_colors
+
+let Text = Label{padding: 0 margin: 0 draw_text +: {color: c.ink text_style: theme.font_regular{font_size: 8.75}}}
+let Small = Text{draw_text +: {color: c.muted text_style: theme.font_regular{font_size: 8.0}}}
+let Bold = Text{draw_text +: {text_style: theme.font_bold{font_size: 9.0}}}
+let Code = Text{draw_text +: {text_style: theme.font_code{font_size: 8.75}}}
+let Row = View{width: Fill height: Fit flow: Right align: Align{y: 0.5} spacing: 6}
+let Gap = View{width: Fill height: 1}
+let Plate = SolidView{draw_bg +: {color: c.panel}}
+let HLine = SolidView{width: Fill height: 1 draw_bg +: {color: c.bezel}}
+let VLine = SolidView{width: 1 height: Fill draw_bg +: {color: c.bezel}}
+let Sep = SolidView{width: 1 height: 18 margin: Inset{left: 3 right: 3} draw_bg +: {color: c.rim}}
+let Bar = SolidView{width: 3 height: Fill draw_bg +: {color: c.rim}}
+let Dot = View{width: 8 height: 8 show_bg: true
+    draw_bg +: {
+        ink: instance(c.dim)
+        pixel: fn(){
+            let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, self.draw_pass.dpi_factor)
+            sdf.circle(4.0, 4.0, 3.0)
+            sdf.fill(self.ink)
+            return sdf.result
+        }
+    }
+}
+let Tray = RoundedView{width: Fill height: 24 flow: Right align: Align{y: 0.5} padding: 2 spacing: 1
+    draw_bg +: {color: c.well border_color: c.bezel border_size: 1.0 border_radius: 2.25}}
+
+// Keys. The face of a lit key is the solid accent with contrasting text.
+// The keyboard stays with the shortcuts of the bench: Space runs and stops, whatever was clicked last.
+let Push = ButtonFlat{grab_key_focus: false width: Fill height: 24 margin: 0 padding: 0 align: Center text: ""
+    draw_text +: {color: c.ink color_hover: c.ink color_focus: c.ink color_down: c.ink color_disabled: c.dim color_active: c.on_accent
+        text_style: theme.font_bold{font_size: 8.75}}
+    draw_bg +: {
+        accent: instance(c.accent)
+        face: uniform(c.key) over: uniform(c.hover) press: uniform(c.down) rim: uniform(c.rim)
+        pixel: fn(){
+            let size = self.rect_size
+            let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
+            sdf.box(0.5, 0.5, size.x - 1.0, size.y - 1.0, 2.25)
+            let rest = self.face.mix(self.over, self.hover).mix(self.press, self.down)
+            sdf.fill_keep(rest.mix(self.accent, self.active).mix(self.face, 0.6 * self.disabled))
+            sdf.stroke(self.rim.mix(self.accent, self.active), 1.0)
+            return sdf.result
+        }
+    }
+}
+let Pick = Push{height: Fill
+    draw_text +: {color: c.muted color_hover: c.ink color_focus: c.muted color_down: c.ink color_disabled: c.dim color_active: c.on_accent
+        text_style: theme.font_regular{font_size: 8.5}}
+    draw_bg +: {
+        pixel: fn(){
+            let size = self.rect_size
+            let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
+            sdf.box(0.0, 0.0, size.x, size.y, 1.75)
+            let rest = vec4(self.face.rgb, 0.0).mix(self.face, self.hover * (1.0 - self.disabled)).mix(self.press, self.down)
+            sdf.fill(rest.mix(self.accent, self.active))
+            return sdf.result
+        }
+    }
+}
+let Nib = Pick{width: 22
+    draw_text +: {text_style: theme.font_bold{font_size: 10.5}}
+}
+// A step below and above the value between them.
+let Stepper = Tray{padding: 1 spacing: 0
+    dk_less := Nib{text: "−" a11y_name: "Less"}
+    View{width: Fill height: Fill align: Center dk_value := Code{text: "—"}}
+    dk_more := Nib{text: "+" a11y_name: "More"}
+}
+let Zero = Push{width: 26 text: "0"}
+let Switch = ButtonFlat{grab_key_focus: false width: 28 height: 16 margin: 0 padding: 0 text: ""
+    draw_bg +: {
+        accent: instance(c.accent)
+        track: uniform(c.track) knob: uniform(#xf4f7fa) knob_on: uniform(c.on_accent)
+        pixel: fn(){
+            let size = self.rect_size
+            let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
+            sdf.box(0.0, 0.0, size.x, size.y, 8.0)
+            let track = self.track.mix(self.accent, self.active)
+            sdf.fill(track.mix(self.knob, 0.13 * self.hover + 0.1 * self.down).mix(vec4(self.track.rgb, 0.45), self.disabled))
+            sdf.circle(mix(8.0, size.x - 8.0, self.active), size.y * 0.5, 6.0)
+            sdf.fill(self.knob.mix(self.knob_on, self.active))
+            return sdf.result
+        }
+    }
+}
+// An invisible key below a row's contents. A selected row has a tinted ground.
+let Hot = ButtonFlat{grab_key_focus: false width: Fill height: Fill margin: 0 padding: 0 text: ""
+    draw_bg +: {
+        veil: uniform(c.veil) chip: uniform(c.chip) chip_over: uniform(c.chip_hover)
+        pixel: fn(){
+            let ground = vec4(self.chip.rgb, 0.0).mix(self.chip.mix(self.chip_over, self.hover), self.active)
+            let veil = self.veil.a * (self.hover + self.down) * (1.0 - self.active)
+            return Pal.premul(ground.mix(vec4(self.veil.rgb, 1.0), veil))
+        }
+    }
+}
+// The header of a group: a chevron that points down while the group is open.
+let Fold = Hot{
+    draw_bg +: {
+        pen: uniform(c.dim) at_x: uniform(13.0)
+        pixel: fn(){
+            let size = self.rect_size
+            let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
+            sdf.rect(0.0, 0.0, size.x, size.y)
+            sdf.fill(vec4(self.veil.rgb, self.veil.a * (self.hover + self.down)))
+            let mid = vec2(self.at_x, size.y * 0.5)
+            let along = mix(vec2(0.0, 1.0), vec2(1.0, 0.0), self.active)
+            let tip = mix(vec2(1.0, 0.0), vec2(0.0, 1.0), self.active)
+            let a = mid - along * 3.6 - tip * 1.8
+            let b = mid + tip * 1.8
+            let e = mid + along * 3.6 - tip * 1.8
+            sdf.move_to(a.x, a.y)
+            sdf.line_to(b.x, b.y)
+            sdf.line_to(e.x, e.y)
+            sdf.stroke(self.pen, 1.2)
+            return sdf.result
+        }
+    }
+}
+// Picture keys: which part of the window they show, or the whole of it.
+let PaneKey = Push{width: 26
+    draw_bg +: {
+        // The shaded part: left, top, right and bottom as fractions of the picture.
+        part: instance(vec4(0.0, 0.0, 0.35, 1.0))
+        pen: uniform(c.muted) pen_on: uniform(c.on_accent)
+        pixel: fn(){
+            let size = self.rect_size
+            let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
+            sdf.box(0.5, 0.5, size.x - 1.0, size.y - 1.0, 2.25)
+            let rest = self.face.mix(self.over, self.hover).mix(self.press, self.down)
+            sdf.fill_keep(rest.mix(self.accent, self.active))
+            sdf.stroke(self.rim.mix(self.accent, self.active), 1.0)
+            let pen = self.pen.mix(self.pen_on, self.active)
+            let o = floor((size - vec2(14.0, 11.0)) * 0.5)
+            sdf.box(o.x + 0.5, o.y + 0.5, 13.0, 10.0, 1.5)
+            sdf.stroke(pen, 1.0)
+            sdf.rect(o.x + 1.0 + 12.0 * self.part.x, o.y + 1.0 + 9.0 * self.part.y, 12.0 * (self.part.z - self.part.x), 9.0 * (self.part.w - self.part.y))
+            sdf.fill(vec4(pen.rgb, 0.75))
+            return sdf.result
+        }
+    }
+}
+let Mark = Pick{width: 22 height: 20
+    draw_bg +: {
+        // 0 draws a cross and 1 the corners of a frame.
+        frame: instance(0.0) pen: uniform(c.muted) pen_on: uniform(c.on_accent)
+        pixel: fn(){
+            let size = self.rect_size
+            let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
+            sdf.box(0.0, 0.0, size.x, size.y, 1.75)
+            sdf.fill(vec4(self.face.rgb, 0.0).mix(self.face, self.hover).mix(self.press, self.down).mix(self.accent, self.active))
+            let m = size * 0.5
+            let r = 4.0
+            let pen = self.pen.mix(self.pen_on, self.active)
+            if self.frame > 0.5 {
+                sdf.move_to(m.x + 0.5, m.y - r)
+                sdf.line_to(m.x + r, m.y - r)
+                sdf.line_to(m.x + r, m.y - 0.5)
+                sdf.move_to(m.x - 0.5, m.y + r)
+                sdf.line_to(m.x - r, m.y + r)
+                sdf.line_to(m.x - r, m.y + 0.5)
+                sdf.move_to(m.x - r, m.y + r)
+                sdf.line_to(m.x + r, m.y - r)
+            } else {
+                sdf.move_to(m.x - r, m.y - r)
+                sdf.line_to(m.x + r, m.y + r)
+                sdf.move_to(m.x + r, m.y - r)
+                sdf.line_to(m.x - r, m.y + r)
+            }
+            sdf.stroke(pen, 1.2)
+            return sdf.result
+        }
+    }
+}
+let Section = View{width: Fill height: Fit flow: Down
+    HLine{}
+    dk_top := View{width: Fill height: 24 flow: Overlay
+        dk_fold := Fold{}
+        dk_row := Row{height: 24 padding: Inset{left: 24 right: 10} dk_title := Bold{draw_text.text_style.font_size: 8.75} Gap{} dk_note := Small{text: ""}}
+    }
+    dk_body := View{width: Fill height: Fit flow: Down spacing: 4 padding: Inset{left: 10 right: 10 top: 1 bottom: 8}}
+}
+let Prop = Row{height: 24 dk_name := Text{width: 74 text: "" draw_text.color: c.muted}}
+let Fact = Row{height: 19 dk_title := Text{text: "" draw_text.color: c.muted} Gap{} dk_value := Code{text: "—"}}
+let Note = Small{width: Fill text: "" draw_text.color: c.dim}
+let Screen = RoundedView{width: Fill height: Fit draw_bg +: {color: c.well border_color: c.bezel border_size: 1.0 border_radius: 2.25}}
+
+mod.dso.desktop = {
+    c: c Text: Text Small: Small Bold: Bold Code: Code Row: Row Gap: Gap Plate: Plate HLine: HLine VLine: VLine Sep: Sep Bar: Bar Dot: Dot
+    Tray: Tray Push: Push Pick: Pick Nib: Nib Stepper: Stepper Zero: Zero Switch: Switch Hot: Hot Fold: Fold PaneKey: PaneKey Mark: Mark
+    Section: Section Prop: Prop Fact: Fact Note: Note Screen: Screen
+}

@@ -284,16 +284,22 @@ pub(crate) mod tests {
         }
 
         /// Sends request lines or controls, masked as a browser masks them.
-        pub(crate) fn lines(&mut self, text: &[u8]) {
-            let mut frame = vec![0x81, 0x80 | 126];
-            frame.extend((text.len() as u16).to_be_bytes());
+        pub(crate) fn lines(&mut self, text: &[u8]) { self.frame(0x81, text) }
+
+        fn frame(&mut self, first: u8, text: &[u8]) {
+            let mut frame = vec![first];
+            if text.len() < 126 { frame.push(0x80 | text.len() as u8); }
+            else {
+                frame.push(0x80 | 126);
+                frame.extend((text.len() as u16).to_be_bytes());
+            }
             let mask = [9, 8, 7, 6];
             frame.extend(mask);
             frame.extend(text.iter().zip(mask.iter().cycle()).map(|(byte, mask)| byte ^ mask));
             self.0.write_all(&frame).unwrap();
         }
 
-        /// The next message: its channel and bytes.
+        /// The next message: its channel and bytes. Pings before it are answered, as a browser does.
         pub(crate) fn message(&mut self) -> (u32, Vec<u8>) {
             loop {
                 let mut head = [0; 2];
@@ -305,7 +311,11 @@ pub(crate) mod tests {
                 };
                 let mut bytes = vec![0; len];
                 self.0.read_exact(&mut bytes).unwrap();
-                if head[0] == 0x82 { return (bytes.remove(0).into(), bytes); }
+                match head[0] {
+                    0x82 => return (bytes.remove(0).into(), bytes),
+                    0x89 => self.frame(0x8a, &bytes),
+                    _ => {}
+                }
             }
         }
     }

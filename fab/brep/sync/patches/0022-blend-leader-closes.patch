@@ -5,10 +5,10 @@ Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
 Why: A blend round a closed edge reads its definition at both ends of the leader. The ends must be one point for the face to read as periodic.
 Guard: makepad-csg-brep-kernel-core/lib::a_nearly_closed_leader_is_closed_exactly; makepad-csg-brep-model/lib::sweep_caps_fillet_chamfer_and_g2_watertight
 Upstreamable: yes: only a leader and rails already closed within the tolerance change
-Files: src/blend/fillet_section/section.rs base=bd4da06c09689acddb73c9c901d3cf2ce11c2d1fc133dc9fa466590e5cffb4c4 result=b1573016629a40857b17463a93c39dba0f4a887e645793667827ed9b21527d44
+Files: src/blend/fillet_section/section.rs base=bd4da06c09689acddb73c9c901d3cf2ce11c2d1fc133dc9fa466590e5cffb4c4 result=dabb0e8c69ebf5122a2d619ccb6e6063c402388af5ae4eda92d463271e3c7c95
 ---
 diff --git a/src/blend/fillet_section/section.rs b/src/blend/fillet_section/section.rs
-index a968fa7..ff17609 100644
+index a968fa7..3ed9f1f 100644
 --- a/src/blend/fillet_section/section.rs
 +++ b/src/blend/fillet_section/section.rs
 @@ -1612,7 +1612,6 @@ impl GnSectionFsg {
@@ -146,7 +146,7 @@ index a968fa7..ff17609 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -3359,4 +3451,50 @@ mod tests {
+@@ -3359,4 +3451,49 @@ mod tests {
          assert_eq!(e.upstream_status(), Some(crate::error::SM_ERR));
          assert!(e.is_unported_or_cancelled());
      }
@@ -181,15 +181,14 @@ index a968fa7..ff17609 100644
 +        let tol = 1.0e-3;
 +        let ends = |c: &BSplineCurve| {
 +            let (a, b) = interval(c);
-+            [a, b].map(|t| c.evaluate(t, 1, false, false).unwrap())
++            [a, b].map(|t| c.evaluate_point(t).unwrap())
 +        };
 +        let near = ring(1.0e-5);
 +        let closed = close_loop_leader(&near, &near, &near, tol)
 +            .unwrap()
 +            .expect("a gap under the tolerance is closed");
 +        let [start, end] = ends(&closed);
-+        assert_eq!(start[0], end[0]);
-+        assert!(start[1].cross(end[1]).length() <= 1.0e-12 * start[1].length() * end[1].length());
++        assert_eq!(start, end);
 +        // closed already, open by more than the tolerance, or on rails that stay open: as it was
 +        let (exact, open) = (ring(0.0), ring(1.0));
 +        assert!(close_loop_leader(&exact, &exact, &exact, tol).unwrap().is_none());

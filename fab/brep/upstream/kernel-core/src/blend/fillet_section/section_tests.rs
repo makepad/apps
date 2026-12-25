@@ -562,15 +562,14 @@
         let tol = 1.0e-3;
         let ends = |c: &BSplineCurve| {
             let (a, b) = interval(c);
-            [a, b].map(|t| c.evaluate(t, 1, false, false).unwrap())
+            [a, b].map(|t| c.evaluate_point(t).unwrap())
         };
         let near = ring(1.0e-5);
         let closed = close_loop_leader(&near, &near, &near, tol)
             .unwrap()
             .expect("a gap under the tolerance is closed");
         let [start, end] = ends(&closed);
-        assert_eq!(start[0], end[0]);
-        assert!(start[1].cross(end[1]).length() <= 1.0e-12 * start[1].length() * end[1].length());
+        assert_eq!(start, end);
         // closed already, open by more than the tolerance, or on rails that stay open: as it was
         let (exact, open) = (ring(0.0), ring(1.0));
         assert!(close_loop_leader(&exact, &exact, &exact, tol).unwrap().is_none());

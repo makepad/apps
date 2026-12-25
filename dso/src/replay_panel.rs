@@ -259,7 +259,7 @@ impl Instrument {
         }
         let ch = channel.unwrap_or(self.replay.channel);
         self.replay.channel = ch;
-        let frames = self.channel_frames();
+        let frames = self.acquired_frames();
         let f = frames[ch.index()]
             .as_ref()
             .ok_or_else(|| format!("CH{} has no current acquisition", ch.number()))?;

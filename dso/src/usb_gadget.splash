@@ -18,7 +18,7 @@ let Plate = SolidView{align: Align{x: 0.5 y: 0.5} show_bg: true
 let ModePill = Pill{padding: Inset{left: 6 right: 6}}
 // The app arranges the bars, the drawer and the soft keys for the pane's size.
 mod.widgets.UsbGadgetWorkspace = SolidView{
-    width: Fill height: Fill{weight: 3} flow: Down show_bg: true new_batch: true
+    width: Fill height: Fill{weight: 3} flow: Down show_bg: true cursor: MouseCursor.Default grab_key_focus: false new_batch: true
     // Dark on every theme: the labels and values on it are light.
     draw_bg +: {theme_glass: instance(#x3e2d51) pixel: fn(){return vec4(self.theme_glass.rgb * 0.34, 1.0)}}
     usb_bar := View{width: Fill height: Fit flow: Right

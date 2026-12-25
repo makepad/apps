@@ -1,5 +1,10 @@
 use super::*;
 
+/// A finger that came and went where it was: a view's own swipe begins eight points away.
+pub(super) fn is_tap(up: &FingerUpEvent) -> bool {
+    up.is_over && up.is_primary_hit() && !up.cancelled && up.time - up.capture_time < 0.5 && up.abs_start.distance(&up.abs) < 8.
+}
+
 impl MatchEvent for App {
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
         #[cfg(target_os = "macos")]
@@ -61,9 +66,14 @@ impl MatchEvent for App {
                 if let Some(plot) = plot.as_mut() { plot.move_swipe(cx, mv.abs, Some(mv.digit_id)); }
             }
             if let Some(up) = stage.finger_up(actions) {
-                let tap = up.is_over && up.is_primary_hit() && up.was_tap() && !up.cancelled && self.pane_accepts_input(cx, up.abs);
+                let tap = is_tap(&up) && self.pane_accepts_input(cx, up.abs);
                 let consumed = plot.as_mut().is_some_and(|plot| plot.finish_swipe(cx, up.abs, Some(up.digit_id), up.cancelled, tap));
-                if tap && !consumed && self.scope_stage.is_none() { inst(cx).plot_tap(Instant::now(), up.abs); }
+                if tap && !consumed && self.scope_stage.is_none() { inst(cx).plot_tap(up.time, up.abs); }
+            }
+            // The other panes of the scope screen open Settings with the same double tap.
+            for pane in [ids!(logic_pane), ids!(meter_panel), ids!(usb_gadget_workspace)] {
+                let Some(up) = self.panel.view(cx, pane).finger_up(actions).filter(is_tap) else { continue };
+                if inst(cx).focus && !self.on_usb_control(cx, up.abs) { inst(cx).plot_tap(up.time, up.abs); }
             }
         }
         for &id in clicks.as_slice() {
@@ -141,6 +151,7 @@ impl App {
     }
 
     fn settings_click(&mut self, cx: &mut Cx, id: LiveId, ch: Channel) {
+        if self.signal_click(cx, id, ch) { return; }
         let s = inst(cx);
         let command = match id {
             id!(system_tab) => {
@@ -178,8 +189,7 @@ impl App {
             id!(trig_force) => Control::ForceTrigger,
             id!(acq_run) | id!(quick_run) => Control::Running(true),
             id!(acq_stop) | id!(quick_stop) => Control::Running(false),
-            _ => if let Some(ratio) = choice_of(&PROBE_KEYS, id) { Control::ProbeRatio(ch, ratio) }
-                else if let Some(band) = choice_of(&BANDWIDTH_KEYS, id) { Control::Bandwidth(ch, band) }
+            _ => if let Some(band) = choice_of(&BANDWIDTH_KEYS, id) { Control::Bandwidth(ch, band) }
                 else if let Some(coupling) = choice_of(&COUPLING_KEYS, id) { Control::ChannelCoupling(ch, coupling) }
                 else if let Some(command) = choice_of(&TRIGGER_CHOICES, id) { command }
                 else if let Some(i) = CHANNEL_KEYS.iter().position(|(_, select)| *select == id) { Control::SelectChannel(CHANNELS[i]) }
@@ -246,6 +256,7 @@ impl App {
 #[cfg(test)]
 mod render_mode_tests {
     use super::*;
+    use makepad_widgets::event::{TouchPoint, TouchUpdateEvent};
 
     #[test]
     fn a_tap_on_a_closed_tab_only_opens_it_and_the_next_tap_switches_the_input() {
@@ -270,11 +281,77 @@ mod render_mode_tests {
         assert!(!usb(&mut cx));
     }
 
+    /// One quick touch, as the window delivers it.
+    fn tap(cx: &mut Cx, app: &mut App, start: f64, at: Vec2d) {
+        for (state, time) in [(TouchState::Start, start), (TouchState::Stop, start + 0.05)] {
+            let point = TouchPoint { state, abs: at, time, uid: 7, rotation_angle: 0., force: 1., radius: dvec2(1., 1.),
+                handled: Default::default(), sweep_lock: Default::default() };
+            let event = Event::TouchUpdate(TouchUpdateEvent { time, window_id: CxWindowPool::id_zero(), modifiers: Default::default(), touches: vec![point.clone()] });
+            let panel = app.panel.clone();
+            let actions = cx.capture_actions(|cx| panel.handle_event(cx, &event, &mut Scope::empty()));
+            cx.fingers.process_touch_update_end(&[point]);
+            app.handle_actions(cx, &actions);
+        }
+    }
+
+    #[test]
+    fn a_double_tap_on_every_pane_opens_settings_and_no_button_lies_over_the_scope() {
+        let on = |channels: [bool; 4]| Arc::new(Snapshot {
+            channel_enabled: Some(channels), active_channel: Some(Channel::Ch1), setup: Default::default(),
+            frames: Default::default(), frame: None, trigger: None, ethernet_ip: None, status: "Connected".into(),
+        });
+        for case in ["empty", "analog", "logic", "usb", "meter"] {
+            let (mut cx, mut app) = panels::panel_app();
+            let mut frame = panels::test_frame(&mut cx);
+            let s = inst(&mut cx);
+            if case != "empty" { s.accept_snapshot(on([true, true, false, false])); }
+            if case == "usb" { s.usb_channel(true); }
+            app.load_visible_panels(&mut cx);
+            app.tick(&mut cx, true);
+            let pane = match case {
+                "logic" => { app.mount_logic_pane(&mut cx); app.panel.widget(&cx, ids!(logic_pane)).set_visible(&mut cx, true); ids!(logic_pane) }
+                "meter" => {
+                    cx.with_vm(App::register_panels);
+                    app.mount(&mut cx, panels::METER);
+                    app.panel.widget(&cx, ids!(meter_panel)).set_visible(&mut cx, true);
+                    ids!(meter_panel)
+                }
+                "usb" => ids!(usb_gadget_workspace),
+                _ => ids!(scope_panel),
+            };
+            frame(&mut cx, &app.panel);
+            assert!(!app.panel.widget(&cx, ids!(controls_toggle)).visible(), "{case}");
+            let r = app.panel.widget(&cx, pane).area().rect(&cx);
+            assert!(r.size.x > 100. && r.size.y > 100., "{case} {r:?}");
+            // The USB bar's title; the middle of any other pane.
+            let at = if case == "usb" { app.panel.widget(&cx, ids!(usb_status)).area().rect(&cx).center() } else { r.center() };
+            tap(&mut cx, &mut app, 10., at);
+            assert!(inst(&mut cx).focus, "{case}: one tap");
+            tap(&mut cx, &mut app, 10.2, at + dvec2(12., -9.));
+            assert!(!inst(&mut cx).focus, "{case}: two taps");
+            app.tick(&mut cx, true);
+            assert!(!app.panel.widget(&cx, ids!(controls_toggle)).visible(), "{case}");
+        }
+    }
+
+    #[test]
+    fn two_taps_on_a_usb_control_stay_with_the_device() {
+        let (mut cx, mut app) = panels::panel_app();
+        let mut frame = panels::test_frame(&mut cx);
+        inst(&mut cx).usb_channel(true);
+        app.load_visible_panels(&mut cx);
+        app.tick(&mut cx, true);
+        frame(&mut cx, &app.panel);
+        let at = app.panel.widget(&cx, ids!(usb_deck)).area().rect(&cx).center();
+        assert!(app.on_usb_control(&mut cx, at));
+        for start in [10., 10.2] { tap(&mut cx, &mut app, start, at); }
+        assert!(inst(&mut cx).focus);
+    }
+
     #[test]
     fn touch_lock_cancels_pending_tap_and_scale_push_opens_active_input() {
         let mut state = Instrument::default();
-        let now = Instant::now();
-        state.plot_tap(now, dvec2(100.0, 50.0));
+        state.plot_tap(1., dvec2(100.0, 50.0));
         state.toggle_touch_lock();
         assert!(state.pending_plot_tap.is_none());
         assert!(state.touch_locked && state.focus && state.overlays_visible);
@@ -288,18 +365,16 @@ mod render_mode_tests {
     }
 
     #[test]
-    fn taps_keep_numbers_fixed_and_only_a_double_tap_on_the_same_channel_opens_settings() {
+    fn taps_keep_numbers_fixed_and_only_two_quick_taps_on_one_spot_open_settings() {
         for visible in [true, false] {
             let mut s = Instrument { overlays_visible: visible, ..Default::default() };
-            let start = Instant::now();
             let pos = dvec2(84., 64.);
-            s.plot_tap(start, pos);
-            s.remember_channel(Some(Channel::Ch2));
-            s.plot_tap(start + Duration::from_millis(80), pos);
+            s.plot_tap(1., pos);
+            s.plot_tap(1.08, pos + dvec2(60., 0.));
             assert!(s.focus);
-            s.plot_tap(start + Duration::from_secs(1), pos);
+            s.plot_tap(2., pos);
             assert!(s.focus);
-            s.plot_tap(start + Duration::from_millis(1120), pos);
+            s.plot_tap(2.12, pos);
             assert!(!s.focus);
             assert_eq!(s.overlays_visible, visible);
         }

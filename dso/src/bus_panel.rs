@@ -1,19 +1,40 @@
 use crate::{
     bus_decode::{Config, PinSource, Protocol, MAX_PARAMS, MAX_PINS},
+    bus_display::{self, Screen},
+    bus_measure::{self, Reading, MAX_READINGS},
     bus_record::Record,
+    capture::LogicSnapshot,
+    display_emu::detect::{DisplayCandidate, DisplayControllerSpec},
     protocols::signal::{auto_level, pair_level, ANALOG_INPUTS, LOGIC_LINES, PAIRS, PRESETS},
     record_history::Frames,
     *,
 };
 use makepad_widgets::makepad_platform::thread::{Class, FrameJob, TaskPool};
-use std::{fs, io::BufWriter, path::PathBuf};
+use std::{fs, io::BufWriter, path::PathBuf, sync::Weak};
 
+/// A record with what the views beside the event table show of it.
+struct Decoded {
+    record: Record,
+    readings: Vec<Reading>,
+    screen: Option<Result<Screen, String>>,
+    displays: Option<Result<Vec<DisplayCandidate>, String>>,
+}
 enum Completed {
-    Decoded(Record),
+    Decoded(Decoded),
+    Displays(Vec<DisplayCandidate>),
+    Shown(Screen),
     Found(Option<usize>),
     Saved(PathBuf),
     /// The measured threshold and hysteresis of each analog pin, or none for a flat one.
     Levels(Vec<(usize, Option<(f32, f32)>)>),
+}
+/// What the panel shows of the captured record.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum View {
+    #[default]
+    Events,
+    Measurements,
+    Display,
 }
 #[derive(Default)]
 pub struct Inspector {
@@ -34,6 +55,16 @@ pub struct Inspector {
     compact: bool,
     revision: u64,
     task: Option<(u64, FrameJob<Result<Completed, String>>)>,
+    pub view: View,
+    /// Each new acquisition is decoded while the measurements or the display are in view.
+    pub live: bool,
+    /// The acquisition decoded for them last, and whether the running task is such a decode.
+    followed: Option<u64>,
+    following: bool,
+    pub readings: Vec<Reading>,
+    pub displays: Vec<DisplayCandidate>,
+    pub screen: Option<Arc<Screen>>,
+    picture: Option<Picture>,
 }
 pub const ROWS: usize = 4;
 /// The levels of the first single-ended analog pin. A pair's say nothing about the next pin.
@@ -82,9 +113,13 @@ impl Inspector {
         if old.protocol != c.protocol {
             self.store(old);
             self.pin = 0;
+            self.displays.clear();
+            self.screen = None;
         }
         self.revision = self.revision.wrapping_add(1);
         self.table = None;
+        self.readings.clear();
+        self.followed = None;
         self.selected = 0;
         self.page = 0;
         self.detail = false;
@@ -96,9 +131,11 @@ impl Inspector {
         label: &str,
         job: impl FnOnce() -> Result<Completed, String> + Send + 'static,
     ) -> Result<(), String> {
-        if self.task.is_some() {
+        // What the user asks for comes before the next live record.
+        if self.task.is_some() && !self.following {
             return Err("Bus analysis is busy".into());
         }
+        self.following = false;
         self.task = Some((
             self.revision,
             pool.submit_frame_job(Class::Background, job)
@@ -120,7 +157,7 @@ impl Inspector {
             return true;
         }
         match done.map_err(|e| e.to_string()).and_then(|v| v) {
-            Ok(Completed::Decoded(r)) => {
+            Ok(Completed::Decoded(Decoded { record: r, readings, screen, displays })) => {
                 self.message = if r.events().is_empty() {
                     "No complete bus traffic found".into()
                 } else if r.decoded.truncated() {
@@ -129,9 +166,24 @@ impl Inspector {
                     String::new()
                 };
                 self.table = Some(Arc::new(r));
+                self.readings = readings;
                 self.page = 0;
                 self.selected = 0;
                 self.detail = false;
+                if let Some(screen) = screen { self.show_screen(screen) }
+                match displays {
+                    Some(Ok(found)) => self.found(found),
+                    Some(Err(e)) => self.message = e,
+                    None => {}
+                }
+            }
+            Ok(Completed::Displays(found)) => {
+                self.message.clear();
+                self.found(found);
+            }
+            Ok(Completed::Shown(screen)) => {
+                self.message.clear();
+                self.show_screen(Ok(screen));
             }
             Ok(Completed::Found(Some(i))) => {
                 self.page = i / self.rows() * self.rows();
@@ -158,6 +210,32 @@ impl Inspector {
             }
         }
         true
+    }
+    fn found(&mut self, displays: Vec<DisplayCandidate>) {
+        if displays.is_empty() {
+            self.message = "No display recognised. Choose the controller by hand".into();
+        }
+        self.displays = displays;
+    }
+    fn show_screen(&mut self, screen: Result<Screen, String>) {
+        match screen {
+            Ok(screen) => self.screen = Some(Arc::new(screen)),
+            Err(e) => self.message = e,
+        }
+    }
+    /// Starts a display from its power-on state and gives it the captured traffic.
+    pub fn apply_display(&mut self, pool: &TaskPool, spec: DisplayControllerSpec) -> Result<(), String> {
+        let table = self.table.clone();
+        self.start(pool, "Drawing the display…", move || {
+            let screen = Screen::new(spec);
+            table.map_or(Ok(None), |r| screen.after(&r).map(Some)).map(|shown| Completed::Shown(shown.unwrap_or(screen)))
+        })
+    }
+    /// The controller after the applied one, among those the protocol can drive.
+    fn next_display(&self) -> Option<DisplayControllerSpec> {
+        let choices = bus_display::choices(self.config.protocol);
+        let now = self.screen.as_ref().and_then(|s| choices.iter().position(|c| *c == s.spec));
+        choices.get(now.map_or(0, |i| (i + 1) % choices.len())).copied()
     }
     pub fn select(&mut self, i: usize) -> bool {
         if self.table.as_ref().is_none_or(|r| i >= r.events().len()) {
@@ -260,27 +338,83 @@ fn event_text(table: &Record, e: &bus_decode::Event) -> String {
 pub fn measure_levels(cx: &mut Cx) -> Result<(), String> {
     let pool = cx.task_pool();
     let s = inst(cx);
-    let frames = s.channel_frames();
+    let frames = s.acquired_frames();
     s.dirty = true;
     s.bus.measure_levels(&pool, frames)
 }
 
-pub fn capture(cx: &mut Cx) -> Result<(), String> {
+/// The job that decodes a record, measures it and passes it on to the display.
+fn decode(c: Config, frames: Frames, logic: Arc<LogicSnapshot>, screen: Option<Arc<Screen>>, detect: bool) -> Result<Completed, String> {
+    let record = Record::capture(c, frames, logic)?;
+    Ok(Completed::Decoded(Decoded {
+        readings: bus_measure::readings(&record),
+        screen: screen.map(|s| s.after(&record)),
+        displays: detect.then(|| bus_display::detect(&record)),
+        record,
+    }))
+}
+
+fn capture_for(cx: &mut Cx, detect: bool) -> Result<(), String> {
     let pool = cx.task_pool();
     let s = inst(cx);
     let c = s.bus.config;
-    let frames = s.channel_frames();
+    let frames = s.acquired_frames();
     let logic = s.capture.as_ref().ok_or("Acquisition unavailable")?.logic();
-    s.bus.start(&pool, "Decoding captured samples…", move || {
-        Record::capture(c, frames, logic).map(Completed::Decoded)
-    })?;
+    let screen = s.bus.screen.clone();
+    s.bus.start(&pool, "Decoding captured samples…", move || decode(c, frames, logic, screen, detect))?;
     s.bus.table = None;
     s.bus.detail = false;
     s.dirty = true;
     Ok(())
 }
+pub fn capture(cx: &mut Cx) -> Result<(), String> {
+    capture_for(cx, false)
+}
+
+/// Names the displays the captured record could be for, capturing one first when there is none.
+pub fn detect_displays(cx: &mut Cx) -> Result<(), String> {
+    let pool = cx.task_pool();
+    let s = inst(cx);
+    let Some(table) = s.bus.table.clone() else { return capture_for(cx, true) };
+    s.dirty = true;
+    s.bus.start(&pool, "Looking for a display…", move || bus_display::detect(&table).map(Completed::Displays))
+}
+
+/// Decodes the newest acquisition once, while its measurements or its display are in view.
+fn follow(cx: &mut Cx) {
+    let pool = cx.task_pool();
+    let s = inst(cx);
+    if !s.bus.live || s.bus.view == View::Events || s.bus.busy() { return }
+    let Some(logic) = s.capture.as_ref().map(|c| c.logic()) else { return };
+    let c = s.bus.config;
+    let newest = match c.pins.iter().find_map(|p| p.inputs()) {
+        Some((ch, _)) => s.acquired().and_then(|a| a.frames[usize::from(ch)].as_ref()).map(|f| f.hardware_frames),
+        None => logic.trace.as_ref().map(|t| t.hardware_frames),
+    };
+    if newest.is_none() || newest == s.bus.followed { return }
+    let (frames, screen) = (s.acquired_frames(), s.bus.screen.clone());
+    let message = std::mem::take(&mut s.bus.message);
+    if s.bus.start(&pool, &message, move || decode(c, frames, logic, screen, false)).is_ok() {
+        (s.bus.following, s.bus.followed) = (true, newest);
+    }
+}
 
 const EVENT_ROWS: [LiveId; ROWS] = [id!(bus_row0), id!(bus_row1), id!(bus_row2), id!(bus_row3)];
+const VIEW_KEYS: [(LiveId, View); 3] =
+    [(id!(bus_view_events), View::Events), (id!(bus_view_measure), View::Measurements), (id!(bus_view_display), View::Display)];
+/// Name and value of each measurement, two to a row.
+const READING_ROWS: [LiveId; MAX_READINGS / 2] = [id!(bus_m_row0), id!(bus_m_row1), id!(bus_m_row2), id!(bus_m_row3), id!(bus_m_row4)];
+const READING_IDS: [(LiveId, LiveId); MAX_READINGS] = [
+    (id!(bus_m0_name), id!(bus_m0)), (id!(bus_m1_name), id!(bus_m1)), (id!(bus_m2_name), id!(bus_m2)), (id!(bus_m3_name), id!(bus_m3)),
+    (id!(bus_m4_name), id!(bus_m4)), (id!(bus_m5_name), id!(bus_m5)), (id!(bus_m6_name), id!(bus_m6)), (id!(bus_m7_name), id!(bus_m7)),
+    (id!(bus_m8_name), id!(bus_m8)), (id!(bus_m9_name), id!(bus_m9)),
+];
+/// Row, name, evidence and key of each display found.
+const FOUND: [[LiveId; 4]; 3] = [
+    [id!(bus_found0), id!(bus_found0_name), id!(bus_found0_why), id!(bus_apply0)],
+    [id!(bus_found1), id!(bus_found1_name), id!(bus_found1_why), id!(bus_apply1)],
+    [id!(bus_found2), id!(bus_found2_name), id!(bus_found2_why), id!(bus_apply2)],
+];
 const HEX_KEYS: [LiveId; 16] = [
     id!(bus_hex_0), id!(bus_hex_1), id!(bus_hex_2), id!(bus_hex_3), id!(bus_hex_4), id!(bus_hex_5),
     id!(bus_hex_6), id!(bus_hex_7), id!(bus_hex_8), id!(bus_hex_9), id!(bus_hex_a), id!(bus_hex_b),
@@ -344,6 +478,35 @@ fn next_input(c: &Config, pin: usize, kind: Input, level: (f32, f32), forward: b
 }
 /// Dead bands in volts, for a tap.
 const HYSTERESIS: [f32; 7] = [0., 0.02, 0.05, 0.1, 0.2, 0.3, 0.5];
+
+/// The picture of a screen, in the texture of the one before it when that has its size.
+struct Picture { of: Weak<Screen>, size: (usize, usize), texture: Texture }
+
+/// Uploads a screen once, when it is new.
+fn show_screen(cx: &mut Cx, image: &WidgetRef, screen: Option<&Arc<Screen>>) {
+    let picture = inst(cx).bus.picture.take();
+    let Some(screen) = screen else { return image.as_image().set_texture(cx, None) };
+    let of = Arc::downgrade(screen);
+    let texture = match picture {
+        Some(p) if p.of.ptr_eq(&of) => p.texture,
+        Some(p) if p.size == screen.size => {
+            let mut pixels = p.texture.take_vec_u32(cx);
+            pixels.clear();
+            pixels.extend_from_slice(&screen.pixels);
+            p.texture.put_back_vec_u32(cx, pixels, None);
+            image.redraw(cx);
+            p.texture
+        }
+        _ => {
+            let (width, height) = screen.size;
+            let format = TextureFormat::VecBGRAu8_32 { width, height, data: Some(screen.pixels.clone()), updated: TextureUpdated::Full };
+            image.redraw(cx);
+            Texture::new_with_format(cx, format)
+        }
+    };
+    image.as_image().set_texture(cx, Some(texture.clone()));
+    inst(cx).bus.picture = Some(Picture { of, size: screen.size, texture });
+}
 
 impl App {
     pub fn handle_bus(&mut self, cx: &mut Cx, actions: &Actions) {
@@ -411,6 +574,14 @@ impl App {
                 return capture(cx);
             }
             id!(bus_find) => return self.bus_find(cx),
+            id!(bus_live) => b.live = !b.live,
+            id!(bus_detect) => return detect_displays(cx),
+            id!(bus_display_next) => {
+                if let Some(spec) = b.next_display() {
+                    let pool = cx.task_pool();
+                    return edit(cx).bus.apply_display(&pool, spec);
+                }
+            }
             id!(bus_export) => {
                 let pool = cx.task_pool();
                 return edit(cx).bus.export(&pool);
@@ -419,6 +590,13 @@ impl App {
                 let key = |keys: &[LiveId]| keys.iter().position(|key| *key == id);
                 if let Some(row) = key(&EVENT_ROWS) {
                     b.select(b.page + row);
+                } else if let Some(view) = choice_of(&VIEW_KEYS, id) {
+                    b.view = view;
+                    b.picking = false;
+                    self.bus_config_open = false;
+                } else if let Some(found) = FOUND.iter().position(|row| row[3] == id).and_then(|i| b.displays.get(i)) {
+                    let (spec, pool) = (found.spec, cx.task_pool());
+                    return edit(cx).bus.apply_display(&pool, spec);
                 } else if let Some(i) = key(&PROTOCOL_KEYS) {
                     c = b.setup(Protocol::ALL[i]);
                     b.picking = false;
@@ -472,6 +650,7 @@ impl App {
     }
 
     pub fn show_bus(&self, cx: &mut Cx) {
+        follow(cx);
         let compact = self.ui.window(cx, ids!(main_window)).get_inner_size(cx).y < 540.;
         let b = &mut inst(cx).bus;
         if compact != b.compact {
@@ -482,7 +661,9 @@ impl App {
         let (table, message) = (b.table.clone(), b.message.clone());
         let (picking, pin) = (b.picking, b.pin);
         let config = self.bus_config_open && !picking;
-        let events = !config && !picking && table.is_some();
+        let (view, live, open) = (b.view, b.live, !config && !picking);
+        let (readings, displays, screen) = (b.readings.clone(), b.displays.clone(), b.screen.clone());
+        let events = open && view == View::Events && table.is_some();
         let keypad = self.bus_keypad_open && events && !detail;
 
         let ui = &mut self.panel.ui(cx);
@@ -500,6 +681,9 @@ impl App {
         ui.show(id!(bus_commands), (!detail || config || picking) && !keypad)
             .show(id!(bus_picker), picking)
             .show(id!(bus_controls), config)
+            .show(id!(bus_views), open && !keypad && !(events && detail))
+            .show(id!(bus_measurements), open && view == View::Measurements && !readings.is_empty())
+            .show(id!(bus_display), open && view == View::Display)
             .show(id!(bus_events_table), events && !detail && !keypad)
             .show(id!(bus_detail), events && detail)
             .show(id!(bus_navigation), events && !keypad)
@@ -541,6 +725,38 @@ impl App {
         ui.show(id!(bus_params0), !spec.params.is_empty()).show(id!(bus_params1), spec.params.len() > MAX_PARAMS / 2);
         for (i, id) in PARAM_KEYS.into_iter().enumerate() {
             ui.text_or_hide(id, spec.params.get(i).map(|p| p.text(c.params[i])));
+        }
+        for (id, choice) in VIEW_KEYS {
+            ui.active(id, open && choice == view);
+        }
+        ui.active(id!(bus_live), live).enable(id!(bus_live), view != View::Events);
+        if view == View::Measurements {
+            for (row, id) in READING_ROWS.into_iter().enumerate() {
+                ui.show(id, readings.len() > 2 * row);
+            }
+            for (i, (name, value)) in READING_IDS.into_iter().enumerate() {
+                let (label, text) = readings.get(i).map_or(("", ""), |(label, text)| (*label, text.as_str()));
+                ui.text(name, label).text(value, text);
+            }
+        }
+        if view == View::Display {
+            let applied = screen.as_ref().map(|s| s.spec);
+            for (i, [row, name, why, apply]) in FOUND.into_iter().enumerate() {
+                let found = displays.get(i);
+                ui.show(row, found.is_some());
+                let Some(found) = found else { continue };
+                let is_applied = applied == Some(found.spec);
+                ui.text(name, bus_display::candidate_text(found)).text(why, bus_display::evidence(found))
+                    .text(apply, if is_applied { "Applied" } else { "Apply" }).active(apply, is_applied);
+            }
+            let hint = bus_display::hint(&c);
+            ui.show(id!(bus_display_hint), displays.is_empty() || !hint.is_empty())
+                .text(id!(bus_display_hint), if hint.is_empty() { "Auto-Detect names the display from its traffic. Or step through the controllers by hand." } else { hint })
+                .text(id!(bus_display_next), "Next controller");
+            ui.text(id!(bus_screen_name), applied.map_or_else(|| "No display yet".into(), |spec| bus_display::spec_text(&spec)))
+                .text(id!(bus_screen_note), screen.as_ref().map_or_else(String::new, |s| s.text()))
+                .text(id!(bus_screen_load), bus_measure::summary(&readings));
+            show_screen(ui.cx, &ui.at(id!(bus_screen)), screen.as_ref());
         }
         let Some(r) = &table else { return };
         for (i, id) in EVENT_ROWS.into_iter().enumerate() {
@@ -624,6 +840,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_tap_finds_the_display_and_another_applies_it() {
+        use crate::bus_measure::tests::{i2c, record};
+        let (mut cx, mut app) = crate::panels::panel_app();
+        (app.settings_logic, app.settings_bus) = (true, true);
+        inst(&mut cx).set_focus(false);
+        app.load_visible_panels(&mut cx);
+        let setup = [0x78u8, 0x00, 0xAE, 0xA8, 0x3F, 0x8D, 0x14, 0x20, 0x00, 0xDA, 0x12, 0x81, 0xCF, 0xD9, 0xF1, 0xDB, 0x40, 0xA4, 0xA6, 0xAF];
+        let picture = [[0x78, 0x40].as_slice(), &[0xFF; 1024]].concat();
+        let r = record(Config::default(), i2c(&[&setup, &picture], true), 2.5e-7);
+        let settle = |cx: &mut Cx, app: &App| {
+            while !inst(cx).bus.drain() {
+                std::thread::yield_now();
+            }
+            app.show_bus(cx);
+        };
+        let bus = &mut inst(&mut cx).bus;
+        (bus.readings, bus.table) = (bus_measure::readings(&r), Some(Arc::new(r)));
+        key(&mut app, &mut cx, id!(bus_view_measure));
+        let shown = |cx: &Cx, app: &App, id: LiveId| (app.panel.widget(cx, &[id]).visible(), app.panel.widget(cx, &[id]).text());
+        assert_eq!(shown(&cx, &app, id!(bus_m0)), (true, "400.0 kHz".into()));
+        assert!(!shown(&cx, &app, id!(bus_events_table)).0);
+        key(&mut app, &mut cx, id!(bus_view_display));
+        key(&mut app, &mut cx, id!(bus_detect));
+        settle(&mut cx, &app);
+        assert_eq!(shown(&cx, &app, id!(bus_found0_name)), (true, "SSD1306 128×64 · 0x3C · high".into()));
+        assert!(inst(&mut cx).bus.screen.is_none());
+        key(&mut app, &mut cx, id!(bus_apply0));
+        settle(&mut cx, &app);
+        assert_eq!(shown(&cx, &app, id!(bus_apply0)).1, "Applied");
+        assert_eq!(shown(&cx, &app, id!(bus_screen_note)).1, "On · brightness 81 % · 2 packets");
+        assert!(app.panel.widget(&cx, ids!(bus_screen)).as_image().has_texture());
+        // Another protocol has other displays.
+        key(&mut app, &mut cx, id!(bus_proto));
+        key(&mut app, &mut cx, id!(bus_p1));
+        let bus = &inst(&mut cx).bus;
+        assert!(bus.screen.is_none() && bus.displays.is_empty() && bus.readings.is_empty());
     }
 
     #[test]

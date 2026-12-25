@@ -28,7 +28,7 @@ use std::{
     cell::RefCell,
     f64::consts::{PI, TAU},
     rc::Rc,
-    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
+    sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, Arc, Mutex},
 };
 
 /// The generator's table length.
@@ -673,6 +673,9 @@ pub struct BenchCancel(Arc<CancelState>);
 #[derive(Default)]
 struct CancelState {
     cancelled: AtomicBool,
+    /// Checks so far.
+    passed: AtomicUsize,
+    failed: AtomicUsize,
     /// The script's, while one runs.
     script: Mutex<Option<ScriptInterrupt>>,
 }
@@ -684,6 +687,11 @@ impl BenchCancel {
     }
 
     pub fn cancelled(&self) -> bool { self.0.cancelled.load(Ordering::Acquire) }
+
+    /// The checks passed and failed so far, for whoever watches the run.
+    pub fn progress(&self) -> (usize, usize) {
+        (self.0.passed.load(Ordering::Relaxed), self.0.failed.load(Ordering::Relaxed))
+    }
 
     fn check(&self) -> Result<(), String> {
         if self.cancelled() { Err("The run was cancelled".into()) } else { Ok(()) }
@@ -816,6 +824,8 @@ impl<D: BenchDriver> BenchSession<D> {
     pub fn assert_in_range(&mut self, name: &str, measured: f64, min: f64, max: f64, unit: &str) -> bool {
         let passed = measured >= min && measured <= max;
         *if passed { &mut self.report.passed } else { &mut self.report.failed } += 1;
+        let count = if passed { &self.cancel.0.passed } else { &self.cancel.0.failed };
+        count.fetch_add(1, Ordering::Relaxed);
         self.report.checks.push(CheckResult { name: name.into(), measured, min, max, unit: unit.into(), passed });
         passed
     }

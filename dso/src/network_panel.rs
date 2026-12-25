@@ -39,13 +39,15 @@ mod pairing {
     }
     impl App {
         pub(super) fn stage_pairing(&self, _cx: &mut Cx) {}
-        pub(super) fn show_pairing(&self, cx: &mut Cx, _host_ip: Option<Ipv4Addr>, _local: bool) {
+        pub(super) fn show_pairing(&self, cx: &mut Cx, _host_ip: Option<Ipv4Addr>, _local: bool, _shown: bool) {
             self.panel.widget(cx, ids!(pair_section)).set_visible(cx, false);
         }
         pub(super) fn pairing_click(&self, _cx: &mut Cx, _id: LiveId) -> bool { false }
     }
 }
 
+/// Only the stock instrument has SSH and an address allowlist to manage: MakepadOS runs no shell.
+const SSH_ADMIN: bool = cfg!(all(target_os = "linux", not(makepad_os)));
 const TAP_WINDOW: Duration = Duration::from_secs(4);
 const LOCAL_POLL: Duration = Duration::from_secs(4);
 const REMOTE_POLL: Duration = Duration::from_secs(15);
@@ -161,6 +163,11 @@ pub(super) struct Panel {
     local: bool,
     #[cfg(not(target_arch = "wasm32"))]
     browser: browser::Shown,
+    /// What became of the last tap on a browser link's keys.
+    #[cfg(not(target_arch = "wasm32"))]
+    link_notice: String,
+    /// The first card shows pairing in place of the address.
+    pairing_shown: bool,
     data: Option<Status>,
     last_ok: Option<Instant>,
     next: Option<Instant>,
@@ -183,8 +190,17 @@ impl Panel {
             self.open = open;
             self.draft = Default::default();
             self.notice.clear();
+            #[cfg(not(target_arch = "wasm32"))]
+            self.link_notice.clear();
             self.next = None;
         }
+    }
+    /// Whether a browser can use, or uses, a single-use link.
+    pub(super) fn link_active(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.browser.active }
+        #[cfg(target_arch = "wasm32")]
+        { false }
     }
     pub(super) fn verified_ipv4(&self) -> Option<Ipv4Addr> {
         if !self.open
@@ -665,7 +681,10 @@ impl App {
             };
             labels.push((id!(network_confirm), action.into()));
         }
+        // The pairing card shows a notice while it is on screen.
+        let cards = !review && !editing && !picking;
         let note = match p.error.as_str() {
+            "" if cards => String::new(),
             "" => p.notice.clone(),
             "pending" => "Reading the instrument’s network settings…".into(),
             error => error.into(),
@@ -674,12 +693,21 @@ impl App {
         let lan_changed = editing && info.is_some_and(|s| list != s.pending_ipv4.as_deref().unwrap_or(&s.policy.allowed_ipv4));
         let subnets = list.len();
         let has_info = info.is_some();
+        let ssh_admin = SSH_ADMIN && (has_info || p.local);
+        let pairing_shown = p.pairing_shown;
+        let foot = if !p.notice.is_empty() { p.notice.clone() } else { "• Pairing requires a tap on the scope touchscreen".into() };
         let add_ready = !p.draft.entry.is_empty();
         let ui = &mut self.panel.ui(cx);
         for (id, text) in labels {
             ui.text(id, text);
         }
-        ui.show(id!(network_main), !review && !editing && !picking)
+        ui.show(id!(remote_cards), cards)
+            .active(id!(remote_lan), !pairing_shown)
+            .active(id!(remote_pair), pairing_shown)
+            .show(id!(web_section), !pairing_shown)
+            .text(id!(pair_foot), foot)
+            .show(id!(network_admin), ssh_admin)
+            .show(id!(network_main), cards)
             .show(id!(network_editor), !review && editing)
             .show(id!(network_key_picker), !review && picking)
             .show(id!(network_review), review)
@@ -701,7 +729,7 @@ impl App {
             .enable(id!(network_add), add_ready)
             .enable(id!(network_lan_review), writable && lan_changed)
             .enable(id!(network_refresh), idle);
-        self.show_pairing(cx, host_ip, !remote);
+        self.show_pairing(cx, host_ip, !remote, pairing_shown);
         self.show_browser(cx, host_ip);
     }
     pub(super) fn handle_network(&self, cx: &mut Cx, actions: &Actions) {
@@ -720,6 +748,14 @@ impl App {
         match id {
             id!(network_refresh) => {
                 inst(cx).network.next = None;
+                return;
+            }
+            id!(remote_lan) | id!(remote_pair) => {
+                let p = &mut edit(cx).network;
+                p.pairing_shown = id == id!(remote_pair);
+                p.notice.clear();
+                // A one-time code must not stay valid off screen.
+                if !p.pairing_shown { p.hide_code(); }
                 return;
             }
             _ => {}
@@ -1033,6 +1069,38 @@ mod tests {
             allowlist_editable: true,
             pending_ipv4: None,
         }
+    }
+    /// The Remote page has the address and the single-use link side by side, pairing behind one
+    /// tap, and SSH only where there is any. A link asked for by anything but a finger on the
+    /// scope says what it needs.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn remote_page_shows_links_and_pairing_and_a_refused_link_says_why() {
+        let (mut cx, mut app) = panels::panel_app();
+        let mut frame = panels::test_frame(&mut cx);
+        inst(&mut cx).network_menu(true);
+        app.load_visible_panels(&mut cx);
+        app.tick(&mut cx, true);
+        frame(&mut cx, &app.panel);
+        let shown = |cx: &Cx, app: &App, id: LiveId| app.panel.widget(cx, &[id]).visible();
+        let text = |cx: &Cx, app: &App, id: LiveId| app.panel.widget(cx, &[id]).text();
+        assert_eq!(app.settings_below(inst(&mut cx)), Some(("System", "Remote")));
+        assert!(shown(&cx, &app, id!(web_section)) && !shown(&cx, &app, id!(pair_section)));
+        assert!(!shown(&cx, &app, id!(network_admin)), "nothing has SSH to manage here");
+        app.network_click(&mut cx, id!(remote_pair));
+        app.show_network(&mut cx);
+        assert!(!shown(&cx, &app, id!(web_section)) && shown(&cx, &app, id!(pair_section)));
+
+        inst(&mut cx).network.local = true;
+        assert!(app.browser_click(&mut cx, id!(web_link_new)));
+        app.show_browser(&mut cx, None);
+        assert_eq!(text(&cx, &app, id!(web_link_foot)), "Tap Show Link on the scope touchscreen to create a remote link");
+        assert!(!inst(&mut cx).network.link_active(), "a refused tap makes no link");
+        inst(&mut cx).network_menu(false);
+        assert!(inst(&mut cx).network.link_notice.is_empty());
+        let system = panels::source("system_panel");
+        assert_eq!(system.matches("text: \"Displays & HDMI\"").count(), 1);
+        assert!(!system.contains("SSH"));
     }
     #[test]
     fn reviewed_state_expires_on_page_close_or_host_revision_change() {

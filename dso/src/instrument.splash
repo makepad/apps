@@ -109,7 +109,7 @@ mod.dso.layout(SolidView{
             fps_value := Caption{text: "— FPS" draw_text.color: #xe9eeef}
         }
         touch_unlock := ControlsKey{visible: false width: 125 text: "Unlock touch"}
-        controls_toggle := ControlsKey{text: "Settings"}
+        controls_toggle := ControlsKey{visible: false text: "Close"}
     }
     }
     fixture_mount := Mount{}

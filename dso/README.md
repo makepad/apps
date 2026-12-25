@@ -114,7 +114,7 @@ ssh -T root@scope-host 'dso-boot eval' < my-panel.splash
 | `persistence(bool)`, `glow(bool)` | Select Phosphor with `true`, or Trace with `false`. Each captured sweep fades toward green with a 450 ms intensity half-life. Set `phosphor_tail_color` on `DsoPlot` to change the aged hue. `status().persistence` and `status().glow` are true only in Phosphor mode |
 | `trace_color(color)`, `layout(widget)` | Restyle the trace or replace the live panel |
 
-On the Rigol and Mac the waveform opens edge to edge. Tap a pane to focus its channel for the dials. Set the on-grid readouts under **System → Numbers**. Double-tap the same spot to open Settings, which take the whole screen. Swipe left or right within a pane to move through its channel's swipe set. Release past a quarter-pane width to commit. Close Settings with **✕**, **Escape** or Horizontal Menu. On Mac, drag the empty area beside the traffic lights to move the window.
+On the Rigol and Mac the waveform opens edge to edge. Tap a pane to focus its channel for the dials. Set the on-grid readouts under **System → Numbers**. Double-tap anywhere, also on a meter, the logic lines or a USB device, to open Settings, which take the whole screen. Swipe left or right within a pane to move through its channel's swipe set. Release past a quarter-pane width to commit. Close Settings with **✕**, **Escape** or Horizontal Menu. On Mac, drag the empty area beside the traffic lights to move the window.
 
 The **Views** tab of Settings shows the live scope above the timebase, the pane layout and Run, Stop and Single. A CH tab has the channel's ten views and its input. Tap a view to show it. The round key beside it puts it in the swipe set or takes it out, and its number is the view's place. **← Earlier** and **Later →** move the view shown. The sets are kept across restarts.
 
@@ -161,7 +161,7 @@ The `--extended` option includes the confirmed trigger configuration for the vie
 
 ### In a browser
 
-A running DSO serves its own panel as a web app: at `http://rigol.local/` on the instrument, which announces that name over mDNS, and at `http://<address>:8080/` on a desktop. The address is in the startup log and, with a QR code, under System › Network & SSH. While the name cannot be announced, as when another program holds the mDNS port, the page shows the numeric address instead. `--web-port N` or `MAKEPAD_DSO_WEB_PORT` chooses another port, and 0 turns the server off. Anyone who can reach that port sees the waveforms and can change the settings, as with the LAN stream. A DSO that only views another one's stream serves nothing: open the page of the one attached to the instrument.
+A running DSO serves its own panel as a web app: at `http://rigol.local/` on the instrument, which announces that name over mDNS, and at `http://<address>:8080/` on a desktop. The address is in the startup log and, with a QR code, under System › Remote. While the name cannot be announced, as when another program holds the mDNS port, the page shows the numeric address instead. `--web-port N` or `MAKEPAD_DSO_WEB_PORT` chooses another port, and 0 turns the server off. Anyone who can reach that port sees the waveforms and can change the settings, as with the LAN stream. A DSO that only views another one's stream serves nothing: open the page of the one attached to the instrument.
 
 From another network, tap **Show Link** on the same page and scan the code. The link admits one browser, which then talks to the instrument directly over an encrypted WebRTC connection. A link nobody used ends after ten minutes. **End Link** ends it at once.
 
@@ -175,14 +175,26 @@ dho900-img pack … --web-client web-clients
 The acquisition service owns the FPGA, ADC and calibration data. This app talks to the installed OOS process over its published SCPI interface and decodes the documented front-panel UART frames. The OOS source references for this integration are the [v0.1.14 command set](https://github.com/dekajoule/oos/blob/v0.1.14/docs/scpi.md) and [DHO front-panel protocol](https://github.com/dekajoule/oos/blob/v0.1.14/docs/protocols/frontpanel.md).
 
 
-### Stereo X–Y
+### X–Y and math
 
-Open an analog input tab in Settings and tap **Stereo X–Y**. X and Y default to CH1 and CH2. The two selectors in **View tools** edit only the open tab's plot. Selecting the opposite input swaps the axes. Enable each required physical input with its own switch.
+Open an analog input tab in Settings and tap **X–Y · Math**. X and Y default to CH1 and CH2. The two selectors in **View tools** edit only the open tab's plot. Selecting the opposite input swaps the axes. Enable each required physical input with its own switch.
 
 Each graticule uses the selected X and Y inputs’ volts/div and offsets. A line joins consecutive paired voltages from the same acquired record. The viewer accepts matching sample counts, time increments and origins. On supported OOS companions it requests a bounded page of raw samples when the normal display record contains only independent minima and maxima. The panel reports unavailable data while waiting for a usable pair. A streamed viewer can request this metadata and raw data with `dso-stream --phase` or `--phase-logic`.
 
 Use `mod.dso.phase_inputs(3, 1, 2)` and `mod.dso.channel_render_mode(3, "xy")` to configure the CH3 pane from Splash. Its readback is `status().channels.ch3.phase_x` and `.phase_y`. The scrolling FFT picker is named **Spectrogram**. It accepts `spectrogram`, `spectrum_scroll` and `fft_scroll` as mode inputs.
 
+
+**Math trace** in **View tools** shows `A op B` over time in the same pane, where A and B are the X and Y inputs: `A − B`, `A + B`, `A × B`, `A / B`, `|A − B|`, `dA/dt` or `∫A dt`. **B delay** shifts B in steps down to parts of a sample, and **Zero** takes the shift out. The scale and readings carry the unit of the result. From Splash: `mod.dso.math(1, "sub", 2e-7)`.
+
+### Prefilters and probe types
+
+The **prefilter** card in **View tools** cleans one channel's records before they are drawn and measured: a 50 or 60 Hz notch, low-pass, high-pass, band-pass, boxcar or median, with its corner or length. The filter in use is named in the channel's label and beside **Analog input**. It never changes the instrument, and bus decoding, the recorder and the RAW tools keep the unfiltered samples.
+
+**Probe → More** has the other voltage ratios, current probes and differential probes. A current probe makes its channel read in amperes. Filters, math and probe types belong to the screen they are set on; the instrument and other viewers keep their own.
+
+### Bus measurements and displays
+
+**LA → Bus decode** shows a captured record as **Events**, **Measurements** or **Display Emu**. The measurements are the clock or bit rate, pulse widths, load, frames, acknowledges and errors. **Auto-Detect** in **Display Emu** names the display the traffic is for, and **Apply** draws its screen: SSD1306, SH1106, ST7789, ST7735, ILI9341, HD44780, MAX7219, APA102 and WS2812. An OLED or TFT on SPI needs its D/C line as an input. **Live** follows each new acquisition.
 
 ### Analog input settings
 

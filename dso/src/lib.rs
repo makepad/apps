@@ -102,6 +102,8 @@ mod bus_log;
 mod bus_record;
 mod bus_panel;
 mod bus_timeline;
+mod bus_measure;
+mod bus_display;
 mod protocols;
 mod record_history;
 mod raw_record;
@@ -118,6 +120,8 @@ mod plot;
 mod spectrum;
 pub mod script_bench;
 mod splash_api;
+mod conditioning;
+mod signal_panel;
 mod stream;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -127,6 +131,7 @@ use capture::{
     TriggerSource, TriggerStatus, TriggerSweep,
 };
 use host::Instant;
+use math_channel::MathUnit;
 use std::{fmt::{self, Display}, sync::Arc, time::Duration};
 
 app_main!(App);
@@ -232,7 +237,7 @@ impl Preset {
             Self::Wave(RenderMode::Spectrum) => "Spectrum",
             Self::Wave(RenderMode::SpectrumScroll) => "Spectrogram",
             Self::Wave(RenderMode::SpectrumFlyout) => "FFT Flyout",
-            Self::Wave(RenderMode::Phase) => "Stereo X–Y",
+            Self::Wave(RenderMode::Phase) => "X–Y · Math",
             Self::Wave(RenderMode::Multimeter) => "Multimeter",
             Self::Meter => "DC meter",
         }
@@ -323,10 +328,12 @@ struct Instrument {
     display_state: Option<display_appearance::DisplayState>,
     touch_locked: bool,
     requested_channel_tab: Option<Channel>,
-    pending_plot_tap: Option<(Instant, Vec2d, Channel)>,
+    pending_plot_tap: Option<(f64, Vec2d)>,
     channel_modes: [RenderMode; 4],
     swipe_sets: [SwipeSet; 4],
     phase_inputs: [[Channel; 2]; 4],
+    math: plot::MathViews,
+    conditioning: conditioning::Conditioning,
     fft_markers: [bool; 4],
     fft_comparison: [spectrum::CompareMode; 4],
     // Canonical zero-based representative of each explicit pane group.
@@ -362,7 +369,7 @@ impl Default for Instrument {
             statistics: Default::default(), capture: None, viewer: false, snapshot: None, record_history: Default::default(), startup_error: String::new(),
             raw: Default::default(), cursors: Default::default(), wave_zoom: false, trace_weight: 2.5, appearance:Default::default(), theme:Default::default(), graded_acquisitions: [0; 4], graded_epoch: 0, needs_display_clear: false,
             save_picture: false, confirm_default: false, logic_tab_requested: false,
-            pending_layout: None, channel_meters: [false; 4], pane_channel: None, pending_channel_mask: None, peer_channel: None, peer_raw: None, screen_sync_enabled: true, screen_page: "ch1", screen_slide: None, focus: true, channel_modes: [RenderMode::Surface; 4], swipe_sets: Default::default(), phase_inputs: [[Channel::Ch1, Channel::Ch2]; 4], fft_markers: [false; 4], fft_comparison: Default::default(), mode_detents: 0,
+            pending_layout: None, channel_meters: [false; 4], pane_channel: None, pending_channel_mask: None, peer_channel: None, peer_raw: None, screen_sync_enabled: true, screen_page: "ch1", screen_slide: None, focus: true, channel_modes: [RenderMode::Surface; 4], swipe_sets: Default::default(), phase_inputs: [[Channel::Ch1, Channel::Ch2]; 4], math: Default::default(), conditioning: Default::default(), fft_markers: [false; 4], fft_comparison: Default::default(), mode_detents: 0,
             view_groups: [0, 1, 2, 3], focus_order: CHANNELS,
             overlays_visible: true, show_fps: false, display: None, display_state: None, touch_locked: false, requested_channel_tab: None, pending_plot_tap: None,
             meter_history: Default::default(),
@@ -404,6 +411,8 @@ pub struct App {
     #[rust] shown_ref_label: Option<(usize,String)>,
     #[rust] raw_drag: Option<raw_controls::Pan>,
     #[rust] channel_page: ChannelPage,
+    /// The probe types stand in the place of the input's rows.
+    #[rust] probe_picker: bool,
     #[rust] trigger_page: TriggerPage,
     #[rust] settings_overflow: Option<(usize, usize, bool, bool)>,
     #[rust] pattern_input: usize,
@@ -436,7 +445,6 @@ pub struct App {
     #[rust] shown_panes: Option<panes::Panes>,
     #[rust] shown_audio: Option<audio_panel::Shown>,
     #[rust] settings_swipe: Option<settings_swipe::PageSwipe>,
-    #[rust] controls_hint_until: Option<Instant>,
     #[rust] drawn_fps: Option<u32>,
     #[rust] drawn_waveforms: [Option<WaveformView>; 4],
     #[rust] drawn_channels: Option<(Option<[bool; 4]>, Option<Channel>)>,
@@ -673,7 +681,6 @@ const LAYOUT_KEYS: [(LiveId, ChannelLayout); 3] = [
     (id!(view_rows), ChannelLayout::Rows), (id!(view_columns), ChannelLayout::Columns), (id!(view_grid), ChannelLayout::Grid),
 ];
 
-const PROBE_KEYS: [(LiveId, f64); 2] = [(id!(probe_1), 1.), (id!(probe_10), 10.)];
 const BANDWIDTH_KEYS: [(LiveId, input_options::Bandwidth); 3] = [
     (id!(bw_full), input_options::Bandwidth::Full), (id!(bw_20), input_options::Bandwidth::Megahertz(20)),
     (id!(bw_auto), input_options::Bandwidth::Auto),
@@ -727,8 +734,18 @@ fn capture_directory(folder:&str)->std::io::Result<std::path::PathBuf> {
     })
 }
 
-fn volts(value: f64, digits: usize) -> String {
-    quantity(value, digits, "V", &[(1e3, "k"), (1., ""), (1e-3, "m"), (1e-6, "µ")])
+fn volts(value: f64, digits: usize) -> String { amount(value, digits, MathUnit::Volts) }
+
+/// A value in the unit of its channel or math trace.
+fn amount(value: f64, digits: usize, unit: MathUnit) -> String {
+    use MathUnit::*;
+    let scales: &[(f64, &str)] = match unit {
+        Volts | Amps | Watts | Joules => &[(1e3, "k"), (1., ""), (1e-3, "m"), (1e-6, "µ")],
+        // A prefix on a square would be squared with it.
+        VoltsSquared | AmpsSquared | Ratio | Mixed => &[(1., "")],
+        _ => &[(1e9, "G"), (1e6, "M"), (1e3, "k"), (1., ""), (1e-3, "m"), (1e-6, "µ"), (1e-9, "n")],
+    };
+    quantity(value, digits, unit.symbol(), scales).trim_end().to_owned()
 }
 
 fn dc_readout(frame: Option<&Frame>) -> (String, &'static str) {
@@ -738,7 +755,7 @@ fn dc_readout(frame: Option<&Frame>) -> (String, &'static str) {
         Some(f) if matches!(f.coupling, Coupling::Ground) => ("—".into(), "Ground coupled"),
         Some(f) if f.clipped => ("—".into(), "Input clipped"),
         Some(f) if !f.dc_volts.is_finite() => ("—".into(), "Average unavailable"),
-        Some(f) => (volts(f.dc_volts, 4), "DC coupled  ·  mean"),
+        Some(f) => (amount(f.dc_volts, 4, f.unit), "DC coupled  ·  mean"),
     }
 }
 

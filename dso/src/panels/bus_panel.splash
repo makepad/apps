@@ -3,6 +3,13 @@ use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
+let Readings = ControlGroup{height: 40 padding: Inset{left: 6}}
+let ReadingName = StatName{padding: 0}
+let Reading = Ink{width: Fill padding: 0}
+let Found = ControlGroup{height: Fit}
+let FoundName = Ink{width: Fill padding: 0 draw_text.text_style.font_size: 13}
+let ApplyKey = Choice{width: 84 text: "Apply"}
+
 mod.dso.panels.bus_panel = Section{visible: false spacing: 1
     ControlGroup{bus_back := Key{text: "‹  Logic"} bus_title := SectionTitle{width: Fill text: "Bus decode"}}
     bus_commands := Choices{bus_proto := Choice{text: "I2C"} bus_config := Choice{text: "Inputs & format"} bus_capture := Choice{text: "Capture & decode"}}
@@ -25,7 +32,32 @@ mod.dso.panels.bus_panel = Section{visible: false spacing: 1
         bus_params0 := Choices{bus_param0 := Choice{text: ""} bus_param1 := Choice{text: ""} bus_param2 := Choice{text: ""}}
         bus_params1 := Choices{visible: false bus_param3 := Choice{text: ""} bus_param4 := Choice{text: ""} bus_param5 := Choice{text: ""}}
     }
+    bus_views := Choices{visible: false bus_view_events := Choice{text: "Events"} bus_view_measure := Choice{text: "Measurements"} bus_view_display := Choice{text: "Display Emu"} bus_live := Choice{text: "Live"}}
     bus_status := Ink{width: Fill text: ""}
+    bus_measurements := Section{visible: false spacing: 1
+        bus_m_row0 := Readings{bus_m0_name := ReadingName{} bus_m0 := Reading{} bus_m1_name := ReadingName{} bus_m1 := Reading{}}
+        bus_m_row1 := Readings{bus_m2_name := ReadingName{} bus_m2 := Reading{} bus_m3_name := ReadingName{} bus_m3 := Reading{}}
+        bus_m_row2 := Readings{bus_m4_name := ReadingName{} bus_m4 := Reading{} bus_m5_name := ReadingName{} bus_m5 := Reading{}}
+        bus_m_row3 := Readings{bus_m6_name := ReadingName{} bus_m6 := Reading{} bus_m7_name := ReadingName{} bus_m7 := Reading{}}
+        bus_m_row4 := Readings{bus_m8_name := ReadingName{} bus_m8 := Reading{} bus_m9_name := ReadingName{} bus_m9 := Reading{}}
+    }
+    bus_display := View{visible: false width: Fill height: Fit flow: Right spacing: 12
+        Section{spacing: 4
+            SolidView{width: Fill height: 232 padding: 6 align: Align{x: 0.5 y: 0.5} draw_bg.color: #x000
+                bus_screen := Image{width: Fill height: Fill fit: ImageFit.Smallest draw_bg +: {sample_mode: -1.0}}
+            }
+            bus_screen_name := Ink{width: Fill padding: 0}
+            bus_screen_note := Note{width: Fill}
+            bus_screen_load := Note{width: Fill}
+        }
+        Section{spacing: 6
+            Choices{bus_detect := Choice{text: "Auto-Detect"} bus_display_next := Choice{text: "Next controller"}}
+            bus_display_hint := Note{width: Fill}
+            bus_found0 := Found{visible: false View{width: Fill height: Fit flow: Down spacing: 2 bus_found0_name := FoundName{} bus_found0_why := Note{width: Fill}} bus_apply0 := ApplyKey{}}
+            bus_found1 := Found{visible: false View{width: Fill height: Fit flow: Down spacing: 2 bus_found1_name := FoundName{} bus_found1_why := Note{width: Fill}} bus_apply1 := ApplyKey{}}
+            bus_found2 := Found{visible: false View{width: Fill height: Fit flow: Down spacing: 2 bus_found2_name := FoundName{} bus_found2_why := Note{width: Fill}} bus_apply2 := ApplyKey{}}
+        }
+    }
     bus_events_table := Section{visible: false spacing: 1
         ControlGroup{bus_query := TextInput{width: Fill height: 44 empty_text: "Byte, event or error"} bus_keyboard := Key{height: 44 text: "Keypad"} bus_find := Key{height: 44 text: "Find next"}}
         bus_row0 := Choice{text: ""} bus_row1 := Choice{text: ""} bus_row2 := Choice{text: ""} bus_row3 := Choice{text: ""}

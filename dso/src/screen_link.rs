@@ -558,6 +558,8 @@ impl Socket {
         }
     }
     fn prepare(&self) -> io::Result<()> {
+        // BSD and macOS hand the listener's non-blocking mode to the sockets it accepts.
+        socket_call!(self, set_nonblocking, false)?;
         if let Self::Tcp(s) = self {
             s.set_nodelay(true)?;
         }

@@ -264,7 +264,7 @@ impl Display {
         if source != s.raw.source || source.is_some() && self.raw_id != s.raw.record.as_ref().map(|r| r.id) {
             if let Some(ch) = source {
                 let frame = self.raw_id.and_then(|id| s.record_history.channel_at(id, ch)
-                    .or_else(|| s.channel_frames()[ch.index()].clone().filter(|f| f.hardware_frames == id)));
+                    .or_else(|| s.acquired_frames()[ch.index()].clone().filter(|f| f.hardware_frames == id)));
                 s.raw.freeze(ch, frame.as_deref(), s.capture.as_ref().and_then(Capture::session_started));
                 s.peer_raw = self.raw_id.map(|id| (ch, id));
                 if self.raw_id.is_some() && s.raw.record.is_none() {

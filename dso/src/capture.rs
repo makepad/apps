@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use crate::host::Instant;
+use crate::math_channel::MathUnit;
 use std::time::Duration;
 
 pub(crate) const WARMUP_INTERVAL: Duration = Duration::from_millis(16);
@@ -763,6 +764,8 @@ pub struct Frame {
     /// Instrument-reported ADC rate in samples per second.
     pub adc_sample_rate_hz: f64,
     pub x_origin: f64,
+    /// What the samples and every voltage of this frame count: a current probe's are amperes.
+    pub unit: MathUnit,
     pub volts_per_div: f64,
     pub offset_volts: f64,
     pub seconds_per_div: f64,
@@ -1655,7 +1658,7 @@ fn read_acquisition(
         let trace = decode(&cal, payload)?;
         let dc_volts = if dc.abs() < 9e37 && matches!(coupling, Coupling::DC | Coupling::DC50) { dc } else { f64::NAN };
         frames[i] = Some(Frame {
-            timing_cache: Default::default(), synthetic_warmup: false, phase_raw: None, timed_samples, sequence, channel, channel_enabled: enabled, samples: trace.samples, dc_volts,
+            timing_cache: Default::default(), unit: Default::default(), synthetic_warmup: false, phase_raw: None, timed_samples, sequence, channel, channel_enabled: enabled, samples: trace.samples, dc_volts,
             mean_volts: trace.mean, rms_volts: trace.rms, min_volts: trace.min, max_volts: trace.max,
             clipped: trace.clipped, x_increment: cal.time_step, x_origin: cal.first_time, adc_sample_rate_hz,
             volts_per_div, offset_volts, seconds_per_div, delay_seconds, coupling, trigger_status,

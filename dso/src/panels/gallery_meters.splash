@@ -15,8 +15,8 @@ mod.dso.panels.gallery_meters = View{width: Fill height: Fill{weight: 200} flow:
     }
     GalleryRow{
         tile_xy := Tile{
-            PresetFace{PreviewBox{Slack{} preview_xy := DsoPreview{width: Fill height: Fill{max: 72} preview_kind: 9} Slack{}} mode_xy := PresetKey{text: "Stereo X–Y"}}
-            pick_xy := Badge{a11y_name: "Stereo X–Y in the swipe set"}
+            PresetFace{PreviewBox{Slack{} preview_xy := DsoPreview{width: Fill height: Fill{max: 72} preview_kind: 9} Slack{}} mode_xy := PresetKey{text: "X–Y · Math"}}
+            pick_xy := Badge{a11y_name: "X–Y · Math in the swipe set"}
         }
         tile_multimeter := Tile{
             PresetFace{PreviewBox{Slack{} preview_multimeter := DsoPreview{width: Fill height: Fill{max: 72} preview_kind: 10} Slack{}} mode_multimeter := PresetKey{text: "Multimeter"}}

@@ -3,7 +3,7 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-struct Panel {
+pub(super) struct Panel {
     parent: &'static [LiveId],
     slot: Option<LiveId>,
     name: LiveId,
@@ -38,7 +38,7 @@ const SHELL: &[Panel] = &[
     panel!(gallery_meters, gallery),
 ];
 const LOGIC: Panel = panel!(logic_pane, ids!(signal_panes), Some(id!(logic_mount)), "panels/logic_pane.splash");
-const METER: Panel = panel!(meter_panel, ids!(instrument_workspace), Some(id!(meter_mount)), "panels/meter_panel.splash");
+pub(super) const METER: Panel = panel!(meter_panel, ids!(instrument_workspace), Some(id!(meter_mount)), "panels/meter_panel.splash");
 const RAW: Panel = panel!(raw_workspace, ids!(instrument_workspace), Some(id!(raw_mount)), "panels/raw_workspace.splash");
 const FIXTURE: Panel = panel!(fixture_workspace, &[], Some(id!(fixture_mount)), "panels/fixture_workspace.splash");
 const USB: Panel = panel!(usb_gadget_workspace, ids!(scope_scene), Some(id!(usb_mount)), "usb_gadget.splash",
@@ -155,7 +155,7 @@ impl App {
         Some(widget)
     }
 
-    fn mount(&mut self, cx: &mut Cx, panel: Panel) {
+    pub(super) fn mount(&mut self, cx: &mut Cx, panel: Panel) {
         // A request between the mount and theme frames takes over that page.
         let widget = match &mut self.panel_prewarm {
             PanelPrewarmStep::ThemePage(i, pending) if PAGES[*i].name == panel.name => pending.take(),
@@ -190,7 +190,7 @@ impl App {
             if let Some(mut page) = page.borrow_mut::<View>() { page.layout.spacing = 6.; }
         }
         if panel.name == SYSTEM.name {
-            widget.widget(cx, ids!(data_log_open)).set_visible(cx, cfg!(target_os = "macos"));
+            widget.widget(cx, ids!(data_log_tile)).set_visible(cx, cfg!(target_os = "macos"));
             widget.widget(cx, ids!(desktop_navigation_hint)).set_visible(cx, matches!(cx.os_type(), OsType::Macos | OsType::Windows | OsType::LinuxWindow(_) | OsType::Web(_)));
         }
         if self.has_settings_modal {
@@ -374,6 +374,8 @@ impl App {
                     button.draw_icon.draw_vars.ensure_compiled(cx);
                 } else if let Some(mut input) = widget.borrow_mut::<TextInput>() {
                     input.draw_bg.draw_vars.ensure_compiled(cx);
+                } else if let Some(mut image) = widget.borrow_mut::<Image>() {
+                    image.draw_bg.draw_vars.ensure_compiled(cx);
                 } else {
                     // Toggle and slider keep their draw fields private. Compile
                     // the very same shader object into the VM shader cache.
@@ -467,13 +469,13 @@ const SHADERS: &[&[LiveId]] = &[
 // and DrawText. These page controls add their own shader prototypes.
 const PAGE_SHADERS: &[&[LiveId]] = &[
     ids!(theme_graphite), ids!(plot_trace_width), ids!(gen_wave_sine), ids!(pair_request),
-    ids!(pair_countdown), ids!(pair_allow), ids!(bus_query),
+    ids!(pair_countdown), ids!(pair_allow), ids!(bus_query), ids!(bus_screen),
 ];
 const FONT_FACES: &[&[LiveId]] = &[ids!(timing_open), ids!(tab_ch1), ids!(time_div)];
 const FONT_SIZES: &[f32] = &[10., 11., 12., 13., 14., 15., 16., 18., 22.];
 const GLYPH_CHUNKS: &[&str] = &[
     "ABCDEFGHIJKLM", "NOPQRSTUVWXYZ", "abcdefghijklm", "nopqrstuvwxyz",
-    "0123456789 !\"", "#$%&'()*+,-.", "/:;<=>?@[\\]^", "_`{|}~−↑↓←→–", "›‹·µΩ×—…±°σ²",
+    "0123456789 !\"", "#$%&'()*+,-.", "/:;<=>?@[\\]^", "_`{|}~−↑↓←→–", "›‹·•µΩ×—…±°σ²",
 ];
 
 #[test]
@@ -491,9 +493,14 @@ fn glyph_chunks_cover_printable_ascii_and_symbols_once() {
     for text in GLYPH_CHUNKS { assert!((12..=16).contains(&text.chars().count())); }
     let mut chars: Vec<_> = GLYPH_CHUNKS.concat().chars().collect();
     chars.sort_unstable();
-    let mut expected: Vec<_> = (' '..='~').chain("−↑↓←→–›‹·µΩ×—…±°σ²".chars()).collect();
+    let mut expected: Vec<_> = (' '..='~').chain("−↑↓←→–›‹·•µΩ×—…±°σ²".chars()).collect();
     expected.sort_unstable();
     assert_eq!(chars, expected);
+}
+
+#[cfg(test)]
+pub(super) fn source(name: &str) -> &'static str {
+    PAGES.iter().find(|p| p.name == LiveId::from_str(name)).unwrap().source
 }
 
 #[cfg(test)]
@@ -615,6 +622,7 @@ fn assert_page_shader(widget: WidgetRef) {
     assert!(widget.borrow::<Button>().is_some_and(|b| b.draw_bg.draw_vars.draw_shader_id.is_some())
         || widget.borrow::<View>().is_some_and(|v| v.draw_bg.draw_vars.draw_shader_id.is_some())
         || widget.borrow::<TextInput>().is_some_and(|t| t.draw_bg.draw_vars.draw_shader_id.is_some())
+        || widget.borrow::<Image>().is_some_and(|i| i.draw_bg.draw_vars.draw_shader_id.is_some())
         // A slider keeps its shader private; the first draw of its page needs no new one.
         || widget.borrow::<slider::Slider>().is_some());
 }

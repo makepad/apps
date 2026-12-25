@@ -1,8 +1,5 @@
 use super::*;
 
-/// The plot alone still shows its Settings button: in a window or on a web page nothing else
-/// tells of the double tap that opens the controls. On the scope it hides after its hint.
-const KEEPS_SETTINGS_BUTTON: bool = cfg!(any(target_os = "macos", target_arch = "wasm32"));
 /// How soon the app ticks by itself when no frame is asked for.
 const UNSEEN_TICK: Duration = Duration::from_millis(100);
 
@@ -120,11 +117,11 @@ impl App {
     }
 
     pub(super) fn start(&mut self, cx: &mut Cx) {
-        self.controls_hint_until = Some(Instant::now() + Duration::from_secs(3));
         let mut state = Instrument::default();
         state.theme=display_appearance::Theme::load();
         state.overlays_visible = display_appearance::load_numbers();
         state.swipe_sets = display_appearance::load_swipe_sets();
+        state.load_probes(&display_appearance::load_probes());
         state.show_fps = display_appearance::load_show_fps();
         state.display = display_appearance::display_port();
         #[cfg(all(target_os = "linux", target_arch = "aarch64", not(makepad_os)))]
@@ -305,14 +302,14 @@ impl App {
             motion.window_size = size;
             let split_header = !self.panel.widget(cx, ids!(global_actions)).is_empty();
             for (id, min_width) in [(ids!(settings_quickbar), 890.), (ids!(views_strip), 760.), (ids!(time_controls), 480.), (ids!(display_shortcuts), 560.),
-                (ids!(network_main), 690.), (ids!(replay_columns), 690.), (ids!(pair_columns), 500.)] {
+                (ids!(network_main), 690.), (ids!(replay_columns), 690.), (ids!(web_lan_row), 400.), (ids!(web_link_row), 400.), (ids!(pair_qr), 400.)] {
                 if let Some(mut body) = self.panel.view(cx, id).borrow_mut() {
                     body.layout.flow = if w < min_width { Flow::Down } else { Flow::right() };
                 }
             }
-            for (id, min_width) in [(ids!(settings_columns), 690.), (ids!(view_tools), 600.), (ids!(logic_pods), 540.), (ids!(trigger_main), 700.),
+            for (id, min_width) in [(ids!(settings_columns), 690.), (ids!(view_tools), 820.), (ids!(logic_pods), 540.), (ids!(trigger_main), 700.),
                 (ids!(system_setup), 710.), (ids!(acquisition_settings), 600.), (ids!(screen_controls), 640.), (ids!(wave_controls), 640.),
-                (ids!(usb_cards), 540.)] {
+                (ids!(usb_cards), 540.), (ids!(remote_cards), 820.)] {
                 stack_cards(&self.panel.view(cx, id), w < min_width);
             }
             stack_tiles(&self.panel.view(cx, ids!(gallery)), w < 560.);
@@ -439,7 +436,7 @@ impl App {
         if let Some(capture) = &state.capture { state.accept_snapshot(capture.latest()); }
         state.publish_without_capture();
         if state.audio.open {
-            let frames = state.channel_frames();
+            let frames = state.acquired_frames();
             let pool = cx.task_pool();
             let audio = &mut inst(cx).audio;
             audio.worker.poll(&pool, &frames, audio.reference);
@@ -559,7 +556,6 @@ impl App {
         let active_meter = state.meter();
         let meter = active_meter && !native_plot && enabled.iter().filter(|v| **v).count() <= 1;
         let focus = state.focus;
-        let overlays_visible = state.overlays_visible;
         let touch_locked = state.touch_locked;
         let waterfall = mode.is_3d();
         let page = self.settings_page(state);
@@ -587,8 +583,6 @@ impl App {
         let panes = self.panes(cx, enabled_mask != 0, fps_visible);
         let dirty = dirty || self.shown_panes != Some(panes);
         let state = inst(cx);
-        let hide_hint = self.controls_hint_until.is_some_and(|until| Instant::now() >= until);
-        if hide_hint { self.controls_hint_until = None; }
         if dirty {
             let trace_colors = state.trace_colors;
             self.panel.widget(cx, ids!(touch_unlock)).set_visible(cx, touch_locked);
@@ -599,14 +593,10 @@ impl App {
                 self.unlock_contact = None;
                 if let Some(mut plot) = self.panel.widget(cx, ids!(plot)).borrow_mut::<plot::DsoPlot>() { plot.cancel_swipe(cx); }
             }
-            let controls_toggle = self.panel.widget(cx, ids!(controls_toggle));
             self.panel.widget(cx, ids!(fps_badge)).set_visible(cx, fps_visible);
-            controls_toggle.set_text(cx, if focus { "Settings" } else { "Close" });
-            let show_settings = inst(cx).raw.source.is_none();
-            let controls_shown = show_settings && (!self.has_settings_modal || focus) &&
-                (!focus || panes.usb_has_settings_key()
-                    || overlays_visible && (KEEPS_SETTINGS_BUTTON || meter || self.controls_hint_until.is_some()));
-            controls_toggle.set_visible(cx, controls_shown);
+            // The scope has the whole screen; a double tap opens Settings. A drawer needs its way back.
+            let closes_drawer = !focus && !self.has_settings_modal && inst(cx).raw.source.is_none();
+            self.panel.widget(cx, ids!(controls_toggle)).set_visible(cx, closes_drawer);
             if let Some(mut plot) = self.panel.widget(cx, ids!(plot)).borrow_mut::<plot::DsoPlot>() {
                 plot.set_trace_colors(trace_colors);
                 for i in 0..4 {
@@ -707,13 +697,10 @@ impl App {
                 ui.show(id!(group_controls), show_group);
             }
             if channel_page && (self.custom_layout || views_open) {
-                ui.choose(&PROBE_KEYS, options.probe_ratio)
-                    .choose(&BANDWIDTH_KEYS, options.bandwidth);
-                // Ratios and limits set elsewhere have no key here: the row names them.
-                let probe = options.probe_ratio.filter(|v| PROBE_KEYS.iter().all(|(_, key)| key != v));
+                ui.choose(&BANDWIDTH_KEYS, options.bandwidth);
+                // Limits set elsewhere have no key here: the row names them.
                 let band = options.bandwidth.filter(|v| BANDWIDTH_KEYS.iter().all(|(_, key)| key != v));
-                ui.text(id!(probe_label), probe.map_or_else(|| "Probe".into(), |v| format!("Probe {v}×")))
-                    .text(id!(bandwidth_label), band.map_or_else(|| "Bandwidth".into(), |b| b.label().to_string()));
+                ui.text(id!(bandwidth_label), band.map_or_else(|| "Bandwidth".into(), |b| b.label().to_string()));
             }
             let wave = channel_page && !edit_meter;
             let has_width = wave && matches!(mode, RenderMode::Trace | RenderMode::Phosphor);
@@ -723,14 +710,12 @@ impl App {
             for id in [id!(channel_trace_width), id!(plot_trace_width)] {
                 if ui.at(id).as_slider().value().is_some_and(|width| width != pen) { ui.value(id, pen); }
             }
-            let phase = wave && mode == RenderMode::Phase;
             ui.show(id!(fft_marker_controls), wave && mode.is_spectrum())
                 .active(id!(fft_marker_toggle), show_peaks)
                 .text(id!(fft_marker_toggle), if show_peaks { "Peak markers   On" } else { "Peak markers   Off" })
                 .active(id!(fft_compare_mode), comparison != spectrum::CompareMode::Live)
-                .text(id!(fft_compare_mode), format_args!("FFT trace   {}", comparison.label()))
-                .show(id!(phase_source_controls), phase);
-            if phase {
+                .text(id!(fft_compare_mode), format_args!("FFT trace   {}", comparison.label()));
+            if wave && mode == RenderMode::Phase {
                 for (keys, source) in PHASE_SOURCE_KEYS.iter().zip(phase_axes) {
                     for (id, ch) in keys.iter().zip(CHANNELS) { ui.active(*id, ch == source); }
                 }
@@ -765,9 +750,6 @@ impl App {
         }
         if usb_page && (dirty || self.last_labels.is_none_or(|t| t.elapsed() >= Duration::from_millis(150))) { self.show_usb_settings(cx); }
         self.show_usb(cx, panes);
-        if !KEEPS_SETTINGS_BUTTON && !dirty && hide_hint && focus && !meter && !panes.usb_has_settings_key() {
-            self.panel.widget(cx, ids!(controls_toggle)).set_visible(cx, false);
-        }
         let selection = trigger.map(|t| (t.sweep, t.source, t.slope));
         if menu && (dirty || selection != self.trigger_selection) {
             self.trigger_selection = selection;
@@ -910,6 +892,7 @@ impl App {
         }
         dc_labels(cx, ids!(meter_digits), ids!(meter_note), f);
         let f = if self.has_channel_tabs && channel_page { reading(ch.index()) } else { f };
+        if channel_page { self.show_signal(cx, ch, !edit_meter && mode == RenderMode::Phase); }
         if channel_page && self.channel_page == ChannelPage::Statistics && shown(cx, ids!(statistics_panel)) {
             self.show_statistics(cx, ch, enabled[ch.index()], f.is_some());
         }
@@ -924,12 +907,13 @@ impl App {
                 if r.source == "timed_raw" { "RAW samples" } else { "Display samples" }, seconds(r.aperture_seconds, 4), r.cycles)));
             sync_label(cx, panel, ids!(timing_voltage), |_| {
                 let dc = dc_readout(f).0;
-                let vpp = f.filter(|f| !f.clipped).map_or_else(|| "—".into(), |f| volts(f.max_volts - f.min_volts, 4));
+                let vpp = f.filter(|f| !f.clipped).map_or_else(|| "—".into(), |f| amount(f.max_volts - f.min_volts, 4, f.unit));
                 format!("DC  {dc}     ·     Peak to peak  {vpp}")
             });
         }
         dc_labels(cx, ids!(dc_digits), ids!(dc_note), f);
-        let stat = |cx: &mut Cx, path: &[LiveId], value: Option<f64>| sync_label(cx, panel, path, |_| volts(value.unwrap_or(f64::NAN), 3));
+        let unit = inst(cx).unit(if self.has_channel_tabs { ch } else { active_channel.unwrap_or(ch) });
+        let stat = |cx: &mut Cx, path: &[LiveId], value: Option<f64>| sync_label(cx, panel, path, |_| amount(value.unwrap_or(f64::NAN), 3, unit));
         stat(cx, ids!(stat_min), f.map(|f| f.min_volts));
         stat(cx, ids!(stat_max), f.map(|f| f.max_volts));
         stat(cx, ids!(stat_p2p), f.map(|f| f.max_volts - f.min_volts));
@@ -937,8 +921,8 @@ impl App {
         let input_setup = if self.has_channel_tabs { inst(cx).channel_setup(ch) } else {
             f.map(|f| (f.volts_per_div, f.offset_volts, f.coupling))
         };
-        sync_label(cx, panel, ids!(volts_div), |_| input_setup.map(|v| format!("{}/div", volts(v.0, 2))).unwrap_or_else(|| "— /div".into()));
-        sync_label(cx, panel, ids!(offset), |_| input_setup.map(|v| volts(v.1, 3)).unwrap_or_else(|| "— V".into()));
+        sync_label(cx, panel, ids!(volts_div), |_| input_setup.map(|v| format!("{}/div", amount(v.0, 2, unit))).unwrap_or_else(|| "— /div".into()));
+        sync_label(cx, panel, ids!(offset), |_| input_setup.map(|v| amount(v.1, 3, unit)).unwrap_or_else(|| format!("— {}", unit.symbol())));
         let coupling = input_setup.map(|v| v.2);
         if self.has_channel_tabs && channel_page && shown(cx, ids!(channel_input_page)) && (dirty || self.shown_coupling != Some((ch, coupling))) {
             sync_label(cx, panel, ids!(coupling_label), |_| if coupling == Some(Coupling::DC50) { "DC · 50 Ω" } else { "" });
@@ -963,7 +947,7 @@ impl App {
 /// The Measurements key of a channel names what the open page measures in full.
 fn measurement_summary(frame: Option<&Frame>) -> String {
     let Some(f) = frame else { return "Measurements".into(); };
-    let vpp = if f.clipped { "clipped".into() } else { format!("{}pp", volts(f.max_volts - f.min_volts, 3)) };
+    let vpp = if f.clipped { "clipped".into() } else { format!("{}pp", amount(f.max_volts - f.min_volts, 3, f.unit)) };
     match f.timing() {
         Ok(t) => format!("{} · {vpp}", quantity(t.frequency_hz, 3, "Hz", &[(1e9, "G"), (1e6, "M"), (1e3, "k"), (1., ""), (0.001, "m")])),
         Err(_) => format!("Measure · {vpp}"),

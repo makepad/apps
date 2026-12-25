@@ -28,7 +28,7 @@ const CELLS: [LiveId; 8] = [
     id!(cell_name), id!(cell_unit), id!(cell_current), id!(cell_min), id!(cell_max), id!(cell_mean), id!(cell_sd),
     id!(cell_count),
 ];
-fn display_unit(metric: Metric, peak: f64) -> (f64, &'static str) {
+fn display_unit(metric: Metric, peak: f64, input: MathUnit) -> (f64, &'static str) {
     let units: &[(f64, &str)] = match metric {
         Metric::Frequency => &[
             (1e9, "GHz"),
@@ -45,6 +45,7 @@ fn display_unit(metric: Metric, peak: f64) -> (f64, &'static str) {
             (1e-12, "ps"),
         ],
         Metric::Duty => return (1., "%"),
+        _ if input == MathUnit::Amps => &[(1e3, "kA"), (1., "A"), (1e-3, "mA"), (1e-6, "µA"), (1e-9, "nA")],
         _ => &[
             (1e3, "kV"),
             (1., "V"),
@@ -54,7 +55,7 @@ fn display_unit(metric: Metric, peak: f64) -> (f64, &'static str) {
         ],
     };
     if peak == 0. {
-        return (1., metric.unit());
+        return (1., metric.unit(input));
     }
     units
         .iter()
@@ -158,7 +159,7 @@ impl App {
                 summary.map(|x| x.deviation),
             ];
             let peak = values.iter().flatten().fold(0.0_f64, |max, v| max.max(v.abs()));
-            let (scale, unit) = display_unit(metric, peak);
+            let (scale, unit) = display_unit(metric, peak, s.unit);
             let count = if unavailable.is_none() { row.count } else { 0 };
             if let Some(reason) = unavailable.or(row.current.err()) {
                 if !missing.contains(&reason) {

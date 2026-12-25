@@ -315,7 +315,7 @@ fn decode_single(reader: &mut impl Read, mut h: [u8; HEADER]) -> io::Result<Reco
         }
     }
     Ok(Record::Frame(Frame {
-        timing_cache: Default::default(), synthetic_warmup: false, phase_raw: None, timed_samples: None,
+        timing_cache: Default::default(), unit: Default::default(), synthetic_warmup: false, phase_raw: None, timed_samples: None,
         sequence: u64_at(8),
         hardware_frames: u64_at(16),
         // The publisher and the viewer have different monotonic clock epochs.

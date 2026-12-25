@@ -2,6 +2,7 @@
 //! the bus log. Each reads its state from the panel and draws it in one batch.
 #![forbid(unsafe_code)]
 use crate::{
+    app_actions::is_tap,
     usb_gadget_deck::{is_black, Phase, Role},
     usb_gadget_panel::Panel,
     Instrument,
@@ -214,6 +215,12 @@ fn centered(cx: &mut Cx2d, draw: &mut DrawText, at: Vec2d, room: f64, size: f32,
     draw.draw_abs(cx, dvec2(pos.x.round(), pos.y.round()), text);
 }
 
+/// A tap that no control of the pane took counts for the scope screen.
+fn pane_tap(cx: &mut Cx, up: &FingerUpEvent) {
+    let state = cx.get_global::<Instrument>();
+    if state.focus && is_tap(up) { state.plot_tap(up.time, up.abs); }
+}
+
 #[derive(Script, ScriptHook, Widget)]
 pub struct UsbDeck {
     #[uid] uid: WidgetUid,
@@ -248,7 +255,11 @@ impl Widget for UsbDeck {
         match event.hits(cx, self.area) {
             Hit::FingerDown(e) if e.is_primary_hit() => self.contact(cx, u64::MAX, Phase::Down, e.abs),
             Hit::FingerMove(e) => self.contact(cx, u64::MAX, Phase::Move, e.abs),
-            Hit::FingerUp(e) => self.contact(cx, u64::MAX, Phase::Up, e.abs),
+            Hit::FingerUp(e) => {
+                self.contact(cx, u64::MAX, Phase::Up, e.abs);
+                let at = e.abs - self.area.rect(cx).pos;
+                if Panel::from_cx(cx).is_some_and(|p| p.deck.cell_at(at).is_none()) { pane_tap(cx, &e); }
+            }
             _ => {}
         }
     }
@@ -438,6 +449,7 @@ impl Widget for UsbTerminal {
                 let Some((y, scrolled)) = self.drag_from else { return };
                 self.scrolled = (scrolled + (e.abs.y - y) / self.cell.y.max(1.)).max(0.);
             }
+            Hit::FingerUp(e) => pane_tap(cx, &e),
             Hit::FingerScroll(e) => self.scrolled = (self.scrolled - e.scroll.y / self.cell.y.max(1.)).max(0.),
             Hit::KeyFocus(_) | Hit::KeyFocusLost(_) => {}
             _ => return,
@@ -600,6 +612,7 @@ impl Widget for UsbLog {
                 let Some((y, offset)) = self.drag_from else { return };
                 self.offset = offset + y - e.abs.y;
             }
+            Hit::FingerUp(e) => pane_tap(cx, &e),
             Hit::FingerScroll(e) => self.offset += e.scroll.y,
             _ => return,
         }

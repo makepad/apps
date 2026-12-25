@@ -42,18 +42,4 @@ mod.dso.panels.pair_stage = View{visible: false width: Fill height: Fill flow: D
             pair_allow := PairAllow{text: "Allow"}
         }
     }
-    pair_qr := PairCard{width: Fill{max: 560} visible: false
-        pair_columns := View{width: Fill height: Fit flow: Right spacing: 14 align: Align{y: 0.5}
-            pair_qr_card := RoundedView{width: Fit height: Fit padding: 6
-                draw_bg.color: #xffffff draw_bg.border_radius: 10.0
-                pair_qr_view := DsoQrView{width: 196 height: 196}
-            }
-            View{width: Fill height: Fit flow: Down spacing: 8
-                pair_qr_title := SectionTitle{text: ""}
-                pair_qr_hint := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
-                pair_qr_expires := Caption{width: Fill padding: 0 text: ""}
-                Choices{pair_qr_new := Choice{text: "New Code"} pair_qr_hide := Choice{text: "Hide QR"}}
-            }
-        }
-    }
 }

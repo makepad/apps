@@ -41,7 +41,7 @@ python3 dso/tools/dso-ai.py screenshot > panel.png
 python3 dso/tools/dso-ai.py stream > acquisition.dso
 ```
 
-The command list includes HTTP routes and wire formats for other clients. **System → Network & SSH** lists paired devices. **Revoke** removes one device and ends its streams; **Revoke All** removes every device and the manual key.
+The command list includes HTTP routes and wire formats for other clients. **System → Remote** lists paired devices. **Revoke** removes one device and ends its streams; **Revoke All** removes every device and the manual key.
 
 ## Rigol development worker
 

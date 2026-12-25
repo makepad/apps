@@ -12,7 +12,7 @@
 //! `bench_run(script, target)` runs an automated bench (see `script_bench`) beside the UI.
 //! The `layout` and `trace_color` methods update the view without touching the ADC.
 use crate::{capture::{Channel, Control, Coupling, TriggerSlope, TriggerStatus, TriggerSweep}, Adjustment, ChannelLayout, Instrument, RenderMode, DEFAULT_WATERFALL_DEPTH};
-use crate::{generator::{Change, LevelCal, Request, Settings, DIRECT}, input_options::{ProbeKind, ProbeType}, script_bench as bench};
+use crate::{generator::{Change, LevelCal, Request, Settings, DIRECT}, input_options::{ProbeKind, ProbeType}, script_bench as bench, conditioning::Filter, plot::MATH_OPS};
 use makepad_widgets::{makepad_script::*, *};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 
@@ -39,6 +39,9 @@ fn set_numbers(vm: &mut ScriptVm, visible: bool) -> ScriptValue {
 fn channel(n: i32) -> Option<Channel> {
     Some(match n { 1 => Channel::Ch1, 2 => Channel::Ch2, 3 => Channel::Ch3, 4 => Channel::Ch4, _ => return None })
 }
+
+/// The names of [`MATH_OPS`].
+const MATH_NAMES: [&str; 7] = ["sub", "add", "mul", "div", "absdiff", "derivative", "integral"];
 
 fn channel_arg(v: ScriptValue) -> Option<Channel> {
     v.as_number().filter(|n| n.fract() == 0.).and_then(|n| channel(n as i32))
@@ -259,17 +262,39 @@ fn wave_table(vm: &mut ScriptVm, wave: ScriptValue) -> Result<Vec<i16>, String> 
     }).collect()
 }
 
-/// The probes' kinds, which the instrument does not know, and the present bench run.
+/// The present bench run, or the last one.
 #[derive(Default)]
-struct Bench {
-    probes: [Option<ProbeType>; 4],
-    run: Option<Arc<BenchRun>>,
-}
+struct Bench { run: Option<Arc<BenchRun>> }
 
-struct BenchRun {
+pub(crate) struct BenchRun {
+    target: String,
     cancel: bench::BenchCancel,
     running: AtomicBool,
     report: Mutex<Option<bench::BenchReport>>,
+}
+
+impl BenchRun {
+    /// The present run or the last one.
+    pub(crate) fn current(cx: &mut Cx) -> Option<Arc<Self>> { cx.global::<Bench>().run.clone() }
+
+    pub(crate) fn running(&self) -> bool { self.running.load(Ordering::Acquire) }
+
+    pub(crate) fn cancel(&self) { self.cancel.cancel(); }
+
+    /// The run in one line.
+    pub(crate) fn summary(&self) -> String {
+        let (passed, failed) = self.cancel.progress();
+        let checks = format!("{passed} passed   ·   {failed} failed");
+        if self.running() {
+            let state = if self.cancel.cancelled() { "stopping" } else { "running" };
+            return format!("Bench on {} {state}   ·   {checks}", self.target);
+        }
+        let error = self.report.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(|| Some("the run was lost".to_owned()), |r| r.error.clone());
+        match error {
+            Some(error) => format!("Bench on {} ended: {error}", self.target),
+            None => format!("Bench on {} done   ·   {checks}", self.target),
+        }
+    }
 }
 
 impl Drop for Bench {
@@ -283,14 +308,14 @@ fn bench_run(vm: &mut ScriptVm, script: bench::BenchScript, target: &str) -> Res
     impl Drop for Finished {
         fn drop(&mut self) { self.0.running.store(false, Ordering::Release); }
     }
-    let run = Arc::new(BenchRun { cancel: Default::default(), running: AtomicBool::new(true), report: Mutex::new(None) });
+    let run = Arc::new(BenchRun { target: target.to_owned(), cancel: Default::default(), running: AtomicBool::new(true), report: Mutex::new(None) });
     let dut = if target == "scope" { None } else {
         Some(bench::Dut::parse(target).ok_or("The target is scope, loopback, rc:1000 (its cutoff in Hz), gain:2 or clip:0.5")?)
     };
     if dut.is_none() { bench::ScopeBench::new(run.cancel.clone())?; }
     vm.with_cx_mut(|cx| {
         let state = cx.global::<Bench>();
-        if state.run.as_ref().is_some_and(|run| run.running.load(Ordering::Acquire)) { return Err("A bench run is under way".into()); }
+        if state.run.as_ref().is_some_and(|run| run.running()) { return Err("A bench run is under way".into()); }
         state.run = Some(run.clone());
         let options = ThreadOptions { name: Some("dso-bench".into()), ..Default::default() };
         let finished = Finished(run);
@@ -315,8 +340,9 @@ fn bench_run(_: &mut ScriptVm, _: bench::BenchScript, _: &str) -> Result<(), Str
 }
 
 fn bench_status(vm: &mut ScriptVm) -> ScriptValue {
-    let Some(run) = vm.with_cx_mut(|cx| cx.global::<Bench>().run.clone()) else { return NIL; };
-    let running = run.running.load(Ordering::Acquire);
+    let Some(run) = vm.with_cx_mut(BenchRun::current) else { return NIL; };
+    let running = run.running();
+    let (passed, failed) = run.cancel.progress();
     let report = run.report.lock().unwrap_or_else(|e| e.into_inner()).clone();
     // NaN and the open end of a limit are nil: JSON has neither.
     let finite = |v: f64| if v.is_finite() { v.into() } else { NIL };
@@ -330,8 +356,8 @@ fn bench_status(vm: &mut ScriptVm) -> ScriptValue {
     vm.set_value_def(obj, id_lut!(ok), !running && error.is_none() && report.ok());
     let error = error.map_or(NIL, |e| vm.new_string(&e));
     vm.set_value_def(obj, id_lut!(error), error);
-    vm.set_value_def(obj, id_lut!(passed), report.passed as f64);
-    vm.set_value_def(obj, id_lut!(failed), report.failed as f64);
+    vm.set_value_def(obj, id_lut!(passed), passed as f64);
+    vm.set_value_def(obj, id_lut!(failed), failed as f64);
     let checks = vm.heap_mut().new_array();
     for c in &report.checks {
         let check = vm.new_object();
@@ -352,18 +378,14 @@ fn bench_status(vm: &mut ScriptVm) -> ScriptValue {
     obj.into()
 }
 
-/// The channel's probe: its kind as last set here, as long as the instrument confirms its ratio.
+/// The channel's probe, and its mean in the probe's unit.
 fn probe_status(vm: &mut ScriptVm, ch: Channel) -> ScriptValue {
-    let i = ch.index();
-    let set = vm.with_cx_mut(|cx| cx.global::<Bench>().probes[i]);
-    let (ratio, mean) = vm.with_cx(|cx| {
+    let (probe, mean) = vm.with_cx(|cx| {
         let state = cx.get_global_ref::<Instrument>()?;
-        let mean = state.channel_frames()[i].as_ref().map(|f| f.mean_volts);
-        Some((state.snapshot.as_ref()?.setup.options[i].probe_ratio, mean))
+        Some((state.probe(ch), state.channel_frames()[ch.index()].as_ref().map(|f| f.mean_volts)))
     }).unwrap_or_default();
-    let Some(ratio) = ratio else { return NIL; };
-    let same = |p: &ProbeType| (p.ratio() - ratio).abs() <= ratio * 1e-6;
-    let Some(probe) = set.filter(same).or_else(|| ProbeType::new(ProbeKind::Voltage, ratio)) else { return NIL; };
+    let Some(probe) = probe else { return NIL; };
+    let ratio = probe.ratio();
     let obj = vm.new_object();
     let (kind, unit) = (vm.new_string(probe.kind().name()), vm.new_string(probe.unit()));
     // The frame's volts are the tip's already.
@@ -440,9 +462,7 @@ fn install_bench(vm: &mut ScriptVm, module: ScriptObject) {
         if kind.is_nil() { return probe_status(vm, ch); }
         let probe = ProbeKind::parse(&vm.cast_to_string(kind)).and_then(|kind| ProbeType::new(kind, number(vm, args, id!(value))));
         let Some(probe) = probe else { return fail(vm, "probe_type expects voltage, current or differential and a positive ratio (current: volts per ampere)"); };
-        let sent = submit(vm, Control::ProbeRatio(ch, probe.ratio()));
-        if sent == TRUE { vm.with_cx_mut(|cx| cx.global::<Bench>().probes[ch.index()] = Some(probe)); }
-        sent
+        match vm.with_cx_mut(|cx| cx.get_global::<Instrument>().set_probe(ch, probe)) { Ok(()) => TRUE, Err(e) => fail(vm, &e) }
     });
     // A simulated device unless the script names the scope: that one puts voltage on GEN OUT.
     vm.add_method(module, id_lut!(bench_run), script_args!(script = NIL, target = NIL), |vm, args| {
@@ -457,8 +477,7 @@ fn install_bench(vm: &mut ScriptVm, module: ScriptObject) {
     });
     vm.add_method(module, id_lut!(bench_status), script_args!(), |vm, _| bench_status(vm));
     vm.add_method(module, id_lut!(bench_cancel), script_args!(), |vm, _| {
-        let run = vm.with_cx_mut(|cx| cx.global::<Bench>().run.clone());
-        run.inspect(|run| run.cancel.cancel()).is_some().into()
+        vm.with_cx_mut(BenchRun::current).inspect(|run| run.cancel()).is_some().into()
     });
 }
 
@@ -705,6 +724,42 @@ pub fn install(vm: &mut ScriptVm) {
             else { return fail(vm, "phase_inputs(view, x, y) expects analog channels 1 to 4"); };
         if x == y { return fail(vm, "X and Y must be distinct analog channels"); }
         vm.with_cx_mut(|cx| cx.get_global::<Instrument>().set_phase_inputs(view, [x, y]));
+        TRUE
+    });
+    // Without a kind it reads the channel's filter.
+    vm.add_method(module, id_lut!(prefilter), script_args!(number = NIL, kind = NIL, first = NIL, second = NIL), |vm, args| {
+        let Some(ch) = channel_arg(vm.value(args, id!(number))) else { return fail(vm, "prefilter expects channel 1 to 4"); };
+        let kind = vm.value(args, id!(kind));
+        if !kind.is_nil() {
+            let filter = Filter::parse(&vm.cast_to_string(kind));
+            let [first, second] = [id!(first), id!(second)].map(|id| Some(vm.value(args, id)).filter(|v| !v.is_nil()).map(|v| v.as_number().unwrap_or(f64::NAN)));
+            let config = filter.and_then(|f| f.with(first, second, vm.with_cx(|cx| cx.get_global_ref::<Instrument>().map_or(f64::NAN, |s| s.filter_rate(ch)))));
+            let Some(config) = config else {
+                return fail(vm, "prefilter expects off, notch50, notch60, lowpass, highpass, bandpass, boxcar or median and positive numbers");
+            };
+            vm.with_cx_mut(|cx| cx.get_global::<Instrument>().set_prefilter(ch, config));
+        }
+        let name = vm.with_cx(|cx| cx.get_global_ref::<Instrument>().and_then(|s| s.prefilter_badge(ch))).unwrap_or_else(|| "off".into());
+        vm.new_string(&name)
+    });
+    vm.add_method(module, id_lut!(math), script_args!(view = NIL, op = NIL, delay = 0.0), |vm, args| {
+        let Some(view) = channel_arg(vm.value(args, id!(view))) else { return fail(vm, "math expects the pane of channel 1 to 4"); };
+        let op = vm.value(args, id!(op));
+        if op.as_bool() == Some(false) {
+            vm.with_cx_mut(|cx| cx.get_global::<Instrument>().set_math(view, |math| math.enabled = false));
+            return TRUE;
+        }
+        let name = vm.cast_to_string(op).to_string();
+        let op = MATH_NAMES.iter().position(|n| *n == name).map(|i| MATH_OPS[i]);
+        let delay = vm.value(args, id!(delay)).as_number().filter(|v| v.is_finite());
+        let (Some(op), Some(delay)) = (op, delay) else {
+            return fail(vm, "math(view, op, delay) expects sub, add, mul, div, absdiff, derivative, integral or false, and seconds");
+        };
+        vm.with_cx_mut(|cx| {
+            let s = cx.get_global::<Instrument>();
+            s.set_math(view, |math| (math.enabled, math.op, math.delay_b_s) = (true, op, delay));
+            s.set_channel_render_mode(view, RenderMode::Phase);
+        });
         TRUE
     });
     vm.add_method(module, id_lut!(measurement_statistics), script_args!(number=NIL, metric=NIL, start=NIL, end=NIL, window=NIL), |vm,args| {

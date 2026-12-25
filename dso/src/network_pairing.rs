@@ -68,11 +68,11 @@ impl Panel {
 }
 impl App {
     /// A new pairing request brings its page up, unless that would take over a
-    /// workspace that is driving hardware. The request and the QR code then take
-    /// the whole sheet, so both fit the compact display.
+    /// workspace that is driving hardware. The request then takes the whole sheet,
+    /// so it fits the compact display.
     pub(super) fn stage_pairing(&self, cx: &mut Cx) {
         // Runs every frame: ask for no more than the stage.
-        let (request, qr) = lan_api::hub().stage(api_pair::now_unix());
+        let request = lan_api::hub().stage(api_pair::now_unix());
         let s = inst(cx);
         let busy = s.touch_locked || s.audio.open || s.fixture.open;
         if let Some(id) = &request {
@@ -84,7 +84,7 @@ impl App {
                 s.dirty = true;
             }
         }
-        let staged = s.network.open && s.network.local && (request.is_some() || qr);
+        let staged = s.network.open && s.network.local && request.is_some();
         if s.network.staged == staged {
             return;
         }
@@ -97,9 +97,18 @@ impl App {
             self.panel.widget(cx, ids!(settings_contents)).set_visible(cx, !staged);
         }
     }
-    pub(super) fn show_pairing(&self, cx: &mut Cx, host_ip: Option<Ipv4Addr>, local: bool) {
-        self.panel.widget(cx, ids!(pair_section)).set_visible(cx, local);
+    pub(super) fn show_pairing(&self, cx: &mut Cx, host_ip: Option<Ipv4Addr>, local: bool, shown: bool) {
+        let ui = &mut self.panel.ui(cx);
+        ui.show(id!(pair_section), shown);
         if !local {
+            ui.show(id!(pair_qr), false)
+                .show(id!(pair_actions), false)
+                .show(id!(pair_devices), false)
+                .show(id!(network_api_code), false)
+                .show(id!(pair_none), true)
+                .text(id!(network_api_url), "Pairing is done on the scope")
+                .text(id!(pair_identity), "Open System → Remote on its touchscreen.")
+                .text(id!(pair_none), "A paired laptop or AI reads and controls the scope over HTTPS.");
             return;
         }
         let view = lan_api::hub().snapshot(api_pair::now_unix());
@@ -128,8 +137,8 @@ impl App {
         let ui = &mut self.panel.ui(cx);
         ui.text(id!(network_api_code), code)
             .text(id!(network_api_url), url)
-            .text(id!(pair_identity), identity(&view))
-            .text(id!(pair_hint), "On your laptop run  dso-ai.py pair  and compare the codes.");
+            .text(id!(pair_none), "No paired devices yet. On your laptop run  dso-ai.py pair  and compare the codes.")
+            .text(id!(pair_identity), identity(&view));
         if let Some(prompt) = &view.prompt {
             let queued = match view.queued {
                 0 => String::new(),
@@ -177,11 +186,13 @@ impl App {
         ui.text_or_hide(id!(pair_more), (pages > 1).then(|| format!("More devices   {} of {pages}", page + 1)))
             .show(id!(network_api_code), manual_shown)
             .show(id!(pair_request), view.prompt.is_some())
-            .show(id!(pair_qr), view.qr.is_some() && view.prompt.is_none())
+            .show(id!(pair_qr), view.qr.is_some())
             .show(id!(pair_qr_card), matrix.is_some())
-            .show(id!(pair_actions), view.qr.is_none())
+            .show(id!(pair_list), view.qr.is_none())
+            .show(id!(pair_actions), true)
+            .show(id!(pair_devices), !devices.is_empty() || view.damaged)
+            .show(id!(pair_rows_2), shown.len() > 2)
             .show(id!(pair_none), devices.is_empty())
-            .show(id!(network_api_revoke), !devices.is_empty() || view.damaged)
             .enable(id!(pair_allow), armed)
             .enable(id!(network_api_revoke), idle)
             .enable(id!(network_api_pair), !manual_shown);
@@ -201,7 +212,8 @@ impl App {
             id!(pair_qr_hide) => hub.hide_qr(),
             id!(pair_more) => inst(cx).network.draft.pairing.client_page += 1,
             _ if row.is_none() && !TAP_BUTTONS.contains(&id) => return false,
-            _ if !self.accepts_network_tap(cx, id) || !inst(cx).network.local => return true,
+            _ if !inst(cx).network.local => return true,
+            _ if !self.accepts_network_tap(cx, id) => inst(cx).network.notice = "Tap the key on the scope touchscreen itself".into(),
             _ => {
                 let pool = cx.task_pool();
                 let p = &mut inst(cx).network;

@@ -221,7 +221,7 @@ impl Instrument {
         self.dirty = true;
     }
     pub fn capture_tone(&mut self, pool: &TaskPool) -> Result<(), String> {
-        let frames = self.channel_frames();
+        let frames = self.acquired_frames();
         let session = self.capture.as_ref().and_then(Capture::session_started);
         self.fra.capture(frames, session, pool)
     }

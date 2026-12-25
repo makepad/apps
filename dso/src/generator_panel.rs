@@ -52,6 +52,10 @@ impl App {
                 if row.layout.flow != flow { row.layout.flow = flow; row.redraw(cx); }
             }
         }
+        let run = splash_api::BenchRun::current(cx);
+        let running = run.as_ref().is_some_and(|run| run.running());
+        self.panel.ui(cx).show(id!(bench_cancel), running)
+            .text_or_hide(id!(bench_state), run.map(|run| run.summary()));
         let output = match s.map(|v| v.on) {
             Some(false) => "Output off   ·   Enable",
             Some(true) => "Output on   ·   Disable",
@@ -83,6 +87,7 @@ impl App {
             let s = inst(cx);
             match id {
                 id!(generator_open) => s.set_generator_menu(true),
+                id!(bench_cancel) => if let Some(run) = splash_api::BenchRun::current(cx) { run.cancel(); },
                 _ => if let Some(change) = generator_change(s, id) {
                     let sent = s.set(change);
                     self.report(sent);

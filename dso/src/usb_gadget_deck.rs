@@ -444,10 +444,12 @@ impl Deck {
             _ => m,
         })
     }
+    /// The control at a point of the deck.
+    pub fn cell_at(&self, at: Vec2d) -> Option<&Cell> { self.cells.iter().rev().find(|c| c.rect.contains(at)) }
     pub fn touch(&mut self, id: u64, phase: Phase, at: Vec2d, now: Instant, out: &mut Vec<Output>) {
         match phase {
             Phase::Down => {
-                let Some(cell) = self.cells.iter().rev().find(|c| c.rect.contains(at)).copied() else { return };
+                let Some(cell) = self.cell_at(at).copied() else { return };
                 self.contacts.insert(id, Contact { role: cell.role, rect: cell.rect, from: at, at, since: now });
                 self.down(id, cell.role, now, out);
             }

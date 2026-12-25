@@ -38,7 +38,7 @@ pub enum PrefilterKind {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PrefilterConfig {
     pub kind: PrefilterKind,
-    /// The mains notches also take out the second and third harmonic.
+    /// The notches also take out the second and third harmonic.
     pub harmonics: bool,
 }
 
@@ -62,16 +62,16 @@ impl PrefilterConfig {
     }
 
     fn notches(&self) -> Option<([f64; MAX_NOTCHES], f64)> {
-        let mains = |hz: f64| {
+        let notches = |hz: f64, q: f64| {
             let harmonic = |n: f64| if self.harmonics { hz * n } else { f64::NAN };
-            Some(([hz, harmonic(2.0), harmonic(3.0)], MAINS_Q))
+            Some(([hz, harmonic(2.0), harmonic(3.0)], q))
         };
         match self.kind {
-            PrefilterKind::Notch50Hz => mains(50.0),
-            PrefilterKind::Notch60Hz => mains(60.0),
+            PrefilterKind::Notch50Hz => notches(50.0, MAINS_Q),
+            PrefilterKind::Notch60Hz => notches(60.0, MAINS_Q),
             PrefilterKind::Notch { center_hz, q } => {
                 let q = if q.is_finite() { q.clamp(0.1, 1000.0) } else { MAINS_Q };
-                Some(([center_hz, f64::NAN, f64::NAN], q))
+                notches(center_hz, q)
             }
             _ => None,
         }

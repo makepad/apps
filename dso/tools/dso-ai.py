@@ -286,7 +286,7 @@ def choose_scope():
     found = discover()
     if not found:
         raise ValueError("No scope found on this network. Pass the address shown under "
-                         "System > Network & SSH: dso-ai.py pair SCOPE_IP")
+                         "System > Remote: dso-ai.py pair SCOPE_IP")
     if len(found) == 1:
         print("Found " + describe(found[0]))
         return found[0]

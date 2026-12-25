@@ -161,11 +161,11 @@ impl Hub {
         }
     }
 
-    /// The request the person should be asked about, and whether a QR code is up.
-    pub(crate) fn stage(&self, now_unix: u64) -> (Option<String>, bool) {
+    /// The request the person should be asked about.
+    pub(crate) fn stage(&self, now_unix: u64) -> Option<String> {
         let state = self.state();
         let first = state.sas.prompts(now_unix).next();
-        (first.map(|(request, _)| request.request_id().to_owned()), state.qr.is_some())
+        first.map(|(request, _)| request.request_id().to_owned())
     }
 
     /// The person tapped Allow on the request shown with this id.

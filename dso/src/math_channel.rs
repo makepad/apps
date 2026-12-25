@@ -19,6 +19,8 @@ pub enum MathOp {
     Div,
     Neg,
     Abs,
+    /// `|A - B|`.
+    AbsDiff,
     Derivative,
     Integral,
     /// `sqrt(A^2 + B^2)`.
@@ -26,8 +28,8 @@ pub enum MathOp {
 }
 
 impl MathOp {
-    pub const ALL: [Self; 9] = [
-        Self::Sub, Self::Add, Self::Mul, Self::Div, Self::Neg, Self::Abs, Self::Derivative, Self::Integral, Self::Hypot,
+    pub const ALL: [Self; 10] = [
+        Self::Sub, Self::Add, Self::Mul, Self::Div, Self::Neg, Self::Abs, Self::AbsDiff, Self::Derivative, Self::Integral, Self::Hypot,
     ];
 
     pub fn label(self) -> &'static str {
@@ -38,6 +40,7 @@ impl MathOp {
             Self::Div => "A / B",
             Self::Neg => "−A",
             Self::Abs => "|A|",
+            Self::AbsDiff => "|A − B|",
             Self::Derivative => "dA/dt",
             Self::Integral => "∫A dt",
             Self::Hypot => "√(A² + B²)",
@@ -45,7 +48,7 @@ impl MathOp {
     }
 
     pub fn uses_b(self) -> bool {
-        matches!(self, Self::Sub | Self::Add | Self::Mul | Self::Div | Self::Hypot)
+        matches!(self, Self::Sub | Self::Add | Self::Mul | Self::Div | Self::AbsDiff | Self::Hypot)
     }
 
     /// The unit of the result for sources in units `a` and `b`; one-source operations ignore `b`.
@@ -53,7 +56,7 @@ impl MathOp {
         use MathUnit::*;
         match (self, a, b) {
             (Self::Neg | Self::Abs, a, _) => a,
-            (Self::Sub | Self::Add | Self::Hypot, a, b) if a == b => a,
+            (Self::Sub | Self::Add | Self::AbsDiff | Self::Hypot, a, b) if a == b => a,
             (Self::Mul, Volts, Amps) | (Self::Mul, Amps, Volts) => Watts,
             (Self::Mul, Volts, Volts) => VoltsSquared,
             (Self::Mul, Amps, Amps) => AmpsSquared,
@@ -260,6 +263,7 @@ impl MathConfig {
                 MathOp::Div => combine(a, b, &overlap, samples, |a, b| {
                     finish(a / if b.abs() < MIN_DIVISOR { MIN_DIVISOR.copysign(b) } else { b })
                 }),
+                MathOp::AbsDiff => combine(a, b, &overlap, samples, |a, b| finish((a - b).abs())),
                 MathOp::Hypot => combine(a, b, &overlap, samples, |a, b| finish(a.hypot(b))),
                 _ => combine(a, b, &overlap, samples, |a, b| finish(a - b)),
             }

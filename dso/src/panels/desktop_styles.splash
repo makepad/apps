@@ -118,8 +118,28 @@ let Chip = Push{align: Align{x: 0.0 y: 0.5} padding: Inset{left: 19}
     }
 }
 let Screen = RoundedView{width: Fill height: Fit draw_bg +: {color: c.well border_color: c.bezel border_size: 1.0 border_radius: 2.25}}
+// The cards over the signals: the title moves one, and the lower right corner changes its size.
+let Card = RoundedView{visible: false width: 100 height: 100 flow: Down new_batch: true cursor: MouseCursor.Default grab_key_focus: false padding: Inset{left: 1 right: 1 bottom: 1}
+    draw_bg +: {color: c.glass border_color: c.rim border_size: 1.0 border_radius: 5.0}}
+let CardHead = Row{height: 28 spacing: 6 padding: Inset{right: 6}}
+let Grip = View{width: Fill height: Fill flow: Right align: Align{y: 0.5} spacing: 8 padding: Inset{left: 12} cursor: MouseCursor.Grab grab_key_focus: false}
+let Corner = View{width: 18 height: 18 cursor: MouseCursor.NwseResize grab_key_focus: false show_bg: true
+    draw_bg +: {
+        pen: uniform(c.dim)
+        pixel: fn(){
+            let sdf = Sdf2d.viewport_px(self.pos * self.rect_size - self.rect_size + vec2(18.0, 18.0), self.draw_pass.dpi_factor)
+            sdf.move_to(13.0, 5.0)
+            sdf.line_to(5.0, 13.0)
+            sdf.move_to(13.0, 9.5)
+            sdf.line_to(9.5, 13.0)
+            sdf.stroke(self.pen, 1.2)
+            return sdf.result
+        }
+    }
+}
 
 mod.dso.desktop = {
     c: c Text: Text Small: Small Bold: Bold Code: Code Row: Row Gap: Gap Dot: Dot Tray: Tray Push: Push Pick: Pick Stepper: Stepper
     Mark: Mark Toggle: Toggle Chip: Chip Screen: Screen
+    Card: Card CardHead: CardHead Grip: Grip Corner: Corner
 }

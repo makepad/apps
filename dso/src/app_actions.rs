@@ -11,6 +11,7 @@ impl MatchEvent for App {
         if self.logger.actions(cx, &self.ui, &self.panel, actions) { return; }
         self.safe_mode.handle_actions(cx, &self.ui, actions);
         self.handle_usb_gadget(cx,actions);
+        self.handle_ascii(cx, actions);
         if self.handle_audio(cx,actions) { return; }
         if inst(cx).desk.on && inst(cx).raw.source.is_none() && !inst(cx).fixture.open {
             self.handle_desktop(cx, actions);
@@ -139,6 +140,7 @@ impl App {
             id!(trigger_mid) => result = s.adjust(Adjustment::Trigger, 0),
             id!(quick_capture) | id!(acq_capture) => { s.set_focus(true); s.request_screenshot(); }
             id!(restore_setup) => s.request_default_setup(),
+            id!(views_ascii) | id!(ascii_toggle) | id!(bus_ascii) => s.toggle_ascii(),
             id!(clear_display) => result = s.clear_display(),
             id!(wave_zoom) => _ = s.toggle_wave_zoom(),
             id!(history_toggle) => _ = s.toggle_record_history(),

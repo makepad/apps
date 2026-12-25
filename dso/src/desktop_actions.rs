@@ -38,9 +38,27 @@ pub(crate) enum Held {
 #[derive(Clone)]
 pub(crate) struct Hold { digit: DigitId, held: Held }
 
-/// A card that moves with the mouse, or changes its size.
+/// A card that moves with the mouse or a finger, or changes its size.
 #[derive(Clone, Copy)]
-pub(crate) struct Carry { card: CardKind, digit: DigitId, from: Vec2d, sizes: bool }
+pub(crate) struct Carry { card: LiveId, digit: DigitId, from: Vec2d, sizes: bool }
+
+/// Follows the contact that moves the card `id`, now at `place`, by its title or its lower right
+/// corner. Gives whether it is the corner, and where that or the upper left one goes.
+pub(crate) fn carried(cx: &Cx, carry: &mut Option<Carry>, card: &WidgetRef, id: LiveId, place: Rect, actions: &Actions) -> Option<(bool, Vec2d)> {
+    let mut to = None;
+    for (part, sizes) in [(id!(dk_grip), false), (id!(dk_size), true)] {
+        let view = card.view(cx, &[part]);
+        if view.is_empty() { continue; }
+        if let Some(down) = view.finger_down(actions).filter(|d| d.is_primary_hit() && carry.is_none()) {
+            let from = if sizes { down.abs - place.pos - place.size } else { down.abs - place.pos };
+            *carry = Some(Carry { card: id, digit: down.digit_id, from, sizes });
+        }
+        let Some(held) = carry.filter(|c| c.card == id && c.sizes == sizes) else { continue };
+        if let Some(moved) = view.finger_move(actions).filter(|moved| moved.digit_id == held.digit) { to = Some((sizes, moved.abs - held.from)); }
+        if view.finger_up(actions).is_some_and(|up| up.digit_id == held.digit) { *carry = None; }
+    }
+    to
+}
 
 impl Scene {
     /// The bar or cursor there. A flag comes before the cursors: those can be taken anywhere else on their line.
@@ -143,6 +161,7 @@ impl App {
             (id!(dk_times), _) => s.toggle_times(),
             (id!(dk_volts), _) => s.toggle_volts(),
             (id!(dk_close), Some(kind)) => s.toggle_card(kind),
+            (_, Some(CardKind::Ascii)) => serial_ascii_widget::press(cx, id),
             (id!(dk_errors), _) => s.desk.errors = !s.desk.errors,
             (id!(dk_clear), _) => s.desk.log.clear(),
             (id!(dk_detect), _) => s.desk.search = Search::Wanted,
@@ -159,36 +178,21 @@ impl App {
         Ok(())
     }
 
-    /// Moves a card by its title, and the spectrum's lower right corner.
+    /// Moves a card by its title, and the lower right corner of those that have one.
     fn handle_cards(&mut self, cx: &mut Cx, actions: &Actions) {
         for card in CardKind::ALL {
-            let place = self.card_place(cx, card);
-            let id = CARDS[card as usize];
-            for (part, sizes) in [(id!(dk_grip), false), (id!(dk_size), true)] {
-                let view = self.bench.over.view(cx, &[id, part]);
-                if view.is_empty() { continue; }
-                if let Some(down) = view.finger_down(actions).filter(|d| d.is_primary_hit() && self.bench.carry.is_none()) {
-                    let from = if sizes { down.abs - place.pos - place.size } else { down.abs - place.pos };
-                    self.bench.carry = Some(Carry { card, digit: down.digit_id, from, sizes });
-                }
-                let held = self.bench.carry.filter(|c| c.card == card && c.sizes == sizes);
-                if let (Some(carry), Some(moved)) = (held, view.finger_move(actions)) {
-                    if moved.digit_id == carry.digit { self.carry_card(cx, carry, moved.abs - carry.from); }
-                }
-                if let (Some(carry), Some(up)) = (held, view.finger_up(actions)) {
-                    if up.digit_id == carry.digit { self.bench.carry = None; }
-                }
+            let (place, id) = (self.card_place(cx, card), CARDS[card as usize]);
+            let view = self.bench.over.widget(cx, &[id]);
+            let Some((sizes, to)) = carried(cx, &mut self.bench.carry, &view, id, place, actions) else { continue };
+            if sizes { self.resize_card(cx, card, to); }
+            else {
+                let room = self.card_room();
+                inst(cx).desk.card_mut(card).move_to(room, to);
             }
+            self.place_cards(cx);
         }
-    }
-
-    fn carry_card(&mut self, cx: &mut Cx, carry: Carry, to: Vec2d) {
-        if carry.sizes { self.resize_card(cx, carry.card, to); }
-        else {
-            let room = self.card_room();
-            inst(cx).desk.card_mut(carry.card).move_to(room, to);
-        }
-        self.place_cards(cx);
+        let result = serial_ascii_widget::tap_line(cx, &self.bench.over.widget(cx, ids!(dk_ascii)), actions);
+        self.report(result);
     }
 
     /// The mouse on the signals: it moves bars, cursors, flags and the picture.

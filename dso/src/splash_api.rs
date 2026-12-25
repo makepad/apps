@@ -920,6 +920,14 @@ pub fn install(vm: &mut ScriptVm) {
             Ok(()) => TRUE, Err(err) => fail(vm, &format!("Saving UI mode: {err}")),
         }
     });
+    vm.add_method(module, id_lut!(ascii_overlay), script_args!(on = NIL), |vm, args| {
+        let on = vm.value(args, id!(on)).as_bool();
+        vm.with_cx_mut(|cx| {
+            let s = cx.get_global::<Instrument>();
+            if on.is_some_and(|on| on != s.ascii_open()) { s.toggle_ascii(); }
+            s.ascii_open()
+        }).into()
+    });
     vm.add_method(module, id_lut!(show_fps), script_args!(value = NIL), |vm, args| {
         let value = vm.value(args, id!(value));
         if value.is_nil() {

@@ -128,4 +128,6 @@ mod.dso.layout(SolidView{
     }
     fixture_mount := Mount{}
     audio_mount := Mount{}
+    // The text of the serial inputs lies over all of these.
+    ascii_mount := Mount{width: Fill height: Fill flow: Overlay}
 })

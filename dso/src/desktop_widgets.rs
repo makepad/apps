@@ -387,7 +387,7 @@ fn shortened(text: &str, most: usize) -> std::borrow::Cow<'_, str> {
 }
 
 /// The width of a character of the code font.
-fn glyph_width(text: &DrawText, cx: &mut Cx2d) -> f64 { plot::DsoPlot::text_width(text, cx, "0000000000") / 10. }
+pub(crate) fn glyph_width(text: &DrawText, cx: &mut Cx2d) -> f64 { plot::DsoPlot::text_width(text, cx, "0000000000") / 10. }
 
 impl Widget for DsoDeskTable {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {

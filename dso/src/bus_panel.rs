@@ -386,7 +386,7 @@ pub(crate) fn follow(cx: &mut Cx) {
     let pool = cx.task_pool();
     let s = inst(cx);
     let viewed = s.bus.live && s.bus.view != View::Events;
-    if !(viewed || s.desk.needs_bus() && s.desk.bus) || s.bus.busy() { return }
+    if !(viewed || (s.desk.needs_bus() || s.ascii_needs_bus()) && s.desk.bus) || s.bus.busy() { return }
     let Some(logic) = s.capture.as_ref().map(|c| c.logic()) else { return };
     let c = s.bus.config;
     let newest = match c.pins.iter().find_map(|p| p.inputs()) {

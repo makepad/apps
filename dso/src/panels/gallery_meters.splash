@@ -2,9 +2,25 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.tiles.*
 
-mod.dso.panels.gallery_meters = GalleryRow{
-    Tile{PreviewBox{preview_flyout := DsoPreview{width: Fill height: Fill preview_kind: 7}} mode_spectrum_flyout := PresetKey{text: "FFT Flyout"}}
-    Tile{PreviewBox{preview_meter := DsoPreview{width: Fill height: Fill preview_kind: 8}} mode_meter := PresetKey{text: "DC meter"}}
-    Tile{PreviewBox{preview_xy := DsoPreview{width: Fill height: Fill preview_kind: 9}} mode_xy := PresetKey{text: "Stereo X–Y"}}
-    Tile{PreviewBox{preview_multimeter := DsoPreview{width: Fill height: Fill preview_kind: 10}} mode_multimeter := PresetKey{text: "Multimeter"}}
+mod.dso.panels.gallery_meters = View{width: Fill height: Fill{weight: 200} flow: Down
+    GalleryRow{
+        tile_flyout := Tile{
+            PresetFace{PreviewBox{Slack{} preview_flyout := DsoPreview{width: Fill height: Fill{max: 72} preview_kind: 7} Slack{}} mode_spectrum_flyout := PresetKey{text: "FFT Flyout"}}
+            pick_flyout := Badge{a11y_name: "FFT Flyout in the swipe set"}
+        }
+        tile_meter := Tile{
+            PresetFace{PreviewBox{Slack{} preview_meter := DsoPreview{width: Fill height: Fill{max: 72} preview_kind: 8} Slack{}} mode_meter := PresetKey{text: "DC meter"}}
+            pick_meter := Badge{a11y_name: "DC meter in the swipe set"}
+        }
+    }
+    GalleryRow{
+        tile_xy := Tile{
+            PresetFace{PreviewBox{Slack{} preview_xy := DsoPreview{width: Fill height: Fill{max: 72} preview_kind: 9} Slack{}} mode_xy := PresetKey{text: "Stereo X–Y"}}
+            pick_xy := Badge{a11y_name: "Stereo X–Y in the swipe set"}
+        }
+        tile_multimeter := Tile{
+            PresetFace{PreviewBox{Slack{} preview_multimeter := DsoPreview{width: Fill height: Fill{max: 72} preview_kind: 10} Slack{}} mode_multimeter := PresetKey{text: "Multimeter"}}
+            pick_multimeter := Badge{a11y_name: "Multimeter in the swipe set"}
+        }
+    }
 }

@@ -408,7 +408,7 @@ fn decode_remote(wire: &str) -> Result<Status, String> {
     admin::parse_status_wire(std::str::from_utf8(&bytes).map_err(|_| "Invalid network status")?)
 }
 impl Instrument {
-    fn network_menu(&mut self, open: bool) {
+    pub(super) fn network_menu(&mut self, open: bool) {
         if open {
             if self.network.open {
                 return;
@@ -718,7 +718,6 @@ impl App {
             return;
         }
         match id {
-            id!(network_back) => return inst(cx).network_menu(false),
             id!(network_refresh) => {
                 inst(cx).network.next = None;
                 return;

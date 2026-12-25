@@ -1,0 +1,35 @@
+use mod.prelude.widgets.*
+use mod.widgets.*
+use mod.dso.instrument_styles.*
+use mod.dso.panel_styles.*
+
+let SetKey = Choice{visible: false height: 52 draw_text.text_style: theme.font_bold{font_size: 11}}
+
+// The live scope itself shows through the stage. The sheet draws only its frame.
+mod.dso.panels.settings_views = View{visible: false width: Fill height: Fill flow: Down spacing: 10
+    settings_stage := SolidView{width: Fill height: Fill cursor: MouseCursor.Default grab_key_focus: false show_bg: true
+        draw_bg +: {theme_glass: instance(#x3e2d51) pixel: fn(){
+            let size = self.rect_size
+            let p = self.pos * size
+            let edge = min(min(p.x, size.x - p.x), min(p.y, size.y - p.y))
+            let rim = 1.0 - step(1.0, edge)
+            return vec4((self.theme_glass.rgb * 0.92 + vec3(0.05)) * rim, rim)
+        }}
+    }
+    views_strip := View{width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+        View{width: Fill height: 52 flow: Right spacing: 8 align: Align{y: 0.5}
+            views_channel := SectionTitle{width: 40 text: "CH1"}
+            views_prev := StepKey{height: 52 text: "←" a11y_name: "Previous view in the swipe set"}
+            views_set := View{width: Fill height: 52 flow: Right spacing: 5
+                set_1 := SetKey{} set_2 := SetKey{} set_3 := SetKey{} set_4 := SetKey{} set_5 := SetKey{}
+                set_6 := SetKey{} set_7 := SetKey{} set_8 := SetKey{} set_9 := SetKey{} set_10 := SetKey{}
+            }
+            views_next := StepKey{height: 52 text: "→" a11y_name: "Next view in the swipe set"}
+        }
+        Row{width: Fit height: 52 spacing: 8
+            views_tools := Key{height: 52 text: "View tools"}
+            views_edit := Key{height: 52 text: "Edit CH1 set"}
+        }
+    }
+    quickbar_mount := View{visible: false}
+}

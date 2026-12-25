@@ -3,7 +3,12 @@ use mod.widgets.*
 use mod.dso.tiles.*
 
 mod.dso.panels.gallery_spectra = GalleryRow{
-    Tile{PreviewBox{preview_surface := DsoPreview{width: Fill height: Fill preview_kind: 4}} mode_surface := PresetKey{text: "Surface"}}
-    Tile{PreviewBox{preview_spectrum := DsoPreview{width: Fill height: Fill preview_kind: 5}} mode_spectrum := PresetKey{text: "Spectrum"}}
-    Tile{PreviewBox{preview_scroll := DsoPreview{width: Fill height: Fill preview_kind: 6}} mode_spectrum_scroll := PresetKey{text: "Spectrogram"}}
+    tile_spectrum := Tile{
+        PresetFace{PreviewBox{Slack{} preview_spectrum := DsoPreview{width: Fill height: Fill{max: 72} preview_kind: 5} Slack{}} mode_spectrum := PresetKey{text: "Spectrum"}}
+        pick_spectrum := Badge{a11y_name: "Spectrum in the swipe set"}
+    }
+    tile_scroll := Tile{
+        PresetFace{PreviewBox{Slack{} preview_scroll := DsoPreview{width: Fill height: Fill{max: 72} preview_kind: 6} Slack{}} mode_spectrum_scroll := PresetKey{text: "Spectrogram"}}
+        pick_scroll := Badge{a11y_name: "Spectrogram in the swipe set"}
+    }
 }

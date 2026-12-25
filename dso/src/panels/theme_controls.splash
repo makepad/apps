@@ -3,40 +3,33 @@ use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
-let ThemeKey = Choice{
+// The theme's own surface, phosphor and signal colours above its name.
+let ThemeKey = Choice{height: Fill align: Align{x: 0.5 y: 1.0} padding: Inset{bottom: 7}
+    draw_text.text_style: theme.font_bold{font_size: 11}
     draw_bg +: {
         swatch_base: instance(#x06120d)
         swatch_tail: instance(#x38e583)
         swatch_peak: instance(#xdaf97a)
         pixel: fn(){
             let size = self.rect_size
-            let p = self.pos * size
-            let face = glass_lens(self.pos, size, 13.0, self.active, self.hover, self.down, 0.0, self.theme_glass, self.theme_accent)
-            let sdf = Sdf2d.viewport_px(p, self.draw_pass.dpi_factor)
-            let y = size.y * 0.5
-            sdf.box(12.0, y - 7.0, 34.0, 14.0, 7.0)
+            let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
+            let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
+            let mid = size.x * 0.5
+            let y = size.y * 0.5 - 10.0
+            sdf.box(mid - 25.0, y - 9.0, 50.0, 18.0, 5.0)
             sdf.fill_keep(self.swatch_base)
-            sdf.stroke(#xffffff70, 0.8)
-            sdf.circle(25.0, y, 4.0)
+            sdf.stroke(#xffffff70, 0.9)
+            sdf.circle(mid - 9.0, y, 5.0)
             sdf.fill(self.swatch_tail)
-            sdf.circle(36.0, y, 4.0)
+            sdf.circle(mid + 9.0, y, 5.0)
             sdf.fill(self.swatch_peak)
-            if self.active > 0.5 {
-                sdf.move_to(size.x - 26.0, y)
-                sdf.line_to(size.x - 22.0, y + 4.0)
-                sdf.line_to(size.x - 15.0, y - 4.0)
-                sdf.stroke(#xf4f7fc, 2.0)
-            }
             return sdf.result + face * (1.0 - sdf.result.a)
         }
     }
 }
+let ThemeRow = Line{height: Fill{min: 58 max: 120}}
 
-mod.dso.panels.theme_controls = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 6
-    ControlGroup{SectionTitle{width: Fill text: "Theme"} themes_back := Key{text: "Done"}}
-    Choices{theme_graphite := ThemeKey{text: "Graphite"} theme_matrix := ThemeKey{text: "Matrix"}}
-    Choices{theme_unicorn := ThemeKey{text: "Unicorn"} theme_amber := ThemeKey{text: "Amber"}}
-    Choices{theme_glacier := ThemeKey{text: "Glacier"} theme_cobalt := ThemeKey{text: "Cobalt"}}
-    Choices{theme_ember := ThemeKey{text: "Ember"} theme_lagoon := ThemeKey{text: "Lagoon"}}
-    Choices{theme_orchid := ThemeKey{text: "Orchid"} theme_paper := ThemeKey{text: "Paper"}}
+mod.dso.panels.theme_controls = View{visible: false width: Fill height: Fill{weight: 200 min: 122} flow: Down spacing: 6
+    ThemeRow{theme_graphite := ThemeKey{text: "Graphite"} theme_matrix := ThemeKey{text: "Matrix"} theme_unicorn := ThemeKey{text: "Unicorn"} theme_amber := ThemeKey{text: "Amber"} theme_glacier := ThemeKey{text: "Glacier"}}
+    ThemeRow{theme_cobalt := ThemeKey{text: "Cobalt"} theme_ember := ThemeKey{text: "Ember"} theme_lagoon := ThemeKey{text: "Lagoon"} theme_orchid := ThemeKey{text: "Orchid"} theme_paper := ThemeKey{text: "Paper"}}
 }

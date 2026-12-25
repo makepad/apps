@@ -855,7 +855,7 @@ impl Instrument {
             let preview = slide.is_some_and(|s| {
                 let Some(&from) = CHANNELS.get(usize::from(s.channel)) else { return false; };
                 group & (1 << from.index()) != 0 &&
-                    self.preset(from).step(if s.position < 0 { 1 } else { -1 }) == meter
+                    self.swipe_neighbor(from, s.position < 0) == meter
             });
             if self.preset(primary) == meter || preview { modes |= 1 << mode_index(mode); }
         }

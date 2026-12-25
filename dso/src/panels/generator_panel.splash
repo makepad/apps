@@ -5,12 +5,12 @@ use mod.dso.panel_styles.*
 
 // Waveforms use the same native, resolution-independent stroke on GLES and Metal.
 let GeneratorWaveKey = Choice{
-    height: 52 text: ""
+    height: 58 text: ""
     draw_bg +: {
         wave_kind: instance(0.0)
         pixel: fn(){
             let size = self.rect_size
-            let face = glass_lens(self.pos, size, 11.0, self.active, self.hover, self.down, 0.0, self.theme_glass, self.theme_accent)
+            let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
             let p = self.pos * size - vec2(size.x * 0.5 - 17.0, size.y * 0.5 - 9.0 + self.down * 0.7)
             let ink = mix(mix(#xc0d3cc, #x91ffba, self.active), #x75817b, self.disabled)
             if p.x < -2.0 || p.x > 36.0 || p.y < -2.0 || p.y > 20.0 {return face}
@@ -51,30 +51,30 @@ let GeneratorWaveKey = Choice{
     }
 }
 
-mod.dso.panels.generator_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 4
-    Choices{generator_back := Choice{text: "‹   System"} generator_output := Choice{text: "Output   —"}}
-    Caption{text: "GI/GO   ·   Vpp into high impedance   ·   External load unmeasured"}
-    Caption{text: "Waveform"}
-    generator_waves := View{width: Fill height: Fit flow: Right spacing: 4
-        View{width: Fill{weight: 4} height: 52 flow: Right spacing: 4
+mod.dso.panels.generator_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down
+    Card{height: Fill{min: 400}
+    Row{height: 52 spacing: 14 Note{width: Fill text: "GI/GO   ·   Vpp into high impedance   ·   External load unmeasured"} generator_output := Choice{width: 220 height: 52 text: "Output   —"}}
+    generator_waves := View{width: Fill height: Fit flow: Right spacing: 6
+        View{width: Fill{weight: 4} height: 58 flow: Right spacing: 6
             gen_wave_sine := GeneratorWaveKey{a11y_name: "Sine"}
             gen_wave_square := GeneratorWaveKey{a11y_name: "Square" draw_bg.wave_kind: 1.}
             gen_wave_ramp := GeneratorWaveKey{a11y_name: "Ramp" draw_bg.wave_kind: 2.}
             gen_wave_pulse := GeneratorWaveKey{a11y_name: "Pulse" draw_bg.wave_kind: 3.}
         }
-        View{width: Fill{weight: 3} height: 52 flow: Right spacing: 4
+        View{width: Fill{weight: 3} height: 58 flow: Right spacing: 6
             gen_wave_noise := GeneratorWaveKey{a11y_name: "Noise" draw_bg.wave_kind: 4.}
             gen_wave_dc := GeneratorWaveKey{a11y_name: "DC" draw_bg.wave_kind: 5.}
             gen_wave_arbitrary := GeneratorWaveKey{a11y_name: "Arbitrary" draw_bg.wave_kind: 6.}
         }
     }
-    gen_shape_row := ControlGroup{visible: false
+    gen_shape_row := Line{visible: false
         generator_shape := Value{width: Fill text: "—"}
-        gen_shape_less := StepKey{text: "−"} gen_shape_more := StepKey{text: "+"}}
-    gen_frequency_row := ControlGroup{StatName{text: "Frequency"} generator_frequency := Value{text: "—"}
-        gen_f_less := StepKey{text: "−"} gen_f_more := StepKey{text: "+"}}
-    gen_amplitude_row := ControlGroup{StatName{text: "Amplitude (Vpp)"} generator_amplitude := Value{text: "—"}
-        gen_a_less := StepKey{text: "−"} gen_a_more := StepKey{text: "+"}}
-    gen_offset_row := ControlGroup{StatName{text: "DC offset"} generator_offset := Value{text: "—"}
-        gen_o_less := StepKey{text: "−"} gen_o_more := StepKey{text: "+"}}
+        gen_shape_less := Step{width: 72 text: "−"} gen_shape_more := Step{width: 72 text: "+"}}
+    gen_frequency_row := Line{StatName{text: "Frequency"} generator_frequency := Value{text: "—"}
+        gen_f_less := Step{width: 72 text: "−"} gen_f_more := Step{width: 72 text: "+"}}
+    gen_amplitude_row := Line{StatName{text: "Amplitude (Vpp)"} generator_amplitude := Value{text: "—"}
+        gen_a_less := Step{width: 72 text: "−"} gen_a_more := Step{width: 72 text: "+"}}
+    gen_offset_row := Line{StatName{text: "DC offset"} generator_offset := Value{text: "—"}
+        gen_o_less := Step{width: 72 text: "−"} gen_o_more := Step{width: 72 text: "+"}}
+    }
 }

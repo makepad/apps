@@ -3,42 +3,59 @@ use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
-let Tile = View{width: Fill height: Fill flow: Overlay}
-let PreviewBox = View{new_batch: true width: Fill height: Fill padding: Inset{left: 6 right: 6 top: 5 bottom: 24}}
-let PresetKey = Key{width: Fill height: Fill align: Align{x: 0.5 y: 1.0} padding: Inset{bottom: 6}
+// Live preview, name and the key that adds the view to the swipe set, on one plate.
+let Tile = SolidView{width: Fill height: Fill flow: Right show_bg: true
+    draw_bg +: {theme_glass: instance(#x3e2d51) theme_accent: instance(#xe383e8ff) selected: instance(0.0)
+        pixel: fn(){
+            return key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, 6.0, self.selected, 0.0, 0.0, 0.0, self.theme_glass, self.theme_accent)
+        }
+    }
+}
+let PreviewBox = View{new_batch: true width: 74 height: Fill flow: Down padding: Inset{left: 8 right: 0 top: 8 bottom: 8}}
+// Keeps a preview in the middle of a tile higher than it.
+let Slack = View{width: Fill height: Fill{weight: 0.01}}
+let PresetKey = Key{width: Fill height: Fill align: Align{x: 0.0 y: 0.5} padding: Inset{left: 84 right: 0}
+    draw_text.text_style: theme.font_bold{font_size: 12}
     draw_bg +: {pixel: fn(){
-        return glass_lens(self.pos, self.rect_size, 13.0, self.active, self.hover, self.down, 1.0, self.theme_glass, self.theme_accent)
+        let size = self.rect_size
+        let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
+        sdf.box(1.5, 1.5, size.x - 3.0, size.y - 3.0, 5.0)
+        sdf.fill(vec4(1.0, 1.0, 1.0, 0.04 * self.hover + 0.09 * self.down))
+        return sdf.result
     }}
 }
-let GalleryRow = View{width: Fill height: 76 flow: Right spacing: 5}
+let PresetFace = View{width: Fill height: Fill flow: Overlay}
+let Badge = Key{width: 54 height: Fill padding: 0 text: "+"
+    draw_text.text_style: theme.font_bold{font_size: 14}
+    draw_bg +: {member: instance(0.0) pixel: fn(){
+        let size = self.rect_size
+        let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
+        let on = self.theme_accent.rgb * 0.42
+        let off = self.theme_glass.rgb * 0.34
+        sdf.circle(size.x * 0.5, size.y * 0.5, 16.0)
+        sdf.fill_keep(vec4(mix(off, on, self.member) * (1.0 + 0.3 * self.hover - 0.25 * self.down), 1.0))
+        sdf.stroke(vec4(mix(self.theme_glass.rgb * 1.2 + vec3(0.12), self.theme_accent.rgb, self.member), 1.0), 1.3)
+        return sdf.result
+    }}
+}
+// The gap belongs to the row, so rows of every group come out equally high.
+let GalleryRow = View{width: Fill height: Fill margin: Inset{bottom: 8} flow: Right spacing: 8}
 
-mod.dso.tiles = {Tile: Tile PreviewBox: PreviewBox PresetKey: PresetKey GalleryRow: GalleryRow}
+mod.dso.tiles = {Tile: Tile PreviewBox: PreviewBox Slack: Slack PresetKey: PresetKey PresetFace: PresetFace Badge: Badge GalleryRow: GalleryRow}
 
-mod.dso.panels.settings_columns = View{width: Fill height: Fit flow: Right spacing: 14
-    gallery := Section{width: Fill{weight: 125}
-        editor_title := SectionTitle{width: Fill text: "CH1 views"}
-        preview_example_note := Caption{visible: false text: "Preview examples · input off"}
-    }
-    Section{
-        channel_input_open := SettingsLink{text: "Analog input"}
-        timing_open := SettingsLink{text: "Measurements"}
-        raw_open := SettingsLink{text: "Inspect RAW"}
-        channel_trace_width := TraceWidth{visible: false}
-        phase_source_controls := Section{visible: false
-            Choices{Caption{width: 70 text: "X INPUT"} phase_x1 := Choice{text: "CH1"} phase_x2 := Choice{text: "CH2"} phase_x3 := Choice{text: "CH3"} phase_x4 := Choice{text: "CH4"}}
-            Choices{Caption{width: 70 text: "Y INPUT"} phase_y1 := Choice{text: "CH1"} phase_y2 := Choice{text: "CH2"} phase_y3 := Choice{text: "CH3"} phase_y4 := Choice{text: "CH4"}}
+mod.dso.panels.settings_columns = View{width: Fill height: Fill{min: 396} flow: Right spacing: 12
+    views_card := Card{width: Fill{weight: 118}
+        Row{height: 24 editor_title := SectionTitle{text: "CH1 views"}
+            preview_example_note := Caption{visible: false text: "Preview examples · input off"}
+            View{width: Fill height: 1}
+            swipe_note := Caption{padding: 0 draw_text.text_style: theme.font_regular{font_size: 11} text: ""}
         }
-        fft_marker_controls := Section{visible: false
-            Choices{height: 46 fft_compare_mode := Choice{height: 46 width: Fill text: "FFT trace   Live   ›"} fft_compare_clear := Choice{height: 46 width: 90 text: "Clear"}}
-            fft_marker_toggle := Choice{height: 46 width: Fill text: "Peak markers   Off"}
-        }
-        group_controls := Section{
-            pane_members := Caption{text: "PANE"}
-            Choices{
-                merge_ch1 := Choice{text: "Merge CH1"} merge_ch2 := Choice{text: "Merge CH2"}
-                merge_ch3 := Choice{text: "Merge CH3"} merge_ch4 := Choice{text: "Merge CH4"}
-                unmerge_channel := Choice{text: "Separate"}
-            }
+        gallery := View{width: Fill height: Fill{min: 310} margin: Inset{bottom: -8} flow: Down}
+        Choices{height: 52
+            view_tools_open := SettingsLink{width: Fill{weight: 120} text: "View tools"}
+            view_earlier := Choice{height: 52 text: "← Earlier" a11y_name: "Move the view earlier in the swipe set"}
+            view_later := Choice{height: 52 text: "Later →" a11y_name: "Move the view later in the swipe set"}
         }
     }
+    input_mount := View{visible: false}
 }

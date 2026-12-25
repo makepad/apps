@@ -3,25 +3,30 @@ use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
-mod.dso.panels.logic_settings = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 6
-    logic_inputs := Section{
-    ControlGroup{logic_status := Ink{width: Fill text: "Logic analyzer"} bus_open := Key{height: 44 text: "Bus decode"}}
-    logic_record := Caption{text: ""}
-    logic_pods := View{width: Fill height: Fit flow: Right spacing: 14
-        Section{
-            SectionTitle{text: "D0–D7"}
-            Choices{logic_d0 := Choice{text: "D0"} logic_d1 := Choice{text: "D1"} logic_d2 := Choice{text: "D2"} logic_d3 := Choice{text: "D3"}}
-            Choices{logic_d4 := Choice{text: "D4"} logic_d5 := Choice{text: "D5"} logic_d6 := Choice{text: "D6"} logic_d7 := Choice{text: "D7"}}
-            ControlGroup{logic_threshold1 := Ink{width: Fill text: "D0–D7"}
-                logic_p1_less := StepKey{text: "−"} logic_p1_more := StepKey{text: "+"}}
+mod.dso.panels.logic_settings = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 8
+    logic_inputs := View{width: Fill height: Fill{min: 380} flow: Down spacing: 12
+        Row{height: 52 spacing: 14
+            View{width: Fill height: Fit flow: Down spacing: 4
+                logic_status := Ink{width: Fill padding: 0 text: "Logic analyzer"}
+                logic_record := Note{text: ""}
+            }
+            bus_open := SettingsLink{width: 200 text: "Bus decode"}
         }
-        Section{
-            SectionTitle{text: "D8–D15"}
-            Choices{logic_d8 := Choice{text: "D8"} logic_d9 := Choice{text: "D9"} logic_d10 := Choice{text: "D10"} logic_d11 := Choice{text: "D11"}}
-            Choices{logic_d12 := Choice{text: "D12"} logic_d13 := Choice{text: "D13"} logic_d14 := Choice{text: "D14"} logic_d15 := Choice{text: "D15"}}
-            ControlGroup{logic_threshold2 := Ink{width: Fill text: "D8–D15"}
-                logic_p2_less := StepKey{text: "−"} logic_p2_more := StepKey{text: "+"}}
+        logic_pods := View{width: Fill height: Fill{min: 316} flow: Right spacing: 12
+            Card{
+                CardTitle{SectionTitle{text: "D0–D7"}}
+                Line{logic_d0 := Opt{text: "D0"} logic_d1 := Opt{text: "D1"} logic_d2 := Opt{text: "D2"} logic_d3 := Opt{text: "D3"}}
+                Line{logic_d4 := Opt{text: "D4"} logic_d5 := Opt{text: "D5"} logic_d6 := Opt{text: "D6"} logic_d7 := Opt{text: "D7"}}
+                Line{LineName{text: "Threshold"} logic_threshold1 := Value{width: Fill padding: 0 text: "—"}
+                    logic_p1_less := Step{text: "−" a11y_name: "Lower the D0–D7 threshold"} logic_p1_more := Step{text: "+" a11y_name: "Raise the D0–D7 threshold"}}
+            }
+            d8_card := Card{
+                CardTitle{SectionTitle{text: "D8–D15"}}
+                Line{logic_d8 := Opt{text: "D8"} logic_d9 := Opt{text: "D9"} logic_d10 := Opt{text: "D10"} logic_d11 := Opt{text: "D11"}}
+                Line{logic_d12 := Opt{text: "D12"} logic_d13 := Opt{text: "D13"} logic_d14 := Opt{text: "D14"} logic_d15 := Opt{text: "D15"}}
+                Line{LineName{text: "Threshold"} logic_threshold2 := Value{width: Fill padding: 0 text: "—"}
+                    logic_p2_less := Step{text: "−" a11y_name: "Lower the D8–D15 threshold"} logic_p2_more := Step{text: "+" a11y_name: "Raise the D8–D15 threshold"}}
+            }
         }
-    }
     }
 }

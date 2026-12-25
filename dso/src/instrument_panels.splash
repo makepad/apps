@@ -2,46 +2,68 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
 
+// A flat key in the theme's glass. Its rim and edge width use the density of the pass.
+let key_face = fn(uv: vec2, size: vec2, dpi: float, radius: float, active: float, hover: float, down: float, disabled: float, glass: vec4, accent: vec4) -> vec4 {
+    let sdf = Sdf2d.viewport_px(uv * size, dpi)
+    let rest = glass.rgb * 0.60 + vec3(0.022)
+    let lit = mix(glass.rgb * 0.55, accent.rgb, 0.27)
+    let face = mix(rest, lit, active) * (1.0 + 0.20 * hover - 0.28 * down)
+    let rim = mix(glass.rgb * 1.02 + vec3(0.075), accent.rgb * 0.86, active)
+    sdf.box(0.8, 0.8, size.x - 1.6, size.y - 1.6, radius)
+    sdf.fill_keep(vec4(mix(face, glass.rgb * 0.34, disabled), 1.0))
+    sdf.stroke(vec4(mix(rim, glass.rgb * 0.62, disabled), 1.0), 1.0 + 0.5 * active)
+    return sdf.result
+}
 let Value = Ink{draw_text.text_style: theme.font_code{font_size: 14}}
 let Rule = SolidView{width: Fill height: 1 show_bg: true draw_bg.color: #xacc9c629}
 let Face = SolidView{width: Fill height: Fit show_bg: true
     draw_bg +: {theme_glass: instance(#x3e2d51) pixel: fn(){return vec4(self.theme_glass.rgb * 0.68, 1.0)}}
 }
-let Tab = Key{
-    draw_bg +: {
-        pixel: fn(){
-            return glass_lens(self.pos, self.rect_size, 13.0, self.active, self.hover, self.down, 0.0, self.theme_glass, self.theme_accent)
-        }
-    }
+let Card = SolidView{width: Fill height: Fill flow: Down spacing: 8 padding: 12 show_bg: true
+    draw_bg +: {theme_glass: instance(#x3e2d51) pixel: fn(){
+        let size = self.rect_size
+        let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
+        sdf.box(0.7, 0.7, size.x - 1.4, size.y - 1.4, 8.0)
+        sdf.fill_keep(vec4(self.theme_glass.rgb * 0.40 + vec3(0.008), 1.0))
+        sdf.stroke(vec4(self.theme_glass.rgb * 0.92 + vec3(0.03), 1.0), 1.0)
+        return sdf.result
+    }}
 }
-let Choice = Tab{width: Fill height: 44 padding: 0}
+let Key = Key{height: 50
+    draw_bg +: {pixel: fn(){
+        return key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, 6.0, 0.0, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
+    }}
+}
+let Tab = Key{
+    draw_bg +: {pixel: fn(){
+        return key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, 6.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
+    }}
+}
+let Choice = Tab{width: Fill height: 50 padding: 0}
 let SettingsLink = Choice{
-    width: Fill height: 48 align: Align{x: 0.0 y: 0.5}
+    width: Fill height: 52 align: Align{x: 0.0 y: 0.5}
     padding: Inset{left: 14 right: 28}
     draw_text.text_style: theme.font_regular{font_size: 14}
     draw_bg +: {pixel: fn(){
         let size = self.rect_size
+        let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
         let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
-        let tint = mix(self.theme_glass.rgb, vec3(1.0), 0.065 + self.hover * 0.035 + self.down * 0.085)
-        sdf.box(0.5, 0.5, size.x - 1.0, size.y - 1.0, 10.0)
-        sdf.fill(vec4(tint, 0.94))
-        let x = size.x - 18.0
+        let x = size.x - 16.0
         let y = size.y * 0.5
         sdf.move_to(x - 2.0, y - 4.0)
         sdf.line_to(x + 2.0, y)
         sdf.line_to(x - 2.0, y + 4.0)
         sdf.stroke(#xc9d1d4, 1.6)
-        return sdf.result
+        return sdf.result + face * (1.0 - sdf.result.a)
     }}
 }
 let InputSwitch = ToggleFlat{
     width: 56 height: Fill padding: 0 state: CheckState.Mixed
-    animator +: { disabled: { default: @on } }
     // CheckBox exposes text as its accessibility name and state as a native toggle.
     label_walk: Walk{width: 0 height: 0 margin: 0}
     draw_text +: {get_color: fn(){ return vec4(0.0) }}
     draw_bg +: {
-        signal: instance(#x98ddcc) size: 24.0 pill_aspect: 1.833333 border_size: 0.0 knob_inset: 0.0
+        signal: instance(#x98ddcc) quiet: instance(0.0) size: 24.0 pill_aspect: 1.833333 border_size: 0.0 knob_inset: 0.0
         pixel: fn(){
             // The pass's own density: an edge width read from neighbouring pixels breaks on Mali
             // where the two triangles of the quad meet, across the knob.
@@ -52,36 +74,49 @@ let InputSwitch = ToggleFlat{
             let on = t * (1.0 - self.mixed)
             let face = mix(vec3(0.19, 0.22, 0.25), self.signal.rgb * 0.75, on)
             let edge = mix(vec3(0.54, 0.60, 0.62), self.signal.rgb, on)
+            // The switch of a tab that is not open steps back behind the open tab's.
+            let calm = 1.0 - 0.42 * self.quiet
             sdf.box(c.x - width * 0.5, c.y - 12.0, width, 24.0, 6.0)
-            sdf.fill_keep(vec4(face, 1.0))
-            sdf.stroke(vec4(mix(edge, vec3(1.0), self.focus * 0.65), 0.92), 1.0 + self.focus)
+            sdf.fill_keep(vec4(face * calm, 1.0))
+            sdf.stroke(vec4(mix(edge, vec3(1.0), self.focus * 0.65) * calm, 0.92), 1.0 + self.focus)
             let x = c.x + (t - 0.5) * (width - self.size)
             sdf.circle(x, c.y + 0.9, 9.6)
             sdf.fill(#x091217a6)
             sdf.circle(x, c.y, 9.1 + 0.35 * self.pressed)
-            sdf.fill(vec4(mix(vec3(0.96, 0.97, 0.98), vec3(0.65, 0.69, 0.70), self.mixed), 1.0))
+            sdf.fill(vec4(mix(vec3(0.96, 0.97, 0.98), vec3(0.65, 0.69, 0.70), self.mixed) * (1.0 - 0.26 * self.quiet), 1.0))
             sdf.box(x - 3.8, c.y - 0.9, 7.6, 1.8, 0.45)
             sdf.fill(vec4(0.22, 0.26, 0.27, self.mixed))
             return sdf.result
         }
     }
 }
-let Choices = View{width: Fill height: 44 flow: Right spacing: 4}
-let PlotPercent = Slider{width: Fill height: 44 max: 100. default: 50. step: 1. precision: 0 unit: "%"
+let Choices = View{width: Fill height: 50 flow: Right spacing: 6}
+let PlotPercent = Slider{width: Fill height: 50 max: 100. default: 50. step: 1. precision: 0 unit: "%"
     draw_text.color: #xc4d7d4 draw_text.text_style: theme.font_regular{font_size: 12}
     text_input +: {draw_text.color: #xf1f6f1 draw_text.text_style: theme.font_code{font_size: 13}}
     draw_bg.val_color: #x79aba3
 }
 let TraceWidth = PlotPercent{text: "Trace width · all channels" min: 1. max: 6. step: 0.5 default: 2.5 precision: 1 unit: " pt"}
-let StepKey = Key{width: 44 height: 44 padding: 0 draw_text.text_style: theme.font_regular{font_size: 21}}
-let ControlGroup = Row{height: 44 spacing: 6}
+let StepKey = Key{width: 54 height: 50 padding: 0 draw_text.text_style: theme.font_regular{font_size: 21}}
+let ControlGroup = Row{height: 50 spacing: 6}
 let StatName = Ink{width: Fill draw_text.color: #xacbfbb draw_text.text_style.font_size: 12}
 let SectionTitle = Ink{padding: 0 draw_text.text_style: theme.font_bold{font_size: 15}}
 let Section = View{width: Fill height: Fit flow: Down spacing: 7}
+// Two cards side by side. The panels stack them in a narrow window.
+let Cards = View{width: Fill height: Fill{min: 396} flow: Right spacing: 12}
+// A row of a card. Rows share the card's height, and stay finger sized in a small window.
+let Line = Row{height: Fill{min: 50 max: 120} spacing: 6}
+let LineName = Ink{width: 82 padding: 0 draw_text.color: #xacbfbb draw_text.text_style.font_size: 12}
+let Opt = Choice{height: Fill}
+let Step = StepKey{height: Fill}
+let CardTitle = Row{height: 24 spacing: 10}
+let Note = Caption{padding: 0 draw_text.text_style: theme.font_regular{font_size: 11}}
 
 mod.dso.panel_styles = {
+    key_face: key_face Key: Key Card: Card
     Value: Value Rule: Rule Face: Face Tab: Tab Choice: Choice
     SettingsLink: SettingsLink InputSwitch: InputSwitch Choices: Choices PlotPercent: PlotPercent TraceWidth: TraceWidth StepKey: StepKey
     ControlGroup: ControlGroup StatName: StatName SectionTitle: SectionTitle Section: Section
+    Cards: Cards Line: Line LineName: LineName Opt: Opt Step: Step CardTitle: CardTitle Note: Note
 }
 mod.dso.panels = {}

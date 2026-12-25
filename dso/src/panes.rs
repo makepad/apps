@@ -54,7 +54,7 @@ impl Panes {
 
 impl App {
     pub(super) fn panes(&self, cx: &mut Cx, analog: bool, fps: bool) -> Panes {
-        let size = self.ui.window(cx, ids!(main_window)).get_inner_size(cx);
+        let size = self.scope_stage.map_or_else(|| self.ui.window(cx, ids!(main_window)).get_inner_size(cx), |r| r.size);
         let s = inst(cx);
         let logic = self.has_logic_pane && s.logic_enabled() == Some(true);
         Panes::new(s.channel_layout, size, analog, logic, s.usb_gadget.open, fps)

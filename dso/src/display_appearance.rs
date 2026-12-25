@@ -131,6 +131,16 @@ impl Instrument {
 }
 
 const NUMBER_BUTTONS: [(LiveId, bool); 2] = [(id!(numbers_on), true), (id!(numbers_off), false)];
+const FPS_BUTTONS: [(LiveId, bool); 2] = [(id!(fps_on), true), (id!(fps_off), false)];
+const SYNC_BUTTONS: [(LiveId, bool); 2] = [(id!(screen_sync_on), true), (id!(screen_sync_off), false)];
+
+fn sync_note(on: bool, connected: bool) -> &'static str {
+    match (on, connected) {
+        (false, _) => "Each screen on its own",
+        (true, true) => "Another screen follows",
+        (true, false) => "No other screen yet",
+    }
+}
 
 pub(super) fn load_numbers() -> bool {
     Theme::file().and_then(|path| std::fs::read_to_string(path.with_file_name("numbers")).ok())
@@ -140,6 +150,17 @@ pub(super) fn load_numbers() -> bool {
 pub(super) fn save_numbers(visible: bool) -> std::io::Result<()> {
     if let Some(path) = Theme::file() {
         save_preference(&path.with_file_name("numbers"), if visible { "on" } else { "off" })?;
+    }
+    Ok(())
+}
+
+pub(super) fn load_swipe_sets() -> [SwipeSet; 4] {
+    swipe_set::parse_all(&Theme::file().and_then(|path| std::fs::read_to_string(path.with_file_name("swipe-sets")).ok()).unwrap_or_default())
+}
+
+pub(super) fn save_swipe_sets(sets: &[SwipeSet; 4]) -> std::io::Result<()> {
+    if let Some(path) = Theme::file() {
+        save_preference(&path.with_file_name("swipe-sets"), &swipe_set::print_all(sets))?;
     }
     Ok(())
 }
@@ -279,15 +300,6 @@ impl App {
         let opaque = |v: Vec4f| [v.x, v.y, v.z, 1.];
         let accent = [accent.x, accent.y, accent.z, accent.w];
         theme_controls(cx, root, &opaque(theme.palette().surface), &accent, &opaque(glass));
-        let shortcut = root.widget(cx, ids!(themes_open));
-        if !shortcut.is_empty() {
-            let mut name = root.widget(cx, &[theme.entry().button]).text();
-            if name.is_empty() {
-                name = theme.name().to_owned();
-                name[..1].make_ascii_uppercase();
-            }
-            shortcut.set_text(cx, &format!("Theme   ·   {name}"));
-        }
         if root.widget(cx, &[theme.entry().button]).is_empty() { return; }
         for choice in Theme::ALL {
             let swatch = choice.palette();
@@ -343,7 +355,7 @@ pub(crate) struct Appearance {
 
 impl Default for Appearance {
     fn default() -> Self {
-        Self { grid: Grid::Full, grid_brightness: 50, trace_intensity: 50, cursor_brightness: 80, transparency: 50,
+        Self { grid: Grid::Full, grid_brightness: 50, trace_intensity: 50, cursor_brightness: 80, transparency: 0,
             show_scale: true, color_grade: false, sample_dots: false, persistence: Default::default(), hold_history: true, phosphor_epoch: 0 }
     }
 }
@@ -397,13 +409,10 @@ impl Appearance {
 pub(super) enum Page {
     #[default]
     System,
-    Plot,
-    Phosphor,
     Screen,
     Waveform,
     Acquisition,
     History,
-    Themes,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -437,25 +446,27 @@ impl Percent {
 }
 
 impl Page {
-    pub(super) fn parent(self) -> Option<Self> {
-        (self != Self::System).then_some(Self::System)
+    /// The name of a page below System.
+    pub(super) fn title(self) -> Option<&'static str> {
+        Some(match self {
+            Self::System => return None,
+            Self::Screen => "Displays & HDMI",
+            Self::Waveform => "Waveform & phosphor",
+            Self::Acquisition => "Acquisition",
+            Self::History => "History & cursors",
+        })
     }
 
     fn sliders(self) -> &'static [Percent] {
         match self {
-            Self::Plot => &[Percent::Grid, Percent::Trace],
+            Self::Waveform => &[Percent::Grid, Percent::Trace],
             Self::Screen => &[Percent::Cursor, Percent::Transparency],
             _ => &[],
         }
     }
 
     pub fn on_slider(self, cx: &mut Cx, panel: &WidgetRef, at: Vec2d) -> bool {
-        let width_slider = match self {
-            Self::Waveform => Some(ids!(wave_controls.plot_trace_width)),
-            Self::Plot => Some(ids!(appearance_controls.plot_trace_width)),
-            _ => None,
-        };
-        width_slider.is_some_and(|id| panel.widget(cx, id).area().rect(cx).contains(at))
+        self == Self::Waveform && panel.widget(cx, ids!(plot_trace_width)).area().rect(cx).contains(at)
             || self.sliders().iter().any(|s| panel.widget(cx, &[s.widget()]).area().rect(cx).contains(at))
     }
 }
@@ -464,36 +475,37 @@ impl App {
     pub(super) fn sync_appearance(&self, cx: &mut Cx) {
         let s = inst(cx);
         let mut a = s.appearance;
-        let (show_fps, display, numbers, theme) = (s.show_fps, s.display_state, s.overlays_visible, s.theme);
+        let (show_fps, display, numbers, theme, sync) = (s.show_fps, s.display_state, s.overlays_visible, s.theme, s.screen_sync_enabled);
         let ui = &mut self.panel.ui(cx);
         ui.show(id!(system_setup), self.appearance_page == Page::System);
-        for (page, controls, _, _) in PAGES { ui.show(controls, self.appearance_page == page); }
+        for (page, controls, _) in PAGES { ui.show(controls, self.appearance_page == page); }
         match self.appearance_page {
-            Page::Phosphor => _ = ui.choose(&PERSISTENCE, Some(a.persistence))
-                .active(id!(persist_freeze), a.hold_history)
-                .active(id!(persist_last), !a.hold_history),
-            Page::Plot | Page::Themes => _ = ui.choose(&GRIDS, Some(a.grid)),
+            Page::System => {
+                ui.show(id!(theme_controls), true)
+                    .choose(&GRIDS, Some(a.grid))
+                    .choose(&FPS_BUTTONS, Some(show_fps))
+                    .choose(&NUMBER_BUTTONS, Some(numbers))
+                    .choose(&SYNC_BUTTONS, Some(sync))
+                    .text(id!(screen_sync_state), sync_note(sync, screen_link::connected()));
+                for choice in Theme::ALL { ui.active(choice.entry().button, theme == choice); }
+            }
             Page::Waveform => _ = ui.active(id!(style_vector), !a.sample_dots)
                 .active(id!(style_dots), a.sample_dots)
                 .active(id!(grade_on), a.color_grade)
-                .active(id!(grade_off), !a.color_grade),
+                .active(id!(grade_off), !a.color_grade)
+                .choose(&PERSISTENCE, Some(a.persistence))
+                .active(id!(persist_freeze), a.hold_history)
+                .active(id!(persist_last), !a.hold_history),
             Page::Screen => {
-                show_input_switch(ui.cx, &self.panel, id!(fps_switch), Some(show_fps));
                 ui.active(id!(scale_on), a.show_scale)
                     .active(id!(scale_off), !a.show_scale)
-                    .show(id!(display_outputs), display.is_some());
-                if let Some(state) = display {
-                    ui.choose(&HDMI_MODE_BUTTONS, Some(state.output))
-                        .choose(&PANEL_BUTTONS, Some(state.panel))
-                        .text(id!(panel_note), panel_note(state));
-                }
+                    .choose(&HDMI_MODE_BUTTONS, display.map(|d| d.output))
+                    .choose(&PANEL_BUTTONS, display.map(|d| d.panel))
+                    .text(id!(panel_note), display.map_or("This computer has no scope display to switch.", panel_note));
+                for (id, _) in HDMI_MODE_BUTTONS { ui.enable(id, display.is_some()); }
+                for (id, _) in PANEL_BUTTONS { ui.enable(id, display.is_some()); }
             }
-            Page::System => _ = ui.choose(&NUMBER_BUTTONS, Some(numbers)),
             Page::Acquisition | Page::History => {}
-        }
-        ui.active(id!(themes_open), self.theme_palette_open);
-        if self.theme_palette_open {
-            for choice in Theme::ALL { ui.active(choice.entry().button, theme == choice); }
         }
         for setting in self.appearance_page.sliders() {
             let value = f64::from(*setting.field(&mut a));
@@ -508,41 +520,13 @@ impl App {
         for (id, width) in sliders.as_slice() {
             if matches!(*id, id!(channel_trace_width) | id!(plot_trace_width)) { inst(cx).set_trace_weight(*width); }
         }
-        let clicks = self.panel.clicks(cx, actions);
-        if clicks.as_slice().contains(&id!(themes_open)) {
-            self.theme_palette_open = !self.theme_palette_open;
-            self.panel.view(cx, ids!(theme_controls)).set_scroll_pos(cx, dvec2(0., 0.));
-            edit(cx);
-            return;
-        }
-        if self.theme_palette_open {
-            if clicks.as_slice().iter().any(|id| EDIT_TABS.contains(id)
-                || matches!(*id, id!(themes_back) | id!(settings_close) | id!(trigger_tab) | id!(system_tab) | id!(tab_logic))) {
-                self.theme_palette_open = false;
-                edit(cx);
-                return;
+        if self.settings_page(inst(cx)) != crate::Page::System { return; }
+        for id in self.panel.clicks(cx, actions) {
+            if let Some((page, ..)) = PAGES.into_iter().find(|(_, _, open)| *open == id) {
+                return self.open_system_page(cx, page);
             }
-            for id in clicks {
-                let Some(theme) = Theme::ALL.into_iter().find(|theme| theme.entry().button == id) else { continue };
-                self.report(inst(cx).set_theme(theme).map_err(|err| format!("Saving theme: {err}")));
-            }
-            return;
-        }
-        if !self.settings_system { return; }
-        for &id in clicks.as_slice() {
-            let next = PAGES.into_iter().find_map(|(page, _, open, back)|
-                if id == open { Some(page) } else if id == back && self.appearance_page == page { page.parent() } else { None });
-            let Some(next) = next else { continue };
-            self.appearance_page = next;
-            self.panel.view(cx, ids!(system_panel)).set_scroll_pos(cx, dvec2(0.0, 0.0));
-            edit(cx);
-            return;
-        }
-        for id in clicks { self.appearance_click(cx, id); }
-        if self.appearance_page == Page::Screen {
-            if let Some(show) = self.panel.check_box(cx, ids!(fps_switch)).changed(actions) {
-                self.report(inst(cx).set_show_fps(show).map_err(|err| format!("Saving frame rate setting: {err}")));
-            }
+            if id == id!(display_open) { return self.open_system_page(cx, Page::Screen); }
+            self.appearance_click(cx, id);
         }
         for (id, v) in sliders {
             let Some(setting) = self.appearance_page.sliders().iter().find(|setting| setting.widget() == id) else { continue };
@@ -556,17 +540,13 @@ impl App {
         match (self.appearance_page, id) {
             (Page::Waveform, id!(style_vector) | id!(style_dots)) => a.set_sample_dots(id == id!(style_dots)),
             (Page::Waveform, id!(grade_on) | id!(grade_off)) => a.set_color_grade(id == id!(grade_on)),
-            (Page::Waveform, id!(grade_clear)) | (Page::Phosphor, id!(persist_clear)) => a.clear_phosphor(),
-            (Page::Phosphor, id!(persist_freeze) | id!(persist_last)) => a.hold_history = id == id!(persist_freeze),
-            (Page::Screen, id!(scale_on) | id!(scale_off)) => a.show_scale = id == id!(scale_on),
-            (Page::Phosphor, _) => {
+            (Page::Waveform, id!(grade_clear) | id!(persist_clear)) => a.clear_phosphor(),
+            (Page::Waveform, id!(persist_freeze) | id!(persist_last)) => a.hold_history = id == id!(persist_freeze),
+            (Page::Waveform, _) => {
                 let Some(mode) = choice_of(&PERSISTENCE, id) else { return };
                 a.set_persistence(mode);
             }
-            (Page::Plot | Page::Themes, _) => {
-                let Some(grid) = choice_of(&GRIDS, id) else { return };
-                a.grid = grid;
-            }
+            (Page::Screen, id!(scale_on) | id!(scale_off)) => a.show_scale = id == id!(scale_on),
             (Page::Screen, _) => {
                 let result = if let Some(mode) = choice_of(&HDMI_MODE_BUTTONS, id) {
                     s.change_display(|d| d.set_output(mode))
@@ -576,8 +556,21 @@ impl App {
                 return self.report(result);
             }
             (Page::System, _) => {
-                let Some(on) = choice_of(&NUMBER_BUTTONS, id) else { return };
-                return self.report(s.set_overlays_visible(on).map_err(|err| format!("Saving numbers setting: {err}")));
+                let result = if let Some(theme) = Theme::ALL.into_iter().find(|theme| theme.entry().button == id) {
+                    s.set_theme(theme).map_err(|err| format!("Saving theme: {err}"))
+                } else if let Some(on) = choice_of(&NUMBER_BUTTONS, id) {
+                    s.set_overlays_visible(on).map_err(|err| format!("Saving numbers setting: {err}"))
+                } else if let Some(on) = choice_of(&FPS_BUTTONS, id) {
+                    s.set_show_fps(on).map_err(|err| format!("Saving frame rate setting: {err}"))
+                } else if let Some(on) = choice_of(&SYNC_BUTTONS, id) {
+                    s.set_screen_sync(on);
+                    Ok(())
+                } else if let Some(grid) = choice_of(&GRIDS, id) {
+                    a.grid = grid;
+                    s.dirty = true;
+                    Ok(())
+                } else { return };
+                return self.report(result);
             }
             _ => return,
         }
@@ -585,14 +578,12 @@ impl App {
     }
 }
 
-/// Each page under System: its controls, and the buttons that open and leave it.
-const PAGES: [(Page, LiveId, LiveId, LiveId); 6] = [
-    (Page::Plot, id!(appearance_controls), id!(appearance_toggle), id!(appearance_done)),
-    (Page::Acquisition, id!(acquisition_settings), id!(acquisition_settings_open), id!(acquisition_settings_back)),
-    (Page::History, id!(history_settings), id!(history_settings_open), id!(history_settings_back)),
-    (Page::Phosphor, id!(persistence_controls), id!(persistence_open), id!(persistence_back)),
-    (Page::Waveform, id!(wave_controls), id!(wave_open), id!(wave_back)),
-    (Page::Screen, id!(screen_controls), id!(screen_open), id!(screen_back)),
+/// Each page under System: its controls and the button that opens it.
+const PAGES: [(Page, LiveId, LiveId); 4] = [
+    (Page::Acquisition, id!(acquisition_settings), id!(acquisition_settings_open)),
+    (Page::History, id!(history_settings), id!(history_settings_open)),
+    (Page::Waveform, id!(wave_controls), id!(wave_open)),
+    (Page::Screen, id!(screen_controls), id!(screen_open)),
 ];
 
 const GRIDS: [(LiveId, Grid); 3] = [(id!(graticule_full), Grid::Full), (id!(graticule_half), Grid::Half), (id!(graticule_none), Grid::None)];

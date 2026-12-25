@@ -100,13 +100,16 @@ impl App {
         let copying = matches!(event, Event::TextCopy(_))
             || matches!(event,Event::KeyDown(k) if
             k.key_code==KeyCode::KeyC && (k.modifiers.logo || k.modifiers.control) && !k.modifiers.alt && !k.modifiers.shift);
-        if !copying || self.channel_page != ChannelPage::Statistics || self.settings_logic || self.settings_system {
+        if !copying || self.channel_page != ChannelPage::Statistics {
             return false;
         }
         let Some(state) = cx.get_global_ref::<Instrument>() else {
             return false;
         };
         if state.focus || state.trigger_menu || state.confirm_default || state.touch_locked {
+            return false;
+        }
+        if self.has_channel_tabs && !matches!(self.settings_page(state), Page::Channel(_)) {
             return false;
         }
         let ch = if self.has_channel_tabs {
@@ -126,7 +129,6 @@ impl App {
         for id in self.panel.clicks(cx, actions) {
             match id {
                 id!(stats_open) => self.open_channel_page(cx, ChannelPage::Statistics),
-                id!(stats_back) => self.open_channel_page(cx, ChannelPage::Measurements),
                 _ if self.channel_page == ChannelPage::Statistics => statistics_click(cx, id, ch),
                 _ => {}
             }

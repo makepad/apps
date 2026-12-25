@@ -2,7 +2,7 @@
 //! every ADC sample landing in that physical pixel. Sparse records interpolate
 //! their adjacent samples, without extending the trace beyond the acquisition.
 use crate::WaveformRecord;
-use crate::{capture::{Channel, Coupling, Frame, TriggerSource, TriggerStatus, TriggerSweep}, seconds, volts, ChannelLayout, Instrument, Preset, RenderMode, CHANNELS};
+use crate::{capture::{Channel, Coupling, Frame, TriggerSource, TriggerStatus, TriggerSweep}, seconds, volts, ChannelLayout, Instrument, Preset, RenderMode, SwipeSet, CHANNELS};
 use makepad_widgets::{event::{DigitId, ScrollEvent, ScrollPhase}, *};
 use crate::host::Instant;
 use std::sync::Arc;
@@ -1213,10 +1213,7 @@ impl DsoPlot {
     }
 
     fn annotations(&mut self, cx: &mut Cx2d, plot: Rect, mode: RenderMode, frame: Option<&Frame>, no_data: &str, channel_label: &str, at_window_origin: bool) {
-        use crate::RenderMode::*;
-        let mode_name = match mode {
-            Trace => "Trace", Phosphor => "Phosphor", Spectrum => "Spectrum", SpectrumScroll => "Spectrogram", Phase => "Stereo X–Y", Multimeter => "Multimeter", SpectrumFlyout => "FFT Flyout", Waterfall => "Waterfall", Surface => "Surface",
-        };
+        let mode_name = Preset::Wave(mode).label();
         let native_inset = if at_window_origin && cfg!(target_os = "macos") { 90.0 } else { 10.0 };
         let mut start = dvec2(plot.pos.x + native_inset, plot.pos.y + 9.0);
         let mut available = plot.size.x - native_inset - 106.0;
@@ -1478,13 +1475,14 @@ struct SwipeContext {
     enabled: [bool; 4],
     view_groups: [u8; 4],
     presets: [Preset; 4],
+    sets: [SwipeSet; 4],
     focus: bool,
 }
 
 impl SwipeContext {
     fn new(state: &Instrument) -> Self {
         Self { layout: state.channel_layout, enabled: state.display_mask().unwrap_or([false; 4]),
-            view_groups: state.view_groups, presets: CHANNELS.map(|ch| state.preset(ch)), focus: state.focus }
+            view_groups: state.view_groups, presets: CHANNELS.map(|ch| state.preset(ch)), sets: state.swipe_sets, focus: state.focus }
     }
 }
 
@@ -1531,7 +1529,7 @@ impl PaneSwipe {
     }
 
     fn neighbor(&self) -> Preset {
-        self.context.presets[self.index].step(if self.fraction < 0.0 { 1 } else { -1 })
+        self.context.sets[self.index].neighbor(self.context.presets[self.index], self.fraction < 0.0)
     }
 
     fn pictures(&self, pixel: f64) -> [(Rect, Preset); 2] {
@@ -1540,6 +1538,14 @@ impl PaneSwipe {
         let next = shift + if self.fraction < 0.0 { width } else { -width };
         let moved = |offset| rectangle(self.pane.pos.x + offset, self.pane.pos.y, width, self.pane.size.y);
         [(moved(shift), self.context.presets[self.index]), (moved(next), self.neighbor())]
+    }
+
+    /// The view the finger has reached and its place in the set.
+    fn caption(&self) -> String {
+        let set = &self.context.sets[self.index];
+        let view = if self.fraction.abs() < 0.5 { self.context.presets[self.index] } else { self.neighbor() };
+        let place = set.position(view).map_or_else(|| "–".to_owned(), |at| (at + 1).to_string());
+        format!("{place}/{}   {}", set.views().len(), view.label())
     }
 
     fn release(&mut self, now: Instant, cancelled: bool) {
@@ -1887,7 +1893,7 @@ impl Widget for DsoPlot {
         let active = usize::from(state.selected_channel().number() - 1);
         let (groups, count) = pane_groups(enabled, context.view_groups);
         let slide = self.swipe.filter(|s| s.context == context && s.viewport == rect && s.fraction != 0.0).or_else(|| {
-            let peer = self.peer_swipe.filter(|s| s.position != 0 && context.focus)?;
+            let peer = self.peer_swipe.filter(|s| s.position != 0)?;
             let index = usize::from(peer.channel);
             let k = groups[..count].iter().position(|group| group & (1 << index) != 0)?;
             let pane = pane_rect(rect, layout, k, count, pixel);
@@ -1977,6 +1983,12 @@ impl Widget for DsoPlot {
                     self.picture(cx, page, pixel, group, swipe.index, preset, at_origin, &data);
                     cx.pop_clip_rect();
                 }
+                let caption = swipe.caption();
+                let width = Self::text_width(&self.draw_readout, cx, &caption);
+                let ink = self.channel_colors(CHANNELS[swipe.index]).0;
+                let ink = std::mem::replace(&mut self.draw_readout.color, ink);
+                self.annotation(cx, plot.pos + dvec2((plot.size.x - width) * 0.5, plot.size.y - 30.0), &caption, width, true);
+                self.draw_readout.color = ink;
             } else {
                 self.picture(cx, plot, pixel, group, primary, context.presets[primary], at_origin, &data);
             }
@@ -2038,7 +2050,7 @@ mod pane_tests {
     fn horizontal_swipes_lock_cancel_reverse_and_wrap() {
         let pane = rectangle(0.0, 0.0, 300.0, 200.0);
         let context = SwipeContext { layout: ChannelLayout::Rows, enabled: [true; 4], view_groups: [0, 0, 2, 3],
-            presets: [Preset::Meter; 4], focus: true };
+            presets: [Preset::Meter; 4], sets: [SwipeSet::new(&Preset::ALL).unwrap(); 4], focus: true };
         let initial = PaneSwipe { context, viewport: pane, pane, index: 1, digit: None, start: dvec2(150.0, 75.0),
             pos: dvec2(150.0, 75.0), fraction: 0.0, speed: 0.0, last_motion: Instant::now(), phase: SwipePhase::Pending };
         let now = Instant::now();
@@ -2063,10 +2075,30 @@ mod pane_tests {
     }
 
     #[test]
+    fn pane_swipes_visit_only_the_channels_own_set_in_its_order() {
+        let pane = rectangle(0.0, 0.0, 300.0, 200.0);
+        let order = [Preset::Meter, Preset::Wave(RenderMode::Phase), Preset::Wave(RenderMode::Trace)];
+        let mut sets = [SwipeSet::default(); 4];
+        sets[1] = SwipeSet::new(&order).unwrap();
+        let mut context = SwipeContext { layout: ChannelLayout::Rows, enabled: [true; 4], view_groups: [0, 1, 2, 3],
+            presets: [order[0]; 4], sets, focus: true };
+        let mut seen = Vec::new();
+        for dx in [-200.0, -200.0, -200.0, 200.0, 200.0] {
+            let mut swipe = PaneSwipe { context, viewport: pane, pane, index: 1, digit: None, start: dvec2(150.0, 75.0),
+                pos: dvec2(150.0, 75.0), fraction: 0.0, speed: 0.0, last_motion: Instant::now(), phase: SwipePhase::Pending };
+            assert!(swipe.move_to(dvec2(150.0 + dx, 75.0)));
+            context.presets[1] = swipe.neighbor();
+            seen.push(swipe.caption());
+        }
+        assert_eq!(seen, ["2/3   Stereo X–Y", "3/3   Trace", "1/3   DC meter", "3/3   Trace", "2/3   Stereo X–Y"]);
+        assert_eq!(context.presets[1], order[1]);
+    }
+
+    #[test]
     fn short_flicks_require_recent_forward_motion_and_respect_cancellation() {
         let pane = rectangle(0.0, 0.0, 1024.0, 600.0);
         let context = SwipeContext { layout: ChannelLayout::Grid, enabled: [true; 4],
-            view_groups: [0, 1, 2, 3], presets: [Preset::Meter; 4], focus: true };
+            view_groups: [0, 1, 2, 3], presets: [Preset::Meter; 4], sets: Default::default(), focus: true };
         let now = Instant::now();
         let swipe = PaneSwipe { context, viewport: pane, pane, index: 0, digit: None,
             start: dvec2(400.0, 280.0), pos: dvec2(362.0, 280.0), fraction: -38.0 / 1024.0,
@@ -2121,7 +2153,8 @@ mod pane_tests {
     fn grouped_swipe_translates_both_presets_across_the_same_pane() {
         let viewport = rectangle(0.0, 0.0, 1024.0, 600.0);
         let context = SwipeContext { layout: ChannelLayout::Columns, enabled: [true; 4], view_groups: [0, 3, 0, 3],
-            presets: [Preset::Wave(RenderMode::Surface), Preset::Meter, Preset::Wave(RenderMode::SpectrumFlyout), Preset::Meter], focus: true };
+            presets: [Preset::Wave(RenderMode::Surface), Preset::Meter, Preset::Wave(RenderMode::SpectrumFlyout), Preset::Meter],
+            sets: [SwipeSet::new(&Preset::ALL).unwrap(); 4], focus: true };
         let (groups, count) = pane_groups(context.enabled, context.view_groups);
         let pane = pane_rect(viewport, context.layout, 0, count, 1.0);
         let other = pane_rect(viewport, context.layout, 1, count, 1.0);

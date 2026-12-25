@@ -29,8 +29,10 @@ macro_rules! panel {
 const SHELL: &[Panel] = &[
     panel!(settings_modal, ids!(instrument_workspace), Some(id!(settings_mount)), "panels/settings_shell.splash"),
     panel!(settings_tabs, ids!(settings_contents), Some(id!(tabs_mount)), "panels/settings_tabs.splash"),
-    panel!(settings_quickbar, ids!(settings_contents), Some(id!(quickbar_mount)), "panels/settings_quickbar.splash"),
+    panel!(settings_views, ids!(settings_page_content), Some(id!(views_mount)), "panels/settings_views.splash"),
+    panel!(settings_quickbar, ids!(settings_views), Some(id!(quickbar_mount)), "panels/settings_quickbar.splash"),
     panel!(settings_columns, drawer_settings),
+    panel!(channel_input_page, ids!(settings_columns), Some(id!(input_mount)), "panels/channel_input_page.splash"),
     panel!(gallery_traces, gallery),
     panel!(gallery_spectra, gallery),
     panel!(gallery_meters, gallery),
@@ -43,13 +45,14 @@ const USB: Panel = panel!(usb_gadget_workspace, ids!(scope_scene), Some(id!(usb_
     "\nmod.dso.panels.usb_gadget_workspace = mod.widgets.UsbGadgetWorkspace{visible: false}");
 const AUDIO: Panel = panel!(audio_workspace, &[], Some(id!(audio_mount)), "audio.splash",
     "\nmod.dso.panels.audio_workspace = mod.widgets.AudioWorkspace{visible: false}");
-const INPUT: Panel = panel!(channel_input_page, drawer_settings);
+const TOOLS: Panel = panel!(view_tools, drawer_settings);
 const TIMING: Panel = panel!(timing_panel, drawer_settings);
 const STATS: Panel = panel!(statistics_panel, drawer_settings);
-const THEME: Panel = panel!(theme_controls, settings_pages);
 const DIGITAL: Panel = panel!(logic_settings, settings_page_content);
 const BUS: Panel = panel!(bus_panel, logic_settings);
 const SYSTEM: Panel = panel!(system_panel, settings_page_content);
+const THEME: Panel = panel!(theme_controls, ids!(system_appearance), Some(id!(theme_mount)), "panels/theme_controls.splash");
+const USB_SETTINGS: Panel = panel!(usb_settings, settings_page_content);
 const HISTORY: Panel = panel!(history_settings, system_panel);
 const TRIGGER: Panel = panel!(trigger_panel, settings_page_content);
 const GENERATOR: Panel = panel!(generator_panel, settings_page_content);
@@ -58,7 +61,7 @@ const NETWORK: Panel = panel!(network_panel, settings_page_content);
 const PAIR: Panel = panel!(pair_stage, controls_drawer);
 const REPLAY: Panel = panel!(replay_panel, settings_page_content);
 const WORKSPACES: [Panel; 6] = [LOGIC, METER, RAW, FIXTURE, USB, AUDIO];
-const PAGES: [Panel; 14] = [INPUT, TIMING, STATS, THEME, DIGITAL, BUS, SYSTEM, HISTORY,
+const PAGES: [Panel; 15] = [TOOLS, TIMING, STATS, DIGITAL, BUS, SYSTEM, THEME, HISTORY, USB_SETTINGS,
     TRIGGER, GENERATOR, FRA, NETWORK, PAIR, REPLAY];
 
 fn styles(vm: &mut ScriptVm) -> ScriptObject {
@@ -177,6 +180,15 @@ impl App {
             self.shown_usb = None;
             self.shown_panes = None;
         }
+        if panel.name == BUS.name {
+            // The settings sheet has its own way back and title.
+            let (page, back) = (widget, widget.widget(cx, ids!(bus_back)));
+            if let Some(header) = cx.widget_tree().parent_of(back.widget_uid()) {
+                let header = cx.widget_tree().widget(header);
+                header.set_visible(cx, false);
+            }
+            if let Some(mut page) = page.borrow_mut::<View>() { page.layout.spacing = 6.; }
+        }
         if panel.name == SYSTEM.name {
             widget.widget(cx, ids!(data_log_open)).set_visible(cx, cfg!(target_os = "macos"));
             widget.widget(cx, ids!(desktop_navigation_hint)).set_visible(cx, matches!(cx.os_type(), OsType::Macos | OsType::Windows | OsType::LinuxWindow(_) | OsType::Web(_)));
@@ -195,18 +207,15 @@ impl App {
         if self.panel.is_empty() { return; }
         let s = cx.get_global::<Instrument>();
         if let Some(ch) = s.requested_channel_tab.take() {
-            self.channel_page = ChannelPage::Views;
-            self.settings_logic = false;
+            self.channel_page = ChannelPage::Main;
             self.settings_channel = Some(ch);
-            self.settings_system = false;
+            self.show_settings_tab(Page::Channel(ch));
         }
         if std::mem::take(&mut s.logic_tab_requested) {
-            self.settings_logic = true;
-            self.settings_system = false;
+            self.show_settings_tab(Page::Logic);
         }
         if s.generator_open || s.fra.open || s.fixture.open || s.replay.open || s.network.open {
-            self.settings_logic = false;
-            self.settings_system = true;
+            self.show_settings_tab(Page::System);
         }
         if self.custom_layout { return; }
         let (raw, fixture, usb, audio, meter) = (s.raw.source.is_some(), s.fixture.open,
@@ -224,8 +233,7 @@ impl App {
         }
         let s = cx.get_global::<Instrument>();
         if s.confirm_default { return; }
-        if self.theme_palette_open { self.mount(cx, THEME); }
-        else if s.trigger_menu { self.mount(cx, TRIGGER); }
+        if s.trigger_menu { self.mount(cx, TRIGGER); }
         else if self.settings_logic {
             self.mount_logic_pane(cx);
             self.mount(cx, DIGITAL);
@@ -239,11 +247,14 @@ impl App {
         else if s.replay.open { self.mount(cx, REPLAY); }
         else if self.settings_system {
             self.mount(cx, SYSTEM);
+            self.mount(cx, THEME);
             if self.appearance_page == display_appearance::Page::History { self.mount(cx, HISTORY); }
-        } else {
+        } else if self.settings_usb {
+            self.mount(cx, USB_SETTINGS);
+        } else if !self.settings_views {
             match self.channel_page {
-                ChannelPage::Views => (),
-                ChannelPage::Input => self.mount(cx, INPUT),
+                ChannelPage::Main => (),
+                ChannelPage::Tools => self.mount(cx, TOOLS),
                 ChannelPage::Measurements => self.mount(cx, TIMING),
                 ChannelPage::Statistics => self.mount(cx, STATS),
             }
@@ -359,6 +370,8 @@ impl App {
                     }
                 } else if let Some(mut button) = widget.borrow_mut::<Button>() {
                     button.draw_bg.draw_vars.ensure_compiled(cx);
+                    // A key that is off dims its icon, also when it has none.
+                    button.draw_icon.draw_vars.ensure_compiled(cx);
                 } else if let Some(mut input) = widget.borrow_mut::<TextInput>() {
                     input.draw_bg.draw_vars.ensure_compiled(cx);
                 } else {
@@ -367,7 +380,7 @@ impl App {
                     let source = widget.script_source();
                     cx.with_vm(|vm| {
                         let value = vm.value(source, id!(draw_bg));
-                        if path == ids!(channel_trace_width) {
+                        if path == ids!(plot_trace_width) {
                             let mut slider = slider::DrawSlider::script_from_value(vm, value);
                             slider.draw_vars.shader_id_in(vm);
                         } else {
@@ -447,19 +460,20 @@ impl App {
 const SHADERS: &[&[LiveId]] = &[
     ids!(settings_flat_backdrop), ids!(settings_contents), ids!(channel_tile1),
     ids!(tab_ch1), ids!(enable_ch1), ids!(settings_close), ids!(trigger_tab),
-    ids!(mode_trace), ids!(channel_input_open), ids!(zero_delay), ids!(channel_trace_width),
+    ids!(tile_trace), ids!(mode_trace), ids!(pick_trace), ids!(timing_open), ids!(zero_delay), ids!(coupling_dc),
+    ids!(settings_columns), ids!(views_card), ids!(settings_stage), ids!(view_rows),
 ];
 // BusTimeline, ReplayPlot and the QR view share the preview's DrawColor
 // and DrawText. These page controls add their own shader prototypes.
 const PAGE_SHADERS: &[&[LiveId]] = &[
-    ids!(theme_graphite), ids!(gen_wave_sine), ids!(pair_request),
+    ids!(theme_graphite), ids!(plot_trace_width), ids!(gen_wave_sine), ids!(pair_request),
     ids!(pair_countdown), ids!(pair_allow), ids!(bus_query),
 ];
-const FONT_FACES: &[&[LiveId]] = &[ids!(channel_input_open), ids!(tab_ch1), ids!(time_div)];
+const FONT_FACES: &[&[LiveId]] = &[ids!(timing_open), ids!(tab_ch1), ids!(time_div)];
 const FONT_SIZES: &[f32] = &[10., 11., 12., 13., 14., 15., 16., 18., 22.];
 const GLYPH_CHUNKS: &[&str] = &[
     "ABCDEFGHIJKLM", "NOPQRSTUVWXYZ", "abcdefghijklm", "nopqrstuvwxyz",
-    "0123456789 !\"", "#$%&'()*+,-.", "/:;<=>?@[\\]^", "_`{|}~−↑↓›‹·µΩ×—",
+    "0123456789 !\"", "#$%&'()*+,-.", "/:;<=>?@[\\]^", "_`{|}~−↑↓←→–", "›‹·µΩ×—…±°σ²",
 ];
 
 #[test]
@@ -477,7 +491,7 @@ fn glyph_chunks_cover_printable_ascii_and_symbols_once() {
     for text in GLYPH_CHUNKS { assert!((12..=16).contains(&text.chars().count())); }
     let mut chars: Vec<_> = GLYPH_CHUNKS.concat().chars().collect();
     chars.sort_unstable();
-    let mut expected: Vec<_> = (' '..='~').chain("−↑↓›‹·µΩ×—".chars()).collect();
+    let mut expected: Vec<_> = (' '..='~').chain("−↑↓←→–›‹·µΩ×—…±°σ²".chars()).collect();
     expected.sort_unstable();
     assert_eq!(chars, expected);
 }
@@ -545,15 +559,18 @@ fn first_settings_open_and_page_draws_use_boot_shaders() {
 
     cx.get_global::<Instrument>().set_focus(false);
     app.tick(&mut cx, true);
-    app.panel.view(&cx, ids!(settings_sheet)).set_walk(&mut cx, Walk::fixed(892., 556.));
     frame(&mut cx, &app.panel);
     assert_eq!(cx.draw_shaders.shaders.len(), shaders, "Views");
+    app.select_settings_page(&mut cx, Page::Channel(Channel::Ch1));
+    app.tick(&mut cx, true);
+    frame(&mut cx, &app.panel);
+    assert_eq!(cx.draw_shaders.shaders.len(), shaders, "Channel");
     app.open_channel_page(&mut cx, ChannelPage::Measurements);
     app.tick(&mut cx, true);
     assert!(app.panel.widget(&cx, ids!(timing_panel)).visible());
     frame(&mut cx, &app.panel);
     assert_eq!(cx.draw_shaders.shaders.len(), shaders, "Measurements");
-    app.settings_system = true;
+    app.show_settings_tab(Page::System);
     app.tick(&mut cx, true);
     assert!(app.panel.widget(&cx, ids!(system_panel)).visible());
     frame(&mut cx, &app.panel);
@@ -570,7 +587,9 @@ fn first_settings_open_and_page_draws_use_boot_shaders() {
 
 #[cfg(test)]
 fn absent(cx: &Cx, app: &App, panel: Panel) {
-    if let Some(slot) = panel.slot { assert!(!app.panel.widget(cx, &[slot]).is_empty()); }
+    // The slot of a page that lies in another page comes with that page.
+    let host = panel.parent.is_empty() || !app.panel.widget(cx, panel.parent).is_empty();
+    if let Some(slot) = panel.slot.filter(|_| host) { assert!(!app.panel.widget(cx, &[slot]).is_empty()); }
     assert!(app.panel.widget(cx, &[panel.name]).is_empty(), "{:?}", panel.name);
 }
 
@@ -595,7 +614,9 @@ fn assert_hidden_settings(cx: &mut Cx, app: &App) -> [WidgetUid; PAGES.len()] {
 fn assert_page_shader(widget: WidgetRef) {
     assert!(widget.borrow::<Button>().is_some_and(|b| b.draw_bg.draw_vars.draw_shader_id.is_some())
         || widget.borrow::<View>().is_some_and(|v| v.draw_bg.draw_vars.draw_shader_id.is_some())
-        || widget.borrow::<TextInput>().is_some_and(|t| t.draw_bg.draw_vars.draw_shader_id.is_some()));
+        || widget.borrow::<TextInput>().is_some_and(|t| t.draw_bg.draw_vars.draw_shader_id.is_some())
+        // A slider keeps its shader private; the first draw of its page needs no new one.
+        || widget.borrow::<slider::Slider>().is_some());
 }
 
 #[test]
@@ -624,12 +645,15 @@ fn boot_prewarm_finishes_before_presentation_and_reuses_all_hidden_pages() {
     assert_eq!(assert_hidden_settings(&mut cx, &app), pages);
     assert_eq!(plot.widget_uid(), app.panel.widget(&cx, ids!(plot)).widget_uid());
     cx.get_global::<Instrument>().set_focus(false);
-    for page in [ChannelPage::Views, ChannelPage::Measurements, ChannelPage::Statistics, ChannelPage::Input] {
+    app.show_settings_tab(Page::Channel(Channel::Ch1));
+    for page in [ChannelPage::Main, ChannelPage::Measurements, ChannelPage::Statistics, ChannelPage::Tools] {
         app.channel_page = page;
         app.load_visible_panels(&mut cx);
     }
-    app.settings_system = true;
-    app.load_visible_panels(&mut cx);
+    for page in [Page::System, Page::Usb, Page::Views] {
+        app.show_settings_tab(page);
+        app.load_visible_panels(&mut cx);
+    }
     assert_eq!(pages, PAGES.map(|panel| app.panel.widget(&cx, &[panel.name]).widget_uid()));
 }
 
@@ -646,6 +670,7 @@ fn horizontal_menu_interrupts_idle_pages_and_resumes_after_closing() {
     assert!(!cx.get_global::<Instrument>().focus && app.has_settings_modal && app.has_channel_tabs);
     assert_eq!(app.panel_prewarm, Shader(0));
     for panel in WORKSPACES.into_iter().chain(PAGES) { absent(&cx, &app, panel); }
+    app.show_settings_tab(Page::Channel(Channel::Ch1));
     app.channel_page = ChannelPage::Measurements;
     app.load_visible_panels(&mut cx);
     let timing = app.panel.widget(&cx, ids!(timing_frequency));
@@ -667,11 +692,11 @@ fn horizontal_menu_interrupts_idle_pages_and_resumes_after_closing() {
     idle(&mut app, &mut cx, 12);
     idle(&mut app, &mut cx, 13);
     assert!(matches!(app.panel_prewarm, ThemePage(0, Some(_))));
-    let input = app.panel.widget(&cx, &[INPUT.name]);
-    app.channel_page = ChannelPage::Input;
+    let input = app.panel.widget(&cx, &[TOOLS.name]);
+    app.channel_page = ChannelPage::Tools;
     press(&mut cx, &mut app);
     assert_eq!(app.panel_prewarm, ThemePage(0, None));
-    assert_eq!(input.widget_uid(), app.panel.widget(&cx, &[INPUT.name]).widget_uid());
+    assert_eq!(input.widget_uid(), app.panel.widget(&cx, &[TOOLS.name]).widget_uid());
     idle(&mut app, &mut cx, 14);
     assert_eq!(app.panel_prewarm, ThemePage(0, None));
     absent(&cx, &app, STATS);
@@ -763,8 +788,9 @@ fn deferred_panels_follow_the_current_layout() {
     };
     let registered = cx.with_vm(sources);
     cx.get_global::<Instrument>().set_focus(false);
+    app.show_settings_tab(Page::Channel(Channel::Ch1));
     for _ in 0..2 {
-        for page in [ChannelPage::Input, ChannelPage::Measurements, ChannelPage::Statistics, ChannelPage::Views] {
+        for page in [ChannelPage::Tools, ChannelPage::Measurements, ChannelPage::Statistics, ChannelPage::Main] {
             app.channel_page = page;
             app.load_visible_panels(&mut cx);
         }
@@ -786,7 +812,7 @@ fn deferred_panels_follow_the_current_layout() {
         if let Some(slot) = panel.slot { assert!(app.panel.widget(&cx, &[slot]).is_empty()); }
         assert!(!app.panel.widget(&cx, &[panel.name]).is_empty(), "{:?}", panel.name);
     }
-    assert!(app.panel.check_box(&cx, ids!(fps_switch)).borrow().is_some());
+    assert!(app.panel.check_box(&cx, ids!(enable_ch1)).borrow().is_some());
     assert_eq!(app.panel.widget(&cx, ids!(settings_modal)).widget_uid(), modal.widget_uid());
     assert_eq!(app.panel.widget(&cx, ids!(plot)).widget_uid(), plot.widget_uid());
 

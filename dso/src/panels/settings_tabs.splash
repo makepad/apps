@@ -3,61 +3,59 @@ use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
-// The outlined tile identifies the editor independently of its input switch.
-let ChannelUnit = SolidView{width: Fill height: 52 flow: Right
+// The outlined tile identifies the open page independently of its input switch.
+let ChannelUnit = SolidView{width: Fill height: 56 flow: Right padding: Inset{right: 4}
     draw_bg +: {
         signal: instance(#x98ddcc) selected: instance(0.0) theme_glass: instance(#x3e2d51)
         pixel: fn(){
             let size = self.rect_size
-            let p = self.pos * size
-            let sdf = Sdf2d.viewport_px(p, self.draw_pass.dpi_factor)
-            let ink = mix(vec3(0.48, 0.56, 0.58), self.signal.rgb, self.selected)
-            let body = mix(self.theme_glass.rgb * 0.74, self.signal.rgb * 0.25, self.selected)
-            let crown = 0.09 * (1.0 - smoothstep(0.0, 0.55, self.pos.y))
-            sdf.box(1.1, 1.1, size.x - 2.2, size.y - 2.2, 6.0)
-            sdf.fill_keep(vec4(mix(body, ink, crown), 0.95))
-            sdf.stroke(vec4(ink, 0.81 + 0.19 * self.selected), 1.2 + 0.8 * self.selected)
-            sdf.box(10.0, size.y - 5.0, max(2.0, size.x - 20.0), 2.0, 0.5)
-            sdf.fill(vec4(self.signal.rgb, self.selected))
+            let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
+            let body = mix(self.theme_glass.rgb * 0.46, self.theme_glass.rgb * 0.40 + self.signal.rgb * 0.17, self.selected)
+            let rim = mix(self.theme_glass.rgb * 0.92 + vec3(0.04), self.signal.rgb, self.selected)
+            sdf.box(1.1, 1.1, size.x - 2.2, size.y - 2.2, 7.0)
+            sdf.fill_keep(vec4(body, 1.0))
+            sdf.stroke(vec4(rim, 1.0), 1.0 + 1.0 * self.selected)
             return sdf.result
         }
     }
 }
-let TabPair = View{width: Fill height: 52 flow: Right spacing: 5}
+let TabPair = View{width: Fill height: 56 flow: Right spacing: 6}
 let InputTab = Choice{
     height: Fill padding: 0
-    draw_text.text_style: theme.font_bold{font_size: 15}
+    draw_text.text_style: theme.font_bold{font_size: 14}
     draw_bg +: {
         pixel: fn(){
             let size = self.rect_size
             let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
-            sdf.box(3.5, 4.0, size.x - 7.0, size.y - 8.0, 4.0)
+            sdf.box(4.0, 4.0, size.x - 5.0, size.y - 8.0, 5.0)
             sdf.fill_keep(vec4(1.0, 1.0, 1.0, 0.055 * self.hover + 0.10 * self.down))
             sdf.stroke(vec4(1.0, 1.0, 1.0, 0.72 * self.focus), 1.0)
             return sdf.result
         }
     }
 }
+let PageTab = Choice{height: 56 draw_text.text_style: theme.font_bold{font_size: 13}}
 let CloseKey = Choice{
-    width: 44 text: "Close settings"
+    width: 54 height: 56 text: "Close settings"
     draw_text +: {color: #x00000000 color_hover: #x00000000 color_down: #x00000000 color_focus: #x00000000}
     draw_bg +: {pixel: fn(){
         let size = self.rect_size
+        let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, 0.0, self.hover, self.down, 0.0, self.theme_glass, self.theme_accent)
         let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
-        let face = glass_lens(self.pos, size, 22.0, 0.0, self.hover, self.down, 0.0, self.theme_glass, self.theme_accent)
-        let mid = size * 0.5 + vec2(0.0, self.down * 0.7)
-        sdf.move_to(mid.x - 6.0, mid.y - 6.0)
-        sdf.line_to(mid.x + 6.0, mid.y + 6.0)
-        sdf.stroke(#xe7f4ef, 2.0)
-        sdf.move_to(mid.x + 6.0, mid.y - 6.0)
-        sdf.line_to(mid.x - 6.0, mid.y + 6.0)
-        sdf.stroke(#xe7f4ef, 2.0)
+        let mid = size * 0.5
+        sdf.move_to(mid.x - 7.5, mid.y - 7.5)
+        sdf.line_to(mid.x + 7.5, mid.y + 7.5)
+        sdf.stroke(#xe7f4ef, 2.2)
+        sdf.move_to(mid.x + 7.5, mid.y - 7.5)
+        sdf.line_to(mid.x - 7.5, mid.y + 7.5)
+        sdf.stroke(#xe7f4ef, 2.2)
         return sdf.result + face * (1.0 - sdf.result.a)
     }}
 }
 
-mod.dso.panels.settings_tabs = View{width: Fill height: Fit flow: Right spacing: 8
-    channel_tabs := View{width: Fill height: Fit flow: Right spacing: 5
+mod.dso.panels.settings_tabs = View{width: Fill height: Fit flow: Right spacing: 6
+    channel_tabs := View{width: Fill height: Fit flow: Right spacing: 6
+        views_tab := PageTab{width: 74 text: "Views"}
         TabPair{
             channel_tile1 := ChannelUnit{draw_bg.signal: #xe4eb7d
                 tab_ch1 := InputTab{text: "CH1" a11y_name: "Edit channel 1" draw_text.color: #xe4eb7d}
@@ -79,22 +77,21 @@ mod.dso.panels.settings_tabs = View{width: Fill height: Fit flow: Right spacing:
             }
         }
     }
-    global_tabs := View{width: 404 height: 52 flow: Right spacing: 5 align: Align{y: 0.5}
-        pane_tiles := View{width: 215 height: 52 flow: Right spacing: 5
-            logic_tile := ChannelUnit{
+    global_tabs := View{width: 446 height: 56 flow: Right spacing: 6 align: Align{y: 0.5}
+        pane_tiles := View{width: 220 height: 56 flow: Right spacing: 6
+            logic_tile := ChannelUnit{width: Fill{weight: 100}
                 tab_logic := InputTab{text: "LA" a11y_name: "Edit logic analyzer" draw_text.color: #x98ddcc}
                 enable_logic := InputSwitch{text: "Logic analyzer input switch"}
             }
-            // The USB pane has its own controls, so its name leads there.
-            usb_tile := ChannelUnit{draw_bg.signal: #xc4a5ff
-                tab_usb := InputTab{text: "USB" a11y_name: "Show USB device" draw_text.color: #xc4a5ff}
+            usb_tile := ChannelUnit{width: Fill{weight: 108} draw_bg.signal: #xc4a5ff
+                tab_usb := InputTab{text: "USB" a11y_name: "Edit USB device" draw_text.color: #xc4a5ff}
                 enable_usb := InputSwitch{text: "USB device switch" draw_bg.signal: #xc4a5ff}
             }
         }
         global_tab_spacer := View{visible: false width: Fill height: 1}
-        global_actions := View{width: 184 height: 44 flow: Right spacing: 4
-            trigger_tab := Choice{text: "Trigger"}
-            system_tab := Choice{text: "System"}
+        global_actions := View{width: 220 height: 56 flow: Right spacing: 6
+            trigger_tab := PageTab{text: "Trigger"}
+            system_tab := PageTab{text: "System"}
             settings_close := CloseKey{}
         }
     }

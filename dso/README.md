@@ -114,15 +114,17 @@ ssh -T root@scope-host 'dso-boot eval' < my-panel.splash
 | `persistence(bool)`, `glow(bool)` | Select Phosphor with `true`, or Trace with `false`. Each captured sweep fades toward green with a 450 ms intensity half-life. Set `phosphor_tail_color` on `DsoPlot` to change the aged hue. `status().persistence` and `status().glow` are true only in Phosphor mode |
 | `trace_color(color)`, `layout(widget)` | Restyle the trace or replace the live panel |
 
-On the Rigol and Mac the waveform opens edge to edge. Tap a pane to focus its channel for the dials. Set the on-grid readouts under **System → Numbers**. Double-tap the same spot to open the glass settings. Swipe left or right within a pane to change its preset. Release past a quarter-pane width to commit. Close the menu with **Close**, **Escape**, Horizontal Menu or a tap in the surrounding margin. On Mac, drag the empty area beside the traffic lights to move the window.
+On the Rigol and Mac the waveform opens edge to edge. Tap a pane to focus its channel for the dials. Set the on-grid readouts under **System → Numbers**. Double-tap the same spot to open Settings, which take the whole screen. Swipe left or right within a pane to move through its channel's swipe set. Release past a quarter-pane width to commit. Close Settings with **✕**, **Escape** or Horizontal Menu. On Mac, drag the empty area beside the traffic lights to move the window.
+
+The **Views** tab of Settings shows the live scope above the timebase, the pane layout and Run, Stop and Single. A CH tab has the channel's ten views and its input. Tap a view to show it. The round key beside it puts it in the swipe set or takes it out, and its number is the view's place. **← Earlier** and **Later →** move the view shown. The sets are kept across restarts.
 
 Rows, Columns and Grid arrange the panes. Channels share a pane only after a deliberate merge, from the CH keys, Settings or `mod.dso.merge_channels(1, 2)`. Tap a channel label in a shared waveform, or its own FFT/meter band, to select it. Use `mod.dso.unmerge_channel(2)` to give it a separate pane. Each DC voltmeter collects a rolling two-minute history of calibrated sample-average readings. Pauses and unavailable measurements leave gaps. `mod.dso.overlays_visible(false)` shows just the graphs and their grids.
 
 **FFT Scroll** puts frequency on the vertical axis, from DC at the bottom to Nyquist at the top. Each newly displayed spectrum adds one column on the right. Older columns move left. Color gives the level in dBV RMS, using the scale shown on the plot. One dial step clockwise from Spectrum opens this view.
 
-**FFT Flyout** follows FFT Scroll on the Intensity dial. The newest spectrum sits in front, with frequency running from DC on the left to Nyquist on the right. Height and color show dBV RMS. Older spectra recede in depth. Open the drawer and use **Depth − / +** to adjust the separation of successive spectra, or call `mod.dso.waterfall_depth(0.65)`. The 3D views share this setting.
+**FFT Flyout** follows FFT Scroll on the Intensity dial. The newest spectrum sits in front, with frequency running from DC on the left to Nyquist on the right. Height and color show dBV RMS. Older spectra recede in depth. Open the channel's **View tools** and use **3D depth − / +** to adjust the separation of successive spectra, or call `mod.dso.waterfall_depth(0.65)`. The 3D views share this setting.
 
-In a channel’s FFT settings, **FFT trace** cycles through **Live**, **Power average**, and **Max hold**. The warm trace always follows the latest spectrum. The teal trace shows the comparison, with its sweep count printed on the plot. Spectrogram displays the two profiles along its right edge, with frequency aligned to the image and dBV increasing to the right.
+In a channel’s **View tools**, **FFT trace** cycles through **Live**, **Power average**, and **Max hold**. The warm trace always follows the latest spectrum. The teal trace shows the comparison, with its sweep count printed on the plot. Spectrogram displays the two profiles along its right edge, with frequency aligned to the image and dBV increasing to the right.
 
 Power average computes the arithmetic mean of squared RMS volts independently in each FFT bin, then converts back to dBV. Max hold keeps the strongest measured level in each bin. They share the distinct timed sweeps collected since **Clear**. Live and non-FFT views pause collection. Reopening a comparison includes the currently displayed sweep once. Changing the source or acquisition axes resets the comparison. Clearing a stopped acquisition leaves it empty until a fresh sweep arrives.
 
@@ -175,7 +177,7 @@ The acquisition service owns the FPGA, ADC and calibration data. This app talks 
 
 ### Stereo X–Y
 
-Open an analog input tab in Settings and tap **Stereo X–Y**, or swipe to it after DC meter. X and Y default to CH1 and CH2. The two selectors edit only the open tab's plot. Selecting the opposite input swaps the axes. Enable each required physical input with its own switch.
+Open an analog input tab in Settings and tap **Stereo X–Y**. X and Y default to CH1 and CH2. The two selectors in **View tools** edit only the open tab's plot. Selecting the opposite input swaps the axes. Enable each required physical input with its own switch.
 
 Each graticule uses the selected X and Y inputs’ volts/div and offsets. A line joins consecutive paired voltages from the same acquired record. The viewer accepts matching sample counts, time increments and origins. On supported OOS companions it requests a bounded page of raw samples when the normal display record contains only independent minima and maxima. The panel reports unavailable data while waiting for a usable pair. A streamed viewer can request this metadata and raw data with `dso-stream --phase` or `--phase-logic`.
 
@@ -184,7 +186,7 @@ Use `mod.dso.phase_inputs(3, 1, 2)` and `mod.dso.channel_render_mode(3, "xy")` t
 
 ### Analog input settings
 
-In Settings, open a CH tab and choose the probe ratio and bandwidth. The tab may remain off while you configure it. Each row displays the instrument's confirmed setting. Pressing an On/Off switch controls acquisition separately. For automated controls, `mod.dso.channel_probe(3, 10)` selects a 10× probe on CH3 and `mod.dso.channel_bandwidth(3, "20M")` selects its 20 MHz input filter. Read back `status().channels.ch3.probe_ratio` and `.bandwidth`. Use a local stream socket, `dso-stream --settings` or `dso-stream --all` for remote readbacks.
+In Settings, open a CH tab and choose the probe ratio and bandwidth. The tab may remain off while you configure it. Each row displays the instrument's confirmed setting. Tapping the tab that is already open, or its switch, turns the input on or off. A tap on another tab only opens it. For automated controls, `mod.dso.channel_probe(3, 10)` selects a 10× probe on CH3 and `mod.dso.channel_bandwidth(3, "20M")` selects its 20 MHz input filter. Read back `status().channels.ch3.probe_ratio` and `.bandwidth`. Use a local stream socket, `dso-stream --settings` or `dso-stream --all` for remote readbacks.
 
 **Where is voltage measured?** Match the 1× or 10× setting to the physical probe switch. The reported V/div and offset use volts at the probe tip. A 10× probe presents one tenth of the tip voltage at the scope connector. For example, 100 mV at the connector represents 1 V at the tip.
 
@@ -193,7 +195,7 @@ In Settings, open a CH tab and choose the probe ratio and bandwidth. The tab may
 
 ### Frequency, period and positive duty
 
-Open a channel tab in Settings and tap **Measurements**. The three large readings belong to that input. Switch channel tabs to compare signals or tap **Input settings** to return to the controls. The page also shows DC voltage, peak-to-peak voltage, the measured time span, and the number of complete cycles.
+Open a channel tab in Settings and tap **Measurements**. The three large readings belong to that input. Tap **← CH1** at the top left, or the channel's tab, to return to its controls. The page also shows DC voltage, peak-to-peak voltage, the measured time span, and the number of complete cycles.
 
 The readings use the current acquisition's calibrated display samples, or a time-indexed RAW page when OOS displays min/max envelopes. The analysis uses up to 32,768 contiguous points, measures interpolated 50% crossings with 30%/70% hysteresis, and requires at least two consistent rising–falling–rising cycles. Positive duty is the fraction of those complete periods above the midpoint. A dash indicates a clipped, insufficiently resolved, nonperiodic or unavailable signal. OOS computes its own scalar measurements asynchronously and may retain a previous RAW result. Measuring this record keeps the three readings synchronized with the displayed acquisition. [OOS measurement worker](https://github.com/dekajoule/oos/blob/v0.1.14/ui/src/ui/records.rs)
 
@@ -201,4 +203,4 @@ In Splash, read `status().channels.ch1.frequency_hz`, `.period_seconds` and `.po
 
 ### Moving between Settings pages
 
-Swipe left inside the Settings body to visit CH1, CH2, CH3, CH4, LA, Trigger and System. Swipe right to go back. The header stays fixed and its tabs remain tappable. Vertical drags scroll the current page. A horizontal swipe that begins on a setting cancels its button press and leaves the acquisition and mode dial unchanged. The first and last pages stop at their edges. Restore defaults displays a separate confirmation body with Cancel and Restore.
+Swipe left inside the Settings body to visit Views, CH1, CH2, CH3, CH4, LA, USB, Trigger and System. A page below a tab has one key back, always at the top left. Swipe right to go back. The header stays fixed and its tabs remain tappable. Vertical drags scroll the current page. A horizontal swipe that begins on a setting cancels its button press and leaves the acquisition and mode dial unchanged. The first and last pages stop at their edges. Restore defaults displays a separate confirmation body with Cancel and Restore.

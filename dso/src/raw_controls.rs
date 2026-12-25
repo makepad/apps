@@ -179,6 +179,9 @@ impl App {
             inst(cx).close_raw();
             self.raw_drag = None;
             self.zone_contact = None;
+            // Back to the page that opened it.
+            self.select_settings_page(cx, Page::Channel(ch));
+            inst(cx).set_focus(false);
             return true;
         }
         for id in clicks { self.raw_click(cx, id, ch); }

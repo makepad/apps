@@ -58,7 +58,9 @@ mod fixture_drive;
 mod input_options;
 mod safe_mode;
 mod settings_swipe;
-use settings_swipe::{ChannelPage, TriggerPage};
+use settings_swipe::{ChannelPage, Page, TriggerPage};
+mod swipe_set;
+use swipe_set::SwipeSet;
 mod screen_link;
 mod screen_sync;
 #[cfg(any(all(target_os="linux", target_arch="aarch64", not(makepad_os)), test))]
@@ -218,6 +220,39 @@ impl Preset {
     fn is_wave(self) -> bool {
         matches!(self, Self::Wave(RenderMode::Trace | RenderMode::Phosphor | RenderMode::Waterfall | RenderMode::Surface))
     }
+    fn name(self) -> &'static str {
+        match self { Self::Wave(mode) => mode.name(), Self::Meter => "meter" }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Wave(RenderMode::Trace) => "Trace",
+            Self::Wave(RenderMode::Phosphor) => "Phosphor",
+            Self::Wave(RenderMode::Waterfall) => "Waterfall",
+            Self::Wave(RenderMode::Surface) => "Surface",
+            Self::Wave(RenderMode::Spectrum) => "Spectrum",
+            Self::Wave(RenderMode::SpectrumScroll) => "Spectrogram",
+            Self::Wave(RenderMode::SpectrumFlyout) => "FFT Flyout",
+            Self::Wave(RenderMode::Phase) => "Stereo X–Y",
+            Self::Wave(RenderMode::Multimeter) => "Multimeter",
+            Self::Meter => "DC meter",
+        }
+    }
+    /// The label where ten keys share a row.
+    fn short(self) -> &'static str {
+        match self {
+            Self::Wave(RenderMode::Waterfall) => "Fall",
+            Self::Wave(RenderMode::Spectrum) => "FFT",
+            Self::Wave(RenderMode::SpectrumScroll) => "Scroll",
+            Self::Wave(RenderMode::SpectrumFlyout) => "Flyout",
+            Self::Wave(RenderMode::Phase) => "X–Y",
+            Self::Wave(RenderMode::Multimeter) => "DMM",
+            Self::Meter => "DC",
+            _ => self.label(),
+        }
+    }
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|preset| preset.name() == name)
+    }
 
 }
 
@@ -290,6 +325,7 @@ struct Instrument {
     requested_channel_tab: Option<Channel>,
     pending_plot_tap: Option<(Instant, Vec2d, Channel)>,
     channel_modes: [RenderMode; 4],
+    swipe_sets: [SwipeSet; 4],
     phase_inputs: [[Channel; 2]; 4],
     fft_markers: [bool; 4],
     fft_comparison: [spectrum::CompareMode; 4],
@@ -326,7 +362,7 @@ impl Default for Instrument {
             statistics: Default::default(), capture: None, viewer: false, snapshot: None, record_history: Default::default(), startup_error: String::new(),
             raw: Default::default(), cursors: Default::default(), wave_zoom: false, trace_weight: 2.5, appearance:Default::default(), theme:Default::default(), graded_acquisitions: [0; 4], graded_epoch: 0, needs_display_clear: false,
             save_picture: false, confirm_default: false, logic_tab_requested: false,
-            pending_layout: None, channel_meters: [false; 4], pane_channel: None, pending_channel_mask: None, peer_channel: None, peer_raw: None, screen_sync_enabled: true, screen_page: "ch1", screen_slide: None, focus: true, channel_modes: [RenderMode::Surface; 4], phase_inputs: [[Channel::Ch1, Channel::Ch2]; 4], fft_markers: [false; 4], fft_comparison: Default::default(), mode_detents: 0,
+            pending_layout: None, channel_meters: [false; 4], pane_channel: None, pending_channel_mask: None, peer_channel: None, peer_raw: None, screen_sync_enabled: true, screen_page: "ch1", screen_slide: None, focus: true, channel_modes: [RenderMode::Surface; 4], swipe_sets: Default::default(), phase_inputs: [[Channel::Ch1, Channel::Ch2]; 4], fft_markers: [false; 4], fft_comparison: Default::default(), mode_detents: 0,
             view_groups: [0, 1, 2, 3], focus_order: CHANNELS,
             overlays_visible: true, show_fps: false, display: None, display_state: None, touch_locked: false, requested_channel_tab: None, pending_plot_tap: None,
             meter_history: Default::default(),
@@ -370,9 +406,10 @@ pub struct App {
     #[rust] channel_page: ChannelPage,
     #[rust] trigger_page: TriggerPage,
     #[rust] settings_overflow: Option<(usize, usize, bool, bool)>,
-    #[rust] window_rails_open: bool,
-    #[rust] trigger_secondary_open: bool,
     #[rust] pattern_input: usize,
+    /// The open tab of the settings sheet: none of these is a channel's (`settings_page`).
+    #[rust(true)] settings_views: bool,
+    #[rust] settings_usb: bool,
     #[rust] settings_system: bool,
     #[rust] settings_logic: bool,
     #[rust] settings_bus: bool,
@@ -388,11 +425,12 @@ pub struct App {
     #[rust] shown_options: Option<(Channel, input_options::InputOptions)>,
     #[rust] shown_coupling: Option<(Channel, Option<Coupling>)>,
     #[rust] settings_motion: SettingsMotion,
+    /// Where the scope lies in the Views page; none while it has the whole screen.
+    #[rust] scope_stage: Option<Rect>,
     #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64", not(makepad_os))), allow(dead_code))]
     #[rust] shared_public_after: Option<u64>,
     #[rust] screen: screen_sync::Sync,
     #[rust] shown_theme: Option<display_appearance::Theme>,
-    #[rust] theme_palette_open: bool,
     #[rust] appearance_page: display_appearance::Page,
     #[rust] shown_usb: Option<usb_gadget_panel::Shown>,
     #[rust] shown_panes: Option<panes::Panes>,
@@ -550,7 +588,6 @@ fn show_input_switch(cx: &mut Cx, panel: &WidgetRef, id: LiveId, state: Option<b
             Some(true) => CheckState::On, Some(false) => CheckState::Off, None => CheckState::Mixed,
         };
         if toggle.state(ui.cx) != confirmed { toggle.set_state(ui.cx, confirmed, Animate::No); }
-        if toggle.disabled(ui.cx) != state.is_none() { toggle.set_disabled(ui.cx, state.is_none()); }
         return;
     }
     // Older live layouts use ordinary buttons, including their state captions.
@@ -577,11 +614,32 @@ impl InputSwitchRequest {
     }
 }
 
-fn show_input_tab(ui: &mut Ui, tab: LiveId, tile: LiveId, selected: bool) {
-    let tile = ui.active(tab, selected).at(tile);
-    if let Some(mut view) = tile.borrow_mut::<View>() {
-        if view.draw_bg.draw_vars.set_dyn_instance(ui.cx, id!(selected), &[f32::from(selected)]) { view.redraw(ui.cx); }
-    };
+/// Sets a shader value of a widget; whether that changed it.
+fn set_instance(ui: &mut Ui, id: LiveId, field: LiveId, on: bool) -> bool {
+    let widget = ui.at(id);
+    let value = [f32::from(on)];
+    if let Some(mut view) = widget.borrow_mut::<View>() {
+        let changed = view.draw_bg.draw_vars.set_dyn_instance(ui.cx, field, &value);
+        if changed { view.redraw(ui.cx); }
+        return changed;
+    }
+    if let Some(mut button) = widget.borrow_mut::<Button>() {
+        let changed = button.draw_bg.draw_vars.set_dyn_instance(ui.cx, field, &value);
+        if changed { button.redraw(ui.cx); }
+        return changed;
+    }
+    false
+}
+
+/// The switch of a tab that is not open looks calmer: a tap on it only opens the tab.
+fn show_input_tab(ui: &mut Ui, tab: LiveId, tile: LiveId, switch: LiveId, selected: bool) {
+    ui.active(tab, selected);
+    if set_instance(ui, tile, id!(selected), selected) {
+        let quiet = f64::from(!selected);
+        let mut switch = ui.at(switch);
+        let cx = &mut *ui.cx;
+        script_apply_eval!(cx, switch, { draw_bg +: { quiet: #(quiet) } });
+    }
 }
 
 const EDIT_TABS: [LiveId; 4] = [id!(tab_ch1), id!(tab_ch2), id!(tab_ch3), id!(tab_ch4)];
@@ -594,6 +652,19 @@ const PREVIEWS: [LiveId; 10] = [
     id!(preview_trace), id!(preview_phosphor), id!(preview_waterfall), id!(preview_surface),
     id!(preview_spectrum), id!(preview_scroll), id!(preview_flyout), id!(preview_meter), id!(preview_xy),
     id!(preview_multimeter),
+];
+/// The tiles of a channel's sheet: the plate, the key that adds the view to the swipe set.
+const GALLERY: [(LiveId, LiveId, Preset); 10] = [
+    (id!(tile_trace), id!(pick_trace), Preset::Wave(RenderMode::Trace)),
+    (id!(tile_phosphor), id!(pick_phosphor), Preset::Wave(RenderMode::Phosphor)),
+    (id!(tile_waterfall), id!(pick_waterfall), Preset::Wave(RenderMode::Waterfall)),
+    (id!(tile_surface), id!(pick_surface), Preset::Wave(RenderMode::Surface)),
+    (id!(tile_spectrum), id!(pick_spectrum), Preset::Wave(RenderMode::Spectrum)),
+    (id!(tile_scroll), id!(pick_scroll), Preset::Wave(RenderMode::SpectrumScroll)),
+    (id!(tile_flyout), id!(pick_flyout), Preset::Wave(RenderMode::SpectrumFlyout)),
+    (id!(tile_meter), id!(pick_meter), Preset::Meter),
+    (id!(tile_xy), id!(pick_xy), Preset::Wave(RenderMode::Phase)),
+    (id!(tile_multimeter), id!(pick_multimeter), Preset::Wave(RenderMode::Multimeter)),
 ];
 const COUPLING_KEYS: [(LiveId, Coupling); 3] =
     [(id!(coupling_dc), Coupling::DC), (id!(coupling_ac), Coupling::AC), (id!(coupling_gnd), Coupling::Ground)];
@@ -823,7 +894,6 @@ impl AppMain for App {
                     let s = inst(cx);
                     match key.key_code {
                         KeyCode::KeyH => s.set_focus(!s.focus),
-                        KeyCode::Escape if self.theme_palette_open => { self.theme_palette_open = false; s.dirty = true; }
                         KeyCode::Escape => s.set_focus(true),
                         _ => {}
                     }
@@ -853,7 +923,7 @@ impl AppMain for App {
         if matches!(event, Event::Draw(_)) {
             let safe = cx.get_global_ref::<Instrument>().is_some_and(|s| s.focus && s.screen_sync_enabled
                 && !s.network.open && !s.fixture.open && !s.audio.open && !s.usb_gadget.open && !s.replay.open)
-                && self.settings_motion.amount == 0.0 && !self.theme_palette_open;
+                && self.settings_motion.amount == 0.0;
             shared_frames::before_draw(cx, safe, &mut self.shared_public_after);
         }
         self.match_event(cx, event);

@@ -1,0 +1,118 @@
+// The bench: two toolbar rows, the signals between the outliner and the inspector, and the status
+// bar. `dk_canvas` stays empty: the live scope lies over it.
+use mod.prelude.widgets.*
+use mod.widgets.*
+use mod.dso.desktop.*
+
+let Kpi = Row{height: 42 spacing: 7 padding: Inset{left: 8}
+    dk_bar := RoundedView{width: 3 height: 26 draw_bg +: {color: instance(c.rim) border_radius: 1.5}}
+    View{width: Fill height: Fit flow: Down spacing: 2 dk_title := Small{text: ""} dk_value := Code{text: "—" draw_text.text_style.font_size: 10.5}}
+}
+let Field = Text{draw_text.color: c.muted}
+
+mod.dso.desktop.shell = View{width: Fill height: Fill flow: Down
+    dk_bar1 := Plate{width: Fill height: 37 flow: Down
+        Row{height: 36 spacing: 8 padding: Inset{left: 10 right: 8}
+            dk_window_keys := View{visible: false width: 68 height: 1}
+            Bold{text: "Makepad DSO" draw_text.text_style.font_size: 9.75}
+            dk_live := Dot{}
+            dk_identity := Code{text: "" draw_text +: {color: c.muted text_style.font_size: 8.5}}
+            Sep{}
+            dk_space := Tray{width: 320 dk0 := Pick{text: "Scope"} dk1 := Pick{text: "Mixed-Signal"} dk2 := Pick{text: "Spectrum"} dk3 := Pick{text: "Quad"}}
+            Gap{}
+            dk_theme_next := Push{width: 84 a11y_name: "Next theme"}
+            dk_touch_layout := Push{width: 56 text: "Touch" a11y_name: "Switch to the touch layout"}
+            dk_remote := Push{width: 64 text: "Remote"}
+            dk_png := Push{width: 86 text: "Capture PNG"}
+            Sep{}
+            dk_show_rail := PaneKey{a11y_name: "Rail"}
+            dk_show_dock := PaneKey{a11y_name: "Dock" draw_bg.part: vec4(0.0, 0.6, 1.0, 1.0)}
+            dk_show_inspector := PaneKey{a11y_name: "Inspector" draw_bg.part: vec4(0.65, 0.0, 1.0, 1.0)}
+            dk_fps := Code{width: 46 text: "" draw_text +: {color: c.green text_style.font_size: 8.5}}
+        }
+        HLine{}
+    }
+    dk_bar2 := Plate{width: Fill height: 33 flow: Down
+        Row{height: 32 spacing: 8 padding: Inset{left: 10 right: 8}
+            Field{text: "Time/div"} dk_time := Stepper{width: 118}
+            Field{text: "Delay"} dk_delay := Stepper{width: 122} dk_delay_zero := Zero{width: 24 a11y_name: "Delay to zero"}
+            Sep{}
+            dk_transport := Tray{width: 230 dk0 := Pick{text: "Run"} dk1 := Pick{text: "Stop"} dk2 := Pick{text: "Single"} dk3 := Pick{text: "Force"}}
+            dk_autoset := Push{width: 60 text: "Autoset"}
+            Sep{}
+            dk_cursors := Push{width: 62 text: "Cursors"}
+            dk_measure := Push{width: 64 text: "Measure"}
+            dk_acquire_row := Row{width: Fit height: 32 spacing: 8
+                Sep{}
+                Field{text: "Acquire"}
+                dk_acquire := Tray{width: 200 dk0 := Pick{text: "Sample"} dk1 := Pick{text: "Peak"} dk2 := Pick{text: "Average"} dk3 := Pick{text: "Hi-Res"}}
+            }
+            Gap{}
+            Tray{width: Fit height: 22 spacing: 7 padding: Inset{left: 8 right: 9}
+                dk_pill_dot := Dot{}
+                dk_pill := Bold{text: "" draw_text.text_style.font_size: 8.75}
+                dk_pill_text := Code{text: "" draw_text +: {color: c.muted text_style.font_size: 8.5}}
+            }
+        }
+        HLine{}
+    }
+    View{width: Fill height: Fill flow: Right
+        dk_rail := View{width: Fit height: Fill flow: Right dk_rail_body := mod.dso.desktop.rail{} VLine{}}
+        View{width: Fill height: Fill flow: Down
+            dk_head := Plate{width: Fill height: 27 flow: Down
+                Row{height: 26 spacing: 8 padding: Inset{left: 8 right: 6}
+                    dk_head_dot := Dot{}
+                    dk_head_title := Bold{text: ""}
+                    dk_head_text := Code{width: Fill text: "" draw_text.text_style.font_size: 8.5}
+                    dk_view := Tray{width: 360 height: 22 dk0 := Pick{text: "Trace"} dk1 := Pick{text: "Phosphor"} dk2 := Pick{text: "Spectrum"} dk3 := Pick{text: "Waterfall"} dk4 := Pick{text: "Surface"} dk5 := Pick{text: "XY"}}
+                    dk_maximize := Mark{a11y_name: "Maximize" draw_bg.frame: 1.0}
+                }
+                HLine{}
+            }
+            dk_canvas := View{width: Fill height: Fill}
+            dk_packet_pane := Plate{visible: false width: Fill height: 74 flow: Down
+                HLine{}
+                Row{height: 24 spacing: 8 padding: Inset{left: 8 right: 8}
+                    dk_packet_dot := Dot{}
+                    dk_packet_title := Bold{text: ""}
+                    dk_packet_text := Code{width: Fill text: "" draw_text +: {color: c.accent text_style.font_size: 8.5}}
+                    dk_packet_hint := Small{text: "On the time axis above" draw_text.color: c.dim}
+                }
+                Plate{width: Fill height: Fill draw_bg.color: c.canvas dk_packets := DsoDeskPackets{}}
+            }
+            dk_cursor_bar := Plate{visible: false width: Fill height: 29 flow: Down
+                HLine{}
+                Row{height: 28 spacing: 8 padding: Inset{left: 8 right: 8}
+                    dk_cursor_axis := Tray{width: 108 height: 22 dk0 := Pick{text: "Time"} dk1 := Pick{text: "Volts"}}
+                    Bold{text: "A"} dk_cursor_a := Stepper{width: 124 height: 22}
+                    Bold{text: "B"} dk_cursor_b := Stepper{width: 124 height: 22}
+                    dk_cursor_delta := Code{text: ""}
+                    Gap{}
+                    Small{text: "Drag either line in the plot" draw_text.color: c.dim}
+                }
+            }
+            dk_ribbon := Plate{width: Fill height: 43 flow: Down
+                HLine{}
+                Row{height: 42 spacing: 0
+                    dk_kpi0 := Kpi{} VLine{} dk_kpi1 := Kpi{} VLine{} dk_kpi2 := Kpi{} VLine{}
+                    dk_kpi3 := Kpi{} VLine{} dk_kpi4 := Kpi{}
+                    dk_last_reading := Row{spacing: 0 VLine{height: 42} dk_kpi5 := Kpi{}}
+                }
+            }
+            dk_dock := mod.dso.desktop.dock{}
+        }
+        dk_inspector := View{width: Fit height: Fill flow: Right VLine{} dk_inspector_body := mod.dso.desktop.inspector{}}
+    }
+    dk_foot := Plate{width: Fill height: 25 flow: Down
+        HLine{}
+        Row{height: 24 spacing: 10 padding: Inset{left: 10 right: 10}
+            dk_foot_dot := Dot{} dk_foot_link := Field{text: ""}
+            VLine{height: 12}
+            dk_foot_state := Bold{text: "" draw_text.text_style.font_size: 8.5} dk_foot_trigger := Field{text: ""}
+            VLine{height: 12}
+            dk_foot_rate := Field{text: ""}
+            dk_foot_note := Text{width: Fill text: ""}
+            Field{text: "Scroll: Zoom X · Shift+Scroll: V/div · Drag: Pan · Space: Run/Stop" draw_text.color: c.dim}
+        }
+    }
+}

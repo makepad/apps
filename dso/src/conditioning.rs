@@ -90,7 +90,7 @@ fn notch(center_hz: f64, q: f64) -> PrefilterKind {
     }
 }
 
-fn hertz(hz: f64) -> String { quantity(hz, 3, "Hz", &[(1e9, "G"), (1e6, "M"), (1e3, "k"), (1., ""), (1e-3, "m")]) }
+pub(super) fn hertz(hz: f64) -> String { quantity(hz, 3, "Hz", &[(1e9, "G"), (1e6, "M"), (1e3, "k"), (1., ""), (1e-3, "m")]) }
 
 /// A step of the numbers beside the keys. `second` is the band's upper corner.
 pub(super) fn stepped(config: PrefilterConfig, second: bool, up: bool) -> PrefilterConfig {

@@ -521,9 +521,16 @@ impl Instrument {
         if !on { crate::shared_frames::revoke(); }
         if self.screen_sync_enabled != on {
             self.screen_sync_enabled = on;
-            screen_link::set_enabled(on);
+            self.link_screens();
             self.dirty = true;
         }
+    }
+
+    /// Two screens stay in step only in the touch layout, which both of them have.
+    pub(super) fn link_screens(&self) {
+        #[cfg(all(target_os="linux", target_arch="aarch64", not(makepad_os)))]
+        if self.desk.on { crate::shared_frames::revoke(); }
+        screen_link::set_enabled(self.screen_sync_enabled && !self.desk.on);
     }
 }
 
@@ -532,7 +539,7 @@ impl App {
         let plot = self.panel.widget(cx, ids!(plot));
         let connected = screen_link::connected();
         let joining = connected && !self.screen.connected;
-        let enabled = cx.get_global::<Instrument>().screen_sync_enabled;
+        let enabled = cx.get_global_ref::<Instrument>().is_some_and(|s| s.screen_sync_enabled && !s.desk.on);
         let lost = screen_link::take_peer_lost();
         if !enabled || lost || (self.screen.connected && !connected) {
             self.screen.deferred = None;

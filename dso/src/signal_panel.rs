@@ -25,7 +25,7 @@ const INPUT_ROWS: [LiveId; 6] = [id!(input_volts_row), id!(input_offset_row), id
 const PROBE_ROWS: [LiveId; 5] = [id!(probe_low_row), id!(probe_high_row), id!(probe_current_row), id!(probe_diff_row), id!(probe_close_row)];
 
 /// The probe as the key beside 1× and 10× names it.
-fn probe_text(probe: ProbeType) -> String {
+pub(super) fn probe_text(probe: ProbeType) -> String {
     match probe {
         ProbeType::Voltage { ratio } => format!("{ratio}×"),
         ProbeType::Differential { ratio } => format!("Diff {ratio}×"),

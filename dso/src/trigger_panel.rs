@@ -5,7 +5,7 @@ use crate::{
     *,
 };
 
-const FAMILIES: [(LiveId, Family); 12] = [
+pub(super) const FAMILIES: [(LiveId, Family); 12] = [
     (id!(family_edge), Family::Edge),
     (id!(family_pulse), Family::Pulse),
     (id!(family_runt), Family::Runt),
@@ -19,7 +19,7 @@ const FAMILIES: [(LiveId, Family); 12] = [
     (id!(family_delay), Family::Delay),
     (id!(family_setup_hold), Family::SetupHold),
 ];
-const COUPLINGS: [(LiveId, Coupling); 4] = [
+pub(super) const COUPLINGS: [(LiveId, Coupling); 4] = [
     (id!(path_dc), Coupling::Dc),
     (id!(path_ac), Coupling::Ac),
     (id!(path_lfr), Coupling::LowReject),

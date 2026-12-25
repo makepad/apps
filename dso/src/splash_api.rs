@@ -11,7 +11,7 @@
 //! `afg_sine(1000, 2)` and its siblings set the generator, `afg_output(true)` switches it on.
 //! `bench_run(script, target)` runs an automated bench (see `script_bench`) beside the UI.
 //! The `layout` and `trace_color` methods update the view without touching the ADC.
-use crate::{capture::{Channel, Control, Coupling, TriggerSlope, TriggerStatus, TriggerSweep}, Adjustment, ChannelLayout, Instrument, RenderMode, DEFAULT_WATERFALL_DEPTH};
+use crate::{capture::{Channel, Control, Coupling, TriggerSlope, TriggerStatus, TriggerSweep}, Adjustment, ChannelLayout, Instrument, RenderMode, UiMode, DEFAULT_WATERFALL_DEPTH};
 use crate::{generator::{Change, LevelCal, Request, Settings, DIRECT}, input_options::{ProbeKind, ProbeType}, script_bench as bench, conditioning::Filter, plot::MATH_OPS};
 use makepad_widgets::{makepad_script::*, *};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
@@ -281,6 +281,11 @@ impl BenchRun {
 
     pub(crate) fn cancel(&self) { self.cancel.cancel(); }
 
+    /// The checks of a run that is over.
+    pub(crate) fn checks(&self) -> Vec<bench::CheckResult> {
+        self.report.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(Vec::new, |r| r.checks.clone())
+    }
+
     /// The run in one line.
     pub(crate) fn summary(&self) -> String {
         let (passed, failed) = self.cancel.progress();
@@ -302,7 +307,7 @@ impl Drop for Bench {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn bench_run(vm: &mut ScriptVm, script: bench::BenchScript, target: &str) -> Result<(), String> {
+pub(crate) fn bench_run(vm: &mut ScriptVm, script: bench::BenchScript, target: &str) -> Result<(), String> {
     /// Also when the worker unwinds.
     struct Finished(Arc<BenchRun>);
     impl Drop for Finished {
@@ -335,7 +340,7 @@ fn bench_run(vm: &mut ScriptVm, script: bench::BenchScript, target: &str) -> Res
 }
 
 #[cfg(target_arch = "wasm32")]
-fn bench_run(_: &mut ScriptVm, _: bench::BenchScript, _: &str) -> Result<(), String> {
+pub(crate) fn bench_run(_: &mut ScriptVm, _: bench::BenchScript, _: &str) -> Result<(), String> {
     Err("A bench runs in the desktop app or on the instrument".into())
 }
 
@@ -908,6 +913,17 @@ pub fn install(vm: &mut ScriptVm) {
             _ => return fail(vm, "numbers_mode expects on or off"),
         };
         set_numbers(vm, visible)
+    });
+    vm.add_method(module, id_lut!(ui_mode), script_args!(value = NIL), |vm, args| {
+        let value = vm.value(args, id!(value));
+        if value.is_nil() {
+            let mode = vm.with_cx(|cx| cx.get_global_ref::<Instrument>().map_or_else(Default::default, |s| s.ui_mode));
+            return vm.new_string(mode.name());
+        }
+        let Some(mode) = UiMode::parse(&vm.cast_to_string(value)) else { return fail(vm, "ui_mode expects auto, desktop or touch"); };
+        match vm.with_cx_mut(|cx| cx.get_global::<Instrument>().set_ui_mode(mode)) {
+            Ok(()) => TRUE, Err(err) => fail(vm, &format!("Saving UI mode: {err}")),
+        }
     });
     vm.add_method(module, id_lut!(show_fps), script_args!(value = NIL), |vm, args| {
         let value = vm.value(args, id!(value));

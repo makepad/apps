@@ -28,7 +28,7 @@ const CELLS: [LiveId; 8] = [
     id!(cell_name), id!(cell_unit), id!(cell_current), id!(cell_min), id!(cell_max), id!(cell_mean), id!(cell_sd),
     id!(cell_count),
 ];
-fn display_unit(metric: Metric, peak: f64, input: MathUnit) -> (f64, &'static str) {
+pub(super) fn display_unit(metric: Metric, peak: f64, input: MathUnit) -> (f64, &'static str) {
     let units: &[(f64, &str)] = match metric {
         Metric::Frequency => &[
             (1e9, "GHz"),
@@ -63,7 +63,7 @@ fn display_unit(metric: Metric, peak: f64, input: MathUnit) -> (f64, &'static st
         .find(|(scale, _)| peak >= *scale)
         .unwrap_or(*units.last().unwrap())
 }
-fn cell_text(value: Option<f64>, scale: f64) -> String {
+pub(super) fn cell_text(value: Option<f64>, scale: f64) -> String {
     let Some(v) = value.map(|v| v / scale) else {
         return "—".into();
     };

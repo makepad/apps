@@ -79,20 +79,23 @@ impl Theme {
             0x5b3c59ff,0x603e52ff,0x60444bff,0x594a42ff,0x4d5041ff];
         Vec4f::from_u32(INKS[column.min(10)])
     }
-    fn file() -> Option<std::path::PathBuf> {
-        use std::{env,path::PathBuf};
-        if let Some(p)=env::var_os("MAKEPAD_DSO_THEME_FILE") { return (!p.is_empty()).then(|| p.into()); }
-        if cfg!(target_os="linux") && env::var("MAKEPAD").as_deref()==Ok("linux_direct") {
+    /// Unit tests keep their preferences in memory.
+    fn file() -> Option<std::path::PathBuf> { if cfg!(test) { None } else { Self::file_in(|name| std::env::var_os(name)) } }
+
+    /// The theme's preference file; the other preferences lie beside it.
+    fn file_in(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+        use std::path::PathBuf;
+        if let Some(p)=var("MAKEPAD_DSO_THEME_FILE") { return (!p.is_empty()).then(|| p.into()); }
+        // A test home takes the place of the user's own on every platform.
+        let test_home = var("MAKEPAD_TEST_HOME").map(PathBuf::from).filter(|home| home.is_absolute());
+        if test_home.is_none() && cfg!(target_os="linux") && var("MAKEPAD").is_some_and(|v| v=="linux_direct") {
             return Some("/tmp/dso-home/preferences/theme".into());
         }
-        // A test run keeps its own choices, and never touches the ones a person saved.
-        if let Some(home) = env::var_os("MAKEPAD_TEST_HOME").filter(|home| !home.is_empty()) {
-            return Some(PathBuf::from(home).join("makepad-dso/theme"));
-        }
+        let home = test_home.clone().or_else(|| var("HOME").map(PathBuf::from));
         if cfg!(target_os="macos") {
-            return env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support/Makepad DSO/theme"));
+            return home.map(|home| home.join("Library/Application Support/Makepad DSO/theme"));
         }
-        env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| env::var_os("HOME").map(|h|PathBuf::from(h).join(".config")))
+        var("XDG_CONFIG_HOME").filter(|_| test_home.is_none()).map(PathBuf::from).or_else(|| home.map(|h|h.join(".config")))
             .map(|base|base.join("makepad-dso/theme"))
     }
     pub fn load() -> Self {
@@ -125,7 +128,29 @@ pub(super) fn load_show_fps() -> bool {
         .is_some_and(|value| value.trim() == "on")
 }
 
+const UI_MODE_FILE: &str = "ui-mode";
+
+pub(super) fn load_ui_mode() -> UiMode { Theme::file().map_or_else(Default::default, |theme| read_ui_mode(&theme)) }
+
+fn read_ui_mode(theme: &std::path::Path) -> UiMode {
+    std::fs::read_to_string(theme.with_file_name(UI_MODE_FILE)).ok().and_then(|value| UiMode::parse(&value)).unwrap_or_default()
+}
+
+fn write_ui_mode(theme: &std::path::Path, mode: UiMode) -> std::io::Result<()> {
+    save_preference(&theme.with_file_name(UI_MODE_FILE), mode.name())
+}
+
+const UI_MODE_BUTTONS: [(LiveId, UiMode); 3] =
+    [(id!(ui_mode_auto), UiMode::Auto), (id!(ui_mode_desktop), UiMode::Desktop), (id!(ui_mode_touch), UiMode::Touch)];
+
 impl Instrument {
+    /// The layout changes with the next tick, and stays changed after a restart.
+    pub(super) fn set_ui_mode(&mut self, mode: UiMode) -> std::io::Result<()> {
+        self.dirty |= self.ui_mode != mode;
+        self.ui_mode = mode;
+        Theme::file().map_or(Ok(()), |theme| write_ui_mode(&theme, mode))
+    }
+
     pub(super) fn set_show_fps(&mut self, visible: bool) -> std::io::Result<()> {
         if let Some(path) = Theme::file() {
             save_preference(&path.with_file_name("show-fps"), if visible { "on" } else { "off" })?;
@@ -235,7 +260,7 @@ impl Instrument {
     }
 
     /// Has the display service take a change.
-    fn change_display(&mut self, change: impl FnOnce(&DisplayPort) -> bool) -> Result<(), String> {
+    pub(super) fn change_display(&mut self, change: impl FnOnce(&DisplayPort) -> bool) -> Result<(), String> {
         let taken = self.display.is_some_and(|d| change(&d));
         self.follow_display();
         if taken { Ok(()) } else { Err("The scope did not take the display setting".into()) }
@@ -243,7 +268,7 @@ impl Instrument {
 }
 
 /// What the page says about the built-in screen.
-fn panel_note(state: DisplayState) -> &'static str {
+pub(super) fn panel_note(state: DisplayState) -> &'static str {
     match (state.panel, state.panel_dark) {
         (PanelPower::Off, true) => "Tap the screen to switch it on",
         (PanelPower::Off, false) => "On until HDMI shows a picture",
@@ -497,7 +522,7 @@ impl App {
     pub(super) fn sync_appearance(&self, cx: &mut Cx) {
         let s = inst(cx);
         let mut a = s.appearance;
-        let (show_fps, display, numbers, theme, sync) = (s.show_fps, s.display_state, s.overlays_visible, s.theme, s.screen_sync_enabled);
+        let (ui_mode, show_fps, display, numbers, theme, sync) = (s.ui_mode, s.show_fps, s.display_state, s.overlays_visible, s.theme, s.screen_sync_enabled);
         let (link, running) = (s.network.link_active(), s.trigger().map(|t| t.status != TriggerStatus::Stopped));
         let generating = s.snapshot.as_ref().and_then(|v| v.setup.generator).map(|g| g.on);
         match self.appearance_page {
@@ -512,6 +537,7 @@ impl App {
             Page::System => {
                 ui.show(id!(theme_controls), true)
                     .choose(&GRIDS, Some(a.grid))
+                    .choose(&UI_MODE_BUTTONS, Some(ui_mode))
                     .choose(&FPS_BUTTONS, Some(show_fps))
                     .choose(&NUMBER_BUTTONS, Some(numbers))
                     .choose(&SYNC_BUTTONS, Some(sync))
@@ -610,6 +636,8 @@ impl App {
                     s.set_theme(theme).map_err(|err| format!("Saving theme: {err}"))
                 } else if let Some(on) = choice_of(&NUMBER_BUTTONS, id) {
                     s.set_overlays_visible(on).map_err(|err| format!("Saving numbers setting: {err}"))
+                } else if let Some(mode) = choice_of(&UI_MODE_BUTTONS, id) {
+                    s.set_ui_mode(mode).map_err(|err| format!("Saving UI mode: {err}"))
                 } else if let Some(on) = choice_of(&FPS_BUTTONS, id) {
                     s.set_show_fps(on).map_err(|err| format!("Saving frame rate setting: {err}"))
                 } else if let Some(on) = choice_of(&SYNC_BUTTONS, id) {
@@ -661,6 +689,27 @@ mod theme_tests {
             let levels = theme.spectrum_ramp().map(luminance);
             assert!(levels.windows(2).all(|w| if theme == Theme::Paper { w[0] > w[1] } else { w[0] < w[1] }), "{theme:?}");
         }
+    }
+
+    #[test]
+    fn the_chosen_layout_is_kept_beside_the_theme_in_a_test_home_too() {
+        let home = std::env::temp_dir().join(format!("dso-ui-mode-test-{}", std::process::id()));
+        let theme = Theme::file_in(|name| match name {
+            "MAKEPAD_TEST_HOME" => Some(home.clone().into()),
+            "HOME" | "XDG_CONFIG_HOME" => Some("/nowhere".into()),
+            _ => None,
+        }).unwrap();
+        assert!(theme.starts_with(&home));
+        assert_eq!(read_ui_mode(&theme), UiMode::Auto, "nothing chosen yet");
+        for mode in UiMode::ALL {
+            write_ui_mode(&theme, mode).unwrap();
+            assert_eq!(read_ui_mode(&theme), mode);
+        }
+        std::fs::write(theme.with_file_name(UI_MODE_FILE), "tablet").unwrap();
+        assert_eq!(read_ui_mode(&theme), UiMode::Auto);
+        let named = Theme::file_in(|name| (name == "MAKEPAD_DSO_THEME_FILE").then(|| home.join("elsewhere/theme").into())).unwrap();
+        assert_eq!(named, home.join("elsewhere/theme"));
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

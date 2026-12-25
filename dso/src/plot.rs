@@ -26,7 +26,7 @@ mod math_plot;
 #[path = "overlay_plot.rs"]
 mod overlay_plot;
 use overlay_plot::{Entry, LogicLanes, SharedLogic};
-pub(crate) use math_plot::{MathViews, MATH_OPS};
+pub(crate) use math_plot::{math_text, MathViews, MATH_OPS};
 #[path = "meter_plot.rs"]
 mod meter_plot;
 use meter_plot::MeterTrend;
@@ -43,6 +43,9 @@ use surface_plot::PanelSurface;
 mod cursor_plot;
 pub(crate) use cursor_plot::Cursors;
 use cursor_plot::{CursorDrag, CursorOverlay};
+#[path = "desktop_plot.rs"]
+mod desktop_plot;
+use desktop_plot::{BenchDrag, BenchView};
 
 script_mod! {
     use mod.prelude.widgets_internal.*
@@ -783,6 +786,9 @@ pub struct DsoPlot {
     #[rust] swipe: Option<PaneSwipe>,
     #[rust] peer_swipe: Option<crate::screen_sync::Slide>,
     #[rust] cursor_drag: Option<CursorDrag>,
+    /// The parts that only the desktop bench shows; none in the touch layout.
+    #[rust] bench: Option<BenchView>,
+    #[rust] bench_drag: Option<BenchDrag>,
     #[rust] navigation: axis_navigation::Navigation,
     #[rust] wave_zoom: bool,
     #[rust] history_record: Option<u64>,
@@ -1201,7 +1207,7 @@ fn plot_status_for_frames(frames: &[Option<Arc<Frame>>; 4], history_record: Opti
 }
 
 impl DsoPlot {
-    fn text_width(draw: &DrawText, cx: &mut Cx2d, text: &str) -> f64 {
+    pub(crate) fn text_width(draw: &DrawText, cx: &mut Cx2d, text: &str) -> f64 {
         // Sizing uses the same shaped advance as draw_abs. Preparing an atlas
         // glyph and a new vector for every character only to read this width
         // would duplicate part of the draw for every numeric and key label.
@@ -1721,11 +1727,13 @@ impl DsoPlot {
 
     fn cancel_plot_gesture(&mut self, cx: &mut Cx) {
         self.cursor_drag = None;
+        self.bench_drag = None;
         if self.swipe.take().is_some() | self.peer_swipe.take().is_some() { self.area.redraw(cx); }
     }
 
     pub fn tick_swipe(&mut self, cx: &mut Cx) -> bool {
         self.flush_navigation(cx);
+        self.flush_bench_drag(cx, false);
         let Some(s) = self.swipe.as_mut() else { return self.peer_swipe.is_some_and(|p| p.position != 0); };
         let viewport = self.area.rect(cx);
         let instrument = cx.get_global::<Instrument>();
@@ -1935,6 +1943,10 @@ impl Widget for DsoPlot {
         self.trace_weight = state.trace_weight;
         self.wave_zoom = state.wave_zoom;
         self.history_record = state.history_record();
+        self.bench = BenchView::read(state);
+        let bench = self.bench;
+        // The panes below the signals have the whole width, so every time axis is the same.
+        let (rect, [math_pane, spectrum_pane]) = bench.map_or((rect, [None; 2]), |b| b.split(rect, pixel));
         let context = SwipeContext::new(state);
         let enabled = context.enabled;
         let layout = context.layout;
@@ -1959,7 +1971,7 @@ impl Widget for DsoPlot {
             let current = context.presets[moving.map_or(primary, |s| s.index)];
             let preview = moving.map_or(current, |s| s.neighbor());
             for i in 0..4 {
-                if group & (1 << i) != 0 { visible[i] = (current, preview); }
+                if group & (1 << i) != 0 { visible[i] = (current, if spectrum_pane.is_some() { Preset::Wave(RenderMode::Spectrum) } else { preview }); }
             }
         }
         let frames = if self.history_record.is_some() { state.display_frames() } else { state.plot_frames() };
@@ -1997,7 +2009,7 @@ impl Widget for DsoPlot {
         });
         let overlays = CHANNELS.map(|ch| PaneOverlay::ALL.map(|kind| state.overlay_carrier(ch, kind)));
         let logic = CHANNELS.iter().any(|&ch| state.shown_overlay(ch, PaneOverlay::Logic)).then(|| state.capture.as_ref().map(|c| c.logic())).flatten();
-        let data = PlotReadings { presets: context.presets, overlays, logic, horizontal: state.snapshot.as_ref().and_then(|s| s.setup.horizontal), meters, meter_driver: state.driving_meter_pane(), meter_functions: state.meter_functions, phase_inputs: state.phase_inputs, math: CHANNELS.map(|ch| state.math(ch)), filters: CHANNELS.map(|ch| state.prefilter_badge(ch)), frames, spectra, trends, active, multiple: enabled.iter().filter(|v| **v).count() > 1, status,
+        let data = PlotReadings { presets: context.presets, overlays, logic, horizontal: state.snapshot.as_ref().and_then(|s| s.setup.horizontal), meters, meter_driver: state.driving_meter_pane(), meter_functions: state.meter_functions, phase_inputs: state.phase_inputs, math: CHANNELS.map(|ch| { let math = state.math(ch); crate::math_channel::MathConfig { enabled: math.enabled && bench.is_none(), ..math } }), filters: CHANNELS.map(|ch| state.prefilter_badge(ch)), frames, spectra, trends, active, multiple: enabled.iter().filter(|v| **v).count() > 1, status,
             overlays_visible: state.overlays_visible, cursor: state.active_cursor(),
             depth: state.waterfall_depth, trigger: state.trigger_menu.then(|| state.trigger()).flatten() };
         for i in 0..4 {
@@ -2016,14 +2028,14 @@ impl Widget for DsoPlot {
             cx.get_global::<Instrument>().graded_acquisitions = [0; 4];
             self.grid(cx, rect, pixel);
             self.draw_rect.end_many_instances(cx);
-            if data.overlays_visible { self.annotations(cx, rect, modes[active], None, &data.status, "", true, f64::INFINITY); }
-            else { self.empty_notice(cx, rect, true, if data.status.is_empty() { "Waiting for waveform" } else { &data.status }); }
+            if data.overlays_visible { self.annotations(cx, rect, modes[active], None, &data.status, "", bench.is_none(), f64::INFINITY); }
+            else { self.empty_notice(cx, rect, bench.is_none(), if data.status.is_empty() { "Waiting for waveform" } else { &data.status }); }
             return DrawStep::done();
         }
         if count > 1 { self.paint_surface(cx, rect); }
         for (plot, group, primary) in panes.into_iter().flatten() {
             if count > 1 { cx.begin_turtle(Walk::abs_rect(plot), Layout { clip_x: true, clip_y: true, ..Layout::default() }); }
-            let at_origin = plot.pos == rect.pos;
+            let at_origin = plot.pos == rect.pos && bench.is_none();
             if let Some(swipe) = slide.filter(|s| s.pane == plot) {
                 // Slide the two live renderers within this pane. Keep their full
                 // dimensions so projection and acquisition histories stay stable.
@@ -2041,7 +2053,14 @@ impl Widget for DsoPlot {
                 self.annotation(cx, plot.pos + dvec2((plot.size.x - width) * 0.5, plot.size.y - 30.0), &caption, width, true);
                 self.draw_readout.color = ink;
             } else {
-                self.picture(cx, plot, pixel, group, primary, context.presets[primary], at_origin, &data);
+                let preset = context.presets[primary];
+                // The bench's X–Y picture is the selected channel's; its math trace has a pane.
+                let group = if bench.is_some() && preset == Preset::Wave(RenderMode::Phase) { 1 << primary } else { group };
+                self.picture(cx, plot, pixel, group, primary, preset, at_origin, &data);
+                if let Some(bench) = bench.filter(|_| preset.is_wave()) {
+                    self.draw_references(cx, plot, pixel, group, primary, &data.frames);
+                    self.draw_trigger_tag(cx, bench, plot, pixel, group, &data.frames);
+                }
             }
             if count > 1 {
                 self.draw_rect.color = self.axis_color;
@@ -2049,7 +2068,8 @@ impl Widget for DsoPlot {
                 if plot.pos.y > rect.pos.y { self.draw_rect.draw_abs(cx, rectangle(plot.pos.x, plot.pos.y, plot.size.x, pixel)); }
                 cx.end_turtle();
             }
-            if group & (1 << active) != 0 {
+            // One pane that has the whole canvas needs no outline.
+            if group & (1 << active) != 0 && (bench.is_none() || count > 1) {
                 // An overlay shares its waveform or spectrum area. Other groups have
                 // one band per channel. The outline stays stationary during swipes.
                 let bounds = if context.presets[primary].is_wave() || context.presets[primary].shares_spectra() {
@@ -2060,6 +2080,16 @@ impl Widget for DsoPlot {
                 };
                 self.draw_channel_focus(cx, bounds, CHANNELS[active], pixel);
             }
+        }
+        if let (Some(pane), Some(config)) = (math_pane, bench.and_then(|b| b.math)) {
+            self.math_plot(cx, pane, pixel, crate::desktop_actions::MATH_VIEW.index(), config, &data.frames, data.overlays_visible, false, false);
+        }
+        if let Some(pane) = spectrum_pane {
+            self.picture(cx, pane, pixel, 1 << active, active, Preset::Wave(RenderMode::Spectrum), false, &data);
+        }
+        for pane in [math_pane, spectrum_pane].into_iter().flatten() {
+            self.draw_rect.color = self.axis_color;
+            self.draw_rect.draw_abs(cx, rectangle(pane.pos.x, pane.pos.y, pane.size.x, pixel));
         }
         let state = cx.get_global::<Instrument>();
         state.graded_epoch = self.appearance.phosphor_epoch;

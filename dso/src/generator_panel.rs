@@ -5,7 +5,7 @@ use crate::{
 use makepad_widgets::makepad_script::*;
 
 // The addresses follow the instrument's canonical waveform order.
-const WAVE_BUTTONS: [(LiveId, usize); WAVES.len()] = [
+pub(super) const WAVE_BUTTONS: [(LiveId, usize); WAVES.len()] = [
     (id!(gen_wave_sine), 0), (id!(gen_wave_square), 1), (id!(gen_wave_ramp), 2), (id!(gen_wave_pulse), 3),
     (id!(gen_wave_noise), 4), (id!(gen_wave_dc), 5), (id!(gen_wave_arbitrary), 6),
 ];
@@ -98,7 +98,12 @@ impl App {
 }
 /// The change this button asks for.
 fn generator_change(state: &Instrument, id: LiveId) -> Option<Control> {
-    let s = state.snapshot.as_ref().filter(|_| state.generator_open)?.setup.generator?;
+    if !state.generator_open { return None; }
+    generator_step(state, id)
+}
+
+pub(super) fn generator_step(state: &Instrument, id: LiveId) -> Option<Control> {
+    let s = state.snapshot.as_ref()?.setup.generator?;
     let change = match id {
         id!(generator_output) => Change::Output(!s.on),
         id!(gen_f_less) => Change::Hz(step_125(s.hz, false)),

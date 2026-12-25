@@ -53,8 +53,12 @@ mod.dso.panels.system_panel = ScrollYView{visible: false width: Fill height: Fil
             StatName{width: Fit text: "Display FPS"} fps_switch := InputSwitch{height: 44 text: "Show display frame rate" state: CheckState.Off}}
         cursor_brightness := PlotPercent{text: "Cursor brightness" min: 0. default: 80.}
         window_transparency := PlotPercent{text: "Window transparency" min: 0.}
-        Row{height: 23 StatName{text: "HDMI output"} Caption{text: "Applies at the next start"}}
-        Choices{hdmi_off := Choice{text: "Off"} hdmi_scope := Choice{text: "Scope 1080p"} hdmi_desktop := Choice{text: "MakepadOS Desktop"}}
+        display_outputs := Section{visible: false spacing: 6
+            Row{height: 23 StatName{text: "HDMI output"}}
+            Choices{hdmi_off := Choice{text: "Off"} hdmi_scope := Choice{text: "Scope 1080p"} hdmi_desktop := Choice{text: "MakepadOS Desktop"}}
+            ControlGroup{StatName{text: "Built-in screen"} panel_on := Choice{text: "On"} panel_off := Choice{text: "Off"}}
+            panel_note := Caption{text: ""}
+        }
         desktop_navigation_hint := Section{visible: false spacing: 3
             Caption{text: "Drag sideways to switch views."}
             Caption{text: "Wheel zooms time. Shift-wheel zooms volts."}

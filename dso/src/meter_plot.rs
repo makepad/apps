@@ -253,8 +253,7 @@ impl DsoPlot {
         let label_color = self.draw_text.color;
         let label_size = self.draw_text.text_style.font_size;
         cx.push_clip_rect(pane);
-        self.draw_rect.color = self.surface_color;
-        self.draw_rect.draw_abs(cx, pane);
+        self.paint_surface(cx, pane);
 
         if body.size.x > 1.0 && body.size.y > 1.0 {
             if header_h > 0.0 {
@@ -344,8 +343,7 @@ impl DsoPlot {
 impl DsoPlot {
     pub(super) fn meter_pane(&mut self, cx: &mut Cx2d, pane: Rect, pixel: f64, frame: Option<&Frame>,
         trend: Option<&MeterTrend>, label: &str, color: Vec4f, fullscreen: bool, at_origin: bool, overlays_visible: bool) {
-        self.draw_rect.color = self.surface_color;
-        self.draw_rect.draw_abs(cx, pane);
+        self.paint_surface(cx, pane);
         let (reading, chart) = meter_regions(pane, fullscreen, overlays_visible);
         let Some(reading) = reading else {
             self.meter_grid(cx, chart, pixel, trend, color);

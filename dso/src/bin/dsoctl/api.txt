@@ -390,7 +390,10 @@ shows a 6-digit code and waits. Compare it with the code on the instrument and
 tap Allow there. Each computer gets its own token, which System → Remote
 can revoke. Show QR Code on that page offers a one-time link for
 dso-ai.py pair --qr LINK. Manual key shows a shared pin and access key for
-dso-ai.py pair --manual SCOPE_IP. The on-instrument admin commands dso-boot eval
+dso-ai.py pair --manual SCOPE_IP. The scope's own six-word security phrase, which
+also signs its updates, works without a tap: dso-ai.py pair --phrase. Phrase on
+the same page shows it, and Rotate replaces it, which ends the access it gave.
+HTTPS requests may also send the phrase itself as the bearer. The on-instrument admin commands dso-boot eval
 --ai-pair prints that manual key and --ai-revoke removes every credential. Store
 the pairing record privately.
 

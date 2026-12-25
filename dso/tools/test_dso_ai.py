@@ -20,6 +20,10 @@ OTHER = "0" * 64
 COMMITMENT = "bf0b083cd60281ef42f5234ff66599ae4ffb03057014fb0f8ea2f7175d7decf4"
 CODE = "340170"
 PROOF = "ea24f63beabda66115dc0fadc296eef2a37a34cc2e740e226272fe9c5706fdd7"
+# The Rust tests of the scope's device_key assert these.
+PHRASE = "abacus-ability-above-absorb-zoology-zucchini"
+PHRASE_TOKEN = "b648472e3e865002076b1947506cb4fd05efcf1130f9561b1703c4548b97f7d4"
+PHRASE_PROOF = "fc553cf982a8c7bf27dfdeac4c95ca8318b807ed98a840ba81f692ba8105f245"
 URI = "makepad-scope://pair?h=192.0.2.7&p=5560&c=482917&fp=a1b2c3d4e5f60718"
 
 
@@ -92,6 +96,30 @@ class Pairing(unittest.TestCase):
             host, port, seen, token = dso.pair_by_qr(URI.replace("a1b2c3d4e5f60718", cert[:32]))
         self.assertEqual((host, port, seen, token), ("192.0.2.7", 5560, cert, "ab" * 32))
         self.assertEqual(scope.sent, ["/v1/pair/qr"])
+
+    def test_phrase_vectors_and_spellings(self):
+        key = dso.phrase_key(PHRASE)
+        self.assertEqual(key, dso.phrase_key("  Abacus ability_ABOVE - absorb  zoology zucchini\n"))
+        self.assertEqual((dso.phrase_token(key), dso.phrase_proof(key, CLIENT, CERT)), (PHRASE_TOKEN, PHRASE_PROOF))
+        self.assertEqual(dso.phrase_key("AB" * 32), b"\xab" * 32)
+        for bad in ("", "abacus ability above absorb zoology", "ab" * 31, PHRASE + "-zone", "1 2 3 4 5 6"):
+            with self.assertRaises(ValueError, msg=bad):
+                dso.phrase_key(bad)
+
+    def test_phrase_pairing_trusts_only_a_scope_that_proves_it(self):
+        der, cert = certificate("scope")
+        good = dso.phrase_proof(dso.phrase_key(PHRASE), CLIENT, cert)
+        relayed = dso.phrase_proof(dso.phrase_key(PHRASE), CLIENT, OTHER)
+        for proof in (good, relayed, None):
+            scope = Scope([der], [(200, dso.json.dumps({"proof": proof}).encode())])
+            with mock.patch.object(dso.http.client, "HTTPSConnection", scope), \
+                    mock.patch.object(dso.secrets, "token_hex", return_value=CLIENT):
+                if proof == good:
+                    self.assertEqual(dso.pair_by_phrase("192.0.2.7", PHRASE), (cert, PHRASE_TOKEN))
+                else:
+                    with self.assertRaisesRegex(ValueError, "not this scope's phrase"):
+                        dso.pair_by_phrase("192.0.2.7", PHRASE)
+            self.assertEqual(scope.sent, ["/v1/pair/phrase"])
 
     def test_poll_refuses_a_changed_certificate_before_revealing(self):
         der, _ = certificate("scope")

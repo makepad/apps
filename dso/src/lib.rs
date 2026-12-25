@@ -42,6 +42,8 @@ use ai_service::InstrumentAi;
 #[cfg(not(target_arch = "wasm32"))]
 mod api_pair;
 #[cfg(not(target_arch = "wasm32"))]
+mod device_key;
+#[cfg(not(target_arch = "wasm32"))]
 mod lan_api;
 mod display_lease;
 mod meter_history;

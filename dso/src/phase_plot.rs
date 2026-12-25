@@ -184,16 +184,16 @@ impl DsoPlot {
         }
         if preview || !overlays { return; }
         let label = format!("Stereo X–Y   {x_label}  {}/div   {y_label}  {}/div",
-            volts(x.frame.volts_per_div, 2), volts(y.frame.volts_per_div, 2));
+            amount(x.frame.volts_per_div, 2, x.frame.unit), amount(y.frame.volts_per_div, 2, y.frame.unit));
         self.draw_text.draw_abs(cx, plot.pos + dvec2(inset, 7.), &label);
         if plot.size.y < 125. || plot.size.x < 205. { return; }
         for div in [-3, 0, 3] {
-            let text = volts(f64::from(div) * x.frame.volts_per_div - x.frame.offset_volts, 3);
+            let text = amount(f64::from(div) * x.frame.volts_per_div - x.frame.offset_volts, 3, x.frame.unit);
             let px = plot.pos.x + (0.5 + f64::from(div) / 10.) * plot.size.x;
             self.draw_text.draw_abs(cx, dvec2(px + 3., plot.pos.y + plot.size.y - 17.), &text);
         }
         for div in [-2, 0, 2] {
-            let text = volts(f64::from(div) * y.frame.volts_per_div - y.frame.offset_volts, 3);
+            let text = amount(f64::from(div) * y.frame.volts_per_div - y.frame.offset_volts, 3, y.frame.unit);
             let py = plot.pos.y + (0.5 - f64::from(div) / 8.) * plot.size.y;
             self.draw_text.draw_abs(cx, dvec2(plot.pos.x + 5., py - 14.), &text);
         }

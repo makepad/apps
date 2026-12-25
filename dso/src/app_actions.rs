@@ -151,6 +151,7 @@ impl App {
     }
 
     fn settings_click(&mut self, cx: &mut Cx, id: LiveId, ch: Channel) {
+        if self.signal_click(cx, id, ch) { return; }
         let s = inst(cx);
         let command = match id {
             id!(system_tab) => {
@@ -188,8 +189,7 @@ impl App {
             id!(trig_force) => Control::ForceTrigger,
             id!(acq_run) | id!(quick_run) => Control::Running(true),
             id!(acq_stop) | id!(quick_stop) => Control::Running(false),
-            _ => if let Some(ratio) = choice_of(&PROBE_KEYS, id) { Control::ProbeRatio(ch, ratio) }
-                else if let Some(band) = choice_of(&BANDWIDTH_KEYS, id) { Control::Bandwidth(ch, band) }
+            _ => if let Some(band) = choice_of(&BANDWIDTH_KEYS, id) { Control::Bandwidth(ch, band) }
                 else if let Some(coupling) = choice_of(&COUPLING_KEYS, id) { Control::ChannelCoupling(ch, coupling) }
                 else if let Some(command) = choice_of(&TRIGGER_CHOICES, id) { command }
                 else if let Some(i) = CHANNEL_KEYS.iter().position(|(_, select)| *select == id) { Control::SelectChannel(CHANNELS[i]) }

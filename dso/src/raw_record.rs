@@ -128,7 +128,7 @@ impl Inspector {
 impl Instrument {
     pub(crate) fn inspect_raw(&mut self, ch: Channel) {
         self.peer_raw = None;
-        let frames = self.display_frames();
+        let frames = self.acquired_record();
         self.raw.freeze(ch, frames[ch.index()].as_deref(),self.capture.as_ref().and_then(crate::capture::Capture::session_started));
         self.set_focus(true);
         self.dirty = true;

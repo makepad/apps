@@ -87,7 +87,9 @@ impl DsoPlot {
             let frames = state.channel_frames();
             self.trace_overrides = state.trace_colors;
             self.trace_weight = state.trace_weight;
-            self.phase_plot(cx, rect, pixel, i, axes, &frames, false, true, false);
+            let math = state.math(channel);
+            if math.enabled { self.math_plot(cx, rect, pixel, i, math, &frames, false, true, false); }
+            else { self.phase_plot(cx, rect, pixel, i, axes, &frames, false, true, false); }
             return;
         }
         let depth = state.waterfall_depth;

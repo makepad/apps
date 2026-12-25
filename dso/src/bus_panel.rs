@@ -260,7 +260,7 @@ fn event_text(table: &Record, e: &bus_decode::Event) -> String {
 pub fn measure_levels(cx: &mut Cx) -> Result<(), String> {
     let pool = cx.task_pool();
     let s = inst(cx);
-    let frames = s.channel_frames();
+    let frames = s.acquired_frames();
     s.dirty = true;
     s.bus.measure_levels(&pool, frames)
 }
@@ -269,7 +269,7 @@ pub fn capture(cx: &mut Cx) -> Result<(), String> {
     let pool = cx.task_pool();
     let s = inst(cx);
     let c = s.bus.config;
-    let frames = s.channel_frames();
+    let frames = s.acquired_frames();
     let logic = s.capture.as_ref().ok_or("Acquisition unavailable")?.logic();
     s.bus.start(&pool, "Decoding captured samples…", move || {
         Record::capture(c, frames, logic).map(Completed::Decoded)

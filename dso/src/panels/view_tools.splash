@@ -4,15 +4,21 @@ use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
 let Source = Line{height: 52}
+let FilterRow = Row{height: 50 spacing: 6}
 
 mod.dso.panels.view_tools = Cards{visible: false
-    Card{
+    Card{width: Fill{weight: 150}
         CardTitle{tools_view := SectionTitle{width: Fill text: "Trace"}}
         channel_trace_width := TraceWidth{}
-        phase_source_controls := Section{visible: false spacing: 8
-            Source{LineName{text: "X input"} phase_x1 := Opt{text: "CH1"} phase_x2 := Opt{text: "CH2"} phase_x3 := Opt{text: "CH3"} phase_x4 := Opt{text: "CH4"}}
-            Source{LineName{text: "Y input"} phase_y1 := Opt{text: "CH1"} phase_y2 := Opt{text: "CH2"} phase_y3 := Opt{text: "CH3"} phase_y4 := Opt{text: "CH4"}}
-        }
+        phase_show_row := Line{visible: false LineName{text: "Show"} xy_show := Opt{text: "X–Y"} math_show := Opt{text: "Math trace"}}
+        phase_x_row := Line{visible: false phase_x_name := LineName{text: "X input"} phase_x1 := Opt{text: "CH1"} phase_x2 := Opt{text: "CH2"} phase_x3 := Opt{text: "CH3"} phase_x4 := Opt{text: "CH4"}}
+        phase_y_row := Line{visible: false phase_y_name := LineName{text: "Y input"} phase_y1 := Opt{text: "CH1"} phase_y2 := Opt{text: "CH2"} phase_y3 := Opt{text: "CH3"} phase_y4 := Opt{text: "CH4"}}
+        math_op_row := Line{visible: false math_sub := Opt{text: "A − B"} math_add := Opt{text: "A + B"} math_mul := Opt{text: "A × B"} math_div := Opt{text: "A / B"}}
+        math_more_row := Line{visible: false math_absdiff := Opt{text: "|A − B|"} math_derivative := Opt{text: "dA/dt"} math_integral := Opt{text: "∫A dt"}}
+        math_delay_row := Line{visible: false math_delay := Ink{width: Fill padding: 0 text: "B delay"}
+            math_delay_step := Key{width: 92 height: Fill padding: 0 text: "Step" a11y_name: "Delay step"}
+            math_delay_zero := Key{width: 54 height: Fill padding: 0 text: "Zero" a11y_name: "Zero B delay"}
+            math_delay_less := Step{width: 48 text: "−" a11y_name: "Less B delay"} math_delay_more := Step{width: 48 text: "+" a11y_name: "More B delay"}}
         fft_marker_controls := Section{visible: false spacing: 8
             Source{fft_compare_mode := Opt{text: "FFT trace   Live"} fft_compare_clear := Opt{width: 100 text: "Clear"}}
             Source{fft_marker_toggle := Opt{text: "Peak markers   Off"}}
@@ -22,7 +28,21 @@ mod.dso.panels.view_tools = Cards{visible: false
         fixture_meter_open := SettingsLink{visible: false text: "Meter workspace"}
         tools_none := Note{visible: false width: Fill text: "This view has no settings of its own."}
     }
-    Card{
+    // The key rows have a fixed height: the numbers of a filter appear under them.
+    Card{spacing: 7
+        CardTitle{prefilter_title := SectionTitle{width: Fill text: "Prefilter"}}
+        FilterRow{filter_off := Choice{text: "Off"} filter_notch50 := Choice{text: "50 Hz notch"}}
+        FilterRow{filter_notch60 := Choice{text: "60 Hz notch"} filter_lowpass := Choice{text: "Low-pass"}}
+        FilterRow{filter_highpass := Choice{text: "High-pass"} filter_bandpass := Choice{text: "Band-pass"}}
+        FilterRow{filter_boxcar := Choice{text: "Boxcar"} filter_median := Choice{text: "Median"}}
+        filter_row_1 := FilterRow{visible: false filter_name_1 := LineName{width: 50 text: "Cutoff"} filter_value_1 := Value{width: Fill padding: 0 draw_text.text_style.font_size: 12 text: "—"}
+            filter_less_1 := StepKey{text: "−" a11y_name: "Lower filter value"} filter_more_1 := StepKey{text: "+" a11y_name: "Raise filter value"}}
+        filter_row_2 := FilterRow{visible: false filter_name_2 := LineName{width: 50 text: "To"} filter_value_2 := Value{width: Fill padding: 0 draw_text.text_style.font_size: 12 text: "—"}
+            filter_less_2 := StepKey{text: "−" a11y_name: "Lower upper corner"} filter_more_2 := StepKey{text: "+" a11y_name: "Raise upper corner"}}
+        filter_harmonics := Choice{visible: false text: "2nd and 3rd harmonic"}
+        filter_note := Note{visible: false width: Fill draw_text.wrap: Words text: ""}
+    }
+    Card{width: Fill{weight: 85}
         CardTitle{SectionTitle{width: Fill text: "Shared pane"}}
         pane_members := Ink{width: Fill padding: 0 text: ""}
         pane_note := Note{width: Fill draw_text.wrap: Words text: ""}

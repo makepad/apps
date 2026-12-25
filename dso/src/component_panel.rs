@@ -931,7 +931,7 @@ impl Instrument {
             self.meter_functions[ch.index()] != Some(self.fixture.mode) {
             return Err("The owning live multimeter pane must be visible".into());
         }
-        eligible(&self.channel_frames(), false)?;
+        eligible(&self.acquired_frames(), false)?;
         // Every ordinary close still calls stop. Only this explicit handoff carries
         // the same client (and thus the original authority token) through set_focus.
         let client = self.fixture.client.take();
@@ -1038,7 +1038,7 @@ impl Instrument {
         let route = capture
             .fixture_route()
             .ok_or("Passive viewer · Arm on the scope or connect an SSH control socket")?;
-        eligible(&self.channel_frames(), true)?;
+        eligible(&self.acquired_frames(), true)?;
         self.fixture.reset();
         self.fixture.drive_status = "Requesting fixture".into();
         self.fixture.client = Some(start_client(
@@ -1065,9 +1065,9 @@ impl Instrument {
             return Err("Connected scope serial changed".into());
         }
         if op == "arm" {
-            eligible(&self.channel_frames(), true)?;
+            eligible(&self.acquired_frames(), true)?;
         }
-        if op == "hold" && eligible(&self.channel_frames(), false).is_err() {
+        if op == "hold" && eligible(&self.acquired_frames(), false).is_err() {
             capture
                 .fixture_authority
                 .request(addr, &serial, token, "stop", drive)?;
@@ -1087,7 +1087,7 @@ impl App {
         if requested == 0 && state.fixture.grid.task.is_none() && state.fixture.grid.last.is_none() { return; }
         let pool = cx.task_pool();
         let state = inst(cx);
-        let frames = state.display_frames();
+        let frames = state.acquired_record();
         let session = state.capture.as_ref().and_then(Capture::session_started);
         let record = grid_record(&frames, session, state.fixture.reference_ohms, state.history_record().is_some()).ok();
         state.dirty |= state.fixture.grid.tick(requested, record, &frames, &pool);
@@ -1105,7 +1105,7 @@ impl App {
             let connected = state.capture.as_ref().and_then(Capture::fixture_route).is_some();
             state.check_grid_drive(connected);
         }
-        let frames = state.channel_frames();
+        let frames = state.acquired_frames();
         let session = state.capture.as_ref().and_then(Capture::session_started);
         let local_live = (state.fixture.open || (state.driving_meter_pane().is_some() && state.fixture.confirmed_active()))
             && state.fixture.mode == Mode::Continuity

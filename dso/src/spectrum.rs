@@ -4,6 +4,7 @@
 //! FFTs lets the display catch up while preserving each sweep and its receipt time.
 use crate::capture::{Channel, Coupling, Frame};
 use crate::host::Instant;
+use crate::prefilter::{PrefilterConfig, PrefilterKind, PrefilterScratch};
 use makepad_widgets::{log, Cx, CxThreadPriority};
 use std::{
     collections::VecDeque,
@@ -159,6 +160,8 @@ struct Mailbox {
     /// Sweeps to analyze, oldest first.
     pending: VecDeque<Pending>,
     completed: VecDeque<Arc<Spectrum>>,
+    /// Runs over each sweep before its transform.
+    prefilter: PrefilterConfig,
     compare_mode: CompareMode,
     compare_epoch: u64,
     compare_cleared: Option<(u64,u64)>,
@@ -221,7 +224,8 @@ impl Analysis {
                 self.analyzer.bins_dbv = std::mem::take(&mut old.bins_dbv);
                 self.analyzer.peaks = std::mem::take(&mut old.peaks);
             }
-            let result = self.analyzer.analyze_from(&frame, raw);
+            let prefilter = mail.lock().unwrap().prefilter;
+            let result = self.analyzer.analyze_from(&frame, raw, prefilter);
             let mut m = mail.lock().unwrap();
             if m.generation != generation || m.stopping { return; }
             if let Some(mut result) = result {
@@ -318,6 +322,15 @@ impl SpectrumWorker {
                 m.compare_refresh = true;
                 ready.notify_one();
             }
+        }
+    }
+
+    /// Another filter starts another history.
+    pub fn set_prefilter(&self, config: PrefilterConfig) {
+        let mut m = self.shared.0.lock().unwrap();
+        if m.prefilter != config {
+            m.prefilter = config;
+            m.reset();
         }
     }
 
@@ -423,6 +436,8 @@ struct Analyzer {
     window: Vec<f64>,
     coherent_sum: f64,
     data: Vec<f32>,
+    filtered: Vec<f32>,
+    filter_scratch: PrefilterScratch,
     fft: spectrum_fft::RealFft,
     /// Storage for the next result.
     bins_dbv: Vec<f32>,
@@ -444,11 +459,17 @@ impl Analyzer {
 
     #[cfg(test)]
     fn analyze(&mut self, frame: &Frame) -> Option<Spectrum> {
-        self.analyze_from(frame, true)
+        self.analyze_from(frame, true, Default::default())
     }
 
-    fn analyze_from(&mut self, frame: &Frame, raw: bool) -> Option<Spectrum> {
-        let (source, all, dt, origin) = source_for(frame, raw);
+    fn analyze_from(&mut self, frame: &Frame, raw: bool, prefilter: PrefilterConfig) -> Option<Spectrum> {
+        let (source, mut all, dt, origin) = source_for(frame, raw);
+        let mut filtered = std::mem::take(&mut self.filtered);
+        // Minima and maxima are no signal a filter could run over.
+        if prefilter.kind != PrefilterKind::Off && source != SampleSource::Envelope {
+            prefilter.apply(all, 1.0 / dt, &mut filtered, &mut self.filter_scratch);
+            all = &filtered;
+        }
         let start = all.len().saturating_sub(MAX_POINTS);
         let samples = &all[start..];
         let n = samples.len();
@@ -505,6 +526,7 @@ impl Analyzer {
         let mut peaks = std::mem::take(&mut self.peaks);
         peaks.clear();
         if source.timed() { spectrum_peaks::strongest(&bins_dbv, bin_hz, resolution, &mut peaks); }
+        self.filtered = filtered;
         Some(Spectrum {
             source, peaks, generation: 0, result_id: 0, received_at: frame.received_at, sequence: frame.sequence,
             hardware_frames: frame.hardware_frames, channel: frame.channel, x_origin,
@@ -525,7 +547,7 @@ mod tests {
 
     fn frame(samples: Vec<f32>, hardware_frames: u64) -> Frame {
         Frame {
-            timing_cache: Default::default(), synthetic_warmup: false, phase_raw: None, timed_samples: None,
+            timing_cache: Default::default(), unit: Default::default(), synthetic_warmup: false, phase_raw: None, timed_samples: None,
             sequence: hardware_frames, channel: Channel::Ch1, channel_enabled: [true, false, false, false],
             samples, dc_volts: 0.0, mean_volts: 0.0, rms_volts: 0.0, min_volts: 0.0, max_volts: 0.0,
             clipped: false, x_increment: 1.0 / 4096.0, adc_sample_rate_hz: 1e9, x_origin: -0.125,

@@ -114,7 +114,7 @@ impl App {
             c.watch_logic(state.bus_log_watch || stream::logic_requested());
             state.accept_snapshot(c.latest());
         }
-        let frames = state.channel_frames();
+        let frames = state.acquired_frames();
         let pool = cx.task_pool();
         let state = inst(cx);
         let a = &mut state.audio;

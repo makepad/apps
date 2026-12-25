@@ -1,5 +1,6 @@
 //! Local measurements over a contiguous calibrated aperture. One observation per
 //! hardware acquisition, even if a stopped scope transfers it many times.
+use crate::math_channel::MathUnit;
 use crate::capture::{Coupling, Frame};
 use crate::input_options::InputOptions;
 use crate::host::Instant;
@@ -64,12 +65,12 @@ impl Metric {
             Self::Duty => "Positive duty",
         }
     }
-    pub fn unit(self) -> &'static str {
+    pub fn unit(self, input: MathUnit) -> &'static str {
         match self {
             Self::Frequency => "Hz",
             Self::Period => "s",
             Self::Duty => "%",
-            _ => "V",
+            _ => input.symbol(),
         }
     }
 }
@@ -149,6 +150,8 @@ impl Default for Row {
 }
 pub struct Statistics {
     pub watching: bool,
+    /// What the input's samples count.
+    pub unit: MathUnit,
     pub gate: [u8; 2],
     pub window: usize,
     pub metric: Metric,
@@ -166,6 +169,7 @@ impl Default for Statistics {
     fn default() -> Self {
         Self {
             watching: false,
+            unit: MathUnit::Volts,
             gate: [0, 100],
             window: 16,
             metric: Metric::Mean,
@@ -256,7 +260,7 @@ impl Statistics {
                 s.map(|v| v.mean),
                 s.map(|v| v.deviation),
             ];
-            let _ = write!(out, "\r\nCH{channel}\t{}\t{}", m.label(), m.unit());
+            let _ = write!(out, "\r\nCH{channel}\t{}\t{}", m.label(), m.unit(self.unit));
             for v in values {
                 out.push('\t');
                 if let Some(v) = v {
@@ -284,6 +288,7 @@ impl Statistics {
         if !self.watching {
             return;
         }
+        if let Some(f) = frame { self.unit = f.unit; }
         let timed = frame
             .filter(|f| session.is_none_or(|s| f.received_at >= s))
             .and_then(|f| {

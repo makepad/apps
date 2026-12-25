@@ -14,12 +14,7 @@ pub fn timed(f: &Frame) -> Option<(&[f32], f64, f64)> {
     if f.clipped {
         return None;
     }
-    let (samples, dt, t0) = if f.timed_samples == Some(true) {
-        (f.samples.as_slice(), f.x_increment, f.x_origin)
-    } else {
-        let raw = f.phase_raw.as_ref()?;
-        (raw.samples.as_slice(), raw.x_increment, raw.x_origin)
-    };
+    let (samples, dt, t0) = f.timed_record()?;
     (samples.len() >= 2
         && dt.is_finite()
         && dt > 0.

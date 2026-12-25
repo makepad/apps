@@ -153,7 +153,7 @@ impl InstrumentAi {
                     let capture = instrument.capture.as_ref();
                     let local_owner = capture.is_some_and(|c| c.is_on_scope());
                     let ip = capture.and_then(|c| c.verified_endpoint()).map(|(a,_)| a.ip());
-                    let frames = if tool == "waveform" { instrument.channel_frames() } else { Default::default() };
+                    let frames = if tool == "waveform" { instrument.acquired_frames() } else { Default::default() };
                     let cancelled = Arc::new(AtomicBool::new(false));
                     let cancel = cancelled.clone();
                     let args = call.args;

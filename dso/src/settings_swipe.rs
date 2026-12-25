@@ -116,6 +116,7 @@ impl PageSwipe {
 impl App {
     pub(super) fn open_channel_page(&mut self, cx: &mut Cx, page: ChannelPage) {
         self.channel_page = page;
+        self.probe_picker = false;
         self.panel.view(cx, ids!(drawer_settings)).set_scroll_pos(cx, dvec2(0., 0.));
         inst(cx).dirty = true;
     }

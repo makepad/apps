@@ -704,6 +704,7 @@ impl DirectState {
         let i = v.channel.index();
         Frame {
             timing_cache: OnceLock::new(),
+            unit: Default::default(),
             phase_raw: None,
             synthetic_warmup: v.synthetic_warmup,
             timed_samples: (!v.synthetic_warmup).then_some(true),

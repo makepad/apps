@@ -1,10 +1,11 @@
 use super::*;
+use crate::math_channel::MathUnit;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Axis { Time, Voltage }
 
 #[derive(Clone, Copy, PartialEq)]
-struct Scale { axis: Axis, center: f64, span: f64 }
+struct Scale { axis: Axis, center: f64, span: f64, unit: MathUnit }
 
 impl Scale {
     fn for_frame(axis: Axis, f: &Frame, zoom: bool) -> Option<Self> {
@@ -12,7 +13,7 @@ impl Scale {
             Axis::Time => (f.delay_seconds, 10.0 * displayed_time_div(f, zoom)),
             Axis::Voltage => (-f.offset_volts, -8.0 * f.volts_per_div),
         };
-        (center.is_finite() && span.is_finite() && span != 0.0 && !f.samples.is_empty()).then_some(Self { axis, center, span })
+        (center.is_finite() && span.is_finite() && span != 0.0 && !f.samples.is_empty()).then_some(Self { axis, center, span, unit: f.unit })
     }
 
     fn value(self, fraction: f64) -> f64 { self.center + (fraction - 0.5) * self.span }
@@ -24,7 +25,7 @@ impl Scale {
         }
     }
     fn label(self, value: f64) -> String {
-        match self.axis { Axis::Time => seconds(value, 4), Axis::Voltage => volts(value, 4) }
+        match self.axis { Axis::Time => seconds(value, 4), Axis::Voltage => amount(value, 4, self.unit) }
     }
 }
 
@@ -224,15 +225,16 @@ impl DsoPlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+use crate::math_channel::MathUnit;
 
     #[test]
     fn manual_cursors_use_calibrated_screen_axes_and_let_a_and_b_cross() {
-        let t = Scale { axis: Axis::Time, center: -0.003, span: 0.010 };
+        let t = Scale { axis: Axis::Time, center: -0.003, span: 0.010, unit: MathUnit::Volts };
         let mut overlay = CursorOverlay { channel: Channel::Ch2, scale: t, values: [0.0; 2] };
         overlay = overlay.moved(0, 0.70).moved(1, 0.30);
         assert!((overlay.values[0] + 0.001).abs() < 1e-15 && (overlay.values[1] + 0.005).abs() < 1e-15);
         assert!((1.0 / (overlay.values[1] - overlay.values[0]).abs() - 250.0).abs() < 1e-9);
-        let v = Scale { axis: Axis::Voltage, center: -0.75, span: -4.0 };
+        let v = Scale { axis: Axis::Voltage, center: -0.75, span: -4.0, unit: MathUnit::Volts };
         overlay.scale = v;
         overlay = overlay.moved(0, 0.75).moved(1, 0.25);
         assert_eq!(overlay.values, [-1.75, 0.25]);
@@ -244,7 +246,7 @@ mod tests {
     #[test]
     fn grabbing_a_cursor_uses_its_own_pane_and_scalar_units_survive_zoom() {
         let r = rectangle(307.0, 201.0, 400.0, 200.0);
-        let mut overlay = CursorOverlay { channel: Channel::Ch3, scale: Scale { axis: Axis::Voltage, center: -0.75, span: -4.0 },
+        let mut overlay = CursorOverlay { channel: Channel::Ch3, scale: Scale { axis: Axis::Voltage, center: -0.75, span: -4.0, unit: MathUnit::Volts },
             values: [-1.75, 0.25] };
         assert_eq!(overlay.hit(r, r.pos + dvec2(180.0, 50.0)), Some(1));
         assert_eq!(overlay.hit(r, r.pos + dvec2(180.0, 150.0)), Some(0));

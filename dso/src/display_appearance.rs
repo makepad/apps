@@ -165,6 +165,15 @@ pub(super) fn save_swipe_sets(sets: &[SwipeSet; 4]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// What the probes measure, by channel.
+pub(super) fn load_probes() -> String {
+    Theme::file().and_then(|path| std::fs::read_to_string(path.with_file_name("probes")).ok()).unwrap_or_default()
+}
+
+pub(super) fn save_probes(probes: &str) -> std::io::Result<()> {
+    Theme::file().map_or(Ok(()), |path| save_preference(&path.with_file_name("probes"), probes))
+}
+
 /// The USB media deck's macro keys, by name.
 pub(super) fn load_usb_macros() -> String {
     Theme::file().and_then(|path| std::fs::read_to_string(path.with_file_name("usb-macros")).ok()).unwrap_or_default()

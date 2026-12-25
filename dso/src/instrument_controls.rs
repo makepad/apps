@@ -161,6 +161,18 @@ impl Instrument {
         Self::fresh_frames(s, s.acquired_frames())
     }
 
+    /// The newest frames as they came from the instrument.
+    pub(super) fn acquired_frames(&self) -> record_history::Frames {
+        self.acquired().map_or_else(Default::default, |s| Self::fresh_frames(s, s.acquired_frames()))
+    }
+
+    /// The record on display as it came from the instrument.
+    pub(super) fn acquired_record(&self) -> record_history::Frames {
+        if self.history_record().is_some() {
+            self.record_history.current().map_or_else(Default::default, |(_, frames, _)| frames.clone())
+        } else { self.acquired_frames() }
+    }
+
     pub(super) fn plot_frames(&self) -> record_history::Frames {
         let Some(s) = &self.snapshot else { return Default::default(); };
         Self::fresh_frames(s, &s.frames)
@@ -175,7 +187,7 @@ impl Instrument {
 
     pub(super) fn display_frames(&self) -> record_history::Frames {
         if self.history_record().is_some() {
-            self.record_history.current().map_or_else(Default::default, |(_, frames, _)| frames.clone())
+            self.record_history.current().map_or_else(Default::default, |(_, frames, _)| self.shown_record(frames))
         } else { self.channel_frames() }
     }
 
@@ -299,9 +311,13 @@ impl Instrument {
     }
 
     pub(super) fn accept_snapshot(&mut self, next: Arc<Snapshot>) {
-        if !self.snapshot.as_ref().is_some_and(|previous| Arc::ptr_eq(previous, &next)) {
+        let next = if self.acquired().is_some_and(|previous| Arc::ptr_eq(previous, &next)) {
+            self.snapshot.clone().unwrap_or(next)
+        } else {
+            let acquired = next;
+            let next = self.condition(acquired.clone());
             let session = self.capture.as_ref().and_then(Capture::session_started);
-            let frames = next.acquired_frames();
+            let frames = acquired.acquired_frames();
             if self.raw.histogram.accumulating {
                 let record = self.raw.source
                     .and_then(|ch| frames[ch.index()].as_deref())
@@ -314,14 +330,16 @@ impl Instrument {
                 let f = frames[rule.base().channel.index()].as_deref();
                 self.dirty |= self.raw.test.observe(f, session);
             }
-            self.record_history.observe(&next, session);
+            self.record_history.observe(&acquired, session);
+            let frames = next.acquired_frames();
             for ch in CHANNELS {
                 let i = ch.index();
                 let frame = frames[i].as_deref().filter(|_| next.channel_enabled.is_none_or(|on| on[i]));
                 self.meter_history[i].observe(frame);
                 self.statistics[i].observe(frame, next.setup.options[i], session);
             }
-        }
+            next
+        };
         let previous = self.selected_channel();
         if let Some((mask, sent)) = self.pending_channel_mask {
             if next.channel_enabled.is_none() || next.channel_enabled == Some(mask) || sent.elapsed() > Duration::from_secs(2) {

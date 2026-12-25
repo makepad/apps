@@ -83,7 +83,7 @@ impl Instrument {
             if session.is_none() || pinned.session != session {
                 return Err("The trigger source belongs to another acquisition session".into());
             }
-            let frames = self.display_frames();
+            let frames = self.acquired_record();
             let f = frames[ch.index()]
                 .as_deref()
                 .filter(|f| f.hardware_frames == pinned.id && f.phase_raw.is_some())

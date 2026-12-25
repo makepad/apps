@@ -400,7 +400,7 @@ impl Collector {
         if recording || self.draining() {
             if let Some(capture) = &instrument.capture {
                 let session = capture.session_started();
-                let frames = instrument.channel_frames();
+                let frames = instrument.acquired_frames();
                 self.receipts.observe(session, &frames);
                 if recording {
                     match Input::new(config, session, frames, capture.logic(), Instant::now()) {

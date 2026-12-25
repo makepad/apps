@@ -2,7 +2,7 @@
 //! every ADC sample landing in that physical pixel. Sparse records interpolate
 //! their adjacent samples, without extending the trace beyond the acquisition.
 use crate::WaveformRecord;
-use crate::{capture::{Channel, Coupling, Frame, TriggerSource, TriggerStatus, TriggerSweep}, seconds, volts, ChannelLayout, Instrument, Preset, RenderMode, SwipeSet, CHANNELS};
+use crate::{amount, capture::{Channel, Coupling, Frame, TriggerSource, TriggerStatus, TriggerSweep}, seconds, ChannelLayout, Instrument, Preset, RenderMode, SwipeSet, CHANNELS};
 use makepad_widgets::{event::{DigitId, ScrollEvent, ScrollPhase}, *};
 use crate::host::Instant;
 use std::sync::Arc;
@@ -20,6 +20,9 @@ use wave_stroke::{trace_columns, TraceRecord};
 use spectrum_plot::SpectrumHistory;
 #[path = "phase_plot.rs"]
 mod phase_plot;
+#[path = "math_plot.rs"]
+mod math_plot;
+pub(crate) use math_plot::{MathViews, MATH_OPS};
 #[path = "meter_plot.rs"]
 mod meter_plot;
 use meter_plot::MeterTrend;
@@ -724,6 +727,7 @@ pub struct DsoPlot {
     #[live] draw_meter_stroke: DrawMeterStroke,
     #[live] draw_phase_stroke: DrawPhaseStroke,
     #[rust] phase_records: [Option<phase_plot::PhaseRecord>; 4],
+    #[rust] math_records: [Option<math_plot::MathRecord>; 4],
     #[live] draw_fading_stroke: DrawFadingStroke,
     #[rust] trace_weight: f64,
     #[rust] applied_theme: Option<crate::display_appearance::Theme>,
@@ -772,7 +776,7 @@ pub struct DsoPlot {
 
 #[cfg(test)]
 pub(crate) fn test_waveform(id: u64) -> Frame {
-    let mut f = Frame { timing_cache: Default::default(), synthetic_warmup: false, phase_raw: None, timed_samples: None, sequence: 9, channel: Channel::Ch2, channel_enabled: [true; 4],
+    let mut f = Frame { timing_cache: Default::default(), unit: Default::default(), synthetic_warmup: false, phase_raw: None, timed_samples: None, sequence: 9, channel: Channel::Ch2, channel_enabled: [true; 4],
         samples: vec![0.; 401], dc_volts: 0., mean_volts: 0., rms_volts: 0., min_volts: -2., max_volts: 2.,
         clipped: false, x_increment: 0.0001, adc_sample_rate_hz: 10_000., x_origin: -0.020,
         volts_per_div: 1.0, offset_volts: 0.25, seconds_per_div: 0.004, delay_seconds: 0.003,
@@ -1163,7 +1167,7 @@ fn readout_dc_or_status(frame: &Frame, status: &str) -> String {
         Coupling::Ground => "GND".to_owned(),
         _ if frame.clipped => "DC clipped".to_owned(),
         _ if !frame.dc_volts.is_finite() => "DC —".to_owned(),
-        _ => format!("DC {}", volts(frame.dc_volts, 4)),
+        _ => format!("DC {}", amount(frame.dc_volts, 4, frame.unit)),
     }
 }
 
@@ -1243,7 +1247,7 @@ impl DsoPlot {
         };
         let time_div = displayed_time_div(f, self.wave_zoom);
         let labels = [channel_label.to_owned(),
-            format!("{}/div", volts(f.volts_per_div, 2)), format!("{}/div{}", seconds(time_div, 2), if self.wave_zoom { " (4×)" } else { "" }),
+            format!("{}/div", amount(f.volts_per_div, 2, f.unit)), format!("{}/div{}", seconds(time_div, 2), if self.wave_zoom { " (4×)" } else { "" }),
             mode_name.to_owned(), dc, run.to_owned()];
         let normal = self.draw_readout.color;
         let mut drew_status = false;
@@ -1277,7 +1281,7 @@ impl DsoPlot {
         let voltage_ticks: &[i32] = if plot.size.y >= 430.0 { &[-3, -2, -1, 0, 1, 2, 3] } else { &[-2, 0, 2] };
         for &div in voltage_ticks {
             let v = f.volts_per_div * f64::from(-div) - f.offset_volts;
-            let text = volts(v, 3);
+            let text = amount(v, 3, f.unit);
             let width = Self::text_width(&self.draw_text, cx, &text);
             let y = plot.pos.y + plot.size.y * (0.5 + f64::from(div) / 8.0) - 15.0;
             let clear_fallback = fallback_y.is_none_or(|fy| y + 16.0 <= fy || y >= fy + 21.0);
@@ -1563,6 +1567,8 @@ struct PlotReadings {
     meter_driver: Option<Channel>,
     meter_functions: [Option<crate::component_meter::Mode>; 4],
     phase_inputs: [[Channel; 2]; 4],
+    math: [crate::math_channel::MathConfig; 4],
+    filters: [Option<String>; 4],
     frames: [Option<Arc<Frame>>; 4],
     spectra: [Option<Arc<crate::spectrum::Spectrum>>; 4],
     trends: [Option<MeterTrend>; 4],
@@ -1768,7 +1774,10 @@ impl DsoPlot {
     fn picture(&mut self, cx: &mut Cx2d, plot: Rect, pixel: f64, group: u8, primary: usize, preset: Preset, at_origin: bool, data: &PlotReadings) {
         let frame = data.frames[primary].as_deref();
         let record = self.history_record.map_or_else(String::new, |id| format!("  Record {id}"));
-        let label = |i: usize| format!("CH{}{}{record}", CHANNELS[i].number(), if data.multiple && i == data.active { " active" } else { "" });
+        let label = |i: usize| {
+            let filter = data.filters[i].as_ref().map_or_else(String::new, |f| format!(" {f}"));
+            format!("CH{}{}{filter}{record}", CHANNELS[i].number(), if data.multiple && i == data.active { " active" } else { "" })
+        };
         let member_count = group.count_ones() as usize;
         // A spectrogram has one calibrated scalar per pixel. Give each input
         // its own labeled band rather than mixing unrelated dBV histories.
@@ -1781,6 +1790,8 @@ impl DsoPlot {
                 }
                 let ch = CHANNELS[i];
                 match preset {
+                    Preset::Wave(RenderMode::Phase) if data.math[i].enabled => self.math_plot(cx, band, pixel, i, data.math[i], &data.frames,
+                        data.overlays_visible, false, at_origin && row == 0),
                     Preset::Wave(RenderMode::Phase) => self.phase_plot(cx, band, pixel, i, data.phase_inputs[i], &data.frames,
                         data.overlays_visible, false, at_origin && row == 0),
                     Preset::Wave(RenderMode::Multimeter) => {
@@ -1832,7 +1843,7 @@ impl DsoPlot {
             let mut y = plot.pos.y + plot.size.y - 42.0;
             let old = self.draw_readout.color;
             for i in (0..4).filter(|&i| i != primary && group & (1 << i) != 0) {
-                let scale = data.frames[i].as_ref().map_or_else(|| "waiting".to_owned(), |f| format!("{}/div", volts(f.volts_per_div, 2)));
+                let scale = data.frames[i].as_ref().map_or_else(|| "waiting".to_owned(), |f| format!("{}/div", amount(f.volts_per_div, 2, f.unit)));
                 let text = format!("CH{}  {scale}", CHANNELS[i].number());
                 let w = Self::text_width(&self.draw_readout, cx, &text);
                 if x + w > plot.pos.x + plot.size.x - 4.0 && x > plot.pos.x + 10.0 {
@@ -1947,7 +1958,7 @@ impl Widget for DsoPlot {
             (enabled[i] && (visible[i].0 == meter || visible[i].1 == meter))
                 .then(|| state.pane_meter_readout(CHANNELS[i], state.meter_functions[i]))
         });
-        let data = PlotReadings { meters, meter_driver: state.driving_meter_pane(), meter_functions: state.meter_functions, phase_inputs: state.phase_inputs, frames, spectra, trends, active, multiple: enabled.iter().filter(|v| **v).count() > 1, status,
+        let data = PlotReadings { meters, meter_driver: state.driving_meter_pane(), meter_functions: state.meter_functions, phase_inputs: state.phase_inputs, math: CHANNELS.map(|ch| state.math(ch)), filters: CHANNELS.map(|ch| state.prefilter_badge(ch)), frames, spectra, trends, active, multiple: enabled.iter().filter(|v| **v).count() > 1, status,
             overlays_visible: state.overlays_visible, cursor: state.active_cursor(),
             depth: state.waterfall_depth, trigger: state.trigger_menu.then(|| state.trigger()).flatten() };
         for i in 0..4 {
@@ -2022,6 +2033,7 @@ impl Widget for DsoPlot {
 impl DsoPlot {
     pub fn clear_channel(&mut self, i: usize) {
         self.phase_records[i] = None;
+        self.math_records[i] = None;
         self.live_records[i] = None;
         self.phosphor[i] = None;
         self.waterfall_history[i] = None;
@@ -2091,7 +2103,7 @@ mod pane_tests {
             context.presets[1] = swipe.neighbor();
             seen.push(swipe.caption());
         }
-        assert_eq!(seen, ["2/3   Stereo X–Y", "3/3   Trace", "1/3   DC meter", "3/3   Trace", "2/3   Stereo X–Y"]);
+        assert_eq!(seen, ["2/3   X–Y · Math", "3/3   Trace", "1/3   DC meter", "3/3   Trace", "2/3   X–Y · Math"]);
         assert_eq!(context.presets[1], order[1]);
     }
 
@@ -2200,7 +2212,7 @@ mod pane_tests {
         let origin = Instant::now();
         let mut data = PlotReadings {
             meters: Default::default(), meter_driver: None, meter_functions: [None; 4],
-            phase_inputs: [[Channel::Ch1, Channel::Ch2]; 4], frames: Default::default(),
+            phase_inputs: [[Channel::Ch1, Channel::Ch2]; 4], math: Default::default(), filters: Default::default(), frames: Default::default(),
             spectra: Default::default(), trends: Default::default(), active: 1, multiple: false,
             overlays_visible: false, cursor: None, depth: 1., status: String::new(), trigger: None,
         };

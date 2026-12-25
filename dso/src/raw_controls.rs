@@ -256,7 +256,7 @@ impl App {
         let h = &mut raw.histogram;
         s.dirty |= match id {
             id!(raw_deep) => s.freeze_full(),
-            id!(raw_latest) => { let frames=s.channel_frames(); s.raw.freeze(ch,frames[ch.index()].as_deref(),session); true }
+            id!(raw_latest) => { let frames=s.acquired_frames(); s.raw.freeze(ch,frames[ch.index()].as_deref(),session); true }
             id!(raw_in) => s.raw_window(2.,None),
             id!(raw_out) => s.raw_window(0.5,None),
             id!(raw_fit) => s.raw_window(f64::MIN_POSITIVE,None),

@@ -833,7 +833,7 @@ pub(crate) mod lan_tests {
 
     pub(crate) fn frame(channel: Channel, samples: Vec<f32>, volts_per_div: f64, sequence: u64) -> Arc<Frame> {
         Arc::new(Frame {
-            timing_cache: Default::default(), synthetic_warmup: false, phase_raw: None, timed_samples: Some(true),
+            timing_cache: Default::default(), unit: Default::default(), synthetic_warmup: false, phase_raw: None, timed_samples: Some(true),
             sequence, channel, channel_enabled: [true, true, false, false], samples,
             dc_volts: f64::NAN, mean_volts: 0.0, rms_volts: 0.5, min_volts: -1.0, max_volts: 1.0, clipped: false,
             x_increment: 1e-6, adc_sample_rate_hz: 1e9, x_origin: -5e-4, volts_per_div, offset_volts: 0.0,

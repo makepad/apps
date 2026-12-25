@@ -5,6 +5,7 @@ pub(super) struct MeterTrend {
     low: f64,
     high: f64,
     end_seconds: f64,
+    unit: crate::math_channel::MathUnit,
     // Seconds since the first capture, minimum, maximum, latest voltage, and gap.
     bins: Vec<(f64, f64, f64, f64, bool)>,
 }
@@ -13,7 +14,7 @@ impl MeterTrend {
     pub(super) fn read(history: &MeterHistory, now: Instant) -> Option<Self> {
         let (low, high) = history.range(now)?;
         let (low, high) = voltage_axis(low, high);
-        Some(Self { low, high, end_seconds: history.elapsed_seconds(now), bins: history.bins(now).collect() })
+        Some(Self { low, high, end_seconds: history.elapsed_seconds(now), unit: history.unit, bins: history.bins(now).collect() })
     }
 
     fn segments(&self, graph: Rect, pixel: f64, mut emit: impl FnMut(Vec2d, Vec2d)) {
@@ -385,8 +386,8 @@ impl DsoPlot {
         let mut lower = String::new();
         if let Some(data) = trend {
             let digits = ((data.high.abs().max(data.low.abs()) / (data.high - data.low)).log10().ceil() as i32 + 3).clamp(3, 8) as usize;
-            upper = volts(data.high, digits);
-            lower = volts(data.low, digits);
+            upper = amount(data.high, digits, data.unit);
+            lower = amount(data.low, digits, data.unit);
             left = left.max(Self::text_width(&self.draw_text, cx, &upper).max(Self::text_width(&self.draw_text, cx, &lower)) + 7.0);
         }
         let graph = rectangle(rect.pos.x + left, rect.pos.y + 5.0, (rect.size.x - left).max(1.0), (rect.size.y - 24.0).max(1.0));
@@ -437,6 +438,7 @@ impl DsoPlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::volts;
 
     #[test]
     fn multimeter_controls_hit_the_drawn_function_in_single_and_quarter_grid() {
@@ -524,7 +526,7 @@ mod tests {
 
     #[test]
     fn voltage_history_scrolls_as_one_rigid_trace_on_device_pixels() {
-        let mut trend = MeterTrend { low: -1.0, high: 1.0, end_seconds: 120.0, bins: vec![
+        let mut trend = MeterTrend { low: -1.0, high: 1.0, end_seconds: 120.0, unit: Default::default(), bins: vec![
             (12.15, -0.25, 0.75, 0.0, true), (24.57, 0.0, 0.0, 0.0, false),
             (96.92, 0.5, 0.5, 0.5, true),
         ] };

@@ -1,6 +1,12 @@
 //! Calibrated 3D history views. Fixed ring slots hold panel vertices and
 //! normals while one index buffer orders the visible strips front to back.
 use super::*;
+use crate::{desktop_mode::CardKind, desktop_theme::Ink};
+
+/// The drag, in points, that the camera's gain refers to: turning feels the same in every pane.
+const ORBIT_SPAN: f64 = 290.;
+const BADGE: f64 = 52.;
+const TOUCH: f64 = 60.;
 
 #[inline]
 pub(super) fn ring_slot(next: usize, slots: usize, age_order: usize) -> usize {
@@ -14,7 +20,7 @@ fn slot_center(slot: usize, slots: usize) -> f32 {
 
 /// Rectified orthographic projection. Keep the front sweep horizontal so
 /// cursors, live samples and the graticule all use the same calibration.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Camera {
     yaw: f64,
     tilt: f64,
@@ -25,10 +31,10 @@ impl Default for Camera {
 }
 
 impl Camera {
-    fn orbit(self, travel: Vec2d, size: Vec2d) -> Self {
+    fn orbit(self, travel: Vec2d) -> Self {
         Self {
-            yaw: (self.yaw + 2.4 * travel.x / size.x).clamp(-0.94, 0.94),
-            tilt: (self.tilt - 1.6 * travel.y / size.y).clamp(0.13, 1.18),
+            yaw: (self.yaw + 2.4 * travel.x / ORBIT_SPAN).clamp(-0.94, 0.94),
+            tilt: (self.tilt - 1.6 * travel.y / ORBIT_SPAN).clamp(0.13, 1.18),
         }
     }
 
@@ -64,6 +70,31 @@ enum Handle {
     Select(usize, SpectrumView),
 }
 
+/// The handle that turns the 3D views. The rest of the pane stays free for swipes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RotateGizmo {
+    badge: Rect,
+    touch: Rect,
+}
+
+impl RotateGizmo {
+    /// Takes the first corner below `top`, the end of the pane's header, that no card covers.
+    fn place(pane: Rect, top: f64, cards: &[Rect]) -> Option<Self> {
+        let end = pane.pos + pane.size;
+        let side = BADGE.min(pane.size.x * 0.2).min((end.y - top) * 0.56).floor();
+        if side < 32. { return None; }
+        let (left, right) = (pane.pos.x + 10., end.x - 10. - side);
+        // The last row belongs to the scale.
+        let low = (end.y - 28. - side).max(top);
+        let reach = ((TOUCH - side) * 0.5).max(4.);
+        [(right, top), (left, top), (right, low), (left, low)].into_iter().map(|(x, y)| {
+            let badge = rectangle(x, y, side, side);
+            let room = (dvec2(pane.pos.x, top - 4.), end);
+            Self { badge, touch: badge.add_margin(dvec2(reach, reach)).clip(room) }
+        }).find(|g| !cards.iter().any(|card| card.intersects(g.touch)))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Press {
     digit: DigitId,
@@ -73,10 +104,25 @@ struct Press {
     handle: Handle,
 }
 
+impl Press {
+    fn turned(&self, pos: Vec2d) -> Camera { self.camera.orbit(pos - self.start) }
+
+    /// The camera after letting go: a tap leaves it alone and a second one resets it.
+    fn released(&self, pos: Vec2d, taps: u32, cancelled: bool) -> Camera {
+        match taps {
+            _ if cancelled => self.camera,
+            0 => self.turned(pos),
+            2 => Camera::default(),
+            _ => self.camera,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct HistoryControls {
     handles: Vec<(Rect, Handle)>,
     press: Option<Press>,
+    hover: Option<Rect>,
     pub(super) spectra: [SpectrumView; 4],
 }
 
@@ -85,47 +131,53 @@ impl HistoryControls {
 
     pub(super) fn cancel(&mut self) { self.press = None; }
 
-    pub(super) fn orbit_area(&mut self, pane: Rect, bench_front: Option<Rect>) {
-        // Leave the sides to the pane swipe and the trigger/offset handles.
-        let margin = (pane.size.x * 0.12).min(60.);
-        let y = (pane.size.y * 0.16).min(38.);
-        let mut area = rectangle(pane.pos.x + margin, pane.pos.y + y, pane.size.x - 2. * margin, pane.size.y - 2. * y);
-        if let Some(front) = bench_front {
-            area.size.x = area.size.x.min(front.pos.x + front.size.x - 30. - area.pos.x);
-        }
-        if area.size.x > 0. && area.size.y > 0. { self.handles.push((area, Handle::Orbit)); }
-    }
-
     fn hit(&self, pos: Vec2d) -> Option<(Rect, Handle)> {
         self.handles.iter().rev().copied().find(|(rect, _)| rect.contains(pos))
     }
+
+    fn press(&mut self, pos: Vec2d, digit: DigitId, camera: Camera) -> bool {
+        let Some((rect, handle)) = self.hit(pos) else { return false; };
+        self.press = Some(Press { digit, start: pos, rect, handle, camera });
+        true
+    }
+
+    fn accepts(state: &Instrument) -> bool { !state.touch_locked && state.focus && state.raw.source.is_none() }
 }
 
 impl DsoPlot {
     pub(super) fn history_event(&mut self, cx: &mut Cx, event: &Event) {
-        if self.controls.handles.is_empty() && self.controls.press.is_none() { return; }
+        if self.controls.handles.is_empty() && self.controls.press.is_none() && self.controls.hover.is_none() { return; }
         let Some(state) = cx.get_global_ref::<Instrument>() else { return; };
-        if state.touch_locked || !state.focus || state.raw.source.is_some() {
+        if !HistoryControls::accepts(state) {
             self.controls.cancel();
+            self.controls.hover = None;
             return;
         }
         let controls = &mut self.controls;
         let hit = event.hits_with_test(cx, self.area, |pos, rect, _| rect.contains(pos) && controls.hit(pos).is_some());
         match hit {
             Hit::FingerHoverIn(e) | Hit::FingerHoverOver(e) => {
-                if let Some((_, handle)) = controls.hit(e.abs) {
-                    cx.set_cursor(match handle { Handle::Orbit => MouseCursor::Move, Handle::Select(..) => MouseCursor::Hand });
+                let over = controls.hit(e.abs);
+                if let Some((_, handle)) = over {
+                    cx.set_cursor(match handle { Handle::Orbit => MouseCursor::Grab, Handle::Select(..) => MouseCursor::Hand });
+                }
+                let hover = over.filter(|(_, handle)| matches!(handle, Handle::Orbit)).map(|(rect, _)| rect);
+                if controls.hover != hover {
+                    controls.hover = hover;
+                    self.area.redraw(cx);
                 }
             }
+            Hit::FingerHoverOut(_) => {
+                if controls.hover.take().is_some() { self.area.redraw(cx); }
+            }
             Hit::FingerDown(e) if e.is_primary_hit() && controls.press.is_none() => {
-                if let Some((rect, handle)) = controls.hit(e.abs) {
-                    controls.press = Some(Press { digit: e.digit_id, start: e.abs, rect, handle, camera: self.camera });
-                }
+                if controls.press(e.abs, e.digit_id, self.camera) { self.area.redraw(cx); }
             }
             Hit::FingerMove(e) => {
                 let Some(p) = controls.press.filter(|p| p.digit == e.digit_id) else { return; };
                 if matches!(p.handle, Handle::Orbit) {
-                    self.camera = p.camera.orbit(e.abs - p.start, p.rect.size);
+                    cx.set_cursor(MouseCursor::Grabbing);
+                    self.camera = p.turned(e.abs);
                     self.area.redraw(cx);
                 }
             }
@@ -136,9 +188,7 @@ impl DsoPlot {
                     Handle::Select(i, view) if crate::app_actions::is_tap(&e) && p.rect.contains(e.abs) => {
                         controls.spectra[i] = view;
                     }
-                    Handle::Orbit if e.cancelled => self.camera = p.camera,
-                    Handle::Orbit if e.tap_count == 2 && e.was_tap() => self.camera = Camera::default(),
-                    Handle::Orbit => self.camera = p.camera.orbit(e.abs - p.start, p.rect.size),
+                    Handle::Orbit => self.camera = p.released(e.abs, if e.was_tap() { e.tap_count } else { 0 }, e.cancelled),
                     _ => return,
                 }
                 self.area.redraw(cx);
@@ -147,9 +197,73 @@ impl DsoPlot {
         }
     }
 
+    /// Draws the handle that turns the view, as a small box seen by the same camera, and returns
+    /// its place. `top` is the end of the pane's header.
+    pub(super) fn rotate_gizmo(&mut self, cx: &mut Cx2d, pane: Rect, top: f64, pixel: f64) -> Option<Rect> {
+        let state = cx.get_global_ref::<Instrument>().filter(|s| HistoryControls::accepts(s))?;
+        let theme = state.theme;
+        let mut cards = [Rect::default(); CardKind::ALL.len()];
+        let mut open = 0;
+        for card in CardKind::ALL.map(|kind| state.desk.card(kind)).into_iter().filter(|card| state.desk.on && card.open) {
+            let rect = card.rect(state.gizmos.card_room.of(card));
+            // A card can hold this pane.
+            if pane.is_inside_of(rect) { continue; }
+            cards[open] = rect;
+            open += 1;
+        }
+        let RotateGizmo { badge, touch } = RotateGizmo::place(pane, top, &cards[..open])?;
+        let held = self.controls.press.is_some_and(|p| matches!(p.handle, Handle::Orbit) && p.rect == touch);
+        let lit = held || self.controls.hover == Some(touch);
+        let turned = self.camera != Camera::default();
+        self.controls.handles.push((touch, Handle::Orbit));
+
+        let ground = self.surface_color;
+        let accent = Ink::Accent.color(theme);
+        let shade = |ink: Vec4f, part: f32| Vec4f::from_lerp(ground, ink, part);
+        let text = self.draw_text.color;
+        self.draw_gizmo.ink = vec4f(ground.x, ground.y, ground.z, if lit { 0.92 } else { 0.76 });
+        self.draw_gizmo.radius = (badge.size.x * 0.5) as f32;
+        self.draw_gizmo.dash = vec2f(0., 0.);
+        self.draw_gizmo.draw_abs(cx, badge);
+
+        let center = badge.center();
+        let radius = badge.size.x * 0.5;
+        let view = self.camera.project(badge.add_margin(dvec2(-0.2, -0.2) * badge.size.x), 0.65);
+        let Rect { pos, size } = view.front;
+        let corners = [pos, pos + dvec2(size.x, 0.), pos + size, pos + dvec2(0., size.y)];
+        let draw = &mut self.draw_meter_stroke;
+        draw.begin_stroke(cx, if lit { accent } else { shade(text, 0.42) }, if held { 2. } else { pixel }, pixel);
+        const ARC: usize = 40;
+        let rim = |i: usize| {
+            let (sin, cos) = (i as f64 * std::f64::consts::TAU / ARC as f64).sin_cos();
+            center + dvec2(cos, sin) * (radius - 0.5)
+        };
+        for i in 0..ARC { draw.stroke_segment(cx, rim(i), rim(i + 1)); }
+        draw.end_many_instances(cx);
+
+        draw.begin_stroke(cx, shade(text, if lit { 0.75 } else { 0.55 }), 1., pixel);
+        for i in 0..4 {
+            draw.stroke_segment(cx, corners[i], corners[i] + view.shift);
+            draw.stroke_segment(cx, corners[i] + view.shift, corners[(i + 1) % 4] + view.shift);
+        }
+        if radius >= 22. {
+            for side in [-1., 1.] {
+                let tip = center + dvec2(side * (radius - 4.5), 0.);
+                for y in [-3.5, 3.5] { draw.stroke_segment(cx, tip, tip + dvec2(-side * 3., y)); }
+            }
+        }
+        draw.end_many_instances(cx);
+
+        draw.begin_stroke(cx, if lit || turned { accent } else { text }, 1.6, pixel);
+        for i in 0..4 { draw.stroke_segment(cx, corners[i], corners[(i + 1) % 4]); }
+        draw.end_many_instances(cx);
+        Some(badge)
+    }
+
     /// Label the receding edge in actual sweep ordinals. Acquisition
     /// intervals can vary, so equally spaced ticks do not imply seconds.
-    pub(super) fn history_scale(&mut self, cx: &mut Cx2d, pane: Rect, projection: Projection, count: usize, pixel: f64) {
+    /// Labels leave room for the rotate gizmo.
+    pub(super) fn history_scale(&mut self, cx: &mut Cx2d, pane: Rect, projection: Projection, count: usize, pixel: f64, gizmo: Option<Rect>) {
         let Projection { front, shift } = projection;
         if count < 3 || pane.size.x < 520. || shift.x.abs() < 96. || -shift.y < 105. { return; }
         let sign = shift.x.signum();
@@ -169,7 +283,8 @@ impl DsoPlot {
             let width = Self::text_width(&self.draw_text, cx, &label);
             let at = point(n);
             let x = if sign > 0. { at.x + 12. } else { at.x - 12. - width };
-            if x > pane.pos.x + 2. && x + width < pane.pos.x + pane.size.x - 2. {
+            let covered = gizmo.is_some_and(|r| r.intersects(rectangle(x - 4., at.y - 10., width + 8., 20.)));
+            if !covered && x > pane.pos.x + 2. && x + width < pane.pos.x + pane.size.x - 2. {
                 self.draw_text.draw_abs(cx, dvec2(x, at.y - 7.), &label);
             }
         }
@@ -420,18 +535,77 @@ fn surface_strip(near: &[f32], far: &[f32], slot: f32, indices: &mut Vec<u32>, v
 mod tests {
     use super::*;
 
-    #[test]
-    fn orbit_leaves_the_swipe_margins_and_bench_trigger_draggable() {
-        let pane = rectangle(120., 60., 800., 360.);
-        let front = Camera::default().project(pane, 0.65).front;
+    fn controls_in(pane: Rect) -> (HistoryControls, RotateGizmo) {
+        let gizmo = RotateGizmo::place(pane, pane.pos.y + 40., &[]).unwrap();
         let mut controls = HistoryControls::default();
-        controls.orbit_area(pane, Some(front));
-        assert!(controls.hit(dvec2(520., 220.)).is_some());
-        assert!(controls.hit(dvec2(140., 220.)).is_none());
-        assert!(controls.hit(dvec2(900., 220.)).is_none());
-        assert!(controls.hit(front.pos + front.size - dvec2(10., 50.)).is_none());
+        controls.handles.push((gizmo.touch, Handle::Orbit));
+        (controls, gizmo)
+    }
+
+    #[test]
+    fn only_the_rotate_gizmo_takes_a_drag_from_the_pane() {
+        let pane = rectangle(120., 60., 800., 360.);
+        let (mut controls, gizmo) = controls_in(pane);
+        let digit: DigitId = live_id!(finger).into();
+        for x in 0..80 {
+            for y in 0..36 {
+                let at = pane.pos + dvec2(x as f64 + 0.5, y as f64 + 0.5) * 10.;
+                assert_eq!(controls.press(at, digit, Camera::default()), gizmo.touch.contains(at));
+            }
+        }
+        controls.cancel();
+        assert!(!controls.press(pane.center(), digit, Camera::default()) && controls.press.is_none());
+        assert!(gizmo.touch.size.x * gizmo.touch.size.y < 0.02 * pane.size.x * pane.size.y);
         controls.clear();
-        assert!(controls.hit(dvec2(520., 220.)).is_none());
+        assert!(controls.hit(gizmo.badge.center()).is_none());
+    }
+
+    #[test]
+    fn the_rotate_gizmo_turns_the_camera_smoothly_and_a_double_tap_resets_it() {
+        let (mut controls, gizmo) = controls_in(rectangle(0., 0., 1024., 600.));
+        let from = gizmo.badge.center();
+        assert!(controls.press(from, live_id!(finger).into(), Camera::default()));
+        let press = controls.press.unwrap();
+        assert!(matches!(press.handle, Handle::Orbit));
+        let mut last = press.camera;
+        for step in 1..=60 {
+            let now = press.turned(from + dvec2(-step as f64, step as f64));
+            assert!(now.yaw < last.yaw && now.tilt < last.tilt);
+            assert!(last.yaw - now.yaw < 0.01 && last.tilt - now.tilt < 0.01);
+            last = now;
+        }
+        // The whole range lies within a comfortable drag, far beyond the gizmo itself.
+        assert!(press.turned(from - dvec2(100., 0.)).yaw > -0.94);
+        assert_eq!(press.turned(from - dvec2(290., -290.)), Camera { yaw: -0.94, tilt: 0.13 });
+
+        let to = from + dvec2(-60., 60.);
+        assert_eq!(press.released(to, 0, false), last);
+        assert_eq!(press.released(to, 0, true), press.camera);
+        assert!(controls.press(from, live_id!(finger).into(), last));
+        let press = controls.press.unwrap();
+        assert_eq!(press.released(from + dvec2(2., 1.), 1, false), last);
+        assert_eq!(press.released(from, 2, false), Camera::default());
+    }
+
+    #[test]
+    fn the_rotate_gizmo_stays_in_the_pane_clear_of_its_header_and_the_cards() {
+        for (w, h) in [(1440., 800.), (1024., 600.), (512., 600.), (512., 300.), (1024., 150.), (256., 560.), (280., 160.)] {
+            let pane = rectangle(30., 20., w, h);
+            let top = pane.pos.y + 40.;
+            let g = RotateGizmo::place(pane, top, &[]).unwrap();
+            assert!(g.touch.is_inside_of(pane) && g.badge.is_inside_of(g.touch));
+            assert!(g.badge.pos.y >= top && g.touch.pos.y >= pane.pos.y + 32.);
+            assert!((32. ..=BADGE).contains(&g.badge.size.x));
+        }
+        let pane = rectangle(0., 0., 1024., 600.);
+        assert_eq!(RotateGizmo::place(pane, 40., &[]).unwrap().touch.size, dvec2(TOUCH, TOUCH));
+        for (w, h) in [(150., 90.), (120., 200.), (300., 70.)] {
+            assert!(RotateGizmo::place(rectangle(0., 0., w, h), 40., &[]).is_none());
+        }
+        let cards = [rectangle(700., 36., 320., 250.), rectangle(4., 36., 300., 160.)];
+        let g = RotateGizmo::place(pane, 40., &cards).unwrap();
+        assert!(cards.iter().all(|card| !card.intersects(g.touch)) && g.touch.is_inside_of(pane));
+        assert!(RotateGizmo::place(pane, 40., &[pane]).is_none());
     }
 
     #[test]
@@ -439,7 +613,7 @@ mod tests {
         let pane = rectangle(10., 30., 720., 400.);
         for dx in [-2000., 0., 2000.] {
             for dy in [-2000., 0., 2000.] {
-                let camera = Camera::default().orbit(dvec2(dx, dy), pane.size);
+                let camera = Camera::default().orbit(dvec2(dx, dy));
                 for depth in [0.2, 0.65, 1.0] {
                     let p = camera.project(pane, depth);
                     assert!(p.front.is_inside_of(pane));

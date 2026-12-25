@@ -913,7 +913,6 @@ impl DsoPlot {
             }
             self.draw_rect.end_many_instances(cx);
 
-            if spatial && !preview { self.controls.orbit_area(chart, None); }
             let rows = cache.flyout.as_mut().filter(|_| flyout);
             let limit = if desktop { super::DESKTOP_HISTORY_ROWS } else { super::DEVICE_HISTORY_ROWS };
             let visible = rows.as_ref().map_or(count.min(limit), |r| r.occupied);
@@ -1009,9 +1008,16 @@ impl DsoPlot {
             }
             self.draw_spectrum.tint = Vec4f::default();
         }
+        let gizmo = if spatial && !preview {
+            // Below the header, the comparison and the names of the other spectra.
+            let names = others.iter().flatten().count() as f64;
+            let rows = if chart.size.x < 80.0 + 250.0 * names { names } else { 0.0 };
+            let top = chart.pos.y + 40.0 + if comparing { 23.0 } else { 0.0 } + 22.0 * rows;
+            self.rotate_gizmo(cx, chart, top, pixel)
+        } else { None };
         if !overlays_visible { return; }
 
-        if history_count > 0 { self.history_scale(cx, chart, projection, history_count, pixel); }
+        if history_count > 0 { self.history_scale(cx, chart, projection, history_count, pixel, gizmo); }
         let old_header = self.draw_readout.color;
         let ink = self.channel_colors(channel).0;
         let peak = match (spectrum.peak_hz, spectrum.peak_dbv) {

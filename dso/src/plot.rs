@@ -1801,20 +1801,18 @@ impl DsoPlot {
         let Preset::Wave(mode) = preset else { unreachable!() };
         let projection = spatial_wave(group, primary, preset, &data.presets).then(|| self.camera.project(plot, data.depth));
         let plane = projection.map_or(plot, |p| p.front);
-        if projection.is_some() && data.cursor.is_none_or(|o| o.channel.index() != primary) {
-            self.controls.orbit_area(plot, self.bench.map(|_| plane));
-        }
         self.paint_surface(cx, plot);
         self.graticule(cx, plane, pixel);
         self.waves(cx, plot, plane, pixel, group, primary, mode, data);
         self.draw_rect.end_many_instances(cx);
+        let gizmo = projection.and_then(|_| self.rotate_gizmo(cx, plot, Self::readout_line(plot, at_origin).0.y + 31., pixel));
         if let Some(p) = projection.filter(|_| data.overlays_visible && self.appearance.show_scale) {
             let count = (0..4).filter(|&i| group & (1 << i) != 0).filter_map(|i| {
                 let mode = if i == primary { preset } else { data.presets[i] };
                 matches!(mode, Preset::Wave(RenderMode::Surface | RenderMode::Waterfall))
                     .then(|| self.waterfall_history[i].as_ref().map_or(0, |h| h.len))
             }).max().unwrap_or(0);
-            self.history_scale(cx, plot, p, count, pixel);
+            self.history_scale(cx, plot, p, count, pixel, gizmo);
         }
         let (named, bottom) = self.pane_overlays(cx, plot, plane, pixel, primary, data);
         if projection.is_none() && self.history_record.is_none() && self.swipe.is_none() && self.peer_swipe.is_none() {

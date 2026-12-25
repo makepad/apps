@@ -378,9 +378,13 @@ fn a_history_in_perspective_turns_and_its_cursors_keep_its_time_axis() {
     let front = |shown: &mut Shown| shown.app.surface_scene(&mut shown.cx).panes.into_iter().find(|pane| whole.contains(pane.rect.center())).unwrap();
     let before = front(&mut shown);
     assert!(before.rect.size.x < 0.95 * whole.size.x && before.rect.is_inside_of(whole), "{before:?} {whole:?}");
-    // A drag beside the cursors turns the view, and leaves the scope's settings and the cursors alone.
+    // A drag on the picture leaves the view alone.
     let at = dvec2(before.x(0.003), whole.center().y);
     shown.drag(at, at + dvec2(60., 40.));
+    assert_eq!(front(&mut shown).rect, before.rect);
+    // One on the gizmo below the header turns it, and leaves the scope's settings and the cursors alone.
+    let at = dvec2(whole.pos.x + whole.size.x - 36., whole.pos.y + HEAD + 66.);
+    shown.drag(at, at + dvec2(-60., 40.));
     let turned = front(&mut shown);
     assert!(turned.rect != before.rect && shown.app.bench.hold.is_none(), "{turned:?}");
     assert_eq!(shown.s().desk.times.at, Some([-0.007, 0.013]));

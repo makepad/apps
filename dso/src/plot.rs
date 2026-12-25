@@ -95,7 +95,14 @@ script_mod! {
         stroke_length: varying(float)
         // From the plot's near and far edges, negative outside.
         room: varying(vec4f)
+        // Past the start, past the end, off the line, and the pen's reach, in widths of its soft edge.
+        ends: varying(vec4f)
+        // The premultiplied ink of full coverage.
+        tone: varying(vec4f)
         place: fn(at: vec2) {
+            let soft = 0.5 / max(self.brush.y, 0.0001)
+            self.ends = vec4(-self.pos.x, self.pos.x - self.stroke_length, self.pos.y, self.brush.x + self.brush.y) * soft
+            self.tone = vec4(self.ink.rgb, 1.0) * (self.ink.a * self.strength())
             let lo = max(self.draw_clip.xy, self.draw_list.view_clip.xy - self.draw_list.view_shift)
             let hi = min(self.draw_clip.zw, self.draw_list.view_clip.zw - self.draw_list.view_shift)
             self.room = vec4(at.x - lo.x, at.y - lo.y, hi.x - at.x, hi.y - at.y)
@@ -118,11 +125,9 @@ script_mod! {
         strength: fn() -> float { return 1.0 }
         pixel: fn() {
             if min(min(self.room.x, self.room.y), min(self.room.z, self.room.w)) < 0.0 { discard() }
-            let beyond = max(0.0, max(-self.pos.x, self.pos.x - self.stroke_length))
-            let distance = length(vec2(beyond, self.pos.y))
-            let coverage = 1.0 - smoothstep(self.brush.x - self.brush.y, self.brush.x + self.brush.y, distance)
-            let alpha = coverage * self.ink.a * self.strength()
-            return vec4(self.ink.rgb * alpha, alpha)
+            let ends = self.ends
+            let reach = clamp(ends.w - length(vec2(max(max(ends.x, ends.y), 0.0), ends.z)), 0.0, 1.0)
+            return self.tone * (reach * reach * (3.0 - 2.0 * reach))
         }
     }
     set_type_default() do #(DrawFadingStroke::script_shader(vm)){

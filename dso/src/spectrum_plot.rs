@@ -1,6 +1,7 @@
 //! Calibrated, one-sided dBV RMS spectrum and scrolling time-frequency history.
 //! Each displayed column keeps the extrema of every FFT bin that falls into it.
-use super::{rectangle, DrawSpectrumFlyout, DrawSpectrumImage, DrawSpectrumTrace, DsoPlot};
+use super::surface_plot::{ring_slot, SpectrumView};
+use super::{rectangle, DrawWaterfall, DrawSpectrumTrace, DsoPlot};
 use crate::{capture::{Channel, Coupling, Frame, TriggerStatus}, spectrum::{CompareMode, Comparison, Spectrum}};
 use makepad_widgets::*;
 use crate::host::Instant;
@@ -51,6 +52,13 @@ impl FlyoutAtlas {
     fn new(bins: usize) -> Self {
         let width = bins.min(FLYOUT_ATLAS_WIDTH);
         Self { bins, width, rows_per_sweep: bins.div_ceil(width) }
+    }
+
+    fn geometry(&self, cx: &mut Cx) -> Geometry {
+        let (vertices, indices) = flyout_strip(self.bins);
+        let geometry = Geometry::new(cx);
+        geometry.update(cx, indices, vertices);
+        geometry
     }
 
     fn store(&self, texels: &mut [f32], slot: usize, bins: &[f32]) {
@@ -126,205 +134,120 @@ fn panel_ribbon(near: &[Knot], far: &[Knot], indices: &mut Vec<u32>, vertices: &
     }
 }
 
+// Keep the panel's extrema mesh in a single buffer. Each acquisition
+// replaces one ribbon, and only the index order changes on a ring wrap.
 struct PanelRibbons {
     columns: usize,
+    stride: usize,
+    slot_vertices: usize,
     previous: Vec<Knot>,
     current: Vec<Knot>,
-    geometry: Vec<Geometry>,
+    geometry: Geometry,
+    by_slot: Vec<Vec<u32>>,
     indices: Vec<u32>,
     vertices: Vec<f32>,
+    dirty: bool,
 }
 
 impl PanelRibbons {
+    fn new(cx: &mut Cx, columns: usize, bins: usize, capacity: usize) -> Self {
+        let geometry = Geometry::new(cx);
+        let slot_vertices = 2 * bins.min(2 * columns + 2);
+        geometry.resize_vertices_f32(cx, capacity * slot_vertices * 2);
+        Self { columns, stride: bins.next_power_of_two(), slot_vertices, geometry,
+            previous: Vec::new(), current: Vec::new(), by_slot: vec![Vec::new(); capacity],
+            indices: Vec::new(), vertices: Vec::new(), dirty: false }
+    }
+
     fn deposit(&mut self, cx: &mut Cx, slot: usize, bins: &[f32]) {
         panel_edge(bins, self.columns, &mut self.current);
         if !self.previous.is_empty() {
-            panel_ribbon(&self.current, &self.previous, &mut self.indices, &mut self.vertices);
-            self.geometry[slot].update_with_recycled_buffers(cx, &mut self.indices, &mut self.vertices);
+            let indices = &mut self.by_slot[slot];
+            indices.clear();
+            self.vertices.clear();
+            panel_ribbon(&self.current, &self.previous, indices, &mut self.vertices);
+            let base = slot * self.slot_vertices;
+            for index in indices { *index += base as u32; }
+            // Sign selects the edge. A power-of-two stride keeps slot and
+            // original bin exactly separable in the vertex shader.
+            for v in self.vertices.chunks_exact_mut(2) {
+                v[0] += v[0].signum() * (slot * self.stride) as f32;
+            }
+            self.geometry.update_vertex_slice_f32(cx, base * 2, &self.vertices);
+            self.dirty = true;
         }
         std::mem::swap(&mut self.current, &mut self.previous);
     }
+
+    fn batch(&mut self, cx: &mut Cx, next: usize, count: usize) -> GeometryId {
+        if self.dirty {
+            self.indices.clear();
+            for rank in 0..count - 1 {
+                let slot = ring_slot(next, self.by_slot.len(), rank);
+                self.indices.extend_from_slice(&self.by_slot[slot]);
+            }
+            self.geometry.update_indices_with_recycled_buffer(cx, &mut self.indices);
+            self.dirty = false;
+        }
+        self.geometry.geometry_id()
+    }
 }
 
-const STRIPS_PER_BLOCK: u64 = 4;
-
-// Strip i connects sweeps i−1 and i. Keep the newest strip live at the
-// front and partition all older strips, inclusive, in fixed ordinal groups.
-fn flyout_blocks(oldest: u64, newest: u64) -> impl Iterator<Item = (u64, u64, u64)> {
-    (oldest / STRIPS_PER_BLOCK..newest.saturating_sub(1).div_ceil(STRIPS_PER_BLOCK)).filter_map(move |group| {
-        let first = (group * STRIPS_PER_BLOCK + 1).max(oldest + 1);
-        let last = ((group + 1) * STRIPS_PER_BLOCK).min(newest.saturating_sub(1));
-        (first <= last).then_some((group, first, last))
-    })
+enum FlyoutStorage {
+    Atlas(Texture, Geometry),
+    Ribbons(PanelRibbons),
 }
-
-fn sweep_scale(rate: f32, age: u64) -> f32 { (-rate * age as f32).exp2() }
 
 struct FlyoutRows {
     atlas: FlyoutAtlas,
-    sampled: Option<(Texture, GeometryId)>,
-    ribbons: Option<PanelRibbons>,
-    arrivals: Vec<Instant>,
-    // The ordinal counts only distinct completed FFTs and advances across
-    // texture-ring wraps. It gives cached strips a stable acquisition identity.
-    deposits: u64,
-    bounds: Vec<(f32, f32)>,
-    blocks: Vec<Option<FlyoutBlock>>,
+    storage: FlyoutStorage,
+    capacity: usize,
     next: usize,
     occupied: usize,
-}
-
-#[derive(PartialEq)]
-struct BlockStamp {
-    theme: crate::display_appearance::Theme,
-    first: u64,
-    last: u64,
-    width: u32,
-    height: u32,
-    rate: f32,
-    floor: f32,
-}
-
-struct FlyoutBlock {
-    target: RenderTarget,
-    stamp: Option<BlockStamp>,
-    top: u32,
 }
 
 impl FlyoutRows {
     fn new(cx: &mut Cx, bins: usize, capacity: usize, panel_columns: Option<usize>) -> Self {
         let atlas = FlyoutAtlas::new(bins);
-        let sampled = panel_columns.is_none().then(|| {
+        let storage = if let Some(columns) = panel_columns {
+            FlyoutStorage::Ribbons(PanelRibbons::new(cx, columns, bins, capacity))
+        } else {
             let height = capacity * atlas.rows_per_sweep;
-            let texture = Texture::new_with_format(cx, TextureFormat::VecRf32 {
+            FlyoutStorage::Atlas(Texture::new_with_format(cx, TextureFormat::VecRf32 {
                 width: atlas.width, height, data: Some(vec![f32::NEG_INFINITY; atlas.width * height]),
                 updated: TextureUpdated::Full,
-            });
-            let key = LiveId::from_num(id!(dso_fft_native_strip).0, bins as u64);
-            let geometry = cx.shared_geometry(key, |cx| {
-                let (vertices, indices) = flyout_strip(bins);
-                let geometry = Geometry::new(cx);
-                geometry.update(cx, indices, vertices);
-                geometry
-            });
-            (texture, geometry)
-        });
-        let ribbons = panel_columns.map(|columns| PanelRibbons {
-            columns, previous: Vec::new(), current: Vec::new(), geometry: (0..capacity).map(|_| Geometry::new(cx)).collect(),
-            indices: Vec::new(), vertices: Vec::new(),
-        });
-        let pool_size = if ribbons.is_some() { capacity.div_ceil(STRIPS_PER_BLOCK as usize) + 1 } else { 0 };
-        Self { sampled, ribbons, atlas, arrivals: vec![Instant::now(); capacity], deposits: 0,
-            bounds: vec![(0.0, 0.0); capacity], blocks: (0..pool_size).map(|_| None).collect(), next: 0, occupied: 0 }
+            }), atlas.geometry(cx))
+        };
+        Self { storage, atlas, capacity, next: 0, occupied: 0 }
     }
 
-    fn deposit(&mut self, cx: &mut Cx, bins: &[f32], now: Instant) {
+    fn deposit(&mut self, cx: &mut Cx, bins: &[f32]) {
         let slot = self.next;
-        self.arrivals[slot] = now;
-        self.deposits += 1;
-        if let Some(ribbons) = &mut self.ribbons {
-            ribbons.deposit(cx, slot, bins);
-            self.bounds[slot] = bins.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), &db| (low.min(db), high.max(db)));
-        }
-        self.next = (slot + 1) % self.arrivals.len();
-        self.occupied = (self.occupied + 1).min(self.arrivals.len());
-        let Some((texture, _)) = &self.sampled else { return; };
-        let mut texels = texture.take_vec_f32(cx);
-        self.atlas.store(&mut texels, slot, bins);
-        let rows = self.atlas.rows_per_sweep;
-        let dirty = RectUsize::new(PointUsize::new(0, slot * rows), SizeUsize::new(self.atlas.width, rows));
-        texture.put_back_vec_f32(cx, texels, Some(dirty));
-    }
-
-    fn prepare_strip(&self, draw: &mut DrawSpectrumFlyout, floor: f32, depth: f32) {
-        let height = (self.arrivals.len() * self.atlas.rows_per_sweep) as f32;
-        draw.axes = vec4f(floor, 1.0 / RANGE_DB, depth, 1.0 / (self.atlas.bins - 1) as f32);
-        draw.atlas_pixel = vec2f(1.0 / self.atlas.width as f32, 1.0 / height);
-        if let Some((texture, geometry)) = &self.sampled {
-            draw.draw_vars.geometry_id = Some(*geometry);
-            draw.draw_vars.set_texture(0, texture);
-        }
-    }
-
-    fn draw_panel(&mut self, cx: &mut Cx2d, front: &mut DrawSpectrumFlyout, mesh: &mut DrawSpectrumFlyout,
-        image: &mut DrawSpectrumImage, rect: Rect, clock: Vec4f, depth: f64, floor: f32, pixel: f64, theme: crate::display_appearance::Theme)
-    {
-        if self.occupied < 2 { return; }
-        let capacity = self.arrivals.len();
-        let newest = self.deposits - 1;
-        let oldest = self.deposits - self.occupied as u64;
-        let slot = |ordinal: u64| (ordinal % capacity as u64) as usize;
-        let ribbons = &self.ribbons.as_ref().unwrap().geometry;
-        let rate = 1.5 * depth.clamp(0.2, 1.0) as f32 / (capacity - 1) as f32;
-        let width = (rect.size.x / pixel).ceil().max(1.0) as u32;
-        let height = (rect.size.y / pixel).ceil().max(1.0) as u32;
-        self.prepare_strip(mesh, floor, rate);
-        self.prepare_strip(front, floor, rate);
-        image.clock = clock;
-        for (group, first, last) in flyout_blocks(oldest, newest) {
-            let stamp = BlockStamp { first, last, width, height, rate, floor, theme };
-            let pool_slot = (group % self.blocks.len() as u64) as usize;
-            let block = self.blocks[pool_slot].get_or_insert_with(|| FlyoutBlock {
-                target: RenderTarget::new(cx, "DSO full-bin FFT block"), stamp: None, top: 0,
-            });
-            if block.stamp.as_ref() != Some(&stamp) {
-                // All triangle interiors lie within the projected bounds of
-                // their measured vertices. Allow a texel for bilinear edges.
-                let (mut top, mut bottom) = (1.0_f32, 0.0_f32);
-                for sweep in first - 1..=last {
-                    let (low, high) = self.bounds[slot(sweep)];
-                    let scale = sweep_scale(rate, last - sweep);
-                    let y = |db: f32| 0.045 + (0.955 - ((db - floor) / RANGE_DB).clamp(0.0, 1.0)) * scale;
-                    top = top.min(y(high));
-                    bottom = bottom.max(y(low));
-                }
-                // Align the crop to tile rows so a few pixels of changing
-                // noise seldom force the reusable edge target to reallocate.
-                let y0 = (((top * height as f32).floor() as u32).saturating_sub(2) / 32) * 32;
-                let y1 = (((bottom * height as f32).ceil() as u32 + 2).div_ceil(32) * 32).min(height);
-                block.target.ensure_kept(cx, (width, (y1 - y0).max(1)), RenderTargetFormat::Bgra8);
-                block.target.begin(cx, vec4f(0.0, 0.0, 0.0, 0.0));
-                let local = rectangle(0.0, -f64::from(y0), f64::from(width), f64::from(height));
-                for i in first..=last {
-                    mesh.draw_vars.geometry_id = Some(ribbons[slot(i)].geometry_id());
-                    mesh.layers = vec4f(0.0, 0.0, sweep_scale(rate, last - i), sweep_scale(rate, last - i + 1));
-                    mesh.draw_abs(cx, local);
-                }
-                block.target.end(cx);
-                block.top = y0;
-                block.stamp = Some(stamp);
+        self.next = (slot + 1) % self.capacity;
+        self.occupied = (self.occupied + 1).min(self.capacity);
+        match &mut self.storage {
+            FlyoutStorage::Ribbons(ribbons) => ribbons.deposit(cx, slot, bins),
+            FlyoutStorage::Atlas(texture, _) => {
+                let mut texels = texture.take_vec_f32(cx);
+                self.atlas.store(&mut texels, slot, bins);
+                let rows = self.atlas.rows_per_sweep;
+                let dirty = RectUsize::new(PointUsize::new(0, slot * rows), SizeUsize::new(self.atlas.width, rows));
+                texture.put_back_vec_f32(cx, texels, Some(dirty));
             }
-            image.view = vec4f((newest - last) as f32, rate, block.top as f32 / height as f32,
-                block.target.size().1 as f32 / height as f32);
-            image.draw_vars.set_texture(0, &block.target.texture);
-            image.draw_abs(cx, rect);
         }
-        // Its youngest edge stays exactly on the calibrated dBV axes while the
-        // previous acquisition recedes. No image warp can satisfy both edges.
-        front.clock = clock;
-        front.draw_vars.geometry_id = Some(ribbons[slot(newest)].geometry_id());
-        front.draw_abs(cx, rect);
     }
+}
 
-    fn draw(&self, cx: &mut Cx2d, draw: &mut DrawSpectrumFlyout, rect: Rect, mut clock: Vec4f, depth: f64, floor: f32) {
-        if self.occupied < 2 { return; }
-        let capacity = self.arrivals.len();
-        let slot = |rank: usize| (self.next + capacity - 1 - rank) % capacity;
-        let latest = self.arrivals[slot(0)];
-        let age = |index: usize| latest.saturating_duration_since(self.arrivals[index]).as_secs_f32();
-        let height = (capacity * self.atlas.rows_per_sweep) as f32;
-        let v = |index: usize| ((index * self.atlas.rows_per_sweep) as f32 + 0.5) / height;
-        // A duplicate FFT never advances the observed time interval.
-        clock.w = age(slot(1)).min(1.0);
-        draw.clock = clock;
-        self.prepare_strip(draw, floor, depth.clamp(0.2, 1.0) as f32);
-        draw.begin_many_instances(cx);
-        for rank in (1..self.occupied).rev() {
-            let (near, far) = (slot(rank - 1), slot(rank));
-            draw.layers = vec4f(v(near), v(far), age(near), age(far));
-            draw.draw_abs(cx, rect);
-        }
-        draw.end_many_instances(cx);
+impl DrawWaterfall {
+    fn fft_strips(&mut self, cx: &mut Cx2d, rect: Rect, texture: &Texture, geometry: &Geometry, atlas: &FlyoutAtlas,
+        next: usize, slots: usize, count: usize)
+    {
+        self.draw_vars.geometry_id = Some(geometry.geometry_id());
+        let dy = 1.0 / (slots * atlas.rows_per_sweep) as f32;
+        let bias = (1.0 - atlas.rows_per_sweep as f32) * 0.5 * dy;
+        self.draw_vars.set_uniform(cx, id!(atlas_pixel), &[1.0 / atlas.width as f32, dy, bias]);
+        self.draw_vars.set_texture(0, texture);
+        self.strips(cx, rect, next, slots, count);
     }
 }
 
@@ -618,6 +541,7 @@ pub(super) struct SpectrumHistory {
     panel_trace: Option<PanelTrace>,
     comparison: ComparisonInk,
     flyout: Option<FlyoutRows>,
+    strip: Option<Geometry>,
     history: Option<Texture>,
     suspended_rows: Vec<f32>,
     reference: Reference,
@@ -643,7 +567,7 @@ impl SpectrumHistory {
             None => None,
         };
         Self { axes, reveal: RowReveal::new(frame.hardware_fps), time_axis: horizontal.then(ScrollTime::default), trace,
-            panel_trace: (!horizontal && !desktop && preview.is_none()).then(|| PanelTrace::new(cx)), comparison: ComparisonInk::default(), flyout, history: Some(history), suspended_rows: Vec::new(), reference: Reference::new(frame), hardware_id: None, result_id: None, next: 0, occupied: 0 }
+            panel_trace: (!horizontal && !desktop && preview.is_none()).then(|| PanelTrace::new(cx)), comparison: ComparisonInk::default(), flyout, strip: None, history: Some(history), suspended_rows: Vec::new(), reference: Reference::new(frame), hardware_id: None, result_id: None, next: 0, occupied: 0 }
     }
 
     // Horizontal histories may outlast the worker's full-bin FFT ring. Keep
@@ -702,7 +626,7 @@ impl SpectrumHistory {
         if let Some(flyout) = &mut self.flyout {
             // Full-size views retain every FFT bin. The tile uses the same
             // measured peak per display column already prepared for its trace.
-            flyout.deposit(cx, if flyout.atlas.bins == bins.len() { bins } else { row }, now);
+            flyout.deposit(cx, if flyout.atlas.bins == bins.len() { bins } else { row });
         }
         let (start, changed) = if steps <= 1 { (slot, 1) } else if self.next + steps <= rows {
             (self.next, steps)
@@ -756,61 +680,102 @@ impl DsoPlot {
         ink.reference.db
     }
 
-    fn spectral_markers(&mut self, cx: &mut Cx2d, rect: Rect, trace: Rect, pixel: f64, spectrum: &Spectrum, floor: f32, scroll: bool) {
+    fn spectral_markers(&mut self, cx: &mut Cx2d, rect: Rect, trace: Rect, pixel: f64, spectrum: &Spectrum,
+        floor: f32, scroll: bool, below_header: f64) {
         if rect.size.x < 105.0 || rect.size.y < 76.0 { return; }
-        let ink = vec4f(1.0, 0.83, 0.60, 1.0);
-        let old = self.draw_readout.color;
-        self.draw_readout.color = ink;
-        let mut list = Vec::with_capacity(4);
+        let ink = self.applied_theme.unwrap_or_default().spectrum_ramp()[3];
+        let mut list = Vec::with_capacity(spectrum.peaks.len() + 1);
+        let mut add = |line: String| {
+            let width = Self::text_width(&self.draw_readout, cx, &line);
+            list.push((line, width));
+        };
+        let mut markers = Vec::with_capacity(spectrum.peaks.len());
+        let mut occupied = Vec::with_capacity(3 * spectrum.peaks.len() + 1);
         if !spectrum.source.timed() {
-            list.push("Peak markers need timed samples".to_owned());
+            add("Peak markers need timed samples".to_owned());
         } else if spectrum.peaks.is_empty() {
-            list.push("No spectral peaks".to_owned());
+            add("No spectral peaks".to_owned());
         } else {
-            list.push(format!("Peaks  ·  Hann ENBW {}", hz(1.5 * spectrum.resolution_hz, 3)));
-            let mut tags: Vec<Vec2d> = Vec::new();
-            for (i, p) in spectrum.peaks.iter().enumerate() {
+            add(format!("Peaks  ·  Hann ENBW {}", hz(1.5 * spectrum.resolution_hz, 3)));
+            let orders = crate::spectrum::SpectralPeak::harmonic_orders(&spectrum.peaks, spectrum.resolution_hz);
+            for (i, (p, order)) in spectrum.peaks.iter().zip(orders).enumerate() {
+                let tag = match order {
+                    Some(1) => "f₀".to_owned(),
+                    Some(2) => "2f₀".to_owned(),
+                    Some(3) => "3f₀".to_owned(),
+                    _ => (i + 1).to_string(),
+                };
                 let f = if p.hz == 0.0 { "DC".into() } else { hz(p.hz, 5) };
-                list.push(format!("{}   {f}   {:.1} dBV RMS", i + 1, p.dbv));
+                add(format!("{tag:>3}  {f}  {:.1} dBV RMS", p.dbv));
                 let freq = p.hz / spectrum.nyquist_hz;
                 let level = (p.dbv - f64::from(floor)) / f64::from(RANGE_DB);
                 if !(0.0..=1.0).contains(&level) && !scroll { continue; }
                 let at = if scroll { dvec2(trace.size.x - 4.0, (1.0-freq)*trace.size.y) }
                     else { dvec2(freq*trace.size.x, (1.0-level)*trace.size.y) };
-                // Keep the on-trace tip at its measured coordinates. If the
-                // title covers it, the ranked list still gives its exact value.
-                if at.y < 28.0 { continue; }
-                let pos = trace.pos + at;
-                let draw = &mut self.draw_meter_stroke;
-                cx.push_clip_rect(trace);
-                draw.begin_stroke(cx, ink, 1.7, pixel);
+                // Keep the tip on the measured peak. Only the base and label move.
+                let tip = trace.pos + at;
+                if tip.y < below_header || tip.y > rect.pos.y + rect.size.y - 22.0 { continue; }
                 let stem = if !scroll && at.x < 8.0 { dvec2(9.0, 0.0) }
-                    else if scroll || at.x > trace.size.x - 8.0 { dvec2(-9.0, 0.0) } else if at.y < 42.0 { dvec2(0.0, 9.0) } else { dvec2(0.0, -9.0) };
-                let wing = dvec2(-stem.y, stem.x) * 0.47;
-                let wing_end = |point: Vec2d| dvec2(point.x.clamp(trace.pos.x+pixel,trace.pos.x+trace.size.x-pixel),
-                    point.y.clamp(trace.pos.y+pixel,trace.pos.y+trace.size.y-pixel));
-                draw.stroke_segment(cx, pos, wing_end(pos + stem + wing));
-                draw.stroke_segment(cx, pos, wing_end(pos + stem - wing));
-                draw.end_many_instances(cx);
-                let tag = (i+1).to_string();
-                let label = dvec2((pos.x + stem.x - 4.0).clamp(rect.pos.x + 2.0, rect.pos.x + rect.size.x - 11.0),
-                    (pos.y + stem.y + if stem.y > 0.0 { 2.0 } else { -13.0 }).clamp(rect.pos.y+27.0, rect.pos.y+rect.size.y-15.0));
-                // The numbered list remains authoritative when a cluster lies
-                // against the dBV axis or two number plates would overlap.
-                if (scroll || pos.x >= trace.pos.x + 60.0) && tags.iter().all(|p| (p.x-label.x).abs() > 17.0 || (p.y-label.y).abs() > 18.0) {
-                    self.annotation(cx,label,&tag,8.0,true);
-                    tags.push(label);
-                }
-                cx.pop_clip_rect();
+                    else if scroll || at.x > trace.size.x - 8.0 { dvec2(-9.0, 0.0) }
+                    else if tip.y < below_header + 11.0 || at.y < 11.0 { dvec2(0.0, 9.0) }
+                    else { dvec2(0.0, -9.0) };
+                markers.push((tag, tip, tip + stem, dvec2(-stem.y, stem.x) * 0.55));
+                occupied.push(rectangle(tip.x - 11.0, tip.y - 11.0, 22.0, 22.0));
             }
         }
-        let widths: Vec<_> = list.iter().map(|s| Self::text_width(&self.draw_readout, cx, s)).collect();
+
+        let old = self.draw_readout.color;
+        self.draw_readout.color = ink;
         let right = rect.pos.x + rect.size.x - 10.0;
-        let start = (right-widths.iter().copied().fold(0.0,f64::max)).max(rect.pos.x+6.0);
-        for (n,(line,w)) in list.iter().zip(widths).enumerate() {
-            let y = rect.pos.y + 51.0 + n as f64*19.0;
-            if y+17.0 > rect.pos.y+rect.size.y-19.0 { break; }
-            if start+w <= right+0.5 { self.annotation(cx,dvec2(start,y),line,w,true); }
+        let width = list.iter().map(|(_, w)| *w).fold(0.0, f64::max);
+        let start = (right - width).max(rect.pos.x + 6.0);
+        let top = (rect.pos.y + 51.0).max(below_header);
+        let height = list.len() as f64 * 20.0;
+        // Move the list away from a cluster at Nyquist or the scrolling edge.
+        let left = rect.pos.x + 70.0;
+        let table = |x| rectangle(x - 4.0, top - 2.0, width + 8.0, height + 2.0);
+        let x = if left + width < right && occupied.iter().any(|r| r.intersects(table(start)))
+            && !occupied.iter().any(|r| r.intersects(table(left))) { left } else { start };
+        for (n,(line,w)) in list.into_iter().enumerate() {
+            let y = top + n as f64 * 20.0;
+            if y + 20.0 > rect.pos.y + rect.size.y - 19.0 { break; }
+            if x + w <= right + 0.5 {
+                self.annotation(cx, dvec2(x,y), &line, w, true);
+                occupied.push(rectangle(x - 4.0, y - 1.0, w + 8.0, 20.0));
+            }
+        }
+        if !markers.is_empty() {
+            cx.push_clip_rect(trace);
+            let draw = &mut self.draw_meter_stroke;
+            draw.begin_stroke(cx, ink, 1.65, pixel);
+            for &(_, tip, base, wing) in &markers {
+                draw.stroke_segment(cx, tip, base + wing);
+                draw.stroke_segment(cx, tip, base - wing);
+                draw.stroke_segment(cx, base - wing, base + wing);
+            }
+            draw.end_many_instances(cx);
+            cx.pop_clip_rect();
+        }
+
+        // Try above, then beside the triangle. The list retains the precise
+        // reading when the local plate would cover a neighbour or an axis.
+        let room = rectangle(rect.pos.x + 62.0, below_header, rect.size.x - 66.0,
+            trace.pos.y + trace.size.y - 21.0 - below_header);
+        for (tag, tip, base, _) in markers {
+            let w = Self::text_width(&self.draw_readout, cx, &tag);
+            let options = [
+                dvec2(base.x - 0.5*w, base.y + if base.y > tip.y { 4.0 } else { -22.0 }),
+                dvec2(base.x + 16.0, base.y - 9.0),
+                dvec2(base.x - w - 16.0, base.y - 9.0),
+            ];
+            for pos in options {
+                let plate = rectangle(pos.x - 4.0, pos.y - 1.0, w + 8.0, 20.0);
+                if plate.is_inside_of(room) && !occupied.iter().any(|r| r.intersects(plate)) {
+                    self.annotation(cx, pos, &tag, w, true);
+                    occupied.push(plate);
+                    break;
+                }
+            }
         }
         self.draw_readout.color = old;
     }
@@ -819,8 +784,14 @@ impl DsoPlot {
         let horizontal = mode == crate::RenderMode::SpectrumScroll;
         let flyout = mode == crate::RenderMode::SpectrumFlyout;
         let title = if horizontal { "Spectrogram" } else if flyout { "FFT Flyout" } else { "Spectrum" };
-        let top = if flyout { rect } else { rectangle(rect.pos.x, rect.pos.y, rect.size.x, (rect.size.y * 0.63 / pixel).round() * pixel) };
-        let mut film = if horizontal || flyout { rect } else { rectangle(rect.pos.x, rect.pos.y + top.size.y, rect.size.x, rect.size.y - top.size.y) };
+        let selectable = mode == crate::RenderMode::Spectrum && self.preview_kind == 0;
+        let view = if selectable { self.controls.spectra[channel.index()] } else { SpectrumView::Trace };
+        let spatial = flyout || view != SpectrumView::Trace;
+        let split = if spatial { 0.73 } else { 0.63 };
+        let chart = if flyout { rect } else { rectangle(rect.pos.x, rect.pos.y, rect.size.x, (rect.size.y * split / pixel).round() * pixel) };
+        let mut film = if horizontal || flyout { rect } else { rectangle(rect.pos.x, rect.pos.y + chart.size.y, rect.size.x, rect.size.y - chart.size.y) };
+        let projection = self.camera.project(chart, depth);
+        let top = if spatial { projection.front } else { chart };
         let inset = if at_origin && cfg!(target_os = "macos") { 90.0 } else { 10.0 };
         let header = dvec2(rect.pos.x + inset, rect.pos.y + 9.0);
         let i = usize::from(channel.number() - 1);
@@ -850,6 +821,8 @@ impl DsoPlot {
             cx.get_global_ref::<crate::Instrument>().map_or(CompareMode::Live, |s| s.fft_comparison[i])
         };
         let comparing = compare_mode != CompareMode::Live;
+        let theme = self.applied_theme.unwrap_or_default();
+        let comparison_ink = theme.spectrum_comparison();
         let comparison = if comparing { cx.get_global_ref::<crate::Instrument>().and_then(|s| s.comparison_for(spectrum)) } else { None };
         let side = (horizontal && comparing && rect.size.x >= 110.0).then(|| {
             let width = (rect.size.x * 0.19).clamp(42.0,155.0);
@@ -884,7 +857,7 @@ impl DsoPlot {
             if let (Some(last),Some(s))=(cache.result_id,cx.get_global_ref::<crate::Instrument>()) {
                 let history=s.spectrum_history_for(frame);
                 let end=history.partition_point(|r|r.result_id<=last);
-                for r in &history[end.saturating_sub(rows)..end] {surface.deposit(cx,&r.bins_dbv,r.received_at);}
+                for r in &history[end.saturating_sub(rows)..end] {surface.deposit(cx,&r.bins_dbv);}
             }
             cache.flyout=Some(surface);
         }
@@ -922,10 +895,11 @@ impl DsoPlot {
         if comparing {
             cache.comparison.update(cx,width,reference,comparison.as_deref(),side.map(|_| spectrum));
         }
+        let mut history_count = 0;
         if let Some(texture) = &cache.trace {
             if !self.on_surface {
                 self.draw_rect.color = self.surface_color;
-                self.draw_rect.draw_abs(cx, top);
+                self.draw_rect.draw_abs(cx, chart);
             }
             self.draw_rect.begin_many_instances(cx);
             self.draw_rect.color = self.grid_color;
@@ -939,15 +913,38 @@ impl DsoPlot {
             }
             self.draw_rect.end_many_instances(cx);
 
-            if flyout {
-                if let Some(rows) = &mut cache.flyout {
-                    if desktop || preview {
-                        rows.draw(cx, &mut self.draw_fft_flyout, own_top, clock, depth, floor);
-                    } else {
-                        rows.draw_panel(cx, &mut self.draw_fft_panel, &mut self.draw_fft_block, &mut self.draw_fft_image,
-                            own_top, clock, depth, floor, pixel, self.applied_theme.unwrap_or_default());
+            if spatial && !preview { self.controls.orbit_area(chart, None); }
+            let rows = cache.flyout.as_mut().filter(|_| flyout);
+            let limit = if desktop { super::DESKTOP_HISTORY_ROWS } else { super::DEVICE_HISTORY_ROWS };
+            let visible = rows.as_ref().map_or(count.min(limit), |r| r.occupied);
+            let mesh = spatial && visible >= 2;
+            if mesh {
+                history_count = visible;
+                let panel = rows.as_ref().is_some_and(|r| matches!(r.storage, FlyoutStorage::Ribbons(_)));
+                let draw = if panel { &mut self.draw_fft_panel } else { &mut self.draw_fft_flyout };
+                let list = self.history_layers.begin(cx, draw, projection, inks[i], (1.0 / pixel).max(1.0) as f32, self.detached_preview);
+                let bins = rows.as_ref().map_or(width, |r| r.atlas.bins);
+                let surface = view != SpectrumView::Waterfall;
+                draw.format = vec4f(if surface { 1.0 } else { 0.0 }, 1.0 / (bins - 1) as f32, 1.0 / RANGE_DB, floor);
+                if let Some(rows) = rows {
+                    match &mut rows.storage {
+                        FlyoutStorage::Ribbons(ribbons) => {
+                            let newest = ring_slot(rows.next, rows.capacity, 0);
+                            draw.pair = vec4f(newest as f32, rows.capacity as f32, 1.0 / (visible - 1) as f32, ribbons.stride as f32);
+                            draw.draw_vars.geometry_id = Some(ribbons.batch(cx, rows.next, visible));
+                            draw.draw_abs(cx, own_top);
+                        }
+                        FlyoutStorage::Atlas(texture, strip) => draw.fft_strips(cx, own_top, texture, strip, &rows.atlas, rows.next, rows.capacity, visible),
                     }
+                } else {
+                    // Both styles sample the spectrogram's measured R32F
+                    // ring directly, with no second FFT or texture upload.
+                    let atlas = FlyoutAtlas { bins: width, width, rows_per_sweep: 1 };
+                    // A resized pane releases the previous width's geometry.
+                    let strip = cache.strip.get_or_insert_with(|| atlas.geometry(cx));
+                    draw.fft_strips(cx, own_top, cache.history.as_ref().unwrap(), strip, &atlas, cache.next, capacity + 1, visible);
                 }
+                list.end(cx);
             }
             let physical_height = (top.size.y / pixel) as f32;
             for (j, other) in others.iter().enumerate() {
@@ -958,18 +955,22 @@ impl DsoPlot {
             self.draw_spectrum.levels = vec4f(reference, physical_height / RANGE_DB, width as f32, physical_height);
             if let Some(t) = comparison.as_ref().and(cache.comparison.comparison.as_ref()) {
                 self.draw_spectrum.style = vec2f(1.0,0.0);
+                self.draw_spectrum.tint = comparison_ink;
                 self.draw_spectrum.draw_vars.set_texture(0,t);
                 self.draw_spectrum.draw_abs(cx,own_top);
+                self.draw_spectrum.tint = Vec4f::default();
             }
             if shared {
                 self.draw_spectrum.tint = vec4f(inks[i].x, inks[i].y, inks[i].z, 1.0);
             }
-            self.draw_spectrum.style = vec2f(0.0,0.0);
-            self.draw_spectrum.draw_vars.set_texture(0, texture);
-            if let Some(panel) = &mut cache.panel_trace {
-                panel.draw(cx, &mut self.draw_spectrum, own_top, reference, width, physical_height, spectrum.result_id);
-            } else {
-                self.draw_spectrum.draw_abs(cx, own_top);
+            if !mesh {
+                self.draw_spectrum.style = vec2f(0.0,0.0);
+                self.draw_spectrum.draw_vars.set_texture(0, texture);
+                if let Some(panel) = &mut cache.panel_trace {
+                    panel.draw(cx, &mut self.draw_spectrum, own_top, reference, width, physical_height, spectrum.result_id);
+                } else {
+                    self.draw_spectrum.draw_abs(cx, own_top);
+                }
             }
             self.draw_spectrum.tint = Vec4f::default();
         }
@@ -991,7 +992,7 @@ impl DsoPlot {
                 self.draw_rect.color = self.surface_color;
                 self.draw_rect.draw_abs(cx, side);
             }
-            self.draw_rect.color = vec4f(0.22,0.26,0.35,1.0);
+            self.draw_rect.color = self.grid_color;
             for i in 0..5 {
                 let x = side.pos.x + side.size.x * i as f64 / 5.0;
                 self.draw_rect.draw_abs(cx, rectangle(x,side.pos.y,pixel,side.size.y));
@@ -1001,13 +1002,16 @@ impl DsoPlot {
             for (ink, texture) in [(1.0,comparison.as_ref().and(cache.comparison.comparison.as_ref())),(0.0,cache.comparison.live.as_ref())] {
                 if let Some(t) = texture {
                     self.draw_spectrum.style = vec2f(ink,1.0);
+                    self.draw_spectrum.tint = if ink > 0.0 { comparison_ink } else { Vec4f::default() };
                     self.draw_spectrum.draw_vars.set_texture(0,t);
                     self.draw_spectrum.draw_abs(cx,side);
                 }
             }
+            self.draw_spectrum.tint = Vec4f::default();
         }
         if !overlays_visible { return; }
 
+        if history_count > 0 { self.history_scale(cx, chart, projection, history_count, pixel); }
         let old_header = self.draw_readout.color;
         let ink = self.channel_colors(channel).0;
         let peak = match (spectrum.peak_hz, spectrum.peak_dbv) {
@@ -1018,10 +1022,12 @@ impl DsoPlot {
         let run = match trigger { TriggerStatus::Stopped => "STOP", TriggerStatus::Waiting => "WAIT", _ => "RUN" };
         let headers = [label.to_owned(), run.to_owned(), format!("{title} · {}", spectrum.source.label()), peak];
         let right_inset = if at_origin { 80.0 } else { 10.0 };
+        let right = rect.pos.x + rect.size.x - right_inset;
+        let limit = if selectable { self.spectrum_selector(cx, chart, right, i) } else { right };
         let mut x = header.x;
         for (idx, text) in headers.iter().enumerate() {
             let w = Self::text_width(&self.draw_readout, cx, text);
-            if x + w > rect.pos.x + rect.size.x - right_inset { break; }
+            if x + w > limit { break; }
             self.draw_readout.color = if idx == 0 { ink } else { old_header };
             self.annotation(cx, dvec2(x, header.y), text, w, true);
             x += w + 14.0;
@@ -1035,9 +1041,9 @@ impl DsoPlot {
             let w = Self::text_width(&self.draw_readout,cx,&badge);
             let x = rect.pos.x + inset;
             if x + w + 9.0 <= rect.pos.x + rect.size.x {
-                self.draw_readout.color = vec4f(0.39,0.94,0.87,1.0);
+                self.draw_readout.color = comparison_ink;
                 self.annotation(cx,dvec2(x,header.y+23.0),&badge,w,true);
-                self.draw_readout.color = vec4f(1.0,0.88,0.69,1.0);
+                self.draw_readout.color = if shared { ink } else { theme.spectrum_ramp()[3] };
                 if x+w+62.0 < rect.pos.x+rect.size.x {
                     self.annotation(cx,dvec2(x+w+16.0,header.y+23.0),"Live",30.0,true);
                 }
@@ -1051,7 +1057,7 @@ impl DsoPlot {
             for &f in &ticks {
                 if f <= 0.0 || f >= spectrum.nyquist_hz { continue; }
                 let y = rect.pos.y + (rect.size.y * (1.0 - f / spectrum.nyquist_hz) / pixel).round() * pixel;
-                self.draw_rect.color = vec4f(0.67, 0.64, 0.72, 0.72);
+                self.draw_rect.color = self.axis_color;
                 self.draw_rect.draw_abs(cx, rectangle(rect.pos.x, y, 14.0, pixel));
                 let text = hz(f, 4);
                 let w = Self::text_width(&self.draw_text, cx, &text);
@@ -1074,7 +1080,7 @@ impl DsoPlot {
         } else {
             // Keep the axis labels on the data grid without covering the endpoints
             // of the frequency axis or the window controls.
-            let frequency_label_y = top.pos.y + top.size.y - if flyout { 39.0 } else { 18.0 };
+            let frequency_label_y = chart.pos.y + chart.size.y - if flyout { 39.0 } else { 18.0 };
             for n in 1..5 {
                 let text = format!("{:.0} dBV", reference - n as f32 * 20.0);
                 let y = top.pos.y + top.size.y * n as f64 / 5.0 - 15.0;
@@ -1089,7 +1095,7 @@ impl DsoPlot {
                 self.annotation(cx, dvec2(top.pos.x + x, frequency_label_y), &text, w, false);
             }
             if !flyout {
-                self.draw_rect.color = vec4f(0.36, 0.29, 0.48, 1.0);
+                self.draw_rect.color = self.axis_color;
                 self.draw_rect.draw_abs(cx, rectangle(film.pos.x, film.pos.y, film.size.x, pixel));
                 let latest = format!("{}Spectrogram   ↑ newest   {count} sweeps", if shared { format!("CH{}  ", channel.number()) } else { String::new() });
                 let w = Self::text_width(&self.draw_text, cx, &latest);
@@ -1126,7 +1132,10 @@ impl DsoPlot {
             }
         }
         let enabled = cx.get_global_ref::<crate::Instrument>().is_some_and(|s| s.fft_markers[channel.index()]);
-        if enabled && !preview { self.spectral_markers(cx, rect, if horizontal {film} else {own_top}, pixel, spectrum, floor, horizontal); }
+        if enabled && !preview {
+            self.spectral_markers(cx, rect, if horizontal {film} else {own_top}, pixel, spectrum, floor, horizontal,
+                header.y + if comparing { 44.0 } else { 21.0 });
+        }
     }
 }
 
@@ -1175,30 +1184,32 @@ mod scroll_tests {
     }
 
     #[test]
-    fn cached_blocks_cover_every_retained_strip_and_project_continuously() {
-        for newest in 0_u64..150 {
-            let oldest = newest.saturating_sub(23);
-            let mut strips = Vec::new();
-            let mut used = [false; 7];
-            for (group, first, last) in flyout_blocks(oldest, newest) {
-                let pool = group as usize % used.len();
-                assert!(!used[pool]);
-                used[pool] = true;
-                assert!(last - first < STRIPS_PER_BLOCK);
-                strips.extend(first..=last);
-                for i in first - 1..=last {
-                    for rate in [0.013_f32, 0.042, 0.065] {
-                        for phase in [0.0, 0.25, 0.5, 1.0] {
-                            let block_age = (newest - last) as f32 - 1.0 + phase;
-                            let total_age = (newest - i) as f32 - 1.0 + phase;
-                            let image_scale = (-block_age * rate).exp2() * sweep_scale(rate, last - i);
-                            assert!((image_scale - (-total_age * rate).exp2()).abs() < 2e-7);
-                        }
-                    }
+    fn panel_batch_covers_every_retained_fft_strip_front_to_back_across_wraps() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut ribbons = PanelRibbons::new(&mut cx, 7, 13, 24);
+        for sweep in 0..150 {
+            let db = |s: usize, bin: usize| -(s as f32) - bin as f32 / 32.0;
+            let bins: Vec<_> = (0..13).map(|bin| db(sweep, bin)).collect();
+            ribbons.deposit(&mut cx, sweep % 24, &bins);
+            if sweep == 0 { continue; }
+            let count = (sweep + 1).min(24);
+            let gid = ribbons.batch(&mut cx, (sweep + 1) % 24, count);
+            let v = cx.geometries[gid].vertices.as_f32().unwrap();
+            let indices = cx.geometries[gid].indices.as_u32().unwrap();
+            assert_eq!(indices.len(), (count - 1) * 6 * 12);
+            for (rank, strip) in indices.chunks_exact(6 * 12).enumerate() {
+                let mut found = [[false; 13]; 2];
+                for &index in strip {
+                    let i = 2 * index as usize;
+                    let edge = usize::from(v[i] < 0.0);
+                    let address = v[i].abs() as usize - 1;
+                    let bin = address % ribbons.stride;
+                    assert_eq!(address / ribbons.stride, (sweep - rank) % 24);
+                    assert_eq!(v[i + 1], db(sweep - rank - edge, bin));
+                    found[edge][bin] = true;
                 }
+                assert!(found.into_iter().flatten().all(|v| v));
             }
-            if newest > oldest { strips.push(newest); }
-            assert_eq!(strips, (oldest + 1..=newest).collect::<Vec<_>>());
         }
     }
 

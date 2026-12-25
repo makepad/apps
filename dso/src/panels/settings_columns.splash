@@ -7,7 +7,7 @@ use mod.dso.panel_styles.*
 let Tile = SolidView{width: Fill height: Fill flow: Right show_bg: true
     draw_bg +: {theme_glass: instance(#x3e2d51) theme_accent: instance(#xe383e8ff) selected: instance(0.0)
         pixel: fn(){
-            return key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, 6.0, self.selected, 0.0, 0.0, 0.0, self.theme_glass, self.theme_accent)
+            return key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, 6.0, 0.0, self.selected, 0.0, 0.0, 0.0, self.theme_glass, self.theme_accent)
         }
     }
 }
@@ -30,7 +30,7 @@ let Badge = Key{width: 54 height: Fill padding: 0 text: "+"
     draw_bg +: {member: instance(0.0) pixel: fn(){
         let size = self.rect_size
         let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
-        let on = self.theme_accent.rgb * 0.42
+        let on = self.theme_accent.rgb * 0.30
         let off = self.theme_glass.rgb * 0.34
         sdf.circle(size.x * 0.5, size.y * 0.5, 16.0)
         sdf.fill_keep(vec4(mix(off, on, self.member) * (1.0 + 0.3 * self.hover - 0.25 * self.down), 1.0))
@@ -53,8 +53,8 @@ mod.dso.panels.settings_columns = View{width: Fill height: Fill{min: 396} flow: 
         gallery := View{width: Fill height: Fill{min: 310} margin: Inset{bottom: -8} flow: Down}
         Choices{height: 52
             view_tools_open := SettingsLink{width: Fill{weight: 120} text: "View tools"}
-            view_earlier := Choice{height: 52 text: "← Earlier" a11y_name: "Move the view earlier in the swipe set"}
-            view_later := Choice{height: 52 text: "Later →" a11y_name: "Move the view later in the swipe set"}
+            view_earlier := Key{width: Fill height: 52 padding: 0 text: "← Earlier" a11y_name: "Move the view earlier in the swipe set"}
+            view_later := Key{width: Fill height: 52 padding: 0 text: "Later →" a11y_name: "Move the view later in the swipe set"}
         }
     }
     input_mount := View{visible: false}

@@ -5,6 +5,7 @@ use mod.dso.panel_styles.*
 
 let Name = LineName{width: 92}
 let Stepper = Line{height: 52}
+let SignalOpt = SignalChoice{height: Fill}
 
 mod.dso.panels.trigger_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down
     trigger_main := Cards{
@@ -22,8 +23,8 @@ mod.dso.panels.trigger_panel = ScrollYView{visible: false width: Fill height: Fi
         Card{
             CardTitle{SectionTitle{width: Fill text: "Source & level"}}
             trig_source_choices := Line{trig_source_label := Name{text: "Source"}
-                trig_ch1 := Opt{text: "CH1" draw_text.color: #xe4eb7d} trig_ch2 := Opt{text: "CH2" draw_text.color: #x65dcff}
-                trig_ch3 := Opt{text: "CH3" draw_text.color: #xff83bd} trig_ch4 := Opt{text: "CH4" draw_text.color: #x83bbff}
+                trig_ch1 := SignalOpt{text: "CH1" draw_text.color: #xe4eb7d draw_bg.signal: #xe4eb7d} trig_ch2 := SignalOpt{text: "CH2" draw_text.color: #x65dcff draw_bg.signal: #x65dcff}
+                trig_ch3 := SignalOpt{text: "CH3" draw_text.color: #xff83bd draw_bg.signal: #xff83bd} trig_ch4 := SignalOpt{text: "CH4" draw_text.color: #x83bbff draw_bg.signal: #x83bbff}
             }
             trig_slope_choices := Line{Name{text: "Slope"}
                 trig_rise := Opt{text: "Rising"} trig_fall := Opt{text: "Falling"} trig_either := Opt{text: "Either"}

@@ -10,11 +10,11 @@ let ChannelUnit = SolidView{width: Fill height: 56 flow: Right padding: Inset{ri
         pixel: fn(){
             let size = self.rect_size
             let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
-            let body = mix(self.theme_glass.rgb * 0.46, self.theme_glass.rgb * 0.40 + self.signal.rgb * 0.17, self.selected)
+            let body = mix(self.theme_glass.rgb * 0.46, self.theme_glass.rgb * 0.30 + self.signal.rgb * 0.30, self.selected)
             let rim = mix(self.theme_glass.rgb * 0.92 + vec3(0.04), self.signal.rgb, self.selected)
             sdf.box(1.1, 1.1, size.x - 2.2, size.y - 2.2, 7.0)
             sdf.fill_keep(vec4(body, 1.0))
-            sdf.stroke(vec4(rim, 1.0), 1.0 + 1.0 * self.selected)
+            sdf.stroke(vec4(rim, 1.0), 1.0 + 1.6 * self.selected)
             return sdf.result
         }
     }
@@ -22,7 +22,8 @@ let ChannelUnit = SolidView{width: Fill height: 56 flow: Right padding: Inset{ri
 let TabPair = View{width: Fill height: 56 flow: Right spacing: 6}
 let InputTab = Choice{
     height: Fill padding: 0
-    draw_text.text_style: theme.font_bold{font_size: 14}
+    // The tile around the tab shows which one is open; its name keeps the signal's colour.
+    draw_text +: {text_style: theme.font_bold{font_size: 14} get_color: fn() {return self.color}}
     draw_bg +: {
         pixel: fn(){
             let size = self.rect_size
@@ -40,7 +41,7 @@ let CloseKey = Choice{
     draw_text +: {color: #x00000000 color_hover: #x00000000 color_down: #x00000000 color_focus: #x00000000}
     draw_bg +: {pixel: fn(){
         let size = self.rect_size
-        let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, 0.0, self.hover, self.down, 0.0, self.theme_glass, self.theme_accent)
+        let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, 0.0, 0.0, self.hover, self.down, 0.0, self.theme_glass, self.theme_accent)
         let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
         let mid = size * 0.5
         sdf.move_to(mid.x - 7.5, mid.y - 7.5)

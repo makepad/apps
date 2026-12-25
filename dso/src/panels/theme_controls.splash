@@ -12,7 +12,7 @@ let ThemeKey = Choice{height: Fill align: Align{x: 0.5 y: 1.0} padding: Inset{bo
         swatch_peak: instance(#xdaf97a)
         pixel: fn(){
             let size = self.rect_size
-            let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
+            let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, 1.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
             let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
             let mid = size.x * 0.5
             let y = size.y * 0.5 - 10.0

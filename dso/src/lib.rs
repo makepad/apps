@@ -90,6 +90,7 @@ mod gated_measurement;
 pub mod la_measure;
 pub mod math_channel;
 pub mod prefilter;
+pub mod display_emu;
 mod measurement_panel;
 mod logic_plot;
 mod bus_api;

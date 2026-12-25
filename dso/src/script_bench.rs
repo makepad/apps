@@ -240,7 +240,7 @@ impl Trace {
     pub fn rms(&self) -> f64 { (self.values().map(|v| v * v).sum::<f64>() / self.samples.len() as f64).sqrt() }
 
     fn timing(&self) -> Option<crate::timing::Reading> {
-        crate::timing::measure(&self.samples, self.dt, self.units_per_div, "bench").ok()
+        crate::timing::average(&self.samples, self.dt, self.units_per_div, "bench").ok()
     }
     pub fn freq(&self) -> f64 { self.timing().map_or(f64::NAN, |r| r.frequency_hz) }
     /// Percent.

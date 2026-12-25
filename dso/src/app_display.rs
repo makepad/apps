@@ -547,6 +547,7 @@ impl App {
         let (native_plot, moving) = plot_widget.borrow_mut::<plot::DsoPlot>()
             .map_or((false, false), |mut plot| (true, plot.tick_swipe(cx)));
         let state = inst(cx);
+        state.update_gizmos();
         let f = state.frame();
         let ch = self.edited_channel(state);
         if self.channel_page == ChannelPage::Statistics { state.start_statistics(ch); }
@@ -961,7 +962,8 @@ impl App {
         if channel_page && self.channel_page == ChannelPage::Statistics && shown(cx, ids!(statistics_panel)) {
             self.show_statistics(cx, ch, enabled[ch.index()], f.is_some());
         }
-        if channel_page && self.channel_page == ChannelPage::Measurements && shown(cx, ids!(timing_panel)) {
+        if channel_page && self.channel_page == ChannelPage::Measurements && shown(cx, ids!(timing_panel))
+            && !self.show_gizmo_settings(cx, ch, f.is_some()) {
             let result = f.map(Frame::timing).unwrap_or(Err(if enabled[ch.index()] { "Waiting for waveform" } else { "Input off" }));
             let reading = result.ok();
             sync_label(cx, panel, ids!(timing_frequency), |_| reading.map_or_else(|| "—".into(), |r| quantity(r.frequency_hz, 4, "Hz",

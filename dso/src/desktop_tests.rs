@@ -202,6 +202,68 @@ fn clicks_reach_the_group_they_lie_in() {
 }
 
 #[test]
+fn gizmos_preview_the_selected_channel_and_keep_pins_when_hidden() {
+    use crate::{event::MouseMoveEvent, gated_measurement::Metric, measurement_gizmos::GizmoKind};
+    let mut shown = Shown::new();
+    let mut wave = crate::plot::test_waveform(1);
+    wave.timed_samples = Some(true);
+    let frames = [None, Some(Arc::new(wave)), None, None];
+    shown.s().statistics[1].configure([20, 60], Metric::Mean, 4);
+    shown.s().accept_snapshot(Arc::new(Snapshot { setup: Default::default(), ethernet_ip: None, trigger: None, status: String::new(), frame: None, frames,
+        active_channel: Some(Channel::Ch2), channel_enabled: Some([false, true, false, false]) }));
+    shown.click(ids!(dk_measure.dk_close));
+    shown.click(ids!(dk_gizmos));
+    assert!(shown.s().desk.card(CardKind::Measure).open && shown.s().gizmos.enabled);
+    // CH2's +2 V sample is outside this gate. The ungated reading would be 4 Vpp.
+    assert_eq!(shown.app.panel.widget(&shown.cx, ids!(dk_vpp.dk_value)).text(), "2.000 V");
+    let row = shown.app.panel.widget(&shown.cx, ids!(dk_vpp)).area().rect(&shown.cx);
+    let event = Event::MouseMove(MouseMoveEvent { abs: row.center(), time: shown.time + 0.1, window_id: CxWindowPool::id_zero(),
+        lock_delta: Default::default(), modifiers: Default::default(), handled: Default::default() });
+    let actions = shown.cx.capture_actions(|cx| shown.app.panel.handle_event(cx, &event, &mut Scope::empty()));
+    shown.app.handle_actions(&mut shown.cx, &actions);
+    assert!(shown.s().gizmos.hovered == Some(GizmoKind::Vpp) && !shown.s().gizmos.pinned(GizmoKind::Vpp));
+    shown.click(ids!(dk_measure.dk_close));
+    assert!(shown.s().gizmos.hovered.is_none());
+    shown.click(ids!(dk_t_measure));
+    for (key, kind) in desktop_view::GIZMO_KEYS.into_iter().zip(GizmoKind::ALL) {
+        let before = shown.s().gizmos.pinned(kind);
+        shown.click(&[key]);
+        assert_ne!(shown.s().gizmos.pinned(kind), before, "{key:?}");
+    }
+    shown.click(ids!(dk_gizmos));
+    assert!(!shown.s().gizmos.enabled && shown.app.panel.widget(&shown.cx, ids!(dk_readings)).visible());
+    shown.click(ids!(dk_gizmos));
+    assert!(shown.s().gizmos.enabled && shown.s().gizmos.pinned(GizmoKind::Vpp));
+}
+
+#[test]
+fn touch_drags_the_gate_instead_of_swiping_the_waveform() {
+    let mut shown = Shown::new();
+    shown.s().set_ui_mode(UiMode::Touch).unwrap();
+    shown.settle();
+    let mut wave = crate::plot::test_waveform(1);
+    wave.timed_samples = Some(true);
+    wave.delay_seconds = 0.;
+    let frames = [None, Some(Arc::new(wave)), None, None];
+    let s = shown.s();
+    s.accept_snapshot(Arc::new(Snapshot { setup: Default::default(), ethernet_ip: None, trigger: None, status: String::new(), frame: None, frames,
+        active_channel: Some(Channel::Ch2), channel_enabled: Some([false, true, false, false]) }));
+    s.set_focus(true);
+    s.set_channel_render_mode(Channel::Ch2, RenderMode::Trace);
+    s.toggle_gizmos();
+    shown.settle();
+    let r = shown.app.panel.widget(&shown.cx, ids!(plot)).area().rect(&shown.cx);
+    assert!(!shown.s().desk.on && r.size.x > 500.);
+    let first = dvec2(r.pos.x + 4., r.center().y);
+    let last = dvec2(r.pos.x + r.size.x - 4., r.center().y);
+    shown.drag(first, first + dvec2(r.size.x * 0.2, 0.));
+    shown.drag(last, last - dvec2(r.size.x * 0.4, 0.));
+    assert_eq!(shown.s().statistics[1].gate, [20, 60]);
+    assert_eq!(shown.s().statistics[1].anchors.unwrap().max_pt.unwrap().1, 0.);
+    assert_eq!(shown.s().preset(Channel::Ch2), Preset::Wave(RenderMode::Trace));
+}
+
+#[test]
 fn the_sheet_stands_beside_the_signals_and_its_keys_work_once() {
     let mut shown = Shown::new();
     let stage = |shown: &Shown| shown.app.scope_stage.unwrap();

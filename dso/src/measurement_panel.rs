@@ -1,4 +1,4 @@
-use crate::{capture::Channel, gated_measurement::Metric, *};
+use crate::{capture::Channel, gated_measurement::Metric, measurement_gizmos::GizmoKind, *};
 
 impl Instrument {
     pub fn start_statistics(&mut self, ch: Channel) {
@@ -19,6 +19,9 @@ impl Instrument {
         self.dirty = true;
     }
 }
+
+const GIZMO_KEYS: [LiveId; 7] = [id!(gizmo_gate), id!(gizmo_vpp), id!(gizmo_vavg), id!(gizmo_period),
+    id!(gizmo_duty), id!(gizmo_ref), id!(gizmo_delay)];
 
 const TABLE_ROWS: [LiveId; 8] = [
     id!(stats_vmean), id!(stats_vrms), id!(stats_vmin), id!(stats_vmax), id!(stats_vpp), id!(stats_freq),
@@ -130,10 +133,52 @@ impl App {
         for id in self.panel.clicks(cx, actions) {
             match id {
                 id!(stats_open) => self.open_channel_page(cx, ChannelPage::Statistics),
+                _ if self.channel_page == ChannelPage::Measurements => {
+                    let s = inst(cx);
+                    if id == id!(gizmo_trace) {
+                        for input in CHANNELS {
+                            if s.group_mask(ch) & (1 << input.index()) != 0 && (input == ch || s.preset(input).is_wave()) {
+                                s.set_channel_render_mode(input, RenderMode::Trace);
+                            }
+                        }
+                    } else if id == id!(gizmos) {
+                        s.toggle_gizmos();
+                    } else if let Some(i) = GIZMO_KEYS.iter().position(|key| *key == id) {
+                        s.toggle_gizmo(GizmoKind::ALL[i]);
+                    } else { continue; }
+                    if s.gizmos.enabled && ch != s.selected_channel() { s.focus_pane_channel(ch); }
+                }
                 _ if self.channel_page == ChannelPage::Statistics => statistics_click(cx, id, ch),
                 _ => {}
             }
         }
+    }
+    pub(super) fn show_gizmo_settings(&self, cx: &mut Cx, ch: Channel, fresh: bool) -> bool {
+        let state = inst(cx);
+        let on = state.gizmos.enabled;
+        let trace_needed = !matches!(state.preset(ch), Preset::Wave(RenderMode::Trace | RenderMode::Phosphor))
+            || CHANNELS.into_iter().any(|c| state.channels_on()[c.index()] && state.group_mask(ch) & (1 << c.index()) != 0
+                && matches!(state.preset(c), Preset::Wave(RenderMode::Surface | RenderMode::Waterfall)));
+        let pins = GizmoKind::ALL.map(|kind| on && state.gizmos.pinned(kind));
+        let values = on.then(|| {
+            state.start_statistics(ch);
+            let s = &state.statistics[ch.index()];
+            let [from, to] = s.gate;
+            let info = if !fresh { "Waiting for waveform" } else {
+                s.row(Metric::Period).current.err().unwrap_or("First complete cycle")
+            };
+            let cells = [Metric::Frequency, Metric::Period, Metric::Duty, Metric::PeakToPeak, Metric::Mean]
+                .map(|m| if fresh { s.gizmo_reading(m) } else { "—".into() });
+            (cells, format!("Gate {from}–{to}%   ·   {info}"))
+        });
+        let ui = &mut self.panel.ui(cx);
+        ui.active(id!(gizmos), on).show(id!(gizmo_trace), on && trace_needed);
+        for (key, active) in GIZMO_KEYS.into_iter().zip(pins) { ui.active(key, active); }
+        if let Some(([hz, period, duty, pp, mean], note)) = values {
+            ui.text(id!(timing_frequency), hz).text(id!(timing_period), period).text(id!(timing_duty), duty)
+                .text(id!(timing_voltage), format_args!("Vavg  {mean}     ·     Vpp  {pp}")).text(id!(timing_note), note);
+        }
+        on
     }
     pub fn show_statistics(&self, cx: &mut Cx, ch: Channel, enabled: bool, fresh: bool) {
         let state = inst(cx);

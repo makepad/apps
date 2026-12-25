@@ -1,9 +1,10 @@
 //! Capture and decode only the newest waiting bus record. The UI thread copies
 //! frame references and drains a small batch of events; decoding owns no hardware controls.
 use crate::{
-    bus_decode::{Config, Event, Parity, Protocol},
+    bus_decode::{Config, Event, PinSource},
     bus_record::Record,
     capture::LogicSnapshot,
+    protocols::signal::ANALOG_INPUTS,
     record_history::Frames,
     Instrument,
 };
@@ -19,6 +20,7 @@ use std::{
 
 const EVENTS_PER_TICK: usize = 256;
 const RECENT_KEYS: usize = 64;
+const POD: usize = ANALOG_INPUTS as usize;
 
 pub struct Batch {
     pub session: Option<Instant>,
@@ -33,63 +35,14 @@ pub struct Batch {
     pub dt: f64,
     pub first_event: usize,
     pub total_events: usize,
+    /// More than `total_events` when the record held too many to keep.
+    pub seen_events: usize,
     pub events: Vec<Event>,
 }
 
 impl Batch {
     pub fn time(&self, index: usize) -> f64 {
         self.t0 + index as f64 * self.dt
-    }
-
-    pub fn input_label(&self) -> String {
-        let roles = match self.config.protocol {
-            Protocol::I2c => &["SDA", "SCL"][..],
-            Protocol::Spi => &["Data", "Clock", "CS"][..],
-            Protocol::Uart => &["RX"][..],
-        };
-        roles
-            .iter()
-            .zip(self.config.lines)
-            .map(|(role, n)| {
-                if self.config.analog {
-                    format!("{role} CH{}", n + 1)
-                } else {
-                    format!("{role} D{n}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" · ")
-    }
-
-    pub fn settings_label(&self) -> String {
-        let c = self.config;
-        let mut settings = match c.protocol {
-            Protocol::I2c => String::new(),
-            Protocol::Spi => format!(
-                "Mode {} · CS {}",
-                c.spi_mode,
-                if c.cs_high { "high" } else { "low" }
-            ),
-            Protocol::Uart => format!(
-                "{} baud · {}{}{} · idle {}",
-                c.baud,
-                c.bits,
-                match c.parity {
-                    Parity::None => "N",
-                    Parity::Even => "E",
-                    Parity::Odd => "O",
-                },
-                c.stops,
-                if c.invert { "low" } else { "high" }
-            ),
-        };
-        if c.analog {
-            if !settings.is_empty() {
-                settings.push_str(" · ");
-            }
-            settings.push_str(&format!("{} V threshold", c.threshold));
-        }
-        settings
     }
 }
 
@@ -120,7 +73,8 @@ impl Axis {
 struct Key {
     session: Option<Instant>,
     config: Config,
-    axes: [Option<Axis>; 3],
+    /// The scope inputs, then the pod.
+    axes: [Option<Axis>; POD + 1],
     digital_mask: u16,
 }
 
@@ -141,34 +95,35 @@ impl Input {
         logic: Arc<LogicSnapshot>,
         now: Instant,
     ) -> Result<Self, &'static str> {
-        let mut axes = [None; 3];
+        let mut axes = [None; POD + 1];
         let mut mask = 0;
         let mut observed_at = None;
         let mut source_elapsed_ns = None;
-        if config.analog {
-            for (slot, &line) in config.lines[..config.protocol.roles()].iter().enumerate() {
-                let f = frames
-                    .get(usize::from(line))
-                    .and_then(Option::as_deref)
-                    .ok_or("Waiting for selected analog inputs")?;
-                if session.is_some_and(|start| f.received_at < start) {
-                    return Err("Waiting for current session");
-                }
-                let raw = f.timed_samples != Some(true);
-                let (n, dt, t0) = if raw {
-                    f.phase_raw
-                        .as_ref()
-                        .map_or((0, f.x_increment, f.x_origin), |r| {
-                            (r.samples.len(), r.x_increment, r.x_origin)
-                        })
-                } else {
-                    (f.samples.len(), f.x_increment, f.x_origin)
-                };
-                axes[slot] = Some(Axis::new(f.hardware_frames, n, dt, t0, raw, f.clipped));
-                observed_at.get_or_insert(f.received_at);
-                source_elapsed_ns = source_elapsed_ns.or(f.source_elapsed_ns);
+        let mut analog = None;
+        for ch in config.pins.iter().filter_map(|p| p.inputs()).flat_map(|(a, b)| [Some(a), b]).flatten() {
+            let f = frames
+                .get(usize::from(ch))
+                .and_then(Option::as_deref)
+                .ok_or("Waiting for selected analog inputs")?;
+            if session.is_some_and(|start| f.received_at < start) {
+                return Err("Waiting for current session");
             }
-        } else {
+            let raw = f.timed_samples != Some(true);
+            let (n, dt, t0) = if raw {
+                f.phase_raw
+                    .as_ref()
+                    .map_or((0, f.x_increment, f.x_origin), |r| {
+                        (r.samples.len(), r.x_increment, r.x_origin)
+                    })
+            } else {
+                (f.samples.len(), f.x_increment, f.x_origin)
+            };
+            axes[usize::from(ch)] = Some(Axis::new(f.hardware_frames, n, dt, t0, raw, f.clipped));
+            analog.get_or_insert(f.hardware_frames);
+            observed_at.get_or_insert(f.received_at);
+            source_elapsed_ns = source_elapsed_ns.or(f.source_elapsed_ns);
+        }
+        if config.uses_logic() {
             if logic.enabled != Some(true) {
                 return Err("Waiting for enabled digital capture");
             }
@@ -179,13 +134,16 @@ impl Input {
                 .trace
                 .as_deref()
                 .ok_or("Waiting for digital samples")?;
-            let wanted = config.lines[..config.protocol.roles()]
-                .iter()
-                .fold(0u16, |bits, &n| {
-                    bits | 1u16.checked_shl(u32::from(n)).unwrap_or(0)
-                });
+            // The two kinds of block travel apart, so a mixed bus waits for a matching pair.
+            if analog.is_some_and(|id| id != trace.hardware_frames) {
+                return Err("Waiting for analog and digital samples of one acquisition");
+            }
+            let wanted = config.pins.iter().fold(0u16, |bits, p| match p {
+                PinSource::Logic(n) => bits | 1u16.checked_shl(u32::from(*n)).unwrap_or(0),
+                _ => bits,
+            });
             mask = logic.lines & wanted;
-            axes[0] = Some(Axis::new(
+            axes[POD] = Some(Axis::new(
                 trace.hardware_frames,
                 trace.words.len(),
                 trace.x_increment,
@@ -193,12 +151,14 @@ impl Input {
                 false,
                 false,
             ));
-            if let Some(f) = frames.iter().flatten().find(|f| {
-                f.hardware_frames == trace.hardware_frames
-                    && session.is_none_or(|start| f.received_at >= start)
-            }) {
-                observed_at = Some(f.received_at);
-                source_elapsed_ns = f.source_elapsed_ns;
+            if analog.is_none() {
+                if let Some(f) = frames.iter().flatten().find(|f| {
+                    f.hardware_frames == trace.hardware_frames
+                        && session.is_none_or(|start| f.received_at >= start)
+                }) {
+                    observed_at = Some(f.received_at);
+                    source_elapsed_ns = f.source_elapsed_ns;
+                }
             }
         }
         Ok(Self {
@@ -223,17 +183,18 @@ impl Input {
             hardware: r.hardware,
             config: r.config,
             source: r.source,
-            t0: r.t0,
-            dt: r.dt,
+            t0: r.bus.t0,
+            dt: r.bus.dt,
             observed_at: self.observed_at,
             source_elapsed_ns: self.source_elapsed_ns,
             first_event: 0,
-            total_events: r.events.len(),
+            total_events: r.events().len(),
+            seen_events: r.decoded.total_seen,
             events: Vec::new(),
         };
         Ok(Output {
             batch,
-            events: r.events.into_iter(),
+            events: r.decoded.events.into_iter(),
         })
     }
 }
@@ -258,6 +219,7 @@ impl Output {
             observed_at: b.observed_at,
             source_elapsed_ns: b.source_elapsed_ns,
             total_events: b.total_events,
+            seen_events: b.seen_events,
             first_event: b.total_events - self.events.len(),
             events: self.events.by_ref().take(EVENTS_PER_TICK).collect(),
         })
@@ -416,12 +378,11 @@ impl Collector {
         self.seen.push_back(key);
         match done.map_err(|e| e.to_string()).and_then(|r| r) {
             Ok(out) => {
-                self.status = format!(
-                    "{} · record {} · {} events",
-                    out.batch.config.protocol.name(),
-                    out.batch.hardware,
-                    out.batch.total_events
-                );
+                let b = &out.batch;
+                self.status = format!("{} · record {} · {} events", b.config.protocol.name(), b.hardware, b.total_events);
+                if b.seen_events > b.total_events {
+                    self.status.push_str(&format!(" of {}", b.seen_events));
+                }
                 self.output = Some(out);
             }
             Err(error) => {
@@ -434,7 +395,7 @@ impl Collector {
     pub fn poll(&mut self, cx: &mut Cx, recording: bool) -> Option<Batch> {
         let instrument = cx.get_global::<Instrument>();
         let config = instrument.bus.config;
-        instrument.bus_log_watch = recording && !config.analog;
+        instrument.bus_log_watch = recording && config.uses_logic();
         self.finish();
         if recording || self.draining() {
             if let Some(capture) = &instrument.capture {
@@ -486,7 +447,20 @@ impl Collector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{bus_decode::Kind, capture::LogicTrace, Channel};
+    use crate::{
+        bus_decode::Protocol,
+        capture::LogicTrace,
+        protocols::Kind,
+        Channel,
+    };
+
+    fn lines(protocol: Protocol, lines: &[u8]) -> Config {
+        let mut c = Config::new(protocol);
+        for (pin, n) in c.pins.iter_mut().zip(lines) {
+            *pin = PinSource::Logic(*n);
+        }
+        c
+    }
 
     fn digital(config: Config, states: &[u8], id: u64, analog_id: u64, dt: f64) -> Input {
         let now = Instant::now();
@@ -497,12 +471,10 @@ mod tests {
         let words = states
             .iter()
             .map(|&levels| {
-                config.lines[..config.protocol.roles()]
-                    .iter()
-                    .enumerate()
-                    .fold(0u16, |word, (role, &n)| {
-                        word | (u16::from((levels >> role) & 1) << n)
-                    })
+                config.pins.iter().enumerate().fold(0u16, |word, (role, pin)| match pin {
+                    PinSource::Logic(n) => word | (u16::from((levels >> role) & 1) << n),
+                    _ => word,
+                })
             })
             .collect();
         let trace = LogicTrace {
@@ -537,14 +509,11 @@ mod tests {
             }
         }
         bits.extend([0, 2, 3]);
-        let c = Config {
-            lines: [15, 8, 0],
-            ..Default::default()
-        };
+        let c = lines(Protocol::I2c, &[15, 8]);
         let mut out = digital(c, &bits, 31, 31, 0.25e-6).decode().unwrap();
         let batch = out.next().unwrap();
         assert_eq!(
-            (batch.hardware, batch.source_elapsed_ns, batch.input_label()),
+            (batch.hardware, batch.source_elapsed_ns, batch.config.input_label()),
             (31, Some(98_765_432), "SDA D15 · SCL D8".into())
         );
         assert_eq!(batch.events[0].kind, Kind::Start);
@@ -568,12 +537,8 @@ mod tests {
         assert_eq!(batch.events.last().unwrap().kind, Kind::Stop);
         assert!(out.next().is_none());
 
-        let c = Config {
-            protocol: Protocol::Spi,
-            lines: [3, 12, 7],
-            spi_mode: 3,
-            ..Default::default()
-        };
+        let mut c = lines(Protocol::Spi, &[3, 12, 7]);
+        c.set("mode", 3).unwrap();
         let mut spi = vec![6, 2]; // Idle high, active-low select, sample trailing rising edge.
         for b in (0..8).rev().map(|n| (0x96u8 >> n) & 1) {
             spi.extend([2 | (b ^ 1), b ^ 1, b, 2 | b]);
@@ -592,7 +557,7 @@ mod tests {
             ),
             (Some(0x96), "", None)
         );
-        assert_eq!(batch.settings_label(), "Mode 3 · CS low");
+        assert_eq!(batch.config.settings_label(), "Mode 3 · CS low · 8 bits · MSB first");
     }
 
     #[test]
@@ -601,14 +566,10 @@ mod tests {
         for bit in [0, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0] {
             level.extend([bit; 8]);
         }
-        let c = Config {
-            analog: true,
-            lines: [1, 0, 2],
-            protocol: Protocol::Uart,
-            baud: 1000,
-            parity: Parity::Even,
-            ..Default::default()
-        };
+        let mut c = Config::new(Protocol::Uart);
+        c.pins[0] = PinSource::Analog { ch: 1, threshold_v: 1.4, hysteresis_v: 0.3 };
+        c.set("baud", 1000).unwrap();
+        c.set("parity", 1).unwrap();
         let make = |timed, clipped| {
             let mut f = crate::plot::test_waveform(42);
             f.samples = level
@@ -635,8 +596,8 @@ mod tests {
             (Some(0xA5), "parity + framing")
         );
         assert_eq!(
-            (batch.source, batch.source_elapsed_ns, batch.input_label()),
-            ("display", Some(1_234_567_890), "RX CH2".into())
+            (batch.source, batch.source_elapsed_ns, batch.config.input_label()),
+            ("display", Some(1_234_567_890), "TX CH2".into())
         );
         assert!((batch.time(batch.events[0].start) + 0.002).abs() < 1e-15);
         assert!(make(Some(true), true).decode().is_err());

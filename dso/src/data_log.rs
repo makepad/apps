@@ -1,8 +1,9 @@
 //! One local log per viewer. The capture worker observes each channel before
 //! the display mailbox coalesces frames. UI redraws only read stored rows.
 use crate::{
-    bus_decode::{Event, Kind, Protocol},
+    bus_decode::{Event, Protocol},
     bus_log::Batch,
+    protocols::Kind,
     capture::{Frame, Snapshot},
 };
 use std::{
@@ -128,11 +129,8 @@ pub struct BusRow {
     event: Event,
     start: f64,
     end: f64,
-    address: Option<u8>,
+    address: Option<u64>,
     direction: &'static str,
-}
-fn hex(v: Option<u8>) -> String {
-    v.map(|v| format!("0x{v:02X}")).unwrap_or_default()
 }
 impl Row {
     pub fn display_cell(&self, col: usize) -> String {
@@ -179,9 +177,13 @@ impl Row {
                 1 => b.record.stamp.record.to_string(),
                 2 => b.record.protocol.name().into(),
                 3 => b.event.kind.name().into(),
-                4 => b.direction.into(),
-                5 => hex(b.address),
-                6 => hex(b.event.value),
+                // A bus with parallel streams names the one the event came from.
+                4 => match b.record.protocol.spec().lane(b.event.lane) {
+                    "" => b.direction.into(),
+                    lane => lane.into(),
+                },
+                5 => b.address.map(|v| format!("0x{v:02X}")).unwrap_or_default(),
+                6 => format!("{} {}", b.event.value_text(), b.event.detail).trim().to_owned(),
                 7 => b
                     .event
                     .ack
@@ -350,8 +352,8 @@ impl Book {
             batch.source_elapsed_ns,
         );
         let config = batch.config;
-        let input = format!("{} · {}", batch.source, batch.input_label());
-        let settings = batch.settings_label();
+        let input = format!("{} · {}", batch.source, config.input_label());
+        let settings = config.settings_label();
         let record = Arc::new(BusRecord {
             stamp,
             protocol: config.protocol,
@@ -366,7 +368,7 @@ impl Book {
                     direction = "";
                 }
                 Kind::AddressRead | Kind::AddressWrite => {
-                    address = event.value.map(|v| v >> 1);
+                    address = event.address();
                     direction = if event.kind == Kind::AddressRead {
                         "Read"
                     } else {
